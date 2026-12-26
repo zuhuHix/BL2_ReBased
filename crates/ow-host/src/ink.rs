@@ -915,6 +915,127 @@ pub fn eval_willow_ink_distance_atten(z_uu: f32) -> f32 {
     )
 }
 
+/// Default near fade start distance (uu) for [`InkDistanceProfile`] (`2000.0 uu` — preserves
+/// crisp `1.0` comic outlines on foreground/midground geometry; **UNVERIFIED** host blend curve).
+pub const DEFAULT_INK_NEAR_FADE_START_UU: f32 = WILLOW_INK_DIST_FADE_START_UU;
+
+/// Default far fade end distance (uu) for [`InkDistanceProfile`] (`8000.0 uu` — tapers distant
+/// snowy peaks and Sanctuary skyline cleanly to [`DEFAULT_INK_FAR_FLOOR`]; **UNVERIFIED** host
+/// blend curve).
+pub const DEFAULT_INK_FAR_FADE_END_UU: f32 = WILLOW_INK_DIST_FADE_END_UU;
+
+/// Default far-distance comic ink attenuation floor for [`InkDistanceProfile`] (`0.0` — keeps
+/// distant snowy ridges and Sanctuary skyline free of dark outline clutter; **UNVERIFIED** host
+/// blend curve).
+pub const DEFAULT_INK_FAR_FLOOR: f32 = 0.0;
+
+/// Distance-attenuated comic ink weight profile preserving `1.0` crisp outlines up to
+/// [`Self::near_fade_start_uu`] and smoothly tapering via a C1 Hermite curve to [`Self::far_floor`]
+/// past [`Self::far_fade_end_uu`] so distant snowy peaks and Sanctuary skyline stay clean.
+///
+/// Strictly additive host helper leaving the cooked BL2 8-tap Sobel kernel and `#1393` outputs
+/// 100% untouched. **Status: UNVERIFIED** host blend curve (AGENTS.md rule 7).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InkDistanceProfile {
+    /// Linear view distance (uu) up to which comic ink weight stays at exact `1.0`
+    /// (clamped to `0.0..=(WILLOW_INK_SKY_DEPTH_UU - 1.0)`).
+    pub near_fade_start_uu: f32,
+    /// Linear view distance (uu) at and beyond which comic ink weight settles at [`Self::far_floor`]
+    /// (strictly greater than `near_fade_start_uu`, up to [`WILLOW_INK_SKY_DEPTH_UU`]).
+    pub far_fade_end_uu: f32,
+    /// Minimum ink weight in `[0.0, 1.0]` retained past [`Self::far_fade_end_uu`].
+    pub far_floor: f32,
+}
+
+impl Default for InkDistanceProfile {
+    fn default() -> Self {
+        Self {
+            near_fade_start_uu: DEFAULT_INK_NEAR_FADE_START_UU,
+            far_fade_end_uu: DEFAULT_INK_FAR_FADE_END_UU,
+            far_floor: DEFAULT_INK_FAR_FLOOR,
+        }
+    }
+}
+
+impl InkDistanceProfile {
+    /// Constructs a new [`InkDistanceProfile`] with explicit fade distances and far floor
+    /// (**UNVERIFIED** host blend curve).
+    pub const fn new(near_fade_start_uu: f32, far_fade_end_uu: f32, far_floor: f32) -> Self {
+        Self {
+            near_fade_start_uu,
+            far_fade_end_uu,
+            far_floor,
+        }
+    }
+
+    /// Returns a finite, ordered copy guaranteeing `0.0 <= near_fade_start_uu < far_fade_end_uu <= 65000.0`
+    /// and `0.0 <= far_floor <= 1.0` even if constructed with `NaN`, `Inf`, negative, or inverted bounds.
+    pub fn sanitized(self) -> Self {
+        let max_near = WILLOW_INK_SKY_DEPTH_UU - 1.0;
+        let near = if self.near_fade_start_uu.is_finite() {
+            self.near_fade_start_uu.clamp(0.0, max_near)
+        } else {
+            DEFAULT_INK_NEAR_FADE_START_UU
+        };
+        let min_far = (near + 1.0).min(WILLOW_INK_SKY_DEPTH_UU);
+        let far = if self.far_fade_end_uu.is_finite() {
+            self.far_fade_end_uu.clamp(min_far, WILLOW_INK_SKY_DEPTH_UU)
+        } else {
+            DEFAULT_INK_FAR_FADE_END_UU.clamp(min_far, WILLOW_INK_SKY_DEPTH_UU)
+        };
+        let floor = if self.far_floor.is_finite() {
+            self.far_floor.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_INK_FAR_FLOOR
+        };
+        Self {
+            near_fade_start_uu: near,
+            far_fade_end_uu: far,
+            far_floor: floor,
+        }
+    }
+
+    /// Evaluates the smooth C1 distance-attenuated comic ink weight in `[far_floor, 1.0]` at
+    /// linear view distance `distance_uu` (**UNVERIFIED** host blend curve):
+    /// - `distance_uu <= near_fade_start_uu`: returns exact `1.0`.
+    /// - `near_fade_start_uu < distance_uu < far_fade_end_uu`: monotonically non-increasing
+    ///   Hermite smoothstep falloff from `1.0` to `far_floor`.
+    /// - `distance_uu >= far_fade_end_uu`, `+Inf`, or `NaN`: returns `far_floor` (never `NaN`).
+    pub fn evaluate_ink_distance_weight(&self, distance_uu: f32) -> f32 {
+        let p = self.sanitized();
+        if distance_uu.is_nan() || distance_uu == f32::INFINITY {
+            return p.far_floor;
+        }
+        if distance_uu == f32::NEG_INFINITY || distance_uu <= p.near_fade_start_uu {
+            return 1.0;
+        }
+        if distance_uu >= p.far_fade_end_uu {
+            return p.far_floor;
+        }
+        let span = (p.far_fade_end_uu - p.near_fade_start_uu).max(1.0);
+        let t = ((distance_uu - p.near_fade_start_uu) / span).clamp(0.0, 1.0);
+        let s = t * t * (3.0 - 2.0 * t);
+        let weight = 1.0 + (p.far_floor - 1.0) * s;
+        weight.clamp(p.far_floor, 1.0)
+    }
+
+    /// Applies [`Self::evaluate_ink_distance_weight`] to a Sobel comic ink `edge` alpha in `[0.0, 1.0]`
+    /// without altering the underlying Sobel gradient (`0.0` on non-finite `edge`; **UNVERIFIED**).
+    pub fn attenuate_edge(&self, edge: f32, distance_uu: f32) -> f32 {
+        if !edge.is_finite() {
+            return 0.0;
+        }
+        (edge.clamp(0.0, 1.0) * self.evaluate_ink_distance_weight(distance_uu)).clamp(0.0, 1.0)
+    }
+}
+
+/// Evaluates the default [`InkDistanceProfile`] comic ink attenuation weight at linear view
+/// distance `distance_uu` (`1.0` up to `2000 uu`, smooth C1 taper to `0.0` past `8000 uu`;
+/// **UNVERIFIED** host blend curve).
+pub fn evaluate_ink_distance_weight(distance_uu: f32) -> f32 {
+    InkDistanceProfile::default().evaluate_ink_distance_weight(distance_uu)
+}
+
 /// CPU mirror of WGSL `ink_dual_fog_transmittance_atten`: combines primary and optional secondary
 /// Beer-Lambert atmospheric fog transmittance past `fog_start` (with `< 500 uu` foreground
 /// protection) and dissolves distant silhouettes smoothly toward `0.0` with no dark outline floor
