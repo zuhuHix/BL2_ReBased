@@ -836,9 +836,12 @@ pub fn build_vertical_slice_stations(
         .iter()
         .map(|m| normalize_map_key(m))
         .collect();
+    let is_explicitly_discovered = |key: &str| -> bool {
+        discovered_keys.iter().any(|d| d == key)
+    };
     let is_discovered_key = |key: &str| -> bool {
         (!current_key.is_empty() && key == current_key)
-            || discovered_keys.iter().any(|d| d == key)
+            || is_explicitly_discovered(key)
     };
 
     let mut stations = Vec::new();
@@ -853,7 +856,13 @@ pub fn build_vertical_slice_stations(
         });
         let profile = map_zone_profile_for(map_stem);
         let is_current = !current_key.is_empty() && key == current_key;
-        let discovered = is_discovered_key(&key);
+        // Never expose `Glacial_P` ("Windshear Waste") as an available Fast Travel destination
+        // before explicit discovery (e.g. on initial wake-up with empty `discovered_maps`).
+        let discovered = if key == "glacial" || key == "glacial_p" {
+            is_explicitly_discovered(&key)
+        } else {
+            is_discovered_key(&key)
+        };
         let entry = if let Some(c) = cooked_match {
             FastTravelLocationEntry::from_installed_destination(c).with_current(is_current)
         } else {

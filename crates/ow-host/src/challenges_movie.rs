@@ -407,6 +407,22 @@ impl BadassBonusStat {
         DEFAULT_BADASS_BONUS_STAT_NAMES[self.index()]
     }
 
+    /// True for stats displayed as a negative percentage reduction in BL2's Badass Rank panel
+    /// (`ShieldRechargeDelay` -> `-X.X%`; `RecoilReduction`, `GunAccuracy`, and
+    /// `ElementalEffectDamage` display as `+X.X%`; `UNVERIFIED` host convention).
+    pub const fn is_reduction_stat(self) -> bool {
+        matches!(self, BadassBonusStat::ShieldRechargeDelay)
+    }
+
+    /// Resolves a canonical display name from [`DEFAULT_BADASS_BONUS_STAT_NAMES`] back to a
+    /// [`BadassBonusStat`] (case-insensitive, trimmed; `UNVERIFIED`).
+    pub fn from_display_name(name: &str) -> Option<Self> {
+        let trimmed = name.trim();
+        Self::ALL
+            .into_iter()
+            .find(|stat| stat.name().eq_ignore_ascii_case(trimmed))
+    }
+
     /// Maps all 14 Badass Bonus entries onto [`crate::loadout::BadassStat`] (`UNVERIFIED`).
     pub const fn to_loadout_stat(self) -> Option<crate::loadout::BadassStat> {
         match self {
@@ -800,9 +816,9 @@ impl BadassTokenRedeemModal {
             let selected = idx == self.selected_index;
             let prefix = if selected { "&gt; " } else { "  " };
             let color = if selected { "#FFD100" } else { COLOR_ENABLED_TEXT };
-            let cur = format_bonus_tenths(offer.current_bonus_tenths);
-            let delta = format_bonus_tenths(offer.delta_tenths);
-            let next = format_bonus_tenths(offer.next_bonus_tenths);
+            let cur = format_stat_bonus_tenths(offer.stat, offer.current_bonus_tenths);
+            let delta = format_stat_bonus_tenths(offer.stat, offer.delta_tenths);
+            let next = format_stat_bonus_tenths(offer.stat, offer.next_bonus_tenths);
             lines.push(format!(
                 "<font color=\"{color}\">{prefix}[{}] {} ({} -&gt; {}, {})</font>",
                 idx + 1,
@@ -1366,6 +1382,17 @@ pub fn format_bonus_tenths(tenths: i32) -> String {
     format!("{sign}{whole}.{frac}%")
 }
 
+/// Formats a signed percentage for `stat` matching BL2 display conventions (`-X.X%` for
+/// positive `ShieldRechargeDelay` bonus, `+X.X%` for the other 13 stats including
+/// `GunAccuracy`, `RecoilReduction`, and `ElementalEffectDamage`; `UNVERIFIED`).
+pub fn format_stat_bonus_tenths(stat: BadassBonusStat, tenths: i32) -> String {
+    if stat.is_reduction_stat() && tenths > 0 {
+        format_bonus_tenths(tenths.saturating_neg())
+    } else {
+        format_bonus_tenths(tenths)
+    }
+}
+
 /// Formats `challenges.badassPanel.bonusStats.dispText` HTML from [`BadassRankTabView`] using
 /// `$WillowBody` and `escape_flash_html`, showing all 14 standard Bonus Stat lines (`+0.0%` when
 /// [`BadassRankTabView::stat_bonuses`] is empty) cleanly inside the expanded Scale-9 panel
@@ -1402,7 +1429,10 @@ pub fn format_badass_bonus_stats_html(view: &BadassRankTabView) -> String {
         }
     } else {
         for row in &view.stat_bonuses {
-            let pct = format_bonus_tenths(row.bonus_percent_tenths);
+            let pct = match BadassBonusStat::from_display_name(&row.stat_name) {
+                Some(stat) => format_stat_bonus_tenths(stat, row.bonus_percent_tenths),
+                None => format_bonus_tenths(row.bonus_percent_tenths),
+            };
             lines.push(format!(
                 "{} <font color=\"{val_color}\">{}</font>",
                 escape_flash_html(&row.stat_name),
@@ -2158,10 +2188,14 @@ impl Bl2ChallengesDriver {
                 sel.goal.max(1),
             );
             let reward_hdr = "<font face=\"$WillowBody\">REWARD</font>".to_string();
-            let reward_body = format!(
-                "<font face=\"$WillowBody\">+{} Badass Rank</font>",
-                sel.reward_points
-            );
+            let reward_body = if sel.completed {
+                "<font face=\"$WillowBody\">Completed</font>".to_string()
+            } else {
+                format!(
+                    "<font face=\"$WillowBody\">+{} Badass Rank</font>",
+                    sel.reward_points
+                )
+            };
             let _ = self.invoke_raw(
                 player,
                 "challenges.challengesPanel.SetChallengeDescription",
