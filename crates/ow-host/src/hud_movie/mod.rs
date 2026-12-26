@@ -1487,6 +1487,9 @@ fn strip_leading_keycap(text: &str) -> &str {
 }
 
 fn contains_word(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
     let bytes = haystack.as_bytes();
     let nlen = needle.len();
     let mut start = 0;
@@ -1498,12 +1501,16 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
         if left_ok && right_ok {
             return true;
         }
-        start = idx + 1;
+        let step = haystack[idx..].chars().next().map_or(1, char::len_utf8);
+        start = idx + step;
     }
     false
 }
 
 fn contains_word_prefix(haystack: &str, prefix: &str) -> bool {
+    if prefix.is_empty() {
+        return false;
+    }
     let bytes = haystack.as_bytes();
     let mut start = 0;
     while let Some(rel) = haystack[start..].find(prefix) {
@@ -1511,7 +1518,8 @@ fn contains_word_prefix(haystack: &str, prefix: &str) -> bool {
         if idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric() {
             return true;
         }
-        start = idx + 1;
+        let step = haystack[idx..].chars().next().map_or(1, char::len_utf8);
+        start = idx + step;
     }
     false
 }
@@ -3702,16 +3710,25 @@ impl Bl2HudState {
         const MAX_HYPERION_TIGHTEN_DELTA: f64 = 4.0;
 
         let fb = (*feedback).sanitized();
-        let raw_bloom_deg = if fb.bloom_degrees > 0.0 {
+        let raw_bloom_deg = if fb.bloom_degrees.is_finite() && fb.bloom_degrees > 0.0 {
             fb.bloom_degrees
         } else {
-            (fb.spread_degrees - fb.base_spread_degrees).max(0.0)
+            let delta = fb.spread_degrees - fb.base_spread_degrees;
+            if delta.is_finite() {
+                delta.max(0.0)
+            } else {
+                0.0
+            }
         };
         let bloom_frac = (raw_bloom_deg / HUD_RETICLE_BLOOM_FULL_DEG).clamp(0.0, 1.0);
         let base_frame = weapon_hud_frames(self.weapon_family).spread_frame;
 
         if fb.manufacturer == crate::weapon::WeaponManufacturerFeel::Hyperion {
-            let stab = fb.hyperion_stabilization.clamp(0.0, 1.0);
+            let stab = if fb.hyperion_stabilization.is_finite() {
+                fb.hyperion_stabilization.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             let tightened_bloom = (bloom_frac * (1.0 - stab * 0.75)).clamp(0.0, 1.0);
             self.crosshair_bloom = tightened_bloom as f32;
             let bloom_delta = (tightened_bloom * MAX_BLOOM_SPREAD_DELTA).round();
@@ -3755,13 +3772,16 @@ impl Bl2HudState {
             ..Self::default()
         };
         if let Some(h) = hud {
-            if let (Some(hp), Some(max_hp)) = (h.health, h.max_health) {
-                st.health = hp;
+            if let (Some(hp), Some(max_hp)) = (h.health, h.max_health)
+                && max_hp.is_finite()
+                && max_hp > 0.0
+            {
+                st.health = if hp.is_finite() { hp.max(0.0) } else { 0.0 };
                 st.max_health = max_hp.max(1.0);
             }
             match (h.shield, h.max_shield) {
-                (Some(sh), Some(max_sh)) if max_sh > 0.0 => {
-                    st.shield = Some(sh);
+                (Some(sh), Some(max_sh)) if max_sh.is_finite() && max_sh > 0.0 => {
+                    st.shield = Some(if sh.is_finite() { sh.max(0.0) } else { 0.0 });
                     st.max_shield = Some(max_sh);
                 }
                 _ => {
@@ -3780,7 +3800,7 @@ impl Bl2HudState {
             }
             st.reloading = h.reloading;
             st.down_phase = h.down_phase;
-            st.bleedout_remaining = (h.bleedout_remaining / 12.0).clamp(0.0, 1.0);
+            st.bleedout_remaining = sanitize_unit_frac(h.bleedout_remaining / 12.0);
             if h.down_phase == DownPhase::Downed && h.bleedout_remaining.is_finite() {
                 st.ffyl_remaining_ratio = Some(st.bleedout_remaining);
             }
@@ -3796,15 +3816,23 @@ impl Bl2HudState {
                 if pl.lifted {
                     let frac = pl
                         .duration_seconds
-                        .map(|rem| (rem / 5.0).clamp(0.0, 1.0))
+                        .filter(|rem| rem.is_finite())
+                        .map(|rem| sanitize_unit_frac(rem / 5.0))
                         .unwrap_or(1.0);
                     st.skill_active_remaining = Some(frac);
                     st.skill_cooldown_remaining = 1.0;
                 } else if pl.on_cooldown {
                     st.skill_active_remaining = None;
-                    let max_cd = pl.cooldown_max.unwrap_or(13.0).max(0.001);
-                    let rem = pl.cooldown_remaining.unwrap_or(0.0);
-                    st.skill_cooldown_remaining = (rem / max_cd).clamp(0.0, 1.0);
+                    let max_cd = pl
+                        .cooldown_max
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(13.0)
+                        .max(0.001);
+                    let rem = pl
+                        .cooldown_remaining
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(0.0);
+                    st.skill_cooldown_remaining = sanitize_unit_frac(rem / max_cd);
                 } else {
                     st.skill_active_remaining = None;
                     st.skill_cooldown_remaining = 0.0;
@@ -3822,7 +3850,7 @@ impl Bl2HudState {
             st.weapon_rarity_color = Some(lh.rarity_color);
         }
         if let Some(total) = hud.and_then(|h| h.ammo_total) {
-            st.ammo_reserve = Some((total - st.ammo_in_clip).max(0));
+            st.ammo_reserve = Some(total.saturating_sub(st.ammo_in_clip).max(0));
         }
         st
     }
@@ -3927,7 +3955,7 @@ impl Bl2HudState {
         }
 
         st.ammo_reserve = if let Some(total) = hud.and_then(|h| h.ammo_total) {
-            Some((total - st.ammo_in_clip).max(0))
+            Some(total.saturating_sub(st.ammo_in_clip).max(0))
         } else if let Some(res) = loadout.and_then(|lh| lh.ammo_reserve) {
             Some(res.max(0))
         } else {
