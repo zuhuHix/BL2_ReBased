@@ -23,11 +23,13 @@ use ow_host::nav::{
     find_path_astar, steer_along_path,
 };
 use ow_host::vehicles::{
+    BanditTechnicalAiConfig, BanditTechnicalAiController, BanditTechnicalAiMode,
     BoostCurveConfig, BoostCurveState, COOKED_COAX_AIM_LIMIT_RAD,
     COOKED_RUNNER_TURRET_MAX_PITCH_RAD, COOKED_RUNNER_TURRET_MIN_PITCH_RAD, MAX_DEPLOYED_VEHICLES,
     MAX_SUSPENSION_TRAVEL_UU, RAM_IMPACT_MIN_SPEED_UU, VEHICLE_DIGISTRUCT_DURATION_SEC,
     VehicleChassisKind, VehicleControlInput, VehicleExitSide, VehicleInstance, VehicleRamTarget,
     VehicleSeatRole, VehicleSeatTransition, VehicleTurretKind, VehicleWorldManager,
+    compute_turret_lead_point, extract_catcharide_stations_from_cooked_dir,
 };
 
 fn box_brush(lo: geom::V3, hi: geom::V3) -> Brush {
@@ -603,4 +605,176 @@ fn four_map_bounded_astar_narrow_doorway_and_stuck_detector_recovery() {
         assert!(step.position.iter().all(|c| c.is_finite()));
     }
     assert!(patrol.laps_completed >= 1, "Sanctuary citizen patrol must complete at least 1 closed lap");
+}
+
+#[test]
+fn bandit_technical_ai_e2e_patrol_pursuit_dodge_lead_and_detonation() {
+    let floor = box_brush([-4000.0, -4000.0, -100.0], [4000.0, 4000.0, 0.0]);
+    let left_wall = box_brush([-1200.0, -260.0, 0.0], [1200.0, -180.0, 320.0]);
+    let world = CollisionWorld::new(vec![floor, left_wall]);
+    let dt = 1.0 / 60.0;
+
+    let road_loop = vec![
+        [1000.0, 400.0, 0.0],
+        [1400.0, 1400.0, 0.0],
+        [0.0, 1400.0, 0.0],
+        [0.0, 400.0, 0.0],
+    ];
+    let mut ai = BanditTechnicalAiController::new(
+        road_loop,
+        BanditTechnicalAiConfig {
+            arrival_radius_uu: 300.0,
+            aggro_radius_uu: 2600.0,
+            leash_radius_uu: 4000.0,
+            fire_range_uu: 3000.0,
+            default_projectile_speed_uu: 2400.0,
+            ..BanditTechnicalAiConfig::default()
+        },
+    )
+    .with_crew(4);
+
+    let mut tech = VehicleInstance::new_cooked_calibrated(
+        VehicleChassisKind::BanditTechnical,
+        VehicleTurretKind::MachineGun,
+        0,
+        9,
+        [0.0, 400.0, 0.0],
+        0.0,
+    );
+    assert!(tech.enter_driver());
+
+    // 1. Patrol loop advances smoothly along road waypoints.
+    for _ in 0..360 {
+        let out = ai.step(&tech, None, None, false, Some(&world), dt);
+        assert_eq!(out.mode, BanditTechnicalAiMode::Patrol);
+        let _ = tech.step_with_collision(out.input, None, None, dt, Some(&world));
+    }
+    assert!(
+        ai.waypoint_index() > 0 || ai.laps_completed() > 0,
+        "Bandit Technical must progress around road patrol loop"
+    );
+
+    // 2. Obstacle cue triggers bounded ram-dodge reverse + steer reversal.
+    let dodge = ai.step(&tech, None, None, true, Some(&world), dt);
+    assert!(dodge.ram_dodge_triggered);
+    assert_eq!(dodge.mode, BanditTechnicalAiMode::RamDodge);
+    assert!(dodge.input.throttle < 0.0);
+    assert!(dodge.input.steer.abs() > 0.5);
+    // Let dodge expire cleanly.
+    for _ in 0..80 {
+        let _ = ai.step(&tech, None, None, false, Some(&world), dt);
+    }
+
+    // 3. Pursuit + predictive turret-lead aiming with NaN/zero-speed guards.
+    let target_pos = [tech.position[0] + 1200.0, tech.position[1] + 200.0, 80.0];
+    let target_vel = [0.0, 500.0, 0.0];
+    let pursuit = ai.step(&tech, Some(target_pos), Some(target_vel), false, Some(&world), dt);
+    assert_eq!(pursuit.mode, BanditTechnicalAiMode::Pursuit);
+    let aim = pursuit.aim_point.expect("pursuit must compute predictive lead point");
+    assert!(aim[1] > target_pos[1], "predictive turret lead must aim ahead of target velocity: {aim:?}");
+    let exact_lead = compute_turret_lead_point(tech.position, target_pos, target_vel, 2400.0, 2.5);
+    assert!((aim[1] - exact_lead[1]).abs() < 1e-4);
+    assert_eq!(ai.lead_target_point(target_pos, target_vel, 0.0), target_pos);
+    assert_eq!(ai.lead_target_point(target_pos, [f64::INFINITY, 0.0, 0.0], 2400.0), target_pos);
+
+    // 4. Detonation dismounts all 4 surviving bandits once with finite, separated poses (#1367).
+    assert!(tech.apply_damage(tech.max_health));
+    let det = ai.step(&tech, Some(target_pos), Some(target_vel), false, Some(&world), dt);
+    assert_eq!(det.mode, BanditTechnicalAiMode::Detonated);
+    assert_eq!(det.dismounted.len(), 4);
+    assert_eq!(ai.active_crew_count(), 0);
+    assert!(ai.has_dismounted_on_death());
+    for m in &det.dismounted {
+        assert!(m.position.iter().all(|c| c.is_finite()));
+        assert!(m.yaw_rad.is_finite());
+        assert!(m.hp_fraction_remaining > 0.0 && m.hp_fraction_remaining < 1.0);
+        assert!(m.shield_depleted);
+    }
+    let repeat = ai.step(&tech, None, None, false, Some(&world), dt);
+    assert!(repeat.dismounted.is_empty(), "detonation dismount must not duplicate");
+}
+
+#[test]
+#[ignore = "requires local BL2 install"]
+fn real_install_ice_p_catch_a_ride_bays_and_bandit_technical_mix() {
+    use std::path::PathBuf;
+    use ow_package::package::Package;
+
+    let cooked_dir = std::env::var("BL2_COOKED")
+        .map(PathBuf::from)
+        .or_else(|_| {
+            std::env::var("BL2_ROOT")
+                .map(|r| PathBuf::from(r).join("WillowGame").join("CookedPCConsole"))
+        })
+        .unwrap_or_else(|_| {
+            PathBuf::from("/mnt/games/SteamLibrary/steamapps/common/Borderlands 2/WillowGame/CookedPCConsole")
+        });
+    assert!(
+        cooked_dir.is_dir(),
+        "CookedPCConsole dir not found: {}",
+        cooked_dir.display()
+    );
+
+    // 1. Audit cooked Catch-A-Ride bays & spawn platforms in Ice_P / Ice_Dynamic.
+    let stations = extract_catcharide_stations_from_cooked_dir(&cooked_dir, "Ice_P");
+    let total_platforms: usize = stations.iter().map(|s| s.platform_count()).sum();
+    println!(
+        "Ice_P Catch-A-Ride stations={} total_spawn_platforms={}",
+        stations.len(),
+        total_platforms
+    );
+    for s in &stations {
+        println!(
+            "  station id={} pos={:?} spawn_pad={:?} platforms={}",
+            s.station_id,
+            s.position,
+            s.spawn_pad,
+            s.platform_count()
+        );
+    }
+    assert!(
+        !stations.is_empty(),
+        "expected >= 1 cooked Catch-A-Ride station in Ice_P / Ice_Dynamic"
+    );
+
+    // 2. Audit PopDef_BanditTechnical_Mix & BanditTechnical references across Ice_Dynamic / Ice_P.
+    let mut popdef_mix_hits = 0usize;
+    let mut bandit_tech_name_hits = 0usize;
+    let mut vehicle_pop_hits = 0usize;
+    for pkg_name in ["Ice_Dynamic.upk", "Ice_P.upk"] {
+        let pkg_path = cooked_dir.join(pkg_name);
+        if !pkg_path.is_file() {
+            continue;
+        }
+        let pkg = Package::load(&pkg_path).expect("load Ice package");
+        let mut pkg_mix = 0usize;
+        let mut pkg_btech = 0usize;
+        let mut pkg_vpop = 0usize;
+        for name in &pkg.names {
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("popdef_bandittechnical_mix") {
+                pkg_mix += 1;
+            }
+            if lower.contains("bandittechnical") {
+                pkg_btech += 1;
+            }
+            if lower.contains("popdef_") && (lower.contains("technical") || lower.contains("vehicle") || lower.contains("runner")) {
+                pkg_vpop += 1;
+            }
+        }
+        println!(
+            "Package {pkg_name}: names={} PopDef_BanditTechnical_Mix={pkg_mix} BanditTechnical={pkg_btech} vehicle_popdefs={pkg_vpop}",
+            pkg.names.len()
+        );
+        popdef_mix_hits += pkg_mix;
+        bandit_tech_name_hits += pkg_btech;
+        vehicle_pop_hits += pkg_vpop;
+    }
+    println!(
+        "TOTAL Ice_P+Ice_Dynamic: PopDef_BanditTechnical_Mix={popdef_mix_hits} BanditTechnical={bandit_tech_name_hits} vehicle_popdefs={vehicle_pop_hits}"
+    );
+    assert!(
+        popdef_mix_hits > 0,
+        "expected PopDef_BanditTechnical_Mix in Ice_Dynamic.upk / Ice_P.upk"
+    );
 }
