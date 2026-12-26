@@ -658,6 +658,158 @@ pub fn format_rank_badge(rank: u8, bonus: u8, max_rank: u8) -> (String, bool) {
     (format!("{effective}/{max_display}"), active_bonus > 0)
 }
 
+/// Structured live effective-rank display for a skill cell, including crisp cyan/blue Class Mod
+/// boost tint (`#33FFFF`) when `invested_rank >= 1 && bonus > 0` (`#1368` base `>= 1` rule;
+/// `UNVERIFIED` host UI styling).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillRankBadgeDisplay {
+    pub text: String,
+    pub invested_rank: u8,
+    pub active_bonus: u8,
+    pub effective_rank: u8,
+    pub max_rank: u8,
+    pub is_boosted: bool,
+    /// Hex colour without leading `#` (`"33FFFF"` cyan/blue when boosted, `"E6F2FA"` default).
+    pub hex_color: &'static str,
+}
+
+/// Evaluates a skill cell's live effective-rank badge (`e.g. "8/5"` in crisp cyan/blue tint when
+/// boosted above invested rank via Class Mod, enforcing the `#1368` base `>= 1` rule and clamping
+/// effective rank to `MAX_BOOSTED_SKILL_RANK` = 11; `UNVERIFIED`).
+pub fn evaluate_rank_badge(rank: u8, bonus: u8, max_rank: u8) -> SkillRankBadgeDisplay {
+    let max_display = max_rank.max(1);
+    let active_bonus = if rank >= 1 { bonus } else { 0 };
+    let effective_rank = rank
+        .saturating_add(active_bonus)
+        .min(crate::skill_effects::MAX_BOOSTED_SKILL_RANK);
+    let is_boosted = rank >= 1 && effective_rank > rank;
+    let hex_color = if is_boosted {
+        SKILL_GRADE_BONUS_HEX
+    } else {
+        SKILL_GRADE_DEFAULT_HEX
+    };
+    SkillRankBadgeDisplay {
+        text: format!("{effective_rank}/{max_display}"),
+        invested_rank: rank,
+        active_bonus: effective_rank.saturating_sub(rank),
+        effective_rank,
+        max_rank: max_display,
+        is_boosted,
+        hex_color,
+    }
+}
+
+/// Formats a skill cell's live effective-rank badge as Scaleform Flash HTML, tinting Class Mod
+/// boosted ranks (e.g. `8/5`) in crisp cyan/blue (`#33FFFF`) only when `rank >= 1 && bonus > 0`
+/// (`UNVERIFIED` host UI polish).
+pub fn format_rank_badge_html(rank: u8, bonus: u8, max_rank: u8) -> String {
+    let badge = evaluate_rank_badge(rank, bonus, max_rank);
+    if badge.is_boosted {
+        format!("<font color='#{}'><b>{}</b></font>", badge.hex_color, badge.text)
+    } else {
+        format!("<font color='#{}'>{}</font>", badge.hex_color, badge.text)
+    }
+}
+
+/// Live Maya Phaselock cooldown/duration and active-augment preview summary computed directly from
+/// [`MayaSkillTreeState`] (`UNVERIFIED` host UI summary).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhaselockPreviewSummary {
+    pub label: &'static str,
+    pub base_duration_sec: f32,
+    pub effective_duration_sec: f32,
+    pub base_cooldown_sec: f32,
+    pub effective_cooldown_sec: f32,
+    pub thoughtlock_active: bool,
+    pub converge_active: bool,
+    pub helios_rank: u8,
+    pub ruin_active: bool,
+    pub sweet_release_rank: u8,
+    pub sub_sequence_rank: u8,
+    pub cloud_kill_active: bool,
+}
+
+/// Computes Maya's live Phaselock duration, cooldown, and active augment preview directly from
+/// `skills` (`UNVERIFIED` host UI summary).
+pub fn compute_phaselock_preview_summary(skills: &MayaSkillTreeState) -> PhaselockPreviewSummary {
+    let mods = LiveMayaSkillModifiers::from_skill_tree(skills);
+    let base_duration_sec = crate::loadout::PHASELOCK_DURATION_SECONDS;
+    let base_cooldown_sec = crate::loadout::PHASELOCK_COOLDOWN_SECONDS;
+    let effective_duration_sec = mods.phaselock_duration(base_duration_sec);
+    let effective_cooldown_sec = mods.phaselock_cooldown(base_cooldown_sec);
+    let thoughtlock_active = mods.thoughtlock_active();
+    PhaselockPreviewSummary {
+        label: if thoughtlock_active {
+            "Thoughtlock"
+        } else {
+            "Phaselock"
+        },
+        base_duration_sec,
+        effective_duration_sec,
+        base_cooldown_sec,
+        effective_cooldown_sec,
+        thoughtlock_active,
+        converge_active: mods.effective_rank(MayaSkillId::Converge) > 0,
+        helios_rank: mods.effective_rank(MayaSkillId::Helios),
+        ruin_active: mods.effective_rank(MayaSkillId::Ruin) > 0,
+        sweet_release_rank: mods.effective_rank(MayaSkillId::SweetRelease),
+        sub_sequence_rank: mods.effective_rank(MayaSkillId::SubSequence),
+        cloud_kill_active: mods.effective_rank(MayaSkillId::CloudKill) > 0,
+    }
+}
+
+/// Formats a concise Flash HTML preview of Maya's live Phaselock duration & cooldown (highlighting
+/// modified values in crisp cyan/green) plus active capstone/gamechanger tags (`UNVERIFIED`).
+pub fn format_phaselock_preview_html(skills: &MayaSkillTreeState) -> String {
+    let summary = compute_phaselock_preview_summary(skills);
+    let dur_color = if (summary.effective_duration_sec - summary.base_duration_sec).abs() > 0.05 {
+        SKILL_COLOR_CLASS_MOD
+    } else {
+        SKILL_COLOR_MAXED
+    };
+    let cd_color = if (summary.effective_cooldown_sec - summary.base_cooldown_sec).abs() > 0.05 {
+        SKILL_COLOR_CLASS_MOD
+    } else {
+        SKILL_COLOR_MAXED
+    };
+    let mut augments: Vec<&'static str> = Vec::new();
+    if summary.converge_active {
+        augments.push("Converge");
+    }
+    if summary.helios_rank > 0 {
+        augments.push("Helios");
+    }
+    if summary.ruin_active {
+        augments.push("Ruin");
+    }
+    if summary.sweet_release_rank > 0 {
+        augments.push("Sweet Release");
+    }
+    if summary.sub_sequence_rank > 0 {
+        augments.push("Sub-Sequence");
+    }
+    if summary.cloud_kill_active {
+        augments.push("Cloud Kill");
+    }
+    let dur_tenths = (summary.effective_duration_sec.clamp(0.0, 999.9) * 10.0 + 0.5) as u32;
+    let cd_tenths = (summary.effective_cooldown_sec.clamp(0.0, 999.9) * 10.0 + 0.5) as u32;
+    let mut line = format!(
+        "{}: <font color='{dur_color}'>{}.{}s</font> duration | <font color='{cd_color}'>{}.{}s</font> cooldown",
+        summary.label,
+        dur_tenths / 10,
+        dur_tenths % 10,
+        cd_tenths / 10,
+        cd_tenths % 10
+    );
+    if !augments.is_empty() {
+        line.push_str(&format!(
+            "\n<font color='{SKILL_COLOR_CLASS_MOD}'>Active: {}</font>",
+            augments.join(", ")
+        ));
+    }
+    line
+}
+
 /// Returns `true` when the player currently has at least one unspent skill point (`UNVERIFIED`).
 pub fn has_unspent_points(skills: &MayaSkillTreeState) -> bool {
     skills.available_points() > 0
@@ -1599,6 +1751,46 @@ pub fn skill_info_html_with_lock_preview(
             "\n\n<font color='{SKILL_COLOR_TIER_LOCK_HINT}'>{}</font>",
             escape_flash_html(&preview.message)
         ));
+    }
+    html
+}
+
+/// Builds Scaleform Flash HTML for `InformationBox.SetInfo` with boosted effective-rank highlight
+/// (`e.g. Rank: 8/5` in crisp cyan `#33FFFF` when `skill.rank >= 1 && bonus > 0`), tier-lock hint,
+/// and live Maya Phaselock cooldown/duration preview summary (`UNVERIFIED` host UI polish).
+pub fn skill_info_html_with_phaselock_preview(
+    skill: &SkillNodeDesc,
+    locked: bool,
+    bonus: u8,
+    strings: &SkillTreeStrings,
+    lock_preview: Option<&TierLockPreview>,
+    skills: &MayaSkillTreeState,
+) -> String {
+    let mut html = skill_info_html_with_lock_preview(skill, locked, bonus, strings, lock_preview);
+    let badge = evaluate_rank_badge(skill.rank, bonus, skill.max_rank);
+    if badge.is_boosted {
+        html.push_str(&format!(
+            "\n\nEffective Rank: {}",
+            format_rank_badge_html(skill.rank, bonus, skill.max_rank)
+        ));
+    }
+    let show_phaselock_preview = skill.is_action_skill
+        || matches!(
+            MayaSkillId::from_node_id_or_name(&skill.id, &skill.name),
+            Some(
+                MayaSkillId::Suspension
+                    | MayaSkillId::Quicken
+                    | MayaSkillId::Converge
+                    | MayaSkillId::Helios
+                    | MayaSkillId::Ruin
+                    | MayaSkillId::SubSequence
+                    | MayaSkillId::Thoughtlock
+                    | MayaSkillId::SweetRelease
+                    | MayaSkillId::CloudKill
+            )
+        );
+    if show_phaselock_preview {
+        html.push_str(&format!("\n\n{}", format_phaselock_preview_html(skills)));
     }
     html
 }
