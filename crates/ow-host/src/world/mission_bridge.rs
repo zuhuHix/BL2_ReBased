@@ -265,6 +265,24 @@ pub enum BehaviorDispatchEffect {
     },
 }
 
+/// Queue capacity and eviction telemetry for [`WorldMissionBridge`] (`UNVERIFIED` host telemetry).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MissionBridgeQueueStats {
+    pub pending_events: usize,
+    pub pending_effects: usize,
+    pub events_pushed_total: u64,
+    pub events_dropped_total: u64,
+    pub effects_pushed_total: u64,
+    pub effects_dropped_total: u64,
+}
+
+#[derive(Debug, Default)]
+struct EffectSink {
+    effects: VecDeque<BehaviorDispatchEffect>,
+    dropped: u64,
+}
+
 struct MissionEntry {
     key: String,
     export_path: String,
@@ -272,18 +290,21 @@ struct MissionEntry {
 }
 
 /// Attaches `ow-mission` (`MissionSystem` / `MissionScript`) and `ow-behavior` (`Provider`) onto a live
-/// `ow-host` [`World`] / [`LoadedLevelPackages`] with bounded queues and zero panics (`UNVERIFIED`).
+/// `ow-host` [`World`] / [`LoadedLevelPackages`] with bounded queues, explicit eviction drop counters, and
+/// zero panics (`UNVERIFIED`).
 pub struct WorldMissionBridge {
     missions: DetMap<String, MissionEntry>,
     completed_missions: DetSet<String>,
     active_mission_key: Option<String>,
     adopted_script: Option<(String, MissionScript)>,
     behavior_providers: DetMap<String, Provider>,
-    effect_sink: Rc<RefCell<Vec<BehaviorDispatchEffect>>>,
+    effect_sink: Rc<RefCell<EffectSink>>,
     pending_events: VecDeque<MissionBridgeEvent>,
     pending_effects: VecDeque<BehaviorDispatchEffect>,
     events_pushed_total: u64,
+    events_dropped_total: u64,
     effects_pushed_total: u64,
+    effects_dropped_total: u64,
 }
 
 impl std::fmt::Debug for WorldMissionBridge {
@@ -294,6 +315,8 @@ impl std::fmt::Debug for WorldMissionBridge {
             .field("behavior_providers", &self.behavior_providers.len())
             .field("pending_events", &self.pending_events.len())
             .field("pending_effects", &self.pending_effects.len())
+            .field("events_dropped_total", &self.events_dropped_total)
+            .field("effects_dropped_total", &self.effects_dropped_total)
             .finish_non_exhaustive()
     }
 }
@@ -353,11 +376,13 @@ impl WorldMissionBridge {
             active_mission_key: None,
             adopted_script: None,
             behavior_providers: DetMap::new(),
-            effect_sink: Rc::new(RefCell::new(Vec::new())),
+            effect_sink: Rc::new(RefCell::new(EffectSink::default())),
             pending_events: VecDeque::new(),
             pending_effects: VecDeque::new(),
             events_pushed_total: 0,
+            events_dropped_total: 0,
             effects_pushed_total: 0,
+            effects_dropped_total: 0,
         }
     }
 
@@ -759,7 +784,8 @@ impl WorldMissionBridge {
                 return Err(e.to_string());
             }
         }
-        let captured = self.drain_sink();
+        let (captured, sink_dropped) = self.drain_sink();
+        self.effects_dropped_total = self.effects_dropped_total.saturating_add(sink_dropped);
         for eff in captured {
             self.push_effect(eff);
         }
@@ -798,7 +824,8 @@ impl WorldMissionBridge {
             return Err(e.to_string());
         }
         // Drain any spawn-time effects into pending_effects.
-        let spawn_effects = self.drain_sink();
+        let (spawn_effects, sink_dropped) = self.drain_sink();
+        self.effects_dropped_total = self.effects_dropped_total.saturating_add(sink_dropped);
         for eff in spawn_effects {
             self.push_effect(eff);
         }
@@ -880,7 +907,8 @@ impl WorldMissionBridge {
             let _ = self.drain_sink();
             return Err(e.to_string());
         }
-        let produced = self.drain_sink();
+        let (produced, sink_dropped) = self.drain_sink();
+        self.effects_dropped_total = self.effects_dropped_total.saturating_add(sink_dropped);
         for eff in &produced {
             self.push_effect(eff.clone());
         }
@@ -961,9 +989,58 @@ impl WorldMissionBridge {
         self.events_pushed_total
     }
 
+    /// Monotonic count of [`MissionBridgeEvent`]s evicted because `pending_events` reached
+    /// [`MAX_BRIDGE_EVENTS`] (`UNVERIFIED` host drop counter).
+    pub fn events_dropped_total(&self) -> u64 {
+        self.events_dropped_total
+    }
+
     /// Monotonic count of [`BehaviorDispatchEffect`]s pushed onto this bridge (safe across ring-buffer wraps).
     pub fn effects_pushed_total(&self) -> u64 {
         self.effects_pushed_total
+    }
+
+    /// Monotonic count of [`BehaviorDispatchEffect`]s evicted because either `pending_effects` or the
+    /// per-dispatch behavior sink reached [`MAX_BEHAVIOR_EFFECTS`] (`UNVERIFIED` host drop counter).
+    pub fn effects_dropped_total(&self) -> u64 {
+        self.effects_dropped_total
+    }
+
+    /// Snapshot of current queue occupancy and monotonic push/drop totals (`UNVERIFIED` host telemetry).
+    pub fn queue_stats(&self) -> MissionBridgeQueueStats {
+        MissionBridgeQueueStats {
+            pending_events: self.pending_events.len(),
+            pending_effects: self.pending_effects.len(),
+            events_pushed_total: self.events_pushed_total,
+            events_dropped_total: self.events_dropped_total,
+            effects_pushed_total: self.effects_pushed_total,
+            effects_dropped_total: self.effects_dropped_total,
+        }
+    }
+
+    /// Clears buffered event/effect queues without discarding registered missions or drop counters
+    /// (`UNVERIFIED` host helper).
+    pub fn clear_pending_queues(&mut self) {
+        self.pending_events.clear();
+        self.pending_effects.clear();
+        let _ = self.drain_sink();
+    }
+
+    /// Resets all mission registrations, cached behavior providers, buffered queues, and telemetry counters
+    /// for a clean map reload or travel (`UNVERIFIED` host helper).
+    pub fn reset_runtime_state(&mut self) {
+        self.missions.clear();
+        self.completed_missions.clear();
+        self.active_mission_key = None;
+        self.adopted_script = None;
+        self.behavior_providers.clear();
+        let _ = self.drain_sink();
+        self.pending_events.clear();
+        self.pending_effects.clear();
+        self.events_pushed_total = 0;
+        self.events_dropped_total = 0;
+        self.effects_pushed_total = 0;
+        self.effects_dropped_total = 0;
     }
 
     fn find_mission_key(&self, needle: &str) -> Option<String> {
@@ -994,6 +1071,7 @@ impl WorldMissionBridge {
     fn push_event(&mut self, event: MissionBridgeEvent) {
         if self.pending_events.len() >= MAX_BRIDGE_EVENTS {
             self.pending_events.pop_front();
+            self.events_dropped_total = self.events_dropped_total.saturating_add(1);
         }
         self.pending_events.push_back(event);
         self.events_pushed_total = self.events_pushed_total.saturating_add(1);
@@ -1002,15 +1080,20 @@ impl WorldMissionBridge {
     fn push_effect(&mut self, effect: BehaviorDispatchEffect) {
         if self.pending_effects.len() >= MAX_BEHAVIOR_EFFECTS {
             self.pending_effects.pop_front();
+            self.effects_dropped_total = self.effects_dropped_total.saturating_add(1);
         }
         self.pending_effects.push_back(effect);
         self.effects_pushed_total = self.effects_pushed_total.saturating_add(1);
     }
 
-    fn drain_sink(&self) -> Vec<BehaviorDispatchEffect> {
+    fn drain_sink(&self) -> (Vec<BehaviorDispatchEffect>, u64) {
         match self.effect_sink.try_borrow_mut() {
-            Ok(mut guard) => std::mem::take(&mut *guard),
-            Err(_) => Vec::new(),
+            Ok(mut guard) => {
+                let effects = guard.effects.drain(..).collect();
+                let dropped = std::mem::take(&mut guard.dropped);
+                (effects, dropped)
+            }
+            Err(_) => (Vec::new(), 0),
         }
     }
 
@@ -1116,11 +1199,13 @@ fn snapshot_of(entry: &MissionEntry) -> ActiveMissionSnapshot {
     }
 }
 
-fn push_sink_bounded(sink: &Rc<RefCell<Vec<BehaviorDispatchEffect>>>, effect: BehaviorDispatchEffect) {
-    if let Ok(mut guard) = sink.try_borrow_mut()
-        && guard.len() < MAX_BEHAVIOR_EFFECTS
-    {
-        guard.push(effect);
+fn push_sink_bounded(sink: &Rc<RefCell<EffectSink>>, effect: BehaviorDispatchEffect) {
+    if let Ok(mut guard) = sink.try_borrow_mut() {
+        if guard.effects.len() >= MAX_BEHAVIOR_EFFECTS {
+            guard.effects.pop_front();
+            guard.dropped = guard.dropped.saturating_add(1);
+        }
+        guard.effects.push_back(effect);
     }
 }
 
@@ -1185,7 +1270,7 @@ fn read_obj_path(vm: &Vm, o: ObjRef, names: &[&str]) -> Option<String> {
 fn bind_interactive_effect_handlers(
     provider: &mut Provider,
     actor_key: &str,
-    sink: Rc<RefCell<Vec<BehaviorDispatchEffect>>>,
+    sink: Rc<RefCell<EffectSink>>,
 ) {
     // 1. Instance data switch (e.g. `WillowGame.Behavior_ChangeInstanceDataSwitch`)
     for cls in [

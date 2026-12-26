@@ -589,6 +589,12 @@ pub enum MatineeSkipReason {
     OpForPathBuilding,
     /// `SeqAct_Interp.PlayRate < 0.0`.
     NegativePlayRate,
+    /// `SeqAct_Interp.PlayRate` (or `Position`/`ForceStartPosition`) was non-finite (`NaN`/`Inf`; `UNVERIFIED`).
+    NonFinitePlayRate,
+    /// `PlayRate * DeltaTime * Slomo` overflowed or became non-finite on a frame hitch (`UNVERIFIED`).
+    NonFiniteStepDelta,
+    /// `InterpData.InterpLength` was negative or non-finite (`UNVERIFIED`).
+    InvalidInterpLength,
     /// Linked `SeqVar_*` class is unread/unsupported.
     UnreadVariableClass,
     /// `InterpTrackMove` carries non-empty `SubTracks` (evaluated via legacy `PosTrack`/`EulerTrack`).
@@ -807,6 +813,12 @@ pub struct MatineeRuntime {
     /// Bounded `(actor_path, visible)` visibility overrides emitted whenever `InterpTrackVisibility`
     /// writes `Actor.bHidden` (`true` = visible, `false` = hidden; `UNVERIFIED` in game).
     last_visibility_overrides: Vec<(String, bool)>,
+    /// Number of visibility overrides evicted because `last_visibility_overrides` reached
+    /// [`MAX_MATINEE_VISIBILITY_OVERRIDES`] (`UNVERIFIED` host diagnostic).
+    visibility_overrides_dropped: u64,
+    /// Number of overlapping visibility overrides for the same actor coalesced onto their latest state
+    /// (`UNVERIFIED` host diagnostic).
+    visibility_overrides_coalesced: u64,
     /// When true (live-play `ParityMode::Off` only), unsupported track classes, `bIsSkipped` /
     /// `bInterpForPathBuilding`, `SubTracks` / `IMR_LookAtGroup`, and unrelated graph incompleteness degrade
     /// gracefully into structured `skipped_diagnostics` counters instead of halting Tick 1 (UNVERIFIED).
@@ -869,6 +881,8 @@ impl MatineeRuntime {
             initialized_load_ops: false,
             last_presentation: MatineePresentationFrame::default(),
             last_visibility_overrides: Vec::new(),
+            visibility_overrides_dropped: 0,
+            visibility_overrides_coalesced: 0,
             live_play_diagnostics: false,
             activations: 0,
             skipped_diagnostics: DetMap::new(),
@@ -911,6 +925,36 @@ impl MatineeRuntime {
     /// (`true` = visible, `false` = hidden; `UNVERIFIED`).
     pub fn drain_visibility_overrides(&mut self) -> Vec<(String, bool)> {
         std::mem::take(&mut self.last_visibility_overrides)
+    }
+
+    /// Total number of visibility overrides evicted because [`MAX_MATINEE_VISIBILITY_OVERRIDES`] was full
+    /// (`UNVERIFIED` host diagnostic).
+    pub fn visibility_overrides_dropped(&self) -> u64 {
+        self.visibility_overrides_dropped
+    }
+
+    /// Total number of overlapping same-actor visibility overrides coalesced onto their latest visibility
+    /// state across consecutive ticks or multi-key frame hitches (`UNVERIFIED` host diagnostic).
+    pub fn visibility_overrides_coalesced(&self) -> u64 {
+        self.visibility_overrides_coalesced
+    }
+
+    /// Resets all dynamic playback state (active ops, positions, bound track instances, pending inputs,
+    /// presentation frame, visibility override queue, and drop/coalesce counters) for a clean map reload
+    /// or travel while preserving static op registrations and mode flags (`UNVERIFIED` host helper).
+    pub fn reset_runtime_state(&mut self) {
+        self.initialized_load_ops = false;
+        self.last_presentation = MatineePresentationFrame::default();
+        self.last_visibility_overrides.clear();
+        self.visibility_overrides_dropped = 0;
+        self.visibility_overrides_coalesced = 0;
+        self.activations = 0;
+        for state in self.ops.values_mut() {
+            let op = state.op;
+            let start = state.start.clone();
+            let load_input_idx = state.load_input_idx;
+            *state = OpRuntime::new(op, start, load_input_idx);
+        }
     }
 
     /// Drains all `fired_outputs` (`Completed`, `Reversed`, and `InterpTrackEvent` keys) across all registered ops
@@ -1112,12 +1156,17 @@ impl MatineeRuntime {
             return Ok(());
         }
         let mark = WriteMark::now(vm);
+        let mut vis_sink = VisibilityOverrideSink {
+            overrides: &mut self.last_visibility_overrides,
+            dropped: &mut self.visibility_overrides_dropped,
+            coalesced: &mut self.visibility_overrides_coalesced,
+        };
         let result = activate_inactive(
             vm,
             entry,
             input,
             &mut self.last_presentation,
-            &mut self.last_visibility_overrides,
+            &mut vis_sink,
             live_off.then_some(LiveSkipSink {
                 strings: &mut self.skipped_diagnostics,
                 reasons: &mut self.skip_reason_counts,
@@ -1207,12 +1256,17 @@ impl MatineeRuntime {
             if !state.active {
                 continue;
             }
+            let mut vis_sink = VisibilityOverrideSink {
+                overrides: &mut self.last_visibility_overrides,
+                dropped: &mut self.visibility_overrides_dropped,
+                coalesced: &mut self.visibility_overrides_coalesced,
+            };
             update_op(
                 vm,
                 state,
                 dt,
                 &mut self.last_presentation,
-                &mut self.last_visibility_overrides,
+                &mut vis_sink,
                 live_off.then_some(LiveSkipSink {
                     strings: &mut self.skipped_diagnostics,
                     reasons: &mut self.skip_reason_counts,
@@ -1271,16 +1325,60 @@ fn read_op_snapshot(
         }
         return Err(NotYet::not_read("SeqAct_Interp with bInterpForPathBuilding set", KISMET_RECORD).into());
     }
-    let position = opt_scalar_float(space, op, "Position", fallback_position).map_err(&bad)?;
-    let play_rate = opt_scalar_float(space, op, "PlayRate", 1.0).map_err(&bad)?;
-    if play_rate < 0.0 {
+    let position = match opt_scalar_float(space, op, "Position", fallback_position) {
+        Ok(v) => v,
+        Err(e) => {
+            if let Some(sink) = skipped.as_mut() {
+                sink.record(
+                    MatineeSkipReason::NonFinitePlayRate,
+                    format!("SeqAct_Interp.InvalidPosition:{e}"),
+                    1,
+                );
+                return Ok(None);
+            }
+            return Err(bad(e).into());
+        }
+    };
+    let play_rate = match opt_scalar_float(space, op, "PlayRate", 1.0) {
+        Ok(v) => v,
+        Err(e) => {
+            if let Some(sink) = skipped.as_mut() {
+                sink.record(
+                    MatineeSkipReason::NonFinitePlayRate,
+                    format!("SeqAct_Interp.NonFinitePlayRate:{e}"),
+                    1,
+                );
+                return Ok(None);
+            }
+            return Err(bad(e).into());
+        }
+    };
+    if !play_rate.is_finite() || play_rate < 0.0 {
         if let Some(sink) = skipped.as_mut() {
-            sink.record(MatineeSkipReason::NegativePlayRate, "SeqAct_Interp.NegativePlayRate".to_string(), 1);
+            let reason = if play_rate.is_finite() {
+                MatineeSkipReason::NegativePlayRate
+            } else {
+                MatineeSkipReason::NonFinitePlayRate
+            };
+            sink.record(reason, "SeqAct_Interp.NegativePlayRate".to_string(), 1);
             return Ok(None);
         }
         return Err(NotYet::not_read("SeqAct_Interp with negative PlayRate", KISMET_RECORD).into());
     }
-    let force_start_position = opt_scalar_float(space, op, "ForceStartPosition", 0.0).map_err(&bad)?;
+    let force_start_position = match opt_scalar_float(space, op, "ForceStartPosition", 0.0) {
+        Ok(v) => v,
+        Err(e) => {
+            if let Some(sink) = skipped.as_mut() {
+                sink.record(
+                    MatineeSkipReason::NonFinitePlayRate,
+                    format!("SeqAct_Interp.InvalidForceStartPosition:{e}"),
+                    1,
+                );
+                return Ok(None);
+            }
+            return Err(bad(e).into());
+        }
+    };
     Ok(Some(OpSnapshot {
         position,
         play_rate,
@@ -1416,11 +1514,33 @@ fn build_group_instances(
         return Ok((None, 0.0, Vec::new(), Vec::new()));
     };
 
-    let length = opt_scalar_float(&vm.space, data_ref, "InterpLength", 0.0)
-        .map_err(|e| NotYet::not_read(format!("InterpData.InterpLength: {e}"), KISMET_RECORD))?;
-    if length < 0.0 {
-        return Err(NotYet::not_read("InterpData with negative InterpLength", KISMET_RECORD).into());
-    }
+    let length = match opt_scalar_float(&vm.space, data_ref, "InterpLength", 0.0) {
+        Ok(v) if v.is_finite() && v >= 0.0 => v,
+        Ok(_) => {
+            if let Some(sink) = skipped.as_mut() {
+                sink.record(
+                    MatineeSkipReason::InvalidInterpLength,
+                    "InterpData.NegativeInterpLength".to_string(),
+                    1,
+                );
+                0.0
+            } else {
+                return Err(NotYet::not_read("InterpData with negative InterpLength", KISMET_RECORD).into());
+            }
+        }
+        Err(e) => {
+            if let Some(sink) = skipped.as_mut() {
+                sink.record(
+                    MatineeSkipReason::InvalidInterpLength,
+                    format!("InterpData.InterpLength:{e}"),
+                    1,
+                );
+                0.0
+            } else {
+                return Err(NotYet::not_read(format!("InterpData.InterpLength: {e}"), KISMET_RECORD).into());
+            }
+        }
+    };
 
     let group_refs: Vec<ObjRef> = match scalar_prop_opt(&vm.space, data_ref, "InterpGroups")
         .map_err(|e| NotYet::not_read(format!("InterpData.InterpGroups: {e}"), KISMET_RECORD))?
@@ -2263,12 +2383,39 @@ fn write_vector_prop_by_id(space: &mut ObjectSpace, target: ObjRef, prop: PropId
     Ok(())
 }
 
+/// Bounded sink for `InterpTrackVisibility` actor visibility overrides (`UNVERIFIED` host guard).
+///
+/// Coalesces overlapping overrides for the same actor onto their latest state (preserving tail causal order
+/// relative to other actors) and counts both coalesced overrides and oldest-entry evictions when the
+/// [`MAX_MATINEE_VISIBILITY_OVERRIDES`] cap is reached.
+struct VisibilityOverrideSink<'a> {
+    overrides: &'a mut Vec<(String, bool)>,
+    dropped: &'a mut u64,
+    coalesced: &'a mut u64,
+}
+
+impl VisibilityOverrideSink<'_> {
+    fn push(&mut self, actor_path: String, visible: bool) {
+        if actor_path.is_empty() {
+            return;
+        }
+        if let Some(pos) = self.overrides.iter().position(|(p, _)| p == &actor_path) {
+            self.overrides.remove(pos);
+            *self.coalesced = self.coalesced.saturating_add(1);
+        } else if self.overrides.len() >= MAX_MATINEE_VISIBILITY_OVERRIDES {
+            self.overrides.remove(0);
+            *self.dropped = self.dropped.saturating_add(1);
+        }
+        self.overrides.push((actor_path, visible));
+    }
+}
+
 fn activate_inactive(
     vm: &mut Vm,
     state: &mut OpRuntime,
     input: Input,
     presentation: &mut MatineePresentationFrame,
-    visibility_overrides: &mut Vec<(String, bool)>,
+    visibility_overrides: &mut VisibilityOverrideSink<'_>,
     mut skipped: Option<LiveSkipSink<'_>>,
 ) -> Result<bool, VmError> {
     let Some(snap) = read_op_snapshot(&vm.space, state.op, state.position, skipped.as_mut().map(LiveSkipSink::reborrow))? else {
@@ -2359,7 +2506,7 @@ fn run_play_action(
     vm: &mut Vm,
     state: &mut OpRuntime,
     presentation: &mut MatineePresentationFrame,
-    visibility_overrides: &mut Vec<(String, bool)>,
+    visibility_overrides: &mut VisibilityOverrideSink<'_>,
     mut skipped: Option<LiveSkipSink<'_>>,
 ) -> Result<(), VmError> {
     if state.force_start_pos && !state.playing {
@@ -2417,7 +2564,7 @@ fn update_op(
     state: &mut OpRuntime,
     dt: f32,
     presentation: &mut MatineePresentationFrame,
-    visibility_overrides: &mut Vec<(String, bool)>,
+    visibility_overrides: &mut VisibilityOverrideSink<'_>,
     mut skipped: Option<LiveSkipSink<'_>>,
 ) -> Result<(), VmError> {
     if state.skip_next_update {
@@ -2472,58 +2619,226 @@ fn active_slomo_scale(state: &OpRuntime) -> f32 {
 }
 
 /// `SeqAct_Interp::StepInterp` (`NATIVE_KISMET_MATINEE.md`, lines 99-110).
+///
+/// Includes `UNVERIFIED` host edge-case guards for zero-length tracks (`InterpLength <= 0.0`), non-finite
+/// `dt` / `play_rate` / overflowed step deltas, and precision-safe `f64` reverse/forward looping wrap so
+/// frame hitches never panic, emit `NaN`, or double-fire boundary keys.
 fn step_interp(
     vm: &mut Vm,
     state: &mut OpRuntime,
     dt: f32,
     presentation: &mut MatineePresentationFrame,
-    visibility_overrides: &mut Vec<(String, bool)>,
+    visibility_overrides: &mut VisibilityOverrideSink<'_>,
     mut skipped: Option<LiveSkipSink<'_>>,
 ) -> Result<(), VmError> {
     if !state.playing || state.paused || state.interp_data.is_none() {
         return Ok(());
     }
-    let length = state.interp_length;
+    if !(dt.is_finite() && dt >= 0.0) {
+        return Err(VmError::Script {
+            function: "SeqAct_Interp::StepInterp".into(),
+            message: format!("DeltaTime must be finite and non-negative, got {dt}"),
+        });
+    }
+    if !(state.play_rate.is_finite() && state.play_rate >= 0.0) {
+        if let Some(sink) = skipped.as_mut() {
+            sink.record(
+                MatineeSkipReason::NonFinitePlayRate,
+                "SeqAct_Interp.StepInterp.InvalidPlayRate".to_string(),
+                1,
+            );
+            state.playing = false;
+            state.paused = false;
+            return Ok(());
+        }
+        return Err(VmError::Script {
+            function: "SeqAct_Interp::StepInterp".into(),
+            message: format!("PlayRate must be finite and non-negative, got {}", state.play_rate),
+        });
+    }
+    let length = if state.interp_length.is_finite() && state.interp_length > 0.0 {
+        state.interp_length
+    } else {
+        0.0
+    };
+    let safe_pos = if state.position.is_finite() {
+        state.position.clamp(0.0, length)
+    } else {
+        0.0
+    };
+    state.position = safe_pos;
+
     let slomo_scale = active_slomo_scale(state);
-    let delta = state.play_rate * dt * slomo_scale;
-    if !delta.is_finite() {
+    let delta_f64 = f64::from(state.play_rate) * f64::from(dt) * f64::from(slomo_scale);
+    if !(delta_f64.is_finite() && delta_f64 >= 0.0 && delta_f64 <= f64::from(f32::MAX)) {
+        if let Some(sink) = skipped.as_mut() {
+            sink.record(
+                MatineeSkipReason::NonFiniteStepDelta,
+                "SeqAct_Interp.StepInterp.NonFiniteDelta".to_string(),
+                1,
+            );
+            return Ok(());
+        }
         return Err(VmError::Script {
             function: "SeqAct_Interp::StepInterp".into(),
             message: "PlayRate * DeltaTime is not finite".into(),
         });
     }
+
+    // Zero-length track guard (`UNVERIFIED`): evaluate once at `0.0` without spurious wrap/jump double-fires
+    // or `rem_euclid(0.0)` NaNs, and complete cleanly when non-looping.
+    if length <= 0.0 {
+        update_interp(
+            vm,
+            state,
+            0.0,
+            false,
+            false,
+            presentation,
+            visibility_overrides,
+            skipped.as_mut().map(LiveSkipSink::reborrow),
+        )?;
+        if !state.looping {
+            state.playing = false;
+            state.paused = false;
+        }
+        return Ok(());
+    }
+
+    let length_f64 = f64::from(length);
     if !state.reverse {
-        let new_pos = state.position + delta;
-        if new_pos <= length {
-            update_interp(vm, state, new_pos, false, false, presentation, visibility_overrides, skipped.as_mut().map(LiveSkipSink::reborrow))?;
+        let new_pos_f64 = f64::from(safe_pos) + delta_f64;
+        if new_pos_f64 <= length_f64 {
+            let new_pos = (new_pos_f64 as f32).clamp(0.0, length);
+            update_interp(
+                vm,
+                state,
+                new_pos,
+                false,
+                false,
+                presentation,
+                visibility_overrides,
+                skipped.as_mut().map(LiveSkipSink::reborrow),
+            )?;
         } else if !state.looping {
-            update_interp(vm, state, length, false, false, presentation, visibility_overrides, skipped.as_mut().map(LiveSkipSink::reborrow))?;
+            update_interp(
+                vm,
+                state,
+                length,
+                false,
+                false,
+                presentation,
+                visibility_overrides,
+                skipped.as_mut().map(LiveSkipSink::reborrow),
+            )?;
             state.playing = false;
             state.paused = false;
         } else {
-            update_interp(vm, state, length, false, false, presentation, visibility_overrides, skipped.as_mut().map(LiveSkipSink::reborrow))?;
-            update_interp(vm, state, 0.0, true, false, presentation, visibility_overrides, skipped.as_mut().map(LiveSkipSink::reborrow))?;
-            if length > 0.0 {
-                let rem = new_pos.rem_euclid(length);
-                let wrapped = if rem.is_finite() { rem.clamp(0.0, length) } else { 0.0 };
-                update_interp(vm, state, wrapped, false, false, presentation, visibility_overrides, skipped.as_mut().map(LiveSkipSink::reborrow))?;
+            update_interp(
+                vm,
+                state,
+                length,
+                false,
+                false,
+                presentation,
+                visibility_overrides,
+                skipped.as_mut().map(LiveSkipSink::reborrow),
+            )?;
+            update_interp(
+                vm,
+                state,
+                0.0,
+                true,
+                false,
+                presentation,
+                visibility_overrides,
+                skipped.as_mut().map(LiveSkipSink::reborrow),
+            )?;
+            let rem_f64 = new_pos_f64.rem_euclid(length_f64);
+            let wrapped = if rem_f64.is_finite() {
+                let w = (rem_f64 as f32).clamp(0.0, length);
+                if w >= length { 0.0 } else { w }
+            } else {
+                0.0
+            };
+            if wrapped > 0.0 {
+                update_interp(
+                    vm,
+                    state,
+                    wrapped,
+                    false,
+                    false,
+                    presentation,
+                    visibility_overrides,
+                    skipped.as_mut().map(LiveSkipSink::reborrow),
+                )?;
             }
         }
     } else {
-        let new_pos = state.position - delta;
-        if new_pos >= 0.0 {
-            update_interp(vm, state, new_pos, false, false, presentation, visibility_overrides, skipped.as_mut().map(LiveSkipSink::reborrow))?;
+        let new_pos_f64 = f64::from(safe_pos) - delta_f64;
+        if new_pos_f64 >= 0.0 {
+            let new_pos = (new_pos_f64 as f32).clamp(0.0, length);
+            update_interp(
+                vm,
+                state,
+                new_pos,
+                false,
+                false,
+                presentation,
+                visibility_overrides,
+                skipped.as_mut().map(LiveSkipSink::reborrow),
+            )?;
         } else if !state.looping {
-            update_interp(vm, state, 0.0, false, false, presentation, visibility_overrides, skipped.as_mut().map(LiveSkipSink::reborrow))?;
+            update_interp(
+                vm,
+                state,
+                0.0,
+                false,
+                false,
+                presentation,
+                visibility_overrides,
+                skipped.as_mut().map(LiveSkipSink::reborrow),
+            )?;
             state.playing = false;
             state.paused = false;
         } else {
-            update_interp(vm, state, 0.0, false, false, presentation, visibility_overrides, skipped.as_mut().map(LiveSkipSink::reborrow))?;
-            update_interp(vm, state, length, true, false, presentation, visibility_overrides, skipped.as_mut().map(LiveSkipSink::reborrow))?;
-            if length > 0.0 {
-                let rem = new_pos.rem_euclid(length);
-                let wrapped = if rem.is_finite() { rem.clamp(0.0, length) } else { 0.0 };
-                update_interp(vm, state, wrapped, false, false, presentation, visibility_overrides, skipped.as_mut().map(LiveSkipSink::reborrow))?;
+            update_interp(
+                vm,
+                state,
+                0.0,
+                false,
+                false,
+                presentation,
+                visibility_overrides,
+                skipped.as_mut().map(LiveSkipSink::reborrow),
+            )?;
+            update_interp(
+                vm,
+                state,
+                length,
+                true,
+                false,
+                presentation,
+                visibility_overrides,
+                skipped.as_mut().map(LiveSkipSink::reborrow),
+            )?;
+            let rem_f64 = new_pos_f64.rem_euclid(length_f64);
+            let wrapped = if rem_f64.is_finite() {
+                (rem_f64 as f32).clamp(0.0, length)
+            } else {
+                length
+            };
+            if wrapped < length {
+                update_interp(
+                    vm,
+                    state,
+                    wrapped,
+                    false,
+                    false,
+                    presentation,
+                    visibility_overrides,
+                    skipped.as_mut().map(LiveSkipSink::reborrow),
+                )?;
             }
         }
     }
@@ -2539,11 +2854,19 @@ fn update_interp(
     jump: bool,
     last_frame_only: bool,
     presentation: &mut MatineePresentationFrame,
-    visibility_overrides: &mut Vec<(String, bool)>,
+    visibility_overrides: &mut VisibilityOverrideSink<'_>,
     mut skipped: Option<LiveSkipSink<'_>>,
 ) -> Result<(), VmError> {
-    let length = state.interp_length;
-    let clamped = new_pos.clamp(0.0, length);
+    let length = if state.interp_length.is_finite() && state.interp_length > 0.0 {
+        state.interp_length
+    } else {
+        0.0
+    };
+    let clamped = if new_pos.is_finite() {
+        new_pos.clamp(0.0, length)
+    } else {
+        0.0
+    };
 
     // Drop group instances whose actor has been destroyed (NATIVE_KISMET_MATINEE.md, line 113).
     state.groups.retain(|g| match g.actor {
@@ -2676,12 +2999,7 @@ fn update_interp(
                             write_opt_scalar(&mut vm.space, actor, "bNetDirty", Value::Bool(true), PropKind::Bool)?;
                         }
                         let actor_path = actor_full_path_for_visibility(vm, actor);
-                        if !actor_path.is_empty() {
-                            if visibility_overrides.len() >= MAX_MATINEE_VISIBILITY_OVERRIDES {
-                                visibility_overrides.remove(0);
-                            }
-                            visibility_overrides.push((actor_path, !new_hidden));
-                        }
+                        visibility_overrides.push(actor_path, !new_hidden);
                     }
                 }
                 TrackInst::Toggle(tog_inst) => {
@@ -3079,7 +3397,19 @@ fn deactivated(vm: &mut Vm, state: &mut OpRuntime) -> Result<(), VmError> {
         }
     }
     if state.interp_data.is_some() {
-        if state.position >= DEACTIVATE_EPSILON {
+        let zero_or_tiny = !state.interp_length.is_finite() || state.interp_length <= DEACTIVATE_EPSILON;
+        if zero_or_tiny {
+            // Zero-length or sub-epsilon Matinee guard (`UNVERIFIED`): forward playback fires `Completed`
+            // rather than falling through to `Reversed` just because `position == 0.0 < DEACTIVATE_EPSILON`.
+            if !state.reverse {
+                let suppressed = state.last_frame_event_fired && !state.fire_complete_on_last_frame;
+                if !suppressed && !is_output_disabled(&vm.space, state.op, 0) {
+                    state.fired_outputs.push("Completed".to_string());
+                }
+            } else if !is_output_disabled(&vm.space, state.op, 1) {
+                state.fired_outputs.push("Reversed".to_string());
+            }
+        } else if state.position >= DEACTIVATE_EPSILON {
             if state.position > state.interp_length - DEACTIVATE_EPSILON {
                 let suppressed = state.last_frame_event_fired && !state.fire_complete_on_last_frame;
                 if !suppressed && !is_output_disabled(&vm.space, state.op, 0) {
