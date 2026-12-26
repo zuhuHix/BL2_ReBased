@@ -193,7 +193,7 @@ impl Skeleton {
         let mut locals = Vec::with_capacity(self.bone_count());
         for (bone, track) in clip.tracks.iter().enumerate() {
             let local = match track {
-                None => self.bind[bone],
+                None => self.bind.get(bone).copied().ok_or(AnimError::BoneOrder { bone })?,
                 Some(keys) => {
                     let (Some(a), Some(b)) = (keys.get(k0), keys.get(k1)) else {
                         return Err(AnimError::BadClip);
@@ -215,10 +215,10 @@ impl Skeleton {
     }
 }
 
-/// The two keys around frame position `f` and the weight of the second, for `n` keys. `None` only for a
-/// non-finite `f`.
+/// The two keys around frame position `f` and the weight of the second, for `n` keys. `None` for
+/// `n == 0` or a non-finite `f`.
 pub fn keys_at(f: f64, n: usize, wrap: Wrap) -> Option<(usize, usize, f64)> {
-    if !f.is_finite() {
+    if n == 0 || !f.is_finite() {
         return None;
     }
     // usize to f64 is exact below 2^53, far above any frame count a file can hold here.

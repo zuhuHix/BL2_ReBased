@@ -355,9 +355,11 @@ impl DynamicLight {
         })
     }
 
-    /// Selection priority score (`brightness * radius`, matching `prepare_level.py`).
+    /// Selection priority score (`brightness * radius`, matching `prepare_level.py`; `0.0` on
+    /// non-finite or non-positive values).
     pub fn score(&self) -> f64 {
-        f64::from(self.brightness) * f64::from(self.radius)
+        let s = f64::from(self.brightness) * f64::from(self.radius);
+        if s.is_finite() && s > 0.0 { s } else { 0.0 }
     }
 }
 
@@ -689,8 +691,14 @@ impl TransientLightPool {
 /// **UNVERIFIED** host selection policy).
 pub(crate) fn camera_light_importance(light: &DynamicLight, camera_pos: [f32; 3]) -> f64 {
     let base = light.score();
+    if !base.is_finite() || base <= 0.0 {
+        return 0.0;
+    }
     if !camera_pos.iter().all(|c| c.is_finite()) {
         return base;
+    }
+    if !light.position.iter().all(|c| c.is_finite()) {
+        return 0.0;
     }
     let dx = f64::from(light.position[0]) - f64::from(camera_pos[0]);
     let dy = f64::from(light.position[1]) - f64::from(camera_pos[1]);

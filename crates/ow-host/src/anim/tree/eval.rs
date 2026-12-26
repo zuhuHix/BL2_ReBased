@@ -1632,7 +1632,7 @@ pub fn apply_skel_control_look_at(
         // Compose ancestor chain so parent-space and bone model-space bases reflect any earlier
         // parent look-at controls (`Neck` -> `Head` -> `lEye`/`rEye`, `Bone_Body` -> `Bone_Lens`).
         let mut ancestors = Vec::new();
-        let mut cur = skeleton.parents[bone_idx];
+        let mut cur = skeleton.parents.get(bone_idx).copied().flatten();
         let mut valid_chain = true;
         while let Some(p) = cur {
             if p >= n || ancestors.len() >= n {
@@ -1640,7 +1640,7 @@ pub fn apply_skel_control_look_at(
                 break;
             }
             ancestors.push(p);
-            cur = skeleton.parents[p];
+            cur = skeleton.parents.get(p).copied().flatten();
         }
         if !valid_chain {
             continue;
@@ -1648,7 +1648,11 @@ pub fn apply_skel_control_look_at(
         ancestors.reverse();
         let mut parent_model = Affine::IDENTITY;
         for a in ancestors {
-            let Some(local_aff) = affine(locals[a].rotation, locals[a].translation) else {
+            let Some(anc_local) = locals.get(a) else {
+                valid_chain = false;
+                break;
+            };
+            let Some(local_aff) = affine(anc_local.rotation, anc_local.translation) else {
                 valid_chain = false;
                 break;
             };
@@ -1657,7 +1661,10 @@ pub fn apply_skel_control_look_at(
         if !valid_chain {
             continue;
         }
-        let Some(bone_local_aff) = affine(locals[bone_idx].rotation, locals[bone_idx].translation)
+        let Some(bone_local) = locals.get(bone_idx) else {
+            continue;
+        };
+        let Some(bone_local_aff) = affine(bone_local.rotation, bone_local.translation)
         else {
             continue;
         };
@@ -1877,16 +1884,19 @@ pub fn apply_skel_control_look_at(
         else {
             continue;
         };
-        let Some(q_target_local) = normalize(mul(q_delta_parent, locals[bone_idx].rotation)) else {
+        let Some(bone_local_mut) = locals.get_mut(bone_idx) else {
+            continue;
+        };
+        let Some(q_target_local) = normalize(mul(q_delta_parent, bone_local_mut.rotation)) else {
             continue;
         };
         let Some(q_blended) =
-            slerp_shortest_eval(locals[bone_idx].rotation, q_target_local, effective_weight)
+            slerp_shortest_eval(bone_local_mut.rotation, q_target_local, effective_weight)
         else {
             continue;
         };
         if q_blended.iter().all(|v| v.is_finite()) {
-            locals[bone_idx].rotation = q_blended;
+            bone_local_mut.rotation = q_blended;
             applied += 1;
         }
     }
@@ -1979,7 +1989,8 @@ pub fn apply_additive_flinch_overlay(
             cur = skeleton.parents.get(p).copied().flatten();
         }
         for &a in ancestors.iter().rev() {
-            if let Some(lq) = normalize(locals[a].rotation)
+            if let Some(anc_local) = locals.get(a)
+                && let Some(lq) = normalize(anc_local.rotation)
                 && let Some(mq) = normalize(mul(parent_q, lq))
             {
                 parent_q = mq;
@@ -1987,6 +1998,9 @@ pub fn apply_additive_flinch_overlay(
         }
         let inv_parent_q = [ -parent_q[0], -parent_q[1], -parent_q[2], parent_q[3] ];
 
+        let Some(bone_local) = locals.get_mut(bone_idx) else {
+            continue;
+        };
         let mut changed = false;
         if rot_valid
             && let Some(norm_delta) = normalize(delta.rotation_delta)
@@ -1994,10 +2008,10 @@ pub fn apply_additive_flinch_overlay(
             && (1.0 - weighted_mesh_q[3].abs()) > 1e-12
         {
             let q_step_parent = mul(inv_parent_q, mul(weighted_mesh_q, parent_q));
-            if let Some(next_local) = normalize(mul(q_step_parent, locals[bone_idx].rotation))
+            if let Some(next_local) = normalize(mul(q_step_parent, bone_local.rotation))
                 && next_local.iter().all(|c| c.is_finite())
             {
-                locals[bone_idx].rotation = next_local;
+                bone_local.rotation = next_local;
                 changed = true;
             }
         }
@@ -2014,10 +2028,15 @@ pub fn apply_additive_flinch_overlay(
             if mag_sq.is_finite() && mag_sq > 1e-12 {
                 let local_offset = quat_rotate(inv_parent_q, scaled_mesh);
                 if local_offset.iter().all(|c| c.is_finite()) {
-                    for k in 0..3 {
-                        locals[bone_idx].translation[k] += local_offset[k];
+                    let next_trans = [
+                        bone_local.translation[0] + local_offset[0],
+                        bone_local.translation[1] + local_offset[1],
+                        bone_local.translation[2] + local_offset[2],
+                    ];
+                    if next_trans.iter().all(|c| c.is_finite()) {
+                        bone_local.translation = next_trans;
+                        changed = true;
                     }
-                    changed = true;
                 }
             }
         }
