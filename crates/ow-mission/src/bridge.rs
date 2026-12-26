@@ -301,6 +301,197 @@ pub fn record_item_spawned_telemetry(vm: &mut Vm, source: u8) -> Result<(), VmEr
     }
 }
 
+/// Explicit opt-in headless `ParityMode::Off` bounded balance-refresh mode (UNVERIFIED in game; `ParityMode::Off`
+/// only). When enabled, `RefreshBalanceDataFromMissionCompletion` uses [`crate::balance_refresh::plan_bounded_off`]
+/// and records deterministic fallback telemetry in a bounded ring instead of halting Chapter 1–4 mission handoffs on
+/// unset/unresident globals or unresident/decode-skipped balance definitions. `ParityMode::Reference` refuses it with
+/// `VmError::Registration`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BoundedBalanceRefreshOff;
+
+/// Harness log line emitted when [`enable_bounded_balance_refresh_off`] enables bounded Off balance refresh.
+pub const BOUNDED_BALANCE_REFRESH_INPUT: &str = "harness input: bounded Off balance refresh fallback enabled \
+     (skips unloaded/decode-skipped balance definitions with bounded telemetry; UNVERIFIED)";
+
+/// Maximum number of recent fallback issue lines retained in the bounded Off balance-refresh sink (UNVERIFIED).
+pub const MAX_BALANCE_REFRESH_TELEMETRY_EVENTS: usize = 64;
+
+/// Maximum number of fallback log lines emitted to `vm.log` before emitting a single cap notice (UNVERIFIED).
+pub const MAX_BALANCE_REFRESH_TELEMETRY_LOG_LINES: usize = 64;
+
+/// Single notice emitted once when balance-refresh fallback logging hits [`MAX_BALANCE_REFRESH_TELEMETRY_LOG_LINES`].
+pub const BOUNDED_BALANCE_REFRESH_CAP_LINE: &str = "harness input: RefreshBalanceDataFromMissionCompletion \
+     (Off fallback; UNVERIFIED): per-call log cap reached (further events counted in bounded sink)";
+
+/// Maximum number of registered observers retained in `ParityMode::Off` (UNVERIFIED).
+pub const MAX_MISSION_OBSERVERS: usize = 64;
+/// Maximum number of `ExpEarn` telemetry records retained in `ParityMode::Off` (UNVERIFIED).
+pub const MAX_EXP_EARNED_RECORDS: usize = 64;
+/// Maximum number of pending `Gain` records retained in `ParityMode::Off` (UNVERIFIED).
+pub const MAX_GAIN_RECORDS: usize = 64;
+/// Maximum number of script errors retained in `ParityMode::Off` (UNVERIFIED).
+pub const MAX_BRIDGE_ERRORS: usize = 64;
+/// Maximum number of `NotYet` records retained in `ParityMode::Off` (UNVERIFIED).
+pub const MAX_BRIDGE_NOT_YET: usize = 64;
+/// Maximum number of script note lines retained in `ParityMode::Off` (UNVERIFIED).
+pub const MAX_BRIDGE_NOTES: usize = 128;
+
+/// Single notice emitted once when `MissionTracker.RegisterMissionObserver` reaches [`MAX_MISSION_OBSERVERS`] in Off.
+pub const MISSION_OBSERVERS_CAP_LINE: &str = "harness input: MissionTracker.RegisterMissionObserver \
+     (Off bounded queue; UNVERIFIED): observer cap reached; further observers dropped";
+
+/// Read-only snapshot of the bounded `ParityMode::Off` balance-refresh fallback telemetry sink (UNVERIFIED).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BalanceRefreshTelemetrySnapshot {
+    pub total_calls: u64,
+    pub total_fallbacks: u64,
+    pub unloaded_skipped: u64,
+    pub decode_skipped: u64,
+    pub dropped_oldest: u64,
+    pub recent_issues: Vec<String>,
+    pub log_capped: bool,
+}
+
+#[derive(Debug, Default)]
+struct BalanceRefreshTelemetryLog {
+    total_calls: u64,
+    total_fallbacks: u64,
+    unloaded_skipped: u64,
+    decode_skipped: u64,
+    dropped_oldest: u64,
+    recent_issues: VecDeque<String>,
+    log_lines_emitted: usize,
+    log_capped: bool,
+}
+
+/// Enables [`BoundedBalanceRefreshOff`] in `ParityMode::Off`, logging [`BOUNDED_BALANCE_REFRESH_INPUT`].
+/// Refused in `ParityMode::Reference` (and on duplicate enablement) with `VmError::Registration`.
+pub fn enable_bounded_balance_refresh_off(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "BoundedBalanceRefreshOff".to_string(),
+            reason: "bounded Off balance-refresh fallback is Off-only; Reference keeps its C++ stub",
+        });
+    }
+    vm.add_service(BoundedBalanceRefreshOff)?;
+    if vm.service::<BalanceRefreshTelemetryLog>().is_none() {
+        vm.add_service(BalanceRefreshTelemetryLog::default())?;
+    }
+    vm.log.push(BOUNDED_BALANCE_REFRESH_INPUT.to_string());
+    Ok(())
+}
+
+/// Returns a read-only snapshot of the bounded `ParityMode::Off` balance-refresh telemetry sink (`Ok(None)` when not
+/// enabled). Refused in `ParityMode::Reference` with `VmError::Registration`.
+pub fn balance_refresh_telemetry_snapshot(vm: &Vm) -> Result<Option<BalanceRefreshTelemetrySnapshot>, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "BoundedBalanceRefreshOff".to_string(),
+            reason: "balance_refresh_telemetry_snapshot is Off-only; Reference binds nothing",
+        });
+    }
+    let Some(sink) = vm.service::<BalanceRefreshTelemetryLog>() else {
+        return Ok(None);
+    };
+    let state = sink.try_borrow().map_err(|_| VmError::ServiceBorrowed("BalanceRefreshTelemetryLog"))?;
+    Ok(Some(BalanceRefreshTelemetrySnapshot {
+        total_calls: state.total_calls,
+        total_fallbacks: state.total_fallbacks,
+        unloaded_skipped: state.unloaded_skipped,
+        decode_skipped: state.decode_skipped,
+        dropped_oldest: state.dropped_oldest,
+        recent_issues: state.recent_issues.iter().cloned().collect(),
+        log_capped: state.log_capped,
+    }))
+}
+
+fn record_balance_refresh_telemetry(
+    vm: &mut Vm,
+    unloaded_delta: u64,
+    decode_delta: u64,
+    fallback_line: Option<String>,
+) {
+    if vm.parity != ParityMode::Off {
+        return;
+    }
+    let mut emit_line = fallback_line.is_some();
+    let mut emit_cap_notice = false;
+    if let Some(sink) = vm.service::<BalanceRefreshTelemetryLog>()
+        && let Ok(mut state) = sink.try_borrow_mut()
+    {
+        state.total_calls = state.total_calls.saturating_add(1);
+        state.unloaded_skipped = state.unloaded_skipped.saturating_add(unloaded_delta);
+        state.decode_skipped = state.decode_skipped.saturating_add(decode_delta);
+        if let Some(ref line) = fallback_line {
+            state.total_fallbacks = state.total_fallbacks.saturating_add(1);
+            if state.recent_issues.len() >= MAX_BALANCE_REFRESH_TELEMETRY_EVENTS {
+                state.recent_issues.pop_front();
+                state.dropped_oldest = state.dropped_oldest.saturating_add(1);
+            }
+            state.recent_issues.push_back(line.clone());
+            if state.log_lines_emitted < MAX_BALANCE_REFRESH_TELEMETRY_LOG_LINES {
+                state.log_lines_emitted = state.log_lines_emitted.saturating_add(1);
+            } else {
+                emit_line = false;
+                if !state.log_capped {
+                    state.log_capped = true;
+                    emit_cap_notice = true;
+                }
+            }
+        }
+    }
+    if emit_line && let Some(line) = fallback_line {
+        vm.log.push(line);
+    } else if emit_cap_notice {
+        vm.log.push(BOUNDED_BALANCE_REFRESH_CAP_LINE.to_string());
+    }
+}
+
+/// Read-only snapshot of a [`MissionScript`]'s bounded `ParityMode::Off` telemetry queues (UNVERIFIED).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BridgeTelemetrySnapshot {
+    pub bounded: bool,
+    pub objective_updates: i32,
+    pub observers_count: usize,
+    pub observers_dropped: u64,
+    pub exp_earned_len: usize,
+    pub exp_earned_dropped: u64,
+    pub gains_len: usize,
+    pub gains_dropped: u64,
+    pub errors_len: usize,
+    pub errors_dropped: u64,
+    pub not_yet_len: usize,
+    pub not_yet_dropped: u64,
+    pub notes_len: usize,
+    pub notes_dropped: u64,
+}
+
+fn push_capped<T>(buf: &mut VecDeque<T>, dropped: &mut u64, bounded: bool, cap: usize, item: T) {
+    if bounded && buf.len() >= cap {
+        buf.pop_front();
+        *dropped = dropped.saturating_add(1);
+    }
+    buf.push_back(item);
+}
+
+impl BState {
+    fn push_exp_earned(&mut self, item: ExpEarn) {
+        push_capped(&mut self.exp_earned, &mut self.exp_earned_dropped, self.bounded_telemetry, MAX_EXP_EARNED_RECORDS, item);
+    }
+    fn push_gain(&mut self, item: Gain) {
+        push_capped(&mut self.gains, &mut self.gains_dropped, self.bounded_telemetry, MAX_GAIN_RECORDS, item);
+    }
+    fn push_error(&mut self, item: String) {
+        push_capped(&mut self.errors, &mut self.errors_dropped, self.bounded_telemetry, MAX_BRIDGE_ERRORS, item);
+    }
+    fn push_not_yet(&mut self, item: NotYet) {
+        push_capped(&mut self.not_yet, &mut self.not_yet_dropped, self.bounded_telemetry, MAX_BRIDGE_NOT_YET, item);
+    }
+    fn push_note(&mut self, item: String) {
+        push_capped(&mut self.notes, &mut self.notes_dropped, self.bounded_telemetry, MAX_BRIDGE_NOTES, item);
+    }
+}
+
 /// Playthrough-adjusted max-level cap for `MissionDefinition.GetItemRewardsForPlayer`
 /// (`NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md` section 2.5, UNVERIFIED):
 /// returns 50 (`BASE_LEVEL_CAP`) on playthroughs 0 and 1 (or any non-UVHM playthrough); on playthrough 2 (UVHM),
@@ -415,6 +606,8 @@ struct Objects {
 
 #[derive(Debug, Default)]
 struct BState {
+    /// True in `ParityMode::Off`: enables strict ring/queue caps on telemetry buffers (Reference stays unchanged).
+    bounded_telemetry: bool,
     /// Whether the tracker's `MissionList` was built at set-up (Off; `crate::mission_list`).
     list_built: bool,
     /// Whether the set-up build ran, whatever its outcome: every later build request is refused (review r1 of #496).
@@ -423,20 +616,27 @@ struct BState {
     list_refusal: Option<NotYet>,
     completed: DetSet<String>,
     stubs: DetMap<String, usize>,
-    notes: Vec<String>,
-    errors: Vec<String>,
-    not_yet: Vec<NotYet>,
+    notes: VecDeque<String>,
+    notes_dropped: u64,
+    errors: VecDeque<String>,
+    errors_dropped: u64,
+    not_yet: VecDeque<NotYet>,
+    not_yet_dropped: u64,
     /// A script run that failed after a behavior walk had written state (`ow_behavior::kernel::run::PARTIAL_WRITES`):
     /// the run stops there and this VM runs no more script (review r1 of #439, item 2b).
     partial: Option<MissionError>,
-    exp_earned: Vec<ExpEarn>,
-    gains: Vec<Gain>,
+    exp_earned: VecDeque<ExpEarn>,
+    exp_earned_dropped: u64,
+    gains: VecDeque<Gain>,
+    gains_dropped: u64,
     pool: f32,
     region_stage: i32,
     locked_stage: i32,
     depth: u32,
     objective_updates: i32,
     observers: Vec<ObjRef>,
+    observers_dropped: u64,
+    observers_capped: bool,
     player_pawn: Option<ObjRef>,
     marcus_pawn: Option<ObjRef>,
     director: Option<ObjRef>,
@@ -1171,7 +1371,13 @@ impl MissionScript {
                 },
                 adopted: false,
                 actors: None,
-                state: RefCell::new(BState { list_built, list_ran, list_refusal, ..BState::default() }),
+                state: RefCell::new(BState {
+                    bounded_telemetry: vm.parity == ParityMode::Off,
+                    list_built,
+                    list_ran,
+                    list_refusal,
+                    ..BState::default()
+                }),
                 marcus: RefCell::new(None),
                 has_marcus: Cell::new(false),
                 marcus_pid: Cell::new(None),
@@ -1313,7 +1519,10 @@ impl MissionScript {
                 o: Objects { tracker, replication, world_info, controller, globals, pri, authority },
                 adopted: true,
                 actors: Some(Rc::downgrade(&actors)),
-                state: RefCell::new(BState::default()),
+                state: RefCell::new(BState {
+                    bounded_telemetry: vm.parity == ParityMode::Off,
+                    ..BState::default()
+                }),
                 marcus: RefCell::new(None),
                 has_marcus: Cell::new(false),
                 marcus_pid: Cell::new(None),
@@ -1418,13 +1627,13 @@ impl MissionScript {
                     }
                     if let Some(inner) = w.upgrade() {
                         let mut s = inner.state.borrow_mut();
-                        s.exp_earned.push(ExpEarn {
+                        s.push_exp_earned(ExpEarn {
                             amount,
                             source: i32::from(source),
                             exp_type: exp_type.map_or(-1, i32::from),
                         });
                         if gained > 0 {
-                            s.gains.push(Gain::Experience(gained));
+                            s.push_gain(Gain::Experience(gained));
                         }
                         s.pool = pool_value;
                     }
@@ -1542,18 +1751,21 @@ impl MissionScript {
             return Err(stop);
         }
         let before = vm.log.len();
-        self.inner.state.borrow_mut().depth += 1;
+        {
+            let mut s = self.inner.state.borrow_mut();
+            s.depth = s.depth.saturating_add(1);
+        }
         let result = script(vm);
         let mut s = self.inner.state.borrow_mut();
-        s.depth -= 1;
+        s.depth = s.depth.saturating_sub(1);
         if let Err(e) = result {
             let text = error_text(&e);
             // A stop recorded by an inner run unwinds through here: it is recorded once.
             if s.partial.is_none() {
                 if let Some(n) = e.not_yet() {
-                    s.not_yet.push(n.clone());
+                    s.push_not_yet(n.clone());
                 }
-                s.errors.push(format!("mission script: {text}"));
+                s.push_error(format!("mission script: {text}"));
                 // The typed error itself is kept and returned (its variant and kind), not rebuilt from its text.
                 if is_partial_stop(&e) {
                     s.partial = Some(e);
@@ -1563,9 +1775,10 @@ impl MissionScript {
         if s.depth == 0 {
             for line in vm.log.iter().skip(before) {
                 if let Some(stub) = line.strip_prefix(STUB_PREFIX) {
-                    *s.stubs.entry(stub.to_string()).or_insert(0) += 1;
+                    let count = s.stubs.entry(stub.to_string()).or_insert(0);
+                    *count = count.saturating_add(1);
                 } else if !s.notes.contains(line) {
-                    s.notes.push(line.clone());
+                    s.push_note(line.clone());
                 }
             }
         }
@@ -1625,7 +1838,10 @@ impl MissionScript {
     /// After an applied objective update (NATIVE_OBJECTIVE_TRIGGERS.md): the controller hears
     /// `UpdateMissionObjective(objective, bit)` and the tracker its objectives-changed delegates.
     fn objective_updated(&self, vm: &mut Vm, path: &str, bit: i32) -> Result<(), MissionError> {
-        self.inner.state.borrow_mut().objective_updates += 1;
+        {
+            let mut s = self.inner.state.borrow_mut();
+            s.objective_updates = s.objective_updates.saturating_add(1);
+        }
         let (c, t, def) = (self.inner.o.controller, self.inner.o.tracker, self.inner.mission.definition());
         let package = self.inner.package.clone();
         self.run(vm, |vm| {
@@ -1820,8 +2036,8 @@ impl MissionScript {
             if after != before {
                 let points = integer32(&get(&vm.space, pri, "GeneralSkillPoints")?);
                 let mut s = self.inner.state.borrow_mut();
-                s.gains.push(Gain::Level(after));
-                s.gains.push(Gain::SkillPoints(points.wrapping_sub(points_before)));
+                s.push_gain(Gain::Level(after));
+                s.push_gain(Gain::SkillPoints(points.wrapping_sub(points_before)));
             }
             return Ok(());
         }
@@ -1842,20 +2058,20 @@ impl MissionScript {
     }
 
     pub fn exp_earned(&self) -> Vec<ExpEarn> {
-        self.inner.state.borrow().exp_earned.clone()
+        self.inner.state.borrow().exp_earned.iter().cloned().collect()
     }
 
     pub fn take_gains(&self) -> Vec<Gain> {
-        std::mem::take(&mut self.inner.state.borrow_mut().gains)
+        self.inner.state.borrow_mut().gains.drain(..).collect()
     }
 
     pub fn errors(&self) -> Vec<String> {
-        self.inner.state.borrow().errors.clone()
+        self.inner.state.borrow().errors.iter().cloned().collect()
     }
 
     /// The `NotYet` of each script run that stopped on one, in order.
     pub fn not_yet(&self) -> Vec<NotYet> {
-        self.inner.state.borrow().not_yet.clone()
+        self.inner.state.borrow().not_yet.iter().cloned().collect()
     }
 
     /// The failure that stopped a script run after a behavior walk had written state, if one did (review r1 of #439,
@@ -1876,11 +2092,32 @@ impl MissionScript {
     }
 
     pub fn notes(&self) -> Vec<String> {
-        self.inner.state.borrow().notes.clone()
+        self.inner.state.borrow().notes.iter().cloned().collect()
     }
 
     pub fn objective_updates(&self) -> i32 {
         self.inner.state.borrow().objective_updates
+    }
+
+    /// Returns a read-only snapshot of this bridge's bounded `ParityMode::Off` telemetry queues (UNVERIFIED).
+    pub fn telemetry_snapshot(&self) -> BridgeTelemetrySnapshot {
+        let s = self.inner.state.borrow();
+        BridgeTelemetrySnapshot {
+            bounded: s.bounded_telemetry,
+            objective_updates: s.objective_updates,
+            observers_count: s.observers.len(),
+            observers_dropped: s.observers_dropped,
+            exp_earned_len: s.exp_earned.len(),
+            exp_earned_dropped: s.exp_earned_dropped,
+            gains_len: s.gains.len(),
+            gains_dropped: s.gains_dropped,
+            errors_len: s.errors.len(),
+            errors_dropped: s.errors_dropped,
+            not_yet_len: s.not_yet.len(),
+            not_yet_dropped: s.not_yet_dropped,
+            notes_len: s.notes.len(),
+            notes_dropped: s.notes_dropped,
+        }
     }
 
     /// The VM controller (the player, the context source of the evaluator and the owner of the experience pool).
@@ -2057,7 +2294,7 @@ impl MissionScript {
     /// the pool whose base values were not decoded: taken as 1 (UNVERIFIED). It does not level up (the pool update
     /// does). The call is also recorded.
     fn exp_earn(&self, vm: &mut Vm, amount: i32, source: i32, exp_type: i32) -> Result<(), MissionError> {
-        self.inner.state.borrow_mut().exp_earned.push(ExpEarn {
+        self.inner.state.borrow_mut().push_exp_earned(ExpEarn {
             amount,
             source,
             exp_type,
@@ -2084,7 +2321,7 @@ impl MissionScript {
         };
         if next > s.pool {
             let gained = ow_core::num::trunc_i32(next - s.pool);
-            s.gains.push(Gain::Experience(gained));
+            s.push_gain(Gain::Experience(gained));
             s.pool = next;
         }
         Ok(())
@@ -2173,8 +2410,7 @@ impl MissionScript {
                 self.inner
                     .state
                     .borrow_mut()
-                    .notes
-                    .push("ExpLevelUp did not raise ExpLevel".to_string());
+                    .push_note("ExpLevelUp did not raise ExpLevel".to_string());
                 break;
             }
             if cheated {
@@ -2194,8 +2430,8 @@ impl MissionScript {
         }
         let points = integer32(&get(&vm.space, pri, "GeneralSkillPoints")?);
         let mut s = self.inner.state.borrow_mut();
-        s.gains.push(Gain::Level(after));
-        s.gains.push(Gain::SkillPoints(points.wrapping_sub(points_before)));
+        s.push_gain(Gain::Level(after));
+        s.push_gain(Gain::SkillPoints(points.wrapping_sub(points_before)));
         Ok(())
     }
 }
@@ -3283,12 +3519,35 @@ impl MissionScript {
             return outside_binding(c);
         }
         let mission = if c.has(0) { c.arg(0)?.clone() } else { Value::Object(None) };
+        let bounded_off = c.vm.parity == ParityMode::Off && c.vm.service::<BoundedBalanceRefreshOff>().is_some();
         let definition = if self.inner.adopted {
             // Adopted map worlds read `globals.TheGlobalsDefinition` live and load-free on every call (never cached
             // in `self.inner.state.globals_definition`).
-            self.globals_definition(c.vm)?
+            match self.globals_definition(c.vm) {
+                Ok(def) => def,
+                Err(BehaviorError::Vm(VmError::NotYet(ny))) if bounded_off => {
+                    let line = format!(
+                        "{} mission={} matched=false unloaded=1 skipped=0 truncated=false reason={}",
+                        balance::FALLBACK_TELEMETRY_PREFIX,
+                        self.inner.mission.path(),
+                        ny.what
+                    );
+                    record_balance_refresh_telemetry(c.vm, 1, 0, Some(line));
+                    return Ok(Value::Bool(false));
+                }
+                Err(e) => return Err(e),
+            }
         } else {
             let Some(definition) = self.inner.state.borrow().globals_definition else {
+                if bounded_off {
+                    let line = format!(
+                        "{} mission={} matched=false unloaded=1 skipped=0 truncated=false reason=globals_definition_not_looked_up",
+                        balance::FALLBACK_TELEMETRY_PREFIX,
+                        self.inner.mission.path()
+                    );
+                    record_balance_refresh_telemetry(c.vm, 1, 0, Some(line));
+                    return Ok(Value::Bool(false));
+                }
                 return Err(NotYet::layer_absent(
                     "RefreshBalanceDataFromMissionCompletion: the globals definition",
                     "the bridge's globals definition lookup (not made in this world yet; the lookup loads)",
@@ -3299,7 +3558,16 @@ impl MissionScript {
             definition
         };
         let playthrough = self.current_playthrough(c.vm)?;
-        let out = balance::plan(c.vm, self.inner.o.controller, &mission, definition, playthrough)?;
+        let out = if bounded_off {
+            let bounded = balance::plan_bounded_off(c.vm, self.inner.o.controller, &mission, definition, playthrough)?;
+            let unloaded_delta = u64::try_from(bounded.unloaded_balances.len()).unwrap_or(0);
+            let decode_delta = u64::try_from(bounded.skipped_balances.len()).unwrap_or(0);
+            let fallback_line = bounded.summary_line(self.inner.mission.path());
+            record_balance_refresh_telemetry(c.vm, unloaded_delta, decode_delta, fallback_line);
+            bounded.outcome
+        } else {
+            balance::plan(c.vm, self.inner.o.controller, &mission, definition, playthrough)?
+        };
         if let Some(stages) = out.stages {
             set(&mut c.vm.space, self.inner.o.controller, "RegionGameStages", stages)?;
         }
@@ -3315,7 +3583,21 @@ impl MissionScript {
         if vm.parity != ParityMode::Off {
             return Ok(Vec::new());
         }
-        let Some(definition) = self.globals_definition(vm)? else {
+        let bounded_off = vm.service::<BoundedBalanceRefreshOff>().is_some();
+        let Some(definition) = (match self.globals_definition(vm) {
+            Ok(def) => def,
+            Err(BehaviorError::Vm(VmError::NotYet(ny))) if bounded_off => {
+                let line = format!(
+                    "{} mission={} preload=skipped unloaded=1 skipped=0 truncated=false reason={}",
+                    crate::balance_refresh::FALLBACK_TELEMETRY_PREFIX,
+                    self.inner.mission.path(),
+                    ny.what
+                );
+                record_balance_refresh_telemetry(vm, 1, 0, Some(line));
+                return Ok(Vec::new());
+            }
+            Err(e) => return Err(e),
+        }) else {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
@@ -3334,6 +3616,15 @@ impl MissionScript {
                     }
                     if vm.defs.is_failed(&vm.space, o) {
                         let path = ow_vm::path_name::path_name(vm, o).unwrap_or_else(|_| format!("{o:?}"));
+                        if bounded_off {
+                            let line = format!(
+                                "{} mission={} preload=failed_balance unloaded=1 skipped=0 truncated=false path={path}",
+                                crate::balance_refresh::FALLBACK_TELEMETRY_PREFIX,
+                                self.inner.mission.path()
+                            );
+                            record_balance_refresh_telemetry(vm, 1, 0, Some(line));
+                            continue;
+                        }
                         return Err(NotYet::not_read(
                             crate::balance_refresh::unloaded_balance(&path),
                             crate::balance_refresh::RECORD,
@@ -3343,7 +3634,19 @@ impl MissionScript {
                     if vm.defs.is_unloaded(&vm.space, o) {
                         let loaded = vm.defs.ensure_loaded(&mut vm.space, o);
                         vm.log.extend(vm.defs.take_log());
-                        loaded.map_err(|e| BehaviorError::Vm(VmError::from(e)))?;
+                        if let Err(e) = loaded {
+                            if bounded_off {
+                                let path = ow_vm::path_name::path_name(vm, o).unwrap_or_else(|_| format!("{o:?}"));
+                                let line = format!(
+                                    "{} mission={} preload=load_error unloaded=1 skipped=0 truncated=false path={path} reason={e}",
+                                    crate::balance_refresh::FALLBACK_TELEMETRY_PREFIX,
+                                    self.inner.mission.path()
+                                );
+                                record_balance_refresh_telemetry(vm, 1, 0, Some(line));
+                                continue;
+                            }
+                            return Err(BehaviorError::Vm(VmError::from(e)));
+                        }
                     }
                     out.push(ow_vm::path_name::path_name(vm, o).unwrap_or_default());
                 }
@@ -3359,12 +3662,38 @@ impl MissionScript {
             return outside_binding(c);
         }
         if let Some(o) = arg_object(c, 0)? {
-            self.inner.state.borrow_mut().observers.push(o);
-            let args = vec![
-                Value::Object(Some(self.inner.o.tracker)),
-                Value::Object(Some(self.inner.mission.definition())),
-            ];
-            call_by_name(c.vm, o, "MissionReactionLevelLoad", args)?;
+            let mut emit_cap_notice = false;
+            let should_register = {
+                let mut s = self.inner.state.borrow_mut();
+                if s.bounded_telemetry {
+                    if s.observers.contains(&o) {
+                        false
+                    } else if s.observers.len() >= MAX_MISSION_OBSERVERS {
+                        s.observers_dropped = s.observers_dropped.saturating_add(1);
+                        if !s.observers_capped {
+                            s.observers_capped = true;
+                            emit_cap_notice = true;
+                        }
+                        false
+                    } else {
+                        s.observers.push(o);
+                        true
+                    }
+                } else {
+                    s.observers.push(o);
+                    true
+                }
+            };
+            if emit_cap_notice {
+                c.vm.log.push(MISSION_OBSERVERS_CAP_LINE.to_string());
+            }
+            if should_register {
+                let args = vec![
+                    Value::Object(Some(self.inner.o.tracker)),
+                    Value::Object(Some(self.inner.mission.definition())),
+                ];
+                call_by_name(c.vm, o, "MissionReactionLevelLoad", args)?;
+            }
         }
         Ok(Value::None)
     }
@@ -3569,11 +3898,10 @@ impl MissionScript {
         if let Some(p) = slot.as_mut() {
             let mut s = self.inner.state.borrow_mut();
             for line in &p.boundary {
-                s.notes
-                    .push(format!("Marcus provider, reached at registration but not run: {line}"));
+                s.push_note(format!("Marcus provider, reached at registration but not run: {line}"));
             }
             for error in p.errors.drain(..) {
-                s.errors.push(format!("Marcus provider: {error}"));
+                s.push_error(format!("Marcus provider: {error}"));
             }
         }
         Ok(true)
@@ -3644,8 +3972,7 @@ impl MissionScript {
                         self.inner
                             .state
                             .borrow_mut()
-                            .errors
-                            .push(format!("no ApplyBehaviorToContext on {}", behavior.class));
+                            .push_error(format!("no ApplyBehaviorToContext on {}", behavior.class));
                         break;
                     };
                     let params = vm.function(f).map(|d| d.params.clone()).unwrap_or_default();
@@ -4041,7 +4368,7 @@ impl MissionScript {
         if let Some(p) = self.inner.marcus.borrow_mut().as_mut() {
             let mut s = self.inner.state.borrow_mut();
             for error in p.errors.drain(..) {
-                s.errors.push(format!("Marcus provider: {error}"));
+                s.push_error(format!("Marcus provider: {error}"));
             }
         }
         Ok(self.inner.state.borrow().use_.clone())
@@ -4084,7 +4411,7 @@ impl MissionScript {
             let mut s = self.inner.state.borrow_mut();
             s.ui_manager = None;
             s.screen_movie = None;
-            s.notes.push(format!("mission screen not hosted: {}", error_text(&e)));
+            s.push_note(format!("mission screen not hosted: {}", error_text(&e)));
         }
     }
 
