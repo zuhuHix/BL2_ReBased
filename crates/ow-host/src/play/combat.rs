@@ -894,8 +894,17 @@ impl PlayWorld {
         let slag_mult = self.status_tracker.slag_damage_multiplier(target, hit.element);
         let surf_mult = element_surface_multiplier(hit.element, surface);
         let crit_skill_mult = f64::from(self.gun.skill_modifiers().crit_damage_mult);
-        let crit_mult = if hit.is_crit { 2.0 * crit_skill_mult } else { 1.0 }; // host stand-in crit multiplier (UNVERIFIED)
-        let final_dmg = hit.damage * slag_mult * surf_mult * crit_mult;
+        let crit_mult = if hit.is_crit {
+            self.gun.effective_crit_multiplier(2.0)
+        } else {
+            1.0
+        }; // host stand-in crit multiplier incl. Wave 19B Jakobs innate bonus (UNVERIFIED)
+        let maliwan_splash_bonus = if self.gun.manufacturer_elemental_splash_bonus_scale() > 1.0 {
+            self.gun.effective_maliwan_splash_damage(hit.damage)
+        } else {
+            0.0
+        };
+        let final_dmg = (hit.damage + maliwan_splash_bonus) * slag_mult * surf_mult * crit_mult;
         let elem_chance_mult = f64::from(self.gun.skill_modifiers().elemental_chance_mult);
         let scaled_status = hit.status.map(|mut spec| {
             if (elem_chance_mult - 1.0).abs() > 1e-6 {
@@ -2273,6 +2282,7 @@ impl PlayWorld {
             self.pending_elemental_bursts
                 .push((pos, VfxElement::Corrosive, 180.0));
         }
+        let _ = self.trigger_wave17_cloud_kill_on_hit(pos);
     }
 
     /// Deterministic `[0.0, 1.0]` roll from `loadout_rng` for Maya skill chance checks (`UNVERIFIED`).
@@ -2804,13 +2814,25 @@ impl PlayWorld {
                         } else {
                             crate::ai::EnemyHitImpactKind::BodyHit
                         };
-                        let out = director.apply_damage_from_origin(
+                        let shield_hit_zone = if is_crit {
+                            crate::ai::EnemyShieldHitZone::Head
+                        } else if let Some(hp) = hit_pos
+                            && hp[2].is_finite()
+                            && enemy_loc[2].is_finite()
+                            && hp[2] < enemy_loc[2] - 28.0
+                        {
+                            crate::ai::EnemyShieldHitZone::Feet
+                        } else {
+                            crate::ai::EnemyShieldHitZone::Body
+                        };
+                        let out = director.apply_damage_from_origin_with_zone(
                             entity_id,
                             director_damage,
                             element,
                             impact,
                             shooter_origin,
                             is_splash || host_phaselocked,
+                            shield_hit_zone,
                         )?;
                         let blocked = director.pending_shield_blocks().len() > blocks_before
                             || (!is_splash
@@ -3357,6 +3379,16 @@ impl PlayWorld {
                 feet_pos,
                 enemy_level.max(1),
             );
+            self.notify_wave17_boss_defeated();
+        } else if enemy_boss_id.is_some() {
+            self.notify_wave17_boss_defeated();
+        }
+        let killed_target_name = world_enemy_target_name(entity_id);
+        let was_phaselocked_target = self.is_locked_phaselock_target(&killed_target_name)
+            || self.skill_runtime.phaselock_target_id()
+                == Some((entity_id as u32) & !SKILL_RANGE_TARGET_ID_BIT);
+        if was_phaselocked_target {
+            self.on_wave17_phaselocked_enemy_killed(entity_id, feet_pos);
         }
         if let Some(exp) = loot {
             self.award_player_xp(exp.xp_awarded);
@@ -3850,6 +3882,7 @@ impl PlayWorld {
         if !report.world_sfx_events.is_empty() {
             self.pending_world_sfx_events.extend(report.world_sfx_events);
         }
+        self.process_wave16_ai_events(report.suicide_detonations);
 
         // Emit throttled elemental DoT tick VFX bursts, spatial crackle/sizzle audio cues, and
         // accumulated floating elemental damage numbers for live world enemies (`UNVERIFIED` host
@@ -6396,6 +6429,12 @@ impl PlayWorld {
                         radius_uu: 44.0,
                     });
                     self.set_status_toast("Thoughtlock!");
+                    self.trigger_maya_phaselock_capstones_at(
+                        Some(plan.target_id),
+                        target_pos,
+                        false,
+                        true,
+                    );
                 } else {
                     let motion =
                         evaluate_phaselock_orb_position(target_pos, 0.0, plan.hold_duration_sec);
@@ -6419,6 +6458,12 @@ impl PlayWorld {
                             f64::from(crate::skill_effects::PHASELOCK_LIFT_HEIGHT_UU),
                         );
                     }
+                    self.trigger_maya_phaselock_capstones_at(
+                        Some(plan.target_id),
+                        target_pos,
+                        false,
+                        false,
+                    );
                 }
                 let mut stats = self.stats.borrow_mut();
                 stats.phaselock_casts = stats.phaselock_casts.saturating_add(1);
@@ -6455,6 +6500,12 @@ impl PlayWorld {
                     );
                 }
                 self.set_status_toast("Phaselock: Boss Blast!");
+                self.trigger_maya_phaselock_capstones_at(
+                    Some(plan.target_id),
+                    target_pos,
+                    true,
+                    false,
+                );
                 let mut stats = self.stats.borrow_mut();
                 stats.phaselock_casts = stats.phaselock_casts.saturating_add(1);
             }

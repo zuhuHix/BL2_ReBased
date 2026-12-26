@@ -1584,3 +1584,61 @@ pub(super) fn extract_fallback_world_mission_markers(
     out
 }
 
+/// Dispatches a bounded slice of Wave 20 VFX events (`#1416`: Maya Phaselock orb/Converge/Helios/
+/// Ruin/Sweet Release/Cloud Kill + barrel leak/detonation + pile smash + Suicide Psycho fuse)
+/// directly into [`VfxState`], returning the count of bursts spawned (`UNVERIFIED` host stand-in).
+pub(super) fn dispatch_wave17_vfx_events(
+    vfx: &mut VfxState,
+    events: &[super::super::wave17_20_glue::Wave17VfxEvent],
+) -> usize {
+    use super::super::wave17_20_glue::Wave17VfxEvent;
+    let mut spawned = 0usize;
+    for ev in events
+        .iter()
+        .take(super::super::wave17_20_glue::MAX_WAVE17_VFX_EVENTS)
+    {
+        let ok = match *ev {
+            Wave17VfxEvent::PhaselockOrb { origin, scale } => {
+                vfx.spawn_phaselock_orb_fx(origin, scale)
+            }
+            Wave17VfxEvent::ConvergeSingularity { origin, radius_uu } => {
+                vfx.spawn_converge_singularity_fx(origin, radius_uu)
+            }
+            Wave17VfxEvent::HeliosFireball { origin, scale } => {
+                vfx.spawn_helios_fireball_fx(origin, scale)
+            }
+            Wave17VfxEvent::RuinTriElement { origin, scale } => {
+                vfx.spawn_ruin_tri_element_fx(origin, scale)
+            }
+            Wave17VfxEvent::SweetReleaseOrb {
+                origin,
+                target_hint,
+            } => vfx.spawn_sweet_release_orb_fx(origin, target_hint),
+            Wave17VfxEvent::CloudKillAcid { origin, radius_uu } => {
+                vfx.spawn_cloud_kill_acid_fx(origin, radius_uu)
+            }
+            Wave17VfxEvent::BarrelLeakJet {
+                origin,
+                dir,
+                element,
+            } => vfx.spawn_barrel_leak_jet_fx(origin, dir, element),
+            Wave17VfxEvent::BarrelDetonation {
+                origin,
+                radius_uu,
+                element,
+            } => vfx.spawn_barrel_detonation_fx(origin, radius_uu, element),
+            Wave17VfxEvent::PileSmashDebris {
+                origin,
+                pile_kind_idx,
+            } => vfx.spawn_pile_smash_debris_fx(origin, pile_kind_idx),
+            Wave17VfxEvent::SuicidePsychoFuse { origin } => {
+                vfx.spawn_suicide_psycho_fuse_fx(origin)
+            }
+        };
+        if ok {
+            spawned = spawned.saturating_add(1);
+        }
+    }
+    spawned
+}
+

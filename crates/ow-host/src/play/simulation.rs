@@ -2586,6 +2586,7 @@ impl Simulation for PlayWorld {
             );
             self.step_wave14_combat_reactions(DEFAULT_STEP_SECONDS);
             self.step_sanctuary_living_world(DEFAULT_STEP_SECONDS);
+            self.step_wave17_20_systems(DEFAULT_STEP_SECONDS);
             self.hud_toast_queue.tick(DEFAULT_STEP_SECONDS);
             self.hud_damage_arcs.tick(DEFAULT_STEP_SECONDS);
             self.hud_damage_number_feed.tick(DEFAULT_STEP_SECONDS);
@@ -4991,8 +4992,10 @@ impl Simulation for PlayWorld {
         );
         if self.action_bridge.is_some() {
             let w14_frame = self.emit_wave14_bridge_frame(world_mission_markers);
+            let w17_frame = self.emit_wave17_bridge_frame();
             if let Some(bridge) = self.action_bridge.as_ref() {
                 super::world_impl_b::publish_wave14_bridge_frame(bridge, w14_frame);
+                super::wave17_20_glue::publish_wave17_bridge_frame(bridge, w17_frame);
             }
         }
         if self.pause_menu.open {

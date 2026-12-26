@@ -5459,6 +5459,38 @@ impl WindowedUiLayer {
             .map_err(|e| e.to_string())
     }
 
+    /// Synchronizes live dual boss health/shield/status bars into the live [`Bl2HudDriver`]'s
+    /// `_root.__ow_boss_bar` Scaleform bridge (Wave 20 #3 / 17C–20C live wire; **UNVERIFIED**).
+    pub fn sync_boss_bars(
+        &mut self,
+        player_level: u32,
+        bosses: &[crate::overlay::BossHealthBarView],
+    ) -> Result<usize, String> {
+        let (Some(driver), Some(player)) = (self.bl2_hud.as_mut(), self.player.as_mut()) else {
+            return Ok(
+                Bl2HudDriver::sanitize_boss_bars_for_sync(bosses)
+                    .len()
+                    .min(crate::overlay::MAX_BOSS_HEALTH_BARS),
+            );
+        };
+        let count = driver
+            .sync_boss_bars(player, player_level, bosses)
+            .map_err(|e| e.to_string())?;
+        if count > 0 {
+            self.hud_cache.invalidate();
+        }
+        Ok(count)
+    }
+
+    /// Clears `_root.__ow_boss_bar` on the live [`Bl2HudDriver`] (Wave 20 #3 / 17C–20C live wire;
+    /// **UNVERIFIED**).
+    pub fn clear_boss_bars(&mut self) -> Result<(), String> {
+        let (Some(driver), Some(player)) = (self.bl2_hud.as_mut(), self.player.as_mut()) else {
+            return Ok(());
+        };
+        driver.clear_boss_bars(player).map_err(|e| e.to_string())
+    }
+
     /// Loads `pending_bl2_inventory` into `self.player` (rewriting its stage rect to `1280x720`)
     /// and initializes [`Bl2InventoryDriver`] without stepping any boot ticks. Shared by both
     /// incremental [`Self::prewarm_inventory_step`] and on-open [`Self::ensure_inventory_loaded`]

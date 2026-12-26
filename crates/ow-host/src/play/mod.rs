@@ -2327,10 +2327,15 @@ impl Drop for PlayWorld {
 
 mod headless;
 mod simulation;
+mod wave17_20_glue;
 mod world_impl_a;
 mod world_impl_b;
 
 pub use headless::*;
+pub use wave17_20_glue::{
+    ActiveWeaponQuirkSummary, LiveAmmoRefillOutcome, LiveVendorIotdStatus,
+    MayaPhaselockCapstoneState,
+};
 use headless::add_v;
 
 #[cfg(test)]
