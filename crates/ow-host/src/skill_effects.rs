@@ -1466,7 +1466,7 @@ impl LiveMayaSkillModifiers {
                 })
                 .map(|(_, b)| *b)
                 .fold(0u8, u8::saturating_add);
-            let effective_rank = clamp_maya_skill_rank_with_com(skill, base_rank, bonus);
+            let effective_rank = effective_skill_rank_with_com(base_rank, bonus);
             out.record_skill_rank(skill, effective_rank);
             apply_clean_room_skill_curve(&mut out, skill, effective_rank);
         }
