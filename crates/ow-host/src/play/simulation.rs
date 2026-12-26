@@ -1,13 +1,221 @@
 use super::*;
+use crate::bink_video::{IntroVideoSkipKey, IntroVideoTransitionState};
+
+impl PlayWorld {
+    /// Configures an optional dirty-tracked options persistence path (`None` disables disk flush)
+    /// without touching disk or marking options dirty. Edits made in Pause/Front-End Options or
+    /// applied via [`Self::apply_user_options_and_flush`] persist atomically through
+    /// [`HostUserOptions::save_to_path`] on Apply, Reset-Defaults, or leaving Pause/Options
+    /// (**UNVERIFIED** host persistence wiring; AI-assisted (Antigravity / remote zuhuPC worker)).
+    pub fn set_options_persist_path(&mut self, path: Option<PathBuf>) {
+        self.pause_options_menu.set_options_persist_path(path);
+    }
+
+    /// Returns the currently configured options persistence path, if any.
+    pub fn options_persist_path(&self) -> Option<&Path> {
+        self.pause_options_menu.options_persist_path()
+    }
+
+    /// Returns `true` when unsaved option edits are awaiting persistence to disk.
+    pub const fn is_options_persist_dirty(&self) -> bool {
+        self.pause_options_menu.is_persist_dirty()
+    }
+
+    /// Flushes dirty [`HostUserOptions`] atomically via [`HostUserOptions::save_to_path`] only
+    /// when dirty and a persistence path is configured.
+    ///
+    /// Returns `Ok(false)` with zero disk writes when clean or unset, `Ok(true)` after writing
+    /// cleanly (clearing the dirty flag), and `Err(io::Error)` without panicking if the target
+    /// path is unwritable.
+    pub fn flush_options_if_dirty(&mut self) -> std::io::Result<bool> {
+        if let Some(changed) = self.pause_options_menu.take_options_changed() {
+            self.apply_user_options(changed);
+        }
+        self.pause_options_menu.flush_options_if_dirty()
+    }
+
+    /// Best-effort persistence flush used on Pause/Options close and shutdown transitions:
+    /// gracefully ignores unset or unwritable paths with zero panics and zero I/O when clean.
+    pub fn flush_options_best_effort(&mut self) -> bool {
+        if let Some(changed) = self.pause_options_menu.take_options_changed() {
+            self.apply_user_options(changed);
+        }
+        self.pause_options_menu.flush_options_best_effort()
+    }
+
+    /// Applies sanitized [`HostUserOptions`] live, marks persistence dirty if any field changed,
+    /// and flushes once cleanly via [`Self::flush_options_if_dirty`] (no disk write when unchanged
+    /// or when no persistence path is configured; **UNVERIFIED**).
+    pub fn apply_user_options_and_flush(
+        &mut self,
+        options: HostUserOptions,
+    ) -> std::io::Result<bool> {
+        let sanitized = options.sanitized();
+        let changed = sanitized != self.user_options.sanitized();
+        self.apply_user_options(sanitized);
+        if changed {
+            self.pause_options_menu.mark_persist_dirty();
+        }
+        self.pause_options_menu.flush_options_if_dirty()
+    }
+
+    /// Read-only view of the non-blocking New Game intro-video transition state
+    /// (`Idle` / `Playing` / `Skipped` / `Completed` / `FallbackUnavailable`; **UNVERIFIED**).
+    pub fn intro_video_transition(&self) -> &IntroVideoTransitionState {
+        &self.front_end_menu.intro_transition
+    }
+
+    fn resolve_new_game_intro_target_map(&self) -> String {
+        if let Some(cooked) = self.cooked_dir.as_deref() {
+            if ow_core::install::resolve(cooked, &format!("{NEW_GAME_OPENING_MAP_NAME}.upk"))
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                NEW_GAME_OPENING_MAP_NAME.to_string()
+            } else {
+                DEFAULT_LIVE_PLAY_MAP_NAME.to_string()
+            }
+        } else {
+            NEW_GAME_OPENING_MAP_NAME.to_string()
+        }
+    }
+
+    fn complete_intro_video_handoff(&mut self) {
+        if !self.front_end_menu.intro_transition.is_ready_for_gameplay() {
+            return;
+        }
+        if is_front_end_menu_map(&self.map_label) {
+            if self.pending_map_transition.is_none() {
+                let class = self.front_end_menu.selected_class;
+                self.execute_front_end_action(FrontEndMenuAction::StartNewGame { class });
+            }
+        } else {
+            self.front_end_menu.open = false;
+            self.front_end_menu.status_hint = None;
+            self.entered_live_play = true;
+            self.held = PlayInput::default();
+            self.jump = false;
+            self.fire = false;
+            self.fire_latched = false;
+            self.turn = (0, 0);
+            self.ads_held = false;
+            self.interact_held = false;
+            self.reset_hold_interact();
+            if let Some(bridge) = self.action_bridge.as_ref() {
+                bridge.request_grab_restore();
+            }
+        }
+    }
+
+    /// Starts an active New Game intro-video handoff targeting `Glacial_P` with a finite clamped
+    /// safety timeout (`UNVERIFIED` host flow bridge).
+    pub fn begin_new_game_intro_video_playing(
+        &mut self,
+        movie_stem: impl Into<String>,
+        max_duration_sec: f32,
+    ) {
+        let target_map = self.resolve_new_game_intro_target_map();
+        self.front_end_menu
+            .intro_transition
+            .begin_playing(movie_stem, &target_map, max_duration_sec);
+    }
+
+    /// Non-blockingly probes `movie_path` (header + `ffmpeg` / `bink2_bridge` availability, zero
+    /// subprocess spawns on the main thread). Enters `Playing` (`true`) when playable, or falls
+    /// back immediately to `FallbackUnavailable` and hands off cleanly to `Glacial_P` (`false`).
+    pub fn begin_new_game_intro_video_from_path(
+        &mut self,
+        movie_path: &Path,
+        max_duration_sec: Option<f32>,
+    ) -> bool {
+        self.begin_new_game_intro_video_from_path_with_overrides(
+            movie_path,
+            max_duration_sec,
+            None,
+            None,
+        )
+    }
+
+    /// Pure testable variant of [`Self::begin_new_game_intro_video_from_path`] with explicit
+    /// `ffmpeg` / `bink2_bridge` availability overrides (no global env mutation).
+    pub fn begin_new_game_intro_video_from_path_with_overrides(
+        &mut self,
+        movie_path: &Path,
+        max_duration_sec: Option<f32>,
+        ffmpeg_available: Option<bool>,
+        bink2_bridge_override: Option<&std::ffi::OsStr>,
+    ) -> bool {
+        let target_map = self.resolve_new_game_intro_target_map();
+        let playable = self
+            .front_end_menu
+            .intro_transition
+            .begin_from_path_with_overrides(
+                movie_path,
+                &target_map,
+                max_duration_sec,
+                ffmpeg_available,
+                bink2_bridge_override,
+            );
+        if !playable {
+            self.complete_intro_video_handoff();
+        }
+        playable
+    }
+
+    /// Non-blockingly resolves `movie_stem` under `install_root` and starts New Game intro video
+    /// playback, or falls back immediately into `Glacial_P` gameplay when missing/unavailable.
+    pub fn begin_new_game_intro_video_from_install(
+        &mut self,
+        install_root: &Path,
+        movie_stem: &str,
+        max_duration_sec: Option<f32>,
+    ) -> bool {
+        let target_map = self.resolve_new_game_intro_target_map();
+        let playable = self.front_end_menu.intro_transition.begin_from_install(
+            install_root,
+            movie_stem,
+            &target_map,
+            max_duration_sec,
+        );
+        if !playable {
+            self.complete_intro_video_handoff();
+        }
+        playable
+    }
+
+    /// Handles an instant `[Esc]` / `[Space]` / `[Enter]` skip key during an active intro video,
+    /// transitioning immediately into `Skipped` and handing off to `Glacial_P` gameplay.
+    pub fn handle_intro_video_skip_key(&mut self, key: IntroVideoSkipKey) -> bool {
+        if self.front_end_menu.intro_transition.handle_skip_key(key) {
+            self.complete_intro_video_handoff();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Advances an active intro-video transition by `dt_sec` (safely ignoring `NaN` / `±Inf` /
+    /// non-positive deltas) and completes the handoff into `Glacial_P` when finished.
+    pub fn advance_intro_video_transition(&mut self, dt_sec: f32) -> bool {
+        let completed = self.front_end_menu.intro_transition.advance(dt_sec);
+        if completed {
+            self.complete_intro_video_handoff();
+        }
+        completed
+    }
+}
 
 impl Simulation for PlayWorld {
     fn step(&mut self, commands: &[HostCommand], real_dt: Duration) -> Result<Snapshot, SimError> {
         let mut saw_play_input = false;
         let mut saw_action_ads = false;
+        let mut saw_raw_space_skip = false;
         for command in commands {
             match command {
                 HostCommand::Resized { width, height } => self.viewport = (*width, *height),
                 HostCommand::CloseRequested => {
+                    let _ = self.flush_options_best_effort();
                     if self.entered_live_play
                         && !is_front_end_menu_map(&self.map_label)
                         && let Some(bridge) = self.action_bridge.as_ref()
@@ -19,6 +227,9 @@ impl Simulation for PlayWorld {
                 }
                 HostCommand::Play(input) => {
                     saw_play_input = true;
+                    if input.jump {
+                        saw_raw_space_skip = true;
+                    }
                     self.hear(input);
                 }
                 HostCommand::PlayActions(actions) => {
@@ -52,6 +263,7 @@ impl Simulation for PlayWorld {
             }
             if self.fly.is_none() && self.script.is_none() {
                 let modal_open = self.front_end_menu.open
+                    || self.front_end_menu.intro_transition.is_playing()
                     || self.vendors.is_open()
                     || self.inventory.is_open()
                     || self.pause_menu.open
@@ -183,6 +395,47 @@ impl Simulation for PlayWorld {
             let fe_actions = std::mem::take(&mut self.pending_front_end_actions);
             let ft_actions = std::mem::take(&mut self.pending_fast_travel_actions);
 
+            // Interaction priority #-2: active non-blocking New Game intro-video handoff pauses
+            // menu & world simulation cleanly, honors instant `[Esc]` / `[Space]` / `[Enter]` skip,
+            // and transitions cleanly into `Glacial_P` gameplay upon skip or natural end
+            // (**UNVERIFIED** host flow bridge).
+            if self.front_end_menu.intro_transition.is_playing() && self.fly.is_none() {
+                self.cancel_sprint_immediately();
+                self.held = PlayInput::default();
+                let skip_key = if ui_cancel {
+                    Some(IntroVideoSkipKey::Escape)
+                } else if ui_confirm || ui_skill_confirm {
+                    Some(IntroVideoSkipKey::Enter)
+                } else if saw_raw_space_skip || self.jump || input.jump {
+                    Some(IntroVideoSkipKey::Space)
+                } else {
+                    None
+                };
+                saw_raw_space_skip = false;
+                self.jump = false;
+                self.fire = false;
+                self.fire_latched = false;
+                self.turn = (0, 0);
+                self.ads_held = false;
+                self.grenade_throw_latched = false;
+                self.melee_latched = false;
+                self.interact_held = false;
+                self.reset_hold_interact();
+                if let Some(key) = skip_key {
+                    let _ = self.handle_intro_video_skip_key(key);
+                } else {
+                    let _ = self.advance_intro_video_transition(DEFAULT_STEP_SECONDS);
+                }
+                self.accumulator -= dt;
+                taken += 1;
+                if let (Some(segment), Some(cursor)) = (segment, &self.script)
+                    && cursor.at_segment_end()
+                {
+                    self.report_segments_before(segment.saturating_add(1));
+                }
+                continue;
+            }
+
             if actions.front_end_open && self.fly.is_none() {
                 self.pause_menu.open = false;
                 self.fast_travel_menu.open = false;
@@ -247,12 +500,18 @@ impl Simulation for PlayWorld {
                         for opt_act in pending_opts_actions {
                             match opt_act {
                                 OptionsMenuAction::OptionsChanged(opts) => {
+                                    let changed =
+                                        opts.sanitized() != self.user_options.sanitized();
                                     self.apply_user_options(opts);
+                                    if changed {
+                                        self.pause_options_menu.mark_persist_dirty();
+                                    }
                                 }
                                 OptionsMenuAction::SwitchedCategory(cat) => {
                                     self.pause_options_menu.set_category(cat);
                                 }
                                 OptionsMenuAction::Back => {
+                                    let _ = self.flush_options_best_effort();
                                     if let Some(act) = self.front_end_menu.back() {
                                         self.execute_front_end_action(act);
                                         exited_options_this_tick = true;
@@ -270,6 +529,7 @@ impl Simulation for PlayWorld {
                         // `LoadCharacterMovieStage` owns keyboard/mouse input.
                     } else if self.front_end_menu.page == FrontEndPage::Options {
                         if ui_cancel {
+                            let _ = self.flush_options_best_effort();
                             if let Some(act) = self.front_end_menu.back() {
                                 self.execute_front_end_action(act);
                             }
@@ -293,9 +553,11 @@ impl Simulation for PlayWorld {
                                     self.pause_options_menu.handle_key_input(PauseMenuKey::Enter),
                                     Some(OptionsMenuAction::Back)
                                 )
-                                && let Some(act) = self.front_end_menu.back()
                             {
-                                self.execute_front_end_action(act);
+                                let _ = self.flush_options_best_effort();
+                                if let Some(act) = self.front_end_menu.back() {
+                                    self.execute_front_end_action(act);
+                                }
                             }
                             if let Some(changed) = self.pause_options_menu.take_options_changed() {
                                 self.apply_user_options(changed);
@@ -365,9 +627,13 @@ impl Simulation for PlayWorld {
             }
 
             // Drain any pending Pause -> Options edits made directly via `pause_options_menu_mut`
-            // so FOV, 4-bus audio, and input sensitivity/invert-Y/toggles stay live.
+            // so FOV, 4-bus audio, and input sensitivity/invert-Y/toggles stay live. When menus
+            // are closed, flush any dirty changes once cleanly without per-frame disk spam.
             if let Some(changed) = self.pause_options_menu.take_options_changed() {
                 self.apply_user_options(changed);
+                if !self.pause_menu.open && !self.front_end_menu.open {
+                    let _ = self.flush_options_best_effort();
+                }
             }
 
             // Interaction priority #0: Pause Menu pauses combat, movement, and FFYL stepping cleanly
@@ -403,9 +669,15 @@ impl Simulation for PlayWorld {
                                 self.pause_options_menu.set_category(cat);
                             }
                             OptionsMenuAction::OptionsChanged(changed) => {
+                                let mutated =
+                                    changed.sanitized() != self.user_options.sanitized();
                                 self.apply_user_options(changed);
+                                if mutated {
+                                    self.pause_options_menu.mark_persist_dirty();
+                                }
                             }
                             OptionsMenuAction::Back => {
+                                let _ = self.flush_options_best_effort();
                                 self.close_pause_options();
                                 closed_by_click = true;
                             }
@@ -414,6 +686,7 @@ impl Simulation for PlayWorld {
                     if closed_by_click {
                         // Already closed via mouse click on BACK.
                     } else if ui_cancel || actions.pause_toggle {
+                        let _ = self.flush_options_best_effort();
                         self.close_pause_options();
                     } else {
                         if ui_tab_toggle || ui_sort != 0 {
@@ -436,6 +709,7 @@ impl Simulation for PlayWorld {
                                 Some(OptionsMenuAction::Back)
                             )
                         {
+                            let _ = self.flush_options_best_effort();
                             self.close_pause_options();
                         }
                         if let Some(changed) = self.pause_options_menu.take_options_changed() {
@@ -446,6 +720,7 @@ impl Simulation for PlayWorld {
                         }
                     }
                 } else if ui_cancel || actions.pause_toggle {
+                    let _ = self.flush_options_best_effort();
                     self.handle_pause_action(PauseMenuAction::Resume);
                 } else {
                     if ui_nav != 0 {
@@ -459,10 +734,16 @@ impl Simulation for PlayWorld {
                         }
                     }
                     if let Some(act) = clicked_action {
+                        if !matches!(act, PauseMenuAction::ToggleOptionsHint) {
+                            let _ = self.flush_options_best_effort();
+                        }
                         self.handle_pause_action(act);
                     } else if (ui_confirm || ui_skill_confirm)
                         && let Some(act) = self.pause_menu.activate_selected()
                     {
+                        if !matches!(act, PauseMenuAction::ToggleOptionsHint) {
+                            let _ = self.flush_options_best_effort();
+                        }
                         self.handle_pause_action(act);
                     }
                 }
@@ -3654,6 +3935,7 @@ impl Simulation for PlayWorld {
             self.loadout_revision,
         );
         let modal_now = (self.front_end_menu.open
+            || self.front_end_menu.intro_transition.is_playing()
             || self.mission_turn_in.borrow().is_open()
             || self.vendors.is_open()
             || self.inventory.is_open()
@@ -3676,6 +3958,7 @@ impl Simulation for PlayWorld {
             self.melee_latched = false;
             if !self.pause_menu.open {
                 self.pause_options_open = false;
+                let _ = self.flush_options_best_effort();
             }
             self.last_modal_open = modal_now;
         }
@@ -3813,6 +4096,7 @@ impl Simulation for PlayWorld {
             self.sync_host_phaselock_lift(vm_lifted);
         }
         let can_interact_in_world = !(self.front_end_menu.open
+            || self.front_end_menu.intro_transition.is_playing()
             || vendor_ui.is_some()
             || inventory_ui.is_some()
             || pause_menu.is_some()
@@ -4123,6 +4407,7 @@ impl Simulation for PlayWorld {
             .collect();
         floating_damage.extend(self.early_campaign_floating_damage.iter().cloned());
         let modal_active = self.front_end_menu.open
+            || self.front_end_menu.intro_transition.is_playing()
             || self.pause_menu.open
             || self.fast_travel_menu.open
             || self.inventory.is_open()
@@ -4171,6 +4456,7 @@ impl Simulation for PlayWorld {
         let vfx_element_hint = self.active_vfx_element();
         let elemental_bursts = std::mem::take(&mut self.pending_elemental_bursts);
         let minimap_visible = !self.front_end_menu.open
+            && !self.front_end_menu.intro_transition.is_playing()
             && vendor_ui.is_none()
             && inventory_ui.is_none()
             && pause_menu.is_none()
@@ -4255,6 +4541,7 @@ impl Simulation for PlayWorld {
             .as_ref()
             .map_or(true, |ec| ec.is_hud_booted());
         let hide_viewmodel_for_scope = self.front_end_menu.open
+            || self.front_end_menu.intro_transition.is_playing()
             || self.vehicles.is_driving()
             || boss_intro_card.is_some()
             || (!modal_active && self.ads_state.should_hide_viewmodel());
@@ -4265,6 +4552,9 @@ impl Simulation for PlayWorld {
                 || boss_intro_card.is_some()
                 || !hud_booted);
         let grenade_counts = Some((self.grenade_count, self.grenade_max));
+        if finished {
+            let _ = self.flush_options_best_effort();
+        }
         if finished
             && self.entered_live_play
             && self.pending_map_transition.is_none()

@@ -2277,6 +2277,448 @@ pub fn decode_bink1_single_frame(
     frame
 }
 
+// ------------------------------------------------------------------------------- non-blocking intro transition
+
+/// Default opening gameplay map handed off to once a New Game intro video finishes, is skipped,
+/// or falls back cleanly (**UNVERIFIED** host flow default; AI-assisted (Antigravity / remote zuhuPC worker)).
+pub const DEFAULT_INTRO_FALLBACK_MAP: &str = "Glacial_P";
+
+/// Default finite safety timeout (seconds) when starting an intro video transition without a
+/// shorter finite movie duration (**UNVERIFIED** host tuning).
+pub const DEFAULT_INTRO_MAX_DURATION_SEC: f32 = 180.0;
+
+/// Lower clamp bound (seconds) for [`IntroVideoTransitionState`] finite timeouts (**UNVERIFIED**).
+pub const MIN_INTRO_MAX_DURATION_SEC: f32 = 0.25;
+
+/// Upper clamp bound (seconds) for [`IntroVideoTransitionState`] finite timeouts (**UNVERIFIED**).
+pub const MAX_INTRO_MAX_DURATION_SEC: f32 = 600.0;
+
+/// Instant skip keys accepted during an active New Game intro-video handoff (`[Esc]`, `[Space]`,
+/// `[Enter]`; **UNVERIFIED** host input mapping).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IntroVideoSkipKey {
+    Escape,
+    Space,
+    Enter,
+}
+
+/// Non-blocking New Game intro-video transition state machine bridging `.bik` playback,
+/// instant `[Esc]` / `[Space]` / `[Enter]` skip keys, finite timeout clamping, and immediate
+/// fallback into `Glacial_P` gameplay when the `.bik` file, `ffmpeg`, or `bink2_bridge` is
+/// unavailable (zero blocking on the main thread; **UNVERIFIED** host flow helper;
+/// AI-assisted (Antigravity / remote zuhuPC worker)).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum IntroVideoTransitionState {
+    /// No intro video handoff is active.
+    #[default]
+    Idle,
+    /// Intro video is actively playing with finite clamped timeout and microsecond elapsed clock.
+    Playing {
+        movie_stem: String,
+        target_map: String,
+        elapsed_us: u64,
+        max_duration_us: u64,
+    },
+    /// Player pressed `[Esc]`, `[Space]`, or `[Enter]` for instant transition to `target_map`.
+    Skipped {
+        target_map: String,
+        elapsed_us: u64,
+    },
+    /// Intro video finished naturally (stream EOF or finite timeout clamp reached).
+    Completed {
+        target_map: String,
+        elapsed_us: u64,
+    },
+    /// `.bik` file or required decoder (`ffmpeg` / `bink2_bridge` + `bink2w32.dll`) was
+    /// unavailable; immediately hands off to `target_map` (`Glacial_P`) without blocking.
+    FallbackUnavailable {
+        target_map: String,
+        reason: String,
+    },
+}
+
+fn sanitize_intro_target_map(target_map: &str) -> String {
+    let trimmed = target_map.trim();
+    if trimmed.is_empty() {
+        DEFAULT_INTRO_FALLBACK_MAP.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn sanitize_intro_duration_us(max_duration_sec: f32) -> u64 {
+    let clamped_sec = if max_duration_sec.is_finite() && max_duration_sec > 0.0 {
+        max_duration_sec.clamp(MIN_INTRO_MAX_DURATION_SEC, MAX_INTRO_MAX_DURATION_SEC)
+    } else {
+        DEFAULT_INTRO_MAX_DURATION_SEC
+    };
+    (f64::from(clamped_sec) * 1_000_000.0).round() as u64
+}
+
+fn probe_intro_movie_non_blocking(
+    movie_path: &Path,
+    ffmpeg_available: Option<bool>,
+    bink2_bridge_override: Option<&std::ffi::OsStr>,
+) -> Result<Bink1Header, String> {
+    let mut file = File::open(movie_path)
+        .map_err(|e| format!("intro movie unavailable ({}): {e}", movie_path.display()))?;
+    let mut buf = [0u8; 44];
+    let n = file.read(&mut buf).map_err(|e| {
+        format!(
+            "intro movie header read failed ({}): {e}",
+            movie_path.display()
+        )
+    })?;
+
+    if n >= 4 && &buf[0..3] == b"KB2" {
+        let header = parse_bink2_header(&buf[..n]).map_err(|e| e.to_string())?;
+        let bridge_exe = match bink2_bridge_override {
+            Some(ov) => resolve_bink2_bridge_exe_with_override(Some(ov)),
+            None => resolve_bink2_bridge_exe(),
+        };
+        if bridge_exe.is_none() {
+            return Err("bink2_bridge executable unavailable".to_string());
+        }
+        if resolve_installed_bink2_dll(movie_path).is_none() {
+            return Err("installed bink2w32.dll unavailable".to_string());
+        }
+        #[cfg(not(windows))]
+        if resolve_wine_executable().is_none() {
+            return Err("wine executable unavailable for bink2_bridge".to_string());
+        }
+        return Ok(header);
+    }
+
+    let header = parse_bink1_header(&buf[..n]).map_err(|e| e.to_string())?;
+    let has_ffmpeg = ffmpeg_available.unwrap_or_else(|| find_ffmpeg_executable().is_some());
+    if !has_ffmpeg {
+        return Err("ffmpeg decoder unavailable for Bink 1 movie".to_string());
+    }
+    Ok(header)
+}
+
+impl IntroVideoTransitionState {
+    /// Starts an active `Playing` transition for `movie_stem` handing off into `target_map`
+    /// (`Glacial_P` if empty) with `max_duration_sec` clamped strictly into
+    /// `[MIN_INTRO_MAX_DURATION_SEC, MAX_INTRO_MAX_DURATION_SEC]`.
+    pub fn begin_playing(
+        &mut self,
+        movie_stem: impl Into<String>,
+        target_map: &str,
+        max_duration_sec: f32,
+    ) {
+        let stem = movie_stem.into();
+        let clean_stem = if stem.trim().is_empty() {
+            "MegaIntro".to_string()
+        } else {
+            stem
+        };
+        *self = Self::Playing {
+            movie_stem: clean_stem,
+            target_map: sanitize_intro_target_map(target_map),
+            elapsed_us: 0,
+            max_duration_us: sanitize_intro_duration_us(max_duration_sec),
+        };
+    }
+
+    /// Immediately transitions into [`Self::FallbackUnavailable`] targeting `target_map`
+    /// (`Glacial_P` if empty) with a diagnostic `reason`.
+    pub fn begin_fallback_unavailable(&mut self, target_map: &str, reason: impl Into<String>) {
+        *self = Self::FallbackUnavailable {
+            target_map: sanitize_intro_target_map(target_map),
+            reason: reason.into(),
+        };
+    }
+
+    /// Performs a fast, non-blocking header + decoder availability probe on `movie_path` (zero
+    /// subprocess spawns on the main thread). Transitions into [`Self::Playing`] and returns
+    /// `true` when playable; otherwise transitions immediately into [`Self::FallbackUnavailable`]
+    /// targeting `target_map` (`Glacial_P`) and returns `false`.
+    pub fn begin_from_path(
+        &mut self,
+        movie_path: &Path,
+        target_map: &str,
+        max_duration_sec: Option<f32>,
+    ) -> bool {
+        self.begin_from_path_with_overrides(movie_path, target_map, max_duration_sec, None, None)
+    }
+
+    /// Pure testable variant of [`Self::begin_from_path`] allowing explicit `ffmpeg` /
+    /// `bink2_bridge` availability overrides without mutating process-global environment variables.
+    pub fn begin_from_path_with_overrides(
+        &mut self,
+        movie_path: &Path,
+        target_map: &str,
+        max_duration_sec: Option<f32>,
+        ffmpeg_available: Option<bool>,
+        bink2_bridge_override: Option<&std::ffi::OsStr>,
+    ) -> bool {
+        match probe_intro_movie_non_blocking(movie_path, ffmpeg_available, bink2_bridge_override) {
+            Ok(header) => {
+                let stem = movie_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("MegaIntro");
+                let dur = match max_duration_sec {
+                    Some(explicit) if explicit.is_finite() && explicit > 0.0 => explicit,
+                    _ => {
+                        let hdr_dur = header.duration_sec();
+                        if hdr_dur.is_finite() && hdr_dur > 0.0 {
+                            hdr_dur as f32
+                        } else {
+                            DEFAULT_INTRO_MAX_DURATION_SEC
+                        }
+                    }
+                };
+                self.begin_playing(stem, target_map, dur);
+                true
+            }
+            Err(reason) => {
+                self.begin_fallback_unavailable(target_map, reason);
+                false
+            }
+        }
+    }
+
+    /// Resolves `movie_stem` under `install_root` (base or DLC movies folders) without spawning
+    /// any subprocesses. Enters [`Self::Playing`] (`true`) when playable, or falls back
+    /// immediately to [`Self::FallbackUnavailable`] targeting `target_map` (`false`).
+    pub fn begin_from_install(
+        &mut self,
+        install_root: &Path,
+        movie_stem: &str,
+        target_map: &str,
+        max_duration_sec: Option<f32>,
+    ) -> bool {
+        self.begin_from_install_with_overrides(
+            install_root,
+            movie_stem,
+            target_map,
+            max_duration_sec,
+            None,
+            None,
+        )
+    }
+
+    /// Pure testable variant of [`Self::begin_from_install`] with explicit decoder overrides.
+    pub fn begin_from_install_with_overrides(
+        &mut self,
+        install_root: &Path,
+        movie_stem: &str,
+        target_map: &str,
+        max_duration_sec: Option<f32>,
+        ffmpeg_available: Option<bool>,
+        bink2_bridge_override: Option<&std::ffi::OsStr>,
+    ) -> bool {
+        let Some(movie_path) = resolve_bink_movie(install_root, movie_stem) else {
+            self.begin_fallback_unavailable(
+                target_map,
+                format!("intro movie {movie_stem:?} not found under install"),
+            );
+            return false;
+        };
+        self.begin_from_path_with_overrides(
+            &movie_path,
+            target_map,
+            max_duration_sec,
+            ffmpeg_available,
+            bink2_bridge_override,
+        )
+    }
+
+    /// Advances an active [`Self::Playing`] intro transition by `dt_sec` seconds, ignoring
+    /// non-finite (`NaN`, `±Inf`) or non-positive (`<= 0.0`) deltas cleanly. Returns `true` on the
+    /// exact tick that transitions from `Playing` into `Completed`.
+    pub fn advance(&mut self, dt_sec: f32) -> bool {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return false;
+        }
+        let Self::Playing {
+            target_map,
+            elapsed_us,
+            max_duration_us,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let max_sec = (*max_duration_us as f64) / 1_000_000.0;
+        let clamped_dt = f64::from(dt_sec).min(max_sec);
+        let delta_us = (clamped_dt * 1_000_000.0).round() as u64;
+        *elapsed_us = elapsed_us.saturating_add(delta_us).min(*max_duration_us);
+        if *elapsed_us >= *max_duration_us {
+            let next_map = target_map.clone();
+            let final_us = *elapsed_us;
+            *self = Self::Completed {
+                target_map: next_map,
+                elapsed_us: final_us,
+            };
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Polls an optional live [`BinkVideoPlayer`] without blocking and advances the finite timeout
+    /// clock. Transitions to [`Self::Completed`] immediately upon either stream EOF or timeout.
+    pub fn advance_with_player(
+        &mut self,
+        dt_sec: f32,
+        player: Option<&mut BinkVideoPlayer>,
+    ) -> bool {
+        if !self.is_playing() {
+            return false;
+        }
+        if let Some(p) = player {
+            let safe_dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+                dt_sec
+            } else {
+                0.0
+            };
+            let _ = p.poll_frame_dt(safe_dt);
+            if p.is_finished() {
+                return self.mark_stream_finished();
+            }
+        }
+        self.advance(dt_sec)
+    }
+
+    /// Transitions an active [`Self::Playing`] intro cleanly into [`Self::Completed`] upon stream
+    /// EOF. Returns `true` only if this call performed the transition.
+    pub fn mark_stream_finished(&mut self) -> bool {
+        let Self::Playing {
+            target_map,
+            elapsed_us,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let next_map = target_map.clone();
+        let final_us = *elapsed_us;
+        *self = Self::Completed {
+            target_map: next_map,
+            elapsed_us: final_us,
+        };
+        true
+    }
+
+    /// Handles an instant skip key (`[Esc]`, `[Space]`, or `[Enter]`) during [`Self::Playing`],
+    /// transitioning immediately to [`Self::Skipped`] and returning `true`.
+    pub fn handle_skip_key(&mut self, key: IntroVideoSkipKey) -> bool {
+        match key {
+            IntroVideoSkipKey::Escape | IntroVideoSkipKey::Space | IntroVideoSkipKey::Enter => {
+                self.request_skip()
+            }
+        }
+    }
+
+    /// Immediately skips an active [`Self::Playing`] intro into [`Self::Skipped`], returning
+    /// `true` iff a transition occurred.
+    pub fn request_skip(&mut self) -> bool {
+        let Self::Playing {
+            target_map,
+            elapsed_us,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let next_map = target_map.clone();
+        let final_us = *elapsed_us;
+        *self = Self::Skipped {
+            target_map: next_map,
+            elapsed_us: final_us,
+        };
+        true
+    }
+
+    /// Resets back to [`Self::Idle`].
+    pub fn reset(&mut self) {
+        *self = Self::Idle;
+    }
+
+    pub const fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle)
+    }
+
+    pub const fn is_playing(&self) -> bool {
+        matches!(self, Self::Playing { .. })
+    }
+
+    pub const fn is_skipped(&self) -> bool {
+        matches!(self, Self::Skipped { .. })
+    }
+
+    pub const fn is_completed(&self) -> bool {
+        matches!(self, Self::Completed { .. })
+    }
+
+    pub const fn is_fallback_unavailable(&self) -> bool {
+        matches!(self, Self::FallbackUnavailable { .. })
+    }
+
+    /// Returns `true` once the intro transition has resolved (`Skipped`, `Completed`, or
+    /// `FallbackUnavailable`) and gameplay handoff to [`Self::ready_target_map`] may proceed.
+    pub const fn is_ready_for_gameplay(&self) -> bool {
+        matches!(
+            self,
+            Self::Skipped { .. } | Self::Completed { .. } | Self::FallbackUnavailable { .. }
+        )
+    }
+
+    /// Target map associated with this transition (`None` while [`Self::Idle`]).
+    pub fn target_map(&self) -> Option<&str> {
+        match self {
+            Self::Idle => None,
+            Self::Playing { target_map, .. }
+            | Self::Skipped { target_map, .. }
+            | Self::Completed { target_map, .. }
+            | Self::FallbackUnavailable { target_map, .. } => Some(target_map.as_str()),
+        }
+    }
+
+    /// Target gameplay map ready to launch (`Some("Glacial_P")` once `Skipped`, `Completed`, or
+    /// `FallbackUnavailable`; `None` while `Idle` or still `Playing`).
+    pub fn ready_target_map(&self) -> Option<&str> {
+        if self.is_ready_for_gameplay() {
+            self.target_map()
+        } else {
+            None
+        }
+    }
+
+    /// Elapsed playback time in finite seconds (`0.0` in `Idle` or `FallbackUnavailable`).
+    pub fn elapsed_sec(&self) -> f32 {
+        let us = match self {
+            Self::Playing { elapsed_us, .. }
+            | Self::Skipped { elapsed_us, .. }
+            | Self::Completed { elapsed_us, .. } => *elapsed_us,
+            Self::Idle | Self::FallbackUnavailable { .. } => 0,
+        };
+        ((us as f64) / 1_000_000.0) as f32
+    }
+
+    /// Finite clamped timeout duration (seconds) while [`Self::Playing`].
+    pub fn max_duration_sec(&self) -> Option<f32> {
+        match self {
+            Self::Playing {
+                max_duration_us, ..
+            } => Some(((*max_duration_us as f64) / 1_000_000.0) as f32),
+            _ => None,
+        }
+    }
+
+    /// Diagnostic fallback reason while [`Self::FallbackUnavailable`].
+    pub fn fallback_reason(&self) -> Option<&str> {
+        match self {
+            Self::FallbackUnavailable { reason, .. } => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2404,6 +2846,52 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn intro_video_transition_state_skip_timeout_nan_guard_and_fallback() {
+        let mut st = IntroVideoTransitionState::default();
+        assert!(st.is_idle());
+        assert!(!st.is_ready_for_gameplay());
+        assert_eq!(st.ready_target_map(), None);
+
+        // Non-finite duration falls back to DEFAULT_INTRO_MAX_DURATION_SEC and empty map to Glacial_P.
+        st.begin_playing("MegaIntro", "", f32::NAN);
+        assert!(st.is_playing());
+        assert_eq!(st.target_map(), Some(DEFAULT_INTRO_FALLBACK_MAP));
+        assert_eq!(st.max_duration_sec(), Some(DEFAULT_INTRO_MAX_DURATION_SEC));
+
+        // NaN / Inf / negative dt are safe no-ops.
+        assert!(!st.advance(f32::NAN));
+        assert!(!st.advance(f32::INFINITY));
+        assert!(!st.advance(f32::NEG_INFINITY));
+        assert!(!st.advance(-0.5));
+        assert_eq!(st.elapsed_sec(), 0.0);
+
+        // Instant skip keys transition Playing -> Skipped.
+        assert!(st.handle_skip_key(IntroVideoSkipKey::Space));
+        assert!(st.is_skipped());
+        assert!(st.is_ready_for_gameplay());
+        assert_eq!(st.ready_target_map(), Some(DEFAULT_INTRO_FALLBACK_MAP));
+        assert!(!st.handle_skip_key(IntroVideoSkipKey::Escape));
+
+        // Natural end transition with finite timeout clamp.
+        st.begin_playing("MegaIntro", "Glacial_P", 0.5);
+        assert!(!st.advance(0.25));
+        assert!(st.is_playing());
+        assert!(st.advance(0.3));
+        assert!(st.is_completed());
+        assert_eq!(st.ready_target_map(), Some("Glacial_P"));
+
+        // Missing path triggers immediate FallbackUnavailable.
+        let missing = std::env::temp_dir().join(format!(
+            "ow-intro-missing-{}.bik",
+            std::process::id()
+        ));
+        assert!(!st.begin_from_path(&missing, "Glacial_P", None));
+        assert!(st.is_fallback_unavailable());
+        assert!(st.is_ready_for_gameplay());
+        assert_eq!(st.ready_target_map(), Some("Glacial_P"));
     }
 
     #[test]
