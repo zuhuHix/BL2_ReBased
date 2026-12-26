@@ -1574,6 +1574,7 @@ fn adjust_damage_stages(
         if shield_runs_hook
             && let Some(v) = victim
             && crate::hit_region_cap::has_callback_reachable_kismet_with_world(vm, v)?
+            && crate::hit_region_cap::kismet_hit_region_hook_off(vm)?.is_none()
         {
             return Err(NotYet::not_ported(
                 crate::hit_region_cap::KISMET,

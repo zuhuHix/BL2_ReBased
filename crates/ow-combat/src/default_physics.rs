@@ -63,6 +63,60 @@ pub const COLLISION_COMPONENT_REFRESH: &str =
 pub const TOUCH_DRAIN_LIMIT: &str =
     "Actor.SetCollision: Touching drain exceeded 1024 iterations with contacts remaining";
 const MAX_TOUCH_DRAIN_STEPS: usize = 1024;
+
+/// Phase passed to [`CollisionComponentRefreshHookOff`] during `Actor.SetCollision` (`bCollideActors: true -> false`)
+/// (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §3.1, UNVERIFIED in the running game).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollisionRefreshPhase {
+    /// Before storing the new collision flags (after `Touching` drain and `UnTouch` callbacks).
+    ClearCachedState,
+    /// After storing the new collision flags and before `CollisionChanged`, on live non-`bDeleteMe` actors.
+    RefreshLiveComponents,
+}
+
+/// Off-only VM service hook enabling attached-component collision-state teardown and live component refresh during
+/// `Actor.SetCollision` (`bCollideActors: true -> false`). Without this service registered, `SetCollision` retains
+/// its strict write-free `NotYet::not_ported(COLLISION_COMPONENT_REFRESH)` refusal (UNVERIFIED in the running game).
+#[derive(Clone, Copy)]
+pub struct CollisionComponentRefreshHookOff(
+    pub fn(&mut Vm, ObjRef, CollisionRefreshPhase) -> Result<(), VmError>,
+);
+
+fn collision_refresh_hook_off(
+    vm: &Vm,
+) -> Result<Option<fn(&mut Vm, ObjRef, CollisionRefreshPhase) -> Result<(), VmError>>, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(None);
+    }
+    match vm.service::<CollisionComponentRefreshHookOff>() {
+        Some(svc) => Ok(Some(
+            svc.try_borrow()
+                .map_err(|_| VmError::ServiceBorrowed("CollisionComponentRefreshHookOff"))?
+                .0,
+        )),
+        None => Ok(None),
+    }
+}
+
+fn actor_is_live_for_refresh(vm: &Vm, actor: ObjRef) -> Result<bool, VmError> {
+    let class = vm.space.heap.get(actor)?.class;
+    let Some(p_del) = vm.space.prop(class, "bDeleteMe") else {
+        return Ok(true);
+    };
+    if vm.defs.is_skipped_or_inherited(&vm.space, actor, p_del) {
+        return Ok(true);
+    }
+    let Some(decl) = vm.space.classes.decl(p_del) else {
+        return Ok(true);
+    };
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Bool) {
+        return Ok(true);
+    }
+    match vm.space.read(actor, PropAddr::scalar(p_del))? {
+        Value::Bool(b) => Ok(!*b),
+        _ => Ok(true),
+    }
+}
 pub const CAN_CLOAK: &str = "WillowGame.WillowPawn.StaticCanCloak";
 pub const SET_CAN_CLOAK: &str = "WillowGame.WillowPawn.StaticSetCanCloak";
 const WHAT: &str = "WillowPawn.SetDefaultPhysics";
@@ -325,10 +379,11 @@ fn preflight_event(vm: &Vm, o: ObjRef, fn_name: &str, args: Vec<Value>) -> Resul
 }
 
 /// Write-free preflight for `Actor.SetCollision` `bCollideActors: true -> false`
-/// (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §3.1): until world/actor-layer component collision-state teardown
-/// and live attached-component refresh are ported, refuse write-free with `NotYet::not_ported` whenever the actor
-/// carries any attached component (`CollisionComponent`, `Components`, or `AllComponents`).
-fn preflight_no_attached_components(vm: &Vm, pawn: ObjRef) -> Result<(), VmError> {
+/// (`NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md` §3.1): checks attached components (`CollisionComponent`,
+/// `Components`, `AllComponents`). Returns `Ok(true)` when at least one non-null attached component is present and
+/// [`CollisionComponentRefreshHookOff`] is registered in `ParityMode::Off`; otherwise refuses write-free with
+/// `NotYet::not_ported(COLLISION_COMPONENT_REFRESH)`.
+fn preflight_attached_components(vm: &Vm, pawn: ObjRef) -> Result<bool, VmError> {
     let class = vm.space.heap.get(pawn)?.class;
     if vm.space.classes.get_layout(class).is_some_and(|l| !l.is_defined()) {
         return Err(NotYet::not_read(
@@ -337,6 +392,8 @@ fn preflight_no_attached_components(vm: &Vm, pawn: ObjRef) -> Result<(), VmError
         )
         .into());
     }
+    let has_hook = collision_refresh_hook_off(vm)?.is_some();
+    let mut has_attached = false;
     if let Some(p_col_comp) = vm.space.prop(class, "CollisionComponent") {
         if vm.defs.is_skipped_or_inherited(&vm.space, pawn, p_col_comp) {
             return Err(NotYet::not_read(
@@ -356,7 +413,10 @@ fn preflight_no_attached_components(vm: &Vm, pawn: ObjRef) -> Result<(), VmError
         match vm.space.read(pawn, PropAddr::scalar(p_col_comp))? {
             Value::Object(None) => {}
             Value::Object(Some(_)) => {
-                return Err(NotYet::not_ported(COLLISION_COMPONENT_REFRESH, GAPS_RECORD).into());
+                if !has_hook {
+                    return Err(NotYet::not_ported(COLLISION_COMPONENT_REFRESH, GAPS_RECORD).into());
+                }
+                has_attached = true;
             }
             other => {
                 return Err(bad(format!(
@@ -394,7 +454,10 @@ fn preflight_no_attached_components(vm: &Vm, pawn: ObjRef) -> Result<(), VmError
             match item {
                 Value::Object(None) => {}
                 Value::Object(Some(_)) => {
-                    return Err(NotYet::not_ported(COLLISION_COMPONENT_REFRESH, GAPS_RECORD).into());
+                    if !has_hook {
+                        return Err(NotYet::not_ported(COLLISION_COMPONENT_REFRESH, GAPS_RECORD).into());
+                    }
+                    has_attached = true;
                 }
                 other => {
                     return Err(bad(format!(
@@ -405,7 +468,7 @@ fn preflight_no_attached_components(vm: &Vm, pawn: ObjRef) -> Result<(), VmError
             }
         }
     }
-    Ok(())
+    Ok(has_attached)
 }
 
 /// Write-free preflight for `Actor.SetCollision(new_col, new_block, new_ignore)` on `actor`
@@ -430,7 +493,7 @@ pub(crate) fn plan_set_collision(
     }
     let drain_touching = cur_col && !new_col;
     if drain_touching {
-        preflight_no_attached_components(vm, actor)?;
+        let _ = preflight_attached_components(vm, actor)?;
         let class = vm.space.heap.get(actor)?.class;
         if let Some(p_touch) = vm.space.prop(class, "Touching") {
             if vm.defs.is_skipped_or_inherited(&vm.space, actor, p_touch) {
@@ -548,14 +611,28 @@ pub(crate) fn commit_set_collision(vm: &mut Vm, actor: ObjRef, col: &CollisionPl
         return Err(NotYet::layer_absent(SPATIAL_COLLISION_ENABLE, "spatial collision", GAPS_RECORD).into());
     }
     let need_drain = col.drain_touching || (live_col && !col.collide_actors);
+    let mut refresh_attached = false;
     if need_drain {
-        preflight_no_attached_components(vm, actor)?;
+        let _ = preflight_attached_components(vm, actor)?;
         drain_touching_pairs(vm, actor)?;
-        preflight_no_attached_components(vm, actor)?;
+        let has_attached = preflight_attached_components(vm, actor)?;
+        if has_attached {
+            let Some(hook) = collision_refresh_hook_off(vm)? else {
+                return Err(NotYet::not_ported(COLLISION_COMPONENT_REFRESH, GAPS_RECORD).into());
+            };
+            hook(vm, actor, CollisionRefreshPhase::ClearCachedState)?;
+            refresh_attached = true;
+        }
     }
     vm.space.write(actor, PropAddr::scalar(col.p_col), Value::Bool(col.collide_actors))?;
     vm.space.write(actor, PropAddr::scalar(col.p_block), Value::Bool(col.block_actors))?;
     vm.space.write(actor, PropAddr::scalar(col.p_ignore), Value::Bool(col.ignore_encroachers))?;
+    if refresh_attached && actor_is_live_for_refresh(vm, actor)? {
+        let Some(hook) = collision_refresh_hook_off(vm)? else {
+            return Err(NotYet::not_ported(COLLISION_COMPONENT_REFRESH, GAPS_RECORD).into());
+        };
+        hook(vm, actor, CollisionRefreshPhase::RefreshLiveComponents)?;
+    }
     if let Some(f) = preflight_event(vm, actor, "CollisionChanged", Vec::new())? {
         vm.call(f, Some(actor), Vec::new())?;
     }
@@ -722,6 +799,29 @@ pub fn past_the_gates(vm: &mut Vm, pawn: ObjRef) -> Result<(), VmError> {
         commit_set_collision(vm, pawn, &col).map_err(|e| mark(vm, e))?;
     }
     Ok(())
+}
+
+/// Applies `Actor.SetCollision(new_col, new_block, new_ignore)` through the shared write-free preflight and
+/// live commit path (UNVERIFIED in the running game). Wraps post-write failures with `after_partial_writes`.
+pub fn apply_set_collision(
+    vm: &mut Vm,
+    actor: ObjRef,
+    new_col: bool,
+    new_block: bool,
+    new_ignore: bool,
+) -> Result<(), VmError> {
+    let Some(col) = plan_set_collision(vm, actor, new_col, new_block, new_ignore)? else {
+        return Ok(());
+    };
+    let before = Counters::read(vm);
+    let code_loads = vm.class_code_loads();
+    commit_set_collision(vm, actor, &col).map_err(|e| {
+        if before.moved(vm) || vm.class_code_loads() != code_loads {
+            after_partial_writes(e)
+        } else {
+            e
+        }
+    })
 }
 
 /// Binds the can-cloak natives in Off (keep-existing).
