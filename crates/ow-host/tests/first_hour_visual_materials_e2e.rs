@@ -171,8 +171,9 @@ fn assert_finite_rgb(rgb: [f32; 3], label: &str) {
 
 #[test]
 fn synthetic_ink_sobel_edges_sky_flat_nan_and_foreground_viewmodel() {
-    // Resolution-scaled TexelOffset: ±2 at <=1080p, ±4 at 4K.
-    assert_eq!(willow_ink_tap_stride(1280, 720), (2, 2));
+    // Proportional resolution-scaled TexelOffset (Wave 38, UNVERIFIED vs live BL2 720p):
+    // ±1 at 720p, ±2 at 1080p, ±4 at 4K.
+    assert_eq!(willow_ink_tap_stride(1280, 720), (1, 1));
     assert_eq!(willow_ink_tap_stride(1920, 1080), (2, 2));
     assert_eq!(willow_ink_tap_stride(3840, 2160), (4, 4));
 

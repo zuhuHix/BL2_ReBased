@@ -312,14 +312,15 @@ fn combat_vfx_and_first_hour_ambient_weather_caps_under_nan_and_extreme_dt() {
 
 #[test]
 fn ink_resolution_crispness_nan_and_snow_sky_horizon_resilience() {
-    // Resolution tap stride scaling across 1280x720..3840x2160 + zero/extreme viewports.
-    assert_eq!(willow_ink_tap_stride(0, 0), (2, 2));
-    assert_eq!(willow_ink_tap_stride(1280, 720), (2, 2));
+    // Proportional resolution tap stride scaling across 1280x720..3840x2160 + zero/extreme
+    // viewports (Wave 38, UNVERIFIED vs live BL2 720p: `<1080p` floors at 1 instead of 2).
+    assert_eq!(willow_ink_tap_stride(0, 0), (1, 1));
+    assert_eq!(willow_ink_tap_stride(1280, 720), (1, 1));
     assert_eq!(willow_ink_tap_stride(1920, 1080), (2, 2));
     assert_eq!(willow_ink_tap_stride(2560, 1440), (3, 3));
     assert_eq!(willow_ink_tap_stride(3840, 2160), (4, 4));
     let (sx_max, sy_max) = willow_ink_tap_stride(u32::MAX, u32::MAX);
-    assert!((2..=16).contains(&sx_max) && (2..=16).contains(&sy_max));
+    assert!((1..=16).contains(&sx_max) && (1..=16).contains(&sy_max));
 
     // Zero viewport & NaN/Inf InkParams sanitization.
     let raw = InkParams {
