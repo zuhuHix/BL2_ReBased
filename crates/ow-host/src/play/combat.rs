@@ -3,6 +3,70 @@
 
 use super::*;
 
+/// Maximum safe upward hop velocity (uu/s) applied by radial knockback impulses (**UNVERIFIED**).
+const MAX_RADIAL_KNOCKBACK_UP_UU_S: f64 = 360.0;
+
+impl PlayWorld {
+    /// Applies a bounded, finite-guarded radial knockback impulse to the player mover velocity
+    /// away from `origin` (**UNVERIFIED** host feel; AI-assisted (Antigravity / Gemini Helium)).
+    ///
+    /// Suppressed cleanly (returns `false` without mutating velocity) when:
+    /// - driving a vehicle,
+    /// - dead / downed / respawning (`host_down.phase() != DownPhase::Alive`),
+    /// - any interactive menu modal is open, or
+    /// - any coordinate, velocity, or impulse parameter is non-finite / out of range.
+    pub fn apply_radial_player_knockback(
+        &mut self,
+        origin: [f64; 3],
+        horizontal_push_uu_s: f64,
+        upward_hop_uu_s: f64,
+        max_xy_speed_uu_s: f64,
+    ) -> bool {
+        if self.vehicles.is_driving()
+            || self.host_down.phase() != DownPhase::Alive
+            || self.pause_menu.open
+            || self.front_end_menu.open
+            || self.vendors.is_open()
+            || self.inventory.is_open()
+            || self.fast_travel_menu.open
+        {
+            return false;
+        }
+        if !origin.iter().all(|c| c.is_finite())
+            || !self.mover.location.iter().all(|c| c.is_finite())
+            || !self.mover.velocity.iter().all(|c| c.is_finite())
+            || !horizontal_push_uu_s.is_finite()
+            || horizontal_push_uu_s <= 0.0
+            || !upward_hop_uu_s.is_finite()
+            || upward_hop_uu_s < 0.0
+            || !max_xy_speed_uu_s.is_finite()
+            || max_xy_speed_uu_s <= 0.0
+        {
+            return false;
+        }
+        let dx = self.mover.location[0] - origin[0];
+        let dy = self.mover.location[1] - origin[1];
+        let len = ow_core::num::sqrt_f64(dx * dx + dy * dy);
+        if !len.is_finite() {
+            return false;
+        }
+        let bound_xy = max_xy_speed_uu_s.min(1600.0);
+        if len > 1e-3 {
+            let next_vx = self.mover.velocity[0] + (dx / len) * horizontal_push_uu_s;
+            let next_vy = self.mover.velocity[1] + (dy / len) * horizontal_push_uu_s;
+            if next_vx.is_finite() && next_vy.is_finite() {
+                self.mover.velocity[0] = next_vx.clamp(-bound_xy, bound_xy);
+                self.mover.velocity[1] = next_vy.clamp(-bound_xy, bound_xy);
+            }
+        }
+        if upward_hop_uu_s > 0.0 {
+            let hop = upward_hop_uu_s.min(MAX_RADIAL_KNOCKBACK_UP_UU_S);
+            self.mover.velocity[2] = self.mover.velocity[2].max(hop);
+        }
+        true
+    }
+}
+
 /// Per-frame live projectile & explosion visual samples published from [`PlayWorld`] to [`PlayDrawer`] over
 /// [`ActionBridge`] (zero overhead when no projectiles or explosions are active; lane W2B, **UNVERIFIED**).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -3415,22 +3479,18 @@ impl PlayWorld {
                     let _ = self.trigger_explosion_camera_shake(origin, 900.0, 0.72);
                 }
                 // Blazing charge shockwave pushes the player radially outward (`UNVERIFIED` host stand-in).
-                if is_flynt_cloak_active && hit.damage >= 18.0 && !self.vehicles.is_driving() {
-                    let dx = player_loc[0] - origin[0];
-                    let dy = player_loc[1] - origin[1];
-                    let len = ow_core::num::sqrt_f64(dx * dx + dy * dy);
-                    if len.is_finite() && len > 1e-3 {
-                        let push_xy = 360.0;
-                        self.mover.velocity[0] = (self.mover.velocity[0] + (dx / len) * push_xy)
-                            .clamp(-1200.0, 1200.0);
-                        self.mover.velocity[1] = (self.mover.velocity[1] + (dy / len) * push_xy)
-                            .clamp(-1200.0, 1200.0);
-                        self.mover.velocity[2] = self.mover.velocity[2].max(180.0);
-                    }
+                if is_flynt_cloak_active && hit.damage >= 18.0 {
+                    let _ = self.apply_radial_player_knockback(origin, 360.0, 180.0, 1200.0);
                     "flynt_flame_cloak_shockwave"
                 } else {
                     "flynt_flame_cloak_aura"
                 }
+            } else if hit.archetype == crate::ai::WorldEnemyKind::BossCaptainFlynt
+                && hit.damage >= 15.0
+            {
+                // Captain Flynt fiery melee slam knockback (`UNVERIFIED` host stand-in).
+                let _ = self.apply_radial_player_knockback(origin, 260.0, 140.0, 1200.0);
+                "flynt_melee_slam"
             } else {
                 "world_encounter_melee"
             };
@@ -3571,42 +3631,51 @@ impl PlayWorld {
                 {
                     direct_hit_ids.push(dh.projectile_id);
                     hits_to_apply.push((dh.damage as f32, dh.point));
+                    // Apply bounded radial knockback from Bullymong / Knuckle Dragger thrown boulder
+                    // direct hits (`UNVERIFIED` host feel).
+                    if dh.kind == crate::projectiles::ProjectileKind::ThrownRock {
+                        let _ = self.apply_radial_player_knockback(dh.point, 280.0, 130.0, 1100.0);
+                    }
                 }
             }
             for sh in &rock_rep.splash_hits {
+                let already_direct = direct_hit_ids.contains(&sh.projectile_id);
                 if sh.target == self.target_registry.player_obj
-                    && !direct_hit_ids.contains(&sh.projectile_id)
+                    && !already_direct
                     && sh.damage.is_finite()
                     && sh.damage > 0.0
                 {
                     hits_to_apply.push((sh.damage as f32, sh.origin));
                 }
-                // Apply radial knockback impulse strictly from Big Bertha cannon shell blasts
-                // (never Bullymong thrown boulders; `UNVERIFIED`).
-                if sh.kind == crate::projectiles::ProjectileKind::CannonShell
-                    && sh.target == self.target_registry.player_obj
-                    && sh.momentum.iter().all(|c| c.is_finite())
+                // Apply bounded radial knockback impulse from Big Bertha cannon shell blasts and
+                // Bullymong / Knuckle Dragger thrown boulder impacts (`UNVERIFIED`).
+                if sh.target == self.target_registry.player_obj
+                    && !already_direct
                     && sh.origin.iter().all(|c| c.is_finite())
-                    && !self.vehicles.is_driving()
                 {
-                    let mom_len = ow_core::num::sqrt_f64(
-                        sh.momentum[0] * sh.momentum[0]
-                            + sh.momentum[1] * sh.momentum[1]
-                            + sh.momentum[2] * sh.momentum[2],
-                    );
-                    if mom_len.is_finite() && mom_len > 0.0 {
-                        let dx = player_center[0] - sh.origin[0];
-                        let dy = player_center[1] - sh.origin[1];
-                        let len = ow_core::num::sqrt_f64(dx * dx + dy * dy);
-                        let push = (mom_len / 25.0).clamp(120.0, 720.0);
-                        if len.is_finite() && len > 1e-3 {
-                            self.mover.velocity[0] = (self.mover.velocity[0] + (dx / len) * push)
-                                .clamp(-1400.0, 1400.0);
-                            self.mover.velocity[1] = (self.mover.velocity[1] + (dy / len) * push)
-                                .clamp(-1400.0, 1400.0);
+                    match sh.kind {
+                        crate::projectiles::ProjectileKind::CannonShell
+                            if sh.momentum.iter().all(|c| c.is_finite()) =>
+                        {
+                            let mom_len = ow_core::num::sqrt_f64(
+                                sh.momentum[0] * sh.momentum[0]
+                                    + sh.momentum[1] * sh.momentum[1]
+                                    + sh.momentum[2] * sh.momentum[2],
+                            );
+                            if mom_len.is_finite() && mom_len > 0.0 {
+                                let push = (mom_len / 25.0).clamp(120.0, 720.0);
+                                let hop = (push * 0.45).min(320.0);
+                                let _ = self.apply_radial_player_knockback(
+                                    sh.origin, push, hop, 1400.0,
+                                );
+                            }
                         }
-                        self.mover.velocity[2] =
-                            self.mover.velocity[2].max((push * 0.45).min(320.0));
+                        crate::projectiles::ProjectileKind::ThrownRock => {
+                            let _ = self.apply_radial_player_knockback(
+                                sh.origin, 180.0, 90.0, 1100.0,
+                            );
+                        }
+                        _ => {}
                     }
                 }
             }
