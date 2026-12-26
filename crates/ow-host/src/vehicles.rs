@@ -279,6 +279,16 @@ pub const COOKED_TURRET_SLEW_RATE_DEG_PER_SEC: f64 = 1440.0;
 /// Additional FOV kick (degrees) when a vehicle lacks a higher cooked `AfterburnerMaxFOV`
 /// (`UNVERIFIED` host stand-in).
 pub const DEFAULT_BOOST_FOV_KICK_DEG: f32 = 12.0;
+/// Base explosion damage dealt on vehicle destruction at level 1 (`UNVERIFIED` host stand-in).
+pub const VEHICLE_DETONATION_BASE_DAMAGE: f32 = 200.0;
+/// Frequency (Hz) of the critical burning / eject-warning HUD pulse (`UNVERIFIED` host stand-in).
+pub const VEHICLE_EJECT_WARNING_PULSE_HZ: f64 = 2.5;
+/// Maximum queued [`VehicleDamageStageTransition`] events retained per vehicle (`UNVERIFIED`).
+const MAX_PENDING_STAGE_TRANSITIONS: usize = 32;
+/// Maximum queued [`VehicleDetonationEvent`] events retained per vehicle (`UNVERIFIED`).
+const MAX_PENDING_DETONATION_EVENTS: usize = 4;
+/// Conversion factor from UE3 uu/s (`1 uu ~ 1 cm`) to km/h for HUD display (`UNVERIFIED`).
+const UU_PER_SEC_TO_KMH: f32 = 0.036;
 
 /// Maximum downward floor-grounding probe reach (uu) used when validating safe vehicle dismount
 /// coordinates on sloped terrain (`UNVERIFIED` host stand-in).
@@ -402,6 +412,44 @@ pub struct VehicleDeathOccupantPenalty {
     pub remaining_shield: f32,
     pub health_damage_taken: f32,
     pub shield_damage_taken: f32,
+}
+
+/// Live-ready vehicle damage, burning, eject-warning, boost-FOV, and speed telemetry snapshot
+/// for `play/` HUD, audio, and VFX integration (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleDamageTelemetry {
+    pub stage: VehicleDamageStage,
+    pub health_fraction: f32,
+    pub eject_warning_active: bool,
+    pub eject_warning_pulse_01: f32,
+    pub smoke_intensity_01: f32,
+    pub fire_intensity_01: f32,
+    pub boost_fov_kick_deg: f32,
+    pub speed_kmh_display: f32,
+}
+
+/// Rising-edge [`VehicleDamageStage`] transition emitted when a vehicle crosses between
+/// `Healthy`, `LightSmoke`, `HeavySmokeBurning`, `CriticalEjectWarning`, and `Destroyed` so
+/// audio/VFX cues fire once per crossing instead of every frame (`UNVERIFIED` live).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleDamageStageTransition {
+    pub from: VehicleDamageStage,
+    pub to: VehicleDamageStage,
+    pub health_fraction: f32,
+    pub position: [f64; 3],
+}
+
+/// One-shot detonation event emitted once when a vehicle is destroyed, carrying cooked
+/// `512 uu` explosion radius and occupant eject penalty (`40%` HP / `100%` shield;
+/// `UNVERIFIED` live / host placement).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleDetonationEvent {
+    pub position: [f64; 3],
+    pub explosion_radius_uu: f32,
+    pub explosion_damage: f32,
+    pub occupant_hp_fraction_penalty: f32,
+    pub occupant_shield_depleted: bool,
+    pub safe_eject_pos: [f64; 3],
 }
 
 /// Deterministic clip, reload, and overheat cadence state for one mounted vehicle weapon
@@ -1237,6 +1285,16 @@ pub struct VehicleInstance {
     digistruct_progress: f32,
     /// Live 4-wheel spring-damper suspension compression state (`UNVERIFIED` host stand-in).
     suspension: VehicleSuspensionState,
+    /// Last observed [`VehicleDamageStage`] used to emit rising-edge transitions (`UNVERIFIED`).
+    last_damage_stage: VehicleDamageStage,
+    /// Phase accumulator (radians) driving the critical eject-warning pulse (`UNVERIFIED`).
+    eject_warning_phase_rad: f64,
+    /// One-shot latch ensuring [`VehicleDetonationEvent`] emits at most once per vehicle.
+    detonation_emitted: bool,
+    /// Bounded queue of stage-crossing transitions drained by `play/` audio/VFX.
+    pending_stage_transitions: Vec<VehicleDamageStageTransition>,
+    /// Bounded queue of destruction detonation events drained by `play/` combat/VFX.
+    pending_detonation_events: Vec<VehicleDetonationEvent>,
 }
 
 impl VehicleInstance {
@@ -1301,6 +1359,11 @@ impl VehicleInstance {
             use_cooked_handling_profile: false,
             digistruct_progress: 1.0,
             suspension: VehicleSuspensionState::new(),
+            last_damage_stage: VehicleDamageStage::Healthy,
+            eject_warning_phase_rad: 0.0,
+            detonation_emitted: false,
+            pending_stage_transitions: Vec::new(),
+            pending_detonation_events: Vec::new(),
         }
     }
 
@@ -1548,6 +1611,102 @@ impl VehicleInstance {
         self.damage_stage() == VehicleDamageStage::CriticalEjectWarning
     }
 
+    /// Clamped normalized vehicle health fraction in `0.0..=1.0` (`0.0` when destroyed or invalid).
+    pub fn health_fraction(&self) -> f32 {
+        if self.destroyed || !self.health.is_finite() || self.health <= 0.0 {
+            return 0.0;
+        }
+        let max_hp = if self.max_health.is_finite() && self.max_health > 0.0 {
+            self.max_health
+        } else {
+            return 0.0;
+        };
+        (self.health / max_hp).clamp(0.0, 1.0)
+    }
+
+    /// Live-ready damage, burning, eject-warning pulse, smoke/fire intensity, boost FOV kick
+    /// (`0.0..=12.0 deg`), and km/h speed telemetry snapshot for `play/` (`UNVERIFIED`).
+    pub fn damage_telemetry(&self) -> VehicleDamageTelemetry {
+        let stage = self.damage_stage();
+        let health_fraction = self.health_fraction();
+        let eject_warning_active = stage == VehicleDamageStage::CriticalEjectWarning;
+        let eject_warning_pulse_01 = if eject_warning_active && self.eject_warning_phase_rad.is_finite()
+        {
+            (0.5 + 0.5 * sin_f64(self.eject_warning_phase_rad)).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let smoke_intensity_01 = match stage {
+            VehicleDamageStage::Healthy => 0.0,
+            VehicleDamageStage::LightSmoke => {
+                let span = (COOKED_DAMAGE_SMOKE_THRESHOLD - COOKED_HEAVY_DAMAGE_SMOKE_THRESHOLD)
+                    .max(0.01);
+                let t = ((COOKED_DAMAGE_SMOKE_THRESHOLD - health_fraction) / span).clamp(0.0, 1.0);
+                0.15 + 0.40 * t
+            }
+            VehicleDamageStage::HeavySmokeBurning => {
+                let span = (COOKED_HEAVY_DAMAGE_SMOKE_THRESHOLD - COOKED_LOW_HEALTH_PULSE_THRESHOLD)
+                    .max(0.01);
+                let t = ((COOKED_HEAVY_DAMAGE_SMOKE_THRESHOLD - health_fraction) / span)
+                    .clamp(0.0, 1.0);
+                0.55 + 0.30 * t
+            }
+            VehicleDamageStage::CriticalEjectWarning => {
+                let span = COOKED_LOW_HEALTH_PULSE_THRESHOLD.max(0.01);
+                let t = ((COOKED_LOW_HEALTH_PULSE_THRESHOLD - health_fraction) / span).clamp(0.0, 1.0);
+                0.85 + 0.15 * t
+            }
+            VehicleDamageStage::Destroyed => 1.0,
+        };
+        let fire_intensity_01 = match stage {
+            VehicleDamageStage::Healthy | VehicleDamageStage::LightSmoke => 0.0,
+            VehicleDamageStage::HeavySmokeBurning => {
+                let span = (COOKED_HEAVY_DAMAGE_SMOKE_THRESHOLD - COOKED_LOW_HEALTH_PULSE_THRESHOLD)
+                    .max(0.01);
+                let t = ((COOKED_HEAVY_DAMAGE_SMOKE_THRESHOLD - health_fraction) / span)
+                    .clamp(0.0, 1.0);
+                0.25 + 0.45 * t
+            }
+            VehicleDamageStage::CriticalEjectWarning => {
+                let span = COOKED_LOW_HEALTH_PULSE_THRESHOLD.max(0.01);
+                let t = ((COOKED_LOW_HEALTH_PULSE_THRESHOLD - health_fraction) / span).clamp(0.0, 1.0);
+                0.70 + 0.30 * t
+            }
+            VehicleDamageStage::Destroyed => 0.55,
+        };
+        let boost_fov_kick_deg = if self.destroyed || !self.boost_glow.is_finite() {
+            0.0
+        } else {
+            DEFAULT_BOOST_FOV_KICK_DEG * self.boost_glow.clamp(0.0, 1.0)
+        };
+        let speed_kmh_display = if self.destroyed || !self.speed_uu.is_finite() || self.speed_uu <= 0.0
+        {
+            0.0
+        } else {
+            self.speed_uu * UU_PER_SEC_TO_KMH
+        };
+        VehicleDamageTelemetry {
+            stage,
+            health_fraction,
+            eject_warning_active,
+            eject_warning_pulse_01,
+            smoke_intensity_01,
+            fire_intensity_01,
+            boost_fov_kick_deg,
+            speed_kmh_display,
+        }
+    }
+
+    /// Drains queued rising-edge [`VehicleDamageStageTransition`] events since the last call.
+    pub fn drain_damage_stage_transitions(&mut self) -> Vec<VehicleDamageStageTransition> {
+        std::mem::take(&mut self.pending_stage_transitions)
+    }
+
+    /// Drains queued one-shot [`VehicleDetonationEvent`] events since the last call.
+    pub fn drain_detonation_events(&mut self) -> Vec<VehicleDetonationEvent> {
+        std::mem::take(&mut self.pending_detonation_events)
+    }
+
     /// Computes occupant health & shield damage taken on vehicle explosion from cooked
     /// `PlayerHealthDamagePercentOnVehicleDeath = 0.40` and
     /// `PlayerShieldDamagePercentOnVehicleDeath = 1.00` (`WillowVehicle.ProcessOneEjectedPassenger`;
@@ -1627,6 +1786,10 @@ impl VehicleInstance {
         self.driver_seated = false;
         self.active_seat = None;
         self.boost_active = false;
+        self.safe_eject_position()
+    }
+
+    fn safe_eject_position(&self) -> [f64; 3] {
         let safe_pos = sanitize_vec3_f64(self.position, [0.0, 0.0, 0.0]);
         let safe_yaw = sanitize_angle_rad(self.yaw_rad, 0.0);
         // UE3 frame: forward = (cos yaw, sin yaw), right = (-sin yaw, cos yaw),
@@ -1811,6 +1974,7 @@ impl VehicleInstance {
             self.mark_destroyed();
             return true;
         }
+        self.record_stage_transition_if_changed();
         false
     }
 
@@ -2045,6 +2209,8 @@ impl VehicleInstance {
         // Catch health externally reduced to <= 0 or pending destruction from `apply_damage`.
         if !self.destroyed && self.health <= 0.0 {
             self.mark_destroyed();
+        } else {
+            self.record_stage_transition_if_changed();
         }
         if self.pending_destroyed_report {
             report.destroyed_this_tick = true;
@@ -2085,6 +2251,14 @@ impl VehicleInstance {
             {
                 self.health = (self.health + cooked.health_idle_regen_rate * dt_f32)
                     .min(self.max_health);
+                self.record_stage_transition_if_changed();
+            }
+            if self.eject_warning_active() {
+                self.eject_warning_phase_rad =
+                    (self.eject_warning_phase_rad + TAU * VEHICLE_EJECT_WARNING_PULSE_HZ * dt)
+                        .rem_euclid(TAU);
+            } else {
+                self.eject_warning_phase_rad = 0.0;
             }
         }
         self.turret_cooldown_sec = (self.turret_cooldown_sec - dt_f32).max(0.0);
@@ -3281,7 +3455,27 @@ impl VehicleInstance {
         }
     }
 
+    fn record_stage_transition_if_changed(&mut self) {
+        let current = self.damage_stage();
+        if current == self.last_damage_stage {
+            return;
+        }
+        let transition = VehicleDamageStageTransition {
+            from: self.last_damage_stage,
+            to: current,
+            health_fraction: self.health_fraction(),
+            position: sanitize_vec3_f64(self.position, [0.0, 0.0, 0.0]),
+        };
+        if self.pending_stage_transitions.len() >= MAX_PENDING_STAGE_TRANSITIONS {
+            self.pending_stage_transitions.remove(0);
+        }
+        self.pending_stage_transitions.push(transition);
+        self.last_damage_stage = current;
+    }
+
     fn mark_destroyed(&mut self) {
+        let safe_pos = sanitize_vec3_f64(self.position, [0.0, 0.0, 0.0]);
+        let safe_eject_pos = self.safe_eject_position();
         self.destroyed = true;
         self.health = 0.0;
         self.shield = 0.0;
@@ -3289,8 +3483,24 @@ impl VehicleInstance {
         self.active_seat = None;
         self.boost_active = false;
         self.boost_glow = 0.0;
+        self.eject_warning_phase_rad = 0.0;
         self.respawn_timer_sec = VEHICLE_DESTROYED_LINGER_SEC;
         self.pending_destroyed_report = true;
+        self.record_stage_transition_if_changed();
+        if !self.detonation_emitted {
+            self.detonation_emitted = true;
+            if self.pending_detonation_events.len() >= MAX_PENDING_DETONATION_EVENTS {
+                self.pending_detonation_events.remove(0);
+            }
+            self.pending_detonation_events.push(VehicleDetonationEvent {
+                position: safe_pos,
+                explosion_radius_uu: COOKED_VEHICLE_EXPLOSION_RADIUS_UU,
+                explosion_damage: VEHICLE_DETONATION_BASE_DAMAGE * level_scale(self.level),
+                occupant_hp_fraction_penalty: COOKED_PLAYER_HEALTH_DAMAGE_PCT_ON_VEHICLE_DEATH,
+                occupant_shield_depleted: true,
+                safe_eject_pos,
+            });
+        }
     }
 
     fn emit_turret_shot(&self) -> VehicleTurretShot {
@@ -3442,6 +3652,9 @@ impl VehicleInstance {
         } else {
             1.0
         };
+        if !self.eject_warning_phase_rad.is_finite() {
+            self.eject_warning_phase_rad = 0.0;
+        }
         let _ = self.suspension.sanitize();
         self.skin_index %= VEHICLE_SKIN_PRESETS.len();
     }
@@ -4258,6 +4471,36 @@ impl VehicleWorldManager {
         self.active_vehicle().map(VehicleInstance::damage_stage)
     }
 
+    /// Live-ready damage, burning, eject-warning, boost-FOV, and speed telemetry snapshot for the
+    /// actively occupied vehicle, or `None` when not driving (`UNVERIFIED`).
+    pub fn active_damage_telemetry(&self) -> Option<VehicleDamageTelemetry> {
+        self.active_vehicle().map(VehicleInstance::damage_telemetry)
+    }
+
+    /// Drains queued rising-edge [`VehicleDamageStageTransition`] events across all deployed
+    /// vehicles as `(vehicle_index, transition)` pairs (`UNVERIFIED`).
+    pub fn drain_damage_stage_transitions(&mut self) -> Vec<(usize, VehicleDamageStageTransition)> {
+        let mut out = Vec::new();
+        for (idx, vehicle) in self.vehicles.iter_mut().enumerate() {
+            for ev in vehicle.drain_damage_stage_transitions() {
+                out.push((idx, ev));
+            }
+        }
+        out
+    }
+
+    /// Drains queued one-shot [`VehicleDetonationEvent`] events across all deployed vehicles as
+    /// `(vehicle_index, event)` pairs (`UNVERIFIED`).
+    pub fn drain_detonation_events(&mut self) -> Vec<(usize, VehicleDetonationEvent)> {
+        let mut out = Vec::new();
+        for (idx, vehicle) in self.vehicles.iter_mut().enumerate() {
+            for ev in vehicle.drain_detonation_events() {
+                out.push((idx, ev));
+            }
+        }
+        out
+    }
+
     /// Drains all queued mounted-turret projectile shots across deployed vehicles (`UNVERIFIED`).
     pub fn take_turret_shots(&mut self) -> Vec<VehicleTurretShot> {
         let mut out = Vec::new();
@@ -4317,6 +4560,9 @@ const _: fn() = || {
     assert_send::<CookedTurretWeaponSpec>();
     assert_send::<VehicleSeatRole>();
     assert_send::<VehicleDamageStage>();
+    assert_send::<VehicleDamageTelemetry>();
+    assert_send::<VehicleDamageStageTransition>();
+    assert_send::<VehicleDetonationEvent>();
     assert_send::<VehicleDeathOccupantPenalty>();
     assert_send::<VehicleWeaponState>();
     assert_send::<VehicleExitSide>();
