@@ -17,7 +17,7 @@ use ow_core::units::Rotator;
 use ow_host::movement::collide::{Brush, CollisionWorld};
 use ow_host::movement::mover::{MovementParams, Mover};
 use ow_host::play::{PlayStats, PlayWorld};
-use ow_save::model::{BADASS_STAT_COUNT, decode_host_session};
+use ow_save::model::{BADASS_STAT_COUNT, LEGACY_BADASS_STAT_COUNT, decode_host_session};
 
 fn synthetic_world() -> CollisionWorld {
     let lo = [-2000.0, -2000.0, -100.0];
@@ -41,7 +41,8 @@ fn synthetic_mover() -> Mover {
 fn all_14_badass_stats_round_trip_between_challenges_and_loadout() {
     assert_eq!(BadassBonusStat::ALL.len(), 14);
     assert_eq!(BadassStat::ALL.len(), 14);
-    assert_eq!(BadassStat::LEGACY_ALL.len(), BADASS_STAT_COUNT);
+    assert_eq!(BadassStat::ALL.len(), BADASS_STAT_COUNT);
+    assert_eq!(BadassStat::LEGACY_ALL.len(), LEGACY_BADASS_STAT_COUNT);
 
     let mut seen_loadout = BTreeSet::new();
     for bonus in BadassBonusStat::ALL {

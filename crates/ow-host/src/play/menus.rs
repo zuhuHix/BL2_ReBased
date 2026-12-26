@@ -855,11 +855,10 @@ impl PlayWorld {
         };
         let view_bar_rank = self.badass_rank_view.as_ref().map_or(0, |v| v.badass_rank);
         let view_bar_tokens = self.badass_rank_view.as_ref().map_or(0, |v| v.badass_tokens);
-        // Persist the 10 legacy core stats into `ow-save`'s fixed `[f32; BADASS_STAT_COUNT]` slot
-        // array (the 4 newly wired stats stay in `BadassRankProfile` / `BadassRankTabView` until
-        // `ow-save` expands its wire array).
+        // Persist all 14 Badass Rank stats into `ow-save`'s `OWHD` v2 `[f32; BADASS_STAT_COUNT]`
+        // slot array (`UNVERIFIED` host stand-in).
         let mut badass_stat_bonuses_pct = [0.0_f32; BADASS_STAT_COUNT];
-        for (i, stat) in BadassStat::LEGACY_ALL.iter().enumerate() {
+        for (i, stat) in BadassStat::ALL.iter().enumerate() {
             if i < BADASS_STAT_COUNT {
                 let pct = self.badass_rank.tokens_spent.get_pct(*stat);
                 badass_stat_bonuses_pct[i] = if pct.is_finite() && pct >= 0.0 {
@@ -956,11 +955,11 @@ impl PlayWorld {
                     }
 
                     // Restore Badass Rank profile & Challenges tab counters before gear recompute.
-                    // `ow-save`'s wire array holds the 10 legacy core stats (`LEGACY_ALL`); the 4
-                    // extended stats remain live in `BadassRankProfile` / `BadassRankTabView`.
+                    // `ow-save` `OWHD` v2 holds all 14 stats (`BadassStat::ALL`); legacy `OWHD` v1
+                    // saves zero-fill indices `10..14` on decode (`UNVERIFIED` host stand-in).
                     self.badass_rank.rank = normalized.world.badass_rank;
                     self.badass_rank.enabled = normalized.world.badass_bonuses_enabled;
-                    for (i, stat) in BadassStat::LEGACY_ALL.iter().enumerate() {
+                    for (i, stat) in BadassStat::ALL.iter().enumerate() {
                         if i < BADASS_STAT_COUNT {
                             let pct = normalized.world.badass_stat_bonuses_pct[i];
                             *self.badass_rank.tokens_spent.get_pct_mut(*stat) =
@@ -2885,6 +2884,30 @@ impl PlayWorld {
                 );
             }
         }
+    }
+
+    /// Handles the `[Delete]` Sell All Trash action while a non-Black-Market vending machine is
+    /// open, delegating to [`Self::sell_all_trash_to_active_vendor`] (which credits cash, appends
+    /// Buyback entries, updates the status toast, and queues `PlayAudioCue::VendorSell` or
+    /// `PlayAudioCue::VendorDenied`; `UNVERIFIED`).
+    pub fn handle_vendor_sell_trash_key(
+        &mut self,
+    ) -> Option<crate::vendor_movie::VendorSellTrashOutcome> {
+        if !self.vendors.is_open() || self.is_open_vendor_black_market() {
+            return None;
+        }
+        let outcome = self.sell_all_trash_to_active_vendor()?;
+        if outcome.succeeded {
+            let mut stats = self.stats.borrow_mut();
+            stats.interact_uses = stats.interact_uses.saturating_add(1);
+        }
+        if self.echo {
+            println!(
+                "vendor: {} (wallet: ${}, eridium: {})",
+                outcome.toast, self.player_money, self.player_eridium
+            );
+        }
+        Some(outcome)
     }
 
     /// Opens the nearest vending machine to Maya regardless of distance (used by `vendor_open` play scripts).
