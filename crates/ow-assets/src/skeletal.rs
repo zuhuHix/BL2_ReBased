@@ -268,23 +268,41 @@ pub fn read_psk(data: &[u8]) -> Result<SkeletalMesh, ActorXError> {
     )?;
 
     let mut vertices = Vec::with_capacity(wedges.len());
-    for w in &wedges {
-        vertices.push(SkinVertex::new(
-            points[w.point],
-            w.uv,
-            w.point,
-            influences[w.point].clone(),
-        ));
+    for (wi, w) in wedges.iter().enumerate() {
+        let pos = points
+            .get(w.point)
+            .copied()
+            .ok_or(ActorXError::IndexOutOfRange {
+                chunk: "VTXW0000",
+                index: wi,
+                value: i64::try_from(w.point).unwrap_or(i64::MAX),
+                limit: points.len(),
+            })?;
+        let inf = influences
+            .get(w.point)
+            .cloned()
+            .ok_or(ActorXError::IndexOutOfRange {
+                chunk: "RAWWEIGHTS",
+                index: wi,
+                value: i64::try_from(w.point).unwrap_or(i64::MAX),
+                limit: influences.len(),
+            })?;
+        vertices.push(SkinVertex::new(pos, w.uv, w.point, inf));
     }
-    let mut indices = Vec::with_capacity(faces.len() * 3);
+    let index_cap = faces
+        .len()
+        .checked_mul(3)
+        .ok_or(ActorXError::BadHeader { at: 0 })?;
+    let mut indices = Vec::with_capacity(index_cap);
     let mut sections: Vec<SkinSection> = Vec::new();
     for (i, f) in faces.iter().enumerate() {
+        let first_index = i.checked_mul(3).ok_or(ActorXError::BadHeader { at: 0 })?;
         indices.extend_from_slice(&f.corners);
         match sections.last_mut() {
             Some(s) if s.material == f.material => s.triangle_count += 1,
             _ => sections.push(SkinSection {
                 material: f.material,
-                first_index: i * 3,
+                first_index,
                 triangle_count: 1,
             }),
         }
