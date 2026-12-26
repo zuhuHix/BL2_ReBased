@@ -104,6 +104,18 @@ pub const PHASELOCK_ORB_FALLOFF: f32 = 1.6;
 pub const PHASELOCK_LIGHT_LIFT_DURATION_S: f32 = 0.7;
 /// `PhaselockLight` outro fade-out duration (`LockFadeOutTime = 1.1 s`, `docs/verification/NATIVE_PHASELOCK_PRESENTATION.md:75-76,156`).
 pub const PHASELOCK_LIGHT_OUTRO_DURATION_S: f32 = 1.1;
+/// UE3 `Default__LightShaftComponent.OcclusionDepthRange` (uu; confirmed cooked `Engine.upk`).
+pub const DEFAULT_LIGHT_SHAFT_OCCLUSION_DEPTH_RANGE: f32 = 20_000.0;
+/// UE3 `Default__LightShaftComponent.BloomScale` (confirmed cooked `Engine.upk`).
+pub const DEFAULT_LIGHT_SHAFT_BLOOM_SCALE: f32 = 2.0;
+/// UE3 `Default__LightShaftComponent.RadialBlurPercent` (confirmed cooked `Engine.upk`).
+pub const DEFAULT_LIGHT_SHAFT_RADIAL_BLUR_PERCENT: f32 = 100.0;
+/// UE3 `Default__LightShaftComponent.OcclusionMaskDarkness` (confirmed cooked `Engine.upk`).
+pub const DEFAULT_LIGHT_SHAFT_OCCLUSION_MASK_DARKNESS: f32 = 0.3;
+/// Upper safety clamp for `LightShaftSettings::occlusion_depth_range` (uu; **UNVERIFIED** host clamp).
+pub const MAX_LIGHT_SHAFT_OCCLUSION_DEPTH_RANGE: f32 = 1_000_000.0;
+/// Upper safety clamp for `LightShaftSettings::bloom_scale` (**UNVERIFIED** host clamp).
+pub const MAX_LIGHT_SHAFT_BLOOM_SCALE: f32 = 4.0;
 
 /// Lifecycle phase of Maya's `PhaselockLight` brightness ramp (`docs/verification/NATIVE_PHASELOCK_PRESENTATION.md:154-156`).
 #[non_exhaustive]
@@ -1580,6 +1592,143 @@ pub fn select_dynamic_lights(lights: &[DynamicLight], max_lights: usize) -> Vec<
     winners.into_iter().map(|(_, l)| l.clone()).collect()
 }
 
+/// Cooked volumetric sun light-shaft parameters extracted from `Engine.LightShafts` /
+/// `Engine.LightShaftComponent` (or a directional light's `bRenderLightShafts` /
+/// `bEnableLightShafts` properties).
+///
+/// **Verification status (AGENTS.md rule 7):**
+/// - **VERIFIED (cooked `Engine.upk` `Default__LightShaftComponent`, `Glacial_Light.upk [125/126]`,
+///   `SouthernShelf_Light.upk [101/102]`, `Menumap.upk [610/611]`, `Sanctuary_Light.upk [201/202]`):**
+///   property names, `Engine.upk` CDO defaults (`OcclusionDepthRange = 20000`, `BloomScale = 2.0`,
+///   `BloomTint = RGB(255, 255, 255)`, `RadialBlurPercent = 100`, `OcclusionMaskDarkness = 0.3`),
+///   and per-map overrides (`OcclusionDepthRange = 10000`, `RadialBlurPercent = 90`,
+///   `BloomScale = 1.0` / `1.2`, `BloomTint = RGB(255, 170, 155)` / `RGB(255, 143, 117)`).
+/// - **UNVERIFIED:** exact BL2 GPU radial blur sample kernel weights, decay, and compositing gain
+///   in the running game.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct LightShaftSettings {
+    /// Source level and export path (e.g. `Sanctuary_Light:TheWorld.PersistentLevel.LightShafts_0.LightShaftComponent_0`).
+    pub source: String,
+    /// Whether volumetric light shafts are enabled (`bEnabled && bRenderLightShafts` on
+    /// `LightShaftComponent`, or `bRenderLightShafts || bEnableLightShafts` on a directional light).
+    pub enabled: bool,
+    /// Depth range in UE3 uu beyond which geometry is treated as unoccluded sky for light-shaft
+    /// occlusion (`OcclusionDepthRange`, UE3 CDO default `20_000.0`, cooked maps `10_000.0`).
+    pub occlusion_depth_range: f32,
+    /// Additive crepuscular bloom intensity multiplier (`BloomScale`, UE3 CDO default `2.0`,
+    /// cooked Glacial/SouthernShelf/Menumap `1.0`, Sanctuary `1.2`).
+    pub bloom_scale: f32,
+    /// Linear RGB tint decoded from `BloomTint` (`FColor` -> [`linear_color`] or `FLinearColor`;
+    /// UE3 CDO default `[1.0, 1.0, 1.0]`).
+    pub bloom_tint_rgb: [f32; 3],
+    /// Raw sRGB `[R, G, B]` bytes when `BloomTint` was decoded from an `FColor` (`None` if
+    /// authored as `FLinearColor` or constructed without byte values).
+    pub bloom_tint_srgb: Option<[u8; 3]>,
+    /// Radial blur extent percentage in `[0.0, 100.0]` (`RadialBlurPercent`, UE3 CDO default
+    /// `100.0`, cooked maps `90.0`).
+    pub radial_blur_percent: f32,
+    /// Darkening factor applied to occluded pixels in `[0.0, 1.0]` (`OcclusionMaskDarkness`,
+    /// UE3 CDO default `0.3`).
+    pub occlusion_mask_darkness: f32,
+    /// Optional placed `Engine.LightShafts` / directional light actor `Rotation` (shines along
+    /// [`frame::rotator_forward`], so [`Self::toward`] returns its negative).
+    pub rotation: Option<Rotator>,
+}
+
+impl Default for LightShaftSettings {
+    fn default() -> Self {
+        Self {
+            source: String::new(),
+            enabled: false,
+            occlusion_depth_range: DEFAULT_LIGHT_SHAFT_OCCLUSION_DEPTH_RANGE,
+            bloom_scale: DEFAULT_LIGHT_SHAFT_BLOOM_SCALE,
+            bloom_tint_rgb: [1.0, 1.0, 1.0],
+            bloom_tint_srgb: None,
+            radial_blur_percent: DEFAULT_LIGHT_SHAFT_RADIAL_BLUR_PERCENT,
+            occlusion_mask_darkness: DEFAULT_LIGHT_SHAFT_OCCLUSION_MASK_DARKNESS,
+            rotation: None,
+        }
+    }
+}
+
+impl LightShaftSettings {
+    /// Returns a finite, safely clamped copy suitable for GPU uniform upload (**UNVERIFIED** host clamps).
+    ///
+    /// Non-finite numeric fields fall back to safe defaults (`bloom_scale` -> `0.0` so corrupt
+    /// inputs never flash; `occlusion_depth_range` -> `20_000.0`; `radial_blur_percent` -> `100.0`;
+    /// `occlusion_mask_darkness` -> `0.3`; non-finite tint channels -> `1.0`), and finite values
+    /// are clamped to physically safe bounds.
+    pub fn sanitized(&self) -> Self {
+        let occlusion_depth_range = if self.occlusion_depth_range.is_finite() {
+            self.occlusion_depth_range
+                .clamp(0.0, MAX_LIGHT_SHAFT_OCCLUSION_DEPTH_RANGE)
+        } else {
+            DEFAULT_LIGHT_SHAFT_OCCLUSION_DEPTH_RANGE
+        };
+        let bloom_scale = if self.bloom_scale.is_finite() {
+            self.bloom_scale.clamp(0.0, MAX_LIGHT_SHAFT_BLOOM_SCALE)
+        } else {
+            0.0
+        };
+        let bloom_tint_rgb = [
+            if self.bloom_tint_rgb[0].is_finite() {
+                self.bloom_tint_rgb[0].clamp(0.0, 4.0)
+            } else {
+                1.0
+            },
+            if self.bloom_tint_rgb[1].is_finite() {
+                self.bloom_tint_rgb[1].clamp(0.0, 4.0)
+            } else {
+                1.0
+            },
+            if self.bloom_tint_rgb[2].is_finite() {
+                self.bloom_tint_rgb[2].clamp(0.0, 4.0)
+            } else {
+                1.0
+            },
+        ];
+        let radial_blur_percent = if self.radial_blur_percent.is_finite() {
+            self.radial_blur_percent.clamp(0.0, 100.0)
+        } else {
+            DEFAULT_LIGHT_SHAFT_RADIAL_BLUR_PERCENT
+        };
+        let occlusion_mask_darkness = if self.occlusion_mask_darkness.is_finite() {
+            self.occlusion_mask_darkness.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_LIGHT_SHAFT_OCCLUSION_MASK_DARKNESS
+        };
+        Self {
+            source: self.source.clone(),
+            enabled: self.enabled,
+            occlusion_depth_range,
+            bloom_scale,
+            bloom_tint_rgb,
+            bloom_tint_srgb: self.bloom_tint_srgb,
+            radial_blur_percent,
+            occlusion_mask_darkness,
+            rotation: self.rotation,
+        }
+    }
+
+    /// Returns `true` when light shafts are enabled and carry positive finite bloom scale,
+    /// radial blur extent, and non-black tint.
+    pub fn is_active(&self) -> bool {
+        let s = self.sanitized();
+        let tint_peak = s.bloom_tint_rgb[0]
+            .max(s.bloom_tint_rgb[1])
+            .max(s.bloom_tint_rgb[2]);
+        s.enabled && s.bloom_scale > 1e-4 && s.radial_blur_percent > 1e-4 && tint_peak > 1e-4
+    }
+
+    /// Unit world direction toward the light-shaft source (negative of [`frame::rotator_forward`]),
+    /// when a placed actor rotation was decoded.
+    pub fn toward(&self) -> Option<Vec3> {
+        self.rotation
+            .map(|r| frame::rotator_forward(r).map(|v| -v))
+    }
+}
+
 /// The dominant directional light.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
@@ -1766,6 +1915,10 @@ pub struct SceneLights {
     /// Time-of-Day lightmap and Lightmass SDF shadow parameters decoded from the dominant sun
     /// component (and updated by `DayNightExtendedCurves`; **UNVERIFIED** live).
     pub sun_tod: SunTodParams,
+    /// Decoded volumetric sun light-shaft settings from `Engine.LightShafts` /
+    /// `Engine.LightShaftComponent` (or directional light `bRenderLightShafts` /
+    /// `bEnableLightShafts`; **UNVERIFIED** GPU kernel parity).
+    pub light_shafts: Option<LightShaftSettings>,
     pub lightmaps: LightmapCensus,
     /// What could not be read, one line each.
     pub errors: Vec<String>,
@@ -1836,6 +1989,15 @@ impl SceneLights {
         self.sun_tod.dominant_lightmap_tod(b)
     }
 
+    /// Unit world direction toward the volumetric sun light-shaft source (preferring the placed
+    /// `Engine.LightShafts` actor's rotation when present, falling back to `self.sun.toward()`).
+    pub fn light_shaft_toward(&self) -> Option<Vec3> {
+        self.light_shafts
+            .as_ref()
+            .and_then(LightShaftSettings::toward)
+            .or_else(|| self.sun.as_ref().map(Sun::toward))
+    }
+
     /// Exact BL2 active height-fog layers (`bEnabled = true`, excluding statically disabled
     /// `kismet_activated` components that Kismet has not turned on at map load), sorted with
     /// classic `HeightFogComponent` slabs in descending `height` order (for disjoint
@@ -1872,8 +2034,10 @@ impl SceneLights {
     pub fn read(defs: &mut DefStore, space: &mut ObjectSpace, scene: &Scene) -> SceneLights {
         let mut lights = SceneLights::default();
         let mut best_sky_rank: Option<(bool, bool)> = None;
+        let mut best_light_shaft_rank: Option<(bool, bool, bool)> = None;
         let mut world_info_pp: Option<PostProcessSettings> = None;
         let mut seen_light_components: DetSet<(PackageId, i32)> = DetSet::new();
+        let mut seen_light_shaft_components: DetSet<(PackageId, i32)> = DetSet::new();
         let mut collected_fogs: Vec<HeightFog> = Vec::new();
         let mut persistent_disabled_fogs: Vec<(PackageId, i32, i32, HeightFog)> = Vec::new();
         let mut persistent_has_kismet_toggle = false;
@@ -1933,6 +2097,16 @@ impl SceneLights {
                         if lights.sun.is_none() {
                             match read_sun(defs, space, package, index) {
                                 Ok(sun_read) => {
+                                    if let Some(mut sun_shafts) = sun_read.light_shafts {
+                                        sun_shafts.source = format!("{}:{path}", level.name);
+                                        let is_light_level =
+                                            level.name.to_ascii_lowercase().ends_with("_light");
+                                        let rank = (sun_shafts.enabled, false, is_light_level);
+                                        if best_light_shaft_rank.is_none_or(|cur| rank > cur) {
+                                            best_light_shaft_rank = Some(rank);
+                                            lights.light_shafts = Some(sun_shafts);
+                                        }
+                                    }
                                     lights.sun = Some(Sun {
                                         path,
                                         level: level.name.clone(),
@@ -1954,6 +2128,59 @@ impl SceneLights {
                                     };
                                 }
                                 Err(e) => lights.errors.push(format!("{}:{path}: {e}", level.name)),
+                            }
+                        }
+                    }
+                    "Engine.LightShaftComponent" if path.starts_with("TheWorld.PersistentLevel.") => {
+                        if seen_light_shaft_components.insert((package, index)) {
+                            let is_light_level =
+                                level.name.to_ascii_lowercase().ends_with("_light");
+                            match read_light_shaft_component(
+                                defs,
+                                space,
+                                package,
+                                index,
+                                outer,
+                                &level.name,
+                                &path,
+                            ) {
+                                Ok(shafts) => {
+                                    let rank = (shafts.enabled, true, is_light_level);
+                                    if best_light_shaft_rank.is_none_or(|cur| rank > cur) {
+                                        best_light_shaft_rank = Some(rank);
+                                        lights.light_shafts = Some(shafts);
+                                    }
+                                }
+                                Err(e) => lights.errors.push(format!("{}:{path}: {e}", level.name)),
+                            }
+                        }
+                    }
+                    "Engine.LightShafts" if path.starts_with("TheWorld.PersistentLevel.") => {
+                        if let Some((comp_idx, comp_path)) =
+                            find_light_shaft_actor_component(defs.packages().get(package), index)
+                            && seen_light_shaft_components.insert((package, comp_idx))
+                        {
+                            let is_light_level =
+                                level.name.to_ascii_lowercase().ends_with("_light");
+                            match read_light_shaft_component(
+                                defs,
+                                space,
+                                package,
+                                comp_idx,
+                                index,
+                                &level.name,
+                                &comp_path,
+                            ) {
+                                Ok(shafts) => {
+                                    let rank = (shafts.enabled, true, is_light_level);
+                                    if best_light_shaft_rank.is_none_or(|cur| rank > cur) {
+                                        best_light_shaft_rank = Some(rank);
+                                        lights.light_shafts = Some(shafts);
+                                    }
+                                }
+                                Err(e) => {
+                                    lights.errors.push(format!("{}:{comp_path}: {e}", level.name))
+                                }
                             }
                         }
                     }
@@ -2656,6 +2883,7 @@ struct SunRead {
     tod_specular_brightness: f32,
     light_source_angle: f32,
     shadow_exponent: f32,
+    light_shafts: Option<LightShaftSettings>,
 }
 
 /// The directional light actor `index`'s rotation, and its component's linear colour, brightness,
@@ -2666,10 +2894,26 @@ fn read_sun(
     package: u32,
     index: i32,
 ) -> Result<SunRead, String> {
-    let actor = defs
-        .load_export(space, package, index, PropertyPrefix::PlacedActor)
-        .map_err(|e| e.to_string())?;
-    let rotation = read_rotator(space, actor, "Rotation")?;
+    let rotation = if let Ok(actor) =
+        defs.load_export(space, package, index, PropertyPrefix::PlacedActor)
+    {
+        read_rotator(space, actor, "Rotation")?
+    } else {
+        let pkg = defs.packages().get(package);
+        let tagged =
+            props::read_tagged(pkg, index, PropertyPrefix::PlacedActor.bytes(), &NoArrayTypes)
+                .map_err(|e| e.to_string())?;
+        tagged
+            .entries
+            .iter()
+            .find_map(|e| match (e.name.as_str(), &e.value) {
+                ("Rotation", PropValue::Struct { fields, .. }) => {
+                    Some(tagged_rotator_fields(fields))
+                }
+                _ => None,
+            })
+            .unwrap_or_default()
+    };
     let pkg = defs.packages().get(package);
     let component = (1..=i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX))
         .find(|&i| {
@@ -2764,6 +3008,7 @@ fn read_sun(
             }
         }
     }
+    let light_shafts = read_directional_light_shafts(&entries, rotation);
     Ok(SunRead {
         rotation,
         color: linear_color(color),
@@ -2777,7 +3022,235 @@ fn read_sun(
         tod_specular_brightness,
         light_source_angle,
         shadow_exponent,
+        light_shafts,
     })
+}
+
+/// Extracts optional volumetric light-shaft settings from a directional light component's tagged
+/// properties when `bEnableLightShafts` or `bRenderLightShafts` is enabled (`true`).
+fn read_directional_light_shafts(
+    entries: &[PropEntry],
+    rotation: Rotator,
+) -> Option<LightShaftSettings> {
+    let mut b_enable: Option<bool> = None;
+    let mut b_render: Option<bool> = None;
+    let mut out = LightShaftSettings {
+        enabled: false,
+        rotation: Some(rotation),
+        ..Default::default()
+    };
+    for e in entries {
+        match (e.name.as_str(), &e.value) {
+            ("bEnableLightShafts", PropValue::Bool(b)) => b_enable = Some(*b),
+            ("bRenderLightShafts", PropValue::Bool(b)) => b_render = Some(*b),
+            ("OcclusionDepthRange", PropValue::Float(f)) if f.is_finite() => {
+                out.occlusion_depth_range = *f;
+            }
+            ("BloomScale", PropValue::Float(f)) if f.is_finite() => {
+                out.bloom_scale = *f;
+            }
+            ("BloomTint", PropValue::Struct { fields, .. }) => {
+                if let Some(rgb) = color_fields(fields) {
+                    out.bloom_tint_rgb = linear_color(rgb);
+                    out.bloom_tint_srgb = Some(rgb);
+                } else if let Some(rgb) = tagged_color_or_vec3_fields(fields) {
+                    out.bloom_tint_rgb = rgb;
+                    out.bloom_tint_srgb = None;
+                }
+            }
+            ("RadialBlurPercent", PropValue::Float(f)) if f.is_finite() => {
+                out.radial_blur_percent = *f;
+            }
+            ("OcclusionMaskDarkness", PropValue::Float(f)) if f.is_finite() => {
+                out.occlusion_mask_darkness = *f;
+            }
+            _ => {}
+        }
+    }
+    let enabled = b_enable.unwrap_or(false) || b_render.unwrap_or(false);
+    if !enabled {
+        return None;
+    }
+    out.enabled = true;
+    Some(out.sanitized())
+}
+
+/// Resolves the `Engine.LightShaftComponent` referenced by a placed `Engine.LightShafts` actor's
+/// `LightComponent` property (for cases where the component export was not already visited via
+/// its `outer`).
+fn find_light_shaft_actor_component(pkg: &Package, actor_index: i32) -> Option<(i32, String)> {
+    let tagged =
+        props::read_tagged(pkg, actor_index, PropertyPrefix::PlacedActor.bytes(), &NoArrayTypes)
+            .ok()?;
+    let comp_idx = tagged.entries.iter().find_map(|e| match (e.name.as_str(), &e.value) {
+        ("LightComponent", PropValue::Object(r)) if *r > 0 => Some(*r),
+        _ => None,
+    })?;
+    let obj = pkg.object(comp_idx).ok()?;
+    if obj.class == 0 {
+        return None;
+    }
+    let cls = pkg.path_of(obj.class).ok()?;
+    if cls.rsplit('.').next() != Some("LightShaftComponent") {
+        return None;
+    }
+    let path = pkg.path_of(comp_idx).ok()?;
+    Some((comp_idx, path))
+}
+
+/// Inspects an owning `Engine.LightShafts` actor (`outer`) for explicit `bEnabled = false` and
+/// actor `Rotation`. Checks ONLY the actor's explicit tagged stream for `bEnabled` (never CDO
+/// `Default__LightShafts.bEnabled`, which is `false` in `Engine.upk` until runtime initialization,
+/// mirroring `fog_actor_is_explicitly_disabled`).
+fn read_light_shaft_actor_metadata(
+    pkg: &Package,
+    outer: i32,
+) -> (bool, Option<Rotator>) {
+    if outer <= 0 {
+        return (false, None);
+    }
+    let is_light_shafts_actor = pkg
+        .object(outer)
+        .ok()
+        .filter(|o| o.class != 0)
+        .and_then(|o| pkg.path_of(o.class).ok())
+        .is_some_and(|cls| cls.rsplit('.').next() == Some("LightShafts"));
+    if !is_light_shafts_actor {
+        return (false, None);
+    }
+    let Ok(tagged) =
+        props::read_tagged(pkg, outer, PropertyPrefix::PlacedActor.bytes(), &NoArrayTypes)
+    else {
+        return (false, None);
+    };
+    let mut explicitly_disabled = false;
+    let mut rotation = None;
+    for e in &tagged.entries {
+        match (e.name.as_str(), &e.value) {
+            ("bEnabled", PropValue::Bool(false)) => explicitly_disabled = true,
+            ("Rotation", PropValue::Struct { fields, .. }) => {
+                rotation = Some(tagged_rotator_fields(fields));
+            }
+            _ => {}
+        }
+    }
+    (explicitly_disabled, rotation)
+}
+
+/// Reads an `Engine.LightShaftComponent` at `PropertyPrefix::Component` (8 bytes) through
+/// `DefStore` (inheriting `Engine.upk` CDO defaults such as `OcclusionMaskDarkness = 0.3`,
+/// `OcclusionDepthRange = 20000`, `BloomScale = 2.0`, `RadialBlurPercent = 100`) with a raw
+/// tagged-property overlay/fallback so synthetic packages without `Engine.upk` schemas decode
+/// cleanly and `BloomTint` `FColor` bytes are preserved verbatim.
+fn read_light_shaft_component(
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    package: PackageId,
+    index: i32,
+    outer: i32,
+    level: &str,
+    path: &str,
+) -> Result<LightShaftSettings, String> {
+    let (actor_disabled, actor_rotation) = {
+        let pkg = defs.packages().get(package);
+        read_light_shaft_actor_metadata(pkg, outer)
+    };
+
+    let mut out = LightShaftSettings {
+        source: format!("{level}:{path}"),
+        enabled: true,
+        rotation: actor_rotation,
+        ..Default::default()
+    };
+    let mut comp_enabled = true;
+    let mut comp_render_shafts = true;
+    let mut comp_enable_shafts = true;
+
+    let loaded = defs.load_export(space, package, index, PropertyPrefix::Component);
+    if let Ok(o) = loaded {
+        if let Ok(b) = read_bool(space, o, "bEnabled") {
+            comp_enabled = b;
+        }
+        if let Ok(b) = read_bool(space, o, "bRenderLightShafts") {
+            comp_render_shafts = b;
+        }
+        if let Ok(b) = read_bool(space, o, "bEnableLightShafts") {
+            comp_enable_shafts = b;
+        }
+        if let Ok(v) = read_float(space, o, "OcclusionDepthRange")
+            && v.is_finite()
+        {
+            out.occlusion_depth_range = v;
+        }
+        if let Ok(v) = read_float(space, o, "BloomScale")
+            && v.is_finite()
+        {
+            out.bloom_scale = v;
+        }
+        if let Ok(Some(v)) = read(space, o, "BloomTint") {
+            let byte = |c: &str| match struct_field(space, v, c) {
+                Some(Value::Byte(b)) => Some(*b),
+                _ => None,
+            };
+            if let (Some(r), Some(g), Some(b)) = (byte("R"), byte("G"), byte("B")) {
+                out.bloom_tint_rgb = linear_color([r, g, b]);
+                out.bloom_tint_srgb = Some([r, g, b]);
+            }
+        }
+        if let Ok(v) = read_float(space, o, "RadialBlurPercent")
+            && v.is_finite()
+        {
+            out.radial_blur_percent = v;
+        }
+        if let Ok(v) = read_float(space, o, "OcclusionMaskDarkness")
+            && v.is_finite()
+        {
+            out.occlusion_mask_darkness = v;
+        }
+    }
+
+    let raw_tagged = {
+        let pkg = defs.packages().get(package);
+        props::read_tagged(pkg, index, PropertyPrefix::Component.bytes(), &NoArrayTypes)
+    };
+    match raw_tagged {
+        Ok(tagged) => {
+            for e in &tagged.entries {
+                match (e.name.as_str(), &e.value) {
+                    ("bEnabled", PropValue::Bool(b)) => comp_enabled = *b,
+                    ("bRenderLightShafts", PropValue::Bool(b)) => comp_render_shafts = *b,
+                    ("bEnableLightShafts", PropValue::Bool(b)) => comp_enable_shafts = *b,
+                    ("OcclusionDepthRange", PropValue::Float(f)) => {
+                        out.occlusion_depth_range = *f;
+                    }
+                    ("BloomScale", PropValue::Float(f)) => {
+                        out.bloom_scale = *f;
+                    }
+                    ("BloomTint", PropValue::Struct { fields, .. }) => {
+                        if let Some(rgb) = color_fields(fields) {
+                            out.bloom_tint_rgb = linear_color(rgb);
+                            out.bloom_tint_srgb = Some(rgb);
+                        } else if let Some(rgb) = tagged_color_or_vec3_fields(fields) {
+                            out.bloom_tint_rgb = rgb;
+                            out.bloom_tint_srgb = None;
+                        }
+                    }
+                    ("RadialBlurPercent", PropValue::Float(f)) => {
+                        out.radial_blur_percent = *f;
+                    }
+                    ("OcclusionMaskDarkness", PropValue::Float(f)) => {
+                        out.occlusion_mask_darkness = *f;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Err(e) if loaded.is_err() => return Err(e.to_string()),
+        Err(_) => {}
+    }
+
+    out.enabled = !actor_disabled && comp_enabled && comp_render_shafts && comp_enable_shafts;
+    Ok(out.sanitized())
 }
 
 /// The `R`, `G`, `B` bytes of a decoded `Color` struct's fields.
