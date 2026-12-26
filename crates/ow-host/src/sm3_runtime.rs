@@ -1130,11 +1130,11 @@ pub fn rewrite_light_attenuation_samples(wgsl: &str, compiled_ps: &CompiledSm3Sh
     }
     let helper = if ps_supports_distance_shadow_fading(compiled_ps) {
         "fn _ow_decode_light_atten(raw: vec4<f32>) -> vec4<f32> {\n\
-         \x20   return vec4<f32>(1.0, 1.0, 1.0, sqrt(max(clamp(raw.w, 0.0, 1.0), 0.0)));\n\
+         \x20   return vec4<f32>(1.0, 1.0, 1.0, sqrt(clamp(raw.w, 0.0, 1.0)));\n\
          }\n"
     } else {
         "fn _ow_decode_light_atten(raw: vec4<f32>) -> vec4<f32> {\n\
-         \x20   return sqrt(max(clamp(raw, vec4<f32>(0.0), vec4<f32>(1.0)), vec4<f32>(0.0)));\n\
+         \x20   return sqrt(clamp(raw, vec4<f32>(0.0), vec4<f32>(1.0)));\n\
          }\n"
     };
     if let Some(frag_pos) = out.find("@fragment\n") {
