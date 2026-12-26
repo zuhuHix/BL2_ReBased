@@ -2381,17 +2381,35 @@ fn solve_arm_ik(
     pole_dir_model: [f64; 3],
     hand_model_rot: Quat,
 ) {
+    let n = skeleton.bone_count();
+    if upper_idx >= n
+        || fore_idx >= n
+        || hand_idx >= n
+        || locals.len() != n
+        || !hand_target_model.iter().all(|c| c.is_finite())
+        || !pole_dir_model.iter().all(|c| c.is_finite())
+        || !hand_model_rot.iter().all(|c| c.is_finite())
+    {
+        return;
+    }
     let Ok(cur) = skeleton.pose_from_locals(locals.to_vec()) else {
         return;
     };
-    let p_s = cur.model[upper_idx].translation;
-    let p_e = cur.model[fore_idx].translation;
-    let p_w = cur.model[hand_idx].translation;
+    let (Some(u_m), Some(f_m), Some(h_m)) = (
+        cur.model.get(upper_idx),
+        cur.model.get(fore_idx),
+        cur.model.get(hand_idx),
+    ) else {
+        return;
+    };
+    let p_s = u_m.translation;
+    let p_e = f_m.translation;
+    let p_w = h_m.translation;
     let u_bind = v3_sub(p_e, p_s);
     let v_bind = v3_sub(p_w, p_e);
     let l1 = v3_len(u_bind);
     let l2 = v3_len(v_bind);
-    if !(l1 > 1e-3 && l2 > 1e-3) {
+    if !(l1.is_finite() && l2.is_finite() && l1 > 1e-3 && l2 > 1e-3) {
         return;
     }
 
@@ -2402,12 +2420,16 @@ fn solve_arm_ik(
     };
     let max_d = (l1 + l2) * 0.985;
     let min_d = ((l1 - l2).abs() + 0.5).min(max_d * 0.99);
-    if !(max_d > 1e-3 && min_d <= max_d) {
+    if !(max_d.is_finite() && min_d.is_finite() && max_d > 1e-3 && min_d <= max_d) {
         return;
     }
     let dist = raw_dist.clamp(min_d, max_d);
 
-    let cos_a = ((l1 * l1 + dist * dist - l2 * l2) / (2.0 * l1 * dist)).clamp(-1.0, 1.0);
+    let raw_cos_a = (l1 * l1 + dist * dist - l2 * l2) / (2.0 * l1 * dist);
+    if !raw_cos_a.is_finite() {
+        return;
+    }
+    let cos_a = raw_cos_a.clamp(-1.0, 1.0);
     let angle_a = acos_f64(cos_a);
 
     // Build orthonormal bend plane using `pole_dir_model`.
@@ -2424,20 +2446,30 @@ fn solve_arm_ik(
         return;
     };
     let delta_upper = quat_from_to(u_dir_cur, u_dir_des);
-    let upper_parent_q = skeleton.parents[upper_idx]
-        .map(|p| quat_from_rows(cur.model[p].rows))
+    let upper_parent_q = skeleton
+        .parents
+        .get(upper_idx)
+        .copied()
+        .flatten()
+        .and_then(|p| cur.model.get(p))
+        .map(|m| quat_from_rows(m.rows))
         .unwrap_or([0.0, 0.0, 0.0, 1.0]);
-    let upper_model_q = quat_from_rows(cur.model[upper_idx].rows);
+    let upper_model_q = quat_from_rows(u_m.rows);
     let upper_new_model = quat_norm(quat_mul(delta_upper, upper_model_q)).unwrap_or(upper_model_q);
-    locals[upper_idx].rotation =
-        quat_norm(quat_mul(conjugate(upper_parent_q), upper_new_model)).unwrap_or(locals[upper_idx].rotation);
+    if let Some(local_u) = locals.get_mut(upper_idx) {
+        local_u.rotation =
+            quat_norm(quat_mul(conjugate(upper_parent_q), upper_new_model)).unwrap_or(local_u.rotation);
+    }
 
     // Recompute pose with updated upper arm so forearm aims exactly at the clamped target wrist.
     let Ok(mid) = skeleton.pose_from_locals(locals.to_vec()) else {
         return;
     };
-    let new_pe = mid.model[fore_idx].translation;
-    let new_pw = mid.model[hand_idx].translation;
+    let (Some(mid_f), Some(mid_h)) = (mid.model.get(fore_idx), mid.model.get(hand_idx)) else {
+        return;
+    };
+    let new_pe = mid_f.translation;
+    let new_pw = mid_h.translation;
     let clamped_target = v3_add(p_s, v3_scale(dir, dist));
     let Some(v_cur) = v3_norm(v3_sub(new_pw, new_pe)) else {
         return;
@@ -2446,23 +2478,37 @@ fn solve_arm_ik(
         return;
     };
     let delta_fore = quat_from_to(v_cur, v_des);
-    let fore_parent_q = skeleton.parents[fore_idx]
-        .map(|p| quat_from_rows(mid.model[p].rows))
+    let fore_parent_q = skeleton
+        .parents
+        .get(fore_idx)
+        .copied()
+        .flatten()
+        .and_then(|p| mid.model.get(p))
+        .map(|m| quat_from_rows(m.rows))
         .unwrap_or([0.0, 0.0, 0.0, 1.0]);
-    let fore_model_q = quat_from_rows(mid.model[fore_idx].rows);
+    let fore_model_q = quat_from_rows(mid_f.rows);
     let fore_new_model = quat_norm(quat_mul(delta_fore, fore_model_q)).unwrap_or(fore_model_q);
-    locals[fore_idx].rotation =
-        quat_norm(quat_mul(conjugate(fore_parent_q), fore_new_model)).unwrap_or(locals[fore_idx].rotation);
+    if let Some(local_f) = locals.get_mut(fore_idx) {
+        local_f.rotation =
+            quat_norm(quat_mul(conjugate(fore_parent_q), fore_new_model)).unwrap_or(local_f.rotation);
+    }
 
     // Align wrist orientation cleanly in model space.
     let Ok(after_fore) = skeleton.pose_from_locals(locals.to_vec()) else {
         return;
     };
-    let hand_parent_q = skeleton.parents[hand_idx]
-        .map(|p| quat_from_rows(after_fore.model[p].rows))
+    let hand_parent_q = skeleton
+        .parents
+        .get(hand_idx)
+        .copied()
+        .flatten()
+        .and_then(|p| after_fore.model.get(p))
+        .map(|m| quat_from_rows(m.rows))
         .unwrap_or([0.0, 0.0, 0.0, 1.0]);
-    locals[hand_idx].rotation =
-        quat_norm(quat_mul(conjugate(hand_parent_q), hand_model_rot)).unwrap_or(locals[hand_idx].rotation);
+    if let Some(local_h) = locals.get_mut(hand_idx) {
+        local_h.rotation =
+            quat_norm(quat_mul(conjugate(hand_parent_q), hand_model_rot)).unwrap_or(local_h.rotation);
+    }
 }
 
 /// Clean-room first-person combat viewmodel pose inputs for ADS iron-sight centering, melee slash arc, and
@@ -4438,13 +4484,19 @@ fn evaluate_procedural_arms_pose_inner(
 
     // Anchor torso relative to the bind Camera bone so shoulders sit slightly behind & below the eye (Camera space:
     // +X forward, +Y right, +Z up; Camera is at bind_model[camera_bone]).
-    let cam_pos = skeleton.bind_model[camera_bone].translation;
-    if let Some(spine) = find("Spine3") {
+    let Some(cam_bind_model) = skeleton.bind_model.get(camera_bone) else {
+        return Ok(skeleton.bind_pose());
+    };
+    let cam_pos = cam_bind_model.translation;
+    if let Some(spine) = find("Spine3")
+        && let Some(spine_bind) = skeleton.bind_model.get(spine)
+        && let Some(spine_local) = locals.get_mut(spine)
+    {
         // Shift Spine3 backward and up so R_Upperarm/L_Upperarm sit around [-8, +/-18, -22] in Camera space.
-        let bind_spine = skeleton.bind_model[spine].translation;
+        let bind_spine = spine_bind.translation;
         let desired_spine = v3_add(cam_pos, [-10.0, 0.0, -34.0]);
         let spine_delta = v3_sub(desired_spine, bind_spine);
-        locals[spine].translation = v3_add(locals[spine].translation, spine_delta);
+        spine_local.translation = v3_add(spine_local.translation, spine_delta);
     }
 
     let combat = combat.sanitized();
@@ -4636,33 +4688,45 @@ fn evaluate_procedural_arms_pose_inner(
     // Orient R_Weapon_Bone cleanly in model space so its +X is forward, +Y is right, +Z is up (+ subtle action tilt).
     if let Some(wb) = find("R_Weapon_Bone")
         && let Ok(posed_hands) = skeleton.pose_from_locals(locals.clone())
+        && let Some(rh_model) = posed_hands.model.get(rh)
+        && let Some(wb_local) = locals.get_mut(wb)
     {
-        let parent_q = skeleton.parents[wb]
-            .map(|pi| quat_from_rows(posed_hands.model[pi].rows))
+        let parent_q = skeleton
+            .parents
+            .get(wb)
+            .copied()
+            .flatten()
+            .and_then(|pi| posed_hands.model.get(pi))
+            .map(|m| quat_from_rows(m.rows))
             .unwrap_or([0.0, 0.0, 0.0, 1.0]);
         let weapon_model_q = quat_norm(r_action_q).unwrap_or([0.0, 0.0, 0.0, 1.0]);
-        locals[wb].rotation =
-            quat_norm(quat_mul(conjugate(parent_q), weapon_model_q)).unwrap_or(locals[wb].rotation);
+        wb_local.rotation =
+            quat_norm(quat_mul(conjugate(parent_q), weapon_model_q)).unwrap_or(wb_local.rotation);
         // Position R_Weapon_Bone right in the palm grip pocket (slightly ahead and above R_Hand).
-        let hand_pos = posed_hands.model[rh].translation;
+        let hand_pos = rh_model.translation;
         let desired_wb = v3_add(hand_pos, [2.0, -1.0, 4.0]);
         let delta_world = v3_sub(desired_wb, hand_pos);
-        locals[wb].translation = quat_rotate(conjugate(parent_q), delta_world);
+        wb_local.translation = quat_rotate(conjugate(parent_q), delta_world);
     }
 
     // Natural finger curl on right grip and left support (left fingers open during PhaselockCast).
     let r_curl = quat_from_axis_angle([0.0, 1.0, 0.0], 0.55);
     let l_curl = quat_from_axis_angle([0.0, 1.0, 0.0], 0.45 * (1.0 - l_splay));
     for (i, name) in skeleton.names.iter().enumerate() {
+        let Some(local_i) = locals.get_mut(i) else {
+            break;
+        };
         if name.starts_with("R_finger") && !name.starts_with("R_finger0") {
-            locals[i].rotation = quat_norm(quat_mul(locals[i].rotation, r_curl)).unwrap_or(locals[i].rotation);
+            local_i.rotation = quat_norm(quat_mul(local_i.rotation, r_curl)).unwrap_or(local_i.rotation);
         } else if name.starts_with("L_finger") && !name.starts_with("L_finger0") {
-            locals[i].rotation = quat_norm(quat_mul(locals[i].rotation, l_curl)).unwrap_or(locals[i].rotation);
+            local_i.rotation = quat_norm(quat_mul(local_i.rotation, l_curl)).unwrap_or(local_i.rotation);
         }
     }
 
     // Keep Camera bone fixed at its bind transform so Arms::placement anchors reliably to the eye.
-    locals[camera_bone] = skeleton.bind[camera_bone];
+    if let (Some(cam_dst), Some(cam_src)) = (locals.get_mut(camera_bone), skeleton.bind.get(camera_bone)) {
+        *cam_dst = *cam_src;
+    }
 
     skeleton.pose_from_locals(locals).map_err(|e| e.to_string())
 }
@@ -4943,18 +5007,21 @@ fn procedural_weapon_action_pose(
                 return None;
             }
             for (idx, name) in skeleton.names.iter().enumerate() {
-                if idx == 0 || skeleton.parents[idx].is_none() {
+                if idx == 0 || skeleton.parents.get(idx).copied().flatten().is_none() {
                     continue;
                 }
+                let Some(local_i) = locals.get_mut(idx) else {
+                    break;
+                };
                 let lower = name.to_ascii_lowercase();
                 if is_procedural_slide_or_bolt_bone(&lower) {
                     // BL2 weapon barrel points along -Y, so +Y kicks the slide/bolt cleanly toward the shooter.
-                    locals[idx].translation[1] += 3.2 * kick;
+                    local_i.translation[1] += 3.2 * kick;
                     modified = true;
                 } else if is_procedural_cylinder_bone(&lower) {
                     let spin = quat_from_axis_angle([0.0, 1.0, 0.0], (std::f64::consts::PI / 3.0) * kick);
-                    if let Some(rot) = quat_norm(quat_mul(locals[idx].rotation, spin)) {
-                        locals[idx].rotation = rot;
+                    if let Some(rot) = quat_norm(quat_mul(local_i.rotation, spin)) {
+                        local_i.rotation = rot;
                         modified = true;
                     }
                 }
@@ -4966,24 +5033,27 @@ fn procedural_weapon_action_pose(
                 return None;
             }
             for (idx, name) in skeleton.names.iter().enumerate() {
-                if idx == 0 || skeleton.parents[idx].is_none() {
+                if idx == 0 || skeleton.parents.get(idx).copied().flatten().is_none() {
                     continue;
                 }
+                let Some(local_i) = locals.get_mut(idx) else {
+                    break;
+                };
                 let lower = name.to_ascii_lowercase();
                 if is_procedural_mag_bone(&lower) {
-                    locals[idx].translation[2] -= 5.5 * env;
+                    local_i.translation[2] -= 5.5 * env;
                     modified = true;
                 } else if is_procedural_cylinder_bone(&lower) {
                     let spin = quat_from_axis_angle([0.0, 1.0, 0.0], std::f64::consts::PI * env);
-                    if let Some(rot) = quat_norm(quat_mul(locals[idx].rotation, spin)) {
-                        locals[idx].rotation = rot;
+                    if let Some(rot) = quat_norm(quat_mul(local_i.rotation, spin)) {
+                        local_i.rotation = rot;
                         modified = true;
                     }
                 } else if is_procedural_slide_or_bolt_bone(&lower) && frac > 0.72 && frac < 0.96 {
                     let rack_u = (frac - 0.72) / 0.24;
                     let rack = sin_f64(std::f64::consts::PI * rack_u).clamp(0.0, 1.0);
                     if rack > 1e-6 {
-                        locals[idx].translation[1] += 3.0 * rack;
+                        local_i.translation[1] += 3.0 * rack;
                         modified = true;
                     }
                 }

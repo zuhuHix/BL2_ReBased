@@ -1377,7 +1377,8 @@ impl ElementalAuraState {
             self.shock_remaining_s = (self.shock_remaining_s - dt_sec).max(0.0);
             self.corrosive_remaining_s = (self.corrosive_remaining_s - dt_sec).max(0.0);
             self.slag_remaining_s = (self.slag_remaining_s - dt_sec).max(0.0);
-            self.elapsed_s += f64::from(dt_sec);
+            let next_elapsed = self.elapsed_s + f64::from(dt_sec);
+            self.elapsed_s = if next_elapsed.is_finite() { next_elapsed } else { 0.0 };
 
             if !self.any_active() {
                 self.pending_onset_burst = false;
@@ -1388,12 +1389,25 @@ impl ElementalAuraState {
                 self.particle_burst_due = true;
                 self.burst_accum_s = 0.0;
             } else {
-                self.burst_accum_s += dt_sec;
-                if self.burst_interval_s > 0.0 && self.burst_accum_s >= self.burst_interval_s {
-                    self.particle_burst_due = true;
-                    self.burst_accum_s = self.burst_accum_s.rem_euclid(self.burst_interval_s);
+                if !self.burst_accum_s.is_finite() || self.burst_accum_s < 0.0 {
+                    self.burst_accum_s = 0.0;
+                }
+                let next_accum = self.burst_accum_s + dt_sec;
+                if self.burst_interval_s.is_finite() && self.burst_interval_s > 0.0 {
+                    if !next_accum.is_finite() {
+                        self.particle_burst_due = true;
+                        self.burst_accum_s = 0.0;
+                    } else if next_accum >= self.burst_interval_s {
+                        self.particle_burst_due = true;
+                        let wrapped = next_accum.rem_euclid(self.burst_interval_s);
+                        self.burst_accum_s = if wrapped.is_finite() { wrapped } else { 0.0 };
+                    } else {
+                        self.particle_burst_due = false;
+                        self.burst_accum_s = next_accum;
+                    }
                 } else {
                     self.particle_burst_due = false;
+                    self.burst_accum_s = 0.0;
                 }
             }
         }

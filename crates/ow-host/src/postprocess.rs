@@ -2895,11 +2895,36 @@ pub fn eval_tonemap_customizable_channel_params(
         0.0
     };
     let (a, b, z) = compute_bl2_tonemapper_constants(s, range);
-    let shoulder = (c / (c + a).abs().max(1e-6)) * b;
-    let toe = pow_f32((c * s).max(1e-6), 1.0 / 2.2);
+    let c64 = f64::from(c);
+    let a64 = f64::from(a);
+    let b64 = f64::from(b);
+    let shoulder = ((c64 / (c64 + a64).abs().max(1e-6)) * b64) as f32;
+    let cs = (f64::from(c) * f64::from(s)).max(1e-6);
+    let toe = if cs <= f64::from(f32::MAX) {
+        pow_f32(cs as f32, 1.0 / 2.2)
+    } else {
+        1.0
+    };
     let blend_t = ((c - z) * 10_000.0).clamp(0.0, 1.0);
-    let piecewise = toe + (shoulder - toe) * blend_t;
-    (piecewise + (shoulder - piecewise) * t).clamp(0.0, 1.0)
+    let piecewise = if blend_t >= 1.0 {
+        shoulder
+    } else if blend_t <= 0.0 {
+        toe
+    } else {
+        toe + (shoulder - toe) * blend_t
+    };
+    let out = if t >= 1.0 {
+        shoulder
+    } else if t <= 0.0 {
+        piecewise
+    } else {
+        piecewise + (shoulder - piecewise) * t
+    };
+    if out.is_finite() {
+        out.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
 }
 
 /// CPU mirror of BL2 `Tonemapper_Customizable` evaluated at `Startup.upk` defaults
@@ -4717,9 +4742,16 @@ impl PostProcessPass {
         tex: Option<&TextureAsset>,
     ) -> bool {
         if let Some(mip) = tex.and_then(|t| {
-            t.mips
-                .iter()
-                .find(|m| m.width > 0 && m.height > 0 && m.rgba.len() == (m.width * m.height * 4) as usize)
+            t.mips.iter().find(|m| {
+                m.width > 0
+                    && m.height > 0
+                    && usize::try_from(m.width)
+                        .ok()
+                        .zip(usize::try_from(m.height).ok())
+                        .and_then(|(w, h)| w.checked_mul(h))
+                        .and_then(|px| px.checked_mul(4))
+                        .is_some_and(|expected| m.rgba.len() == expected)
+            })
         }) {
             self.vignette_view =
                 upload_vignette_rgba(device, queue, mip.width, mip.height, &mip.rgba);
@@ -4745,7 +4777,12 @@ impl PostProcessPass {
         height: u32,
         rgba: &[u8],
     ) -> Result<(), String> {
-        let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+        let expected = usize::try_from(width)
+            .ok()
+            .zip(usize::try_from(height).ok())
+            .and_then(|(w, h)| w.checked_mul(h))
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| format!("vignette dimensions {width}x{height} overflow byte size"))?;
         if width == 0 || height == 0 || rgba.len() != expected {
             return Err(format!(
                 "expected {expected} bytes for {width}x{height} RGBA8 vignette texture, got {}",

@@ -2384,7 +2384,7 @@ impl Arms {
             let mut chosen_reload_mfr: Option<String> = None;
             let mut chosen_reload_fast = false;
             let (clip_name, duration, blend_in, blend_out, slot_label) = match action {
-                ArmsAction::Idle => unreachable!(),
+                ArmsAction::Idle => return Ok(self.active_action()),
                 ArmsAction::Fire => match native.fire_for(self.weapon_family) {
                     Some(fire_clip) => {
                         let c = fire_clip.clip();
@@ -2779,13 +2779,18 @@ impl Arms {
         })?;
         d.unsupported = Unsupported::PassFirstChild;
         let mut rem = clamped_dt;
-        while rem > 1e-9 {
-            let chunk = rem.min(max_chunk);
-            if let Err(e) = d.tick(chunk) {
-                self.state = saved;
-                return Err(e.to_string());
+        let max_iters = MAX_POSE_STEPS.max(1);
+        if max_chunk.is_finite() && max_chunk > 0.0 {
+            let mut iters = 0u32;
+            while rem > 1e-9 && iters < max_iters {
+                let chunk = rem.min(max_chunk);
+                if let Err(e) = d.tick(chunk) {
+                    self.state = saved;
+                    return Err(e.to_string());
+                }
+                rem -= chunk;
+                iters = iters.saturating_add(1);
             }
-            rem -= chunk;
         }
         let locals = match d.locals() {
             Ok(locals) => locals,
@@ -2827,10 +2832,20 @@ impl Arms {
         }
         if self.native_clips.is_some() {
             let dt = f64::from(steps) * step;
-            self.native_idle_time += dt;
+            if !dt.is_finite() {
+                return Err(EvalError::BadStep.to_string());
+            }
+            self.native_idle_time = if (self.native_idle_time + dt).is_finite() {
+                self.native_idle_time + dt
+            } else {
+                0.0
+            };
             if self.native_transition_from.is_some() {
                 self.native_transition_elapsed += dt;
-                if self.native_transition_elapsed >= self.native_transition_duration {
+                if !self.native_transition_elapsed.is_finite()
+                    || !self.native_transition_duration.is_finite()
+                    || self.native_transition_elapsed >= self.native_transition_duration
+                {
                     self.native_transition_from = None;
                     self.native_transition_elapsed = 0.0;
                     self.native_transition_duration = 0.0;
@@ -2841,7 +2856,10 @@ impl Arms {
             self.native_unarmed_intro_synced_this_frame = false;
             if self.active_action != ArmsAction::Idle && !intro_synced {
                 self.native_action_elapsed += dt;
-                if self.native_action_elapsed >= self.native_action_duration {
+                if !self.native_action_elapsed.is_finite()
+                    || !self.native_action_duration.is_finite()
+                    || self.native_action_elapsed >= self.native_action_duration
+                {
                     self.active_action = ArmsAction::Idle;
                     self.active_slot = None;
                     self.active_clip = None;
@@ -2851,8 +2869,8 @@ impl Arms {
                     self.active_reload_use_fast = false;
                 }
             }
-            let native = self.native_clips.as_ref().expect("checked is_some");
-            let idle_clip = if self.unarmed {
+            if let Some(native) = self.native_clips.as_ref() {
+                let idle_clip = if self.unarmed {
                 if self.sprinting {
                     native.unarmed_sprint.as_ref().or(native.unarmed_idle.as_ref())
                 } else {
@@ -3089,17 +3107,28 @@ impl Arms {
                     .collect();
             }
             self.native_last_locals = Some(locals.clone());
-            return self
-                .skeleton
-                .pose_from_locals(locals)
-                .map_err(|e| e.to_string());
+                return self
+                    .skeleton
+                    .pose_from_locals(locals)
+                    .map_err(|e| e.to_string());
+            }
         }
         if self.procedural {
             let dt = f64::from(steps) * step;
-            self.proc_time += dt;
+            if !dt.is_finite() {
+                return Err(EvalError::BadStep.to_string());
+            }
+            self.proc_time = if (self.proc_time + dt).is_finite() {
+                self.proc_time + dt
+            } else {
+                0.0
+            };
             if self.active_action != ArmsAction::Idle {
                 self.proc_action_elapsed += dt;
-                if self.proc_action_elapsed >= self.proc_action_duration {
+                if !self.proc_action_elapsed.is_finite()
+                    || !self.proc_action_duration.is_finite()
+                    || self.proc_action_elapsed >= self.proc_action_duration
+                {
                     self.active_action = ArmsAction::Idle;
                     self.active_slot = None;
                     self.active_clip = None;
@@ -3107,7 +3136,7 @@ impl Arms {
                     self.proc_action_duration = 0.0;
                 }
             }
-            let progress = if self.proc_action_duration > 0.0 {
+            let progress = if self.proc_action_duration.is_finite() && self.proc_action_duration > 0.0 {
                 (self.proc_action_elapsed / self.proc_action_duration).clamp(0.0, 1.0)
             } else {
                 0.0
@@ -4294,11 +4323,27 @@ impl ArmsLayer {
 /// (steps past that are dropped with the carry). The carry is left in `0..step`, also after a huge jump, where
 /// `carry - whole * step` could round to a value outside it.
 pub fn whole_steps(carry: &mut f64, delta: f64, step: f64) -> u32 {
+    if !carry.is_finite() || *carry < 0.0 {
+        *carry = 0.0;
+    }
+    if !(step.is_finite() && step > 0.0) {
+        return 0;
+    }
     if delta.is_finite() && delta > 0.0 {
-        *carry += delta;
+        let next = *carry + delta;
+        if next.is_finite() {
+            *carry = next;
+        } else {
+            *carry = 0.0;
+            return MAX_POSE_STEPS;
+        }
     }
     let whole = (*carry / step).floor();
-    if !(step > 0.0 && whole.is_finite() && whole >= 1.0) {
+    if !whole.is_finite() {
+        *carry = 0.0;
+        return MAX_POSE_STEPS;
+    }
+    if whole < 1.0 {
         return 0;
     }
     *carry = (*carry - whole * step).rem_euclid(step);

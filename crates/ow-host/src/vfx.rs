@@ -2701,15 +2701,19 @@ impl VfxState {
 
         self.tracers.retain_mut(|t| {
             t.age += dt;
-            t.age < t.duration
+            t.age.is_finite() && t.duration.is_finite() && t.duration > 0.0 && t.age < t.duration
         });
         self.muzzle_flashes.retain_mut(|m| {
             m.age += dt;
-            m.age < m.duration
+            m.age.is_finite() && m.duration.is_finite() && m.duration > 0.0 && m.age < m.duration
         });
         self.sparks.retain_mut(|s| {
             s.age += dt;
-            if s.age >= s.duration {
+            if !s.age.is_finite()
+                || !s.duration.is_finite()
+                || s.duration <= 0.0
+                || s.age >= s.duration
+            {
                 return false;
             }
             s.position[0] += s.velocity[0] * dt;
@@ -2720,7 +2724,11 @@ impl VfxState {
         });
         self.casings.retain_mut(|c| {
             c.age += dt;
-            if c.age >= c.duration {
+            if !c.age.is_finite()
+                || !c.duration.is_finite()
+                || c.duration <= 0.0
+                || c.age >= c.duration
+            {
                 return false;
             }
             c.position[0] += c.velocity[0] * dt;
@@ -2732,11 +2740,15 @@ impl VfxState {
         });
         self.burst_rings.retain_mut(|r| {
             r.age += dt;
-            r.age < r.duration
+            r.age.is_finite() && r.duration.is_finite() && r.duration > 0.0 && r.age < r.duration
         });
         self.tendrils.retain_mut(|tr| {
             tr.age += dt;
-            if tr.age >= tr.duration {
+            if !tr.age.is_finite()
+                || !tr.duration.is_finite()
+                || tr.duration <= 0.0
+                || tr.age >= tr.duration
+            {
                 return false;
             }
             if tr.mode == TendrilMode::Orbiting {
@@ -2746,11 +2758,15 @@ impl VfxState {
         });
         self.acid_clouds.retain_mut(|c| {
             c.age += dt;
-            c.age < c.duration
+            c.age.is_finite() && c.duration.is_finite() && c.duration > 0.0 && c.age < c.duration
         });
         self.healing_orbs.retain_mut(|o| {
             o.age += dt;
-            if o.age >= o.duration {
+            if !o.age.is_finite()
+                || !o.duration.is_finite()
+                || o.duration <= 0.0
+                || o.age >= o.duration
+            {
                 return false;
             }
             o.prev_position = o.position;
@@ -2771,7 +2787,11 @@ impl VfxState {
         });
         self.status_particles.retain_mut(|p| {
             p.age += dt;
-            if p.age >= p.duration {
+            if !p.age.is_finite()
+                || !p.duration.is_finite()
+                || p.duration <= 0.0
+                || p.age >= p.duration
+            {
                 return false;
             }
             p.position[0] += p.velocity[0] * dt;
@@ -2782,10 +2802,19 @@ impl VfxState {
         });
         self.combat_alpha_particles.retain_mut(|p| {
             p.age += dt;
-            if p.age >= p.duration {
+            if !p.age.is_finite()
+                || !p.duration.is_finite()
+                || p.duration <= 0.0
+                || p.age >= p.duration
+            {
                 return false;
             }
-            let damping = (1.0 - p.drag * dt).max(0.0);
+            let drag = if p.drag.is_finite() && p.drag > 0.0 {
+                p.drag
+            } else {
+                0.0
+            };
+            let damping = (1.0 - drag * dt).clamp(0.0, 1.0);
             p.velocity[0] *= damping;
             p.velocity[1] *= damping;
             p.velocity[2] = p.velocity[2] * damping + p.gravity_z * dt;
@@ -2810,7 +2839,11 @@ impl VfxState {
             return;
         };
         tl.elapsed_sec += dt;
-        if !tl.elapsed_sec.is_finite() {
+        if !tl.elapsed_sec.is_finite()
+            || !tl.target_bounds_radius_uu.is_finite()
+            || tl.target_bounds_radius_uu <= 0.0
+            || !tl.next_hold_tether_sec.is_finite()
+        {
             self.phaselock_timeline = None;
             return;
         }

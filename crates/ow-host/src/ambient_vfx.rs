@@ -406,13 +406,18 @@ impl ScreenSnowSplatPool {
     }
 
     fn step(&mut self, dt: f32, snowfall_intensity: f32, outdoor_density: f32) {
-        let exposed = snowfall_intensity > 0.0
-            && outdoor_density > SCREEN_SNOW_SPLAT_EXPOSURE_THRESHOLD;
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let dt = dt.min(MAX_AMBIENT_STEP_DT_S);
+        let snowfall = if snowfall_intensity.is_finite() { snowfall_intensity.clamp(0.0, 1.0) } else { 0.0 };
+        let outdoor = if outdoor_density.is_finite() { outdoor_density.clamp(0.0, 1.0) } else { 0.0 };
+        let exposed = snowfall > 0.0 && outdoor > SCREEN_SNOW_SPLAT_EXPOSURE_THRESHOLD;
         let melt_rate = if exposed { 1.0 } else { 3.8 };
         for slot in &mut self.slots {
             if let Some(s) = slot.as_mut() {
                 s.age += dt * melt_rate;
-                if !s.age.is_finite() || s.age >= s.lifetime {
+                if !s.age.is_finite() || !s.lifetime.is_finite() || s.lifetime <= 0.0 || s.age >= s.lifetime {
                     *slot = None;
                 }
             }
@@ -421,15 +426,24 @@ impl ScreenSnowSplatPool {
             self.spawn_accum = 0.0;
             return;
         }
-        let intensity = snowfall_intensity.clamp(0.0, 1.0);
-        let exposure_scale = ((outdoor_density - SCREEN_SNOW_SPLAT_EXPOSURE_THRESHOLD)
+        let intensity = snowfall;
+        let exposure_scale = ((outdoor - SCREEN_SNOW_SPLAT_EXPOSURE_THRESHOLD)
             / (1.0 - SCREEN_SNOW_SPLAT_EXPOSURE_THRESHOLD))
             .clamp(0.0, 1.0);
         let target_max = (3.0 + 5.0 * intensity * exposure_scale).round() as usize;
         let spawn_rate = (0.75 + 1.15 * intensity) * exposure_scale;
-        self.spawn_accum += dt * spawn_rate;
-        let aspect = self.viewport_aspect.clamp(0.5, 4.0);
-        while self.spawn_accum >= 1.0 {
+        if !self.spawn_accum.is_finite() || self.spawn_accum < 0.0 {
+            self.spawn_accum = 0.0;
+        }
+        self.spawn_accum = (self.spawn_accum + dt * spawn_rate).min(MAX_SCREEN_SNOW_SPLATS as f32);
+        let aspect = if self.viewport_aspect.is_finite() {
+            self.viewport_aspect.clamp(0.5, 4.0)
+        } else {
+            DEFAULT_SCREEN_SPLAT_VIEWPORT_ASPECT
+        };
+        let mut spawned_this_step = 0usize;
+        while self.spawn_accum >= 1.0 && spawned_this_step < MAX_SCREEN_SNOW_SPLATS {
+            spawned_this_step += 1;
             self.spawn_accum -= 1.0;
             if self.active_count() >= target_max.min(MAX_SCREEN_SNOW_SPLATS) {
                 break;
@@ -1184,10 +1198,17 @@ impl AmbientTransientRing {
     }
 
     fn step(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
         for slot in &mut self.slots {
             if let Some(p) = slot.as_mut() {
                 p.age += dt;
-                if !p.age.is_finite() || p.age >= p.duration {
+                if !p.age.is_finite()
+                    || !p.duration.is_finite()
+                    || p.duration <= 0.0
+                    || p.age >= p.duration
+                {
                     *slot = None;
                     continue;
                 }

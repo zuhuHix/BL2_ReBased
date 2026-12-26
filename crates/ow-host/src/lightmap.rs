@@ -108,18 +108,28 @@ where
             .collect();
         handles
             .into_iter()
-            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .filter_map(|h| h.join().ok())
             .collect()
     });
     let mut slots: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
     for batch in per_worker {
         for (idx, value) in batch {
-            slots[idx] = Some(value);
+            if let Some(slot) = slots.get_mut(idx) {
+                *slot = Some(value);
+            }
         }
     }
+    let mut fallback_state = None;
     slots
         .into_iter()
-        .map(|slot| slot.expect("every parallel lightmap work item was processed"))
+        .enumerate()
+        .map(|(idx, slot)| match slot {
+            Some(value) => value,
+            None => {
+                let state = fallback_state.get_or_insert_with(&init_state);
+                f(state, &items[idx])
+            }
+        })
         .collect()
 }
 
@@ -1284,10 +1294,14 @@ impl SceneLighting {
 
         let mut slots: Vec<Option<Result<V, String>>> = (0..work.len()).map(|_| None).collect();
         for (orig_idx, result) in decoded {
-            slots[orig_idx] = Some(result);
+            if let Some(slot) = slots.get_mut(orig_idx) {
+                *slot = Some(result);
+            }
         }
         for ((key, _), result) in work.into_iter().zip(slots) {
-            out.insert(key, result.expect("every unique lighting texture was decoded"));
+            let value = result
+                .unwrap_or_else(|| Err("internal error: missing decoded lighting texture".to_string()));
+            out.insert(key, value);
         }
         out
     }
