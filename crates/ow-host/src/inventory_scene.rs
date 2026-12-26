@@ -2754,6 +2754,408 @@ pub fn inspect_studio_lighting_for_basis_and_rarity(
     .to_lighting()
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Wave 19B: 3D Weapon Inspect Focus Presets & 8-Tier Rarity Rim-Light Studio Backdrop (UNVERIFIED)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Default exponential lerp rate (`1/s`) for [`InspectPresetRig`] smooth camera transitions (`UNVERIFIED`).
+pub const INSPECT_PRESET_DEFAULT_LERP_RATE: f32 = 10.0;
+/// Maximum elapsed window (seconds) between two clicks to trigger a double-click reset (`UNVERIFIED`).
+pub const INSPECT_DOUBLE_CLICK_RESET_WINDOW_SEC: f32 = 0.35;
+/// Convergence threshold (degrees / zoom / NDC units) below which [`InspectPresetRig`] snaps to target (`UNVERIFIED`).
+pub const INSPECT_PRESET_SETTLE_EPS: f32 = 0.01;
+
+/// Camera framing pose targeted by an [`InspectFocusPreset`] (**UNVERIFIED** clean-room host tuning).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InspectPresetPose {
+    /// Target yaw offset in degrees, wrapped into `[0.0, 360.0)`.
+    pub yaw_deg: f32,
+    /// Target pitch offset in degrees, clamped into `[-70.0, 70.0]`.
+    pub pitch_deg: f32,
+    /// Target zoom multiplier, clamped into `[0.55, 2.2]`.
+    pub zoom: f32,
+    /// Target screen-space NDC center offset, clamped into `[-0.9, 0.9]`.
+    pub center_offset_ndc: [f32; 2],
+}
+
+impl InspectPresetPose {
+    /// True when every component is finite and within valid inspect turntable bounds.
+    pub fn is_finite(&self) -> bool {
+        self.yaw_deg.is_finite()
+            && (0.0..360.0).contains(&self.yaw_deg)
+            && self.pitch_deg.is_finite()
+            && (INSPECT_ORBIT_PITCH_MIN_DEG..=INSPECT_ORBIT_PITCH_MAX_DEG).contains(&self.pitch_deg)
+            && self.zoom.is_finite()
+            && (INSPECT_ORBIT_ZOOM_MIN..=INSPECT_ORBIT_ZOOM_MAX).contains(&self.zoom)
+            && self.center_offset_ndc[0].is_finite()
+            && (-0.9..=0.9).contains(&self.center_offset_ndc[0])
+            && self.center_offset_ndc[1].is_finite()
+            && (-0.9..=0.9).contains(&self.center_offset_ndc[1])
+    }
+
+    /// Converts this pose directly into [`InspectViewParams`].
+    pub fn to_view_params(&self) -> InspectViewParams {
+        InspectViewParams::new(self.yaw_deg, self.pitch_deg, self.zoom)
+            .with_center_offset_ndc(self.center_offset_ndc)
+    }
+}
+
+/// Focus camera presets for the 3D `[F]` Weapon Inspect turntable (**UNVERIFIED** host UX tuning).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum InspectFocusPreset {
+    #[default]
+    FullWeapon,
+    BarrelAndMuzzle,
+    ScopeAndReceiver,
+    GripAndStock,
+}
+
+impl InspectFocusPreset {
+    /// All four inspect focus presets in hotkey cycle order.
+    pub const ALL: [Self; 4] = [
+        Self::FullWeapon,
+        Self::BarrelAndMuzzle,
+        Self::ScopeAndReceiver,
+        Self::GripAndStock,
+    ];
+
+    /// Short human-readable label for overlay hints (`UNVERIFIED`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FullWeapon => "Full Weapon",
+            Self::BarrelAndMuzzle => "Barrel & Muzzle",
+            Self::ScopeAndReceiver => "Scope & Receiver",
+            Self::GripAndStock => "Grip & Stock",
+        }
+    }
+
+    /// Target turntable framing pose for this preset (`UNVERIFIED` clean-room host tuning).
+    pub const fn target_pose(self) -> InspectPresetPose {
+        match self {
+            Self::FullWeapon => InspectPresetPose {
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+                zoom: INSPECT_ORBIT_ZOOM_DEFAULT,
+                center_offset_ndc: [0.0, 0.0],
+            },
+            Self::BarrelAndMuzzle => InspectPresetPose {
+                yaw_deg: 28.0,
+                pitch_deg: -4.0,
+                zoom: 1.75,
+                center_offset_ndc: [-0.22, 0.02],
+            },
+            Self::ScopeAndReceiver => InspectPresetPose {
+                yaw_deg: 348.0,
+                pitch_deg: -16.0,
+                zoom: 1.85,
+                center_offset_ndc: [0.0, -0.06],
+            },
+            Self::GripAndStock => InspectPresetPose {
+                yaw_deg: 156.0,
+                pitch_deg: 6.0,
+                zoom: 1.65,
+                center_offset_ndc: [0.22, 0.05],
+            },
+        }
+    }
+
+    /// Advances to the next focus preset in cycle order.
+    pub const fn next(self) -> Self {
+        match self {
+            Self::FullWeapon => Self::BarrelAndMuzzle,
+            Self::BarrelAndMuzzle => Self::ScopeAndReceiver,
+            Self::ScopeAndReceiver => Self::GripAndStock,
+            Self::GripAndStock => Self::FullWeapon,
+        }
+    }
+
+    /// Steps backward to the previous focus preset in cycle order.
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::FullWeapon => Self::GripAndStock,
+            Self::BarrelAndMuzzle => Self::FullWeapon,
+            Self::ScopeAndReceiver => Self::BarrelAndMuzzle,
+            Self::GripAndStock => Self::ScopeAndReceiver,
+        }
+    }
+}
+
+fn shortest_yaw_delta_deg(from_deg: f32, to_deg: f32) -> f32 {
+    if !from_deg.is_finite() || !to_deg.is_finite() {
+        return 0.0;
+    }
+    let diff = (to_deg - from_deg).rem_euclid(360.0);
+    if diff > 180.0 {
+        diff - 360.0
+    } else {
+        diff
+    }
+}
+
+/// Smooth frame-rate-independent focus-preset interpolator with double-click and key reset support
+/// for the 3D `[F]` Weapon Inspect turntable (**UNVERIFIED** host UX tuning).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InspectPresetRig {
+    active_preset: InspectFocusPreset,
+    current_pose: InspectPresetPose,
+    lerp_rate: f32,
+    transitioning: bool,
+    last_click_time_sec: Option<f64>,
+}
+
+impl Default for InspectPresetRig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InspectPresetRig {
+    /// Creates a resting rig settled at [`InspectFocusPreset::FullWeapon`].
+    pub fn new() -> Self {
+        let preset = InspectFocusPreset::FullWeapon;
+        Self {
+            active_preset: preset,
+            current_pose: preset.target_pose(),
+            lerp_rate: INSPECT_PRESET_DEFAULT_LERP_RATE,
+            transitioning: false,
+            last_click_time_sec: None,
+        }
+    }
+
+    /// Overrides the exponential lerp rate (`1/s`, clamped to `[0.5, 60.0]`; non-finite ignored).
+    pub fn with_lerp_rate(mut self, rate: f32) -> Self {
+        if rate.is_finite() {
+            self.lerp_rate = rate.clamp(0.5, 60.0);
+        }
+        self
+    }
+
+    /// Smoothly transitions toward `preset`.
+    pub fn select_preset(&mut self, preset: InspectFocusPreset) {
+        self.active_preset = preset;
+        self.transitioning = true;
+    }
+
+    /// Immediately snaps to `preset` with no interpolation delay.
+    pub fn select_preset_immediate(&mut self, preset: InspectFocusPreset) {
+        self.active_preset = preset;
+        self.current_pose = preset.target_pose();
+        self.transitioning = false;
+    }
+
+    /// Smoothly resets back to [`InspectFocusPreset::FullWeapon`].
+    pub fn reset(&mut self) {
+        self.select_preset(InspectFocusPreset::FullWeapon);
+    }
+
+    /// Immediately snaps back to [`InspectFocusPreset::FullWeapon`].
+    pub fn reset_immediate(&mut self) {
+        self.select_preset_immediate(InspectFocusPreset::FullWeapon);
+    }
+
+    /// Key-triggered reset handler (`R` / `Home` / `Backspace`): smoothly returns to `FullWeapon`.
+    pub fn on_reset_key(&mut self) -> bool {
+        self.reset();
+        true
+    }
+
+    /// Records a pointer click timestamp (seconds). Returns `true` and triggers smooth reset to
+    /// [`InspectFocusPreset::FullWeapon`] when two valid clicks arrive within
+    /// [`INSPECT_DOUBLE_CLICK_RESET_WINDOW_SEC`]. Rejects non-finite or negative timestamps.
+    pub fn register_click(&mut self, now_sec: f64) -> bool {
+        if !now_sec.is_finite() || now_sec < 0.0 {
+            return false;
+        }
+        if let Some(prev) = self.last_click_time_sec {
+            let dt = now_sec - prev;
+            if dt >= 0.0 && dt <= f64::from(INSPECT_DOUBLE_CLICK_RESET_WINDOW_SEC) {
+                self.last_click_time_sec = None;
+                self.reset();
+                return true;
+            }
+        }
+        self.last_click_time_sec = Some(now_sec);
+        false
+    }
+
+    /// Advances smooth frame-rate-independent exponential interpolation over `dt_sec`.
+    /// Returns `false` without mutating state when `dt_sec` is non-finite or `<= 0.0`.
+    pub fn step(&mut self, dt_sec: f32) -> bool {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return false;
+        }
+        if !self.transitioning {
+            return true;
+        }
+        let dt = f64::from(dt_sec.min(INSPECT_ORBIT_MAX_DT_SEC));
+        let alpha = (1.0 - exp_f64(-f64::from(self.lerp_rate).max(0.5) * dt)) as f32;
+        let target = self.active_preset.target_pose();
+
+        let dyaw = shortest_yaw_delta_deg(self.current_pose.yaw_deg, target.yaw_deg);
+        let dpitch = target.pitch_deg - self.current_pose.pitch_deg;
+        let dzoom = target.zoom - self.current_pose.zoom;
+        let dcx = target.center_offset_ndc[0] - self.current_pose.center_offset_ndc[0];
+        let dcy = target.center_offset_ndc[1] - self.current_pose.center_offset_ndc[1];
+
+        let max_err = dyaw
+            .abs()
+            .max(dpitch.abs())
+            .max(dzoom.abs() * 10.0)
+            .max(dcx.abs() * 10.0)
+            .max(dcy.abs() * 10.0);
+
+        if max_err <= INSPECT_PRESET_SETTLE_EPS {
+            self.current_pose = target;
+            self.transitioning = false;
+            return true;
+        }
+
+        let next_yaw = wrap_orbit_yaw_deg(self.current_pose.yaw_deg + dyaw * alpha);
+        let next_pitch = clamp_orbit_pitch_deg(self.current_pose.pitch_deg + dpitch * alpha);
+        let next_zoom = clamp_orbit_zoom(self.current_pose.zoom + dzoom * alpha);
+        let next_cx = (self.current_pose.center_offset_ndc[0] + dcx * alpha).clamp(-0.9, 0.9);
+        let next_cy = (self.current_pose.center_offset_ndc[1] + dcy * alpha).clamp(-0.9, 0.9);
+
+        self.current_pose = InspectPresetPose {
+            yaw_deg: next_yaw,
+            pitch_deg: next_pitch,
+            zoom: next_zoom,
+            center_offset_ndc: [next_cx, next_cy],
+        };
+        true
+    }
+
+    /// Applies the current interpolated preset pose directly to an [`InspectOrbitController`].
+    pub fn apply_to_orbit(&self, orbit: &mut InspectOrbitController) {
+        orbit.set_angles_immediate(self.current_pose.yaw_deg, self.current_pose.pitch_deg);
+        orbit.set_zoom_immediate(self.current_pose.zoom);
+    }
+
+    pub fn active_preset(&self) -> InspectFocusPreset {
+        self.active_preset
+    }
+
+    pub fn current_pose(&self) -> InspectPresetPose {
+        self.current_pose
+    }
+
+    pub fn is_transitioning(&self) -> bool {
+        self.transitioning
+    }
+
+    pub fn is_finite(&self) -> bool {
+        self.current_pose.is_finite() && self.lerp_rate.is_finite() && self.lerp_rate > 0.0
+    }
+
+    pub fn view_params(&self) -> InspectViewParams {
+        self.current_pose.to_view_params()
+    }
+}
+
+/// Rarity-tinted studio rim light colour, intensity, and subtle backdrop vignette tint for the
+/// 3D `[F]` Weapon Inspect screen across all 8 Borderlands 2 rarity tiers (**UNVERIFIED** host palette).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InspectRimLight {
+    pub rarity_label: &'static str,
+    /// Linear RGB rim colour in `0.0..=1.0`.
+    pub color: [f32; 3],
+    /// Rim highlight intensity in `0.0..=1.0`.
+    pub intensity: f32,
+    /// Subtle dark studio backdrop tint matching the rarity rim in `0.0..=1.0`.
+    pub backdrop_tint: [f32; 3],
+}
+
+impl InspectRimLight {
+    /// Packed `[r, g, b, intensity]` ready for shader uniform upload.
+    pub const fn rim_rgba(&self) -> [f32; 4] {
+        [self.color[0], self.color[1], self.color[2], self.intensity]
+    }
+
+    /// True when every channel and scalar is finite and within valid studio bounds.
+    pub fn is_finite(&self) -> bool {
+        let valid_rgb = |c: [f32; 3]| c.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v));
+        valid_rgb(self.color)
+            && valid_rgb(self.backdrop_tint)
+            && self.intensity.is_finite()
+            && (0.0..=1.0).contains(&self.intensity)
+    }
+}
+
+/// Looks up a dramatic rarity-tinted studio rim light and backdrop tint for all 8 Borderlands 2
+/// loot rarities (White Common, Green Uncommon, Blue Rare, Purple Epic, Magenta E-Tech, Pink Seraph,
+/// Orange Legendary, Cyan Pearlescent; **UNVERIFIED** clean-room host visual palette).
+///
+/// Accepts case-insensitive labels, colour aliases, and optional `"RARITY_"` prefixes; unknown
+/// strings fall back cleanly to `"Common"`.
+pub fn inspect_rarity_rim_light(rarity_name: &str) -> InspectRimLight {
+    let trimmed = rarity_name.trim();
+    let stripped = trimmed.strip_prefix("RARITY_").unwrap_or(trimmed);
+    match stripped.to_ascii_lowercase().as_str() {
+        "uncommon" | "green" => InspectRimLight {
+            rarity_label: "Uncommon",
+            color: [0.22, 0.88, 0.36],
+            intensity: 0.40,
+            backdrop_tint: [0.06, 0.13, 0.08],
+        },
+        "rare" | "blue" => InspectRimLight {
+            rarity_label: "Rare",
+            color: [0.20, 0.56, 0.98],
+            intensity: 0.48,
+            backdrop_tint: [0.06, 0.10, 0.18],
+        },
+        "epic" | "veryrare" | "very_rare" | "purple" => InspectRimLight {
+            rarity_label: "Epic",
+            color: [0.66, 0.28, 0.96],
+            intensity: 0.56,
+            backdrop_tint: [0.12, 0.06, 0.18],
+        },
+        "e-tech" | "etech" | "e_tech" | "magenta" => InspectRimLight {
+            rarity_label: "E-Tech",
+            color: [0.96, 0.18, 0.78],
+            intensity: 0.66,
+            backdrop_tint: [0.17, 0.05, 0.14],
+        },
+        "seraph" | "pink" => InspectRimLight {
+            rarity_label: "Seraph",
+            color: [1.00, 0.48, 0.72],
+            intensity: 0.70,
+            backdrop_tint: [0.18, 0.08, 0.13],
+        },
+        "legendary" | "orange" | "legendaryplus" => InspectRimLight {
+            rarity_label: "Legendary",
+            color: [1.00, 0.52, 0.08],
+            intensity: 0.76,
+            backdrop_tint: [0.19, 0.10, 0.04],
+        },
+        "pearlescent" | "pearl" | "cyan" | "rainbow" | "effervescent" => InspectRimLight {
+            rarity_label: "Pearlescent",
+            color: [0.14, 0.94, 0.98],
+            intensity: 0.78,
+            backdrop_tint: [0.04, 0.15, 0.18],
+        },
+        _ => InspectRimLight {
+            rarity_label: "Common",
+            color: [0.86, 0.88, 0.92],
+            intensity: 0.30,
+            backdrop_tint: [0.09, 0.10, 0.12],
+        },
+    }
+}
+
+/// Returns all 8 distinct rarity-tinted studio rim lights in ascending tier order (`UNVERIFIED`).
+pub fn inspect_rarity_rim_lights_all() -> [InspectRimLight; 8] {
+    [
+        inspect_rarity_rim_light("Common"),
+        inspect_rarity_rim_light("Uncommon"),
+        inspect_rarity_rim_light("Rare"),
+        inspect_rarity_rim_light("Epic"),
+        inspect_rarity_rim_light("E-Tech"),
+        inspect_rarity_rim_light("Seraph"),
+        inspect_rarity_rim_light("Legendary"),
+        inspect_rarity_rim_light("Pearlescent"),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

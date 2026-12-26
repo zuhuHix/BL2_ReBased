@@ -8022,6 +8022,525 @@ impl InventoryThumbLayer {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Wave 19B: Elemental/Rarity/Manufacturer Thumbnail Badges & Bounded LRU Cache Safety (UNVERIFIED)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Hard upper bound on thumbnail cache entry count across long loot farming sessions (`UNVERIFIED`).
+pub const MAX_THUMB_CACHE_CAPACITY: usize = 512;
+/// Hard upper bound on a single thumbnail dimension in texels (`UNVERIFIED`).
+pub const MAX_THUMB_DIM_PX: u32 = 4096;
+/// Hard upper bound on resident RGBA thumbnail memory (64 MiB) for bounded eviction guards (`UNVERIFIED`).
+pub const MAX_THUMB_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+/// Clamps a requested thumbnail cache capacity safely into `1..=MAX_THUMB_CACHE_CAPACITY`.
+pub const fn clamp_thumb_cache_capacity(requested: usize) -> usize {
+    if requested == 0 {
+        1
+    } else if requested > MAX_THUMB_CACHE_CAPACITY {
+        MAX_THUMB_CACHE_CAPACITY
+    } else {
+        requested
+    }
+}
+
+/// Validates and clamps thumbnail dimensions, returning `None` if either dimension is zero.
+pub const fn sanitize_thumb_dims(width: u32, height: u32) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let w = if width > MAX_THUMB_DIM_PX {
+        MAX_THUMB_DIM_PX
+    } else {
+        width
+    };
+    let h = if height > MAX_THUMB_DIM_PX {
+        MAX_THUMB_DIM_PX
+    } else {
+        height
+    };
+    Some((w, h))
+}
+
+/// Checked byte estimate (`width * height * 4`) for an RGBA8 thumbnail, returning `None` on zero dims
+/// or arithmetic overflow.
+pub fn estimate_thumb_rgba_bytes(width: u32, height: u32) -> Option<usize> {
+    let (w, h) = sanitize_thumb_dims(width, height)?;
+    (w as usize).checked_mul(h as usize)?.checked_mul(4)
+}
+
+/// NaN-safe and zero-dim-safe wrapper around [`contain_fit_rect`], returning `None` for non-finite
+/// rects, degenerate zero-area cells, or zero thumbnail dimensions.
+pub fn safe_contain_fit_rect(cell_px: [f32; 4], thumb_size: (u32, u32)) -> Option<[f32; 4]> {
+    if !cell_px.iter().all(|c| c.is_finite()) || thumb_size.0 == 0 || thumb_size.1 == 0 {
+        return None;
+    }
+    let cw = (cell_px[2] - cell_px[0]).abs();
+    let ch = (cell_px[3] - cell_px[1]).abs();
+    if !cw.is_finite() || !ch.is_finite() || cw <= 0.0 || ch <= 0.0 {
+        return None;
+    }
+    let fitted = contain_fit_rect(cell_px, thumb_size);
+    if fitted.iter().all(|c| c.is_finite()) {
+        Some(fitted)
+    } else {
+        None
+    }
+}
+
+/// Outcome returned by [`BoundedThumbCacheGuard::insert_bytes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThumbAdmissionResult<K> {
+    pub width: u32,
+    pub height: u32,
+    pub bytes: usize,
+    pub evicted_keys: Vec<K>,
+}
+
+/// Bounded dual-limit (entry-count + byte-budget) LRU cache guard preventing unbounded GPU/CPU
+/// thumbnail growth during long loot farming sessions (**UNVERIFIED** clean-room host guard).
+#[derive(Debug, Clone)]
+pub struct BoundedThumbCacheGuard<K> {
+    lru: ThumbLruCache<K, usize>,
+    max_bytes: usize,
+    resident_bytes: usize,
+}
+
+impl<K: Clone + Ord> BoundedThumbCacheGuard<K> {
+    /// Creates a bounded guard clamped to `1..=MAX_THUMB_CACHE_CAPACITY` entries and
+    /// `1..=MAX_THUMB_BUDGET_BYTES` resident bytes.
+    pub fn new(capacity: usize, max_bytes: usize) -> Self {
+        let clamped_cap = clamp_thumb_cache_capacity(capacity);
+        let clamped_bytes = max_bytes.clamp(1, MAX_THUMB_BUDGET_BYTES);
+        Self {
+            lru: ThumbLruCache::new(clamped_cap),
+            max_bytes: clamped_bytes,
+            resident_bytes: 0,
+        }
+    }
+
+    /// Admits `(key, width, height)` after sanitizing dimensions and evicting oldest LRU entries
+    /// until both entry count and byte budget limits are satisfied.
+    ///
+    /// Returns `None` if `width == 0`, `height == 0`, or the single sanitized thumbnail exceeds
+    /// `max_bytes`.
+    pub fn insert_bytes(
+        &mut self,
+        key: K,
+        width: u32,
+        height: u32,
+    ) -> Option<ThumbAdmissionResult<K>> {
+        let (w, h) = sanitize_thumb_dims(width, height)?;
+        let bytes = estimate_thumb_rgba_bytes(w, h)?;
+        if bytes > self.max_bytes {
+            return None;
+        }
+
+        if let Some(prev_bytes) = self.lru.remove(&key) {
+            self.resident_bytes = self.resident_bytes.saturating_sub(prev_bytes);
+        }
+
+        let mut evicted_keys = Vec::new();
+        while (self.lru.len() >= self.lru.capacity()
+            || self.resident_bytes.saturating_add(bytes) > self.max_bytes)
+            && !self.lru.is_empty()
+        {
+            let oldest = self.lru.lru_keys_oldest_first().into_iter().next()?;
+            if let Some(old_bytes) = self.lru.remove(&oldest) {
+                self.resident_bytes = self.resident_bytes.saturating_sub(old_bytes);
+                self.lru.evictions = self.lru.evictions.saturating_add(1);
+                evicted_keys.push(oldest);
+            } else {
+                break;
+            }
+        }
+
+        let _ = self.lru.insert(key, bytes);
+        self.resident_bytes = self.resident_bytes.saturating_add(bytes);
+        Some(ThumbAdmissionResult {
+            width: w,
+            height: h,
+            bytes,
+            evicted_keys,
+        })
+    }
+
+    /// Promotes `key` to most-recently-used if present.
+    pub fn touch(&mut self, key: &K) -> bool {
+        self.lru.get(key).is_some()
+    }
+
+    /// Removes `key` and releases its tracked byte count.
+    pub fn remove(&mut self, key: &K) -> Option<usize> {
+        let removed = self.lru.remove(key)?;
+        self.resident_bytes = self.resident_bytes.saturating_sub(removed);
+        Some(removed)
+    }
+
+    pub fn len(&self) -> usize {
+        self.lru.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lru.is_empty()
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.lru.capacity()
+    }
+
+    pub fn resident_bytes(&self) -> usize {
+        self.resident_bytes
+    }
+
+    pub fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    pub fn evictions(&self) -> u64 {
+        self.lru.evictions()
+    }
+
+    pub fn is_within_budget(&self) -> bool {
+        self.lru.len() <= self.lru.capacity() && self.resident_bytes <= self.max_bytes
+    }
+
+    pub fn lru_keys_oldest_first(&self) -> Vec<K> {
+        self.lru.lru_keys_oldest_first()
+    }
+}
+
+/// Corner anchor slot for thumbnail overlay badges (`UNVERIFIED` host layout).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ThumbBadgeCorner {
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+/// Elemental badge classification for inventory gear thumbnails (`UNVERIFIED` host palette).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum ThumbElementBadge {
+    #[default]
+    None,
+    Incendiary,
+    Shock,
+    Corrosive,
+    Slag,
+    Explosive,
+}
+
+impl ThumbElementBadge {
+    pub const ALL: [Self; 6] = [
+        Self::None,
+        Self::Incendiary,
+        Self::Shock,
+        Self::Corrosive,
+        Self::Slag,
+        Self::Explosive,
+    ];
+
+    /// Parses an element label case-insensitively, falling back to [`Self::None`].
+    pub fn from_name(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "incendiary" | "fire" | "inc" => Self::Incendiary,
+            "shock" | "electric" | "lightning" | "shk" => Self::Shock,
+            "corrosive" | "acid" | "cor" => Self::Corrosive,
+            "slag" | "slg" => Self::Slag,
+            "explosive" | "blast" | "exp" => Self::Explosive,
+            _ => Self::None,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "None",
+            Self::Incendiary => "Incendiary",
+            Self::Shock => "Shock",
+            Self::Corrosive => "Corrosive",
+            Self::Slag => "Slag",
+            Self::Explosive => "Explosive",
+        }
+    }
+
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Incendiary => "INC",
+            Self::Shock => "SHK",
+            Self::Corrosive => "COR",
+            Self::Slag => "SLG",
+            Self::Explosive => "EXP",
+        }
+    }
+
+    pub const fn color_rgba(self) -> [f32; 4] {
+        match self {
+            Self::None => [0.0, 0.0, 0.0, 0.0],
+            Self::Incendiary => [1.00, 0.42, 0.12, 0.95],
+            Self::Shock => [0.22, 0.72, 1.00, 0.95],
+            Self::Corrosive => [0.36, 0.92, 0.24, 0.95],
+            Self::Slag => [0.68, 0.28, 0.96, 0.95],
+            Self::Explosive => [0.98, 0.82, 0.18, 0.95],
+        }
+    }
+
+    pub const fn is_visible(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+/// Manufacturer badge classification for inventory gear thumbnails (`UNVERIFIED` host palette).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum ThumbManufacturerBadge {
+    #[default]
+    Unknown,
+    Bandit,
+    Dahl,
+    Hyperion,
+    Jakobs,
+    Maliwan,
+    Tediore,
+    Torgue,
+    Vladof,
+    Anshin,
+    Pangolin,
+    Eridian,
+}
+
+impl ThumbManufacturerBadge {
+    pub const ALL: [Self; 12] = [
+        Self::Unknown,
+        Self::Bandit,
+        Self::Dahl,
+        Self::Hyperion,
+        Self::Jakobs,
+        Self::Maliwan,
+        Self::Tediore,
+        Self::Torgue,
+        Self::Vladof,
+        Self::Anshin,
+        Self::Pangolin,
+        Self::Eridian,
+    ];
+
+    /// Parses a manufacturer name case-insensitively, falling back to [`Self::Unknown`].
+    pub fn from_name(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "bandit" | "scav" | "bnd" => Self::Bandit,
+            "dahl" | "dhl" => Self::Dahl,
+            "hyperion" | "hyp" => Self::Hyperion,
+            "jakobs" | "jkb" => Self::Jakobs,
+            "maliwan" | "mlw" => Self::Maliwan,
+            "tediore" | "tdr" => Self::Tediore,
+            "torgue" | "trg" => Self::Torgue,
+            "vladof" | "vld" => Self::Vladof,
+            "anshin" | "ans" => Self::Anshin,
+            "pangolin" | "png" => Self::Pangolin,
+            "eridian" | "erd" => Self::Eridian,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "Unknown",
+            Self::Bandit => "Bandit",
+            Self::Dahl => "Dahl",
+            Self::Hyperion => "Hyperion",
+            Self::Jakobs => "Jakobs",
+            Self::Maliwan => "Maliwan",
+            Self::Tediore => "Tediore",
+            Self::Torgue => "Torgue",
+            Self::Vladof => "Vladof",
+            Self::Anshin => "Anshin",
+            Self::Pangolin => "Pangolin",
+            Self::Eridian => "Eridian",
+        }
+    }
+
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            Self::Unknown => "",
+            Self::Bandit => "BND",
+            Self::Dahl => "DHL",
+            Self::Hyperion => "HYP",
+            Self::Jakobs => "JKB",
+            Self::Maliwan => "MLW",
+            Self::Tediore => "TDR",
+            Self::Torgue => "TRG",
+            Self::Vladof => "VLD",
+            Self::Anshin => "ANS",
+            Self::Pangolin => "PNG",
+            Self::Eridian => "ERD",
+        }
+    }
+
+    pub const fn accent_rgba(self) -> [f32; 4] {
+        match self {
+            Self::Unknown => [0.0, 0.0, 0.0, 0.0],
+            Self::Bandit => [0.84, 0.34, 0.24, 0.90],
+            Self::Dahl => [0.54, 0.62, 0.44, 0.90],
+            Self::Hyperion => [0.96, 0.80, 0.22, 0.90],
+            Self::Jakobs => [0.76, 0.56, 0.34, 0.90],
+            Self::Maliwan => [0.22, 0.84, 0.96, 0.90],
+            Self::Tediore => [0.46, 0.72, 0.92, 0.90],
+            Self::Torgue => [0.94, 0.52, 0.16, 0.90],
+            Self::Vladof => [0.82, 0.26, 0.28, 0.90],
+            Self::Anshin => [0.42, 0.84, 0.68, 0.90],
+            Self::Pangolin => [0.64, 0.70, 0.78, 0.90],
+            Self::Eridian => [0.82, 0.36, 0.98, 0.90],
+        }
+    }
+
+    pub const fn is_visible(self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
+}
+
+/// One corner badge overlay descriptor positioned inside an inventory thumbnail cell (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThumbCornerBadge {
+    pub corner: ThumbBadgeCorner,
+    pub tag: &'static str,
+    pub color_rgba: [f32; 4],
+    /// `[x0, y0, x1, y1]` in the same coordinate space as the input cell rect.
+    pub rect_px: [f32; 4],
+}
+
+impl ThumbCornerBadge {
+    /// True when rect and color values are finite, non-degenerate, and within `0.0..=1.0`.
+    pub fn is_valid(&self) -> bool {
+        self.rect_px.iter().all(|c| c.is_finite())
+            && self.rect_px[2] > self.rect_px[0]
+            && self.rect_px[3] > self.rect_px[1]
+            && self
+                .color_rgba
+                .iter()
+                .all(|c| c.is_finite() && (0.0..=1.0).contains(c))
+    }
+}
+
+fn thumb_badge_rarity_meta(rarity_name: &str) -> (&'static str, [f32; 4]) {
+    let trimmed = rarity_name.trim();
+    let stripped = trimmed.strip_prefix("RARITY_").unwrap_or(trimmed);
+    match stripped.to_ascii_lowercase().as_str() {
+        "uncommon" | "green" => ("Uncommon", [0.22, 0.88, 0.36, 0.95]),
+        "rare" | "blue" => ("Rare", [0.20, 0.56, 0.98, 0.95]),
+        "epic" | "veryrare" | "very_rare" | "purple" => ("Epic", [0.66, 0.28, 0.96, 0.95]),
+        "e-tech" | "etech" | "e_tech" | "magenta" => ("E-Tech", [0.96, 0.18, 0.78, 0.95]),
+        "seraph" | "pink" => ("Seraph", [1.00, 0.48, 0.72, 0.95]),
+        "legendary" | "orange" | "legendaryplus" => ("Legendary", [1.00, 0.52, 0.08, 0.95]),
+        "pearlescent" | "pearl" | "cyan" | "rainbow" | "effervescent" => {
+            ("Pearlescent", [0.14, 0.94, 0.98, 0.95])
+        }
+        _ => ("Common", [0.86, 0.88, 0.92, 0.85]),
+    }
+}
+
+/// Complete corner badge overlay set (rarity pip + optional element + optional manufacturer) for a
+/// gear thumbnail cell (**UNVERIFIED** clean-room host overlay descriptor).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ThumbBadgeOverlay {
+    pub rarity_label: &'static str,
+    pub rarity_color_rgba: [f32; 4],
+    pub element: ThumbElementBadge,
+    pub manufacturer: ThumbManufacturerBadge,
+    /// `[top_left_rarity, top_right_element, bottom_left_manufacturer]`.
+    pub corners: [Option<ThumbCornerBadge>; 3],
+}
+
+impl ThumbBadgeOverlay {
+    /// Builds corner badge overlay descriptors strictly contained inside `cell_px`.
+    /// Returns `None` if `cell_px` contains non-finite values or has zero/negative area.
+    pub fn build(
+        cell_px: [f32; 4],
+        rarity_name: &str,
+        element_name: &str,
+        manufacturer_name: &str,
+    ) -> Option<Self> {
+        if !cell_px.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        let x0 = cell_px[0].min(cell_px[2]);
+        let y0 = cell_px[1].min(cell_px[3]);
+        let x1 = cell_px[0].max(cell_px[2]);
+        let y1 = cell_px[1].max(cell_px[3]);
+        let cw = x1 - x0;
+        let ch = y1 - y0;
+        if !cw.is_finite() || !ch.is_finite() || cw <= 0.0 || ch <= 0.0 {
+            return None;
+        }
+
+        let (rarity_label, rarity_color_rgba) = thumb_badge_rarity_meta(rarity_name);
+        let element = ThumbElementBadge::from_name(element_name);
+        let manufacturer = ThumbManufacturerBadge::from_name(manufacturer_name);
+
+        let pad_x = (cw * 0.04).min(6.0);
+        let pad_y = (ch * 0.06).min(6.0);
+        let bw = (cw * 0.24).clamp(4.0, (cw - pad_x * 2.0).max(1.0));
+        let bh = (ch * 0.22).clamp(4.0, (ch - pad_y * 2.0).max(1.0));
+        let pip = (cw * 0.10).min(ch * 0.18).clamp(3.0, bh);
+
+        let rarity_badge = Some(ThumbCornerBadge {
+            corner: ThumbBadgeCorner::TopLeft,
+            tag: rarity_label,
+            color_rgba: rarity_color_rgba,
+            rect_px: [x0 + pad_x, y0 + pad_y, x0 + pad_x + pip, y0 + pad_y + pip],
+        });
+
+        let element_badge = if element.is_visible() {
+            Some(ThumbCornerBadge {
+                corner: ThumbBadgeCorner::TopRight,
+                tag: element.short_tag(),
+                color_rgba: element.color_rgba(),
+                rect_px: [x1 - pad_x - bw, y0 + pad_y, x1 - pad_x, y0 + pad_y + bh],
+            })
+        } else {
+            None
+        };
+
+        let manufacturer_badge = if manufacturer.is_visible() {
+            Some(ThumbCornerBadge {
+                corner: ThumbBadgeCorner::BottomLeft,
+                tag: manufacturer.short_tag(),
+                color_rgba: manufacturer.accent_rgba(),
+                rect_px: [x0 + pad_x, y1 - pad_y - bh, x0 + pad_x + bw, y1 - pad_y],
+            })
+        } else {
+            None
+        };
+
+        let overlay = Self {
+            rarity_label,
+            rarity_color_rgba,
+            element,
+            manufacturer,
+            corners: [rarity_badge, element_badge, manufacturer_badge],
+        };
+        if overlay.is_finite() {
+            Some(overlay)
+        } else {
+            None
+        }
+    }
+
+    pub fn active_count(&self) -> usize {
+        self.corners.iter().filter(|c| c.is_some()).count()
+    }
+
+    pub fn is_finite(&self) -> bool {
+        self.rarity_color_rgba
+            .iter()
+            .all(|c| c.is_finite() && (0.0..=1.0).contains(c))
+            && self
+                .corners
+                .iter()
+                .all(|c| c.as_ref().is_none_or(ThumbCornerBadge::is_valid))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // Unit & GPU Tests
 // ---------------------------------------------------------------------------------------------------------------
 
