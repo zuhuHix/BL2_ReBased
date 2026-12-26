@@ -466,6 +466,205 @@ pub struct BridgeTelemetrySnapshot {
     pub notes_dropped: u64,
 }
 
+/// Maximum number of recent fallback events retained per Wave 28 opt-in `ParityMode::Off` bridge sink (UNVERIFIED).
+pub const MAX_BRIDGE_OFF_FALLBACK_EVENTS: usize = 64;
+/// Maximum number of fallback log lines emitted to `vm.log` per Wave 28 opt-in bridge sink before capping (UNVERIFIED).
+pub const MAX_BRIDGE_OFF_FALLBACK_LOG_LINES: usize = 64;
+
+/// Read-only snapshot of a Wave 28 opt-in `ParityMode::Off` fallback telemetry sink (UNVERIFIED).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OffFallbackTelemetrySnapshot {
+    pub total_events: u64,
+    pub dropped_oldest: u64,
+    pub recent_reasons: Vec<String>,
+    pub log_capped: bool,
+}
+
+#[derive(Debug, Default)]
+struct OffFallbackTelemetryState {
+    total_events: u64,
+    dropped_oldest: u64,
+    recent_reasons: VecDeque<String>,
+    log_lines_emitted: usize,
+    log_capped: bool,
+}
+
+/// Explicit opt-in `ParityMode::Off` fallback omitting unported optional-objective reward terms and undecoded
+/// `MissionCreditRewardFormula` credit multipliers during First-Hour turn-ins (UNVERIFIED in game).
+/// `ParityMode::Reference` refuses enablement with `VmError::Registration`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OptionalRewardsFallbackOff;
+#[derive(Debug, Default)]
+struct OptionalRewardsTelemetryLog(OffFallbackTelemetryState);
+
+/// Explicit opt-in `ParityMode::Off` fallback returning `None` for named `GetBehaviorContext` instance-data lookups
+/// and treating `BehaviorBase.RunBehaviors` as a bounded no-op (UNVERIFIED in game).
+/// `ParityMode::Reference` refuses enablement with `VmError::Registration`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BehaviorFallbackOff;
+#[derive(Debug, Default)]
+struct BehaviorFallbackTelemetryLog(OffFallbackTelemetryState);
+
+/// Explicit opt-in `ParityMode::Off` fallback making repeated `build_mission_list` idempotent and returning `false`
+/// on unbuilt/unloaded `AllExpansionSideMissionsComplete` queries (UNVERIFIED in game).
+/// `ParityMode::Reference` refuses enablement with `VmError::Registration`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MissionListFallbackOff;
+#[derive(Debug, Default)]
+struct MissionListFallbackTelemetryLog(OffFallbackTelemetryState);
+
+/// Enables [`OptionalRewardsFallbackOff`] in `ParityMode::Off`. Refused in `ParityMode::Reference` (and on duplicate
+/// enablement) with `VmError::Registration`.
+pub fn enable_optional_rewards_fallback_off(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "OptionalRewardsFallbackOff".to_string(),
+            reason: "optional-rewards Off fallback is Off-only; Reference keeps its C++ stub",
+        });
+    }
+    vm.add_service(OptionalRewardsFallbackOff)?;
+    if vm.service::<OptionalRewardsTelemetryLog>().is_none() {
+        vm.add_service(OptionalRewardsTelemetryLog::default())?;
+    }
+    vm.log.push(
+        "harness input: optional-rewards Off fallback enabled (omits unported optional/formula reward terms; UNVERIFIED)"
+            .to_string(),
+    );
+    Ok(())
+}
+
+/// Enables [`BehaviorFallbackOff`] in `ParityMode::Off`. Refused in `ParityMode::Reference` (and on duplicate
+/// enablement) with `VmError::Registration`.
+pub fn enable_behavior_fallback_off(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "BehaviorFallbackOff".to_string(),
+            reason: "behavior Off fallback is Off-only; Reference keeps its C++ stub",
+        });
+    }
+    vm.add_service(BehaviorFallbackOff)?;
+    if vm.service::<BehaviorFallbackTelemetryLog>().is_none() {
+        vm.add_service(BehaviorFallbackTelemetryLog::default())?;
+    }
+    vm.log.push(
+        "harness input: behavior Off fallback enabled (named GetBehaviorContext -> None, RunBehaviors -> no-op; UNVERIFIED)"
+            .to_string(),
+    );
+    Ok(())
+}
+
+/// Enables [`MissionListFallbackOff`] in `ParityMode::Off`. Refused in `ParityMode::Reference` (and on duplicate
+/// enablement) with `VmError::Registration`.
+pub fn enable_mission_list_fallback_off(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "MissionListFallbackOff".to_string(),
+            reason: "mission-list Off fallback is Off-only; Reference binds nothing",
+        });
+    }
+    vm.add_service(MissionListFallbackOff)?;
+    if vm.service::<MissionListFallbackTelemetryLog>().is_none() {
+        vm.add_service(MissionListFallbackTelemetryLog::default())?;
+    }
+    vm.log.push(
+        "harness input: mission-list Off fallback enabled (idempotent rebuild, conservative side-mission checks; UNVERIFIED)"
+            .to_string(),
+    );
+    Ok(())
+}
+
+fn snapshot_off_fallback_state(state: &OffFallbackTelemetryState) -> OffFallbackTelemetrySnapshot {
+    OffFallbackTelemetrySnapshot {
+        total_events: state.total_events,
+        dropped_oldest: state.dropped_oldest,
+        recent_reasons: state.recent_reasons.iter().cloned().collect(),
+        log_capped: state.log_capped,
+    }
+}
+
+fn record_off_fallback<L: 'static>(
+    vm: &mut Vm,
+    prefix: &str,
+    reason: String,
+    get_state: impl FnOnce(&mut L) -> &mut OffFallbackTelemetryState,
+) {
+    if vm.parity != ParityMode::Off {
+        return;
+    }
+    let mut emit_line = true;
+    let mut emit_cap_notice = false;
+    if let Some(sink) = vm.service::<L>()
+        && let Ok(mut wrapper) = sink.try_borrow_mut()
+    {
+        let state = get_state(&mut wrapper);
+        state.total_events = state.total_events.saturating_add(1);
+        if state.recent_reasons.len() >= MAX_BRIDGE_OFF_FALLBACK_EVENTS {
+            state.recent_reasons.pop_front();
+            state.dropped_oldest = state.dropped_oldest.saturating_add(1);
+        }
+        state.recent_reasons.push_back(reason.clone());
+        if state.log_lines_emitted < MAX_BRIDGE_OFF_FALLBACK_LOG_LINES {
+            state.log_lines_emitted = state.log_lines_emitted.saturating_add(1);
+        } else {
+            emit_line = false;
+            if !state.log_capped {
+                state.log_capped = true;
+                emit_cap_notice = true;
+            }
+        }
+    }
+    if emit_line {
+        vm.log.push(format!("{prefix}: {reason}"));
+    } else if emit_cap_notice {
+        vm.log.push(format!("{prefix}: per-call log cap reached (further events counted in bounded sink)"));
+    }
+}
+
+/// Returns a read-only snapshot of [`OptionalRewardsFallbackOff`] telemetry (`Ok(None)` when disabled).
+pub fn optional_rewards_telemetry_snapshot(vm: &Vm) -> Result<Option<OffFallbackTelemetrySnapshot>, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "OptionalRewardsFallbackOff".to_string(),
+            reason: "optional_rewards_telemetry_snapshot is Off-only; Reference binds nothing",
+        });
+    }
+    let Some(sink) = vm.service::<OptionalRewardsTelemetryLog>() else {
+        return Ok(None);
+    };
+    let state = sink.try_borrow().map_err(|_| VmError::ServiceBorrowed("OptionalRewardsTelemetryLog"))?;
+    Ok(Some(snapshot_off_fallback_state(&state.0)))
+}
+
+/// Returns a read-only snapshot of [`BehaviorFallbackOff`] telemetry (`Ok(None)` when disabled).
+pub fn behavior_fallback_telemetry_snapshot(vm: &Vm) -> Result<Option<OffFallbackTelemetrySnapshot>, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "BehaviorFallbackOff".to_string(),
+            reason: "behavior_fallback_telemetry_snapshot is Off-only; Reference binds nothing",
+        });
+    }
+    let Some(sink) = vm.service::<BehaviorFallbackTelemetryLog>() else {
+        return Ok(None);
+    };
+    let state = sink.try_borrow().map_err(|_| VmError::ServiceBorrowed("BehaviorFallbackTelemetryLog"))?;
+    Ok(Some(snapshot_off_fallback_state(&state.0)))
+}
+
+/// Returns a read-only snapshot of [`MissionListFallbackOff`] telemetry (`Ok(None)` when disabled).
+pub fn mission_list_fallback_telemetry_snapshot(vm: &Vm) -> Result<Option<OffFallbackTelemetrySnapshot>, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "MissionListFallbackOff".to_string(),
+            reason: "mission_list_fallback_telemetry_snapshot is Off-only; Reference binds nothing",
+        });
+    }
+    let Some(sink) = vm.service::<MissionListFallbackTelemetryLog>() else {
+        return Ok(None);
+    };
+    let state = sink.try_borrow().map_err(|_| VmError::ServiceBorrowed("MissionListFallbackTelemetryLog"))?;
+    Ok(Some(snapshot_off_fallback_state(&state.0)))
+}
+
 fn push_capped<T>(buf: &mut VecDeque<T>, dropped: &mut u64, bounded: bool, cap: usize, item: T) {
     if bounded && buf.len() >= cap {
         buf.pop_front();
@@ -2332,15 +2531,24 @@ impl MissionScript {
     /// level, the percentage of `Reward` (or `AlternativeReward`) evaluated with the controller as the source.
     fn experience_reward(&self, vm: &mut Vm, alternate: bool) -> Result<i32, MissionError> {
         if self.inner.mission.has_optional_objective() {
-            Self::not_implemented(
-                vm,
-                "MissionDefinition.GetExperienceReward: optional objective experience",
-                NotYet::not_ported(
-                    "GetExperienceReward of a mission with optional objectives (the completed optional objectives' \
-                     OptionalExperienceRewardPercentage terms)",
-                    RECORD,
-                ),
-            )?;
+            if vm.parity == ParityMode::Off && vm.service::<OptionalRewardsFallbackOff>().is_some() {
+                record_off_fallback::<OptionalRewardsTelemetryLog>(
+                    vm,
+                    "harness input: GetExperienceReward (Off fallback; UNVERIFIED)",
+                    format!("mission={} optional objectives omitted", self.inner.mission.path()),
+                    |l| &mut l.0,
+                );
+            } else {
+                Self::not_implemented(
+                    vm,
+                    "MissionDefinition.GetExperienceReward: optional objective experience",
+                    NotYet::not_ported(
+                        "GetExperienceReward of a mission with optional objectives (the completed optional objectives' \
+                         OptionalExperienceRewardPercentage terms)",
+                        RECORD,
+                    ),
+                )?;
+            }
         }
         let reward = self.reward_data(vm, alternate)?;
         let pct = field(&vm.space, &reward, "ExperienceRewardPercentage")
@@ -2841,11 +3049,20 @@ impl MissionScript {
         };
         let currency = field(&c.vm.space, &reward, "CurrencyRewardType").map_or(0, integer);
         if self.inner.mission.has_optional_objective() {
-            Self::not_implemented(
-                c.vm,
-                "MissionDefinition.GetCurrencyReward: optional objective currency rewards",
-                NotYet::not_ported("GetCurrencyReward: the optional objectives' currency rewards", RECORD),
-            )?;
+            if c.vm.parity == ParityMode::Off && c.vm.service::<OptionalRewardsFallbackOff>().is_some() {
+                record_off_fallback::<OptionalRewardsTelemetryLog>(
+                    c.vm,
+                    "harness input: GetCurrencyReward (Off fallback; UNVERIFIED)",
+                    format!("mission={} optional objectives omitted", self.inner.mission.path()),
+                    |l| &mut l.0,
+                );
+            } else {
+                Self::not_implemented(
+                    c.vm,
+                    "MissionDefinition.GetCurrencyReward: optional objective currency rewards",
+                    NotYet::not_ported("GetCurrencyReward: the optional objectives' currency rewards", RECORD),
+                )?;
+            }
         }
         let need = |name: &str| {
             field(&c.vm.space, &reward, name)
@@ -2896,6 +3113,15 @@ impl MissionScript {
                 .map_err(|e| mark_partial(c.vm, e.into()))?;
         }
         if mult != 0.0 {
+            if c.vm.parity == ParityMode::Off && c.vm.service::<OptionalRewardsFallbackOff>().is_some() {
+                record_off_fallback::<OptionalRewardsTelemetryLog>(
+                    c.vm,
+                    "harness input: GetCurrencyReward (Off fallback; UNVERIFIED)",
+                    format!("mission={} credit formula undecoded (mult={mult}); returned 0", self.inner.mission.path()),
+                    |l| &mut l.0,
+                );
+                return Ok(Value::Int(0));
+            }
             Self::not_implemented(
                 c.vm,
                 "MissionDefinition.GetCurrencyReward: credits need MissionCreditRewardFormula attribute values",
@@ -3476,6 +3702,29 @@ impl MissionScript {
             return Ok(());
         }
         let mut ran = self.inner.state.borrow().list_ran;
+        if vm.service::<MissionListFallbackOff>().is_some() {
+            match crate::mission_list::build_bounded_off(vm, self.inner.o.tracker, &mut ran)? {
+                crate::mission_list::BuildOutcome::Built => {}
+                crate::mission_list::BuildOutcome::SkippedAlreadyBuilt => {
+                    record_off_fallback::<MissionListFallbackTelemetryLog>(
+                        vm,
+                        "harness input: build_mission_list (Off fallback; UNVERIFIED)",
+                        "already built; skipped duplicate build".to_string(),
+                        |l| &mut l.0,
+                    );
+                }
+                crate::mission_list::BuildOutcome::BuiltWithTieBreak(count) => {
+                    record_off_fallback::<MissionListFallbackTelemetryLog>(
+                        vm,
+                        "harness input: build_mission_list (Off fallback; UNVERIFIED)",
+                        format!("deterministic tie-break applied (ties={count})"),
+                        |l| &mut l.0,
+                    );
+                }
+            }
+            self.inner.state.borrow_mut().list_ran = ran;
+            return Ok(());
+        }
         crate::mission_list::build(vm, self.inner.o.tracker, &mut ran)?;
         self.inner.state.borrow_mut().list_ran = ran;
         Ok(())
@@ -3498,13 +3747,44 @@ impl MissionScript {
             Step::Answer(b) => return Ok(Value::Bool(b)),
             Step::Walk(w) => w,
         };
+        let fallback_off = c.vm.parity == ParityMode::Off && c.vm.service::<MissionListFallbackOff>().is_some();
         if let Some(n) = self.inner.state.borrow().list_refusal.clone() {
+            if fallback_off {
+                record_off_fallback::<MissionListFallbackTelemetryLog>(
+                    c.vm,
+                    "harness input: AllExpansionSideMissionsComplete (Off fallback; UNVERIFIED)",
+                    format!("list refusal bypassed (returned false): {}", n.what),
+                    |l| &mut l.0,
+                );
+                return Ok(Value::Bool(false));
+            }
             return Err(n.into());
         }
         if !self.inner.state.borrow().list_built {
+            if fallback_off {
+                record_off_fallback::<MissionListFallbackTelemetryLog>(
+                    c.vm,
+                    "harness input: AllExpansionSideMissionsComplete (Off fallback; UNVERIFIED)",
+                    "mission list not built (returned false)".to_string(),
+                    |l| &mut l.0,
+                );
+                return Ok(Value::Bool(false));
+            }
             return Err(NotYet::layer_absent(side::LIST, side::LIST_LAYER, side::RECORD).into());
         }
         let missions = crate::mission_list::missions(c.vm, self.inner.o.tracker)?;
+        if fallback_off {
+            let bounded = side::walk_bounded_off(c.vm, &walk, &missions)?;
+            if let Some(line) = bounded.summary_line() {
+                record_off_fallback::<MissionListFallbackTelemetryLog>(
+                    c.vm,
+                    "harness input: AllExpansionSideMissionsComplete (Off fallback; UNVERIFIED)",
+                    line,
+                    |l| &mut l.0,
+                );
+            }
+            return Ok(Value::Bool(bounded.all_complete));
+        }
         Ok(Value::Bool(side::walk(c.vm, &walk, &missions)?))
     }
 
@@ -3746,7 +4026,21 @@ impl MissionScript {
     }
 
     fn n_run_behaviors(&self, c: &mut NativeCall<'_>) -> Result<Value, MissionError> {
-        if !self.inner.state.borrow().in_level_up {
+        let in_level_up = self.inner.state.borrow().in_level_up;
+        if c.vm.parity == ParityMode::Off && c.vm.service::<BehaviorFallbackOff>().is_some() {
+            record_off_fallback::<BehaviorFallbackTelemetryLog>(
+                c.vm,
+                "harness input: BehaviorBase.RunBehaviors (Off fallback; UNVERIFIED)",
+                if in_level_up {
+                    "level-up RunBehaviors skipped (no-op)".to_string()
+                } else {
+                    "outside level-up RunBehaviors skipped (no-op)".to_string()
+                },
+                |l| &mut l.0,
+            );
+            return Ok(Value::None);
+        }
+        if !in_level_up {
             // The C++ runs RunBehaviors only inside its level-up stand-in and logs a stub elsewhere (R3: Reference only).
             if c.vm.parity != ParityMode::Reference {
                 return Err(NotYet::not_ported(
@@ -4197,6 +4491,15 @@ impl MissionScript {
         };
         let named = !name.is_empty() && name != "None";
         if base.is_some() && named {
+            if c.vm.parity == ParityMode::Off && c.vm.service::<BehaviorFallbackOff>().is_some() {
+                record_off_fallback::<BehaviorFallbackTelemetryLog>(
+                    c.vm,
+                    "harness input: GetBehaviorContext (Off fallback; UNVERIFIED)",
+                    format!("InstancedDataContextName={name} skipped; returned None"),
+                    |l| &mut l.0,
+                );
+                return Ok(Value::Object(None));
+            }
             Self::not_implemented(
                 c.vm,
                 "BehaviorBase.GetBehaviorContext instance-data path",

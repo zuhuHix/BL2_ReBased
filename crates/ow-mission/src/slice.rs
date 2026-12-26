@@ -278,6 +278,83 @@ impl std::fmt::Debug for FireMissionSlice {
     }
 }
 
+/// Maximum fallback events retained by [`DummyDamageFallbackOff`] (UNVERIFIED).
+pub const MAX_DUMMY_DAMAGE_FALLBACK_EVENTS: usize = 64;
+
+/// Explicit opt-in `ParityMode::Off` fallback routing `FireMissionSlice::damage_dummy` hits on a live dummy pawn
+/// through the direct `OnTakeDamage` behavior path (sanitizing non-finite damage to `0.0`) instead of refusing with
+/// `NotYet::not_ported` while the stock pawn hit chain is unwired (UNVERIFIED in game).
+/// `ParityMode::Reference` refuses enablement with `VmError::Registration`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DummyDamageFallbackOff;
+
+/// Read-only snapshot of [`DummyDamageFallbackOff`] telemetry (UNVERIFIED).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DummyDamageFallbackSnapshot {
+    pub total_events: u64,
+    pub dropped_oldest: u64,
+    pub recent_reasons: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct DummyDamageFallbackLog {
+    total_events: u64,
+    dropped_oldest: u64,
+    recent_reasons: std::collections::VecDeque<String>,
+}
+
+/// Enables [`DummyDamageFallbackOff`] in `ParityMode::Off`. Refused in `ParityMode::Reference` (and on duplicate
+/// enablement) with `VmError::Registration`.
+pub fn enable_dummy_damage_fallback_off(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "DummyDamageFallbackOff".to_string(),
+            reason: "dummy damage Off fallback is Off-only; Reference binds nothing",
+        });
+    }
+    vm.add_service(DummyDamageFallbackOff)?;
+    if vm.service::<DummyDamageFallbackLog>().is_none() {
+        vm.add_service(DummyDamageFallbackLog::default())?;
+    }
+    vm.log.push(
+        "harness input: dummy damage Off fallback enabled (direct OnTakeDamage path on live pawn; UNVERIFIED)"
+            .to_string(),
+    );
+    Ok(())
+}
+
+/// Returns a read-only snapshot of [`DummyDamageFallbackOff`] telemetry (`Ok(None)` when disabled).
+pub fn dummy_damage_fallback_snapshot(vm: &Vm) -> Result<Option<DummyDamageFallbackSnapshot>, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "DummyDamageFallbackOff".to_string(),
+            reason: "dummy_damage_fallback_snapshot is Off-only; Reference binds nothing",
+        });
+    }
+    let Some(sink) = vm.service::<DummyDamageFallbackLog>() else {
+        return Ok(None);
+    };
+    let state = sink.try_borrow().map_err(|_| VmError::ServiceBorrowed("DummyDamageFallbackLog"))?;
+    Ok(Some(DummyDamageFallbackSnapshot {
+        total_events: state.total_events,
+        dropped_oldest: state.dropped_oldest,
+        recent_reasons: state.recent_reasons.iter().cloned().collect(),
+    }))
+}
+
+fn record_dummy_damage_fallback(vm: &mut Vm, reason: String) {
+    if let Some(sink) = vm.service::<DummyDamageFallbackLog>()
+        && let Ok(mut state) = sink.try_borrow_mut()
+    {
+        state.total_events = state.total_events.saturating_add(1);
+        if state.recent_reasons.len() >= MAX_DUMMY_DAMAGE_FALLBACK_EVENTS {
+            state.recent_reasons.pop_front();
+            state.dropped_oldest = state.dropped_oldest.saturating_add(1);
+        }
+        state.recent_reasons.push_back(reason);
+    }
+}
+
 fn data(text: String) -> MissionError {
     BehaviorError::Data(text)
 }
@@ -1205,10 +1282,18 @@ impl FireMissionSlice {
         // The C++ `damage < 0 || !dummyPawn_`: a NaN damage takes the pawn path there too.
         let direct = damage < 0.0 || self.inner.state.borrow().dummy_pawn.is_none();
         if !direct {
-            return Err(self.refuse(NotYet::not_ported(
-                format!("the player's hit on the dummy pawn through the stock TakeDamage chain ({COMBAT_FOLLOW_UP})"),
-                RECORD,
-            )));
+            if vm.parity == ParityMode::Off && vm.service::<DummyDamageFallbackOff>().is_some() {
+                let sanitized = if damage.is_finite() { damage } else { 0.0 };
+                record_dummy_damage_fallback(
+                    vm,
+                    format!("damage_dummy direct OnTakeDamage (raw={damage}, sanitized={sanitized})"),
+                );
+            } else {
+                return Err(self.refuse(NotYet::not_ported(
+                    format!("the player's hit on the dummy pawn through the stock TakeDamage chain ({COMBAT_FOLLOW_UP})"),
+                    RECORD,
+                )));
+            }
         }
         let mut outputs = DetMap::new();
         outputs.insert("DamageType".to_string(), damage_type.to_string());
