@@ -96,9 +96,16 @@ pub const ICE_INITIAL_CYCLE_FRACTION: f32 = 0.0;
 /// and `SkyColor.Time_of_Day` is `192.0` on `Menumap`'s 200 s `DayNightCycle`; **UNVERIFIED**).
 pub const MENUMAP_INITIAL_CYCLE_FRACTION: f32 = 0.0;
 
-/// Default normalized cycle position (`t / duration`) for `Sanctuary_P` and other sunlit maps
-/// (`0.0` preserves Sanctuary's crisp daytime lighting at frame 0 while allowing live progression;
-/// **UNVERIFIED**).
+/// Normalized cycle position (`t / duration`) for `Sanctuary_P` on `Sanctuary_Light.upk`'s 200 s
+/// Day/Night Matinee cycle (`0.0 s / 200.0 s = 0.0`, crisp warm midday anchor at map start:
+/// `DominantDirectionalLight_1` `Brightness = 7.0`, `SkyLightToggleable_0` `Brightness = 1.0`,
+/// `HeightFog_0` `Density = 7e-6` / `StartDistance = 5000.0 uu`, advancing cleanly through the
+/// live `Borderlands2.exe` `ref_05` capture at `t ~ 1.4 s`; confirmed against cooked
+/// `Sanctuary_Light.upk` and recorded `ref_05` telemetry).
+pub const SANCTUARY_INITIAL_CYCLE_FRACTION: f32 = 0.0;
+
+/// Default normalized cycle position (`t / duration`) for other sunlit maps (`0.0` preserves crisp
+/// daytime lighting at frame 0 while allowing live progression; **UNVERIFIED**).
 pub const DEFAULT_DAYTIME_CYCLE_FRACTION: f32 = 0.0;
 
 /// Default real-time duration (seconds) of one full Pandora day/night Matinee cycle in `--play`
@@ -1297,9 +1304,11 @@ impl DayNightCycle {
     /// - On `SouthernShelf_P`, returns `duration * SOUTHERN_SHELF_INITIAL_CYCLE_FRACTION` (`0.0`,
     ///   matching [`Self::daytime_anchor_time`]) for `SouthernShelf_Light`'s crisp sunlit daytime
     ///   anchor (**UNVERIFIED**).
-    /// - On `Sanctuary_P` and other maps, returns [`Self::daytime_anchor_time`]
-    ///   (`duration * DEFAULT_DAYTIME_CYCLE_FRACTION = 0.0`), preserving Sanctuary's crisp sunlit
-    ///   daytime lighting while allowing live progression (**UNVERIFIED**).
+    /// - On `Sanctuary_P`, returns `duration * SANCTUARY_INITIAL_CYCLE_FRACTION` (`0.0`, matching
+    ///   [`Self::daytime_anchor_time`]) for `Sanctuary_Light`'s crisp warm midday map-start anchor
+    ///   (advancing cleanly through live `ref_05` at `t ~ 1.4 s`).
+    /// - On other maps, returns [`Self::daytime_anchor_time`]
+    ///   (`duration * DEFAULT_DAYTIME_CYCLE_FRACTION = 0.0`; **UNVERIFIED**).
     pub fn initial_time_for_map(&self, map_name: &str) -> f32 {
         let dur = self.sanitized_duration();
         let frac = initial_cycle_fraction_for_map(map_name);
@@ -1366,9 +1375,11 @@ impl DayNightCycle {
 ///   for `SouthernShelf_Light`'s 200 s cycle; **UNVERIFIED**).
 /// - `Ice_P`: [`ICE_INITIAL_CYCLE_FRACTION`] (`0.0`, initial daytime anchor for `Ice_Light`'s
 ///   200 s cycle; **UNVERIFIED**).
+/// - `Sanctuary_P`: [`SANCTUARY_INITIAL_CYCLE_FRACTION`] (`0.0`, sunlit midday map-start anchor
+///   for `Sanctuary_Light`'s 200 s cycle, advancing through live `ref_05` at `t ~ 1.4 s`).
 /// - `Menumap`: [`MENUMAP_INITIAL_CYCLE_FRACTION`] (`0.0`, sunlit Pandora daytime anchor on
 ///   `Menumap`'s 200 s cycle; **UNVERIFIED**).
-/// - `Sanctuary_P` and all other maps: [`DEFAULT_DAYTIME_CYCLE_FRACTION`] (`0.0`; **UNVERIFIED**).
+/// - All other maps: [`DEFAULT_DAYTIME_CYCLE_FRACTION`] (`0.0`; **UNVERIFIED**).
 pub fn initial_cycle_fraction_for_map(map_name: &str) -> f32 {
     if is_glacial_map(map_name) {
         GLACIAL_INITIAL_CYCLE_FRACTION
@@ -1376,6 +1387,8 @@ pub fn initial_cycle_fraction_for_map(map_name: &str) -> f32 {
         SOUTHERN_SHELF_INITIAL_CYCLE_FRACTION
     } else if is_ice_map(map_name) {
         ICE_INITIAL_CYCLE_FRACTION
+    } else if is_sanctuary_map(map_name) {
+        SANCTUARY_INITIAL_CYCLE_FRACTION
     } else if crate::pause_movie::is_front_end_menu_map(map_name) {
         MENUMAP_INITIAL_CYCLE_FRACTION
     } else {
@@ -1391,14 +1404,19 @@ pub fn initial_cycle_fraction_for_map(map_name: &str) -> f32 {
 /// - `Ice_P`: `true` (applies `Ice_Light.upk`'s 200 s Day/Night Matinee initial sun, sky, fog,
 ///   aurora, and light-shaft state at [`ICE_INITIAL_CYCLE_FRACTION`]; initial start time
 ///   **UNVERIFIED**).
+/// - `Sanctuary_P`: `true` (applies `Sanctuary_Light.upk`'s 200 s Day/Night Matinee warm midday
+///   anchor at [`SANCTUARY_INITIAL_CYCLE_FRACTION`] = `0.0`, driving initial sun, sky, height fog,
+///   and extended Matinee tracks to match `Borderlands2.exe` map start before `ref_05` at `t ~ 1.4 s`).
 /// - `Menumap`: `true` (applies [`MENUMAP_INITIAL_CYCLE_FRACTION`] so the front-end menu map
 ///   receives its cooked Pandora Day/Night sun, sky, and fog instead of raw CDO defaults;
 ///   **UNVERIFIED**).
-/// - `Sanctuary_P` and other maps: `false` (leaves `Sanctuary_P` static daytime lighting untouched).
+/// - Other maps: `false` (leaves non-First-Hour maps on static export lighting until explicitly
+///   opted in).
 pub fn should_apply_initial_on_load(map_name: &str) -> bool {
     is_glacial_map(map_name)
         || is_southern_shelf_map(map_name)
         || is_ice_map(map_name)
+        || is_sanctuary_map(map_name)
         || crate::pause_movie::is_front_end_menu_map(map_name)
 }
 
@@ -1648,6 +1666,16 @@ pub fn is_ice_map(map_name: &str) -> bool {
     matches!(
         strip_upk_suffix(map_name).to_ascii_lowercase().as_str(),
         "ice_p" | "ice"
+    )
+}
+
+/// Returns `true` when `map_name` names landed Sanctuary (`Sanctuary_P` or `Sanctuary`, ignoring
+/// `.upk` suffix, surrounding whitespace, and ASCII case; token-safe so `SanctuaryAir_P`,
+/// `SanctuaryHole_P`, and `Cove_P_Sanctuary` do not match; **UNVERIFIED**).
+pub fn is_sanctuary_map(map_name: &str) -> bool {
+    matches!(
+        strip_upk_suffix(map_name).to_ascii_lowercase().as_str(),
+        "sanctuary_p" | "sanctuary"
     )
 }
 
@@ -2743,20 +2771,20 @@ impl PandoraSkyPreset {
             )
         {
             Self::ArcticGlacial
-        } else if matches!(
-            stem.as_str(),
-            "sanctuary_p"
-                | "sanctuary"
-                | "sanctuaryair_p"
-                | "grass_p"
-                | "grass_cliffs_p"
-                | "grass_lynchwood_p"
-                | "outwash_p"
-                | "dam_p"
-                | "damtop_p"
-                | "lake_p"
-                | "cove_p"
-        ) {
+        } else if is_sanctuary_map(&stem)
+            || matches!(
+                stem.as_str(),
+                "sanctuaryair_p"
+                    | "grass_p"
+                    | "grass_cliffs_p"
+                    | "grass_lynchwood_p"
+                    | "outwash_p"
+                    | "dam_p"
+                    | "damtop_p"
+                    | "lake_p"
+                    | "cove_p"
+            )
+        {
             Self::PandoranHighlands
         } else {
             Self::Default
@@ -5151,12 +5179,19 @@ mod tests {
         assert_eq!(cycle.duration, 200.0);
         assert_eq!(cycle.daytime_anchor_time(), 0.0);
         assert_eq!(cycle.initial_time_for_map("Sanctuary_P"), 0.0);
-        assert!(!should_apply_initial_on_load("Sanctuary_P"));
+        assert!(should_apply_initial_on_load("Sanctuary_P"));
+        assert!(should_apply_initial_on_load("sanctuary_p.upk"));
+        assert!(!should_apply_initial_on_load("SanctuaryAir_P"));
+        assert!(!should_apply_initial_on_load("Cove_P"));
         assert!(should_apply_initial_on_load("Glacial_P"));
         assert!(should_apply_initial_on_load("Menumap"));
         assert!(should_apply_initial_on_load("menumap.upk"));
         assert_eq!(initial_cycle_fraction_for_map("Menumap"), 0.0);
         assert_eq!(initial_cycle_fraction_for_map("menumap.upk"), 0.0);
+        assert_eq!(
+            initial_cycle_fraction_for_map("Sanctuary_P"),
+            SANCTUARY_INITIAL_CYCLE_FRACTION
+        );
         assert!((cycle.initial_time_for_map("Glacial_P") - 200.0 * GLACIAL_INITIAL_CYCLE_FRACTION).abs() < 1e-4);
 
         // Daytime sample at t = 0.0: bright sun, BuildingLights OFF, aurora OFF, moon_time 0.0.
@@ -5312,15 +5347,17 @@ mod tests {
         };
 
         // SouthernShelf_P anchors at crisp sunlit daytime (0.0 s), Glacial_P anchors at live-confirmed
-        // twilight (0.2095 * 200 = 41.90 s), and Sanctuary_P stays at 0.0 s with should_apply_initial_on_load == false.
+        // twilight (0.2095 * 200 = 41.90 s), and Sanctuary_P anchors at crisp sunlit midday (0.0 s)
+        // with should_apply_initial_on_load == true (non-First-Hour maps like Cove_P stay false).
         assert_eq!(cycle.initial_time_for_map("SouthernShelf_P"), 0.0);
         assert_eq!(cycle.initial_time_for_map("SouthernShelf_P"), cycle.daytime_anchor_time());
         assert!((cycle.initial_time_for_map("Glacial_P") - 200.0 * GLACIAL_INITIAL_CYCLE_FRACTION).abs() < 1.0e-4);
         assert_eq!(initial_cycle_fraction_for_map("Glacial_P"), GLACIAL_INITIAL_CYCLE_FRACTION);
         assert!(should_apply_initial_on_load("Glacial_P"));
         assert_eq!(cycle.initial_time_for_map("Sanctuary_P"), 0.0);
-        assert_eq!(initial_cycle_fraction_for_map("Sanctuary_P"), DEFAULT_DAYTIME_CYCLE_FRACTION);
-        assert!(!should_apply_initial_on_load("Sanctuary_P"));
+        assert_eq!(initial_cycle_fraction_for_map("Sanctuary_P"), SANCTUARY_INITIAL_CYCLE_FRACTION);
+        assert!(should_apply_initial_on_load("Sanctuary_P"));
+        assert!(!should_apply_initial_on_load("Cove_P"));
 
         // Applying the initial SouthernShelf_P sample sets sunlit daytime values onto SceneLights.
         let mut lights = SceneLights::default();
@@ -5377,6 +5414,10 @@ mod tests {
         let name = PackageName::parse("Sanctuary_P").unwrap();
         let scene = Scene::load(&mut defs, &mut space, &assets, &name).expect("Sanctuary_P scene");
         let lights = SceneLights::read(&mut defs, &mut space, &scene);
+        assert!(
+            lights.day_night_applied,
+            "Sanctuary_P must apply Sanctuary_Light Matinee initial daytime anchor on load"
+        );
 
         let cycle = lights
             .day_night
