@@ -1105,6 +1105,261 @@ pub struct SkillsHitRect {
     pub screen_rect: [f32; 4],
 }
 
+/// Canonical display name for each of Maya's 30 tree skills (`UNVERIFIED` object labels).
+pub const fn maya_skill_display_name(skill_id: MayaSkillId) -> &'static str {
+    match skill_id {
+        MayaSkillId::Ward => "Ward",
+        MayaSkillId::Accelerate => "Accelerate",
+        MayaSkillId::Suspension => "Suspension",
+        MayaSkillId::KineticReflection => "Kinetic Reflection",
+        MayaSkillId::Fleet => "Fleet",
+        MayaSkillId::Converge => "Converge",
+        MayaSkillId::Inertia => "Inertia",
+        MayaSkillId::Quicken => "Quicken",
+        MayaSkillId::SubSequence => "Sub-Sequence",
+        MayaSkillId::Thoughtlock => "Thoughtlock",
+        MayaSkillId::MindsEye => "Mind's Eye",
+        MayaSkillId::SweetRelease => "Sweet Release",
+        MayaSkillId::Restoration => "Restoration",
+        MayaSkillId::Wreck => "Wreck",
+        MayaSkillId::Elated => "Elated",
+        MayaSkillId::Res => "Res",
+        MayaSkillId::Recompense => "Recompense",
+        MayaSkillId::Sustenance => "Sustenance",
+        MayaSkillId::LifeTap => "Life Tap",
+        MayaSkillId::Scorn => "Scorn",
+        MayaSkillId::Flicker => "Flicker",
+        MayaSkillId::Foresight => "Foresight",
+        MayaSkillId::Immolate => "Immolate",
+        MayaSkillId::Helios => "Helios",
+        MayaSkillId::ChainReaction => "Chain Reaction",
+        MayaSkillId::CloudKill => "Cloud Kill",
+        MayaSkillId::Backdraft => "Backdraft",
+        MayaSkillId::BlightPhoenix => "Blight Phoenix",
+        MayaSkillId::Reaper => "Reaper",
+        MayaSkillId::Ruin => "Ruin",
+    }
+}
+
+/// Clean own-words mechanical summary for each of Maya's 30 Motion / Harmony / Cataclysm skills
+/// (zero verbatim Gearbox text; `UNVERIFIED` host descriptions).
+pub const fn maya_skill_own_words_summary(skill_id: MayaSkillId) -> &'static str {
+    match skill_id {
+        MayaSkillId::Ward => "Raises shield capacity and reduces shield recharge delay.",
+        MayaSkillId::Accelerate => "Increases gun damage and bullet velocity.",
+        MayaSkillId::Suspension => "Extends active Phaselock hold duration.",
+        MayaSkillId::KineticReflection => {
+            "Kill skill: deflects incoming bullets toward nearby enemies and lowers bullet damage taken."
+        }
+        MayaSkillId::Fleet => "Boosts movement speed while shields are depleted.",
+        MayaSkillId::Converge => {
+            "Gamechanger: Phaselock pulls nearby enemies inward with a singularity burst."
+        }
+        MayaSkillId::Inertia => {
+            "Kill skill: regenerates shields and speeds up weapon reloads briefly."
+        }
+        MayaSkillId::Quicken => "Improves Phaselock cooldown recovery rate.",
+        MayaSkillId::SubSequence => {
+            "Gives Phaselock a chance to jump to another enemy after the held target dies."
+        }
+        MayaSkillId::Thoughtlock => {
+            "Capstone: Phaselock turns targets into temporary allies that draw enemy fire."
+        }
+        MayaSkillId::MindsEye => "Boosts critical hit damage and melee damage.",
+        MayaSkillId::SweetRelease => {
+            "Killing a Phaselocked enemy spawns healing orbs for Maya and allies."
+        }
+        MayaSkillId::Restoration => {
+            "Increases maximum health and lets shots heal friendly targets."
+        }
+        MayaSkillId::Wreck => {
+            "Increases fire rate and gun damage while an enemy is Phaselocked."
+        }
+        MayaSkillId::Elated => {
+            "Regenerates health for the team while Phaselock is active."
+        }
+        MayaSkillId::Res => {
+            "Gamechanger: Phaselock instantly revives a downed ally at range."
+        }
+        MayaSkillId::Recompense => {
+            "Has a chance to return health damage back to the attacker."
+        }
+        MayaSkillId::Sustenance => "Provides continuous health regeneration.",
+        MayaSkillId::LifeTap => {
+            "Kill skill: grants brief life steal on weapon damage dealt."
+        }
+        MayaSkillId::Scorn => {
+            "Capstone: melee override throws a slow slag orb that weakens nearby foes."
+        }
+        MayaSkillId::Flicker => "Improves elemental status effect chance on guns.",
+        MayaSkillId::Foresight => "Increases magazine size and reload speed.",
+        MayaSkillId::Immolate => "Adds bonus fire damage while in Fight For Your Life.",
+        MayaSkillId::Helios => {
+            "Triggers a fiery blast around targets when Phaselock locks onto them."
+        }
+        MayaSkillId::ChainReaction => {
+            "Gives shots a chance to ricochet toward another enemy while Phaselock is active."
+        }
+        MayaSkillId::CloudKill => {
+            "Gamechanger: hitting an enemy releases a lingering corrosive acid cloud."
+        }
+        MayaSkillId::Backdraft => {
+            "Adds fire damage to melee attacks and emits a fire nova when shields break."
+        }
+        MayaSkillId::BlightPhoenix => {
+            "Kill skill: surrounds Maya with a short-range fire and corrosive aura."
+        }
+        MayaSkillId::Reaper => {
+            "Increases gun damage against targets above half health."
+        }
+        MayaSkillId::Ruin => {
+            "Capstone: Phaselock applies slag, electrocute, and corrode bursts simultaneously."
+        }
+    }
+}
+
+/// Generates deterministic rank-scaled own-words `SkillStatLine` entries for grades `0..=max_rank`
+/// across all 30 Maya skills (zero verbatim Gearbox text; `UNVERIFIED` host stand-in values).
+pub fn maya_skill_fallback_stats_by_grade(skill_id: MayaSkillId) -> Vec<Vec<SkillStatLine>> {
+    let spec = skill_id.spec();
+    let max_rank = usize::from(spec.max_rank.max(1));
+    let line = |before: &str, number: String, after: &str| SkillStatLine {
+        before: before.to_string(),
+        number,
+        after: after.to_string(),
+    };
+    (0..=max_rank)
+        .map(|rank| {
+            let r = rank as i32;
+            match skill_id {
+                MayaSkillId::Ward => vec![
+                    line("Shield Capacity: +", format!("{}", r * 5), "%"),
+                    line("Shield Recharge Delay: -", format!("{}", r * 8), "%"),
+                ],
+                MayaSkillId::Accelerate => vec![
+                    line("Gun Damage: +", format!("{}", r * 3), "%"),
+                    line("Bullet Speed: +", format!("{}", r * 4), "%"),
+                ],
+                MayaSkillId::Suspension => {
+                    vec![line("Phaselock Duration: +", format!("{}.{}", r / 2, (r % 2) * 5), "s")]
+                }
+                MayaSkillId::KineticReflection => vec![
+                    line("Bullet Deflect: ", format!("{}", r * 20), "%"),
+                    line("Bullet Damage Reduction: ", format!("{}", r * 10), "%"),
+                ],
+                MayaSkillId::Fleet => {
+                    vec![line("Movement Speed (No Shield): +", format!("{}", r * 10), "%")]
+                }
+                MayaSkillId::Converge => vec![line("Pull Burst: ", "Active".to_string(), "")],
+                MayaSkillId::Inertia => vec![
+                    line("Shield Regen: +", format!("{}", r), "%/s"),
+                    line("Reload Speed: +", format!("{}", r * 10), "%"),
+                ],
+                MayaSkillId::Quicken => {
+                    vec![line("Cooldown Rate: +", format!("{}", r * 6), "%")]
+                }
+                MayaSkillId::SubSequence => {
+                    vec![line("Jump Chance: ", format!("{}", r * 20), "%")]
+                }
+                MayaSkillId::Thoughtlock => vec![line("Ally Control: ", "Active".to_string(), "")],
+                MayaSkillId::MindsEye => vec![
+                    line("Critical Hit Damage: +", format!("{}", r * 5), "%"),
+                    line("Melee Damage: +", format!("{}", r * 6), "%"),
+                ],
+                MayaSkillId::SweetRelease => {
+                    vec![line("Healing Orbs: ", format!("{}", r), " per kill")]
+                }
+                MayaSkillId::Restoration => vec![
+                    line("Maximum Health: +", format!("{}", r * 3), "%"),
+                    line("Ally Shot Heal: ", format!("{}", r * 6), "%"),
+                ],
+                MayaSkillId::Wreck => vec![
+                    line("Fire Rate (Active): +", format!("{}", r * 10), "%"),
+                    line("Gun Damage (Active): +", format!("{}", r * 6), "%"),
+                ],
+                MayaSkillId::Elated => {
+                    vec![line("Team Health Regen (Active): +", format!("{}", r), "%/s")]
+                }
+                MayaSkillId::Res => vec![line("Ranged Revive: ", "Active".to_string(), "")],
+                MayaSkillId::Recompense => {
+                    vec![line("Reflect Chance: ", format!("{}", r * 10), "%")]
+                }
+                MayaSkillId::Sustenance => {
+                    vec![line("Health Regen: +", format!("0.{}", r * 4), "%/s")]
+                }
+                MayaSkillId::LifeTap => {
+                    vec![line("Life Steal: ", format!("0.{}", r * 6), "%")]
+                }
+                MayaSkillId::Scorn => vec![line("Slag Orb Cooldown: ", "18s".to_string(), "")],
+                MayaSkillId::Flicker => {
+                    vec![line("Elemental Effect Chance: +", format!("{}", r * 6), "%")]
+                }
+                MayaSkillId::Foresight => vec![
+                    line("Magazine Size: +", format!("{}", r * 4), "%"),
+                    line("Reload Speed: +", format!("{}", r * 5), "%"),
+                ],
+                MayaSkillId::Immolate => {
+                    vec![line("Fire Damage (FFYL): +", format!("{}", r * 10), "%")]
+                }
+                MayaSkillId::Helios => {
+                    vec![line("Burst Damage Tier: ", format!("{}", r), "")]
+                }
+                MayaSkillId::ChainReaction => {
+                    vec![line("Ricochet Chance (Active): ", format!("{}", r * 8), "%")]
+                }
+                MayaSkillId::CloudKill => vec![line("Corrosive Cloud: ", "Active".to_string(), "")],
+                MayaSkillId::Backdraft => {
+                    vec![line("Fire Melee & Nova Tier: ", format!("{}", r), "")]
+                }
+                MayaSkillId::BlightPhoenix => {
+                    vec![line("Aura Damage Tier: ", format!("{}", r), "")]
+                }
+                MayaSkillId::Reaper => {
+                    vec![line("Gun Damage (>50% HP): +", format!("{}", r * 8), "%")]
+                }
+                MayaSkillId::Ruin => {
+                    vec![line("Elemental Nova: ", "Slag + Shock + Corrode".to_string(), "")]
+                }
+            }
+        })
+        .collect()
+}
+
+/// Builds the exact 30-skill Maya (`Motion`, `Harmony`, `Cataclysm`, 10 skills each)
+/// [`SkillNodeDesc`] arrays with `1/1` capstones & gamechangers and rank-scaled own-words
+/// tooltips (zero verbatim Gearbox text; `UNVERIFIED`).
+pub fn build_maya_30_skill_branches() -> [Vec<SkillNodeDesc>; MAYA_TREE_COUNT] {
+    std::array::from_fn(|branch_idx| {
+        let mut nodes: Vec<SkillNodeDesc> = MayaSkillId::ALL
+            .into_iter()
+            .filter_map(|skill_id| {
+                let spec = skill_id.spec();
+                if spec.branch.index() != branch_idx {
+                    return None;
+                }
+                let summary = maya_skill_own_words_summary(skill_id).to_string();
+                let name = maya_skill_display_name(skill_id).to_string();
+                Some(SkillNodeDesc {
+                    id: format!("Siren_{:?}_{:?}", spec.branch, skill_id),
+                    name,
+                    summary: summary.clone(),
+                    description_html: summary,
+                    icon_url: String::new(),
+                    stats_by_grade: maya_skill_fallback_stats_by_grade(skill_id),
+                    tier: usize::from(spec.tier),
+                    column: usize::from(spec.column),
+                    max_rank: spec.max_rank,
+                    rank: 0,
+                    is_kill_skill: spec.is_kill_skill(),
+                    is_action_skill: false,
+                })
+            })
+            .collect();
+        nodes.sort_by_key(|node| (node.tier, node.column, node.name.clone()));
+        nodes
+    })
+}
+
 /// Pure 2D perspective-projected branch tween target (`tools/hud_overlay/skills.js:340-350`; UNVERIFIED).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BranchTweenPose {
@@ -1262,8 +1517,12 @@ pub fn skill_info_html(
 
     let desc = if !skill.description_html.is_empty() {
         skill.description_html.clone()
-    } else {
+    } else if !skill.summary.is_empty() {
         escape_flash_html(&skill.summary)
+    } else if let Some(skill_id) = MayaSkillId::from_node_id_or_name(&skill.id, &skill.name) {
+        escape_flash_html(maya_skill_own_words_summary(skill_id))
+    } else {
+        String::new()
     };
     let mut parts = Vec::with_capacity(1 + blocks.len());
     parts.push(desc);
