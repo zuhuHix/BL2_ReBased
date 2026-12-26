@@ -343,7 +343,7 @@ fn rot3(c: &NativeCall<'_>, i: usize) -> Result<[i32; 3], VmError> {
 }
 
 /// C++ `zeroStruct(name)` with fields set: the struct at `path` at its zero value, then each named field.
-fn make_struct(vm: &Vm, path: &'static str, fields: [(&str, Value); 3]) -> Result<Value, VmError> {
+fn make_struct(vm: &Vm, path: &'static str, fields: &[(&str, Value)]) -> Result<Value, VmError> {
     let classes = &vm.space.classes;
     let layout = classes
         .struct_by_path(path)
@@ -370,7 +370,7 @@ fn make_struct(vm: &Vm, path: &'static str, fields: [(&str, Value); 3]) -> Resul
             .map(|(entry, _)| entry as usize)
             .filter(|&e| e < s.fields.len())
             .ok_or_else(|| VmError::Decode(format!("{path} has no field {name}")))?;
-        s.fields[entry] = v;
+        s.fields[entry] = v.clone();
     }
     Ok(value)
 }
@@ -380,7 +380,7 @@ fn make_vector(vm: &Vm, [x, y, z]: [f64; 3]) -> Result<Value, VmError> {
     make_struct(
         vm,
         "Core.Object.Vector",
-        [("X", fl(x)), ("Y", fl(y)), ("Z", fl(z))],
+        &[("X", fl(x)), ("Y", fl(y)), ("Z", fl(z))],
     )
 }
 
@@ -389,12 +389,193 @@ fn make_rotator(vm: &Vm, [p, y, r]: [i64; 3]) -> Result<Value, VmError> {
     make_struct(
         vm,
         "Core.Object.Rotator",
-        [
+        &[
             ("Pitch", Value::Int(p as i32)),
             ("Yaw", Value::Int(y as i32)),
             ("Roll", Value::Int(r as i32)),
         ],
     )
+}
+
+/// Constructs a `Core.Object.Quat` struct with `(X, Y, Z, W)` rounded once to single precision.
+fn make_quat(vm: &Vm, [x, y, z, w]: [f64; 4]) -> Result<Value, VmError> {
+    make_struct(
+        vm,
+        "Core.Object.Quat",
+        &[("X", fl(x)), ("Y", fl(y)), ("Z", fl(z)), ("W", fl(w))],
+    )
+}
+
+fn quat4(c: &NativeCall<'_>, i: usize) -> Result<[f64; 4], VmError> {
+    Ok([
+        comp(c, i, "X")?,
+        comp(c, i, "Y")?,
+        comp(c, i, "Z")?,
+        comp(c, i, "W")?,
+    ])
+}
+
+/// UE3 rotator basis matrix rows `[X (forward), Y (right), Z (up)]` (UNVERIFIED against the running game; matches
+/// `GetAxes` and `GetUnAxes`).
+fn axes_matrix(pitch_units: f64, yaw_units: f64, roll_units: f64) -> [[f64; 3]; 3] {
+    let k = std::f64::consts::PI / 32768.0;
+    let pitch = pitch_units * k;
+    let yaw = yaw_units * k;
+    let roll = roll_units * k;
+    let (cp, sp) = (cos_f64(pitch), sin_f64(pitch));
+    let (cy, sy) = (cos_f64(yaw), sin_f64(yaw));
+    let (cr, sr) = (cos_f64(roll), sin_f64(roll));
+    [
+        [cp * cy, cp * sy, sp],
+        [sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, -sr * cp],
+        [-(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp],
+    ]
+}
+
+/// Rotates `v` by a rotator's `(pitch, yaw, roll)` in UE3 units: forward (`<<`, local to world) when `inverse` is
+/// false, inverse (`>>`, world to local) when `inverse` is true (UNVERIFIED in the running game).
+fn rotate_vector(v: [f64; 3], pitch_units: f64, yaw_units: f64, roll_units: f64, inverse: bool) -> [f64; 3] {
+    let m = axes_matrix(pitch_units, yaw_units, roll_units);
+    if inverse {
+        [
+            v[0] * m[0][0] + v[1] * m[0][1] + v[2] * m[0][2],
+            v[0] * m[1][0] + v[1] * m[1][1] + v[2] * m[1][2],
+            v[0] * m[2][0] + v[1] * m[2][1] + v[2] * m[2][2],
+        ]
+    } else {
+        [
+            v[0] * m[0][0] + v[1] * m[1][0] + v[2] * m[2][0],
+            v[0] * m[0][1] + v[1] * m[1][1] + v[2] * m[2][1],
+            v[0] * m[0][2] + v[1] * m[1][2] + v[2] * m[2][2],
+        ]
+    }
+}
+
+/// Converts an orthonormal basis `(x, y, z)` back into a UE3 rotator `[Pitch, Yaw, Roll]` (inverse of `GetAxes`,
+/// UNVERIFIED in the running game). Returns `[0, 0, 0]` on non-finite inputs.
+fn ortho_rotation(x: [f64; 3], y: [f64; 3]) -> [i64; 3] {
+    if !x.iter().chain(y.iter()).all(|v| v.is_finite()) {
+        return [0, 0, 0];
+    }
+    let k = 32768.0 / std::f64::consts::PI;
+    let yaw = atan2_f64(x[1], x[0]);
+    let pitch = atan2_f64(x[2], sqrt_f64(x[0] * x[0] + x[1] * x[1]));
+    let (cp, sp) = (cos_f64(pitch), sin_f64(pitch));
+    let (cy, sy) = (cos_f64(yaw), sin_f64(yaw));
+    let y_no_roll = [-sy, cy, 0.0];
+    let z_no_roll = [-sp * cy, -sp * sy, cp];
+    let cr = y[0] * y_no_roll[0] + y[1] * y_no_roll[1] + y[2] * y_no_roll[2];
+    let sr = -(y[0] * z_no_roll[0] + y[1] * z_no_roll[1] + y[2] * z_no_roll[2]);
+    let roll = atan2_f64(sr, cr);
+    [
+        i64::from(trunc_i64_wrap_i32((pitch * k).round())),
+        i64::from(trunc_i64_wrap_i32((yaw * k).round())),
+        i64::from(trunc_i64_wrap_i32((roll * k).round())),
+    ]
+}
+
+fn normalize_quat([x, y, z, w]: [f64; 4]) -> [f64; 4] {
+    let len = sqrt_f64(x * x + y * y + z * z + w * w);
+    if !len.is_finite() || len <= 1e-12 {
+        [0.0, 0.0, 0.0, 1.0]
+    } else {
+        [x / len, y / len, z / len, w / len]
+    }
+}
+
+fn quat_rotate_vector(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    if !q.iter().chain(v.iter()).all(|x| x.is_finite()) {
+        return [0.0, 0.0, 0.0];
+    }
+    let [qx, qy, qz, qw] = normalize_quat(q);
+    let tx = qy * v[2] - qz * v[1] + qw * v[0];
+    let ty = qz * v[0] - qx * v[2] + qw * v[1];
+    let tz = qx * v[1] - qy * v[0] + qw * v[2];
+    [
+        v[0] + 2.0 * (qy * tz - qz * ty),
+        v[1] + 2.0 * (qz * tx - qx * tz),
+        v[2] + 2.0 * (qx * ty - qy * tx),
+    ]
+}
+
+/// Converts a UE3 rotator into a unit Hamilton quaternion matching `rotate_vector(..., false)` (UNVERIFIED in game).
+fn quat_from_rotator(pitch_units: f64, yaw_units: f64, roll_units: f64) -> [f64; 4] {
+    if !(pitch_units.is_finite() && yaw_units.is_finite() && roll_units.is_finite()) {
+        return [0.0, 0.0, 0.0, 1.0];
+    }
+    let m = axes_matrix(pitch_units, yaw_units, roll_units);
+    // Linear transform columns are `m[0], m[1], m[2]`, so `r[row][col] = m[col][row]`.
+    let r = [
+        [m[0][0], m[1][0], m[2][0]],
+        [m[0][1], m[1][1], m[2][1]],
+        [m[0][2], m[1][2], m[2][2]],
+    ];
+    let trace = r[0][0] + r[1][1] + r[2][2];
+    let (x, y, z, w) = if trace > 0.0 {
+        let s = 2.0 * sqrt_f64((trace + 1.0).max(0.0));
+        if s <= 1e-12 {
+            (0.0, 0.0, 0.0, 1.0)
+        } else {
+            (
+                (r[2][1] - r[1][2]) / s,
+                (r[0][2] - r[2][0]) / s,
+                (r[1][0] - r[0][1]) / s,
+                0.25 * s,
+            )
+        }
+    } else if r[0][0] > r[1][1] && r[0][0] > r[2][2] {
+        let s = 2.0 * sqrt_f64((1.0 + r[0][0] - r[1][1] - r[2][2]).max(0.0));
+        if s <= 1e-12 {
+            (0.0, 0.0, 0.0, 1.0)
+        } else {
+            (
+                0.25 * s,
+                (r[0][1] + r[1][0]) / s,
+                (r[0][2] + r[2][0]) / s,
+                (r[2][1] - r[1][2]) / s,
+            )
+        }
+    } else if r[1][1] > r[2][2] {
+        let s = 2.0 * sqrt_f64((1.0 + r[1][1] - r[0][0] - r[2][2]).max(0.0));
+        if s <= 1e-12 {
+            (0.0, 0.0, 0.0, 1.0)
+        } else {
+            (
+                (r[0][1] + r[1][0]) / s,
+                0.25 * s,
+                (r[1][2] + r[2][1]) / s,
+                (r[0][2] - r[2][0]) / s,
+            )
+        }
+    } else {
+        let s = 2.0 * sqrt_f64((1.0 + r[2][2] - r[0][0] - r[1][1]).max(0.0));
+        if s <= 1e-12 {
+            (0.0, 0.0, 0.0, 1.0)
+        } else {
+            (
+                (r[0][2] + r[2][0]) / s,
+                (r[1][2] + r[2][1]) / s,
+                0.25 * s,
+                (r[1][0] - r[0][1]) / s,
+            )
+        }
+    };
+    normalize_quat([x, y, z, w])
+}
+
+/// Clamps `current` to within `+/- max_delta` of `center` in 16-bit UE3 rotator units and normalizes the result
+/// into `[-32768, 32767]` (UNVERIFIED in game).
+fn clamp_rot_axis_from_base(current: i32, center: i32, max_delta: i32) -> i32 {
+    let delta = normalize_axis(i64::from(current) - i64::from(center));
+    let limit = i64::from(max_delta).abs();
+    let clamped = if delta < -limit {
+        -limit
+    } else if delta > limit {
+        limit
+    } else {
+        delta
+    };
+    normalize_axis(i64::from(center) + clamped) as i32
 }
 
 /// The C++ `Divide by zero` log line.
@@ -467,6 +648,15 @@ fn reg(vm: &mut Vm, key: &str, f: Imp) -> Result<(), VmError> {
     vm.register_native(key, Rc::new(f))
 }
 
+/// Registers `key` only in `ParityMode::Off` and only when no earlier pack bound it (first-wins).
+/// Preserves exact `ParityMode::Reference` C++ native-set parity.
+fn reg_off(vm: &mut Vm, key: &str, f: Imp) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off || vm.has_native(key) {
+        return Ok(());
+    }
+    vm.register_native(key, Rc::new(f))
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Registration
 // ---------------------------------------------------------------------------------------------------------------
@@ -484,7 +674,12 @@ fn register_with(vm: &mut Vm, states: Rc<dyn StateLookup>) -> Result<(), VmError
     crate::path_name::register(vm)?;
     // Object.GetFuncName, Off only (lane IMPL-GET-FUNC-NAME): the calling script function's name, UNVERIFIED.
     crate::func_name::register(vm)?;
-    objects(vm, states)
+    objects(vm, states)?;
+    // Wave 17 extended UE3 Core.Object natives (ParityMode::Off only, first-wins, UNVERIFIED in the running game).
+    if vm.parity == ParityMode::Off {
+        off_extended_core_natives(vm)?;
+    }
+    Ok(())
 }
 
 fn interfaces(vm: &mut Vm) -> Result<(), VmError> {
@@ -1213,18 +1408,7 @@ fn rotators(vm: &mut Vm) -> Result<(), VmError> {
     // GetAxes / GetUnAxes: the rotator's three axes (X forward, Y right, Z up) and their inverse transform. The
     // rotation matrix is the standard UE3 one (UNVERIFIED against the game; yaw-only results are exact).
     fn axes(c: &mut NativeCall<'_>, inverse: bool) -> Result<Value, VmError> {
-        let k = std::f64::consts::PI / 32768.0;
-        let pitch = comp(c, 0, "Pitch")? * k;
-        let yaw = comp(c, 0, "Yaw")? * k;
-        let roll = comp(c, 0, "Roll")? * k;
-        let (cp, sp) = (cos_f64(pitch), sin_f64(pitch));
-        let (cy, sy) = (cos_f64(yaw), sin_f64(yaw));
-        let (cr, sr) = (cos_f64(roll), sin_f64(roll));
-        let mut m = [
-            [cp * cy, cp * sy, sp],
-            [sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, -sr * cp],
-            [-(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp],
-        ];
+        let mut m = axes_matrix(comp(c, 0, "Pitch")?, comp(c, 0, "Yaw")?, comp(c, 0, "Roll")?);
         if inverse {
             for (i, j) in [(0, 1), (0, 2), (1, 2)] {
                 let t = m[i][j];
@@ -1393,6 +1577,709 @@ fn objects(vm: &mut Vm, states: Rc<dyn StateLookup>) -> Result<(), VmError> {
         let line = format!("Warning: {}", text(c, 0)?);
         c.vm.log.push(line);
         Ok(Value::None)
+    })
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Wave 17 extended UE3 Core.Object natives (ParityMode::Off only, first-wins)
+//
+// Public UE3 Core.Object math, vector, rotator, quaternion, string, array, and object natives reached during
+// First-Hour gameplay scripts (including the three missing Core operators flagged by NATIVE_SLICE_CENSUS.md:
+// `<<(vector,rotator)`, `>>(vector,rotator)`, `+=(rotator,rotator)`). Bound strictly in `ParityMode::Off` via
+// `reg_off` so `ParityMode::Reference` keeps exact C++ parity and any higher-layer binding wins.
+// Status: clean-room public UE3 conventions; UNVERIFIED in the running game.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Maximum byte length produced by `Object.JoinArray` (1 MiB safety bound against OOM on pathological arrays).
+const MAX_JOIN_BYTES: usize = 1 << 20;
+
+/// Maximum rejection-sampling iterations for `Object.VRand()` before falling back to unit `+X`.
+const MAX_VRAND_ATTEMPTS: usize = 64;
+
+/// Maximum outer-chain hops followed by `Object.GetPackageName()` (cycle guard).
+const MAX_PACKAGE_HOPS: usize = 64;
+
+fn off_extended_core_natives(vm: &mut Vm) -> Result<(), VmError> {
+    off_vector_rotator_operators(vm)?;
+    off_vector_math(vm)?;
+    off_rotator_math(vm)?;
+    off_float_and_range_math(vm)?;
+    off_string_array_object(vm)?;
+    off_quat_math(vm)
+}
+
+fn off_vector_rotator_operators(vm: &mut Vm) -> Result<(), VmError> {
+    // Forward vector rotation by rotator (local -> world), UNVERIFIED in game.
+    reg_off(vm, "Object.<<(vector,rotator)", |c| {
+        let v = vec3(c, 0)?;
+        let (p, y, r) = (comp(c, 1, "Pitch")?, comp(c, 1, "Yaw")?, comp(c, 1, "Roll")?);
+        make_vector(c.vm, rotate_vector(v, p, y, r, false))
+    })?;
+    // Inverse vector rotation by rotator (world -> local), UNVERIFIED in game.
+    reg_off(vm, "Object.>>(vector,rotator)", |c| {
+        let v = vec3(c, 0)?;
+        let (p, y, r) = (comp(c, 1, "Pitch")?, comp(c, 1, "Yaw")?, comp(c, 1, "Roll")?);
+        make_vector(c.vm, rotate_vector(v, p, y, r, true))
+    })?;
+    // Component-wise vector multiply-assign, UNVERIFIED in game.
+    reg_off(vm, "Object.*=(vector,vector)", |c| {
+        let ([ax, ay, az], [bx, by, bz]) = (vec3(c, 0)?, vec3(c, 1)?);
+        let v = make_vector(c.vm, [ax * bx, ay * by, az * bz])?;
+        put(c, 0, v)
+    })?;
+    // Rotator compound add/sub/scale/divide operators, UNVERIFIED in game.
+    reg_off(vm, "Object.+=(rotator,rotator)", |c| {
+        let ([ap, ay, ar], [bp, by, br]) = (rot3(c, 0)?, rot3(c, 1)?);
+        let v = make_rotator(
+            c.vm,
+            [
+                i64::from(ap) + i64::from(bp),
+                i64::from(ay) + i64::from(by),
+                i64::from(ar) + i64::from(br),
+            ],
+        )?;
+        put(c, 0, v)
+    })?;
+    reg_off(vm, "Object.-=(rotator,rotator)", |c| {
+        let ([ap, ay, ar], [bp, by, br]) = (rot3(c, 0)?, rot3(c, 1)?);
+        let v = make_rotator(
+            c.vm,
+            [
+                i64::from(ap) - i64::from(bp),
+                i64::from(ay) - i64::from(by),
+                i64::from(ar) - i64::from(br),
+            ],
+        )?;
+        put(c, 0, v)
+    })?;
+    reg_off(vm, "Object.*=(rotator,float)", |c| {
+        let s = float(c, 1)?;
+        let axes = [
+            i64::from(trunc_i64_wrap_i32(comp(c, 0, "Pitch")? * s)),
+            i64::from(trunc_i64_wrap_i32(comp(c, 0, "Yaw")? * s)),
+            i64::from(trunc_i64_wrap_i32(comp(c, 0, "Roll")? * s)),
+        ];
+        let v = make_rotator(c.vm, axes)?;
+        put(c, 0, v)
+    })?;
+    reg_off(vm, "Object./(rotator,float)", |c| {
+        let b = float(c, 1)?;
+        if b == 0.0 {
+            divide_by_zero(c);
+            return make_rotator(c.vm, [0, 0, 0]);
+        }
+        if !b.is_finite() {
+            return make_rotator(c.vm, [0, 0, 0]);
+        }
+        let axes = [
+            i64::from(trunc_i64_wrap_i32(comp(c, 0, "Pitch")? / b)),
+            i64::from(trunc_i64_wrap_i32(comp(c, 0, "Yaw")? / b)),
+            i64::from(trunc_i64_wrap_i32(comp(c, 0, "Roll")? / b)),
+        ];
+        make_rotator(c.vm, axes)
+    })?;
+    reg_off(vm, "Object./=(rotator,float)", |c| {
+        let b = float(c, 1)?;
+        if b == 0.0 {
+            divide_by_zero(c);
+            return current(c, 0);
+        }
+        if !b.is_finite() {
+            return current(c, 0);
+        }
+        let axes = [
+            i64::from(trunc_i64_wrap_i32(comp(c, 0, "Pitch")? / b)),
+            i64::from(trunc_i64_wrap_i32(comp(c, 0, "Yaw")? / b)),
+            i64::from(trunc_i64_wrap_i32(comp(c, 0, "Roll")? / b)),
+        ];
+        let v = make_rotator(c.vm, axes)?;
+        put(c, 0, v)
+    })
+}
+
+fn off_vector_math(vm: &mut Vm) -> Result<(), VmError> {
+    // Horizontal vector length & squared length (2D XY plane), UNVERIFIED in game.
+    reg_off(vm, "Object.VSize2D(vector)", |c| {
+        let [x, y, _] = vec3(c, 0)?;
+        Ok(fl(sqrt_f64(x * x + y * y)))
+    })?;
+    reg_off(vm, "Object.VSizeSq2D(vector)", |c| {
+        let [x, y, _] = vec3(c, 0)?;
+        Ok(fl(x * x + y * y))
+    })?;
+    // 2D horizontal unit vector (zero vector when length <= 1e-8 or non-finite), UNVERIFIED in game.
+    reg_off(vm, "Object.Normal2D(vector)", |c| {
+        let [x, y, _] = vec3(c, 0)?;
+        let len = sqrt_f64(x * x + y * y);
+        if !len.is_finite() || len <= 1e-8 {
+            return make_vector(c.vm, [0.0, 0.0, 0.0]);
+        }
+        make_vector(c.vm, [x / len, y / len, 0.0])
+    })?;
+    // 2D dot product ignoring Z, UNVERIFIED in game.
+    reg_off(vm, "Object.NoZDot(vector,vector)", |c| {
+        let ([ax, ay, _], [bx, by, _]) = (vec3(c, 0)?, vec3(c, 1)?);
+        Ok(fl(ax * bx + ay * by))
+    })?;
+    // Reflection across a surface normal: V - 2 * N * (V . N), UNVERIFIED in game.
+    reg_off(vm, "Object.MirrorVectorByNormal(vector,vector)", |c| {
+        let ([vx, vy, vz], [nx, ny, nz]) = (vec3(c, 0)?, vec3(c, 1)?);
+        let d = vx * nx + vy * ny + vz * nz;
+        make_vector(
+            c.vm,
+            [vx - 2.0 * nx * d, vy - 2.0 * ny * d, vz - 2.0 * nz * d],
+        )
+    })?;
+    // Vector projection of X onto Y (zero vector on zero/non-finite Y), UNVERIFIED in game.
+    reg_off(vm, "Object.ProjectOnTo(vector,vector)", |c| {
+        let ([xx, xy, xz], [yx, yy, yz]) = (vec3(c, 0)?, vec3(c, 1)?);
+        let denom = yx * yx + yy * yy + yz * yz;
+        if !denom.is_finite() || denom <= 1e-8 {
+            return make_vector(c.vm, [0.0, 0.0, 0.0]);
+        }
+        let scale = (xx * yx + xy * yy + xz * yz) / denom;
+        if !scale.is_finite() {
+            return make_vector(c.vm, [0.0, 0.0, 0.0]);
+        }
+        make_vector(c.vm, [yx * scale, yy * scale, yz * scale])
+    })?;
+    // Clamps vector magnitude to MaxLength (zero vector on non-positive or non-finite limit/length), UNVERIFIED.
+    reg_off(vm, "Object.ClampLength(vector,float)", |c| {
+        let [x, y, z] = vec3(c, 0)?;
+        let max_len = float(c, 1)?;
+        if !max_len.is_finite() || max_len <= 0.0 {
+            return make_vector(c.vm, [0.0, 0.0, 0.0]);
+        }
+        let len = sqrt_f64(x * x + y * y + z * z);
+        if !len.is_finite() {
+            return make_vector(c.vm, [0.0, 0.0, 0.0]);
+        }
+        if len > max_len && len > 0.0 {
+            let s = max_len / len;
+            make_vector(c.vm, [x * s, y * s, z * s])
+        } else {
+            make_vector(c.vm, [x, y, z])
+        }
+    })?;
+    // Constant-speed vector interpolation toward Target, UNVERIFIED in game.
+    reg_off(vm, "Object.VInterpConstantTo(vector,vector,float,float)", |c| {
+        let (cur, tgt) = (vec3(c, 0)?, vec3(c, 1)?);
+        let (delta, speed) = (float(c, 2)?, float(c, 3)?);
+        let d = [tgt[0] - cur[0], tgt[1] - cur[1], tgt[2] - cur[2]];
+        let dist_sq = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        if !dist_sq.is_finite() || !delta.is_finite() || !speed.is_finite() {
+            return make_vector(c.vm, cur);
+        }
+        if dist_sq < 1e-8 {
+            return make_vector(c.vm, tgt);
+        }
+        let step = delta * speed;
+        if step <= 0.0 {
+            return make_vector(c.vm, cur);
+        }
+        let dist = sqrt_f64(dist_sq);
+        if dist <= step {
+            return make_vector(c.vm, tgt);
+        }
+        let ratio = step / dist;
+        make_vector(
+            c.vm,
+            [
+                cur[0] + d[0] * ratio,
+                cur[1] + d[1] * ratio,
+                cur[2] + d[2] * ratio,
+            ],
+        )
+    })?;
+    // Deterministic unit random vector from VM script FRand stream (bounded rejection sampling), UNVERIFIED in game.
+    reg_off(vm, "Object.VRand()", |c| {
+        for _ in 0..MAX_VRAND_ATTEMPTS {
+            let x = f64::from(c.vm.rng.script(ScriptStream::FRand).frand()) * 2.0 - 1.0;
+            let y = f64::from(c.vm.rng.script(ScriptStream::FRand).frand()) * 2.0 - 1.0;
+            let z = f64::from(c.vm.rng.script(ScriptStream::FRand).frand()) * 2.0 - 1.0;
+            let r2 = x * x + y * y + z * z;
+            if r2 > 1e-8 && r2 <= 1.0 {
+                let len = sqrt_f64(r2);
+                return make_vector(c.vm, [x / len, y / len, z / len]);
+            }
+        }
+        make_vector(c.vm, [1.0, 0.0, 0.0])
+    })?;
+    // AABB containment test: |Point - BoxOrigin| <= BoxExtent per axis, UNVERIFIED in game.
+    reg_off(vm, "Object.IsPointInBox(vector,vector,vector)", |c| {
+        let ([px, py, pz], [ox, oy, oz], [ex, ey, ez]) = (vec3(c, 0)?, vec3(c, 1)?, vec3(c, 2)?);
+        Ok(Value::Bool(
+            (px - ox).abs() <= ex && (py - oy).abs() <= ey && (pz - oz).abs() <= ez,
+        ))
+    })?;
+    // Distance from Point to infinite line (Origin + t * Line), writing optional out ClosestPoint, UNVERIFIED.
+    reg_off(vm, "Object.PointDistToLine(vector,vector,vector,vector)", |c| {
+        let (pt, line, origin) = (vec3(c, 0)?, vec3(c, 1)?, vec3(c, 2)?);
+        let rel = [pt[0] - origin[0], pt[1] - origin[1], pt[2] - origin[2]];
+        let dir_sq = line[0] * line[0] + line[1] * line[1] + line[2] * line[2];
+        let closest = if !dir_sq.is_finite() || dir_sq <= 1e-8 {
+            origin
+        } else {
+            let t = (rel[0] * line[0] + rel[1] * line[1] + rel[2] * line[2]) / dir_sq;
+            if !t.is_finite() {
+                origin
+            } else {
+                [
+                    origin[0] + line[0] * t,
+                    origin[1] + line[1] * t,
+                    origin[2] + line[2] * t,
+                ]
+            }
+        };
+        if c.has(3) {
+            let v = make_vector(c.vm, closest)?;
+            c.set_out(3, v)?;
+        }
+        let d = [
+            pt[0] - closest[0],
+            pt[1] - closest[1],
+            pt[2] - closest[2],
+        ];
+        Ok(fl(sqrt_f64(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])))
+    })?;
+    // Distance from Point to segment [StartPoint, EndPoint], writing optional out ClosestPoint, UNVERIFIED.
+    reg_off(vm, "Object.PointDistToSegment(vector,vector,vector,vector)", |c| {
+        let (pt, start, end) = (vec3(c, 0)?, vec3(c, 1)?, vec3(c, 2)?);
+        let seg = [end[0] - start[0], end[1] - start[1], end[2] - start[2]];
+        let seg_sq = seg[0] * seg[0] + seg[1] * seg[1] + seg[2] * seg[2];
+        let closest = if !seg_sq.is_finite() || seg_sq <= 1e-8 {
+            start
+        } else {
+            let rel = [pt[0] - start[0], pt[1] - start[1], pt[2] - start[2]];
+            let raw_t = (rel[0] * seg[0] + rel[1] * seg[1] + rel[2] * seg[2]) / seg_sq;
+            if !raw_t.is_finite() {
+                start
+            } else {
+                let t = cclamp(raw_t, 0.0, 1.0);
+                [
+                    start[0] + seg[0] * t,
+                    start[1] + seg[1] * t,
+                    start[2] + seg[2] * t,
+                ]
+            }
+        };
+        if c.has(3) {
+            let v = make_vector(c.vm, closest)?;
+            c.set_out(3, v)?;
+        }
+        let d = [
+            pt[0] - closest[0],
+            pt[1] - closest[1],
+            pt[2] - closest[2],
+        ];
+        Ok(fl(sqrt_f64(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])))
+    })?;
+    // Rotates SourceVector by SourceRotation (inverse when optional bInverse is true), UNVERIFIED in game.
+    reg_off(vm, "Object.TransformVectorByRotation(rotator,vector,bool)", |c| {
+        let (p, y, r) = (comp(c, 0, "Pitch")?, comp(c, 0, "Yaw")?, comp(c, 0, "Roll")?);
+        let v = vec3(c, 1)?;
+        let inverse = c.has(2) && truth(c, 2)?;
+        make_vector(c.vm, rotate_vector(v, p, y, r, inverse))
+    })
+}
+
+fn off_rotator_math(vm: &mut Vm) -> Result<(), VmError> {
+    // True when angle A is clockwise from B in 16-bit UE3 rotator units, UNVERIFIED in game.
+    reg_off(vm, "Object.ClockwiseFrom(int,int)", |c| {
+        let (a, b) = (int(c, 0)?, int(c, 1)?);
+        let diff = (a.wrapping_sub(b) as u32) & 0xFFFF;
+        Ok(Value::Bool(diff < 0x8000))
+    })?;
+    // Shortest-arc rotator interpolation (proportional or constant speed), UNVERIFIED in game.
+    reg_off(vm, "Object.RInterpTo(rotator,rotator,float,float,bool)", |c| {
+        let (cur, tgt) = (rot3(c, 0)?, rot3(c, 1)?);
+        let (delta, speed) = (float(c, 2)?, float(c, 3)?);
+        let constant = c.has(4) && truth(c, 4)?;
+        if !delta.is_finite() || !speed.is_finite() || delta <= 0.0 {
+            return make_rotator(c.vm, [i64::from(cur[0]), i64::from(cur[1]), i64::from(cur[2])]);
+        }
+        if speed <= 0.0 {
+            return make_rotator(
+                c.vm,
+                [
+                    normalize_axis(i64::from(tgt[0])),
+                    normalize_axis(i64::from(tgt[1])),
+                    normalize_axis(i64::from(tgt[2])),
+                ],
+            );
+        }
+        let mut out = [0i64; 3];
+        for i in 0..3 {
+            let diff = normalize_axis(i64::from(tgt[i]) - i64::from(cur[i]));
+            if diff == 0 {
+                out[i] = normalize_axis(i64::from(tgt[i]));
+            } else if constant {
+                let step = delta * speed;
+                let moved = trunc_i64_wrap_i32(cclamp(diff as f64, -step, step));
+                out[i] = normalize_axis(i64::from(cur[i]) + i64::from(moved));
+            } else {
+                let alpha = cclamp(delta * speed, 0.0, 1.0);
+                if alpha >= 1.0 {
+                    out[i] = normalize_axis(i64::from(tgt[i]));
+                } else {
+                    let moved = trunc_i64_wrap_i32((diff as f64) * alpha);
+                    out[i] = normalize_axis(i64::from(cur[i]) + i64::from(moved));
+                }
+            }
+        }
+        make_rotator(c.vm, out)
+    })?;
+    // Linear rotator interpolation (optional shortest-arc path), UNVERIFIED in game.
+    reg_off(vm, "Object.RLerp(rotator,rotator,float,bool)", |c| {
+        let (a, b) = (rot3(c, 0)?, rot3(c, 1)?);
+        let alpha = float(c, 2)?;
+        let shortest = c.has(3) && truth(c, 3)?;
+        if !alpha.is_finite() {
+            return make_rotator(c.vm, [i64::from(a[0]), i64::from(a[1]), i64::from(a[2])]);
+        }
+        let mut out = [0i64; 3];
+        for i in 0..3 {
+            let raw_diff = i64::from(b[i]) - i64::from(a[i]);
+            let diff = if shortest { normalize_axis(raw_diff) } else { raw_diff };
+            let moved = trunc_i64_wrap_i32((diff as f64) * alpha);
+            out[i] = i64::from(a[i]) + i64::from(moved);
+        }
+        make_rotator(c.vm, out)
+    })?;
+    // Random rotator drawn deterministically from VM script Rand stream, UNVERIFIED in game.
+    reg_off(vm, "Object.RotRand(bool)", |c| {
+        let include_roll = c.has(0) && truth(c, 0)?;
+        let pitch = i64::from(c.vm.rng.script(ScriptStream::Rand).rand_limit(65536));
+        let yaw = i64::from(c.vm.rng.script(ScriptStream::Rand).rand_limit(65536));
+        let roll = if include_roll {
+            i64::from(c.vm.rng.script(ScriptStream::Rand).rand_limit(65536))
+        } else {
+            0
+        };
+        make_rotator(c.vm, [pitch, yaw, roll])
+    })?;
+    // Orthonormal basis (X, Y, Z) -> Rotator (inverse of GetAxes), UNVERIFIED in game.
+    reg_off(vm, "Object.OrthoRotation(vector,vector,vector)", |c| {
+        let (x, y, _z) = (vec3(c, 0)?, vec3(c, 1)?, vec3(c, 2)?);
+        make_rotator(c.vm, ortho_rotation(x, y))
+    })?;
+    // Shortest signed radian delta A2 - A1 in [-PI, PI] (O(1) rem_euclid, zero loop hang on Inf/huge values),
+    // UNVERIFIED in game.
+    reg_off(vm, "Object.FindDeltaAngle(float,float)", |c| {
+        let (a1, a2) = (float(c, 0)?, float(c, 1)?);
+        let d = a2 - a1;
+        if !d.is_finite() {
+            return Ok(fl(0.0));
+        }
+        let pi = std::f64::consts::PI;
+        let two_pi = 2.0 * pi;
+        let mut wrapped = (d + pi).rem_euclid(two_pi) - pi;
+        if wrapped == -pi && d > 0.0 {
+            wrapped = pi;
+        }
+        Ok(fl(wrapped))
+    })?;
+    // Clamps a rotator axis to within +/- MaxDelta of Base, UNVERIFIED in game.
+    reg_off(vm, "Object.ClampRotAxisFromBase(int,int,int)", |c| {
+        let (cur, center, max_delta) = (int(c, 0)?, int(c, 1)?, int(c, 2)?);
+        Ok(Value::Int(clamp_rot_axis_from_base(cur, center, max_delta)))
+    })?;
+    // Clamps a rotator axis within the angular range [Min, Max], UNVERIFIED in game.
+    reg_off(vm, "Object.ClampRotAxisFromRange(int,int,int)", |c| {
+        let (cur, min_a, max_a) = (int(c, 0)?, int(c, 1)?, int(c, 2)?);
+        let max_delta = (((max_a.wrapping_sub(min_a) as u32) & 0xFFFF) / 2) as i32;
+        let center = min_a.wrapping_add(max_delta);
+        Ok(Value::Int(clamp_rot_axis_from_base(cur, center, max_delta)))
+    })
+}
+
+fn off_float_and_range_math(vm: &mut Vm) -> Result<(), VmError> {
+    // Smooth exponential ease-in/out/in-out interpolations, guarded against non-finite inputs, UNVERIFIED in game.
+    reg_off(vm, "Object.FInterpEaseIn(float,float,float,float)", |c| {
+        let (a, b, alpha, exp) = (float(c, 0)?, float(c, 1)?, float(c, 2)?, float(c, 3)?);
+        if !(a.is_finite() && b.is_finite() && alpha.is_finite() && exp.is_finite()) {
+            return Ok(fl(0.0));
+        }
+        let t = pow_f64(cclamp(alpha, 0.0, 1.0), exp);
+        if !t.is_finite() {
+            return Ok(fl(a));
+        }
+        Ok(fl(a + t * (b - a)))
+    })?;
+    reg_off(vm, "Object.FInterpEaseOut(float,float,float,float)", |c| {
+        let (a, b, alpha, exp) = (float(c, 0)?, float(c, 1)?, float(c, 2)?, float(c, 3)?);
+        if !(a.is_finite() && b.is_finite() && alpha.is_finite() && exp.is_finite()) {
+            return Ok(fl(0.0));
+        }
+        let t = 1.0 - pow_f64(1.0 - cclamp(alpha, 0.0, 1.0), exp);
+        if !t.is_finite() {
+            return Ok(fl(b));
+        }
+        Ok(fl(a + t * (b - a)))
+    })?;
+    reg_off(vm, "Object.FInterpEaseInOut(float,float,float,float)", |c| {
+        let (a, b, alpha, exp) = (float(c, 0)?, float(c, 1)?, float(c, 2)?, float(c, 3)?);
+        if !(a.is_finite() && b.is_finite() && alpha.is_finite() && exp.is_finite()) {
+            return Ok(fl(0.0));
+        }
+        let clamped = cclamp(alpha, 0.0, 1.0);
+        let t = if clamped < 0.5 {
+            0.5 * pow_f64(2.0 * clamped, exp)
+        } else {
+            1.0 - 0.5 * pow_f64(2.0 * (1.0 - clamped), exp)
+        };
+        if !t.is_finite() {
+            return Ok(fl(a));
+        }
+        Ok(fl(a + t * (b - a)))
+    })?;
+    // Normalized position of Value in [InMin, InMax] (0.0 when InMax == InMin), UNVERIFIED in game.
+    reg_off(vm, "Object.FPctByRange(float,float,float)", |c| {
+        let (value, min_v, max_v) = (float(c, 0)?, float(c, 1)?, float(c, 2)?);
+        let span = max_v - min_v;
+        if !span.is_finite() || span == 0.0 {
+            return Ok(fl(0.0));
+        }
+        let pct = (value - min_v) / span;
+        Ok(fl(if pct.is_finite() { pct } else { 0.0 }))
+    })?;
+    // Vector2D range helpers (X = min, Y = max), UNVERIFIED in game.
+    reg_off(vm, "Object.GetRangePctByValue(vector2d,float)", |c| {
+        let (min_v, max_v) = (comp(c, 0, "X")?, comp(c, 0, "Y")?);
+        let value = float(c, 1)?;
+        let span = max_v - min_v;
+        if !span.is_finite() || span == 0.0 {
+            return Ok(fl(0.0));
+        }
+        let pct = (value - min_v) / span;
+        Ok(fl(if pct.is_finite() { pct } else { 0.0 }))
+    })?;
+    reg_off(vm, "Object.GetRangeValueByPct(vector2d,float)", |c| {
+        let (min_v, max_v) = (comp(c, 0, "X")?, comp(c, 0, "Y")?);
+        let pct = float(c, 1)?;
+        let out = min_v + pct * (max_v - min_v);
+        Ok(fl(if out.is_finite() { out } else { 0.0 }))
+    })
+}
+
+fn off_string_array_object(vm: &mut Vm) -> Result<(), VmError> {
+    // Splits Text on the first occurrence of SplitStr, returning the remainder (empty if not found), UNVERIFIED.
+    reg_off(vm, "Object.Split(string,string,bool)", |c| {
+        let source = text(c, 0)?;
+        let split_str = text(c, 1)?;
+        let omit = c.has(2) && truth(c, 2)?;
+        if split_str.is_empty() {
+            return Ok(Value::string(""));
+        }
+        match source.find(&split_str) {
+            Some(at) => {
+                let start = if omit { at + split_str.len() } else { at };
+                Ok(Value::string(&source[start..]))
+            }
+            None => Ok(Value::string("")),
+        }
+    })?;
+    // Joins an array of strings into out arg 1 using optional delim (default ",") and bIgnoreBlanks (default true),
+    // bounded at MAX_JOIN_BYTES, UNVERIFIED in game.
+    reg_off(vm, "Object.JoinArray(array,string,string,bool)", |c| {
+        let items: Vec<String> = match c.arg(0)? {
+            Value::Array(arr) => arr
+                .iter()
+                .map(|elem| match elem {
+                    Value::Str(s) => s.to_string(),
+                    Value::Name(n) => name_text(c.vm, *n),
+                    Value::None => String::new(),
+                    other => crate::interp::describe_for_string(c.vm, other),
+                })
+                .collect(),
+            Value::None => Vec::new(),
+            _ => return Err(bad(c, 0, "expected an array")),
+        };
+        let delim = if c.has(2) {
+            text(c, 2)?
+        } else {
+            ",".to_string()
+        };
+        let ignore_blanks = if c.has(3) { truth(c, 3)? } else { true };
+        let mut out = String::new();
+        let mut first = true;
+        for piece in items {
+            if ignore_blanks && piece.is_empty() {
+                continue;
+            }
+            let sep_len = if first { 0 } else { delim.len() };
+            let next_len = out.len().saturating_add(sep_len).saturating_add(piece.len());
+            if next_len > MAX_JOIN_BYTES {
+                return Err(VmError::Script {
+                    function: "Object.JoinArray".into(),
+                    message: format!("joined string exceeds {MAX_JOIN_BYTES} byte bound"),
+                });
+            }
+            if !first {
+                out.push_str(&delim);
+            }
+            out.push_str(&piece);
+            first = false;
+        }
+        c.set_out(1, Value::string(&out))?;
+        Ok(Value::None)
+    })?;
+    // Formats a 32-bit int as 8 uppercase hex digits, UNVERIFIED in game.
+    reg_off(vm, "Object.ToHex(int)", |c| {
+        Ok(Value::string(&format!("{:08X}", int(c, 0)? as u32)))
+    })?;
+    // Returns true if receiver is None, freed, destroyed, or flagged bPendingDelete / bDeleteMe, UNVERIFIED in game.
+    reg_off(vm, "Object.IsPendingKill()", |c| {
+        let Some(this) = c.this else {
+            return Ok(Value::Bool(true));
+        };
+        let Ok(entry) = c.vm.space.heap.get(this) else {
+            return Ok(Value::Bool(true));
+        };
+        if entry.destroyed {
+            return Ok(Value::Bool(true));
+        }
+        let class = entry.class;
+        for flag in ["bPendingDelete", "bDeleteMe"] {
+            if let Some(prop) = c.vm.space.prop(class, flag)
+                && matches!(
+                    c.vm.space.read(this, ow_object::ids::PropAddr::scalar(prop)),
+                    Ok(Value::Bool(true))
+                )
+            {
+                return Ok(Value::Bool(true));
+            }
+        }
+        Ok(Value::Bool(false))
+    })?;
+    // Returns the outermost package name of receiver (or 'None' when unpackaged), cycle-bounded, UNVERIFIED in game.
+    reg_off(vm, "Object.GetPackageName()", |c| {
+        let Some(this) = c.this else {
+            return Ok(Value::Name(NameId::NONE));
+        };
+        if let Ok(path) = crate::path_name::path_name(c.vm, this) {
+            if let Some(pkg) = path.split(['.', ':']).next().filter(|s| !s.is_empty()) {
+                let id = c.vm.space.names.intern(pkg);
+                return Ok(Value::Name(id));
+            }
+            return Ok(Value::Name(NameId::NONE));
+        }
+        let mut cursor = this;
+        for _ in 0..MAX_PACKAGE_HOPS {
+            let Ok(entry) = c.vm.space.heap.get(cursor) else {
+                return Ok(Value::Name(NameId::NONE));
+            };
+            match entry.outer {
+                Some(outer) => cursor = outer,
+                None => {
+                    let is_pkg = c
+                        .vm
+                        .space
+                        .classes
+                        .get_layout(entry.class)
+                        .is_some_and(|l| l.path().as_str().eq_ignore_ascii_case("Core.Package"));
+                    return Ok(Value::Name(if is_pkg { entry.name } else { NameId::NONE }));
+                }
+            }
+        }
+        Ok(Value::Name(NameId::NONE))
+    })
+}
+
+fn off_quat_math(vm: &mut Vm) -> Result<(), VmError> {
+    // Hamilton product A * B, UNVERIFIED in game.
+    reg_off(vm, "Object.QuatProduct(quat,quat)", |c| {
+        let ([ax, ay, az, aw], [bx, by, bz, bw]) = (quat4(c, 0)?, quat4(c, 1)?);
+        make_quat(
+            c.vm,
+            [
+                aw * bx + ax * bw + ay * bz - az * by,
+                aw * by - ax * bz + ay * bw + az * bx,
+                aw * bz + ax * by - ay * bx + az * bw,
+                aw * bw - ax * bx - ay * by - az * bz,
+            ],
+        )
+    })?;
+    // 4D dot product of two quaternions, UNVERIFIED in game.
+    reg_off(vm, "Object.QuatDot(quat,quat)", |c| {
+        let ([ax, ay, az, aw], [bx, by, bz, bw]) = (quat4(c, 0)?, quat4(c, 1)?);
+        Ok(fl(ax * bx + ay * by + az * bz + aw * bw))
+    })?;
+    // Conjugate / unit-quaternion inverse (-X, -Y, -Z, W), UNVERIFIED in game.
+    reg_off(vm, "Object.QuatInvert(quat)", |c| {
+        let [x, y, z, w] = quat4(c, 0)?;
+        make_quat(c.vm, [-x, -y, -z, w])
+    })?;
+    // Rotates vector B by quaternion A, UNVERIFIED in game.
+    reg_off(vm, "Object.QuatRotateVector(quat,vector)", |c| {
+        let (q, v) = (quat4(c, 0)?, vec3(c, 1)?);
+        make_vector(c.vm, quat_rotate_vector(q, v))
+    })?;
+    // Spherical linear interpolation between quaternions A and B (optional shortest path), UNVERIFIED in game.
+    reg_off(vm, "Object.QuatSlerp(quat,quat,float,bool)", |c| {
+        let (a, mut b) = (quat4(c, 0)?, quat4(c, 1)?);
+        let s = float(c, 2)?;
+        let shortest = c.has(3) && truth(c, 3)?;
+        if !s.is_finite() || !a.iter().chain(b.iter()).all(|x| x.is_finite()) {
+            return make_quat(c.vm, normalize_quat(a));
+        }
+        let a = normalize_quat(a);
+        b = normalize_quat(b);
+        let mut dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+        if shortest && dot < 0.0 {
+            b = [-b[0], -b[1], -b[2], -b[3]];
+            dot = -dot;
+        }
+        dot = cclamp(dot, -1.0, 1.0);
+        let out = if dot > 0.9995 {
+            normalize_quat([
+                a[0] + s * (b[0] - a[0]),
+                a[1] + s * (b[1] - a[1]),
+                a[2] + s * (b[2] - a[2]),
+                a[3] + s * (b[3] - a[3]),
+            ])
+        } else {
+            let theta = acos_f64(dot);
+            let sin_theta = sin_f64(theta);
+            if !sin_theta.is_finite() || sin_theta.abs() <= 1e-12 {
+                a
+            } else {
+                let w0 = sin_f64((1.0 - s) * theta) / sin_theta;
+                let w1 = sin_f64(s * theta) / sin_theta;
+                normalize_quat([
+                    w0 * a[0] + w1 * b[0],
+                    w0 * a[1] + w1 * b[1],
+                    w0 * a[2] + w1 * b[2],
+                    w0 * a[3] + w1 * b[3],
+                ])
+            }
+        };
+        make_quat(c.vm, out)
+    })?;
+    // Quaternion from axis and angle in radians (identity on zero/non-finite axis or angle), UNVERIFIED in game.
+    reg_off(vm, "Object.QuatFromAxisAndAngle(vector,float)", |c| {
+        let [ax, ay, az] = vec3(c, 0)?;
+        let angle = float(c, 1)?;
+        let len = sqrt_f64(ax * ax + ay * ay + az * az);
+        if !angle.is_finite() || !len.is_finite() || len <= 1e-8 {
+            return make_quat(c.vm, [0.0, 0.0, 0.0, 1.0]);
+        }
+        let half = 0.5 * angle;
+        let s = sin_f64(half) / len;
+        let cw = cos_f64(half);
+        make_quat(c.vm, [ax * s, ay * s, az * s, cw])
+    })?;
+    // Quaternion -> Rotator (exact inverse of QuatFromRotator), UNVERIFIED in game.
+    reg_off(vm, "Object.QuatToRotator(quat)", |c| {
+        let q = quat4(c, 0)?;
+        let x = quat_rotate_vector(q, [1.0, 0.0, 0.0]);
+        let y = quat_rotate_vector(q, [0.0, 1.0, 0.0]);
+        make_rotator(c.vm, ortho_rotation(x, y))
+    })?;
+    // Rotator -> unit Hamilton Quaternion, UNVERIFIED in game.
+    reg_off(vm, "Object.QuatFromRotator(rotator)", |c| {
+        let (p, y, r) = (comp(c, 0, "Pitch")?, comp(c, 0, "Yaw")?, comp(c, 0, "Roll")?);
+        make_quat(c.vm, quat_from_rotator(p, y, r))
     })
 }
 
