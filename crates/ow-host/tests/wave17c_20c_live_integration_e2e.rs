@@ -19,7 +19,7 @@ use ow_host::ai::{
 };
 use ow_host::anim::gpu::{sanitize_dissolve_params, sanitize_hit_flash_params};
 use ow_host::audio::DIALOGUE_PRIORITY_DUCK_GAIN;
-use ow_host::audio::cues::{MusicIntensityState, PlayAudioCue};
+use ow_host::audio::cues::{MusicIntensityState, PlayAudioBridge, PlayAudioCue};
 use ow_host::char_select_movie::QuickChangeTab;
 use ow_host::doors::{Door, DoorLockState, DoorsState};
 use ow_host::fast_travel_station::{
@@ -40,6 +40,7 @@ use ow_host::pause_movie::{
 };
 use ow_host::play::{ActionBridge, PlayDrawReport, PlayDrawer, PlayStats, PlayWorld};
 use ow_host::render::Drawer;
+use ow_host::sanctuary_slice::SanctuaryRangeCombatState;
 use ow_host::sim::{HostCommand, PlayInput, Simulation};
 use ow_host::skill_effects::{LiveMayaSkillModifiers, PhaselockOutcome};
 use ow_host::ui::RuffleMoviePlayer;
@@ -211,6 +212,7 @@ fn make_world_with_director(
         .with_action_bridge(bridge)
         .with_loadout(loadout)
         .with_inventory(inv)
+        .with_sanctuary_range(SanctuaryRangeCombatState::empty())
         .with_world_encounters(director);
     world.select_vault_hunter(VaultHunterClass::Siren);
     world
@@ -257,7 +259,8 @@ fn w17c_1_gpu_skinned_dissolve_hitflash_and_loot_beam_spectacle() {
         leg_weapon.clone(),
         4,
     );
-    let mut drawer = make_drawer(bridge, "SynthShelf_P");
+    let mut drawer = make_drawer(bridge, "SynthShelf_P")
+        .with_audio(PlayAudioBridge::new_headless(None, 48_000, "SynthShelf_P"));
     // Prime target_registry with 1 live simulation tick.
     let _ = step_both(&mut world, &mut drawer, &[idle_cmd()]);
 
@@ -386,7 +389,8 @@ fn w17c_2_dual_boss_bars_maya_10_skill_buff_strip_and_xp_pulse() {
     mods.reaper_rank = 5;
     world.set_live_maya_skill_modifiers(mods);
 
-    let mut drawer = make_drawer(bridge, "SynthShelf_P");
+    let mut drawer = make_drawer(bridge, "SynthShelf_P")
+        .with_audio(PlayAudioBridge::new_headless(None, 48_000, "SynthShelf_P"));
     let _ = step_both(&mut world, &mut drawer, &[idle_cmd()]);
 
     assert!(world.apply_maya_direct_hit_to_world_enemy(
@@ -1189,7 +1193,7 @@ fn w17c_7_inspect_presets_rim_lights_profile_owpf_and_dynamic_music_ducking() {
         .expect("spawn Flynt");
 
     let mut world = make_world_with_director(
-        "SynthShelf_P",
+        "Sanctuary_P",
         bridge.clone(),
         director,
         synth_weapon(
@@ -1203,7 +1207,8 @@ fn w17c_7_inspect_presets_rim_lights_profile_owpf_and_dynamic_music_ducking() {
         ),
         7,
     );
-    let mut drawer = make_drawer(bridge, "SynthShelf_P");
+    let mut drawer = make_drawer(bridge, "Sanctuary_P")
+        .with_audio(PlayAudioBridge::new_headless(None, 48_000, "Sanctuary_P"));
 
     // 1. 3D Inspect Presets, 8-Tier Rim Lights & Thumb Badges/LRU (#1413)
     world.select_inspect_preset(InspectFocusPreset::BarrelAndMuzzle);
@@ -1287,6 +1292,84 @@ fn w17c_7_inspect_presets_rim_lights_profile_owpf_and_dynamic_music_ducking() {
         drawer.active_music_intensity_state(),
         MusicIntensityState::VictoryStinger,
         "defeating boss must trigger VictoryStinger music state"
+    );
+
+    // Advance past floating damage (~1.2 s) + VictoryStinger (~2.5 s) + combat cooldown (6.0 s)
+    // with no active enemies -> live PlayAudioBridge music machine must decay cleanly to Explore!
+    let mut last_snap = step_both(&mut world, &mut drawer, &[idle_cmd()]);
+    for _ in 0..500 {
+        last_snap = step_both(&mut world, &mut drawer, &[idle_cmd()]);
+    }
+    assert_eq!(
+        drawer.active_music_intensity_state(),
+        MusicIntensityState::Explore,
+        "VictoryStinger must decay cleanly back to Explore once boss/combat signals clear (track={:?}, bars={}, dmg={}, dir={}, target={:?}, sim_t={:?})",
+        last_snap.zone_music_track,
+        last_snap.enemy_health_bars.len(),
+        last_snap.floating_damage.len(),
+        last_snap.directional_damage.len(),
+        last_snap.hud.as_ref().and_then(|h| h.target_enemy_hud.as_ref()),
+        last_snap.sim_time,
+    );
+
+    // Also verify headless fallback (no PlayAudioBridge) persists DynamicMusicStateMachine across
+    // frames and decays BossFight -> VictoryStinger -> Explore cleanly (`#1420`).
+    let bridge_hl = ActionBridge::default();
+    let mut dir_hl = WorldEncounterDirector::new(Vec::new(), 17072).with_enemy_level(7);
+    let hl_boss = dir_hl
+        .spawn_scripted_enemy(
+            synth_spawn(
+                "flynt_headless",
+                "SynthShelf_P",
+                WorldEnemyKind::BossCaptainFlynt,
+                [420.0, 0.0, 90.0],
+                7,
+                250.0,
+                None,
+                Some("captain_flynt"),
+                Some("Captain Flynt"),
+            ),
+            None,
+        )
+        .expect("spawn headless Flynt");
+    let mut world_hl = make_world_with_director(
+        "SynthShelf_P",
+        bridge_hl.clone(),
+        dir_hl,
+        synth_weapon(
+            "Legendary Hornet",
+            "Dahl",
+            WeaponFamily::Pistol,
+            "Legendary",
+            7,
+            65.0,
+            DamageElement::Corrosive,
+        ),
+        7,
+    );
+    let mut drawer_hl = make_drawer(bridge_hl, "SynthShelf_P");
+    let _ = step_both(&mut world_hl, &mut drawer_hl, &[idle_cmd()]);
+    assert_eq!(
+        drawer_hl.active_music_intensity_state(),
+        MusicIntensityState::BossFight
+    );
+    assert!(world_hl.apply_maya_direct_hit_to_world_enemy(
+        hl_boss,
+        1000.0,
+        DamageElement::Corrosive,
+        true
+    ));
+    let _ = step_both(&mut world_hl, &mut drawer_hl, &[idle_cmd()]);
+    assert_eq!(
+        drawer_hl.active_music_intensity_state(),
+        MusicIntensityState::VictoryStinger
+    );
+    for _ in 0..180 {
+        let _ = step_both(&mut world_hl, &mut drawer_hl, &[idle_cmd()]);
+    }
+    assert_eq!(
+        drawer_hl.active_music_intensity_state(),
+        MusicIntensityState::Explore
     );
 
     world.set_active_dialog_subtitle("Angel", "Incoming transmission from Sanctuary.", 4.0);

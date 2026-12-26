@@ -1288,9 +1288,12 @@ impl Drawer for PlayDrawer {
                     self.played_eye_rip_cinematic_events.insert(key);
                 }
             }
-            // Wave 20 (#1420): update dynamic music state machine with live boss/combat signals
-            // and track `-4.5 dB` ECHO/dialogue priority ducking gain (`UNVERIFIED`).
-            if w17_music_sig.boss_active
+            // Wave 20 (#1420): always advance dynamic music state machine when any signal is
+            // active OR while decaying out of Combat / BossFight / VictoryStinger / AmbientTension
+            // so post-combat cooldown & victory stinger timers always decay cleanly back to
+            // `Explore` (`UNVERIFIED`).
+            if audio.music_intensity_state() != crate::audio::cues::MusicIntensityState::Explore
+                || w17_music_sig.boss_active
                 || w17_music_sig.boss_defeated
                 || w17_music_sig.combat_active
                 || w17_music_sig.tension_active
@@ -1312,24 +1315,22 @@ impl Drawer for PlayDrawer {
                 entry.last_dialogue_duck_gain = entry.dialogue_duck.step(dialogue_active, audio_dt);
             });
         } else {
-            // Headless / no-audio-device fallback: still step Wave 20 DialogueDuckEnvelope &
-            // dynamic music state cleanly for deterministic HUD / E2E observation (`#1420`).
+            // Headless / no-audio-device fallback: step persistent `DynamicMusicStateMachine` &
+            // `DialogueDuckEnvelope` across frames so Combat/BossFight/VictoryStinger cooldowns
+            // decay cleanly back to `Explore` (`#1420`).
+            let step_dt = if audio_dt.is_finite() && audio_dt > 0.0 {
+                audio_dt
+            } else {
+                1.0 / 60.0
+            };
             self.with_wave17_drawer_mut(|entry| {
-                let mut machine = crate::audio::cues::DynamicMusicStateMachine::new();
-                if entry.music_signals.boss_defeated {
-                    let _ = machine.update(
-                        crate::audio::cues::MusicIntensitySignals {
-                            boss_active: true,
-                            ..Default::default()
-                        },
-                        0.05,
-                    );
-                }
-                let _ = machine.update(entry.music_signals, audio_dt.max(1.0 / 60.0));
-                entry.last_music_state = machine.state();
+                let _ = entry
+                    .headless_music_machine
+                    .update(entry.music_signals, step_dt);
+                entry.last_music_state = entry.headless_music_machine.state();
                 entry.last_dialogue_duck_gain = entry
                     .dialogue_duck
-                    .step(entry.dialogue_duck_hint, audio_dt.max(1.0 / 60.0));
+                    .step(entry.dialogue_duck_hint, step_dt);
             });
         }
         if spatial_dispatched_count > 0 {
