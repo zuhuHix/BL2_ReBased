@@ -1006,9 +1006,13 @@ impl JsonReader<'_> {
                 {
                     return Ok(Json::Int(n));
                 }
-                t.parse::<f64>()
-                    .map(Json::Float)
-                    .map_err(|_| format!("bad number {t} at byte {start}"))
+                let value = t
+                    .parse::<f64>()
+                    .map_err(|_| format!("bad number {t} at byte {start}"))?;
+                if !value.is_finite() {
+                    return Err(format!("non-finite number {t} at byte {start}"));
+                }
+                Ok(Json::Float(value))
             }
         }
     }
@@ -1212,5 +1216,48 @@ mod tests {
             lines[3]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn json_parser_rejects_overflowing_floats() {
+        for bad_json in [
+            r#"{"x": 1e9999}"#,
+            r#"{"x": -1e9999}"#,
+            r#"[1e309]"#,
+        ] {
+            let err = parse_json(bad_json).err().unwrap_or_default();
+            assert!(
+                err.contains("non-finite") || err.contains("bad number"),
+                "expected error for {bad_json}, got: {err}"
+            );
+        }
+        assert!(parse_json(r#"{"x": 1.5e10}"#).is_ok());
+        assert!(parse_json(r#"{"x": -0.0}"#).is_ok());
+    }
+
+    #[test]
+    fn invalid_numeric_cli_args_fail_with_code_1() {
+        let card = command("--item-card");
+        let stats = command("--item-stats");
+        for (cmd, flag) in [(card, "--item-card"), (stats, "--item-stats")] {
+            for line in [
+                vec![flag, "X.Y", "--cooked", ".", "--stage", "abc", "--seed", "1"],
+                vec![flag, "X.Y", "--cooked", ".", "--stage", "99999999999", "--seed", "1"],
+                vec![flag, "X.Y", "--cooked", ".", "--stage", "1", "--seed", "-1"],
+                vec![flag, "X.Y", "--cooked", ".", "--stage", "1", "--seed", "4294967296"],
+                vec![flag, "X.Y", "--cooked", ".", "--stage", "1", "--seed", "1", "--count", "0"],
+                vec![flag, "--weapons", "out.jsonl", "--cooked", ".", "--seeds", "0"],
+                vec![flag, "--data", "d.json", "--cooked", ".", "--level", "nope"],
+                vec![flag, "--data", "d.json", "--cooked", ".", "--level"],
+                vec![flag, "--cooked"],
+                vec![flag, "--bogus"],
+            ] {
+                assert_eq!(
+                    run(cmd, &args(&line), ParityMode::Off),
+                    ExitCode::from(1),
+                    "{line:?}"
+                );
+            }
+        }
     }
 }
