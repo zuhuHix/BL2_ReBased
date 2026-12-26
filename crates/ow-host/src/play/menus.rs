@@ -11,12 +11,19 @@ use ow_save::model::{
     SaveWeaponDetail, SaveWeaponRecord, SavedChallengeProgress,
 };
 
+use crate::char_select_movie::{
+    CharacterSelectEntry, CharacterSelectState, CustomizationOption, QuickChangeApplyResult,
+    QuickChangeSession, SkillRespecOutcome,
+};
 use crate::challenges_movie::{ChallengeTracker, TrackedChallenge};
 use crate::inventory::{BackpackItem, BankVault, ItemMark, SecretStash};
 use crate::loadout::GestaltParts;
 use crate::play::ui_layer::{
     BackgroundMenuExtractConfig, BackgroundMenuKind, BackgroundMenuPollReport,
+    QuickChangeMenuAction, QuickChangeMenuOutcome, QuickChangeMenuView, QuickChangeOptionView,
+    QuickChangeRespecDenyReason, resolve_quick_change_station_name,
 };
+use crate::skills_movie::compute_respec_refund;
 use crate::vendor_movie::BlackMarketSduRow;
 use crate::weapon_firing_data::SplashSpec;
 
@@ -2083,6 +2090,7 @@ impl PlayWorld {
         if self.vendors.is_open() {
             let _ = self.vendors.close();
         }
+        let _ = self.force_close_quick_change_for_transition_or_death();
         self.pause_menu.open = false;
 
         let mut sanctuary_missions = Vec::new();
@@ -2222,6 +2230,7 @@ impl PlayWorld {
                 if self.inventory.is_open() {
                     let _ = self.inventory.close();
                 }
+                let _ = self.force_close_quick_change_for_transition_or_death();
                 // Trigger cobalt-blue New-U hyperspace wormhole tunnel -> either cross-map handoff
                 // via `FastTravelWarpState` (WG1) or 3rd-person `ReMaterializing` arrival at this
                 // map's Fast Travel station with zero death fee (UNVERIFIED).
@@ -2626,6 +2635,7 @@ impl PlayWorld {
                 }
             }
             PauseMenuAction::ReturnToSanctuary => {
+                let _ = self.force_close_quick_change_for_transition_or_death();
                 self.mover.params = self.standing_params;
                 self.mover.location = self.spawn_location;
                 self.mover.velocity = ZERO;
@@ -2643,6 +2653,7 @@ impl PlayWorld {
                 self.set_status_toast("Returned to Sanctuary Spawn");
             }
             PauseMenuAction::QuitToDesktop => {
+                let _ = self.force_close_quick_change_for_transition_or_death();
                 self.pause_menu.open = false;
                 self.pause_menu.status_note = None;
                 if !is_front_end_menu_map(&self.map_label) {
@@ -3146,7 +3157,13 @@ impl PlayWorld {
     /// cross-character `profile.owpf` store (`UNVERIFIED` host stand-in).
     pub fn apply_and_persist_quick_change(
         &mut self,
-    ) -> Option<crate::char_select_movie::QuickChangeApplyResult> {
+    ) -> Option<QuickChangeApplyResult> {
+        if self.is_live_quick_change_modal_open() {
+            return match self.execute_quick_change_action(QuickChangeMenuAction::Apply) {
+                QuickChangeMenuOutcome::Applied(res) => Some(res),
+                _ => None,
+            };
+        }
         let result = self.quick_change_apply()?;
         let default_name = self.front_end_menu.selected_class.display_name();
         let custom_name = (!result.player_name.trim().is_empty()
@@ -3166,6 +3183,883 @@ impl PlayWorld {
         }
         self.attach_player_profile(profile);
         Some(result)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Wave 32: Live Quick-Change Station Menu & Level-Scaled Respec Controller (`UNVERIFIED`)
+    //
+    // AI-assisted (Antigravity / Gemini Helium).
+    //
+    // Keyed by `Rc::as_ptr(&self.mission_turn_in) as usize` with `Weak` owner pruning so
+    // `PlayWorld` stays move-safe and requires zero field changes to `play/mod.rs`.
+    // -----------------------------------------------------------------------------------------
+
+    #[inline]
+    fn quick_change_ui_key(&self) -> usize {
+        Rc::as_ptr(&self.mission_turn_in) as usize
+    }
+
+    fn is_live_quick_change_modal_open(&self) -> bool {
+        let key = self.quick_change_ui_key();
+        QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+            let guard = map.borrow();
+            guard
+                .get(&key)
+                .is_some_and(|e| e.is_live_for(&self.mission_turn_in) && e.session.is_some())
+        })
+    }
+
+    fn build_quick_change_character_entry(
+        class: VaultHunterClass,
+        applied_head: &str,
+        applied_skin: &str,
+    ) -> (CharacterSelectEntry, usize, usize) {
+        let state = CharacterSelectState::synthetic_default();
+        let mut entry = state
+            .characters
+            .iter()
+            .find(|e| e.class == class)
+            .cloned()
+            .unwrap_or_else(|| CharacterSelectEntry {
+                class,
+                character_name: class.display_name().to_string(),
+                class_name: class.display_name().to_string(),
+                action_skill_description: "Action Skill".to_string(),
+                combat_style_description: "Vault Hunter".to_string(),
+                portrait_swf_url: class.player_list_class_icon_url().to_string(),
+                heads: vec![CustomizationOption {
+                    display_name: "Default Head".to_string(),
+                    package_path: None,
+                    is_default: true,
+                }],
+                skins: vec![CustomizationOption {
+                    display_name: "Default Skin".to_string(),
+                    package_path: None,
+                    is_default: true,
+                }],
+            });
+        entry.character_name = class.display_name().to_string();
+
+        let match_or_append = |opts: &mut Vec<CustomizationOption>, saved: &str| -> usize {
+            let trimmed = saved.trim();
+            if trimmed.is_empty() {
+                return 0;
+            }
+            if let Some(pos) = opts.iter().position(|o| {
+                o.display_name.eq_ignore_ascii_case(trimmed)
+                    || o.package_path
+                        .as_deref()
+                        .and_then(|p| p.file_stem())
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|stem| stem.eq_ignore_ascii_case(trimmed))
+            }) {
+                return pos;
+            }
+            let idx = opts.len();
+            opts.push(CustomizationOption {
+                display_name: trimmed.to_string(),
+                package_path: None,
+                is_default: false,
+            });
+            idx
+        };
+
+        let head_idx = match_or_append(&mut entry.heads, applied_head);
+        let skin_idx = match_or_append(&mut entry.skins, applied_skin);
+        (entry, head_idx, skin_idx)
+    }
+
+    fn sync_quick_change_modal_bridge_on_close(&self) {
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            let other_modal_open = self.pause_menu.open
+                || self.fast_travel_menu.open
+                || self.vendors.is_open()
+                || self.inventory.is_open()
+                || self.front_end_menu.open;
+            if !other_modal_open {
+                bridge.set_modal_open(false);
+            }
+        }
+    }
+
+    fn request_quick_change_grab_restore_if_playable(&self) {
+        self.sync_quick_change_modal_bridge_on_close();
+        if self.host_down.phase() == DownPhase::Alive
+            && !self.is_in_respawn_cinematic()
+            && !self.pause_menu.open
+            && !self.fast_travel_menu.open
+            && !self.vendors.is_open()
+            && !self.inventory.is_open()
+            && !self.front_end_menu.open
+            && let Some(bridge) = self.action_bridge.as_ref()
+        {
+            bridge.request_grab_restore();
+        }
+    }
+
+    /// Number of live per-world Wave 32 Quick-Change side-table entries after pruning dead `Weak`
+    /// owners (`UNVERIFIED` diagnostic helper).
+    pub fn live_quick_change_ui_state_entries() -> usize {
+        QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, entry| entry.owner.strong_count() > 0);
+            guard.len()
+        })
+    }
+
+    /// Opens the live Quick-Change Station modal for `station_name` (Liar's Berg, Sanctuary, etc.).
+    ///
+    /// Returns `false` if the player is currently downed/dead/respawning or inside the front-end
+    /// title shell. Otherwise closes mutually exclusive menus (`Inventory`, `Vendor`, `FastTravel`,
+    /// `Pause`), seeds Head/Skin/Name from active customization state, filters cosmetics against
+    /// `profile.owpf`, emits `PlayAudioCue::QuickChangeChime`, and shows a status toast
+    /// (`UNVERIFIED` host stand-in).
+    pub fn open_quick_change_menu(&mut self, station_name: &str) -> bool {
+        if self.host_down.phase() != DownPhase::Alive
+            || self.is_in_respawn_cinematic()
+            || self.front_end_menu.open
+        {
+            return false;
+        }
+
+        if self.inventory.is_open() {
+            let _ = self.inventory.close();
+        }
+        if self.vendors.is_open() {
+            let _ = self.vendors.close();
+        }
+        self.fast_travel_menu.open = false;
+        self.fast_travel_menu.status_note = None;
+        self.pause_menu.open = false;
+        self.pause_menu.status_note = None;
+        // Ensure any parallel wave17 session stays cleanly superseded.
+        let _ = self.quick_change_cancel();
+
+        let resolved_station = resolve_quick_change_station_name(&self.map_label, Some(station_name));
+        let class = self.front_end_menu.selected_class;
+        let applied = self.applied_quick_change_customization();
+        let (entry, head_idx, skin_idx) =
+            Self::build_quick_change_character_entry(class, &applied.head_id, &applied.skin_id);
+        let initial_name = applied
+            .custom_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| class.display_name());
+        let spent_points: u32 = self
+            .saved_skill_allocations
+            .iter()
+            .map(|a| u32::from(a.grade))
+            .sum();
+
+        let mut session = QuickChangeSession::from_entry(
+            resolved_station.clone(),
+            entry,
+            initial_name,
+            head_idx,
+            skin_idx,
+            self.player_money,
+            spent_points,
+            self.saved_skill_points_unspent,
+        );
+
+        let profile = self.player_profile_snapshot();
+        if !profile.unlocked_cosmetics.is_empty() {
+            let mut unlocked: std::collections::BTreeSet<String> =
+                profile.unlocked_cosmetics.iter().cloned().collect();
+            if !applied.head_id.trim().is_empty() {
+                unlocked.insert(applied.head_id.clone());
+            }
+            if !applied.skin_id.trim().is_empty() {
+                unlocked.insert(applied.skin_id.clone());
+            }
+            session.set_unlocked_cosmetics(Some(unlocked.clone()), Some(unlocked));
+        }
+
+        let key = self.quick_change_ui_key();
+        let handle = self.mission_turn_in.clone();
+        QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, e| e.owner.strong_count() > 0);
+            guard.insert(
+                key,
+                QuickChangeUiEntry {
+                    owner: Rc::downgrade(&handle),
+                    session: Some(session),
+                    respec_confirm_pending: false,
+                    status_note: Some(format!("QUICK-CHANGE: {resolved_station}")),
+                    status_is_error: false,
+                },
+            );
+        });
+
+        self.push_audio_cue(PlayAudioCue::QuickChangeChime);
+        self.set_status_toast(format!("QUICK-CHANGE: {resolved_station}"));
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            bridge.set_modal_open(true);
+        }
+        true
+    }
+
+    /// Opens the live Quick-Change Station modal using the canonical station label for the
+    /// current map (`SouthernShelf_P` -> Liar's Berg, `Sanctuary_P` -> Sanctuary, etc.).
+    pub fn open_quick_change_for_map(&mut self, station_hint: Option<&str>) -> bool {
+        let name = resolve_quick_change_station_name(&self.map_label, station_hint);
+        self.open_quick_change_menu(&name)
+    }
+
+    /// Interaction entry point for a world Quick-Change Station interactable (`[E] Customize`).
+    pub fn try_interact_quick_change_station(&mut self, station_name: &str) -> bool {
+        self.open_quick_change_menu(station_name)
+    }
+
+    /// Returns `true` when either the Wave 32 live Quick-Change modal or the legacy `wave17`
+    /// Quick-Change session is open.
+    pub fn is_quick_change_menu_open(&self) -> bool {
+        self.is_live_quick_change_modal_open() || self.is_quick_change_open()
+    }
+
+    /// Returns `true` while Quick-Change holds modal input lock (parity with Pause/Vendor/Fast Travel).
+    pub fn quick_change_modal_locked(&self) -> bool {
+        self.is_quick_change_menu_open() && self.fly.is_none()
+    }
+
+    /// Returns `true` while Quick-Change requests a free unlocked mouse cursor for UI clicks.
+    pub fn quick_change_wants_mouse_cursor(&self) -> bool {
+        self.quick_change_modal_locked()
+    }
+
+    /// Returns an immutable [`QuickChangeMenuView`] snapshot for overlay rendering and tests.
+    pub fn quick_change_menu_view(&self) -> Option<QuickChangeMenuView> {
+        let key = self.quick_change_ui_key();
+        let spent_live: u32 = self
+            .saved_skill_allocations
+            .iter()
+            .map(|a| u32::from(a.grade))
+            .sum();
+        let player_level = self.player_level.clamp(MIN_LEVEL, MAX_LEVEL);
+        let (_, respec_cost) = compute_respec_refund(spent_live, player_level);
+        let can_respec = spent_live > 0 && self.player_money >= respec_cost;
+        let modal_locked = self.fly.is_none();
+
+        QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+            let guard = map.borrow();
+            let entry = guard
+                .get(&key)
+                .filter(|e| e.is_live_for(&self.mission_turn_in))?;
+            let qc = entry.session.as_ref()?;
+            let heads = qc
+                .entry
+                .heads
+                .iter()
+                .enumerate()
+                .map(|(index, opt)| QuickChangeOptionView {
+                    index,
+                    display_name: opt.display_name.clone(),
+                    is_default: opt.is_default,
+                    unlocked: qc.is_head_unlocked(index),
+                    selected: index == qc.preview_head_index,
+                })
+                .collect();
+            let skins = qc
+                .entry
+                .skins
+                .iter()
+                .enumerate()
+                .map(|(index, opt)| QuickChangeOptionView {
+                    index,
+                    display_name: opt.display_name.clone(),
+                    is_default: opt.is_default,
+                    unlocked: qc.is_skin_unlocked(index),
+                    selected: index == qc.preview_skin_index,
+                })
+                .collect();
+            let preview_head_name = qc
+                .preview_head()
+                .map_or_else(|| "Default".to_string(), |o| o.display_name.clone());
+            let preview_skin_name = qc
+                .preview_skin()
+                .map_or_else(|| "Default".to_string(), |o| o.display_name.clone());
+            Some(QuickChangeMenuView {
+                open: true,
+                station_name: qc.station_name.clone(),
+                class: qc.entry.class,
+                active_tab: qc.active_tab,
+                preview_head_index: qc.preview_head_index,
+                committed_head_index: qc.committed_head_index,
+                preview_head_name,
+                preview_skin_index: qc.preview_skin_index,
+                committed_skin_index: qc.committed_skin_index,
+                preview_skin_name,
+                heads,
+                skins,
+                draft_name: qc.draft_name.clone(),
+                committed_name: qc.committed_name.clone(),
+                player_level,
+                cash: self.player_money,
+                spent_skill_points: spent_live,
+                available_skill_points: self.saved_skill_points_unspent,
+                respec_cost,
+                can_respec,
+                respec_confirm_pending: entry.respec_confirm_pending,
+                total_respecs_performed: qc.total_respecs_performed,
+                has_pending_changes: qc.has_pending_changes(),
+                status_note: entry.status_note.clone(),
+                status_is_error: entry.status_is_error,
+                modal_locked,
+                wants_mouse_cursor: modal_locked,
+            })
+        })
+    }
+
+    /// Executes a [`QuickChangeMenuAction`] against the live Quick-Change modal, enforcing
+    /// unlocked-cosmetic checks, level-scaled Skill Respec guards (zero spent points and
+    /// insufficient cash), immediate customization commit + `profile.owpf` unlock, and clean
+    /// mouse-grab restore (`UNVERIFIED` host stand-in).
+    pub fn execute_quick_change_action(
+        &mut self,
+        action: QuickChangeMenuAction,
+    ) -> QuickChangeMenuOutcome {
+        if !self.is_live_quick_change_modal_open() {
+            return QuickChangeMenuOutcome::Ignored;
+        }
+        // Never allow interaction while dead/downed/respawning.
+        if self.tick_quick_change_death_guard() {
+            return QuickChangeMenuOutcome::Cancelled;
+        }
+
+        let key = self.quick_change_ui_key();
+        match action {
+            QuickChangeMenuAction::Escape => {
+                let confirm_pending = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    map.borrow()
+                        .get(&key)
+                        .is_some_and(|e| e.is_live_for(&self.mission_turn_in) && e.respec_confirm_pending)
+                });
+                if confirm_pending {
+                    self.execute_quick_change_action(QuickChangeMenuAction::CancelRespec)
+                } else {
+                    self.execute_quick_change_action(QuickChangeMenuAction::Cancel)
+                }
+            }
+            QuickChangeMenuAction::SetTab(tab) => {
+                let changed = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    let Some(entry) = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                    else {
+                        return false;
+                    };
+                    if let Some(qc) = entry.session.as_mut() {
+                        qc.set_tab(tab);
+                        entry.respec_confirm_pending = false;
+                        return true;
+                    }
+                    false
+                });
+                if changed {
+                    QuickChangeMenuOutcome::Updated
+                } else {
+                    QuickChangeMenuOutcome::Ignored
+                }
+            }
+            QuickChangeMenuAction::CycleTab(delta) => {
+                let changed = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    let Some(entry) = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                    else {
+                        return false;
+                    };
+                    if let Some(qc) = entry.session.as_mut() {
+                        qc.cycle_tab(delta);
+                        entry.respec_confirm_pending = false;
+                        return true;
+                    }
+                    false
+                });
+                if changed {
+                    QuickChangeMenuOutcome::Updated
+                } else {
+                    QuickChangeMenuOutcome::Ignored
+                }
+            }
+            QuickChangeMenuAction::CycleHead(delta) => {
+                let changed = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    let Some(entry) = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                    else {
+                        return false;
+                    };
+                    let Some(qc) = entry.session.as_mut() else {
+                        return false;
+                    };
+                    let ok = qc.cycle_head(delta);
+                    if ok && let Some(opt) = qc.preview_head() {
+                        entry.status_note = Some(format!("HEAD: {}", opt.display_name));
+                        entry.status_is_error = false;
+                    }
+                    ok
+                });
+                if changed {
+                    QuickChangeMenuOutcome::Updated
+                } else {
+                    QuickChangeMenuOutcome::Ignored
+                }
+            }
+            QuickChangeMenuAction::SelectHead(idx) => {
+                let changed = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    let Some(entry) = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                    else {
+                        return false;
+                    };
+                    let Some(qc) = entry.session.as_mut() else {
+                        return false;
+                    };
+                    let ok = qc.select_head(idx);
+                    if ok && let Some(opt) = qc.preview_head() {
+                        entry.status_note = Some(format!("HEAD: {}", opt.display_name));
+                        entry.status_is_error = false;
+                    } else if idx < qc.entry.heads.len() && !qc.is_head_unlocked(idx) {
+                        entry.status_note = Some("HEAD LOCKED".to_string());
+                        entry.status_is_error = true;
+                    }
+                    ok
+                });
+                if changed {
+                    QuickChangeMenuOutcome::Updated
+                } else {
+                    QuickChangeMenuOutcome::Ignored
+                }
+            }
+            QuickChangeMenuAction::CycleSkin(delta) => {
+                let changed = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    let Some(entry) = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                    else {
+                        return false;
+                    };
+                    let Some(qc) = entry.session.as_mut() else {
+                        return false;
+                    };
+                    let ok = qc.cycle_skin(delta);
+                    if ok && let Some(opt) = qc.preview_skin() {
+                        entry.status_note = Some(format!("SKIN: {}", opt.display_name));
+                        entry.status_is_error = false;
+                    }
+                    ok
+                });
+                if changed {
+                    QuickChangeMenuOutcome::Updated
+                } else {
+                    QuickChangeMenuOutcome::Ignored
+                }
+            }
+            QuickChangeMenuAction::SelectSkin(idx) => {
+                let changed = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    let Some(entry) = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                    else {
+                        return false;
+                    };
+                    let Some(qc) = entry.session.as_mut() else {
+                        return false;
+                    };
+                    let ok = qc.select_skin(idx);
+                    if ok && let Some(opt) = qc.preview_skin() {
+                        entry.status_note = Some(format!("SKIN: {}", opt.display_name));
+                        entry.status_is_error = false;
+                    } else if idx < qc.entry.skins.len() && !qc.is_skin_unlocked(idx) {
+                        entry.status_note = Some("SKIN LOCKED".to_string());
+                        entry.status_is_error = true;
+                    }
+                    ok
+                });
+                if changed {
+                    QuickChangeMenuOutcome::Updated
+                } else {
+                    QuickChangeMenuOutcome::Ignored
+                }
+            }
+            QuickChangeMenuAction::SetName(raw) => {
+                let ok = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    let Some(entry) = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                    else {
+                        return false;
+                    };
+                    if let Some(qc) = entry.session.as_mut() {
+                        qc.set_draft_name(&raw);
+                        entry.status_is_error = false;
+                        return true;
+                    }
+                    false
+                });
+                if ok {
+                    QuickChangeMenuOutcome::Updated
+                } else {
+                    QuickChangeMenuOutcome::Ignored
+                }
+            }
+            QuickChangeMenuAction::PushNameChar(ch) => {
+                let ok = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                        .and_then(|e| e.session.as_mut())
+                        .is_some_and(|qc| qc.push_name_char(ch))
+                });
+                if ok {
+                    QuickChangeMenuOutcome::Updated
+                } else {
+                    QuickChangeMenuOutcome::Ignored
+                }
+            }
+            QuickChangeMenuAction::BackspaceName => {
+                let ok = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                        .and_then(|e| e.session.as_mut())
+                        .is_some_and(QuickChangeSession::backspace_name)
+                });
+                if ok {
+                    QuickChangeMenuOutcome::Updated
+                } else {
+                    QuickChangeMenuOutcome::Ignored
+                }
+            }
+            QuickChangeMenuAction::RevertPreview => {
+                QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    if let Some(entry) = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                    {
+                        if let Some(qc) = entry.session.as_mut() {
+                            qc.revert_preview();
+                        }
+                        entry.respec_confirm_pending = false;
+                        entry.status_note = Some("Preview reverted".to_string());
+                        entry.status_is_error = false;
+                    }
+                });
+                QuickChangeMenuOutcome::Updated
+            }
+            QuickChangeMenuAction::RequestRespec => {
+                let spent_points: u32 = self
+                    .saved_skill_allocations
+                    .iter()
+                    .map(|a| u32::from(a.grade))
+                    .sum();
+                let level = self.player_level.clamp(MIN_LEVEL, MAX_LEVEL);
+                let (refunded, cost) = compute_respec_refund(spent_points, level);
+                if refunded == 0 {
+                    let msg = "No skill points invested to respec".to_string();
+                    QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                        let mut guard = map.borrow_mut();
+                        if let Some(entry) = guard
+                            .get_mut(&key)
+                            .filter(|e| e.is_live_for(&self.mission_turn_in))
+                        {
+                            entry.respec_confirm_pending = false;
+                            entry.status_note = Some(msg.clone());
+                            entry.status_is_error = true;
+                        }
+                    });
+                    self.push_audio_cue(PlayAudioCue::VendorDenied);
+                    self.set_status_toast(msg);
+                    return QuickChangeMenuOutcome::RespecDenied {
+                        reason: QuickChangeRespecDenyReason::ZeroSpentPoints,
+                        cost: 0,
+                        player_cash: self.player_money,
+                    };
+                }
+                if self.player_money < cost {
+                    let msg = format!("Need ${cost} to respec (have ${})", self.player_money);
+                    QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                        let mut guard = map.borrow_mut();
+                        if let Some(entry) = guard
+                            .get_mut(&key)
+                            .filter(|e| e.is_live_for(&self.mission_turn_in))
+                        {
+                            entry.respec_confirm_pending = false;
+                            entry.status_note = Some(msg.clone());
+                            entry.status_is_error = true;
+                        }
+                    });
+                    self.push_audio_cue(PlayAudioCue::VendorDenied);
+                    self.set_status_toast(msg);
+                    return QuickChangeMenuOutcome::RespecDenied {
+                        reason: QuickChangeRespecDenyReason::InsufficientCash,
+                        cost,
+                        player_cash: self.player_money,
+                    };
+                }
+                let unit = if refunded == 1 { "point" } else { "points" };
+                let msg = format!("Respec {refunded} {unit} for ${cost}? [Enter] Confirm / [Esc] Cancel");
+                QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    if let Some(entry) = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                    {
+                        entry.respec_confirm_pending = true;
+                        entry.status_note = Some(msg.clone());
+                        entry.status_is_error = false;
+                    }
+                });
+                self.set_status_toast(msg);
+                QuickChangeMenuOutcome::RespecConfirmRequested {
+                    cost,
+                    spent_points: refunded,
+                }
+            }
+            QuickChangeMenuAction::CancelRespec => {
+                QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    if let Some(entry) = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                    {
+                        entry.respec_confirm_pending = false;
+                        entry.status_note = Some("Respec cancelled".to_string());
+                        entry.status_is_error = false;
+                    }
+                });
+                QuickChangeMenuOutcome::RespecConfirmCancelled
+            }
+            QuickChangeMenuAction::ConfirmRespec => {
+                let spent_points: u32 = self
+                    .saved_skill_allocations
+                    .iter()
+                    .map(|a| u32::from(a.grade))
+                    .sum();
+                let level = self.player_level.clamp(MIN_LEVEL, MAX_LEVEL);
+                let (refunded, cost) = compute_respec_refund(spent_points, level);
+                if refunded == 0 {
+                    let msg = "No skill points invested to respec".to_string();
+                    QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                        let mut guard = map.borrow_mut();
+                        if let Some(entry) = guard
+                            .get_mut(&key)
+                            .filter(|e| e.is_live_for(&self.mission_turn_in))
+                        {
+                            entry.respec_confirm_pending = false;
+                            entry.status_note = Some(msg.clone());
+                            entry.status_is_error = true;
+                        }
+                    });
+                    self.push_audio_cue(PlayAudioCue::VendorDenied);
+                    self.set_status_toast(msg);
+                    return QuickChangeMenuOutcome::RespecDenied {
+                        reason: QuickChangeRespecDenyReason::ZeroSpentPoints,
+                        cost: 0,
+                        player_cash: self.player_money,
+                    };
+                }
+                if self.player_money < cost {
+                    let msg = format!("Need ${cost} to respec (have ${})", self.player_money);
+                    QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                        let mut guard = map.borrow_mut();
+                        if let Some(entry) = guard
+                            .get_mut(&key)
+                            .filter(|e| e.is_live_for(&self.mission_turn_in))
+                        {
+                            entry.respec_confirm_pending = false;
+                            entry.status_note = Some(msg.clone());
+                            entry.status_is_error = true;
+                        }
+                    });
+                    self.push_audio_cue(PlayAudioCue::VendorDenied);
+                    self.set_status_toast(msg);
+                    return QuickChangeMenuOutcome::RespecDenied {
+                        reason: QuickChangeRespecDenyReason::InsufficientCash,
+                        cost,
+                        player_cash: self.player_money,
+                    };
+                }
+
+                // Deduct level-scaled cash fee safely, clear invested ranks, refund all spent points,
+                // and recompute live Maya skill modifiers + action-skill runtime profile.
+                self.player_money = self.player_money.saturating_sub(cost);
+                self.saved_skill_allocations.clear();
+                self.saved_skill_points_unspent =
+                    self.saved_skill_points_unspent.saturating_add(refunded);
+                let _ = self.sync_skill_modifiers_from_allocations();
+                if let Some(bridge) = self.action_bridge.as_ref() {
+                    bridge.set_skill_allocations_to_ui(self.player_level, Vec::new());
+                }
+
+                let outcome = SkillRespecOutcome {
+                    applied: true,
+                    cost,
+                    new_cash: self.player_money,
+                    refunded_points: refunded,
+                    new_available_points: self.saved_skill_points_unspent,
+                };
+                let msg = format!("SKILLS RESPEC'D (+{refunded} pts, -${cost})");
+                QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    if let Some(entry) = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                    {
+                        entry.respec_confirm_pending = false;
+                        entry.status_note = Some(msg.clone());
+                        entry.status_is_error = false;
+                        if let Some(qc) = entry.session.as_mut() {
+                            qc.cash = self.player_money;
+                            qc.spent_skill_points = 0;
+                            qc.available_skill_points = self.saved_skill_points_unspent;
+                            qc.total_respecs_performed =
+                                qc.total_respecs_performed.saturating_add(1);
+                        }
+                    }
+                });
+                self.push_audio_cue(PlayAudioCue::SkillRespecWhoosh);
+                self.set_status_toast(msg);
+                QuickChangeMenuOutcome::RespecApplied(outcome)
+            }
+            QuickChangeMenuAction::Apply => {
+                let Some(result) = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    let entry = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))?;
+                    entry.respec_confirm_pending = false;
+                    let mut qc = entry.session.take()?;
+                    Some(qc.apply())
+                }) else {
+                    return QuickChangeMenuOutcome::Ignored;
+                };
+
+                let default_name = self.front_end_menu.selected_class.display_name();
+                let custom_name = (!result.player_name.trim().is_empty()
+                    && !result.player_name.eq_ignore_ascii_case(default_name))
+                .then(|| result.player_name.clone());
+                self.set_applied_quick_change_customization(
+                    custom_name,
+                    result.head_name.clone(),
+                    result.skin_name.clone(),
+                );
+                let mut profile = self.player_profile_snapshot();
+                if !result.head_name.trim().is_empty() {
+                    let _ = profile.unlock_cosmetic(&result.head_name);
+                }
+                if !result.skin_name.trim().is_empty() {
+                    let _ = profile.unlock_cosmetic(&result.skin_name);
+                }
+                self.attach_player_profile(profile);
+
+                self.push_audio_cue(PlayAudioCue::QuickChangeChime);
+                self.set_status_toast(format!("QUICK-CHANGE APPLIED: {}", result.player_name));
+                self.request_quick_change_grab_restore_if_playable();
+                QuickChangeMenuOutcome::Applied(result)
+            }
+            QuickChangeMenuAction::Cancel => {
+                let closed = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    let Some(entry) = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                    else {
+                        return false;
+                    };
+                    entry.respec_confirm_pending = false;
+                    if let Some(mut qc) = entry.session.take() {
+                        qc.cancel();
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if closed {
+                    self.request_quick_change_grab_restore_if_playable();
+                    QuickChangeMenuOutcome::Cancelled
+                } else {
+                    QuickChangeMenuOutcome::Ignored
+                }
+            }
+        }
+    }
+
+    /// Applies pending Quick-Change customizations immediately, unlocks cosmetics in `profile.owpf`,
+    /// closes the station, restores mouse grab, and exports an updated [`PlayerSaveGame`].
+    pub fn apply_quick_change_and_save(
+        &mut self,
+        slot_id: u32,
+    ) -> Option<(QuickChangeApplyResult, PlayerSaveGame)> {
+        let result = match self.execute_quick_change_action(QuickChangeMenuAction::Apply) {
+            QuickChangeMenuOutcome::Applied(res) => res,
+            _ => return None,
+        };
+        let save = self.export_host_save(slot_id, &self.map_label);
+        Some((result, save))
+    }
+
+    /// Handles `[Esc]` while Quick-Change is open: dismisses a pending Respec confirm modal first,
+    /// otherwise reverts unapplied previews, closes Quick-Change, and restores mouse grab.
+    pub fn handle_quick_change_escape(&mut self) -> bool {
+        if !self.is_live_quick_change_modal_open() {
+            return self.quick_change_cancel();
+        }
+        !matches!(
+            self.execute_quick_change_action(QuickChangeMenuAction::Escape),
+            QuickChangeMenuOutcome::Ignored
+        )
+    }
+
+    /// Force-closes any open Quick-Change session during travel, death, or mutually-exclusive menu
+    /// transitions, reverting unapplied previews and never leaving modal lock stuck open.
+    pub fn force_close_quick_change_for_transition_or_death(&mut self) -> bool {
+        let key = self.quick_change_ui_key();
+        let closed_modal = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            let Some(entry) = guard
+                .get_mut(&key)
+                .filter(|e| e.is_live_for(&self.mission_turn_in))
+            else {
+                return false;
+            };
+            entry.respec_confirm_pending = false;
+            if let Some(mut qc) = entry.session.take() {
+                qc.cancel();
+                true
+            } else {
+                false
+            }
+        });
+        let closed_legacy = self.quick_change_cancel();
+        if closed_modal || closed_legacy {
+            self.sync_quick_change_modal_bridge_on_close();
+        }
+        closed_modal || closed_legacy
+    }
+
+    /// Closes Quick-Change immediately if the player entered FFYL, died, or started respawning.
+    pub fn tick_quick_change_death_guard(&mut self) -> bool {
+        if !self.is_quick_change_menu_open() {
+            return false;
+        }
+        if self.host_down.phase() != DownPhase::Alive || self.is_in_respawn_cinematic() {
+            return self.force_close_quick_change_for_transition_or_death();
+        }
+        false
     }
 
     /// Handles the `[Delete]` Sell All Trash action while a non-Black-Market vending machine is
@@ -3217,6 +4111,7 @@ impl PlayWorld {
             }
             self.pause_menu.open = false;
             self.fast_travel_menu.open = false;
+            let _ = self.force_close_quick_change_for_transition_or_death();
             if let Some(cue) = self.vendors.open_index(idx) {
                 self.black_market_selected_index = 0;
                 self.black_market_toast = None;
@@ -3264,6 +4159,7 @@ impl PlayWorld {
             }
             self.pause_menu.open = false;
             self.fast_travel_menu.open = false;
+            let _ = self.force_close_quick_change_for_transition_or_death();
             if let Some(cue) = self.vendors.open_index(idx) {
                 self.black_market_selected_index = 0;
                 self.black_market_toast = None;
@@ -3272,6 +4168,25 @@ impl PlayWorld {
         }
     }
 
+}
+
+struct QuickChangeUiEntry {
+    owner: std::rc::Weak<RefCell<crate::missions_movie::MissionTurnInState>>,
+    session: Option<QuickChangeSession>,
+    respec_confirm_pending: bool,
+    status_note: Option<String>,
+    status_is_error: bool,
+}
+
+impl QuickChangeUiEntry {
+    fn is_live_for(&self, handle: &MissionTurnInHandle) -> bool {
+        self.owner.strong_count() > 0 && std::ptr::eq(self.owner.as_ptr(), Rc::as_ptr(handle))
+    }
+}
+
+thread_local! {
+    static QUICK_CHANGE_UI_STATE_MAP: RefCell<BTreeMap<usize, QuickChangeUiEntry>> =
+        const { RefCell::new(BTreeMap::new()) };
 }
 
 /// Applies ordered [`StatusMenuAction`] commands emitted by [`PlayWorld`] onto [`WindowedUiLayer`]
