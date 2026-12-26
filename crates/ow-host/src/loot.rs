@@ -6856,6 +6856,273 @@ pub fn validate_rolled_weapon_slot(slot: &LoadoutSlot) -> Result<(), &'static st
     Ok(())
 }
 
+// ------------------------------------------------------------------------------------------------
+// Wave 15B: First-Hour Dedicated Boss Drop Table (UNVERIFIED clean-room stand-in)
+// ------------------------------------------------------------------------------------------------
+
+/// Iconic first-hour campaign bosses with dedicated clean-room drop archetypes (**UNVERIFIED**).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FirstHourBossId {
+    KnuckleDragger,
+    BoomBewm,
+    CaptainFlynt,
+    Midgemong,
+    SavageLee,
+    Boll,
+    DocMercy,
+}
+
+impl FirstHourBossId {
+    pub const ALL: [Self; 7] = [
+        Self::KnuckleDragger,
+        Self::BoomBewm,
+        Self::CaptainFlynt,
+        Self::Midgemong,
+        Self::SavageLee,
+        Self::Boll,
+        Self::DocMercy,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::KnuckleDragger => "Knuckle Dragger",
+            Self::BoomBewm => "Boom Bewm",
+            Self::CaptainFlynt => "Captain Flynt",
+            Self::Midgemong => "Midgemong",
+            Self::SavageLee => "Savage Lee",
+            Self::Boll => "Boll",
+            Self::DocMercy => "Doc Mercy",
+        }
+    }
+
+    pub const fn seed_salt(self) -> u64 {
+        match self {
+            Self::KnuckleDragger => 0x15B0_0001,
+            Self::BoomBewm => 0x15B0_0002,
+            Self::CaptainFlynt => 0x15B0_0003,
+            Self::Midgemong => 0x15B0_0004,
+            Self::SavageLee => 0x15B0_0005,
+            Self::Boll => 0x15B0_0006,
+            Self::DocMercy => 0x15B0_0007,
+        }
+    }
+}
+
+/// Rarity badge for first-hour dedicated boss drops (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DedicatedRarityBadge {
+    Unique,
+    Legendary,
+}
+
+impl DedicatedRarityBadge {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Unique => "Unique",
+            Self::Legendary => "Legendary",
+        }
+    }
+
+    pub const fn tier(self) -> LootRarityTier {
+        match self {
+            Self::Unique => LootRarityTier::Rare,
+            Self::Legendary => LootRarityTier::Legendary,
+        }
+    }
+}
+
+/// Clean-room special-trait flag describing a dedicated boss drop's behavior (own-words, no
+/// verbatim red-text quotes; **UNVERIFIED**).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BossSpecialTrait {
+    CorrosiveBurst,
+    DoubleMirv,
+    DelayedShockOrb,
+    GuaranteedStoryFire,
+    RocketAssaultRifle,
+    MultiPelletExplosive,
+    HighVelocityImpact,
+    InfiniteMagazine,
+}
+
+impl BossSpecialTrait {
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::CorrosiveBurst => "Dahl corrosive burst-fire pistol archetype",
+            Self::DoubleMirv => "Torgue double-stage MIRV explosive grenade mod archetype",
+            Self::DelayedShockOrb => "Maliwan shock delayed-orb pistol archetype",
+            Self::GuaranteedStoryFire => "Bandit incendiary pistol guaranteed story drop archetype",
+            Self::RocketAssaultRifle => "Torgue rocket-launching assault rifle archetype",
+            Self::MultiPelletExplosive => "Torgue multi-pellet explosive pistol archetype",
+            Self::HighVelocityImpact => "Tediore high-velocity direct-impact grenade mod archetype",
+            Self::InfiniteMagazine => "Vladof non-depleting magazine pistol archetype",
+        }
+    }
+}
+
+/// Typed result of a deterministic first-hour dedicated boss drop roll (**UNVERIFIED**).
+#[derive(Debug, Clone)]
+pub struct FirstHourDedicatedDrop {
+    pub boss: FirstHourBossId,
+    pub archetype_tag: &'static str,
+    pub level: u32,
+    pub rarity: DedicatedRarityBadge,
+    pub trait_flag: BossSpecialTrait,
+    pub guaranteed_first_kill: bool,
+    pub drop: LootPickupKind,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_dedicated_weapon_drop(
+    boss: FirstHourBossId,
+    archetype_tag: &'static str,
+    title: &str,
+    manufacturer: &str,
+    family: WeaponFamily,
+    rarity: DedicatedRarityBadge,
+    trait_flag: BossSpecialTrait,
+    guaranteed_first_kill: bool,
+    level: u32,
+    base_dmg: f64,
+    fire_interval: f64,
+    pellets: f64,
+    clip_size: i32,
+    reload_time: f64,
+    spread: f64,
+    burst_count: i32,
+    element: Option<&str>,
+) -> FirstHourDedicatedDrop {
+    let lvl = level.clamp(1, 80);
+    let tier = rarity.tier();
+    let scale = bl2_level_scale(lvl) * tier.stat_multiplier();
+    let mut stats = WeaponStats::new((base_dmg * scale).max(1.0).round(), fire_interval, Some(pellets), Some(5400.0));
+    stats.clip_size = Some(clip_size);
+    stats.initial_clip = Some(clip_size);
+    stats.reload_time = Some(reload_time);
+    stats.spread_degrees = spread;
+    stats.automatic_burst_count = burst_count;
+    if burst_count > 1 {
+        stats.burst_interval = 0.08;
+    }
+    let mut slot = LoadoutSlot::new(title, manufacturer, family, tier.name(), lvl, stats, GestaltParts::default());
+    slot.card_accuracy = Some(accuracy_card_from_spread(spread));
+    if let Some(elem) = element {
+        slot.card_element = Some(elem.to_string());
+        if matches!(elem, "fire" | "shock" | "corrosive") {
+            slot.card_status_dps = Some(((base_dmg * 0.55 * scale) as f32).max(1.0).round());
+            slot.card_status_chance = Some(26.0);
+        }
+    }
+    let profile = fallback_firing_profile_for_slot(&slot);
+    attach_firing_profile_to_slot(&mut slot, profile);
+    FirstHourDedicatedDrop {
+        boss,
+        archetype_tag,
+        level: lvl,
+        rarity,
+        trait_flag,
+        guaranteed_first_kill,
+        drop: LootPickupKind::Weapon { slot: Box::new(slot) },
+    }
+}
+
+/// Deterministic seeded roll for the dedicated boss drop pool of each first-hour campaign boss
+/// (`KnuckleDragger`, `BoomBewm`, `CaptainFlynt`, `Midgemong`, `SavageLee`, `Boll`, `DocMercy`;
+/// **UNVERIFIED** clean-room stand-in). Level is strictly clamped to `1..=80`.
+pub fn roll_first_hour_boss_dedicated_drop(
+    boss_id: FirstHourBossId,
+    level: u32,
+    seed: u64,
+) -> FirstHourDedicatedDrop {
+    let lvl = level.clamp(1, 80);
+    let roll = mix_u64(seed ^ boss_id.seed_salt() ^ u64::from(lvl));
+    match boss_id {
+        FirstHourBossId::KnuckleDragger => build_dedicated_weapon_drop(
+            boss_id, "hornet", "Caustic Sting Burst Pistol", "Dahl", WeaponFamily::Pistol,
+            DedicatedRarityBadge::Legendary, BossSpecialTrait::CorrosiveBurst, false,
+            lvl, 26.0, 0.14, 1.0, 18, 1.65, 1.1, 3, Some("corrosive"),
+        ),
+        FirstHourBossId::BoomBewm => FirstHourDedicatedDrop {
+            boss: boss_id,
+            archetype_tag: "bonus_package",
+            level: lvl,
+            rarity: DedicatedRarityBadge::Legendary,
+            trait_flag: BossSpecialTrait::DoubleMirv,
+            guaranteed_first_kill: false,
+            drop: LootPickupKind::Gear {
+                item: Box::new(make_scaled_grenade_mod(
+                    roll, "Double-Stage Cluster MIRV", "Torgue", LootRarityTier::Legendary,
+                    lvl, 74.0, 520.0, 1.2, Some("explosive"), Some(8),
+                )),
+            },
+        },
+        FirstHourBossId::CaptainFlynt => {
+            if (roll & 1) == 0 {
+                build_dedicated_weapon_drop(
+                    boss_id, "tinderbox", "Captains Ember Repeater", "Bandit", WeaponFamily::Pistol,
+                    DedicatedRarityBadge::Unique, BossSpecialTrait::GuaranteedStoryFire, true,
+                    lvl, 24.0, 0.19, 1.0, 22, 2.05, 1.8, 0, Some("fire"),
+                )
+            } else {
+                build_dedicated_weapon_drop(
+                    boss_id, "thunderball_fists", "Voltaic Orb Repeater", "Maliwan", WeaponFamily::Pistol,
+                    DedicatedRarityBadge::Legendary, BossSpecialTrait::DelayedShockOrb, false,
+                    lvl, 30.0, 0.24, 1.0, 12, 1.9, 1.3, 0, Some("shock"),
+                )
+            }
+        }
+        FirstHourBossId::Midgemong => build_dedicated_weapon_drop(
+            boss_id, "kerblaster", "Rocket-Core Assault Carbine", "Torgue", WeaponFamily::AssaultRifle,
+            DedicatedRarityBadge::Legendary, BossSpecialTrait::RocketAssaultRifle, false,
+            lvl, 38.0, 0.28, 1.0, 16, 2.7, 2.4, 0, Some("explosive"),
+        ),
+        FirstHourBossId::SavageLee => build_dedicated_weapon_drop(
+            boss_id, "unkempt_harold", "Spread-Blast Ordnance Pistol", "Torgue", WeaponFamily::Pistol,
+            DedicatedRarityBadge::Legendary, BossSpecialTrait::MultiPelletExplosive, false,
+            lvl, 24.0, 0.34, 7.0, 14, 2.3, 3.6, 0, Some("explosive"),
+        ),
+        FirstHourBossId::Boll => FirstHourDedicatedDrop {
+            boss: boss_id,
+            archetype_tag: "fastball",
+            level: lvl,
+            rarity: DedicatedRarityBadge::Legendary,
+            trait_flag: BossSpecialTrait::HighVelocityImpact,
+            guaranteed_first_kill: false,
+            drop: LootPickupKind::Gear {
+                item: Box::new(make_scaled_grenade_mod(
+                    roll, "Pitch-Line Direct Impact Mod", "Tediore", LootRarityTier::Legendary,
+                    lvl, 120.0, 120.0, 0.0, Some("explosive"), None,
+                )),
+            },
+        },
+        FirstHourBossId::DocMercy => build_dedicated_weapon_drop(
+            boss_id, "infinity", "Endless-Cycle Rapid Pistol", "Vladof", WeaponFamily::Pistol,
+            DedicatedRarityBadge::Legendary, BossSpecialTrait::InfiniteMagazine, false,
+            lvl, 22.0, 0.11, 1.0, 1, 0.05, 2.6, 0, None,
+        ),
+    }
+}
+
+/// Companion helper returning Captain Flynt's guaranteed first-kill Bandit incendiary story drop
+/// when `first_kill == true`, or rolling the standard dedicated pool otherwise (**UNVERIFIED**).
+pub fn roll_first_hour_boss_dedicated_drop_with_story_flag(
+    boss_id: FirstHourBossId,
+    level: u32,
+    first_kill: bool,
+    seed: u64,
+) -> FirstHourDedicatedDrop {
+    if boss_id == FirstHourBossId::CaptainFlynt && first_kill {
+        return build_dedicated_weapon_drop(
+            boss_id, "tinderbox", "Captains Ember Repeater", "Bandit", WeaponFamily::Pistol,
+            DedicatedRarityBadge::Unique, BossSpecialTrait::GuaranteedStoryFire, true,
+            level.clamp(1, 80), 24.0, 0.19, 1.0, 22, 2.05, 1.8, 0, Some("fire"),
+        );
+    }
+    roll_first_hour_boss_dedicated_drop(boss_id, level, seed)
+}
+
 #[cfg(test)]
 mod perf_fast_load_tests {
     use super::*;
