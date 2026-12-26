@@ -3852,6 +3852,56 @@ impl RefShaderCacheIndex {
         fallback
     }
 
+    /// Finds the best single-layer `TMR:<Map>.<Terrain>:<tmat_short>` `FTerrainVertexFactory`
+    /// shader map whose suffix after the final `:` equals `tmat_short` (or `mat_short`),
+    /// preferring entries with baked `LightMapTexture` shaders and the fewest non-weightmap 2D
+    /// textures (`UNVERIFIED` against live `Borderlands2.exe`).
+    pub fn find_terrain_tmr_material_map(
+        &self,
+        mat_short: Option<&str>,
+        tmat_short: Option<&str>,
+    ) -> Option<&MaterialShaderMapEntry> {
+        let target_suffix = tmat_short
+            .filter(|s| !s.is_empty())
+            .or_else(|| mat_short.filter(|s| !s.is_empty()))?;
+        let mut best: Option<(bool, usize, &MaterialShaderMapEntry)> = None;
+        for m in &self.material_maps {
+            if !m.friendly_name.starts_with("TMR:") {
+                continue;
+            }
+            let Some((_, suffix)) = m.friendly_name.rsplit_once(':') else {
+                continue;
+            };
+            if !suffix.eq_ignore_ascii_case(target_suffix) {
+                continue;
+            }
+            let Some(terrain_vf) = m
+                .mesh_shader_maps
+                .iter()
+                .find(|mm| mm.vertex_factory_type == "FTerrainVertexFactory")
+            else {
+                continue;
+            };
+            let has_lm = terrain_vf.shaders.iter().any(|s| {
+                s.shader_type
+                    == "TBasePassPixelShaderFDirectionalLightMapTexturePolicySkyLight"
+                    || s.shader_type
+                        == "TBasePassPixelShaderFSimpleLightMapTexturePolicySkyLight"
+            });
+            let tex_cnt = m.uniform_expressions.textures_2d.len();
+            let better = match best {
+                None => true,
+                Some((best_lm, best_cnt, _)) => {
+                    (has_lm && !best_lm) || (has_lm == best_lm && tex_cnt < best_cnt)
+                }
+            };
+            if better {
+                best = Some((has_lm, tex_cnt, m));
+            }
+        }
+        best.map(|(_, _, m)| m)
+    }
+
     /// Finds the best matching `FMaterialShaderMap` for a terrain layer given its material short
     /// name (e.g. `"Mat_SolidSnow2"`) and optional `TerrainMaterial` short name (e.g.
     /// `"TMat_SolidSnow2"`).
@@ -3861,8 +3911,8 @@ impl RefShaderCacheIndex {
     ///    `FTerrainVertexFactory`, else `FLocalVertexFactory`) because its `FUniformExpressionSet`
     ///    binds the layer's exact cooked/named textures without composite weightmap indirection.
     /// 2. Single-layer `TMR:<Map>.<Terrain>:<tmat_short>` `FTerrainVertexFactory` map whose suffix
-    ///    after the final `:` equals `tmat_short` (or `mat_short`), preferring the smallest
-    ///    `textures_2d` count (single-layer `TMR` over multi-layer composites).
+    ///    after the final `:` equals `tmat_short` (or `mat_short`), preferring `LightMapTexture`
+    ///    maps with the smallest `textures_2d` count.
     pub fn find_terrain_material_map(
         &self,
         mat_short: Option<&str>,
@@ -3875,33 +3925,7 @@ impl RefShaderCacheIndex {
         {
             return Some(direct);
         }
-        let target_suffix = tmat_short
-            .filter(|s| !s.is_empty())
-            .or_else(|| mat_short.filter(|s| !s.is_empty()))?;
-        let mut best: Option<(usize, &MaterialShaderMapEntry)> = None;
-        for m in &self.material_maps {
-            if !m.friendly_name.starts_with("TMR:") {
-                continue;
-            }
-            let Some((_, suffix)) = m.friendly_name.rsplit_once(':') else {
-                continue;
-            };
-            if !suffix.eq_ignore_ascii_case(target_suffix) {
-                continue;
-            }
-            if !m
-                .mesh_shader_maps
-                .iter()
-                .any(|mm| mm.vertex_factory_type == "FTerrainVertexFactory")
-            {
-                continue;
-            }
-            let tex_cnt = m.uniform_expressions.textures_2d.len();
-            if best.is_none_or(|(best_cnt, _)| tex_cnt < best_cnt) {
-                best = Some((tex_cnt, m));
-            }
-        }
-        best.map(|(_, m)| m)
+        self.find_terrain_tmr_material_map(mat_short, tmat_short)
     }
 
     /// Returns all `FMaterialShaderMap` entries containing a mesh shader map for `vf_type`.

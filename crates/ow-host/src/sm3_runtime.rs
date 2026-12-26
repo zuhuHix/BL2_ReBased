@@ -2298,6 +2298,7 @@ pub fn resolve_sampler_sources(
                 if let Some(tex_idx) = parse_indexed_suffix(&p.name, "PixelUE_Texture2D_") {
                     resolve_uniform_tex2d_source(
                         exprs.textures_2d.get(tex_idx),
+                        &exprs.textures_2d,
                         mat,
                         slot_fallback_diffuse,
                     )
@@ -2393,8 +2394,42 @@ fn resolve_uniform_texcube_source(
     }
 }
 
+fn is_terrain_weightmap_tex_expr(expr: &Sm3UniformExpr) -> Option<i32> {
+    match expr {
+        Sm3UniformExpr::TextureParameter {
+            name,
+            texture_index,
+        } if name.len() >= 10 && name[..10].eq_ignore_ascii_case("TWeightMap") => {
+            Some(*texture_index)
+        }
+        _ => None,
+    }
+}
+
+fn resolve_cooked_tex2d_index<'a>(
+    texture_index: i32,
+    all_exprs: &[Sm3UniformExpr],
+    mat: &'a Sm3MaterialData,
+) -> Option<&'a str> {
+    let raw_idx = usize::try_from(texture_index).ok()?;
+    // `TMR:` (`FTerrainMaterialResource`) shaders insert `TWeightMap*` parameter slots inside
+    // `uniform_expressions.textures_2d`, shifting subsequent positional `Texture { texture_index }`
+    // slots past the non-weightmap cooked textures extracted from the layer's `Engine.Material`.
+    let preceding_weightmaps = all_exprs
+        .iter()
+        .filter_map(is_terrain_weightmap_tex_expr)
+        .filter(|&wm_idx| wm_idx < texture_index)
+        .count();
+    let adjusted_idx = raw_idx.saturating_sub(preceding_weightmaps);
+    mat.cooked_textures
+        .get(adjusted_idx)
+        .and_then(Option::as_deref)
+        .or_else(|| mat.cooked_textures.get(raw_idx).and_then(Option::as_deref))
+}
+
 fn resolve_uniform_tex2d_source(
     expr: Option<&Sm3UniformExpr>,
+    all_exprs: &[Sm3UniformExpr],
     mat: &Sm3MaterialData,
     slot_fallback_diffuse: Option<&str>,
 ) -> Sm3SamplerSource {
@@ -2411,18 +2446,12 @@ fn resolve_uniform_tex2d_source(
                 .iter()
                 .find(|(n, _)| n.eq_ignore_ascii_case(name))
                 .map(|(_, p)| p.as_str());
-            let by_idx = usize::try_from(*texture_index)
-                .ok()
-                .and_then(|i| mat.cooked_textures.get(i))
-                .and_then(Option::as_deref);
+            let by_idx = resolve_cooked_tex2d_index(*texture_index, all_exprs, mat);
             (Some(name.as_str()), by_name.or(by_idx))
         }
         Some(Sm3UniformExpr::Texture { texture_index })
         | Some(Sm3UniformExpr::FlipBookTextureParameter { texture_index }) => {
-            let by_idx = usize::try_from(*texture_index)
-                .ok()
-                .and_then(|i| mat.cooked_textures.get(i))
-                .and_then(Option::as_deref);
+            let by_idx = resolve_cooked_tex2d_index(*texture_index, all_exprs, mat);
             (None, by_idx)
         }
         _ => (None, slot_fallback_diffuse),
@@ -2996,27 +3025,8 @@ impl<'a> Sm3FallbackViews<'a> {
 }
 
 /// Maximum number of runtime indoor `ShadowMode::Occluded` sky-occlusion spheres emitted into
-/// dynamic-mover and terrain SM3 vertex adapters (`UNVERIFIED` host approximation).
+/// dynamic-mover SM3 vertex adapters (`UNVERIFIED` host approximation).
 const MAX_INDOOR_OCCLUSION_ZONES: usize = 12;
-
-fn scene_indoor_occlusion_zones() -> &'static Mutex<Vec<[f32; 4]>> {
-    static ZONES: OnceLock<Mutex<Vec<[f32; 4]>>> = OnceLock::new();
-    ZONES.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-fn set_scene_indoor_occlusion_zones(zones: &[[f32; 4]]) {
-    if let Ok(mut guard) = scene_indoor_occlusion_zones().lock() {
-        guard.clear();
-        guard.extend_from_slice(zones);
-    }
-}
-
-fn current_scene_indoor_occlusion_zones() -> Vec<[f32; 4]> {
-    scene_indoor_occlusion_zones()
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default()
-}
 
 /// Computes up to [`MAX_INDOOR_OCCLUSION_ZONES`] compact world-space spheres `[cx, cy, cz, radius]`
 /// enclosing strictly interior `ShadowMode::Occluded` static-mesh clusters (`>= 8` compact
@@ -3316,7 +3326,6 @@ impl Sm3RuntimeScene {
             }
         }
         let indoor_zones = compute_indoor_occlusion_zones(&occluded_spheres, &open_lit_spheres);
-        set_scene_indoor_occlusion_zones(&indoor_zones);
 
         for input in batch_inputs {
             let Some(slot) = input.slot else {
@@ -4962,7 +4971,11 @@ impl Sm3TerrainRuntime {
 
         let mut pipe_cache: DetMap<TerrainPipelineKey, Option<Arc<CompiledSm3Pipeline>>> =
             DetMap::new();
-        let indoor_zones = current_scene_indoor_occlusion_zones();
+        // Real UE3 `TerrainComponent` has no `DynamicLightEnvironmentComponent` and uses its
+        // own baked `LightMap2D` + `ShadowMap2D` + full `SkyLight` (`AmbientColorAndSkyFactor.w = 1.0`).
+        // Applying `ShadowMode::Occluded` indoor mover zones to terrain zeroed `SkyLight` on
+        // indoor terrain floors (e.g., Claptrap's Place), dropping G/B by -13..-39.
+        let terrain_indoor_zones: &[[f32; 4]] = &[];
         let mut unique_pipelines = 0usize;
         let mut tex_view_cache: DetMap<(String, bool), Option<wgpu::TextureView>> = DetMap::new();
         let mut total_arena_bytes = 0usize;
@@ -5026,7 +5039,8 @@ impl Sm3TerrainRuntime {
                     .terrain_material_path
                     .and_then(|p| p.rsplit('.').next())
                     .map(|s| s.rsplit_once(':').map_or(s, |(_, t)| t));
-                let shader_map = layer
+                let has_tex_lm = layer.lm0_view.is_some() && layer.lm1_view.is_some();
+                let mut shader_map = layer
                     .sm3_data
                     .and_then(|d| resolve_material_shader_map(&library.ref_cache, d))
                     .or_else(|| {
@@ -5034,11 +5048,36 @@ impl Sm3TerrainRuntime {
                             .ref_cache
                             .find_terrain_material_map(mat_short, tmat_short)
                     });
+                // When a terrain mesh has a cooked `FLightMap2D` (`has_tex_lm`) and the direct
+                // `FLocalVertexFactory` material map (e.g. `Mat_PatchySnow`, `Mat_Junk`) lacks a
+                // `LightMapTexture` policy (falling back to `NoLightMap`), upgrade to the cooked
+                // `TMR:` `FTerrainVertexFactory` shader map so every lightmapped terrain layer
+                // samples its real baked `LightMapTexture2D` (`UNVERIFIED`).
+                if has_tex_lm
+                    && shader_map.is_some_and(|sm| {
+                        select_basepass_ps_ref_for_vf(
+                            sm,
+                            Sm3VertexFactoryKind::Terrain,
+                            Sm3LightPolicy::DirectionalTextureLm,
+                        )
+                        .is_none_or(|(_, p)| !matches!(p, Sm3LightPolicy::DirectionalTextureLm))
+                    })
+                    && let Some(tmr) = library
+                        .ref_cache
+                        .find_terrain_tmr_material_map(mat_short, tmat_short)
+                    && select_basepass_ps_ref_for_vf(
+                        tmr,
+                        Sm3VertexFactoryKind::Terrain,
+                        Sm3LightPolicy::DirectionalTextureLm,
+                    )
+                    .is_some_and(|(_, p)| matches!(p, Sm3LightPolicy::DirectionalTextureLm))
+                {
+                    shader_map = Some(tmr);
+                }
                 let Some(shader_map) = shader_map else {
                     all_ok = false;
                     break;
                 };
-                let has_tex_lm = layer.lm0_view.is_some() && layer.lm1_view.is_some();
                 let has_shadow = layer.shadow_view.is_some();
                 let unlit_plus_sun = !has_tex_lm
                     && select_basepass_ps_ref_for_vf(
@@ -5128,7 +5167,7 @@ impl Sm3TerrainRuntime {
                         terrain_vertex_bytes,
                         depth_format,
                         front_face,
-                        &indoor_zones,
+                        terrain_indoor_zones,
                     )
                     .map(Arc::new);
                     if built.is_some() {
@@ -5557,6 +5596,22 @@ impl Sm3TerrainRuntime {
         if let Some(ref arena) = self.uniform_arena {
             queue.write_buffer(arena, 0, &self.uniform_staging);
         }
+    }
+
+    /// Returns per-slot `Some([bool; 4])` lightmap-bound flags for a bound terrain mesh `mesh_idx`,
+    /// indicating which layer slots actually compiled a `LightMapTexture` SM3 shader (so
+    /// `fs_dynamic_lights` only skips `is_static_baked` point lights on layers that truly sample a
+    /// baked lightmap), or `None` when `mesh_idx` is not bound to SM3.
+    pub fn mesh_layer_has_lightmap(&self, mesh_idx: usize) -> Option<[bool; 4]> {
+        let layers = self.meshes.get(mesh_idx)?.as_ref()?;
+        let mut out = [false; 4];
+        for layer in layers {
+            let slot = layer.slot as usize;
+            if slot < out.len() {
+                out[slot] = layer.has_lightmap;
+            }
+        }
+        Some(out)
     }
 
     /// Rebinds `LightAttenuationTexture` across every bound terrain SM3 pass that samples it,

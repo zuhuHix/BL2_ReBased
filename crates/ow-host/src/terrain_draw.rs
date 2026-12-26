@@ -145,7 +145,7 @@ struct LayerParams {
     // xy = uv scale, zw = uv pan
     uv_scale_pan: array<vec4<f32>, 4>,
     // x = cos(rot), y = sin(rot), z = normal_map_strength (0.0 disables cooked *_Nrm),
-    // w = slot 0: has_lightmap (1.0 = baked FLightMap2D bound, 0.0 = unlightmapped)
+    // w = per-layer has_lightmap (1.0 = layer samples baked FLightMap2D, 0.0 = unlightmapped)
     uv_rot: array<vec4<f32>, 4>,
 };
 
@@ -728,7 +728,16 @@ fn fs_dynamic_lights(in: VertexOut, @builtin(front_facing) front: bool) -> @loca
         unit_n = perturb_terrain_normal(unit_n, dp1, dp2, duv1, duv2, blend_nrm_xy, blend_nrm_z);
     }
 
-    let has_lm = layer_params.uv_rot[0].w > 0.5;
+    let lm_coverage = clamp(
+        layer_params.uv_rot[i0].w * w.x
+            + layer_params.uv_rot[i1].w * w.y
+            + layer_params.uv_rot[i2].w * w.z
+            + layer_params.uv_rot[i3].w * w.w,
+        0.0,
+        1.0,
+    );
+    let has_lm = lm_coverage >= 0.999;
+    let static_weight = 1.0 - lm_coverage;
     var dynamic_sum = vec3<f32>(0.0);
     var static_sum = vec3<f32>(0.0);
     for (var i = 0u; i < light_count; i = i + 1u) {
@@ -784,7 +793,8 @@ fn fs_dynamic_lights(in: VertexOut, @builtin(front_facing) front: bool) -> @loca
         }
     }
     let exposure = frame.camera_pos_exposure.w;
-    let diffuse_add = albedo * (dynamic_sum * exposure + static_sum * (exposure * 0.25));
+    let diffuse_add =
+        albedo * (dynamic_sum * exposure + static_sum * (exposure * 0.25 * static_weight));
     return vec4<f32>(min(diffuse_add, vec3<f32>(4.0)), 0.0);
 }
 "#;
@@ -1656,13 +1666,29 @@ pub fn pack_layer_params_with_normals(
 }
 
 /// Packs per-layer UV scale/pan/rotation metadata, per-layer cooked normal-map strengths, and the
-/// per-mesh `has_lightmap` flag (packed into `uv_rot[0].w`) into the
+/// per-mesh `has_lightmap` flag (splatted across all 4 `uv_rot[slot].w` lanes) into the
 /// [`TERRAIN_LAYER_PARAMS_BYTES`]-byte WGSL `LayerParams` layout so `fs_dynamic_lights` skips
-/// `is_static_baked` point lights on lightmapped terrain batches.
+/// `is_static_baked` point lights on lightmapped terrain layers.
 pub fn pack_layer_params_with_normals_and_lightmap(
     layers: &[TerrainLayerInfo],
     normal_strengths: [f32; MAX_BLEND_LAYERS],
     has_lightmap: bool,
+) -> Result<[u8; TERRAIN_LAYER_PARAMS_BYTES], TerrainDrawError> {
+    pack_layer_params_with_normals_and_layer_lightmaps(
+        layers,
+        normal_strengths,
+        [has_lightmap; MAX_BLEND_LAYERS],
+    )
+}
+
+/// Packs per-layer UV scale/pan/rotation metadata, per-layer cooked normal-map strengths, and
+/// exact per-layer `layer_has_lightmap` flags (packed into `uv_rot[slot].w`) into the
+/// [`TERRAIN_LAYER_PARAMS_BYTES`]-byte WGSL `LayerParams` layout so `fs_dynamic_lights` skips
+/// `is_static_baked` point lights only on layers that truly sample a baked `FLightMap2D`.
+pub fn pack_layer_params_with_normals_and_layer_lightmaps(
+    layers: &[TerrainLayerInfo],
+    normal_strengths: [f32; MAX_BLEND_LAYERS],
+    layer_has_lightmap: [bool; MAX_BLEND_LAYERS],
 ) -> Result<[u8; TERRAIN_LAYER_PARAMS_BYTES], TerrainDrawError> {
     if !normal_strengths.iter().all(|s| s.is_finite() && *s >= 0.0) {
         return Err(TerrainDrawError::NonFiniteData("layer normal strength"));
@@ -1698,7 +1724,7 @@ pub fn pack_layer_params_with_normals_and_lightmap(
         push(c);
         push(s);
         push(normal_strengths[slot]);
-        push(if slot == 0 && has_lightmap { 1.0 } else { 0.0 });
+        push(if layer_has_lightmap[slot] { 1.0 } else { 0.0 });
     }
     debug_assert_eq!(pos, TERRAIN_LAYER_PARAMS_BYTES);
     Ok(out)
@@ -2188,6 +2214,8 @@ struct GpuTerrainMesh {
     bounds: TerrainAabb,
     chunks: Vec<TerrainChunkRange>,
     layer_group: wgpu::BindGroup,
+    layer_params_buffer: wgpu::Buffer,
+    normal_strengths: [f32; MAX_BLEND_LAYERS],
     layers: Vec<TerrainLayerInfo>,
     diffuse_views: [Arc<wgpu::TextureView>; MAX_BLEND_LAYERS],
     normal_views: [Arc<wgpu::TextureView>; MAX_BLEND_LAYERS],
@@ -2915,7 +2943,7 @@ impl TerrainRenderer {
             let layer_params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("terrain layer params"),
                 contents: &layer_params_bytes,
-                usage: wgpu::BufferUsages::UNIFORM,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
 
             let layer_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -2994,6 +3022,8 @@ impl TerrainRenderer {
                 bounds: packed_chunks.mesh_bounds,
                 chunks: packed_chunks.chunks,
                 layer_group,
+                layer_params_buffer: layer_params_buf,
+                normal_strengths,
                 layers: mesh.layers.iter().take(MAX_BLEND_LAYERS).cloned().collect(),
                 diffuse_views,
                 normal_views,
@@ -3319,6 +3349,17 @@ impl TerrainRenderer {
             resolve_tex_view,
         );
         let stats = runtime.stats.clone();
+        for (mi, mesh) in self.meshes.iter().enumerate() {
+            if let Some(per_layer_lm) = runtime.mesh_layer_has_lightmap(mi)
+                && let Ok(bytes) = pack_layer_params_with_normals_and_layer_lightmaps(
+                    &mesh.layers,
+                    mesh.normal_strengths,
+                    per_layer_lm,
+                )
+            {
+                queue.write_buffer(&mesh.layer_params_buffer, 0, &bytes);
+            }
+        }
         self.sm3_runtime = Some(runtime);
         stats
     }
