@@ -20,6 +20,7 @@
 //! by name. An actor class that does not declare one is a typed error, never a default.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use ow_core::{FixedHashSet, NotYet, ParityMode};
@@ -91,6 +92,316 @@ pub fn enable_headless_destroy_presentation(vm: &mut Vm) -> Result<(), VmError> 
 
 fn headless_destroy_presentation(vm: &Vm) -> bool {
     vm.parity == ParityMode::Off && vm.service::<HeadlessDestroyPresentation>().is_some()
+}
+
+/// Registration key for [`EffectsCoordinatorState`].
+pub const EFFECTS_COORDINATOR_SERVICE_KEY: &str = "EffectsCoordinatorState";
+/// Default maximum number of lifecycle records retained by [`EffectsCoordinatorState`] (Off mode, UNVERIFIED).
+pub const DEFAULT_MAX_EFFECT_RECORDS: usize = 1024;
+/// Absolute upper bound accepted for [`EffectsCoordinatorState`] / [`GfxManagerNotificationStub`] record caps.
+pub const HARD_MAX_EFFECT_RECORDS: usize = 16_384;
+/// Maximum byte length retained for an effect or notification record label (UTF-8 char-boundary truncated).
+const MAX_RECORD_LABEL_BYTES: usize = 128;
+/// Harness input line logged when [`enable_effects_coordinator`] is enabled in `ParityMode::Off`.
+pub const EFFECTS_COORDINATOR_ENABLED_LINE: &str =
+    "harness input: bounded Off-mode EffectsCoordinator enabled (UNVERIFIED)";
+/// Per-call harness input line logged when `WillowEffectCoordinator.PopAllEffects` is recorded in Off mode.
+pub const EFFECTS_COORDINATOR_RECORDED_LINE: &str =
+    "harness input: Actor.Destroy recorded WillowEffectCoordinator.PopAllEffects (bounded Off-mode coordinator; UNVERIFIED)";
+
+/// Registration key for [`GfxManagerNotificationStub`].
+pub const GFX_MANAGER_STUB_KEY: &str = "GfxManagerNotificationStub";
+/// Harness input line logged when [`enable_gfx_manager_notifications`] is enabled in `ParityMode::Off`.
+pub const GFX_MANAGER_NOTIFICATIONS_ENABLED_LINE: &str =
+    "harness input: bounded Off-mode GFxManager actor-destroy notifications enabled (UNVERIFIED)";
+/// Per-call harness input line logged when `GFxMovieManager.UnregisterTarget` is recorded in Off mode.
+pub const GFX_MANAGER_RECORDED_LINE: &str =
+    "harness input: Actor.Destroy recorded GFxMovieManager.UnregisterTarget (bounded Off-mode stub; UNVERIFIED)";
+
+fn truncate_record_label(label: &str) -> String {
+    if label.len() <= MAX_RECORD_LABEL_BYTES {
+        return label.to_string();
+    }
+    let mut end = MAX_RECORD_LABEL_BYTES;
+    while end > 0 && !label.is_char_boundary(end) {
+        end -= 1;
+    }
+    label[..end].to_string()
+}
+
+/// Lifecycle event kind recorded by [`EffectsCoordinatorState`] (`ParityMode::Off` only; **UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EffectEventKind {
+    /// A coordinated effect was dispatched or queued against an actor.
+    Dispatched,
+    /// Active coordinated effects were popped because an actor was destroyed.
+    PoppedOnDestroy,
+    /// A coordinated effect was explicitly popped/stopped.
+    Popped,
+}
+
+/// One bounded entry inside [`EffectsCoordinatorState`] (`ParityMode::Off` only; **UNVERIFIED**).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectRecord {
+    /// Monotonic 0-based sequence number assigned when accepted.
+    pub seq: u64,
+    /// Lifecycle event kind.
+    pub kind: EffectEventKind,
+    /// Target actor (or destroyed actor).
+    pub actor: ObjRef,
+    /// Optional coordinator or process object handle involved.
+    pub process: Option<ObjRef>,
+    /// Bounded UTF-8 event label.
+    pub label: String,
+    /// Number of `TheEffectsCoordinator.Processes` entries observed at notification time.
+    pub process_count: usize,
+}
+
+/// Opt-in, bounded `ParityMode::Off` coordinator for `WillowEffectCoordinator` dispatch and destroy-time
+/// `PopAllEffects` recording (**UNVERIFIED** in the running game).
+///
+/// Never installed automatically: existing `ParityMode::Off` callers that do not opt in (and Hub Ruling R1
+/// [`HeadlessDestroyPresentation`] callers) preserve their exact prior behavior, including returning
+/// [`EFFECTS_COORDINATOR_NOT_PORTED`]. In `ParityMode::Reference`, [`enable_effects_coordinator`] refuses with
+/// [`VmError::Registration`].
+///
+/// **No invented layouts:** destroy-time handling records the event without mutating unverified fields inside
+/// `TheEffectsCoordinator.Processes` entries.
+#[derive(Debug)]
+pub struct EffectsCoordinatorState {
+    max_records: usize,
+    next_seq: u64,
+    dropped_records: u64,
+    records: VecDeque<EffectRecord>,
+}
+
+impl EffectsCoordinatorState {
+    /// Creates an empty coordinator with record capacity clamped to `0..=HARD_MAX_EFFECT_RECORDS`.
+    pub fn new(max_records: usize) -> Self {
+        EffectsCoordinatorState {
+            max_records: max_records.min(HARD_MAX_EFFECT_RECORDS),
+            next_seq: 0,
+            dropped_records: 0,
+            records: VecDeque::new(),
+        }
+    }
+
+    pub fn max_records(&self) -> usize {
+        self.max_records
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    /// Number of events dropped because `len() == max_records()`.
+    pub fn dropped_records(&self) -> u64 {
+        self.dropped_records
+    }
+
+    /// Returns a deterministic oldest-first snapshot of retained records.
+    pub fn snapshot(&self) -> Vec<EffectRecord> {
+        self.records.iter().cloned().collect()
+    }
+
+    /// Removes and returns all retained records in oldest-first order (sequence numbers keep advancing).
+    pub fn drain(&mut self) -> Vec<EffectRecord> {
+        self.records.drain(..).collect()
+    }
+
+    /// Clears all retained records (sequence and drop counters are preserved).
+    pub fn clear(&mut self) {
+        self.records.clear();
+    }
+
+    /// Appends a bounded record, returning `true` if stored or `false` if capped (incrementing `dropped_records`).
+    pub fn record(
+        &mut self,
+        kind: EffectEventKind,
+        actor: ObjRef,
+        process: Option<ObjRef>,
+        label: &str,
+        process_count: usize,
+    ) -> bool {
+        if self.records.len() >= self.max_records {
+            self.dropped_records = self.dropped_records.saturating_add(1);
+            return false;
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.records.push_back(EffectRecord {
+            seq,
+            kind,
+            actor,
+            process,
+            label: truncate_record_label(label),
+            process_count,
+        });
+        true
+    }
+
+    /// Records a coordinated effect dispatch for `actor`.
+    pub fn dispatch_effect(&mut self, actor: ObjRef, process: Option<ObjRef>, label: &str) -> bool {
+        self.record(EffectEventKind::Dispatched, actor, process, label, 0)
+    }
+
+    /// Records an explicit effect pop/stop for `actor`.
+    pub fn pop_effect(&mut self, actor: ObjRef, process: Option<ObjRef>, label: &str) -> bool {
+        self.record(EffectEventKind::Popped, actor, process, label, 0)
+    }
+
+    /// Records a destroy-time `PopAllEffects` notification for `actor`.
+    pub fn pop_all_for_actor(
+        &mut self,
+        actor: ObjRef,
+        coordinator: Option<ObjRef>,
+        process_count: usize,
+    ) -> bool {
+        self.record(
+            EffectEventKind::PoppedOnDestroy,
+            actor,
+            coordinator,
+            "PopAllEffects",
+            process_count,
+        )
+    }
+}
+
+/// Enables [`EffectsCoordinatorState`] in `ParityMode::Off`, logging [`EFFECTS_COORDINATOR_ENABLED_LINE`].
+/// Refuses in `ParityMode::Reference` or if already enabled.
+pub fn enable_effects_coordinator(
+    vm: &mut Vm,
+    max_records: usize,
+) -> Result<Rc<RefCell<EffectsCoordinatorState>>, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: EFFECTS_COORDINATOR_SERVICE_KEY.to_string(),
+            reason: "bounded EffectsCoordinator dispatch/recording is Off-mode only; Reference binds nothing",
+        });
+    }
+    let service = vm.add_service(EffectsCoordinatorState::new(max_records))?;
+    vm.log.push(EFFECTS_COORDINATOR_ENABLED_LINE.to_string());
+    Ok(service)
+}
+
+/// Returns the installed [`EffectsCoordinatorState`] service in `ParityMode::Off`, if any.
+pub fn effects_coordinator(vm: &Vm) -> Option<Rc<RefCell<EffectsCoordinatorState>>> {
+    if vm.parity != ParityMode::Off {
+        return None;
+    }
+    vm.service::<EffectsCoordinatorState>()
+}
+
+fn effects_coordinator_enabled(vm: &Vm) -> bool {
+    vm.parity == ParityMode::Off && vm.service::<EffectsCoordinatorState>().is_some()
+}
+
+/// One bounded `GFxMovieManager.UnregisterTarget` record (`ParityMode::Off` only; **UNVERIFIED**).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GfxUnregisterRecord {
+    /// Monotonic 0-based sequence number assigned when accepted.
+    pub seq: u64,
+    /// Destroyed actor implementing `IGFxActorMovie`.
+    pub actor: ObjRef,
+    /// `TheGFxManager` object handle observed at notification time.
+    pub manager: ObjRef,
+    /// Number of `MoviePools` entries observed at notification time.
+    pub pool_count: usize,
+}
+
+/// Opt-in, bounded `ParityMode::Off` recorder for `GFxMovieManager.UnregisterTarget` notifications during
+/// `Actor.Destroy` (**UNVERIFIED** in game). Refuses in `ParityMode::Reference`.
+#[derive(Debug)]
+pub struct GfxManagerNotificationStub {
+    max_records: usize,
+    next_seq: u64,
+    dropped_records: u64,
+    records: VecDeque<GfxUnregisterRecord>,
+}
+
+impl GfxManagerNotificationStub {
+    /// Creates an empty recorder with capacity clamped to `0..=HARD_MAX_EFFECT_RECORDS`.
+    pub fn new(max_records: usize) -> Self {
+        GfxManagerNotificationStub {
+            max_records: max_records.min(HARD_MAX_EFFECT_RECORDS),
+            next_seq: 0,
+            dropped_records: 0,
+            records: VecDeque::new(),
+        }
+    }
+
+    pub fn max_records(&self) -> usize {
+        self.max_records
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    pub fn dropped_records(&self) -> u64 {
+        self.dropped_records
+    }
+
+    pub fn snapshot(&self) -> Vec<GfxUnregisterRecord> {
+        self.records.iter().cloned().collect()
+    }
+
+    pub fn drain(&mut self) -> Vec<GfxUnregisterRecord> {
+        self.records.drain(..).collect()
+    }
+
+    pub fn record_unregister(&mut self, actor: ObjRef, manager: ObjRef, pool_count: usize) -> bool {
+        if self.records.len() >= self.max_records {
+            self.dropped_records = self.dropped_records.saturating_add(1);
+            return false;
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.records.push_back(GfxUnregisterRecord {
+            seq,
+            actor,
+            manager,
+            pool_count,
+        });
+        true
+    }
+}
+
+/// Enables [`GfxManagerNotificationStub`] in `ParityMode::Off`, logging [`GFX_MANAGER_NOTIFICATIONS_ENABLED_LINE`].
+/// Refuses in `ParityMode::Reference` or if already enabled.
+pub fn enable_gfx_manager_notifications(
+    vm: &mut Vm,
+    max_records: usize,
+) -> Result<Rc<RefCell<GfxManagerNotificationStub>>, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: GFX_MANAGER_STUB_KEY.to_string(),
+            reason: "bounded GFxManager actor-destroy notifications are Off-mode only; Reference binds nothing",
+        });
+    }
+    let service = vm.add_service(GfxManagerNotificationStub::new(max_records))?;
+    vm.log.push(GFX_MANAGER_NOTIFICATIONS_ENABLED_LINE.to_string());
+    Ok(service)
+}
+
+/// Returns the installed [`GfxManagerNotificationStub`] service in `ParityMode::Off`, if any.
+pub fn gfx_manager_notifications(vm: &Vm) -> Option<Rc<RefCell<GfxManagerNotificationStub>>> {
+    if vm.parity != ParityMode::Off {
+        return None;
+    }
+    vm.service::<GfxManagerNotificationStub>()
+}
+
+fn gfx_manager_notifications_enabled(vm: &Vm) -> bool {
+    vm.parity == ParityMode::Off && vm.service::<GfxManagerNotificationStub>().is_some()
 }
 
 /// `ROLE_Authority` (NATIVE_ENGINE_CORE.md, "Conventions": the value is 3).
@@ -576,6 +887,11 @@ fn unlink(space: &mut ObjectSpace, holder: ObjRef, list: WorldList, o: ObjRef) -
 // The level's actor list
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Default per-walk iteration cap for `ParityMode::Off` actor walk helpers (UNVERIFIED host safety guard).
+pub const DEFAULT_MAX_WALK_ITERATIONS: usize = 65_536;
+/// Absolute upper bound accepted by [`Actors::set_max_walk_iterations`].
+pub const HARD_MAX_WALK_ITERATIONS: usize = 1_048_576;
+
 /// The persistent level's actor list and play state (module documentation). A VM service.
 #[derive(Debug)]
 pub struct Actors {
@@ -587,6 +903,8 @@ pub struct Actors {
     destroying: Vec<ObjRef>,
     /// The engine's local players' controllers, in player index order (`Actor.LocalPlayerControllers`).
     local_players: Vec<ObjRef>,
+    /// Per-walk iteration cap for `ParityMode::Off` walk helpers (`1..=HARD_MAX_WALK_ITERATIONS`).
+    max_walk_iterations: usize,
 }
 
 impl Actors {
@@ -600,7 +918,18 @@ impl Actors {
             world_info: None,
             destroying: Vec::new(),
             local_players: Vec::new(),
+            max_walk_iterations: DEFAULT_MAX_WALK_ITERATIONS,
         }
+    }
+
+    pub fn max_walk_iterations(&self) -> usize {
+        self.max_walk_iterations
+    }
+
+    /// Sets the per-walk iteration cap used by `ParityMode::Off` actor walk helpers (clamped to
+    /// `1..=HARD_MAX_WALK_ITERATIONS`). Does not change `Actors::walk` in `ParityMode::Reference`.
+    pub fn set_max_walk_iterations(&mut self, cap: usize) {
+        self.max_walk_iterations = cap.clamp(1, HARD_MAX_WALK_ITERATIONS);
     }
 
     pub fn actor_class(&self) -> ClassId {
@@ -722,8 +1051,8 @@ impl Actors {
     }
 
     /// `Actor.ChildActors` walk (NATIVE_ENGINE_CORE.md, UNVERIFIED in game): walks the level actor list in
-    /// deterministic spawn/list order, skips destroyed actors, and yields actors whose `Owner == Some(owner)` and
-    /// whose class matches `base_class` (or all actor classes when `None`).
+    /// deterministic spawn/list order (capped at [`Actors::max_walk_iterations`]), skips destroyed actors, and yields
+    /// actors whose `Owner == Some(owner)` and whose class matches `base_class` (or all actor classes when `None`).
     pub fn walk_children(
         &self,
         space: &ObjectSpace,
@@ -731,7 +1060,7 @@ impl Actors {
         base_class: Option<ClassId>,
     ) -> Result<Vec<ObjRef>, VmError> {
         let mut out = Vec::new();
-        for &o in &self.list {
+        for &o in self.list.iter().take(self.max_walk_iterations) {
             if is_destroyed(space, o)? {
                 continue;
             }
@@ -746,7 +1075,7 @@ impl Actors {
     }
 
     /// `Actor.BasedActors` walk (NATIVE_ENGINE_CORE.md, UNVERIFIED in game): walks `base_actor.Attached` in array
-    /// order, skips null and destroyed entries, and applies `base_class`.
+    /// order (capped at [`Actors::max_walk_iterations`]), skips null and destroyed entries, and applies `base_class`.
     pub fn walk_based(
         &self,
         space: &ObjectSpace,
@@ -754,7 +1083,11 @@ impl Actors {
         base_class: Option<ClassId>,
     ) -> Result<Vec<ObjRef>, VmError> {
         let mut out = Vec::new();
-        for o in objects(space, base_actor, "Attached")?.into_iter().flatten() {
+        for o in objects(space, base_actor, "Attached")?
+            .into_iter()
+            .take(self.max_walk_iterations)
+            .flatten()
+        {
             if is_destroyed(space, o)? {
                 continue;
             }
@@ -766,7 +1099,7 @@ impl Actors {
     }
 
     /// `Actor.TouchingActors` walk (NATIVE_ENGINE_CORE.md, UNVERIFIED in game): walks `actor.Touching` in array
-    /// order, skips null and destroyed entries, and applies `base_class`.
+    /// order (capped at [`Actors::max_walk_iterations`]), skips null and destroyed entries, and applies `base_class`.
     pub fn walk_touching(
         &self,
         space: &ObjectSpace,
@@ -774,7 +1107,11 @@ impl Actors {
         base_class: Option<ClassId>,
     ) -> Result<Vec<ObjRef>, VmError> {
         let mut out = Vec::new();
-        for o in objects(space, actor, "Touching")?.into_iter().flatten() {
+        for o in objects(space, actor, "Touching")?
+            .into_iter()
+            .take(self.max_walk_iterations)
+            .flatten()
+        {
             if is_destroyed(space, o)? {
                 continue;
             }
@@ -785,8 +1122,9 @@ impl Actors {
         Ok(out)
     }
 
-    /// `Actor.RadiusActors` walk (UNVERIFIED in game): walks the level actor list in deterministic order, returning
-    /// non-destroyed actors matching `base_class` whose finite `Location` lies within `radius` of `origin`.
+    /// `Actor.RadiusActors` walk (UNVERIFIED in game): walks the level actor list in deterministic order
+    /// (capped at [`Actors::max_walk_iterations`]), returning non-destroyed actors matching `base_class` whose finite
+    /// `Location` lies within `radius` of `origin`.
     /// Non-finite/non-positive `radius` or non-finite `origin` yields an empty list.
     pub fn walk_radius(
         &self,
@@ -800,7 +1138,7 @@ impl Actors {
         }
         let r_sq = f64::from(radius) * f64::from(radius);
         let mut out = Vec::new();
-        for &o in &self.list {
+        for &o in self.list.iter().take(self.max_walk_iterations) {
             if is_destroyed(space, o)? || !class_matches(space, o, base_class)? {
                 continue;
             }
@@ -815,8 +1153,9 @@ impl Actors {
     }
 
     /// `Actor.CollidingActors` walk (NATIVE_ENGINE_CORE.md, UNVERIFIED in game): walks the level actor list in
-    /// deterministic order, requiring `bCollideActors == true`, matching `base_class` and optional `interface_class`,
-    /// and testing either point-in-sphere (`!use_overlap`) or cylinder-sphere overlap (`use_overlap`).
+    /// deterministic order (capped at [`Actors::max_walk_iterations`]), requiring `bCollideActors == true`, matching
+    /// `base_class` and optional `interface_class`, and testing either point-in-sphere (`!use_overlap`) or
+    /// cylinder-sphere overlap (`use_overlap`).
     /// Non-finite/non-positive `radius` or non-finite `origin` yields an empty list.
     pub fn walk_colliding(
         &self,
@@ -832,7 +1171,7 @@ impl Actors {
         }
         let space = &vm.space;
         let mut out = Vec::new();
-        for &o in &self.list {
+        for &o in self.list.iter().take(self.max_walk_iterations) {
             if is_destroyed(space, o)?
                 || !class_matches(space, o, base_class)?
                 || !interface_matches(vm, o, interface_class)?
@@ -851,8 +1190,8 @@ impl Actors {
     }
 
     /// `Actor.OverlappingActors` walk (NATIVE_ENGINE_CORE.md, UNVERIFIED in game): walks the level actor list in
-    /// deterministic order without requiring `bCollideActors`, optionally skipping `bHidden` actors, and testing
-    /// cylinder-sphere overlap against `(origin, radius)`.
+    /// deterministic order (capped at [`Actors::max_walk_iterations`]) without requiring `bCollideActors`, optionally
+    /// skipping `bHidden` actors, and testing cylinder-sphere overlap against `(origin, radius)`.
     /// Non-finite/non-positive `radius` or non-finite `origin` yields an empty list.
     pub fn walk_overlapping(
         &self,
@@ -866,7 +1205,7 @@ impl Actors {
             return Ok(Vec::new());
         }
         let mut out = Vec::new();
-        for &o in &self.list {
+        for &o in self.list.iter().take(self.max_walk_iterations) {
             if is_destroyed(space, o)?
                 || !class_matches(space, o, base_class)?
                 || (ignore_hidden && actor_is_hidden(space, o)?)
@@ -884,9 +1223,10 @@ impl Actors {
     }
 
     /// `Actor.VisibleActors` walk (NATIVE_ENGINE_CORE.md, UNVERIFIED in game): walks the level actor list in
-    /// deterministic order, skipping destroyed and `bHidden` actors; when `radius > 0.0`, candidates must be strictly
-    /// closer than `radius` (radius `0.0` means unlimited); checks line of sight from `origin` to candidate `Location`
-    /// via installed `WorldCollisionProvider` (or `SpawnCollision`, else unobstructed).
+    /// deterministic order (capped at [`Actors::max_walk_iterations`]), skipping destroyed and `bHidden` actors; when
+    /// `radius > 0.0`, candidates must be strictly closer than `radius` (radius `0.0` means unlimited); checks line of
+    /// sight from `origin` to candidate `Location` via installed `WorldCollisionProvider` (or `SpawnCollision`, else
+    /// unobstructed).
     /// Non-finite or negative `radius`, or non-finite `origin`, yields an empty list.
     pub fn walk_visible(
         &self,
@@ -905,7 +1245,7 @@ impl Actors {
             None
         };
         let mut out = Vec::new();
-        for &o in &self.list {
+        for &o in self.list.iter().take(self.max_walk_iterations) {
             if is_destroyed(space, o)?
                 || !class_matches(space, o, base_class)?
                 || actor_is_hidden(space, o)?
@@ -928,8 +1268,9 @@ impl Actors {
     }
 
     /// `Actor.VisibleCollidingActors` walk (NATIVE_ENGINE_CORE.md, UNVERIFIED in game): overlap-style candidate
-    /// selection requiring `bCollideActors == true` with optional `ignore_hidden` and `interface_class`, followed by
-    /// a line-of-sight sweep (unless `skip_trace_test` is true) using `extent`.
+    /// selection (capped at [`Actors::max_walk_iterations`]) requiring `bCollideActors == true` with optional
+    /// `ignore_hidden` and `interface_class`, followed by a line-of-sight sweep (unless `skip_trace_test` is true)
+    /// using `extent`.
     /// Non-finite/non-positive `radius`, non-finite `origin`, or non-finite/negative `extent` yields an empty list.
     #[allow(clippy::too_many_arguments)]
     pub fn walk_visible_colliding(
@@ -952,7 +1293,7 @@ impl Actors {
         }
         let space = &vm.space;
         let mut out = Vec::new();
-        for &o in &self.list {
+        for &o in self.list.iter().take(self.max_walk_iterations) {
             if is_destroyed(space, o)?
                 || !class_matches(space, o, base_class)?
                 || !interface_matches(vm, o, interface_class)?
@@ -972,6 +1313,124 @@ impl Actors {
             }
         }
         Ok(out)
+    }
+
+    /// `Actor.ComponentList` walk (`ParityMode::Off` only; **UNVERIFIED** in game): walks `actor.Components` in array
+    /// order (capped at [`Actors::max_walk_iterations`]), skips null and destroyed entries, and applies `base_class`.
+    /// Returns an empty list if `Components` is undeclared on `actor`.
+    pub fn walk_components(
+        &self,
+        space: &ObjectSpace,
+        actor: ObjRef,
+        base_class: Option<ClassId>,
+    ) -> Result<Vec<ObjRef>, VmError> {
+        let mut out = Vec::new();
+        for comp in read_opt_object_array(space, actor, "Components")
+            .into_iter()
+            .take(self.max_walk_iterations)
+        {
+            if !space.heap.contains(comp) || space.heap.get(comp)?.destroyed {
+                continue;
+            }
+            if class_matches(space, comp, base_class)? {
+                out.push(comp);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `Actor.AllOwnedComponents` walk (`ParityMode::Off` only; **UNVERIFIED** in game): cycle-safe BFS across
+    /// `actor.Components` and `actor.AllOwnedComponents` (and nested `Components` / `AllOwnedComponents` arrays),
+    /// capped at [`Actors::max_walk_iterations`] visited nodes/entries so cyclic or hostile graphs always terminate.
+    pub fn walk_all_owned_components(
+        &self,
+        space: &ObjectSpace,
+        actor: ObjRef,
+        base_class: Option<ClassId>,
+    ) -> Result<Vec<ObjRef>, VmError> {
+        let limit = self.max_walk_iterations;
+        let mut out = Vec::new();
+        let mut visited = FixedHashSet::default();
+        let mut queue = VecDeque::new();
+        let mut steps = 0usize;
+
+        'seed: for prop in ["Components", "AllOwnedComponents"] {
+            for comp in read_opt_object_array(space, actor, prop) {
+                if steps >= limit {
+                    break 'seed;
+                }
+                steps += 1;
+                if visited.insert(comp) {
+                    queue.push_back(comp);
+                }
+            }
+        }
+
+        while let Some(comp) = queue.pop_front() {
+            if !space.heap.contains(comp) || space.heap.get(comp)?.destroyed {
+                continue;
+            }
+            if class_matches(space, comp, base_class)? {
+                out.push(comp);
+            }
+            if steps >= limit {
+                continue;
+            }
+            'children: for prop in ["Components", "AllOwnedComponents"] {
+                for child in read_opt_object_array(space, comp, prop) {
+                    if steps >= limit {
+                        break 'children;
+                    }
+                    steps += 1;
+                    if visited.insert(child) {
+                        queue.push_back(child);
+                    }
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// `Actor.TraceActors` walk (`ParityMode::Off` only; **UNVERIFIED** in game): tests segment `[start, end]`
+    /// inflated by `extent` against each colliding actor's cylinder (capped at [`Actors::max_walk_iterations`]),
+    /// returning hits sorted deterministically front-to-back by entry parameter `t`, tie-broken by level list index.
+    /// Non-finite `start`/`end`/`extent` or negative `extent` components yield an empty list.
+    pub fn walk_trace(
+        &self,
+        vm: &Vm,
+        start: [f32; 3],
+        end: [f32; 3],
+        extent: [f32; 3],
+        base_class: Option<ClassId>,
+    ) -> Result<Vec<ObjRef>, VmError> {
+        if !start.iter().all(|v| v.is_finite())
+            || !end.iter().all(|v| v.is_finite())
+            || !extent.iter().all(|v| v.is_finite() && *v >= 0.0)
+        {
+            return Ok(Vec::new());
+        }
+        let space = &vm.space;
+        let mut hits: Vec<(f64, usize, ObjRef)> = Vec::new();
+        for (idx, &o) in self.list.iter().enumerate().take(self.max_walk_iterations) {
+            if is_destroyed(space, o)?
+                || !class_matches(space, o, base_class)?
+                || !flag(space, o, "bCollideActors")?
+            {
+                continue;
+            }
+            let Some(loc) = actor_location(space, o)? else {
+                continue;
+            };
+            let (cyl_r, cyl_hh) = actor_cylinder_dimensions(space, o);
+            let r = f64::from(cyl_r) + f64::from(extent[0].max(extent[1]));
+            let hh = f64::from(cyl_hh) + f64::from(extent[2]);
+            if let Some(t_enter) = segment_hits_cylinder(start, end, loc, r, hh) {
+                hits.push((t_enter, idx, o));
+            }
+        }
+        hits.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        Ok(hits.into_iter().map(|(_, _, o)| o).collect())
     }
 
     fn remove(&mut self, actor: ObjRef) {
@@ -2324,11 +2783,13 @@ fn dying_begin_state(vm: &mut Vm, this: Option<ObjRef>, body: &mut ow_vm::api::S
     body(vm)
 }
 
-/// Headless presentation log actions staged by [`plan_engine_notification`] (commit-only so preflight stays pure).
+/// Commit-time actions staged by [`plan_engine_notification`] (pure preflight never logs or records).
 #[derive(Debug, Default, Clone, Copy)]
 struct NotifyPlan {
     log_effects_coordinator: bool,
+    record_effects_coordinator: Option<(ObjRef, usize)>,
     log_gfx_manager: bool,
+    record_gfx_manager: Option<(ObjRef, usize)>,
 }
 
 /// Staged `GearboxMind.MyRuleEngine` teardown for an idle `RuleEngine` (`NATIVE_ACTOR_DESTROY_ENGINE_NOTIFICATION.md`
@@ -2969,12 +3430,14 @@ fn plan_engine_notification(vm: &Vm, actor: ObjRef) -> Result<NotifyPlan, VmErro
     let space = &vm.space;
     let mut plan = NotifyPlan::default();
 
-    // Layer 1: WillowGlobals.TheEffectsCoordinator -> Processes (visual/audio; Hub Ruling R1).
+    // Layer 1: WillowGlobals.TheEffectsCoordinator -> Processes (visual/audio; Hub Ruling R1 or bounded Off coordinator).
     if let Some((_, Some(ec))) = opt_strict_object(space, globals, "TheEffectsCoordinator")? {
         ensure_resident_for_destroy(vm, ec, "Actor.Destroy: TheEffectsCoordinator")?;
         let (_, procs) = strict_array(space, ec, "Processes")?;
         if !procs.is_empty() {
-            if headless_destroy_presentation(vm) {
+            if effects_coordinator_enabled(vm) {
+                plan.record_effects_coordinator = Some((ec, procs.len()));
+            } else if headless_destroy_presentation(vm) {
                 plan.log_effects_coordinator = true;
             } else {
                 return Err(NotYet::not_ported(EFFECTS_COORDINATOR_NOT_PORTED, RECORD_ENGINE_NOTIFICATION).into());
@@ -3002,7 +3465,9 @@ fn plan_engine_notification(vm: &Vm, actor: ObjRef) -> Result<NotifyPlan, VmErro
             Ok(true) => {
                 let (_, pools) = strict_array(space, gfx, "MoviePools")?;
                 if !pools.is_empty() {
-                    if headless_destroy_presentation(vm) {
+                    if gfx_manager_notifications_enabled(vm) {
+                        plan.record_gfx_manager = Some((gfx, pools.len()));
+                    } else if headless_destroy_presentation(vm) {
                         plan.log_gfx_manager = true;
                     } else {
                         return Err(NotYet::not_ported(GFX_MANAGER_NOT_PORTED, RECORD_ENGINE_NOTIFICATION).into());
@@ -3230,10 +3695,25 @@ pub(crate) fn world_drop(vm: &mut Vm, actor: ObjRef, drop: &WorldDrop) -> Result
         vm.space.write(actor, PropAddr::scalar(p), Value::Object(None))?;
     }
     let live_notify = plan_engine_notification(vm, actor)?;
-    if live_notify.log_effects_coordinator {
+    if let Some((ec, proc_count)) = live_notify.record_effects_coordinator {
+        if let Some(state) = effects_coordinator(vm) {
+            state
+                .try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed(EFFECTS_COORDINATOR_SERVICE_KEY))?
+                .pop_all_for_actor(actor, Some(ec), proc_count);
+        }
+        vm.log.push(EFFECTS_COORDINATOR_RECORDED_LINE.to_string());
+    } else if live_notify.log_effects_coordinator {
         vm.log.push(EFFECTS_COORDINATOR_HEADLESS_LINE.to_string());
     }
-    if live_notify.log_gfx_manager {
+    if let Some((gfx, pool_count)) = live_notify.record_gfx_manager {
+        if let Some(stub) = gfx_manager_notifications(vm) {
+            stub.try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed(GFX_MANAGER_STUB_KEY))?
+                .record_unregister(actor, gfx, pool_count);
+        }
+        vm.log.push(GFX_MANAGER_RECORDED_LINE.to_string());
+    } else if live_notify.log_gfx_manager {
         vm.log.push(GFX_MANAGER_HEADLESS_LINE.to_string());
     }
     let Some((list, holder)) = drop.list else {
@@ -3329,6 +3809,97 @@ pub const OVERLAPPING_ACTORS_KEY: &str = "Actor.OverlappingActors(class,object,f
 pub const VISIBLE_ACTORS_KEY: &str = "Actor.VisibleActors(class,object,float,vector)";
 pub const VISIBLE_COLLIDING_ACTORS_KEY: &str =
     "Actor.VisibleCollidingActors(class,object,float,vector,bool,vector,bool,class,tracehitinfo,bool)";
+/// Note: `World::new` binds [`COMPONENT_LIST_KEY`] via `world::actor_take`; [`Actors::walk_components`] offers the
+/// direct capped helper. `ALL_OWNED_COMPONENTS_KEY` and `TRACE_ACTORS_KEY` are bound here in `ParityMode::Off` only.
+pub const COMPONENT_LIST_KEY: &str = "Actor.ComponentList(class,object)";
+pub const ALL_OWNED_COMPONENTS_KEY: &str = "Actor.AllOwnedComponents(class,object)";
+pub const TRACE_ACTORS_KEY: &str =
+    "Actor.TraceActors(class,object,vector,vector,vector,vector,vector,tracehitinfo,int)";
+
+fn read_opt_object_array(space: &ObjectSpace, o: ObjRef, name: &str) -> Vec<ObjRef> {
+    let Ok(entry) = space.heap.get(o) else {
+        return Vec::new();
+    };
+    let Some(prop) = space.prop(entry.class, name) else {
+        return Vec::new();
+    };
+    let Ok(Value::Array(items)) = space.read(o, PropAddr::scalar(prop)) else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|v| match v {
+            Value::Object(Some(r)) => Some(*r),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Exact segment-vs-upright-cylinder entry parameter `t` in `[0.0, 1.0]` (computed in `f64`).
+/// Returns `None` on miss or non-finite inputs.
+fn segment_hits_cylinder(
+    start: [f32; 3],
+    end: [f32; 3],
+    center: [f32; 3],
+    radius: f64,
+    half_height: f64,
+) -> Option<f64> {
+    if !radius.is_finite() || radius < 0.0 || !half_height.is_finite() || half_height < 0.0 {
+        return None;
+    }
+    let sx = f64::from(start[0]);
+    let sy = f64::from(start[1]);
+    let sz = f64::from(start[2]);
+    let dx = f64::from(end[0]) - sx;
+    let dy = f64::from(end[1]) - sy;
+    let dz = f64::from(end[2]) - sz;
+    let cx = f64::from(center[0]);
+    let cy = f64::from(center[1]);
+    let cz = f64::from(center[2]);
+
+    let (mut t_lo, mut t_hi) = (0.0_f64, 1.0_f64);
+    if dz == 0.0 {
+        if (sz - cz).abs() > half_height {
+            return None;
+        }
+    } else {
+        let t0 = (cz - half_height - sz) / dz;
+        let t1 = (cz + half_height - sz) / dz;
+        t_lo = t_lo.max(t0.min(t1));
+        t_hi = t_hi.min(t0.max(t1));
+        if t_lo > t_hi {
+            return None;
+        }
+    }
+
+    let ox = sx - cx;
+    let oy = sy - cy;
+    let r_sq = radius * radius;
+    let horiz_sq = |t: f64| -> f64 {
+        let px = ox + t * dx;
+        let py = oy + t * dy;
+        px * px + py * py
+    };
+    if horiz_sq(t_lo) <= r_sq {
+        return Some(t_lo);
+    }
+    let a = dx * dx + dy * dy;
+    if a == 0.0 {
+        return None;
+    }
+    let b = ox * dx + oy * dy;
+    let c = ox * ox + oy * oy - r_sq;
+    let disc = b * b - a * c;
+    if disc < 0.0 {
+        return None;
+    }
+    let t_enter = (-b - ow_core::num::sqrt_f64(disc)) / a;
+    if t_enter >= t_lo && t_enter <= t_hi {
+        Some(t_enter)
+    } else {
+        None
+    }
+}
 
 fn class_matches(space: &ObjectSpace, o: ObjRef, base_class: Option<ClassId>) -> Result<bool, VmError> {
     let Some(base) = base_class else {
@@ -3834,6 +4405,56 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
                     .try_borrow()
                     .map_err(borrow_err)?
                     .walk_visible_colliding(c.vm, origin, radius, ignore_hidden, extent, skip_trace_test, base, iface)?;
+                Ok(ow_vm::api::IteratorResult::new(
+                    1,
+                    found.into_iter().map(|o| Value::Object(Some(o))).collect(),
+                ))
+            }),
+        )?;
+        register_iterator_keep_existing(
+            vm,
+            ALL_OWNED_COMPONENTS_KEY,
+            Rc::new(|c: &mut NativeCall<'_>| {
+                let me = this(c, ALL_OWNED_COMPONENTS_KEY)?;
+                let base = arg_class(c, ALL_OWNED_COMPONENTS_KEY, 0)?;
+                let actors = actors_of(c.vm)?;
+                let found = actors
+                    .try_borrow()
+                    .map_err(borrow_err)?
+                    .walk_all_owned_components(&c.vm.space, me, base)?;
+                Ok(ow_vm::api::IteratorResult::new(
+                    1,
+                    found.into_iter().map(|o| Value::Object(Some(o))).collect(),
+                ))
+            }),
+        )?;
+        register_iterator_keep_existing(
+            vm,
+            TRACE_ACTORS_KEY,
+            Rc::new(|c: &mut NativeCall<'_>| {
+                let me = this(c, TRACE_ACTORS_KEY)?;
+                let base = arg_class(c, TRACE_ACTORS_KEY, 0)?;
+                if !c.has(4) {
+                    return Ok(ow_vm::api::IteratorResult::new(1, Vec::new()));
+                }
+                let Some(end) = (match c.arg(4)? {
+                    Value::None => None,
+                    v @ Value::Struct(_) => read_vector_opt(&c.vm.space, v),
+                    _ => return Err(bad(TRACE_ACTORS_KEY, 4, "expected a vector")),
+                }) else {
+                    return Ok(ow_vm::api::IteratorResult::new(1, Vec::new()));
+                };
+                let Some(start) = arg_vector_or_actor_loc(c, TRACE_ACTORS_KEY, 5, me)? else {
+                    return Ok(ow_vm::api::IteratorResult::new(1, Vec::new()));
+                };
+                let Some(extent) = arg_vector_or_zero(c, TRACE_ACTORS_KEY, 6)? else {
+                    return Ok(ow_vm::api::IteratorResult::new(1, Vec::new()));
+                };
+                let actors = actors_of(c.vm)?;
+                let found = actors
+                    .try_borrow()
+                    .map_err(borrow_err)?
+                    .walk_trace(c.vm, start, end, extent, base)?;
                 Ok(ow_vm::api::IteratorResult::new(
                     1,
                     found.into_iter().map(|o| Value::Object(Some(o))).collect(),
