@@ -5911,7 +5911,10 @@ impl FfylDiminishingReturns {
         } else {
             self.active_penalty_sec = 0.0;
         }
-        if self.recovery_elapsed_sec >= window || (self.active_penalty_sec <= 1e-4 && self.consecutive_downs <= self.grace_downs) {
+        if self.active_penalty_sec <= 1e-4 {
+            self.active_penalty_sec = 0.0;
+        }
+        if self.recovery_elapsed_sec >= window {
             self.active_penalty_sec = 0.0;
             self.consecutive_downs = 0;
             self.recovery_elapsed_sec = 0.0;

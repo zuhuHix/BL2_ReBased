@@ -339,6 +339,23 @@ fn ffyl_diminishing_returns_shortens_down_to_floor_and_recovers_smoothly() {
     assert_eq!(bl2.register_down(), 1.0);
     bl2.reset();
     assert_eq!(bl2.current_bleedout_duration_sec(), 12.0);
+
+    // Regression: upright ticks between downs within the 30.0 s window must NOT wipe
+    // consecutive_downs when grace_downs >= 1 (keeps 12.0 -> 12.0 -> 8.0 cadence).
+    let mut bl2_live = FfylDiminishingReturns::bl2_classic();
+    assert_eq!(bl2_live.register_down(), 12.0);
+    assert_eq!(bl2_live.consecutive_downs(), 1);
+    bl2_live.tick_upright(0.016);
+    assert_eq!(bl2_live.consecutive_downs(), 1);
+    assert_eq!(bl2_live.register_down(), 12.0);
+    assert_eq!(bl2_live.consecutive_downs(), 2);
+    bl2_live.tick_upright(0.016);
+    assert_eq!(bl2_live.consecutive_downs(), 2);
+    assert!((bl2_live.register_down() - 8.0).abs() < 0.02);
+    // Staying upright for the full 30.0 s window resets consecutive_downs cleanly.
+    bl2_live.tick_upright(30.0);
+    assert_eq!(bl2_live.consecutive_downs(), 0);
+    assert_eq!(bl2_live.current_bleedout_duration_sec(), 12.0);
 }
 
 #[test]
