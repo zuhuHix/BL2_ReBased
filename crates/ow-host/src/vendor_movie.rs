@@ -2042,6 +2042,457 @@ pub fn iotd_frame_style(remaining_seconds: f32, featured_selected: bool) -> Vend
     }
 }
 
+/// Default Item-of-the-Day restock cycle duration in seconds (`20:00`; `UNVERIFIED` host constant).
+pub const IOTD_RESTOCK_CYCLE_SECS: f32 = 1200.0;
+
+/// Threshold in seconds below which the IOTD timer enters [`IotdUrgencyTier::WarningUnder60s`]
+/// (`UNVERIFIED` host calibration).
+pub const IOTD_WARNING_THRESHOLD_SECS: f32 = 60.0;
+
+/// Threshold in seconds below which the IOTD timer enters [`IotdUrgencyTier::CriticalUnder15s`]
+/// (`UNVERIFIED` host calibration).
+pub const IOTD_CRITICAL_THRESHOLD_SECS: f32 = 15.0;
+
+/// Urgency tier for the ticking Item-of-the-Day countdown (`UNVERIFIED` host palette).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IotdUrgencyTier {
+    /// Normal countdown (`>= 60.0 s`).
+    Normal,
+    /// Warning countdown (`15.0 s <= t < 60.0 s`).
+    WarningUnder60s,
+    /// Critical countdown (`< 15.0 s`).
+    CriticalUnder15s,
+}
+
+impl IotdUrgencyTier {
+    /// Distinct hex colour token (`#RRGGBB`) for this urgency tier (`UNVERIFIED` host palette).
+    pub const fn color_hex(self) -> &'static str {
+        match self {
+            IotdUrgencyTier::Normal => "#A4E8F3",
+            IotdUrgencyTier::WarningUnder60s => "#FFD100",
+            IotdUrgencyTier::CriticalUnder15s => "#FF4444",
+        }
+    }
+
+    /// Packed `0xRRGGBB` RGB token matching [`Self::color_hex`] (`UNVERIFIED` host palette).
+    pub const fn color_rgb(self) -> u32 {
+        match self {
+            IotdUrgencyTier::Normal => 0xA4_E8_F3,
+            IotdUrgencyTier::WarningUnder60s => 0xFF_D1_00,
+            IotdUrgencyTier::CriticalUnder15s => 0xFF_44_44,
+        }
+    }
+}
+
+/// Ticking `20:00` (`1200.0 s`) Item-of-the-Day countdown with wrap-around restock detection
+/// and urgency tiering (`UNVERIFIED` host timer model).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VendorIotdCountdown {
+    remaining_secs: f32,
+    cycle_secs: f32,
+    restock_count: u64,
+}
+
+impl Default for VendorIotdCountdown {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VendorIotdCountdown {
+    /// Creates a fresh `20:00` (`1200.0 s`) countdown timer.
+    pub const fn new() -> Self {
+        Self {
+            remaining_secs: IOTD_RESTOCK_CYCLE_SECS,
+            cycle_secs: IOTD_RESTOCK_CYCLE_SECS,
+            restock_count: 0,
+        }
+    }
+
+    /// Creates a countdown initialized to `remaining_secs`, clamping finite values into
+    /// `0.0..=IOTD_RESTOCK_CYCLE_SECS` and falling back to `20:00` for non-finite inputs.
+    pub fn with_remaining(remaining_secs: f32) -> Self {
+        let clamped = if remaining_secs.is_finite() {
+            remaining_secs.clamp(0.0, IOTD_RESTOCK_CYCLE_SECS)
+        } else {
+            IOTD_RESTOCK_CYCLE_SECS
+        };
+        Self {
+            remaining_secs: clamped,
+            cycle_secs: IOTD_RESTOCK_CYCLE_SECS,
+            restock_count: 0,
+        }
+    }
+
+    /// Remaining seconds in the current restock cycle.
+    pub const fn remaining_secs(&self) -> f32 {
+        self.remaining_secs
+    }
+
+    /// Configured cycle duration in seconds (`1200.0` by default).
+    pub const fn cycle_secs(&self) -> f32 {
+        self.cycle_secs
+    }
+
+    /// Total number of restock wraps observed since creation.
+    pub const fn restock_count(&self) -> u64 {
+        self.restock_count
+    }
+
+    /// Advances the countdown by `dt_sec` seconds, ignoring `NaN`, `±Inf`, and non-positive
+    /// steps. Returns `true` when the timer reaches or wraps past `00:00` (restock triggered).
+    pub fn tick(&mut self, dt_sec: f32) -> bool {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return false;
+        }
+        if !self.cycle_secs.is_finite() || self.cycle_secs <= 0.0 {
+            self.cycle_secs = IOTD_RESTOCK_CYCLE_SECS;
+        }
+        if !self.remaining_secs.is_finite() {
+            self.remaining_secs = self.cycle_secs;
+        }
+        let next = self.remaining_secs - dt_sec;
+        if next <= 0.0 {
+            let overshoot = -next;
+            let rem = if overshoot.is_finite() {
+                overshoot.rem_euclid(self.cycle_secs)
+            } else {
+                0.0
+            };
+            let extra_wraps = if overshoot.is_finite() && overshoot >= self.cycle_secs {
+                let raw = (overshoot / self.cycle_secs).floor();
+                if raw.is_finite() && raw >= 0.0 {
+                    raw.min(u64::MAX as f32) as u64
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            self.remaining_secs = if rem <= 0.0 {
+                self.cycle_secs
+            } else {
+                (self.cycle_secs - rem).clamp(0.0, self.cycle_secs)
+            };
+            self.restock_count = self
+                .restock_count
+                .saturating_add(1u64.saturating_add(extra_wraps));
+            return true;
+        }
+        self.remaining_secs = next.clamp(0.0, self.cycle_secs);
+        false
+    }
+
+    /// Formats the remaining countdown as `"MM:SS"` (e.g. `"19:59"` down to `"00:00"`),
+    /// guarding against non-finite or negative values.
+    pub fn formatted_mm_ss(&self) -> String {
+        if !self.remaining_secs.is_finite() || self.remaining_secs <= 0.0 {
+            return "00:00".to_string();
+        }
+        let clamped = self.remaining_secs.clamp(0.0, MAX_IOTD_COUNTDOWN_SECONDS);
+        let total_secs = clamped.floor() as u32;
+        let mins = (total_secs / 60).min(99);
+        let secs = total_secs % 60;
+        format!("{mins:02}:{secs:02}")
+    }
+
+    /// Current urgency tier derived from [`Self::remaining_secs`] (`UNVERIFIED` thresholds).
+    pub fn urgency_tier(&self) -> IotdUrgencyTier {
+        if !self.remaining_secs.is_finite() || self.remaining_secs < IOTD_CRITICAL_THRESHOLD_SECS {
+            IotdUrgencyTier::CriticalUnder15s
+        } else if self.remaining_secs < IOTD_WARNING_THRESHOLD_SECS {
+            IotdUrgencyTier::WarningUnder60s
+        } else {
+            IotdUrgencyTier::Normal
+        }
+    }
+
+    /// Projects this countdown state into a [`VendorIotdFrameStyle`] (`UNVERIFIED`).
+    pub fn frame_style(&self, featured_selected: bool) -> VendorIotdFrameStyle {
+        VendorIotdFrameStyle {
+            background_style: if featured_selected { "highlight" } else { "normal" },
+            show_featured_badge: true,
+            urgency_color_hex: self.urgency_tier().color_hex(),
+        }
+    }
+}
+
+/// Formats an unsigned 32-bit currency amount with ASCII thousands separators
+/// (e.g. `1240` -> `"1,240"`).
+pub fn format_u32_with_commas(amount: u32) -> String {
+    let digits = amount.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Candidate backpack item inspected by [`SellAllTrashPreview`] (`UNVERIFIED` host helper).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SellTrashCandidate {
+    pub is_trash: bool,
+    pub is_favorite: bool,
+    pub sell_price: u32,
+}
+
+impl SellTrashCandidate {
+    pub const fn new(is_trash: bool, is_favorite: bool, sell_price: u32) -> Self {
+        Self {
+            is_trash,
+            is_favorite,
+            sell_price,
+        }
+    }
+
+    /// True only when the item is marked Trash and is NOT protected as Favorite.
+    pub const fn is_eligible(self) -> bool {
+        self.is_trash && !self.is_favorite
+    }
+}
+
+/// Pure preview summary for the one-button **Sell All Trash** action (`UNVERIFIED` host helper).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SellAllTrashPreview {
+    pub item_count: usize,
+    pub total_payout: u32,
+    pub badge: String,
+}
+
+impl SellAllTrashPreview {
+    /// Computes the preview from an iterator of [`SellTrashCandidate`] items, always protecting
+    /// items flagged as Favorite and saturating payout addition at `u32::MAX`.
+    pub fn from_candidates(items: impl IntoIterator<Item = SellTrashCandidate>) -> Self {
+        let mut item_count = 0usize;
+        let mut total_payout = 0u32;
+        for item in items {
+            if item.is_eligible() {
+                item_count = item_count.saturating_add(1);
+                total_payout = total_payout.saturating_add(item.sell_price);
+            }
+        }
+        let badge = if item_count == 0 {
+            String::new()
+        } else {
+            format!(
+                "Sell {item_count} Trash (+${})",
+                format_u32_with_commas(total_payout)
+            )
+        };
+        Self {
+            item_count,
+            total_payout,
+            badge,
+        }
+    }
+
+    /// Computes the preview directly from [`VendorSellEntry`] records, selling only items marked
+    /// `ItemMark::Junk` and never touching `ItemMark::Favorite`.
+    pub fn from_sell_entries(entries: &[VendorSellEntry]) -> Self {
+        Self::from_candidates(entries.iter().map(|entry| SellTrashCandidate {
+            is_trash: entry.mark == crate::inventory::ItemMark::Junk,
+            is_favorite: entry.mark == crate::inventory::ItemMark::Favorite,
+            sell_price: entry.sell_price.max(0) as u32,
+        }))
+    }
+
+    /// True when no backpack items are eligible for Sell-All-Trash.
+    pub const fn is_empty(&self) -> bool {
+        self.item_count == 0
+    }
+}
+
+/// Per-ammo-type specification for [`AmmoRefillAllSummary`] (`UNVERIFIED` host pricing model).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmmoRefillPoolSpec {
+    pub kind: VendorAmmoKind,
+    pub unlocked: bool,
+    pub current: u32,
+    pub max: u32,
+    /// Rounds or grenades restored by one vendor ammo pack (`0` is clamped to `1`).
+    pub rounds_per_pack: u32,
+    /// Cash cost per single ammo pack.
+    pub pack_cost: u32,
+}
+
+impl AmmoRefillPoolSpec {
+    pub const fn new(
+        kind: VendorAmmoKind,
+        unlocked: bool,
+        current: u32,
+        max: u32,
+        rounds_per_pack: u32,
+        pack_cost: u32,
+    ) -> Self {
+        Self {
+            kind,
+            unlocked,
+            current,
+            max,
+            rounds_per_pack,
+            pack_cost,
+        }
+    }
+
+    /// Number of ammo packs needed to fill this pool (`0` when locked or already full).
+    pub const fn packs_needed(self) -> u32 {
+        if !self.unlocked || self.max == 0 || self.current >= self.max {
+            return 0;
+        }
+        let missing = self.max - self.current;
+        let per_pack = if self.rounds_per_pack == 0 {
+            1
+        } else {
+            self.rounds_per_pack
+        };
+        missing.div_ceil(per_pack)
+    }
+
+    /// Saturating cash cost to buy all [`Self::packs_needed`] for this pool.
+    pub const fn total_cost(self) -> u32 {
+        self.packs_needed().saturating_mul(self.pack_cost)
+    }
+}
+
+/// Affordability classification returned by [`AmmoRefillAllSummary`] (`UNVERIFIED` host model).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AmmoRefillStatus {
+    /// All unlocked ammo pools are already at maximum capacity.
+    AlreadyFull,
+    /// Player cash covers every pack required across all unlocked non-full pools.
+    AffordableFull,
+    /// Player cash is below the full refill cost (covers `0..total_packs_needed` packs).
+    PartialAffordable,
+}
+
+/// Total pack count and saturating cash cost calculator across all 7 ammo pools
+/// (Pistol, SMG, Shotgun, AR, Sniper, Launcher, Grenade; `UNVERIFIED` host calculator).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AmmoRefillAllSummary {
+    pub pools_needing_refill: usize,
+    pub total_packs_needed: u32,
+    pub total_cost: u32,
+    pub affordable_packs: u32,
+    pub affordable_cost: u32,
+    pub status: AmmoRefillStatus,
+    pub badge: String,
+}
+
+impl AmmoRefillAllSummary {
+    /// Computes total ammo packs needed, saturating cost, and full vs partial vs already-full
+    /// status against `player_money`.
+    pub fn compute(specs: &[AmmoRefillPoolSpec], player_money: u32) -> Self {
+        let mut pools_needing_refill = 0usize;
+        let mut total_packs_needed = 0u32;
+        let mut total_cost = 0u32;
+
+        for spec in specs {
+            let packs = spec.packs_needed();
+            if packs > 0 {
+                pools_needing_refill = pools_needing_refill.saturating_add(1);
+                total_packs_needed = total_packs_needed.saturating_add(packs);
+                total_cost = total_cost.saturating_add(spec.total_cost());
+            }
+        }
+
+        if pools_needing_refill == 0 {
+            return Self {
+                pools_needing_refill: 0,
+                total_packs_needed: 0,
+                total_cost: 0,
+                affordable_packs: 0,
+                affordable_cost: 0,
+                status: AmmoRefillStatus::AlreadyFull,
+                badge: "ALL AMMO FULL".to_string(),
+            };
+        }
+
+        if player_money >= total_cost {
+            return Self {
+                pools_needing_refill,
+                total_packs_needed,
+                total_cost,
+                affordable_packs: total_packs_needed,
+                affordable_cost: total_cost,
+                status: AmmoRefillStatus::AffordableFull,
+                badge: format!("Refill All (${})", format_u32_with_commas(total_cost)),
+            };
+        }
+
+        let mut remaining_money = player_money;
+        let mut affordable_packs = 0u32;
+        let mut affordable_cost = 0u32;
+        for spec in specs {
+            let packs = spec.packs_needed();
+            if packs == 0 {
+                continue;
+            }
+            if spec.pack_cost == 0 {
+                affordable_packs = affordable_packs.saturating_add(packs);
+                continue;
+            }
+            let buy = (remaining_money / spec.pack_cost).min(packs);
+            if buy > 0 {
+                let spent = buy.saturating_mul(spec.pack_cost);
+                remaining_money = remaining_money.saturating_sub(spent);
+                affordable_packs = affordable_packs.saturating_add(buy);
+                affordable_cost = affordable_cost.saturating_add(spent);
+            }
+        }
+
+        Self {
+            pools_needing_refill,
+            total_packs_needed,
+            total_cost,
+            affordable_packs,
+            affordable_cost,
+            status: AmmoRefillStatus::PartialAffordable,
+            badge: format!(
+                "Partial Refill ({affordable_packs}/{total_packs_needed} packs, ${})",
+                format_u32_with_commas(affordable_cost)
+            ),
+        }
+    }
+
+    /// Convenience helper building all 7 ammo specs from a [`VendorAmmoPanelSnapshot`],
+    /// treating any pool with `max > 0` as unlocked.
+    pub fn from_panel_snapshot(
+        snapshot: &VendorAmmoPanelSnapshot,
+        rounds_per_pack: u32,
+        pack_cost: u32,
+        player_money: u32,
+    ) -> Self {
+        const ALL_KINDS: [VendorAmmoKind; 7] = [
+            VendorAmmoKind::Pistol,
+            VendorAmmoKind::Smg,
+            VendorAmmoKind::Shotgun,
+            VendorAmmoKind::Ar,
+            VendorAmmoKind::Sniper,
+            VendorAmmoKind::Launcher,
+            VendorAmmoKind::Grenade,
+        ];
+        let specs: Vec<AmmoRefillPoolSpec> = ALL_KINDS
+            .into_iter()
+            .map(|kind| {
+                let entry = snapshot.pool(kind);
+                AmmoRefillPoolSpec::new(
+                    kind,
+                    entry.max > 0,
+                    entry.current.max(0) as u32,
+                    entry.max.max(0) as u32,
+                    rounds_per_pack,
+                    pack_cost,
+                )
+            })
+            .collect();
+        Self::compute(&specs, player_money)
+    }
+}
+
 /// Computes deterministic item-card sizing metrics across Liar's Berg (lv 2–3) and Sanctuary
 /// (lv 7–9+) stock so cards scale cleanly with stat count, title wrapping, and perk lines
 /// (`UNVERIFIED` host layout model).
