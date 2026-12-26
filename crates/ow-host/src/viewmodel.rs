@@ -283,6 +283,18 @@ pub const GLOW_IMPULSE_DECAY_DELAY_S: f32 = 0.2;
 pub const GLOW_IMPULSE_DECAY_RATE_PER_S: f32 = 3.5;
 /// Minimum change in `FinalGlowScale` that writes `p_EmissiveScale` (`NATIVE_WEAPON_VISUALS.md` section 2: `1e-8`).
 pub const GLOW_SCALE_UPDATE_EPS: f32 = 1e-8;
+/// Safe upper clamp on first-person weapon `SkinnedMesh::set_emissive_scale` (**UNVERIFIED** live).
+pub const WEAPON_EMISSIVE_SCALE_MAX: f32 = 16.0;
+
+/// Sanitizes a weapon `p_EmissiveScale` multiplier to a finite value in `[0.0, WEAPON_EMISSIVE_SCALE_MAX]`,
+/// falling back to baseline `1.0` for non-finite or negative inputs (**UNVERIFIED** live).
+pub fn sanitize_weapon_emissive_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale >= 0.0 {
+        scale.clamp(0.0, WEAPON_EMISSIVE_SCALE_MAX)
+    } else {
+        1.0
+    }
+}
 
 /// Borderlands 2 per-weapon firing glow impulse (`docs/verification/NATIVE_WEAPON_VISUALS.md` section 2):
 /// - Each shot adds `firing_glow_impulse` (`+0.25`), capped at `max_glow_impulse_scale` (`5.0`), and resets the
@@ -5186,6 +5198,8 @@ pub struct LoadoutVisuals {
     viewmodel_fov_override_deg: Option<f32>,
     /// Per-shot emissive glow impulse state (`p_EmissiveScale`, `NATIVE_WEAPON_VISUALS.md` section 2).
     glow_impulse: FiringGlowImpulse,
+    /// Last sanitized `p_EmissiveScale` uploaded onto the active weapon GPU `SkinnedMesh`.
+    last_uploaded_emissive_scale: f32,
     /// Eye-anchored directional sun shadow matrix and parameters forwarded to every attached slot.
     directional_shadow: (Mat4, [f32; 4]),
 }
@@ -5200,6 +5214,7 @@ impl LoadoutVisuals {
             preferred_target_format: None,
             viewmodel_fov_override_deg: None,
             glow_impulse: FiringGlowImpulse::default(),
+            last_uploaded_emissive_scale: 1.0,
             directional_shadow: (Mat4::IDENTITY, [0.0; 4]),
         }
     }
@@ -5252,6 +5267,12 @@ impl LoadoutVisuals {
         self.glow_impulse.emissive_scale()
     }
 
+    /// Last sanitized `p_EmissiveScale` multiplier uploaded onto the active weapon's GPU
+    /// `SkinnedMesh` during [`LoadoutVisuals::encode_with_arms_mode`] (baseline `1.0`; **UNVERIFIED** live).
+    pub fn last_uploaded_emissive_scale(&self) -> f32 {
+        self.last_uploaded_emissive_scale
+    }
+
     /// Read-only access to the weapon's [`FiringGlowImpulse`] state.
     pub fn glow_impulse(&self) -> &FiringGlowImpulse {
         &self.glow_impulse
@@ -5291,12 +5312,19 @@ impl LoadoutVisuals {
         if index < self.slots.len() && self.active != index {
             if let Some(prev) = self.slots.get_mut(self.active).and_then(Option::as_mut) {
                 prev.reset_anim_to_bind();
+                if let Some(gpu) = prev.gpu.as_mut() {
+                    gpu.set_emissive_scale(1.0);
+                }
             }
             self.active = index;
             if let Some(next) = self.slots.get_mut(self.active).and_then(Option::as_mut) {
                 next.reset_anim_to_bind();
+                if let Some(gpu) = next.gpu.as_mut() {
+                    gpu.set_emissive_scale(1.0);
+                }
             }
             self.glow_impulse.reset();
+            self.last_uploaded_emissive_scale = 1.0;
         }
     }
 
@@ -5633,12 +5661,15 @@ impl LoadoutVisuals {
         };
         self.last_weapon_world = Some(weapon_world);
         let arms_fov = f64::from(self.effective_viewmodel_fov_deg());
+        let emissive_scale = sanitize_weapon_emissive_scale(self.glow_impulse.emissive_scale());
         let Some(slot) = self.slots.get_mut(self.active).and_then(Option::as_mut) else {
             return Ok(());
         };
         let Some(gpu) = slot.gpu.as_mut() else {
             return Ok(());
         };
+        gpu.set_emissive_scale(emissive_scale);
+        self.last_uploaded_emissive_scale = emissive_scale;
         let Some(arms_vp) = ArmsLayer::view_projection_with_fov(view, size, arms_fov) else {
             return Ok(());
         };
