@@ -3,6 +3,163 @@
 
 use super::*;
 
+/// Exponential doorway transition time constant (seconds) for smooth per-camera bounded
+/// `PostProcessVolume` blending across indoor/outdoor thresholds (e.g. Claptrap's Place,
+/// Liar's Berg, and Sanctuary interiors; Wave 12; **UNVERIFIED** host blend rate).
+pub(in crate::play) const DOORWAY_POST_PROCESS_BLEND_TAU_SEC: f32 = 0.25;
+
+/// Minimum continuous field delta required before uploading updated [`PostProcessSettings`]
+/// into [`SceneRenderer`], preventing redundant uploads on idle/converged frames (**UNVERIFIED**).
+pub(in crate::play) const POST_PROCESS_UPLOAD_EPSILON: f32 = 1e-5;
+
+/// Single-frame camera translation (UE3 uu) treated as a teleport, respawn, or Fast Travel cut
+/// that snaps bounded `PostProcessVolume` settings immediately instead of blending (**UNVERIFIED**).
+pub(in crate::play) const POST_PROCESS_TELEPORT_SNAP_UU: f32 = 512.0;
+
+/// Computes the frame-rate-independent doorway blend factor `1 - exp(-dt / tau)` in `[0.0, 1.0]`
+/// (clamping per-frame `dt` to `0.25 s` so tab-switch hitches never jump; **UNVERIFIED**).
+pub(in crate::play) fn doorway_post_process_blend_alpha(dt_sec: f32) -> f32 {
+    if !dt_sec.is_finite() || dt_sec <= 0.0 {
+        return 0.0;
+    }
+    let dt = f64::from(dt_sec.min(0.25));
+    let tau = f64::from(DOORWAY_POST_PROCESS_BLEND_TAU_SEC);
+    let alpha = (1.0 - ow_core::num::exp_f64(-dt / tau)) as f32;
+    if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+fn approx_eq_f32(a: f32, b: f32, eps: f32) -> bool {
+    a.is_finite() && b.is_finite() && (a - b).abs() <= eps
+}
+
+fn approx_eq_rgb(a: [f32; 3], b: [f32; 3], eps: f32) -> bool {
+    approx_eq_f32(a[0], b[0], eps)
+        && approx_eq_f32(a[1], b[1], eps)
+        && approx_eq_f32(a[2], b[2], eps)
+}
+
+/// Returns `true` when two [`PostProcessSettings`] agree on discrete toggles and every
+/// continuous GPU-uploaded grading/bloom/DOF/rim parameter within `eps` (**UNVERIFIED**).
+pub(in crate::play) fn post_process_settings_approx_eq(
+    a: &PostProcessSettings,
+    b: &PostProcessSettings,
+    eps: f32,
+) -> bool {
+    let eps = if eps.is_finite() && eps >= 0.0 { eps } else { 0.0 };
+    if a.enable_bloom != b.enable_bloom || a.enable_dof != b.enable_dof {
+        return false;
+    }
+    let rim_eq = match (a.rim_shader_color, b.rim_shader_color) {
+        (Some(ra), Some(rb)) => approx_eq_rgb(ra, rb, eps),
+        (None, None) => true,
+        _ => false,
+    };
+    rim_eq
+        && approx_eq_f32(a.bloom_scale, b.bloom_scale, eps)
+        && approx_eq_f32(a.bloom_threshold, b.bloom_threshold, eps)
+        && approx_eq_rgb(a.bloom_tint, b.bloom_tint, eps)
+        && approx_eq_f32(
+            a.bloom_screen_blend_threshold,
+            b.bloom_screen_blend_threshold,
+            eps,
+        )
+        && approx_eq_f32(a.dof_focus_distance, b.dof_focus_distance, eps)
+        && approx_eq_f32(a.dof_focus_inner_radius, b.dof_focus_inner_radius, eps)
+        && approx_eq_f32(a.dof_falloff_exponent, b.dof_falloff_exponent, eps)
+        && approx_eq_f32(a.dof_max_near_blur_amount, b.dof_max_near_blur_amount, eps)
+        && approx_eq_f32(a.dof_max_far_blur_amount, b.dof_max_far_blur_amount, eps)
+        && approx_eq_f32(a.dof_blur_kernel_size, b.dof_blur_kernel_size, eps)
+        && approx_eq_f32(a.tonemapper_scale, b.tonemapper_scale, eps)
+        && approx_eq_f32(a.desaturation, b.desaturation, eps)
+        && approx_eq_rgb(a.shadows, b.shadows, eps)
+        && approx_eq_rgb(a.mid_tones, b.mid_tones, eps)
+        && approx_eq_rgb(a.high_lights, b.high_lights, eps)
+        && approx_eq_rgb(a.colorize, b.colorize, eps)
+}
+
+/// Smoothly interpolates `current` toward `target` by `alpha` in `[0.0, 1.0]`, snapping cleanly
+/// to `target` once all continuous parameters are within [`POST_PROCESS_UPLOAD_EPSILON`] so
+/// exponential doorway transitions converge deterministically (**UNVERIFIED**).
+pub(in crate::play) fn blend_post_process_settings(
+    current: &PostProcessSettings,
+    target: &PostProcessSettings,
+    alpha: f32,
+) -> PostProcessSettings {
+    let cur = current.sanitized();
+    let tgt = target.sanitized();
+    if !alpha.is_finite() || alpha <= 0.0 {
+        return cur;
+    }
+    if alpha >= 1.0 {
+        return tgt;
+    }
+    let t = alpha.clamp(0.0, 1.0);
+    let lerp1 = |a: f32, b: f32| a + (b - a) * t;
+    let lerp3 = |a: [f32; 3], b: [f32; 3]| [lerp1(a[0], b[0]), lerp1(a[1], b[1]), lerp1(a[2], b[2])];
+
+    let rim_shader_color = match (cur.rim_shader_color, tgt.rim_shader_color) {
+        (Some(a), Some(b)) => Some(lerp3(a, b)),
+        (None, Some(b)) => Some(lerp3([0.0, 0.0, 0.0], b)),
+        (Some(a), None) => {
+            let faded = lerp3(a, [0.0, 0.0, 0.0]);
+            if faded[0].max(faded[1]).max(faded[2]) <= 1e-4 {
+                None
+            } else {
+                Some(faded)
+            }
+        }
+        (None, None) => None,
+    };
+
+    let mut blended = tgt.clone();
+    blended.bloom_scale = lerp1(cur.bloom_scale, tgt.bloom_scale);
+    blended.bloom_threshold = lerp1(cur.bloom_threshold, tgt.bloom_threshold);
+    blended.bloom_tint = lerp3(cur.bloom_tint, tgt.bloom_tint);
+    blended.bloom_screen_blend_threshold = lerp1(
+        cur.bloom_screen_blend_threshold,
+        tgt.bloom_screen_blend_threshold,
+    );
+    blended.dof_focus_distance = lerp1(cur.dof_focus_distance, tgt.dof_focus_distance);
+    blended.dof_focus_inner_radius = lerp1(cur.dof_focus_inner_radius, tgt.dof_focus_inner_radius);
+    blended.dof_falloff_exponent = lerp1(cur.dof_falloff_exponent, tgt.dof_falloff_exponent);
+    blended.dof_max_near_blur_amount = lerp1(cur.dof_max_near_blur_amount, tgt.dof_max_near_blur_amount);
+    blended.dof_max_far_blur_amount = lerp1(cur.dof_max_far_blur_amount, tgt.dof_max_far_blur_amount);
+    blended.dof_blur_kernel_size = lerp1(cur.dof_blur_kernel_size, tgt.dof_blur_kernel_size);
+    blended.tonemapper_scale = lerp1(cur.tonemapper_scale, tgt.tonemapper_scale);
+    blended.desaturation = lerp1(cur.desaturation, tgt.desaturation);
+    blended.shadows = lerp3(cur.shadows, tgt.shadows);
+    blended.mid_tones = lerp3(cur.mid_tones, tgt.mid_tones);
+    blended.high_lights = lerp3(cur.high_lights, tgt.high_lights);
+    blended.colorize = lerp3(cur.colorize, tgt.colorize);
+    blended.rim_shader_color = rim_shader_color;
+
+    if post_process_settings_approx_eq(&blended, &tgt, POST_PROCESS_UPLOAD_EPSILON)
+        || post_process_settings_approx_eq(&cur, &blended, POST_PROCESS_UPLOAD_EPSILON)
+    {
+        tgt
+    } else {
+        blended
+    }
+}
+
+/// Pushes dynamically blended [`PostProcessSettings`] onto [`SceneRenderer`] without replacing
+/// the uploaded 256x16 colour-grading LUT or stomping any active `--live-tune` overrides
+/// (`PostProcessPass::live_overrides` stays authoritative on top of `config.settings`; Wave 12,
+/// **UNVERIFIED**).
+pub(in crate::play) fn apply_live_post_process_to_renderer(
+    renderer: &mut SceneRenderer,
+    settings: &PostProcessSettings,
+) {
+    let sanitized = settings.sanitized();
+    let pp_pass = renderer.post_process_mut();
+    pp_pass.config_mut().settings = sanitized.clone();
+    pp_pass.set_world_dof_and_bloom_from_settings(&sanitized);
+}
+
 /// Appends down-state fallback banners and non-redundant status toasts for interactive `--play`
 /// (shared by live draw and PNG capture; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**
 /// host presentation gating).

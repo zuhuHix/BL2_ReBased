@@ -2452,21 +2452,13 @@ impl Drawer for PlayDrawer {
             || matches!(self.down_phase, DownPhase::BleedingOut | DownPhase::Respawning);
         let perf_scene_start = perf_log.then(Instant::now);
         let light_uploaded = self.sync_frame_dynamic_lights(queue, view.eye);
-        let _ = self.sync_camera_post_process(view.eye);
+        let _ = self.sync_camera_post_process_with_dt(view.eye, dt.as_secs_f32());
         let mut newly_ingested_extras_soundscape = None;
         let mut newly_ingested_look_at_controls = Vec::new();
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
-        let active_pp = self
-            .last_camera_post_process
-            .as_ref()
-            .or(self.post_process.as_ref())
-            .map(PostProcessSettings::sanitized)
-            .unwrap_or_default();
-        {
-            let pp_pass = renderer.post_process_mut();
-            pp_pass.set_world_dof_and_bloom_from_settings(&active_pp);
-            pp_pass.set_down_post_process(self.down_post_process);
-        }
+        renderer
+            .post_process_mut()
+            .set_down_post_process(self.down_post_process);
         let mut story_cast_just_loaded = false;
         if let Some(handle) = self.story_cast_handle.as_mut() {
             if let Some(cast) = handle.try_take() {
