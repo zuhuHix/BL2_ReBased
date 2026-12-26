@@ -929,12 +929,12 @@ impl PcmClip {
         }
     }
 
-    /// Peak absolute sample amplitude across all channels.
+    /// Peak absolute finite sample amplitude across all channels (`0.0` if empty or non-finite).
     pub fn peak_amplitude(&self) -> f32 {
         let mut peak = 0.0f32;
         for &s in &self.samples {
             let a = s.abs();
-            if a > peak {
+            if a.is_finite() && a > peak {
                 peak = a;
             }
         }
@@ -970,9 +970,9 @@ impl PcmClip {
             let frac = (src_pos - idx0 as f64) as f32;
             let inv = 1.0 - frac;
             for c in 0..ch {
-                let s0 = self.samples[idx0 * ch + c];
-                let s1 = self.samples[idx1 * ch + c];
-                out.push(s0 * inv + s1 * frac);
+                let s0 = sanitize_sample(self.samples[idx0 * ch + c]);
+                let s1 = sanitize_sample(self.samples[idx1 * ch + c]);
+                out.push(sanitize_sample(s0 * inv + s1 * frac));
             }
         }
         PcmClip { sample_rate: target_sample_rate, channels: self.channels, samples: out }
@@ -1877,10 +1877,20 @@ impl DialogQueueState {
         if let Some(active) = self.active.as_mut()
             && active.line_id == line_id
         {
-            let actual_dur = (clip.duration_seconds() as f32).max(MIN_DIALOG_DURATION_SEC);
-            let refined_total = actual_dur.max(active.elapsed_sec + MIN_DIALOG_DURATION_SEC);
+            let raw_dur = clip.duration_seconds() as f32;
+            let actual_dur = if raw_dur.is_finite() && raw_dur > 0.0 {
+                raw_dur.max(MIN_DIALOG_DURATION_SEC)
+            } else {
+                sanitize_dialog_fallback_sec(active.total_duration_sec)
+            };
+            let elapsed = if active.elapsed_sec.is_finite() && active.elapsed_sec > 0.0 {
+                active.elapsed_sec
+            } else {
+                0.0
+            };
+            let refined_total = actual_dur.max(elapsed + MIN_DIALOG_DURATION_SEC);
             active.total_duration_sec = refined_total;
-            active.remaining_sec = (refined_total - active.elapsed_sec).max(0.0);
+            active.remaining_sec = (refined_total - elapsed).max(0.0);
             active.has_audio = true;
             self.active_clip = Some(clip);
             return true;
@@ -1897,7 +1907,12 @@ impl DialogQueueState {
     fn activate(&mut self, request: DialogLineRequest, clip: Option<Arc<PcmClip>>) {
         let (total_duration_sec, has_audio) = match clip.as_ref() {
             Some(c) if c.frame_count() > 0 && c.sample_rate > 0 => {
-                let dur = (c.duration_seconds() as f32).max(MIN_DIALOG_DURATION_SEC);
+                let raw_dur = c.duration_seconds() as f32;
+                let dur = if raw_dur.is_finite() && raw_dur > 0.0 {
+                    raw_dur.max(MIN_DIALOG_DURATION_SEC)
+                } else {
+                    sanitize_dialog_fallback_sec(request.fallback_duration_sec)
+                };
                 (dur, true)
             }
             _ => (sanitize_dialog_fallback_sec(request.fallback_duration_sec), false),
@@ -3560,6 +3575,7 @@ struct PendingLoopPlayback {
     gain: f32,
     pan: f32,
     bus: AudioBus,
+    occlusion: f32,
 }
 
 struct AsyncDecodeWorker {
@@ -4427,11 +4443,19 @@ impl AudioEngine {
         }
 
         if !self.pending_loops.is_empty() {
-            let mut ready_loops: Vec<(String, WwiseSourceRef, Arc<PcmClip>, f32, f32, AudioBus)> = Vec::new();
+            let mut ready_loops: Vec<(String, WwiseSourceRef, Arc<PcmClip>, f32, f32, AudioBus, f32)> = Vec::new();
             let mut resolved_tags = Vec::new();
             for (tag, req) in &self.pending_loops {
                 if let Some(clip) = self.clip_cache.get(&req.src) {
-                    ready_loops.push((tag.clone(), req.src, Arc::clone(clip), req.gain, req.pan, req.bus));
+                    ready_loops.push((
+                        tag.clone(),
+                        req.src,
+                        Arc::clone(clip),
+                        req.gain,
+                        req.pan,
+                        req.bus,
+                        req.occlusion,
+                    ));
                     resolved_tags.push(tag.clone());
                 } else if !self.in_flight_decodes.contains(&DecodeKey::Clip(req.src))
                     && !self.deferred_decode_keys.contains(&DecodeKey::Clip(req.src))
@@ -4439,10 +4463,13 @@ impl AudioEngine {
                     resolved_tags.push(tag.clone());
                 }
             }
-            for (tag, src, raw_clip, gain, pan, bus) in ready_loops {
+            for (tag, src, raw_clip, gain, pan, bus, occlusion) in ready_loops {
                 let loop_clip = self.prepare_loop_clip(src, &raw_clip, bus);
                 if let Ok(mut mixer) = self.mixer.lock() {
                     mixer.set_loop_on_bus(&tag, loop_clip, gain, pan, bus);
+                    if occlusion > 0.0 {
+                        let _ = mixer.set_loop_occlusion(&tag, occlusion);
+                    }
                 }
             }
             for tag in resolved_tags {
@@ -5620,9 +5647,13 @@ impl AudioEngine {
             if !self.submit_decode_job(DecodeKey::Clip(src), DecodeJob::Clip(src)) {
                 return false;
             }
+            let prev_occ = self
+                .pending_loops
+                .get(tag)
+                .map_or(0.0, |req| req.occlusion);
             self.pending_loops.insert(
                 tag.to_string(),
-                PendingLoopPlayback { src, gain, pan: clean_pan, bus },
+                PendingLoopPlayback { src, gain, pan: clean_pan, bus, occlusion: prev_occ },
             );
             return true;
         }
@@ -5806,13 +5837,21 @@ impl AudioEngine {
         updated
     }
 
-    /// Updates target wall/doorway occlusion (`0.0..=1.0`, smoothly ramped) on an active named looping voice.
+    /// Updates target wall/doorway occlusion (`0.0..=1.0`, smoothly ramped) on an active (or pending
+    /// async-decoded) named looping voice.
     pub fn set_loop_occlusion(&mut self, tag: &str, occlusion: f32) -> bool {
-        if let Ok(mut mixer) = self.mixer.lock() {
-            mixer.set_loop_occlusion(tag, occlusion)
-        } else {
-            false
+        let clean_occ = sanitize_occlusion(occlusion);
+        let mut updated = false;
+        if let Some(pending) = self.pending_loops.get_mut(tag) {
+            pending.occlusion = clean_occ;
+            updated = true;
         }
+        if let Ok(mut mixer) = self.mixer.lock()
+            && mixer.set_loop_occlusion(tag, clean_occ)
+        {
+            updated = true;
+        }
+        updated
     }
 
     /// Stops a named looping ambience voice started via [`Self::play_looping_event`].
@@ -5844,6 +5883,8 @@ impl AudioEngine {
     pub fn set_ambient_music_event(&mut self, event_name: &str, base_gain: f32) -> bool {
         let clean_base = sanitize_gain(base_gain, MAX_VOICE_GAIN);
         let same_track = self.music_state.ambient_event.as_deref() == Some(event_name);
+        let prev_event = self.music_state.ambient_event.clone();
+        let prev_base = self.music_state.ambient_base_gain;
         self.music_state.ambient_event = Some(event_name.to_string());
         self.music_state.ambient_base_gain = clean_base;
         let (amb_gain, _) = self.music_state.unscaled_slot_mixer_gains();
@@ -5853,13 +5894,18 @@ impl AudioEngine {
         if !same_track {
             let _ = self.stop_loop(MUSIC_AMBIENT_LOOP_TAG);
         }
-        self.play_looping_event_on_bus_with_switches(
+        let started = self.play_looping_event_on_bus_with_switches(
             MUSIC_AMBIENT_LOOP_TAG,
             event_name,
             &[],
             amb_gain,
             AudioBus::Music,
-        )
+        );
+        if !started && self.store.is_some() {
+            self.music_state.ambient_event = prev_event;
+            self.music_state.ambient_base_gain = prev_base;
+        }
+        started
     }
 
     /// Assigns (or updates without restarting) the dual-slot **combat** music track (`MUSIC_COMBAT_LOOP_TAG`)
@@ -5870,6 +5916,8 @@ impl AudioEngine {
     pub fn set_combat_music_event(&mut self, event_name: &str, base_gain: f32) -> bool {
         let clean_base = sanitize_gain(base_gain, MAX_VOICE_GAIN);
         let same_track = self.music_state.combat_event.as_deref() == Some(event_name);
+        let prev_event = self.music_state.combat_event.clone();
+        let prev_base = self.music_state.combat_base_gain;
         self.music_state.combat_event = Some(event_name.to_string());
         self.music_state.combat_base_gain = clean_base;
         let (_, com_gain) = self.music_state.unscaled_slot_mixer_gains();
@@ -5879,13 +5927,18 @@ impl AudioEngine {
         if !same_track {
             let _ = self.stop_loop(MUSIC_COMBAT_LOOP_TAG);
         }
-        self.play_looping_event_on_bus_with_switches(
+        let started = self.play_looping_event_on_bus_with_switches(
             MUSIC_COMBAT_LOOP_TAG,
             event_name,
             &[],
             com_gain,
             AudioBus::Music,
-        )
+        );
+        if !started && self.store.is_some() {
+            self.music_state.combat_event = prev_event;
+            self.music_state.combat_base_gain = prev_base;
+        }
+        started
     }
 
     /// Assigns the dual-slot **ambient / exploration** music track from a [`cues::PlayAudioCue`]'s candidate list.
@@ -7667,9 +7720,13 @@ impl ScheduledReplicatedGustLayer {
             self.current_gain = 0.0;
             return false;
         }
-        self.current_gain = target_gain;
-        if dt > 0.0 {
+        let clean_gain = sanitize_gain(target_gain, MAX_VOICE_GAIN);
+        self.current_gain = clean_gain;
+        if dt.is_finite() && dt > 0.0 {
             self.time_until_next_sec -= dt;
+        }
+        if !self.time_until_next_sec.is_finite() {
+            self.time_until_next_sec = 0.0;
         }
         if self.time_until_next_sec > 0.0 {
             return false;
@@ -7678,7 +7735,7 @@ impl ScheduledReplicatedGustLayer {
             return false;
         };
         let src = self.sources[child_idx];
-        let layer_gain = target_gain / (sqrt_f64(self.total_layer_count as f64) as f32);
+        let layer_gain = clean_gain / (sqrt_f64(self.total_layer_count.max(1) as f64) as f32);
         let fired = engine.play_source_oneshot_on_bus(src, layer_gain, 0.0, AudioBus::Sfx);
         if fired {
             self.last_child_index = Some(child_idx);

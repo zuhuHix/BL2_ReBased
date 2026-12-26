@@ -1320,8 +1320,6 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
         ],
         PlayAudioCue::SanctuaryMusic => &[
             "Ak_Play_Music_Act1_Sanctuary",
-            "Ak_Play_Music_Sanctuary",
-            "Ak_Play_Music_Sanctuary_Amb",
             "Ak_Play_map_Sanctuary_Wind_Soft_01_lp",
         ],
         PlayAudioCue::GlacialMusic => &[
@@ -1572,15 +1570,13 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
             "Ak_Play_FX_Player_Down_State",
             "Ak_Play_UI_Alert_CoOp_Buddy_Down",
         ],
-        // Wave 10 critical low-health warning sting candidates (UNVERIFIED host stand-in).
+        // Wave 10 critical low-health warning sting candidates (bank-verified stand-in; exact pairing UNVERIFIED).
         PlayAudioCue::LowHealthWarning => &[
-            "Ak_Play_UI_Alert_Low_Health",
-            "Ak_Play_UI_Player_Low_Health",
             "Ak_Play_UI_Alert_CoOp_Buddy_Down",
             "Ak_Play_UI_Shield_Power_Down",
         ],
-        // Wave 14 combat, shield, hitmarker, progression & hub cues (primary Wwise names + bank-verified
-        // fallbacks; pairs with dedicated procedural synth fallbacks in `synthesize_cue_fallback_clip`, UNVERIFIED).
+        // Wave 14 combat, shield, hitmarker, progression & hub cues (bank-verified Wwise events observed across
+        // core + first-hour packages; pairs with procedural synth fallbacks; exact gameplay pairing UNVERIFIED).
         PlayAudioCue::HitmarkerShield => &[
             "Ak_Play_UI_Shield_Impact",
             "Ak_Play_Imp_Bullets",
@@ -1594,21 +1590,22 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
             "Ak_Play_UI_Shield_Confirm",
         ],
         PlayAudioCue::ShieldSpikeZap => &[
-            "Ak_Play_FX_Player_Shield_Spike",
+            "Ak_Play_FX_Player_Shield_Spike_Shock",
+            "Ak_Play_FX_Player_Shield_Spike_Fire",
+            "Ak_Play_FX_Player_Shield_Spike_Corrosive",
+            "Ak_Play_FX_Player_Shield_Spike_Explosive",
             "Ak_Play_FX_Player_Shield_Nova_Power_On",
-            "Ak_Play_UI_Shield_Roid_Buff_Hit",
         ],
         PlayAudioCue::ShieldBoosterDrop => &[
             "Ak_Play_UI_Shield_Booster",
             "Ak_Play_Obj_Drop_Ammo",
         ],
         PlayAudioCue::RiotShieldRicochet => &[
-            "Ak_Play_Imp_Bullet_Ricochet_Metal",
             "Ak_Play_Imp_Debris_Metal_Med",
+            "Ak_Play_veh_BT_wep_Saw_blade_deflect",
             "Ak_Play_Imp_Bullets",
         ],
         PlayAudioCue::FlyntFlameGrateWhoosh => &[
-            "Ak_Play_FX_Flynt_Flame_Grate",
             "Ak_Play_Amb_Fire_Medium_04",
             "Ak_Play_Exp_Elemental_Explosive_MED",
         ],
@@ -1627,30 +1624,32 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
             "Ak_Play_UI_HUD_Token_Unlocked",
         ],
         PlayAudioCue::SlotMachineSpin => &[
-            "Ak_Play_Obj_SlotMachine_Spin",
+            "Ak_Play_Obj_SlotMachine_Pull_Lever",
+            "Ak_Play_Obj_SlotMachine_Spin_End",
             "Ak_Play_UI_Generic_InGame_Movement",
         ],
         PlayAudioCue::SlotMachineJackpot => &[
-            "Ak_Play_Obj_SlotMachine_Jackpot",
+            "Ak_Play_Obj_SlotMachine_Jackpot_Fanfare",
+            "Ak_Play_Obj_SlotMachine_Jackpot_Gunshots",
             "Ak_Play_UI_Mission_Reward",
-            "Ak_Play_UI_Alert_Level_Up",
         ],
         PlayAudioCue::GoldenChestOpen => &[
-            "Ak_Play_Obj_Golden_Chest_Open",
             "Ak_Play_Chest_Open_01",
+            "Ak_Play_HyperionChest_Open",
             "Ak_Play_UI_Mission_Reward",
         ],
         PlayAudioCue::MoxxiTipChime => &[
-            "Ak_Play_Obj_Moxxi_Tip_Jar",
+            "Ak_Play_Ep5_Moxxi_Tip_Jar",
             "Ak_Play_Obj_Pickup_Cash",
             "Ak_Play_UI_Vending_Buy",
         ],
         // Wave 20 combat, elemental barrel, Phaselock skill, badass/psycho & Quick-Change hub cues
-        // (primary Wwise names + bank-verified fallbacks; pairs with procedural synth fallbacks, UNVERIFIED).
+        // (bank-verified Wwise events observed across core + first-hour packages; pairs with procedural
+        // synth fallbacks; exact gameplay pairing UNVERIFIED).
         PlayAudioCue::BarrelLeakHiss => &[
-            "Ak_Play_Barrel_Leak_Loop",
-            "Ak_Play_Amb_Steam_Leak",
-            "Ak_Play_FX_Elemental_Corrosive_Loop",
+            "Ak_Play_Mon_Loader_Hot_Tank_Leak",
+            "Ak_Play_Amb_Obj_Pipe_Steam_01",
+            "Ak_Play_Amb_Obj_Pipe_Steam_02",
         ],
         PlayAudioCue::BarrelDetonateElemental => &[
             "Ak_Play_Exp_Elemental_Explosive_MED",
@@ -1658,81 +1657,74 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
             "Ak_Play_Exp_Grenade_Explosive",
         ],
         PlayAudioCue::PileSmash => &[
-            "Ak_Play_Imp_Break_Ice_Pile",
-            "Ak_Play_Imp_Break_Bone_Pile",
-            "Ak_Play_Imp_Debris_Rock_Med",
+            "Ak_Play_Obj_BullyMong_Pile_Open",
+            "Ak_Play_Imp_Debris_Barrel",
         ],
         PlayAudioCue::PhaselockConvergePull => &[
-            "Ak_Play_FX_Player_Phaselock_Converge",
-            "Ak_Play_FX_Player_Phaselock_Start",
             "Ak_Play_FX_Player_Phaselock_Loop",
+            "Ak_Play_FX_Player_Phaselock_Activate",
         ],
         PlayAudioCue::PhaselockRuinBurst => &[
-            "Ak_Play_FX_Player_Phaselock_Ruin",
+            "Ak_Play_FX_Maya_Ruin",
             "Ak_Play_Exp_Elemental_Slag_MED",
-            "Ak_Play_FX_Player_Phaselock_End",
         ],
         PlayAudioCue::SweetReleaseHealOrb => &[
-            "Ak_Play_FX_Player_SweetRelease_Orb",
             "Ak_Play_Obj_Pickup_Health",
             "Ak_Play_UI_Shield_Confirm",
         ],
         PlayAudioCue::CloudKillAcid => &[
-            "Ak_Play_FX_Player_CloudKill_Loop",
-            "Ak_Play_Exp_Elemental_Corrosive_SML",
-            "Ak_Play_FX_Elemental_Corrosive_Hit",
+            "Ak_Play_FX_Siren_CloudKill",
+            "Ak_Play_Exp_Elemental_Corrosive_SM",
+            "Ak_Play_FX_Elemental_Corrosive_StatusEffect_lp",
         ],
         PlayAudioCue::QuickChangeChime => &[
-            "Ak_Play_UI_QuickChange_Select",
+            "Ak_Play_UI_Customization_Open",
             "Ak_Play_UI_Generic_InGame_Select",
             "Ak_Play_UI_HUD_Token_Unlocked",
         ],
         PlayAudioCue::SkillRespecWhoosh => &[
-            "Ak_Play_UI_QuickChange_Respec",
-            "Ak_Play_UI_Skill_Respec",
+            "Ak_Play_UI_Customization_Reset_Skills",
             "Ak_Play_UI_Alert_Level_Up",
         ],
         PlayAudioCue::BadassEnemySpawnHorn => &[
-            "Ak_Play_UI_Alert_Badass_Spawn",
             "Ak_Play_UI_Badass_Rank_Up",
             "Ak_Play_Mon_BMong_Vox_Roar",
         ],
         PlayAudioCue::SuicidePsychoBeep => &[
-            "Ak_Play_Wep_Grenade_Beep",
+            "Ak_Play_Wep_Grenade_Suicide_Timer",
+            "Ak_Play_Seq_Ep07_bomb_beep",
             "Ak_Play_UI_Alert_CoOp_Ding",
-            "Ak_Play_UI_Shield_Power_Down",
         ],
-        // Wave 24 combat feedback candidate events (UNVERIFIED host stand-in routing).
+        // Wave 24 combat feedback candidate events (bank-verified stand-ins; exact pairing UNVERIFIED).
         PlayAudioCue::CritHitDing => &[
-            "Ak_Play_Imp_Bullets_Crit",
+            "Ak_Play_Mon_Loader_Damage_Critical",
             "Ak_Play_UI_Alert_CoOp_Ding",
         ],
         PlayAudioCue::ShieldBreakShatter => &[
             "Ak_Play_UI_Shield_Power_Down",
-            "Ak_Play_Imp_Break_Ice_Pile",
+            "Ak_Play_Seq_Ep01_Bullymong_Ice_Break",
         ],
         PlayAudioCue::ShieldRechargeHum => &[
-            "Ak_Play_UI_Shield_Recharge",
+            "Ak_Play_UI_Shield_Power_Up",
             "Ak_Play_UI_Shield_Confirm",
         ],
         PlayAudioCue::LowHealthHeartbeat => &[
-            "Ak_Play_FX_Player_LowHealth_Heartbeat",
-            "Ak_Play_UI_Alert_Low_Health",
+            "Ak_Play_FX_Player_Down_State",
+            "Ak_Play_UI_Alert_CoOp_Buddy_Down",
         ],
         PlayAudioCue::BadassRankChime => &[
             "Ak_Play_UI_Badass_Rank_Up",
             "Ak_Play_UI_HUD_Token_Unlocked",
         ],
         PlayAudioCue::SecondWindSurge => &[
-            "Ak_Play_FX_Player_SecondWind",
+            "Ak_Play_UI_HUD_Second_Wind",
             "Ak_Play_UI_Alert_Level_Up",
         ],
         PlayAudioCue::KillSkillProc => &[
-            "Ak_Play_FX_Player_KillSkill_Proc",
             "Ak_Play_UI_HUD_Token_Unlocked",
         ],
         PlayAudioCue::VendorBuybackChime => &[
-            "Ak_Play_UI_Vendor_Buy",
+            "Ak_Play_UI_Vending_Buy",
             "Ak_Play_UI_Generic_InGame_Select",
         ],
         PlayAudioCue::BoulderMidairShatter => &[
