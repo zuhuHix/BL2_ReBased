@@ -266,6 +266,13 @@ fn index(what: &'static str, v: u16, len: usize, none_ok: bool) -> Result<(), Na
     }
 }
 
+fn try_vec_with_capacity<T>(what: &'static str, cap: usize) -> Result<Vec<T>, NavMeshError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(cap)
+        .map_err(|_| NavMeshError::BadCount(what, i32::try_from(cap).unwrap_or(i32::MAX)))?;
+    Ok(out)
+}
+
 /// Reads navigation mesh export `index` of `package` (module documentation).
 pub fn read_navmesh(package: &Package, index_: i32) -> Result<NavMesh, NavMeshError> {
     let object = package.object(index_)?;
@@ -275,18 +282,23 @@ pub fn read_navmesh(package: &Package, index_: i32) -> Result<NavMesh, NavMeshEr
     }
     let tagged = props::read_tagged(package, index_, PLACED_ACTOR_PREFIX, &NoArrayTypes)?;
     let (begin, end) = props::property_range(package, index_, PLACED_ACTOR_PREFIX)?;
-    let base = begin - PLACED_ACTOR_PREFIX;
+    let base = begin
+        .checked_sub(PLACED_ACTOR_PREFIX)
+        .ok_or(NavMeshError::UnexpectedEnd(0))?;
+    let start = base
+        .checked_add(tagged.end)
+        .ok_or(NavMeshError::UnexpectedEnd(0))?;
     let mut r = package.reader();
-    r.set_pos(base + tagged.end);
+    r.set_pos(start);
     r.set_limit(end);
 
     let nv = count(&mut r, "vertices", 12)?;
-    let mut vertices = Vec::with_capacity(nv);
+    let mut vertices = try_vec_with_capacity("vertices", nv)?;
     for _ in 0..nv {
         vertices.push(vector(&mut r, "vertex")?);
     }
     let np = count(&mut r, "polys", 14)?;
-    let mut polys = Vec::with_capacity(np);
+    let mut polys = try_vec_with_capacity("polys", np)?;
     for _ in 0..np {
         let mut verts = [0u16; NUM_EDGES];
         for v in &mut verts {
@@ -299,10 +311,10 @@ pub fn read_navmesh(package: &Package, index_: i32) -> Result<NavMesh, NavMeshEr
         polys.push(NavPoly { verts, neighbours, poly_data: u16_at(&mut r)? });
     }
     let nd = count(&mut r, "poly data", 20)?;
-    let mut poly_data = Vec::with_capacity(nd);
+    let mut poly_data = try_vec_with_capacity("poly data", nd)?;
     for _ in 0..nd {
         let nc = count(&mut r, "cross-level links", 6)?;
-        let mut cross_level = Vec::with_capacity(nc);
+        let mut cross_level = try_vec_with_capacity("cross-level links", nc)?;
         for _ in 0..nc {
             cross_level.push(CrossLevelLink { edge: u16_at(&mut r)?, mesh: u16_at(&mut r)?, poly: u16_at(&mut r)? });
         }
@@ -320,7 +332,7 @@ pub fn read_navmesh(package: &Package, index_: i32) -> Result<NavMesh, NavMeshEr
         poly_data.push(NavPolyData { cross_level, obstacles });
     }
     let ns = count(&mut r, "path sizes", 20)?;
-    let mut path_sizes = Vec::with_capacity(ns);
+    let mut path_sizes = try_vec_with_capacity("path sizes", ns)?;
     for _ in 0..ns {
         path_sizes.push(NavPathSize {
             radius: finite(&mut r, "path size radius")?,
@@ -335,22 +347,22 @@ pub fn read_navmesh(package: &Package, index_: i32) -> Result<NavMesh, NavMeshEr
     let origin = vector(&mut r, "lookup origin")?;
     let cell_size = vector(&mut r, "lookup cell size")?;
     let ni = count(&mut r, "lookup cell indices", 4)?;
-    let mut cell_indices = Vec::with_capacity(ni);
+    let mut cell_indices = try_vec_with_capacity("lookup cell indices", ni)?;
     for _ in 0..ni {
         cell_indices.push(r.i32()?);
     }
     let ncell = count(&mut r, "lookup cells", 4)?;
-    let mut cells = Vec::with_capacity(ncell);
+    let mut cells = try_vec_with_capacity("lookup cells", ncell)?;
     for _ in 0..ncell {
         let k = count(&mut r, "lookup cell triangles", 2)?;
-        let mut cell = Vec::with_capacity(k);
+        let mut cell = try_vec_with_capacity("lookup cell triangles", k)?;
         for _ in 0..k {
             cell.push(u16_at(&mut r)?);
         }
         cells.push(cell);
     }
     let nob = count(&mut r, "obstacles", 8)?;
-    let mut obstacles = Vec::with_capacity(nob);
+    let mut obstacles = try_vec_with_capacity("obstacles", nob)?;
     for _ in 0..nob {
         let obstacle = r.i32()?;
         if obstacle != 0 {

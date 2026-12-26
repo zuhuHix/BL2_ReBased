@@ -323,7 +323,7 @@ fn affine_rows(value: &PropValue) -> Result<[[f64; 3]; 4], CollisionError> {
             .ok_or_else(|| CollisionError::Malformed(format!("TM.{plane}.W missing")))?;
         let w = float(w, plane)?;
         let expected = if i == 3 { 1.0 } else { 0.0 };
-        if (w - expected).abs() > 1e-5 {
+        if !w.is_finite() || (w - expected).abs() > 1e-5 {
             return Err(CollisionError::NonAffine);
         }
     }
@@ -338,7 +338,7 @@ fn rigid_rows(value: &PropValue) -> Result<[[f64; 3]; 4], CollisionError> {
         for j in 0..3 {
             let d = rows[i][0] * rows[j][0] + rows[i][1] * rows[j][1] + rows[i][2] * rows[j][2];
             let expected = if i == j { 1.0 } else { 0.0 };
-            if (d - expected).abs() > 1e-3 {
+            if !d.is_finite() || (d - expected).abs() > 1e-3 {
                 return Err(CollisionError::NonRigidTransform);
             }
         }
@@ -760,7 +760,10 @@ fn convex(value: &PropValue) -> Result<ConvexHull, CollisionError> {
     volume_check(&vertices)?;
     // Every index was checked to be at least 0 and below the vertex count (at most 4,096), so each fits a u32.
     let index = |i: i32| u32::try_from(i).map_err(|_| CollisionError::TriangleIndices);
-    let mut triangles = Vec::with_capacity(indices.len() / 3);
+    let mut triangles = Vec::new();
+    triangles
+        .try_reserve_exact(indices.len() / 3)
+        .map_err(|_| CollisionError::TooManyHulls)?;
     for t in indices.chunks_exact(3) {
         triangles.push([index(t[0])?, index(t[1])?, index(t[2])?]);
     }
@@ -795,6 +798,9 @@ fn box_element(value: &PropValue) -> Result<ConvexHull, CollisionError> {
                 *cell += signs[j] * sizes[j] * 0.5 * rows[j][i];
             }
         }
+        if !v.iter().all(|c| c.is_finite()) {
+            return Err(CollisionError::NonFinite);
+        }
         vertices.push(v);
     }
     volume_check(&vertices)?;
@@ -810,6 +816,9 @@ fn box_element(value: &PropValue) -> Result<ConvexHull, CollisionError> {
 fn volume_check(vertices: &[[f64; 3]]) -> Result<(), CollisionError> {
     if !(4..=MAX_HULL_VERTICES).contains(&vertices.len()) {
         return Err(CollisionError::VertexCount);
+    }
+    if !vertices.iter().flatten().all(|v| v.is_finite()) {
+        return Err(CollisionError::NonFinite);
     }
     let base = vertices[0];
     let edges: Vec<[f64; 3]> = vertices[1..]
