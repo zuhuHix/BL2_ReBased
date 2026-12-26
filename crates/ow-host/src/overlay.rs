@@ -287,6 +287,44 @@ const WORLD_WAYPOINT_DIST_BG: [u8; 4] = [8, 14, 22, 188];
 const WORLD_WAYPOINT_DIST_TEXT: [u8; 4] = [232, 248, 255, 255];
 const WORLD_WAYPOINT_LABEL_TEXT: [u8; 4] = [255, 228, 128, 245];
 
+// Wave 14 #5: Floating 3D World-Space Mission Giver (`!`), Turn-In (`?`) & Objective Markers
+// (AI-assisted (Antigravity / Gemini Helium); UNVERIFIED host HUD stand-in geometry, colors,
+// bobbing curves, and distance fade ranges).
+/// Maximum number of floating 3D world-space mission markers projected or drawn per frame
+/// (Wave 14 #5; **UNVERIFIED** host cap).
+pub const MAX_WORLD_MISSION_MARKERS: usize = 24;
+/// Approximate Unreal-units-to-meters ratio used for distance readouts
+/// (Wave 14 #5; **UNVERIFIED** host stand-in conversion).
+pub const WORLD_MISSION_UU_PER_METER: f32 = 100.0;
+/// Distance (uu) where marker scale and alpha begin to attenuate smoothly
+/// (Wave 14 #5; **UNVERIFIED** host tuning).
+pub const WORLD_MISSION_MARKER_FADE_START_UU: f32 = 1_800.0;
+/// Distance (uu) where marker scale and alpha reach their floor values
+/// (Wave 14 #5; **UNVERIFIED** host tuning).
+pub const WORLD_MISSION_MARKER_FADE_END_UU: f32 = 8_000.0;
+/// Minimum scale factor applied to distant world mission markers
+/// (Wave 14 #5; **UNVERIFIED** host tuning).
+pub const WORLD_MISSION_MARKER_MIN_SCALE: f32 = 0.55;
+/// Maximum scale factor applied to nearby world mission markers
+/// (Wave 14 #5; **UNVERIFIED** host tuning).
+pub const WORLD_MISSION_MARKER_MAX_SCALE: f32 = 1.25;
+/// Vertical bobbing amplitude in pixels at 720p for `!` and `?` markers
+/// (Wave 14 #5; **UNVERIFIED** host tuning).
+pub const WORLD_MISSION_MARKER_BOB_AMPLITUDE_PX: f32 = 4.5;
+/// Vertical bobbing frequency in Hz for `!` and `?` markers
+/// (Wave 14 #5; **UNVERIFIED** host tuning).
+pub const WORLD_MISSION_MARKER_BOB_SPEED_HZ: f32 = 1.15;
+const WORLD_MISSION_MARKER_EDGE_MARGIN_PX: f32 = 48.0;
+const WORLD_MISSION_MARKER_LABEL_MAX_CHARS: usize = 24;
+const WORLD_MISSION_MARKER_OUTLINE: [u8; 4] = [10, 12, 16, 240];
+const WORLD_MISSION_BADGE_BG: [u8; 4] = [14, 18, 24, 180];
+const WORLD_MISSION_GIVER_YELLOW: [u8; 4] = [255, 224, 32, 255];
+const WORLD_MISSION_GIVER_HIGHLIGHT: [u8; 4] = [255, 250, 176, 255];
+const WORLD_MISSION_GIVER_HALO: [u8; 4] = [255, 196, 20, 92];
+const WORLD_MISSION_TURN_IN_GOLD: [u8; 4] = [255, 184, 24, 255];
+const WORLD_MISSION_TURN_IN_HIGHLIGHT: [u8; 4] = [255, 236, 138, 255];
+const WORLD_MISSION_TURN_IN_HALO: [u8; 4] = [255, 148, 16, 104];
+
 // Lane WE2-BL2-SCOPED-OPTIC-RETICLE-OVERLAY (AI-assisted (Antigravity / Gemini 4 Neon);
 // UNVERIFIED host stand-in dimensions, colors, bezel accents, crosshair stadia, and ammo gauge geometry).
 const SCOPE_APERTURE_RADIUS_FRAC: f32 = 0.43;
@@ -3508,6 +3546,139 @@ pub struct WorldWaypointOverlayView {
     pub is_optional: bool,
 }
 
+/// Kind of floating 3D world-space mission marker
+/// (Wave 14 #5; AI-assisted (Antigravity / Gemini Helium); **UNVERIFIED** host HUD stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WorldMissionMarkerKind {
+    /// Available mission giver (`!`), bright Borderlands yellow.
+    AvailableGiver,
+    /// Ready-to-turn-in mission (`?`), bright gold.
+    ReadyTurnIn,
+    /// Active primary mission objective diamond (cyan/gold).
+    ActiveObjective,
+    /// Optional mission objective diamond (soft cyan).
+    OptionalObjective,
+}
+
+impl WorldMissionMarkerKind {
+    /// Stable token serialized to Scaleform (`_root.__ow_mission_markers`).
+    pub const fn as_token(self) -> &'static str {
+        match self {
+            Self::AvailableGiver => "available_giver",
+            Self::ReadyTurnIn => "ready_turn_in",
+            Self::ActiveObjective => "active_objective",
+            Self::OptionalObjective => "optional_objective",
+        }
+    }
+
+    /// Short iconic glyph token (`"!"`, `"?"`, or `"<>"`).
+    pub const fn glyph(self) -> &'static str {
+        match self {
+            Self::AvailableGiver => "!",
+            Self::ReadyTurnIn => "?",
+            Self::ActiveObjective | Self::OptionalObjective => "<>",
+        }
+    }
+}
+
+/// Input descriptor for a floating 3D world-space mission marker
+/// (Wave 14 #5; AI-assisted (Antigravity / Gemini Helium); **UNVERIFIED** host HUD stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorldMissionMarker {
+    pub world_pos: [f32; 3],
+    pub kind: WorldMissionMarkerKind,
+    pub distance_uu: f32,
+    pub label: Option<String>,
+    pub bob_phase_sec: f32,
+}
+
+impl WorldMissionMarker {
+    pub fn new(
+        world_pos: [f32; 3],
+        kind: WorldMissionMarkerKind,
+        distance_uu: f32,
+        label: Option<String>,
+        bob_phase_sec: f32,
+    ) -> Self {
+        Self {
+            world_pos,
+            kind,
+            distance_uu,
+            label,
+            bob_phase_sec,
+        }
+    }
+}
+
+/// Projected, viewport-clamped 3D world-space mission marker produced by the shared projection
+/// helper so both the fallback 2D overlay and the Scaleform HUD bridge read one source of truth
+/// (Wave 14 #5; AI-assisted (Antigravity / Gemini Helium); **UNVERIFIED** host HUD stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProjectedWorldMissionMarker {
+    pub kind: WorldMissionMarkerKind,
+    pub screen_x: f32,
+    pub screen_y: f32,
+    pub distance_uu: f32,
+    pub distance_m: f32,
+    pub on_screen: bool,
+    pub behind_camera: bool,
+    pub clamped_to_edge: bool,
+    /// Unit vector pointing from viewport center toward the target when edge-clamped.
+    pub edge_dir: Option<[f32; 2]>,
+    pub scale: f32,
+    pub alpha: f32,
+    pub bob_offset_px: f32,
+    pub label: Option<String>,
+}
+
+/// Bounded snapshot bundle bridging projected 3D world-space mission markers into Scaleform HUD
+/// (`_root.__ow_mission_markers`) (Wave 14 #5; AI-assisted (Antigravity / Gemini Helium);
+/// **UNVERIFIED** host HUD stand-in).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct WorldMissionMarkerSync {
+    pub markers: Vec<ProjectedWorldMissionMarker>,
+}
+
+impl WorldMissionMarkerSync {
+    /// Returns a compact, bounded semicolon-delimited snapshot string safe for AS2/Ruffle variables.
+    pub fn to_serialized_string(&self) -> String {
+        let mut out = String::new();
+        for (idx, m) in self.markers.iter().take(MAX_WORLD_MISSION_MARKERS).enumerate() {
+            if idx > 0 {
+                out.push(';');
+            }
+            out.push_str(m.kind.as_token());
+            out.push(',');
+            out.push_str(&fmt_f(f64::from(m.screen_x), 1));
+            out.push(',');
+            out.push_str(&fmt_f(f64::from(m.screen_y), 1));
+            out.push(',');
+            out.push_str(&fmt_f(f64::from(m.distance_m), 1));
+            out.push(',');
+            out.push(if m.on_screen { '1' } else { '0' });
+            out.push(',');
+            out.push(if m.behind_camera { '1' } else { '0' });
+            out.push(',');
+            out.push(if m.clamped_to_edge { '1' } else { '0' });
+            out.push(',');
+            out.push_str(&fmt_f(f64::from(m.scale), 2));
+            out.push(',');
+            out.push_str(&fmt_f(f64::from(m.alpha), 2));
+            out.push(',');
+            if let Some(ref lbl) = m.label {
+                for ch in lbl.chars().take(WORLD_MISSION_MARKER_LABEL_MAX_CHARS) {
+                    if ch == ';' || ch == ',' || ch.is_control() {
+                        out.push(' ');
+                    } else {
+                        out.push(ch);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
 /// CPU-side overlay rectangle batch builder (lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS;
 /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in presentation).
 ///
@@ -3653,6 +3824,18 @@ impl OverlayRenderer {
     /// (lane L6-4; **UNVERIFIED** host HUD stand-in).
     pub fn push_world_waypoint_diamond(&mut self, vp: [f32; 2], wp: &WorldWaypointOverlayView) {
         push_world_waypoint_diamond_into(&mut self.rects, vp, wp);
+    }
+
+    /// Appends floating 3D world-space mission markers (`!` givers, `?` turn-ins, and objective
+    /// diamonds) with distance fade/scaling, subtle vertical bob, and edge clamping
+    /// (Wave 14 #5; **UNVERIFIED** host HUD stand-in).
+    pub fn push_world_mission_markers(
+        &mut self,
+        viewport: (u32, u32),
+        view_proj: &Mat4,
+        markers: &[WorldMissionMarker],
+    ) {
+        push_world_mission_markers_into(&mut self.rects, viewport.0, viewport.1, view_proj, markers);
     }
 }
 
@@ -6118,6 +6301,519 @@ fn push_world_waypoint_diamond_into(
     }
 
     // Clamp every newly emitted rectangle strictly inside `[0..=w] x [0..=h]`.
+    clamp_rects_from(out, start_len, w, h);
+}
+
+fn sanitize_marker_label(label: Option<&str>) -> Option<String> {
+    let trimmed = label?.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut s = String::new();
+    for ch in trimmed.chars() {
+        if ch.is_control() {
+            s.push(' ');
+        } else {
+            s.push(ch);
+        }
+    }
+    let normalized = s.trim();
+    if normalized.is_empty() {
+        None
+    } else {
+        Some(fit_text(normalized, WORLD_MISSION_MARKER_LABEL_MAX_CHARS).into_owned())
+    }
+}
+
+fn tint_alpha(mut c: [u8; 4], alpha_factor: f32) -> [u8; 4] {
+    c[3] = scale_alpha(c[3], alpha_factor);
+    c
+}
+
+/// Projects a single [`WorldMissionMarker`] through `view_proj` into viewport pixels, handling
+/// behind-camera targets and frustum-edge clamping safely without ever producing non-finite
+/// coordinates (Wave 14 #5; AI-assisted (Antigravity / Gemini Helium); **UNVERIFIED** host tuning).
+pub fn project_world_mission_marker(
+    width: u32,
+    height: u32,
+    view_proj: &Mat4,
+    marker: &WorldMissionMarker,
+) -> Option<ProjectedWorldMissionMarker> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    if !marker.world_pos.iter().all(|v| v.is_finite())
+        || !marker.distance_uu.is_finite()
+        || marker.distance_uu < 0.0
+    {
+        return None;
+    }
+    let c = view_proj.apply([
+        marker.world_pos[0],
+        marker.world_pos[1],
+        marker.world_pos[2],
+        1.0,
+    ]);
+    if !c.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+
+    let (w, h) = (width as f32, height as f32);
+    let vp_scale = (h / 720.0).clamp(0.5, 2.5);
+    let margin = (WORLD_MISSION_MARKER_EDGE_MARGIN_PX * vp_scale)
+        .min(w * 0.25)
+        .min(h * 0.25);
+    let min_x = margin;
+    let max_x = (w - margin).max(min_x);
+    let min_y = margin;
+    let max_y = (h - margin).max(min_y);
+    let vcx = w * 0.5;
+    let vcy = h * 0.5;
+
+    let behind_camera = c[3] <= 1e-5;
+    let (on_screen, raw_dx, raw_dy, raw_x, raw_y) = if behind_camera {
+        // Clip-space `(c[0], -c[1])` preserves screen-space bearing without flipping left/right
+        // when dividing by a negative `w`.
+        (false, c[0], -c[1], vcx + c[0], vcy - c[1])
+    } else {
+        let nx = c[0] / c[3];
+        let ny = c[1] / c[3];
+        if !nx.is_finite() || !ny.is_finite() {
+            return None;
+        }
+        let px = (nx + 1.0) * 0.5 * w;
+        let py = (1.0 - ny) * 0.5 * h;
+        if !px.is_finite() || !py.is_finite() {
+            return None;
+        }
+        let inside_ndc = (-1.0..=1.0).contains(&nx) && (-1.0..=1.0).contains(&ny);
+        (inside_ndc, px - vcx, py - vcy, px, py)
+    };
+
+    let in_safe_box = on_screen
+        && raw_x >= min_x
+        && raw_x <= max_x
+        && raw_y >= min_y
+        && raw_y <= max_y;
+
+    let (base_x, base_y, clamped_to_edge, edge_dir) = if in_safe_box {
+        (raw_x, raw_y, false, None)
+    } else {
+        let len = sqrt_f64(f64::from(raw_dx) * f64::from(raw_dx) + f64::from(raw_dy) * f64::from(raw_dy)) as f32;
+        let (ux, uy) = if len.is_finite() && len > 1e-4 {
+            (raw_dx / len, raw_dy / len)
+        } else {
+            // Directly behind camera center: dock to bottom-center edge pointing down.
+            (0.0, 1.0)
+        };
+        let half_w = (max_x - min_x) * 0.5;
+        let half_h = (max_y - min_y) * 0.5;
+        let tx = if ux.abs() > 1e-5 {
+            half_w / ux.abs()
+        } else {
+            f32::INFINITY
+        };
+        let ty = if uy.abs() > 1e-5 {
+            half_h / uy.abs()
+        } else {
+            f32::INFINITY
+        };
+        let t_edge = tx.min(ty);
+        let cx = if t_edge.is_finite() {
+            (vcx + ux * t_edge).clamp(min_x, max_x)
+        } else {
+            vcx.clamp(min_x, max_x)
+        };
+        let cy = if t_edge.is_finite() {
+            (vcy + uy * t_edge).clamp(min_y, max_y)
+        } else {
+            max_y
+        };
+        (cx, cy, true, Some([ux, uy]))
+    };
+
+    let dist_uu = marker.distance_uu.max(0.0);
+    let dist_m = dist_uu / WORLD_MISSION_UU_PER_METER;
+    let fade_span = (WORLD_MISSION_MARKER_FADE_END_UU - WORLD_MISSION_MARKER_FADE_START_UU).max(1.0);
+    let fade_t = ((dist_uu - WORLD_MISSION_MARKER_FADE_START_UU) / fade_span).clamp(0.0, 1.0);
+    // Smooth distance scale attenuation; nearby markers scale slightly up, distant markers shrink to floor.
+    let near_boost = if dist_uu < WORLD_MISSION_MARKER_FADE_START_UU {
+        let near_t = 1.0 - (dist_uu / WORLD_MISSION_MARKER_FADE_START_UU).clamp(0.0, 1.0);
+        1.0 + near_t * (WORLD_MISSION_MARKER_MAX_SCALE - 1.0) * 0.5
+    } else {
+        1.0
+    };
+    let scale = (near_boost * (1.0 - fade_t) + WORLD_MISSION_MARKER_MIN_SCALE * fade_t)
+        .clamp(WORLD_MISSION_MARKER_MIN_SCALE, WORLD_MISSION_MARKER_MAX_SCALE);
+    let alpha_floor = match marker.kind {
+        WorldMissionMarkerKind::AvailableGiver | WorldMissionMarkerKind::ReadyTurnIn => 0.45,
+        WorldMissionMarkerKind::ActiveObjective | WorldMissionMarkerKind::OptionalObjective => 0.60,
+    };
+    let alpha = (1.0 - fade_t * (1.0 - alpha_floor)).clamp(alpha_floor, 1.0);
+
+    let bob_offset_px = match marker.kind {
+        WorldMissionMarkerKind::AvailableGiver | WorldMissionMarkerKind::ReadyTurnIn => {
+            if marker.bob_phase_sec.is_finite() {
+                let angle = f64::from(marker.bob_phase_sec)
+                    * core::f64::consts::TAU
+                    * f64::from(WORLD_MISSION_MARKER_BOB_SPEED_HZ);
+                (sin_f64(angle) as f32) * WORLD_MISSION_MARKER_BOB_AMPLITUDE_PX * vp_scale
+            } else {
+                0.0
+            }
+        }
+        WorldMissionMarkerKind::ActiveObjective | WorldMissionMarkerKind::OptionalObjective => 0.0,
+    };
+
+    let screen_x = base_x.clamp(min_x, max_x);
+    let screen_y = (base_y + bob_offset_px).clamp(min_y, max_y);
+    if !screen_x.is_finite() || !screen_y.is_finite() {
+        return None;
+    }
+
+    Some(ProjectedWorldMissionMarker {
+        kind: marker.kind,
+        screen_x,
+        screen_y,
+        distance_uu: dist_uu,
+        distance_m: dist_m,
+        on_screen,
+        behind_camera,
+        clamped_to_edge,
+        edge_dir,
+        scale,
+        alpha,
+        bob_offset_px,
+        label: sanitize_marker_label(marker.label.as_deref()),
+    })
+}
+
+/// Projects up to [`MAX_WORLD_MISSION_MARKERS`] world-space mission markers into a shared
+/// [`WorldMissionMarkerSync`] snapshot (Wave 14 #5; **UNVERIFIED** host HUD stand-in).
+pub fn project_world_mission_markers(
+    width: u32,
+    height: u32,
+    view_proj: &Mat4,
+    markers: &[WorldMissionMarker],
+) -> WorldMissionMarkerSync {
+    let mut projected = Vec::with_capacity(markers.len().min(MAX_WORLD_MISSION_MARKERS));
+    for marker in markers.iter().take(MAX_WORLD_MISSION_MARKERS) {
+        if let Some(p) = project_world_mission_marker(width, height, view_proj, marker) {
+            projected.push(p);
+        }
+    }
+    WorldMissionMarkerSync { markers: projected }
+}
+
+/// Draws a bold BL2-style exclamation mark (`!`) with soft halo and dark outline centered at `(cx, cy)`
+/// (Wave 14 #5; **UNVERIFIED** host stand-in geometry).
+fn push_marker_exclamation(
+    out: &mut Vec<OverlayRect>,
+    cx: f32,
+    cy: f32,
+    s: f32,
+    alpha: f32,
+) {
+    let halo = tint_alpha(WORLD_MISSION_GIVER_HALO, alpha);
+    let outline = tint_alpha(WORLD_MISSION_MARKER_OUTLINE, alpha);
+    let fill = tint_alpha(WORLD_MISSION_GIVER_YELLOW, alpha);
+    let highlight = tint_alpha(WORLD_MISSION_GIVER_HIGHLIGHT, alpha);
+
+    // Subtle multi-layer soft halo behind the `!` glyph for readability against bright skies.
+    let halo_r = 12.0 * s;
+    out.push(Rect::new(cx - halo_r * 0.75, cy - halo_r, cx + halo_r * 0.75, cy + halo_r, halo));
+    out.push(Rect::new(cx - halo_r, cy - halo_r * 0.6, cx + halo_r, cy + halo_r * 0.6, halo));
+
+    let pad = (1.8 * s).max(1.0);
+    // Tapered stem (wider at top, narrower toward bottom) across 4 vertical segments.
+    let top_y = cy - 11.5 * s;
+    let stem_h = 13.5 * s;
+    let segs = 4usize;
+    let seg_h = stem_h / (segs as f32);
+    for i in 0..segs {
+        let t = (i as f32) / (segs as f32);
+        let hw = (3.8 * (1.0 - t) + 2.1 * t) * s;
+        let ry0 = top_y + (i as f32) * seg_h;
+        let ry1 = ry0 + seg_h + 0.35;
+        out.push(Rect::new(cx - hw - pad, ry0 - if i == 0 { pad } else { 0.0 }, cx + hw + pad, ry1 + if i + 1 == segs { pad } else { 0.0 }, outline));
+    }
+    // Lower circular-ish dot outline.
+    let dot_cy = cy + 8.0 * s;
+    let dot_r = 2.6 * s;
+    out.push(Rect::new(cx - dot_r - pad, dot_cy - dot_r - pad, cx + dot_r + pad, dot_cy + dot_r + pad, outline));
+
+    // Bright yellow tapered stem fill.
+    for i in 0..segs {
+        let t = (i as f32) / (segs as f32);
+        let hw = (3.8 * (1.0 - t) + 2.1 * t) * s;
+        let ry0 = top_y + (i as f32) * seg_h;
+        let ry1 = ry0 + seg_h + 0.35;
+        out.push(Rect::new(cx - hw, ry0, cx + hw, ry1, fill));
+    }
+    // Crisp top specular highlight bar.
+    out.push(Rect::new(cx - 2.6 * s, top_y + 0.8 * s, cx + 2.6 * s, top_y + 2.6 * s, highlight));
+    // Dot fill.
+    out.push(Rect::new(cx - dot_r, dot_cy - dot_r, cx + dot_r, dot_cy + dot_r, fill));
+}
+
+/// Draws a bold BL2-style gold question mark (`?`) with soft halo and dark outline centered at `(cx, cy)`
+/// (Wave 14 #5; **UNVERIFIED** host stand-in geometry).
+fn push_marker_question(
+    out: &mut Vec<OverlayRect>,
+    cx: f32,
+    cy: f32,
+    s: f32,
+    alpha: f32,
+) {
+    let halo = tint_alpha(WORLD_MISSION_TURN_IN_HALO, alpha);
+    let outline = tint_alpha(WORLD_MISSION_MARKER_OUTLINE, alpha);
+    let fill = tint_alpha(WORLD_MISSION_TURN_IN_GOLD, alpha);
+    let highlight = tint_alpha(WORLD_MISSION_TURN_IN_HIGHLIGHT, alpha);
+
+    // Subtle soft gold halo behind the `?` glyph.
+    let halo_r = 13.0 * s;
+    out.push(Rect::new(cx - halo_r * 0.82, cy - halo_r, cx + halo_r * 0.82, cy + halo_r, halo));
+    out.push(Rect::new(cx - halo_r, cy - halo_r * 0.65, cx + halo_r, cy + halo_r * 0.65, halo));
+
+    let pad = (1.8 * s).max(1.0);
+    // Bold `?` primitives in local scaled coords `(x0, y0, x1, y1)`.
+    let parts: [(f32, f32, f32, f32); 6] = [
+        // Top arch bar
+        (-6.2, -11.5, 6.2, -7.2),
+        // Upper-left hook cap
+        (-7.4, -9.2, -3.2, -4.6),
+        // Upper-right descending curve
+        (3.2, -9.2, 7.6, -2.0),
+        // Diagonal mid shoulder turning inward
+        (-2.2, -3.8, 5.4, 0.2),
+        // Lower centered neck stem
+        (-2.4, -0.6, 2.4, 4.0),
+        // Bottom dot
+        (-2.6, 6.2, 2.6, 11.2),
+    ];
+    // Dark outline pass first so interior fills never get bisected.
+    for &(x0, y0, x1, y1) in &parts {
+        out.push(Rect::new(
+            cx + x0 * s - pad,
+            cy + y0 * s - pad,
+            cx + x1 * s + pad,
+            cy + y1 * s + pad,
+            outline,
+        ));
+    }
+    // Bright gold fill pass.
+    for &(x0, y0, x1, y1) in &parts {
+        out.push(Rect::new(
+            cx + x0 * s,
+            cy + y0 * s,
+            cx + x1 * s,
+            cy + y1 * s,
+            fill,
+        ));
+    }
+    // Top-arch highlight accent.
+    out.push(Rect::new(
+        cx - 4.4 * s,
+        cy - 10.6 * s,
+        cx + 4.4 * s,
+        cy - 8.8 * s,
+        highlight,
+    ));
+}
+
+/// Renders up to [`MAX_WORLD_MISSION_MARKERS`] floating 3D world-space mission markers
+/// (`AvailableGiver` `!`, `ReadyTurnIn` `?`, `ActiveObjective`, and `OptionalObjective`) with
+/// distance scaling/fade, subtle vertical bob on `!`/`?`, optional label & distance readout
+/// (`"XXm"`), and behind-camera / frustum-edge clamping
+/// (Wave 14 #5; AI-assisted (Antigravity / Gemini Helium); **UNVERIFIED** host HUD stand-in).
+pub fn rects_world_mission_markers(
+    width: u32,
+    height: u32,
+    view_proj: &Mat4,
+    markers: &[WorldMissionMarker],
+) -> Vec<OverlayRect> {
+    let mut out = Vec::new();
+    push_world_mission_markers_into(&mut out, width, height, view_proj, markers);
+    out
+}
+
+fn push_world_mission_markers_into(
+    out: &mut Vec<OverlayRect>,
+    width: u32,
+    height: u32,
+    view_proj: &Mat4,
+    markers: &[WorldMissionMarker],
+) {
+    if width == 0 || height == 0 || markers.is_empty() {
+        return;
+    }
+    let sync = project_world_mission_markers(width, height, view_proj, markers);
+    let (w, h) = (width as f32, height as f32);
+    let vp_scale = (h / 720.0).clamp(0.5, 2.5);
+    let start_len = out.len();
+
+    for m in &sync.markers {
+        let s = m.scale * vp_scale;
+        let cx = m.screen_x;
+        let cy = m.screen_y;
+        let glyph_half_h = 12.5 * s;
+
+        match m.kind {
+            WorldMissionMarkerKind::AvailableGiver => {
+                push_marker_exclamation(out, cx, cy, s, m.alpha);
+            }
+            WorldMissionMarkerKind::ReadyTurnIn => {
+                push_marker_question(out, cx, cy, s, m.alpha);
+            }
+            WorldMissionMarkerKind::ActiveObjective => {
+                let outer_half = 12.0 * s;
+                let ring_t = (2.2 * s).max(1.2);
+                let inner_half = (4.2 * s).max(2.0);
+                let pip_half = (1.6 * s).max(1.0);
+                push_hollow_waypoint_diamond(
+                    out,
+                    cx,
+                    cy,
+                    outer_half,
+                    ring_t,
+                    tint_alpha(WORLD_WAYPOINT_PRIMARY_CYAN, m.alpha),
+                    tint_alpha(WORLD_WAYPOINT_OUTLINE, m.alpha),
+                );
+                push_radar_diamond(
+                    out,
+                    cx,
+                    cy,
+                    inner_half,
+                    tint_alpha(WORLD_WAYPOINT_PRIMARY_GOLD, m.alpha),
+                    tint_alpha(WORLD_WAYPOINT_OUTLINE, m.alpha),
+                );
+                out.push(Rect::new(
+                    cx - pip_half,
+                    cy - pip_half,
+                    cx + pip_half,
+                    cy + pip_half,
+                    tint_alpha(WORLD_WAYPOINT_CORE_WHITE, m.alpha),
+                ));
+            }
+            WorldMissionMarkerKind::OptionalObjective => {
+                let outer_half = 11.0 * s;
+                let ring_t = (2.0 * s).max(1.1);
+                let inner_half = (3.8 * s).max(1.8);
+                let pip_half = (1.5 * s).max(1.0);
+                push_hollow_waypoint_diamond(
+                    out,
+                    cx,
+                    cy,
+                    outer_half,
+                    ring_t,
+                    tint_alpha(WORLD_WAYPOINT_OPTIONAL_CYAN, m.alpha),
+                    tint_alpha(WORLD_WAYPOINT_OUTLINE, m.alpha),
+                );
+                push_radar_diamond(
+                    out,
+                    cx,
+                    cy,
+                    inner_half,
+                    tint_alpha(WORLD_WAYPOINT_OPTIONAL_PIP, m.alpha),
+                    tint_alpha(WORLD_WAYPOINT_OUTLINE, m.alpha),
+                );
+                out.push(Rect::new(
+                    cx - pip_half,
+                    cy - pip_half,
+                    cx + pip_half,
+                    cy + pip_half,
+                    tint_alpha(WORLD_WAYPOINT_CORE_WHITE, m.alpha),
+                ));
+            }
+        }
+
+        // Edge directional chevron when clamped to frustum edge or behind camera.
+        if let Some([ux, uy]) = m.edge_dir {
+            let chevron_col = match m.kind {
+                WorldMissionMarkerKind::AvailableGiver => tint_alpha(WORLD_MISSION_GIVER_YELLOW, m.alpha),
+                WorldMissionMarkerKind::ReadyTurnIn => tint_alpha(WORLD_MISSION_TURN_IN_GOLD, m.alpha),
+                WorldMissionMarkerKind::ActiveObjective => tint_alpha(WORLD_WAYPOINT_PRIMARY_GOLD, m.alpha),
+                WorldMissionMarkerKind::OptionalObjective => tint_alpha(WORLD_WAYPOINT_OPTIONAL_PIP, m.alpha),
+            };
+            let chev_dist = glyph_half_h + 9.0 * s;
+            push_waypoint_edge_chevron(
+                out,
+                cx + ux * chev_dist,
+                cy + uy * chev_dist,
+                ux,
+                uy,
+                s,
+                chevron_col,
+                tint_alpha(WORLD_MISSION_MARKER_OUTLINE, m.alpha),
+            );
+        }
+
+        // Distance readout pill beneath marker ("XXm") when >= 1 m away.
+        if m.distance_m >= 1.0 {
+            let dist_rounded = m.distance_m.round().max(1.0);
+            let dist_text = format!("{}m", fmt_f(f64::from(dist_rounded), 0));
+            let dist_scale = (1.25 * s).clamp(0.95, 2.2);
+            let dist_w = text_width_5x7(&dist_text, dist_scale);
+            let dist_h = 7.0 * dist_scale;
+            let pad_x = 4.0 * s;
+            let pad_y = 2.0 * s;
+            let pill_w = dist_w + pad_x * 2.0;
+            let pill_h = dist_h + pad_y * 2.0;
+            let dy0 = (cy + glyph_half_h + 4.5 * s).clamp(4.0, (h - 4.0 - pill_h).max(4.0));
+            let dx0 = (cx - pill_w * 0.5).clamp(4.0, (w - 4.0 - pill_w).max(4.0));
+            out.push(Rect::new(
+                dx0,
+                dy0,
+                dx0 + pill_w,
+                dy0 + pill_h,
+                tint_alpha(WORLD_MISSION_BADGE_BG, m.alpha),
+            ));
+            push_shadowed_bitmap_text(
+                out,
+                dx0 + pad_x,
+                dy0 + pad_y,
+                dist_scale,
+                &dist_text,
+                tint_alpha(WORLD_WAYPOINT_DIST_TEXT, m.alpha),
+            );
+        }
+
+        // Optional short label cleanly centered above the marker.
+        if let Some(ref lbl) = m.label {
+            let lbl_scale = (1.1 * s).clamp(0.85, 1.9);
+            let lbl_w = text_width_5x7(lbl, lbl_scale);
+            let lbl_h = 7.0 * lbl_scale;
+            let pad_x = 4.0 * s;
+            let pad_y = 2.0 * s;
+            let pill_w = lbl_w + pad_x * 2.0;
+            let pill_h = lbl_h + pad_y * 2.0;
+            let ly0 = (cy - glyph_half_h - 4.5 * s - pill_h).max(4.0);
+            let lx0 = (cx - pill_w * 0.5).clamp(4.0, (w - 4.0 - pill_w).max(4.0));
+            let lbl_color = match m.kind {
+                WorldMissionMarkerKind::AvailableGiver => WORLD_MISSION_GIVER_YELLOW,
+                WorldMissionMarkerKind::ReadyTurnIn => WORLD_MISSION_TURN_IN_GOLD,
+                WorldMissionMarkerKind::ActiveObjective | WorldMissionMarkerKind::OptionalObjective => {
+                    WORLD_WAYPOINT_LABEL_TEXT
+                }
+            };
+            out.push(Rect::new(
+                lx0,
+                ly0,
+                lx0 + pill_w,
+                ly0 + pill_h,
+                tint_alpha(WORLD_MISSION_BADGE_BG, m.alpha),
+            ));
+            push_shadowed_bitmap_text(
+                out,
+                lx0 + pad_x,
+                ly0 + pad_y,
+                lbl_scale,
+                lbl,
+                tint_alpha(lbl_color, m.alpha),
+            );
+        }
+    }
+
     clamp_rects_from(out, start_len, w, h);
 }
 
