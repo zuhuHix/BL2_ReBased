@@ -60,11 +60,13 @@ use crate::ui::{ClipBounds, Menu3dTilt, RuffleMoviePlayer};
 use crate::vendors::{VendorOverlayView, VendorRowView, VendorTab};
 
 pub use crate::vendors::{
-    VENDOR_COMPARE_BETTER_HEX, VENDOR_COMPARE_EQUAL_HEX, VENDOR_COMPARE_WORSE_HEX,
-    VENDOR_INSPECT_PITCH_MAX_DEG, VENDOR_INSPECT_PITCH_MIN_DEG, VENDOR_INSPECT_ZOOM_DEFAULT,
-    VENDOR_INSPECT_ZOOM_MAX, VENDOR_INSPECT_ZOOM_MIN, VendorCompareCardStatRow,
-    VendorCompareSnapshot, VendorCompareStatDelta, VendorEscapeAction, VendorInspectTarget,
-    VendorSellEntry, VendorSellSource, VendorSellTrashOutcome, VendorSortMode, VendorStatDeltaKind,
+    MAX_BUYBACK_ITEMS, VENDOR_COMPARE_BETTER_HEX, VENDOR_COMPARE_EQUAL_HEX,
+    VENDOR_COMPARE_WORSE_HEX, VENDOR_INSPECT_PITCH_MAX_DEG, VENDOR_INSPECT_PITCH_MIN_DEG,
+    VENDOR_INSPECT_ZOOM_DEFAULT, VENDOR_INSPECT_ZOOM_MAX, VENDOR_INSPECT_ZOOM_MIN,
+    VendorBuybackError, VendorBuybackStack, VendorCompareCardStatRow, VendorCompareSnapshot,
+    VendorCompareStatDelta, VendorCompareStatKind, VendorEscapeAction, VendorInspectTarget,
+    VendorSellEntry, VendorSellSource, VendorSellTrashOutcome, VendorSortMode,
+    VendorStatCompareRow, VendorStatCompareSummary, VendorStatDeltaKind,
 };
 
 /// Clean-room type alias for [`VendorOverlayView`] consumed by [`Bl2VendorMovieDriver`].
@@ -1459,6 +1461,32 @@ impl VendorCompareCardData {
             cyclable_slot_count: snapshot.cyclable_slot_count,
         }
     }
+
+    /// Computes a compact [`VendorStatCompareSummary`] with green up / red down / neutral arrows
+    /// from this card's `stat_deltas` (inverting `ShieldRechargeDelay` / `ReloadSpeed`; **UNVERIFIED**).
+    pub fn compare_summary(&self) -> VendorStatCompareSummary {
+        VendorStatCompareSummary::from_deltas(&self.stat_deltas)
+    }
+}
+
+/// Formats a compact Flash HTML badge summarizing upgrade/downgrade arrow counts from a
+/// [`VendorStatCompareSummary`] (e.g. `▲2 ▼1`; **UNVERIFIED** host markup).
+pub fn format_compare_summary_badge_html(summary: &VendorStatCompareSummary) -> String {
+    let color = hex_u32_to_css(summary.overall_color_hex);
+    let label = match summary.overall_arrow {
+        VendorStatDeltaKind::Better => {
+            format!("▲{} ▼{}", summary.upgrades, summary.downgrades)
+        }
+        VendorStatDeltaKind::Worse => {
+            format!("▼{} ▲{}", summary.downgrades, summary.upgrades)
+        }
+        VendorStatDeltaKind::Equal => format!("—{}", summary.neutrals),
+        VendorStatDeltaKind::None => "—".to_string(),
+    };
+    format!(
+        "<FONT COLOR=\"{color}\">{}</FONT>",
+        escape_flash_html(&label)
+    )
 }
 
 /// Outcome of handling `[Esc]` inside [`VendorMovieState`] (`UNVERIFIED` layered cancel hierarchy):

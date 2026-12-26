@@ -551,6 +551,36 @@ pub struct BuyBackEntry {
     pub kind: BuyBackItemKind,
 }
 
+impl BuyBackEntry {
+    /// Constructs a buy-back entry preserving a sold weapon and its exact `monetary_value`
+    /// (**UNVERIFIED** host helper).
+    pub fn from_weapon(slot: LoadoutSlot, monetary_value: i32) -> Self {
+        Self {
+            title: slot.formatted_title(),
+            subtitle: format!("LV {} {} {}", slot.level, slot.manufacturer, slot.weapon_type.label()),
+            rarity_name: slot.rarity_name.clone(),
+            rarity_color: slot.rarity_color,
+            item_level: i32::try_from(slot.level).unwrap_or(1).clamp(1, 80),
+            monetary_value,
+            kind: BuyBackItemKind::Weapon(Box::new(slot)),
+        }
+    }
+
+    /// Constructs a buy-back entry preserving a sold gear item and its exact `monetary_value`
+    /// (**UNVERIFIED** host helper).
+    pub fn from_gear(gear: GearItem, monetary_value: i32) -> Self {
+        Self {
+            title: gear.title.clone(),
+            subtitle: format!("LV {} {} {}", gear.level, gear.manufacturer, gear.slot.category_label()),
+            rarity_name: gear.rarity_name.clone(),
+            rarity_color: gear.rarity_color,
+            item_level: i32::try_from(gear.level).unwrap_or(1).clamp(1, 80),
+            monetary_value,
+            kind: BuyBackItemKind::Gear(Box::new(gear)),
+        }
+    }
+}
+
 /// Telemetry recording whether a vending machine's stock was rolled from real BL2 `ItemPool` attachments
 /// (`ow_mission::vendors::generate_inventory`) or fell back to deterministic stand-in stock.
 #[non_exhaustive]
@@ -2490,75 +2520,113 @@ impl VendorsState {
         self.reset_state = tick.state;
         if tick.reset_fired {
             let level = self.item_level;
-            let restock_cfg = self.pool_restock.clone();
-            let mut restock_map_view: Option<MapView> = None;
-            let mut restock_session: Option<VendorPoolRollSession> = None;
-            if let Some(cfg) = restock_cfg.as_ref()
-                && cfg.cooked_dir.exists()
-                && !cfg.level_names.is_empty()
-            {
-                let (cooked, content_root) = resolve_cooked_and_content_root(&cfg.cooked_dir);
-                let name_refs: Vec<&str> = cfg.level_names.iter().map(String::as_str).collect();
-                let census = build_scoped_interactive_map_census(&cooked, &name_refs);
-                if let Some(persistent) = name_refs.first()
-                    && let Ok(mv) = MapView::open_for_mode(&census, &content_root, persistent, ParityMode::Off)
-                {
-                    restock_session = VendorPoolRollSession::open(&cfg.cooked_dir, &cfg.level_names);
-                    restock_map_view = Some(mv);
-                }
-            }
-
-            if self.rolled_gear.len() < self.machines.len() {
-                self.rolled_gear.resize_with(self.machines.len(), Vec::new);
-            }
-            if self.pool_summaries.len() < self.machines.len() {
-                self.pool_summaries
-                    .resize_with(self.machines.len(), PoolRollSummary::default);
-            }
-
-            for (i, m) in self.machines.iter_mut().enumerate() {
-                m.restock_count = m.restock_count.saturating_add(1);
-                let mut rolled_real = false;
-                if let (Some(cfg), Some(mv)) = (restock_cfg.as_ref(), restock_map_view.as_ref())
-                    && let Some(Some(spec)) = cfg.machine_specs.get(i)
-                    && let Some(lvl) = mv.levels.iter().find(|l| l.name == spec.level_name)
-                {
-                    let roll_seed = machine_roll_seed(cfg.base_seed, i, m.restock_count);
-                    let (stock, gear_sidecar, summary) = roll_machine_stock_from_pools(
-                        &spec.machine,
-                        &lvl.pools,
-                        restock_session.as_mut(),
-                        None,
-                        &cfg.cooked_dir,
-                        level,
-                        roll_seed,
-                        spec.featured_stage,
-                        spec.featured_awesome_level,
-                        &self.weapon_pool,
-                    );
-                    m.stock = stock;
-                    self.rolled_gear[i] = gear_sidecar;
-                    self.pool_summaries[i] = summary;
-                    rolled_real = true;
-                }
-                if !rolled_real {
-                    m.stock = roll_stock_for_kind(
-                        m.kind,
-                        level,
-                        m.restock_count.wrapping_add(i as u32),
-                        &self.weapon_pool,
-                    );
-                    self.rolled_gear[i] = vec![None; m.stock.len()];
-                    self.pool_summaries[i] = PoolRollSummary {
-                        rolled_from_pools: false,
-                        fallback_count: m.stock.len(),
-                        ..PoolRollSummary::default()
-                    };
-                }
-            }
+            self.restock_all_machines(level, false);
             return true;
         }
         false
+    }
+
+    /// Immediately refreshes every vending machine's stock (Marcus, Dr. Zed, Ammo Dump, Black Market)
+    /// to match `new_level` (clamped `1..=80`), resetting the restock timer and scaling fallback weapon
+    /// rows when no live `ItemPool` session is attached so progression across Lv 2..10 updates right away
+    /// (**UNVERIFIED** host level-up refresh rule).
+    pub fn refresh_for_player_level(&mut self, new_level: u32) -> usize {
+        let clamped_level = i32::try_from(new_level.clamp(1, 80)).unwrap_or(80);
+        self.item_level = clamped_level;
+        self.reset_state = ShopResetState::new(self.minutes_between_resets);
+        if self.machines.is_empty() {
+            return 0;
+        }
+        self.restock_all_machines(clamped_level, true)
+    }
+
+    /// Clears the internal buy-back ring upon map travel, returning the number of discarded entries
+    /// (**UNVERIFIED** host map-travel cleanup rule).
+    pub fn clear_buy_back_for_map_travel(&mut self) -> usize {
+        let cleared = self.buy_back.len();
+        self.buy_back.clear();
+        if self.page == VendorPage::BuyBack {
+            self.selected_index = 0;
+        }
+        cleared
+    }
+
+    fn restock_all_machines(&mut self, level: i32, scale_fallback_weapons: bool) -> usize {
+        let restock_cfg = self.pool_restock.clone();
+        let mut restock_map_view: Option<MapView> = None;
+        let mut restock_session: Option<VendorPoolRollSession> = None;
+        if let Some(cfg) = restock_cfg.as_ref()
+            && cfg.cooked_dir.exists()
+            && !cfg.level_names.is_empty()
+        {
+            let (cooked, content_root) = resolve_cooked_and_content_root(&cfg.cooked_dir);
+            let name_refs: Vec<&str> = cfg.level_names.iter().map(String::as_str).collect();
+            let census = build_scoped_interactive_map_census(&cooked, &name_refs);
+            if let Some(persistent) = name_refs.first()
+                && let Ok(mv) = MapView::open_for_mode(&census, &content_root, persistent, ParityMode::Off)
+            {
+                restock_session = VendorPoolRollSession::open(&cfg.cooked_dir, &cfg.level_names);
+                restock_map_view = Some(mv);
+            }
+        }
+
+        if self.rolled_gear.len() < self.machines.len() {
+            self.rolled_gear.resize_with(self.machines.len(), Vec::new);
+        }
+        if self.pool_summaries.len() < self.machines.len() {
+            self.pool_summaries
+                .resize_with(self.machines.len(), PoolRollSummary::default);
+        }
+
+        let mut refreshed = 0usize;
+        for (i, m) in self.machines.iter_mut().enumerate() {
+            m.restock_count = m.restock_count.saturating_add(1);
+            let mut rolled_real = false;
+            if let (Some(cfg), Some(mv)) = (restock_cfg.as_ref(), restock_map_view.as_ref())
+                && let Some(Some(spec)) = cfg.machine_specs.get(i)
+                && let Some(lvl) = mv.levels.iter().find(|l| l.name == spec.level_name)
+            {
+                let roll_seed = machine_roll_seed(cfg.base_seed, i, m.restock_count);
+                let (stock, gear_sidecar, summary) = roll_machine_stock_from_pools(
+                    &spec.machine,
+                    &lvl.pools,
+                    restock_session.as_mut(),
+                    None,
+                    &cfg.cooked_dir,
+                    level,
+                    roll_seed,
+                    spec.featured_stage,
+                    spec.featured_awesome_level,
+                    &self.weapon_pool,
+                );
+                m.stock = stock;
+                self.rolled_gear[i] = gear_sidecar;
+                self.pool_summaries[i] = summary;
+                rolled_real = true;
+            }
+            if !rolled_real {
+                let mut stock = roll_stock_for_kind(
+                    m.kind,
+                    level,
+                    m.restock_count.wrapping_add(i as u32),
+                    &self.weapon_pool,
+                );
+                if scale_fallback_weapons {
+                    for item in &mut stock {
+                        scale_fallback_stock_item_to_level(item, level);
+                    }
+                }
+                m.stock = stock;
+                self.rolled_gear[i] = vec![None; m.stock.len()];
+                self.pool_summaries[i] = PoolRollSummary {
+                    rolled_from_pools: false,
+                    fallback_count: m.stock.len(),
+                    ..PoolRollSummary::default()
+                };
+            }
+            refreshed = refreshed.saturating_add(1);
+        }
+        refreshed
     }
 
     /// Builds the `Send` [`VendorOverlayView`] snapshot for [`crate::overlay::rects_vendor_overlay`], or `None` when
@@ -7388,6 +7456,411 @@ pub fn vendor_countdown_remaining_secs(seconds_until_reset: f32, dt: f32) -> f32
     };
     let step = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
     (cur - step).clamp(0.0, max_s)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Wave 23: Bounded 12-Item LIFO Buyback Stack, Level-Up Scaling & Compare Summary (UNVERIFIED)
+// ------------------------------------------------------------------------------------------------
+
+/// Maximum entries retained in [`VendorBuybackStack`] (Wave 23 bounded LIFO stack; **UNVERIFIED**
+/// host cap, cleared cleanly on map travel).
+pub const MAX_BUYBACK_ITEMS: usize = 12;
+
+/// Error returned when a [`VendorBuybackStack`] repurchase cannot complete (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VendorBuybackError {
+    Empty,
+    InvalidIndex,
+    InvalidPrice,
+    InsufficientFunds { required: u32, available: u32 },
+}
+
+/// Bounded LIFO buyback stack (`MAX_BUYBACK_ITEMS = 12`) supporting exact sell-price repurchase,
+/// map-travel clearing, and overflow/underflow-safe currency deductions (**UNVERIFIED** host model).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VendorBuybackStack {
+    entries: Vec<BuyBackEntry>,
+}
+
+impl VendorBuybackStack {
+    pub const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Most recently sold item (top of the LIFO stack).
+    pub fn peek_latest(&self) -> Option<&BuyBackEntry> {
+        self.entries.last()
+    }
+
+    /// Returns entries ordered newest-first (`[0]` = most recently sold item).
+    pub fn entries_newest_first(&self) -> Vec<&BuyBackEntry> {
+        self.entries.iter().rev().collect()
+    }
+
+    /// Pushes a sold item onto the top of the LIFO stack, sanitizing its repurchase price into
+    /// `0..=MAX_VENDOR_CREDITS_CAP as i32`. If at [`MAX_BUYBACK_ITEMS`], drops and returns the oldest
+    /// evicted entry.
+    pub fn push_sold(&mut self, mut entry: BuyBackEntry) -> Option<BuyBackEntry> {
+        entry.item_level = entry.item_level.clamp(1, 80);
+        entry.monetary_value = entry
+            .monetary_value
+            .clamp(0, MAX_VENDOR_CREDITS_CAP as i32);
+        let evicted = if self.entries.len() >= MAX_BUYBACK_ITEMS {
+            Some(self.entries.remove(0))
+        } else {
+            None
+        };
+        self.entries.push(entry);
+        evicted
+    }
+
+    /// Repurchases the most recently sold item (LIFO) at its exact stored `monetary_value` with zero
+    /// currency underflow/overflow. Leaves both stack and wallet unchanged on error.
+    pub fn try_repurchase_latest(
+        &mut self,
+        player_money: &mut u32,
+    ) -> Result<BuyBackEntry, VendorBuybackError> {
+        if self.entries.is_empty() {
+            return Err(VendorBuybackError::Empty);
+        }
+        self.try_repurchase_at(0, player_money)
+    }
+
+    /// Repurchases the item at `newest_first_index` (`0` = most recently sold) at its exact stored
+    /// `monetary_value`. Leaves both stack and wallet unchanged on error.
+    pub fn try_repurchase_at(
+        &mut self,
+        newest_first_index: usize,
+        player_money: &mut u32,
+    ) -> Result<BuyBackEntry, VendorBuybackError> {
+        if self.entries.is_empty() {
+            return Err(VendorBuybackError::Empty);
+        }
+        if newest_first_index >= self.entries.len() {
+            return Err(VendorBuybackError::InvalidIndex);
+        }
+        let vec_idx = self.entries.len() - 1 - newest_first_index;
+        let raw_price = self.entries[vec_idx].monetary_value;
+        if raw_price < 0 {
+            return Err(VendorBuybackError::InvalidPrice);
+        }
+        let required = u32::try_from(raw_price)
+            .map_err(|_| VendorBuybackError::InvalidPrice)?;
+        if *player_money < required {
+            return Err(VendorBuybackError::InsufficientFunds {
+                required,
+                available: *player_money,
+            });
+        }
+        *player_money = player_money.saturating_sub(required);
+        Ok(self.entries.remove(vec_idx))
+    }
+
+    /// Clears all buyback items on map travel, returning how many entries were discarded.
+    pub fn on_map_travel(&mut self) -> usize {
+        let count = self.entries.len();
+        self.entries.clear();
+        count
+    }
+
+    /// Alias for [`Self::on_map_travel`] clearing all retained entries.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// Scales an offline fallback weapon stock row to `target_level` (`1..=80`) so Marcus weapons
+/// respond immediately when the player levels up during the First Hour (**UNVERIFIED**).
+fn scale_fallback_stock_item_to_level(item: &mut VendorStockItem, target_level: i32) {
+    let target = target_level.clamp(1, 80);
+    if let VendorItemKind::Weapon { slot } = &mut item.kind {
+        let old_lvl = i32::try_from(slot.level).unwrap_or(1).clamp(1, 80);
+        if old_lvl != target || item.item_level != target {
+            let ratio = pow_f64(VENDOR_EXPONENTIAL_LEVEL_BASE, f64::from(target - old_lvl));
+            if ratio.is_finite() && ratio > 0.0 {
+                if slot.stats.damage.is_finite() && slot.stats.damage > 0.0 {
+                    let scaled_dmg = slot.stats.damage * ratio;
+                    if scaled_dmg.is_finite() {
+                        slot.stats.damage = scaled_dmg;
+                    }
+                }
+                let scaled_mv = f64::from(slot.monetary_value.max(1)) * ratio;
+                let mv = if scaled_mv.is_finite() {
+                    trunc_i32_f64(scaled_mv.clamp(1.0, f64::from(MAX_VENDOR_CREDITS_CAP)))
+                        .max(1)
+                } else {
+                    slot.monetary_value.clamp(1, MAX_VENDOR_CREDITS_CAP as i32)
+                };
+                slot.monetary_value = mv;
+                slot.level = target as u32;
+                item.item_level = target;
+                item.monetary_value = mv;
+                item.price = bl2_sanctuary_buy_price(mv, target)
+                    .clamp(1, MAX_VENDOR_CREDITS_CAP as i32);
+                let dmg_disp = if slot.stats.damage.is_finite() {
+                    slot.stats.damage.round().max(0.0) as i32
+                } else {
+                    0
+                };
+                let clip = slot.stats.clip_size.unwrap_or(0);
+                item.subtitle = if item.featured {
+                    format!(
+                        "LV {} {} {} | DMG {} MAG {} | ITEM OF THE DAY",
+                        slot.level,
+                        slot.manufacturer,
+                        slot.weapon_type.label(),
+                        dmg_disp,
+                        clip
+                    )
+                } else {
+                    format!(
+                        "LV {} {} {} | DMG {} MAG {}",
+                        slot.level,
+                        slot.manufacturer,
+                        slot.weapon_type.label(),
+                        dmg_disp,
+                        clip
+                    )
+                };
+            }
+        }
+    }
+}
+
+/// Canonical stat category for [`VendorStatCompareSummary`] rows (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VendorCompareStatKind {
+    Damage,
+    Accuracy,
+    FireRate,
+    ReloadSpeed,
+    MagazineSize,
+    ShieldCapacity,
+    ShieldRechargeRate,
+    ShieldRechargeDelay,
+    Value,
+    Other,
+}
+
+impl VendorCompareStatKind {
+    /// True when larger numbers are upgrades (`false` for `ReloadSpeed` and `ShieldRechargeDelay`).
+    pub const fn higher_is_better(self) -> bool {
+        !matches!(
+            self,
+            VendorCompareStatKind::ReloadSpeed | VendorCompareStatKind::ShieldRechargeDelay
+        )
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            VendorCompareStatKind::Damage => "Damage",
+            VendorCompareStatKind::Accuracy => "Accuracy",
+            VendorCompareStatKind::FireRate => "Fire Rate",
+            VendorCompareStatKind::ReloadSpeed => "Reload Speed",
+            VendorCompareStatKind::MagazineSize => "Magazine Size",
+            VendorCompareStatKind::ShieldCapacity => "Capacity",
+            VendorCompareStatKind::ShieldRechargeRate => "Recharge Rate",
+            VendorCompareStatKind::ShieldRechargeDelay => "Recharge Delay",
+            VendorCompareStatKind::Value => "Value",
+            VendorCompareStatKind::Other => "Stat",
+        }
+    }
+
+    /// Maps a [`VendorCompareStatDelta`] key/label string to its canonical stat kind.
+    pub fn from_key_or_label(key: &str, label: &str) -> Self {
+        let k = key.trim().to_ascii_lowercase();
+        let l = label.trim().to_ascii_lowercase();
+        if k.contains("recharge_delay")
+            || k.contains("rechargedelay")
+            || l.contains("recharge delay")
+            || k.contains("delay")
+        {
+            VendorCompareStatKind::ShieldRechargeDelay
+        } else if k.contains("recharge_rate")
+            || k.contains("rechargerate")
+            || l.contains("recharge rate")
+        {
+            VendorCompareStatKind::ShieldRechargeRate
+        } else if k.contains("shield_cap") || k == "capacity" || l == "capacity" {
+            VendorCompareStatKind::ShieldCapacity
+        } else if k.contains("reload") || l.contains("reload") {
+            VendorCompareStatKind::ReloadSpeed
+        } else if k.contains("damage") || l.contains("damage") {
+            VendorCompareStatKind::Damage
+        } else if k.contains("accuracy") || l.contains("accuracy") {
+            VendorCompareStatKind::Accuracy
+        } else if k.contains("fire_rate") || k.contains("firerate") || l.contains("fire rate") {
+            VendorCompareStatKind::FireRate
+        } else if k.contains("mag") || l.contains("magazine") {
+            VendorCompareStatKind::MagazineSize
+        } else if k == "value" || l == "value" {
+            VendorCompareStatKind::Value
+        } else {
+            VendorCompareStatKind::Other
+        }
+    }
+}
+
+/// One compact vendor row comparison indicator (green up / red down / neutral) (**UNVERIFIED**).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VendorStatCompareRow {
+    pub stat: VendorCompareStatKind,
+    pub label: String,
+    pub arrow: VendorStatDeltaKind,
+    pub arrow_glyph: &'static str,
+    pub color_hex: u32,
+    pub candidate_value: f64,
+    pub equipped_value: f64,
+    pub delta: f64,
+    pub higher_is_better: bool,
+}
+
+impl VendorStatCompareRow {
+    fn from_stat_delta(d: &VendorCompareStatDelta) -> Self {
+        let stat = VendorCompareStatKind::from_key_or_label(&d.key, &d.label);
+        let arrow_glyph = match d.delta_kind {
+            VendorStatDeltaKind::Better => "▲",
+            VendorStatDeltaKind::Worse => "▼",
+            VendorStatDeltaKind::Equal | VendorStatDeltaKind::None => "—",
+        };
+        Self {
+            stat,
+            label: d.label.clone(),
+            arrow: d.delta_kind,
+            arrow_glyph,
+            color_hex: d.delta_kind.color_hex(),
+            candidate_value: d.candidate_value,
+            equipped_value: d.equipped_value,
+            delta: d.raw_delta,
+            higher_is_better: d.higher_is_better,
+        }
+    }
+}
+
+/// Compact per-row upgrade/downgrade arrow summary for weapon and shield vendor rows,
+/// inverting `ShieldRechargeDelay` (and `ReloadSpeed`) so lower time = green upgrade arrow
+/// (**UNVERIFIED** host comparison summary).
+#[derive(Debug, Clone, PartialEq)]
+pub struct VendorStatCompareSummary {
+    pub rows: Vec<VendorStatCompareRow>,
+    pub upgrades: usize,
+    pub downgrades: usize,
+    pub neutrals: usize,
+    pub overall_arrow: VendorStatDeltaKind,
+    pub overall_color_hex: u32,
+}
+
+impl VendorStatCompareSummary {
+    /// Builds a summary from precomputed [`VendorCompareStatDelta`] rows.
+    pub fn from_deltas(deltas: &[VendorCompareStatDelta]) -> Self {
+        let rows: Vec<VendorStatCompareRow> = deltas
+            .iter()
+            .map(VendorStatCompareRow::from_stat_delta)
+            .collect();
+        let mut upgrades = 0usize;
+        let mut downgrades = 0usize;
+        let mut neutrals = 0usize;
+        for row in &rows {
+            match row.arrow {
+                VendorStatDeltaKind::Better => upgrades = upgrades.saturating_add(1),
+                VendorStatDeltaKind::Worse => downgrades = downgrades.saturating_add(1),
+                VendorStatDeltaKind::Equal | VendorStatDeltaKind::None => {
+                    neutrals = neutrals.saturating_add(1);
+                }
+            }
+        }
+        let overall_arrow = if rows.is_empty() {
+            VendorStatDeltaKind::None
+        } else if upgrades > downgrades {
+            VendorStatDeltaKind::Better
+        } else if downgrades > upgrades {
+            VendorStatDeltaKind::Worse
+        } else {
+            VendorStatDeltaKind::Equal
+        };
+        Self {
+            rows,
+            upgrades,
+            downgrades,
+            neutrals,
+            overall_arrow,
+            overall_color_hex: overall_arrow.color_hex(),
+        }
+    }
+
+    /// Compares two weapon slots across Damage, Accuracy, Fire Rate, Reload Speed (lower = better),
+    /// Magazine Size, and Value.
+    pub fn from_weapons(candidate: &LoadoutSlot, equipped: &LoadoutSlot) -> Self {
+        let deltas = compare_weapon_slots(candidate, equipped);
+        Self::from_deltas(&deltas)
+    }
+
+    /// Compares two shields explicitly inverting `ShieldRechargeDelay` so a shorter delay produces
+    /// a green upgrade arrow (`VendorStatDeltaKind::Better`).
+    pub fn from_shields(
+        candidate_capacity: f64,
+        candidate_recharge_rate: f64,
+        candidate_recharge_delay: f64,
+        equipped_capacity: f64,
+        equipped_recharge_rate: f64,
+        equipped_recharge_delay: f64,
+    ) -> Self {
+        let deltas = vec![
+            compute_vendor_stat_delta(
+                "shield_capacity",
+                VendorCompareStatKind::ShieldCapacity.label(),
+                candidate_capacity,
+                equipped_capacity,
+                VendorCompareStatKind::ShieldCapacity.higher_is_better(),
+                0,
+                fmt_f(if candidate_capacity.is_finite() { candidate_capacity } else { 0.0 }, 0),
+                fmt_f(if equipped_capacity.is_finite() { equipped_capacity } else { 0.0 }, 0),
+            ),
+            compute_vendor_stat_delta(
+                "shield_recharge_rate",
+                VendorCompareStatKind::ShieldRechargeRate.label(),
+                candidate_recharge_rate,
+                equipped_recharge_rate,
+                VendorCompareStatKind::ShieldRechargeRate.higher_is_better(),
+                0,
+                fmt_f(if candidate_recharge_rate.is_finite() { candidate_recharge_rate } else { 0.0 }, 0),
+                fmt_f(if equipped_recharge_rate.is_finite() { equipped_recharge_rate } else { 0.0 }, 0),
+            ),
+            compute_vendor_stat_delta(
+                "shield_recharge_delay",
+                VendorCompareStatKind::ShieldRechargeDelay.label(),
+                candidate_recharge_delay,
+                equipped_recharge_delay,
+                VendorCompareStatKind::ShieldRechargeDelay.higher_is_better(),
+                2,
+                fmt_f(if candidate_recharge_delay.is_finite() { candidate_recharge_delay } else { 0.0 }, 2),
+                fmt_f(if equipped_recharge_delay.is_finite() { equipped_recharge_delay } else { 0.0 }, 2),
+            ),
+        ];
+        Self::from_deltas(&deltas)
+    }
+
+    /// Compares two gear items (shields, grenade mods, class mods, relics), honoring
+    /// `higher_is_better` and lower-is-better polarity for delay/reload/fuse stats.
+    pub fn from_gear(candidate: &GearItem, equipped: &GearItem) -> Self {
+        let deltas = compare_gear_items(candidate, equipped);
+        Self::from_deltas(&deltas)
+    }
+
+    /// Looks up the first comparison row matching `stat`.
+    pub fn row_for(&self, stat: VendorCompareStatKind) -> Option<&VendorStatCompareRow> {
+        self.rows.iter().find(|r| r.stat == stat)
+    }
 }
 
 #[cfg(test)]
