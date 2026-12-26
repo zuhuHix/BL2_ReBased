@@ -9566,6 +9566,31 @@ impl PlayWorld {
     // 2. 3D World-Space Mission Markers (#1376)
     // -----------------------------------------------------------------------------------------
 
+    /// Returns `true` when a [`CampaignMissionRunner`] NPC marker must be skipped: non-finite
+    /// coordinates, unhydrated `[0.0, 0.0, 0.0]` origin markers, or (when an
+    /// [`EarlyCampaignController`] is active) XY-origin placeholders (`[0.0, 0.0, z]`, such as
+    /// default `my_first_gun`'s `[0.0, 0.0, 120.0]` 546 m phantom on cooked `Glacial_P`) and
+    /// missions/actors already owned by `early_campaign` (`UNVERIFIED` host guard).
+    pub(super) fn should_skip_campaign_npc_marker(
+        &self,
+        npc: &crate::sanctuary_slice::NpcWorldMarker,
+    ) -> bool {
+        if !npc.location_uu.iter().all(|c| c.is_finite()) {
+            return true;
+        }
+        if npc.location_uu.iter().all(|c| c.abs() <= 1.0e-3) {
+            return true;
+        }
+        if let Some(ec) = self.early_campaign.as_ref() {
+            let at_xy_origin =
+                npc.location_uu[0].abs() <= 1.0e-3 && npc.location_uu[1].abs() <= 1.0e-3;
+            if at_xy_origin || ec.owns_campaign_npc_marker(&npc.mission_id, &npc.npc_name) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Extracts live 3D world-space mission markers (`AvailableGiver` `!`, `ReadyTurnIn` `?`,
     /// `ActiveObjective`) from active campaign missions, Sanctuary Fire Mission, and Early
     /// Campaign objective beacons (`UNVERIFIED` host stand-in).
@@ -9577,6 +9602,16 @@ impl PlayWorld {
         use crate::overlay::{
             MAX_WORLD_MISSION_MARKERS, WorldMissionMarker, WorldMissionMarkerKind,
         };
+        if self
+            .early_campaign
+            .as_ref()
+            .is_some_and(EarlyCampaignController::should_suppress_world_mission_markers)
+        {
+            self.with_wave14_state_mut(|entry| {
+                entry.last_world_mission_markers.clear();
+            });
+            return Vec::new();
+        }
         let mut out: Vec<WorldMissionMarker> = Vec::new();
         if !eye.iter().all(|c| c.is_finite()) {
             return out;
@@ -9599,7 +9634,7 @@ impl PlayWorld {
             if out.len() >= MAX_WORLD_MISSION_MARKERS {
                 break;
             }
-            if !npc.location_uu.iter().all(|c| c.is_finite()) {
+            if self.should_skip_campaign_npc_marker(&npc) {
                 continue;
             }
             let pos = [

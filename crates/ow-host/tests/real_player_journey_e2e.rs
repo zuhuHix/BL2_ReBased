@@ -455,7 +455,12 @@ fn subtitle_duration_uses_audio_clip_duration_and_compact_height_without_bulky_b
     assert!(SUBTITLE_MIN_TOP_Y > P1_INIT_CYAN_BAR_BOTTOM_Y);
     assert!(SUBTITLE_BOTTOM_Y < HUD_XP_BAR_TOP_Y);
     let y_1line = subtitle_box_y_for_text_height(SUBTITLE_SINGLE_LINE_HEIGHT_PX);
-    assert!(y_1line >= 530.0 && y_1line + SUBTITLE_SINGLE_LINE_HEIGHT_PX <= 570.0);
+    assert!(
+        y_1line >= SUBTITLE_MIN_TOP_Y
+            && y_1line > P1_INIT_CYAN_BAR_BOTTOM_Y
+            && (y_1line + SUBTITLE_SINGLE_LINE_HEIGHT_PX - SUBTITLE_BOTTOM_Y).abs() < 1e-6
+            && y_1line + SUBTITLE_SINGLE_LINE_HEIGHT_PX < HUD_XP_BAR_TOP_Y
+    );
 }
 
 #[test]

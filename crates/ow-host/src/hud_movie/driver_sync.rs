@@ -632,11 +632,11 @@ impl Bl2HudDriver {
             ("__ow_sub_outline_dl", 18_999.0, -SUBTITLE_STROKE_OFFSET_PX, SUBTITLE_STROKE_OFFSET_PX),
         ];
         const SUB_FG_NAME: &str = "__ow_sub_fg";
-        // Bottom-aligned centered unbolded white `$WillowBody` size-22 subtitles anchored strictly
-        // below `p1.init`'s horizontal cyan progress bar (`>= SUBTITLE_MIN_TOP_Y = 512.0 > 508.0`),
+        // Bottom-aligned centered unbolded white `$WillowBody` size-20 subtitles anchored strictly
+        // below `p1.init`'s horizontal cyan progress bar (`>= SUBTITLE_MIN_TOP_Y = 526.0 > 518.0`),
         // inside `x = 190..1090` (`SUBTITLE_BOX_W = 900.0`, centered at `640`, 10 px clear of
-        // `Hud3dWarp` Region 4's `x1 = 180.0`) and anchored to `SUBTITLE_BOTTOM_Y = 560.0`
-        // (`SUBTITLE_BOX_H = 84.0`, 1-line `_y = 531.0`, `<= 2` lines):
+        // `Hud3dWarp` Region 4's `x1 = 180.0`) and anchored to `SUBTITLE_BOTTOM_Y = 572.0`
+        // (`SUBTITLE_BOX_H = 68.0`, 1-line `_y = 546.0`, `<= 2` lines):
         // - Continuous 8-direction opaque (`_alpha = 100.0`) crisp jet-black outline
         //   (`N/S/E/W` at `±1.75 px` + `NE/NW/SE/SW` at `±1.25 px` via `__ow_sub_shadow` + 7 extra
         //   fields) eliminating cardinal stem gaps and grey bleed (`ref_01.png`,
@@ -793,7 +793,7 @@ impl Bl2HudDriver {
             rendered_page = page_text;
 
             // Verify live Flash/Ruffle `$WillowBody` metrics so even unusually wide uppercase or
-            // localized strings never overflow past 2 visible lines (`textHeight <= 64 px`) or clip
+            // localized strings never overflow past 2 visible lines (`textHeight <= 58 px`) or clip
             // inside `SUBTITLE_BOX_H`.
             let text_h = self
                 .get_number(player, &format!("{SUB_FG_NAME}.textHeight"))
