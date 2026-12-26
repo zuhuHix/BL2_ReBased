@@ -731,7 +731,7 @@ fn class_package_prefix(class: VaultHunterClass) -> &'static str {
         VaultHunterClass::Siren => "CD_Siren",
         VaultHunterClass::Gunzerker => "CD_Mercenary",
         VaultHunterClass::Assassin => "CD_Assassin",
-        VaultHunterClass::Mechromancer => "CD_Mechromancer",
+        VaultHunterClass::Mechromancer => "CD_Mechro",
         VaultHunterClass::Psycho => "CD_Psycho",
     }
 }
