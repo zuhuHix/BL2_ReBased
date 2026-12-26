@@ -36,7 +36,9 @@ use ow_save::bl2_sav::{
     Bl2SavSummary, CharacterClass, discover_bl2_saves_in_dir, discover_installed_bl2_saves,
     import_bl2_sav_file,
 };
-use ow_save::model::{MAX_SESSION_BYTES, PlayerSaveGame, decode_host_session};
+use ow_save::model::{
+    MAX_SESSION_BYTES, LoadRecovery, PlayerSaveGame, read_host_session_file_with_backup_fallback,
+};
 use ow_ui::movie::{AsValue, MovieCallback, MovieDescriptor, MovieHandle, MoviePlayer};
 
 use crate::char_select_movie::{
@@ -166,6 +168,25 @@ fn class_from_path_str(path: &str) -> VaultHunterClass {
         VaultHunterClass::Siren
     }
 }
+
+fn sanitize_display_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if out.chars().count() >= max_chars {
+            break;
+        }
+        out.push(ch);
+    }
+    out.trim().to_string()
+}
+
+/// Maximum Unicode scalar characters kept in character names and active mission labels.
+const MAX_DISPLAY_NAME_CHARS: usize = 96;
+/// Maximum Unicode scalar characters kept in map names / titles.
+const MAX_DISPLAY_MAP_CHARS: usize = 64;
 
 fn format_played_time(seconds: f64) -> String {
     if !seconds.is_finite() || seconds <= 0.0 {
@@ -333,25 +354,31 @@ impl LoadCharacterEntry {
         is_current: bool,
     ) -> Self {
         let class = class_from_path_str(&save.character.character_class);
-        let char_name = if save.character.character_name.trim().is_empty() {
+        let cleaned_name = sanitize_display_text(&save.character.character_name, MAX_DISPLAY_NAME_CHARS);
+        let char_name = if cleaned_name.is_empty() {
             class.display_name().to_string()
         } else {
-            save.character.character_name.clone()
+            cleaned_name
         };
-        let map_name = if !save.campaign.current_map.trim().is_empty() {
-            save.campaign.current_map.clone()
-        } else if !save.world.last_map_name.trim().is_empty() {
-            save.world.last_map_name.clone()
+        let camp_map = sanitize_display_text(&save.campaign.current_map, MAX_DISPLAY_MAP_CHARS);
+        let world_map = sanitize_display_text(&save.world.last_map_name, MAX_DISPLAY_MAP_CHARS);
+        let map_name = if !camp_map.is_empty() {
+            camp_map
+        } else if !world_map.is_empty() {
+            world_map
         } else {
             "Glacial_P".to_string()
         };
         let active_mission = save
             .missions
             .first()
-            .map(|m| m.mission_path.rsplit('.').next().unwrap_or(&m.mission_path).to_string())
+            .map(|m| {
+                let leaf = m.mission_path.rsplit('.').next().unwrap_or(&m.mission_path);
+                sanitize_display_text(leaf, MAX_DISPLAY_NAME_CHARS)
+            })
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| friendly_map_title(&map_name));
-        let plot_mission = friendly_map_title(&map_name);
+        let plot_mission = human_readable_map_name(&map_name);
         let played_time = format_played_time(save.world.play_time_seconds);
         let level = save.character.level.max(1);
 
@@ -378,30 +405,43 @@ impl LoadCharacterEntry {
     /// Creates a saved character row from a parsed Borderlands 2 PC `.sav` [`Bl2SavSummary`].
     pub fn from_bl2_sav(path: PathBuf, summary: Bl2SavSummary, is_current: bool) -> Self {
         let class = class_from_bl2_sav(summary.character_class);
-        let char_name = if summary.character_name.trim().is_empty() {
+        let cleaned_name = sanitize_display_text(&summary.character_name, MAX_DISPLAY_NAME_CHARS);
+        let char_name = if cleaned_name.is_empty() {
             class.display_name().to_string()
         } else {
-            summary.character_name.clone()
+            cleaned_name
         };
-        let map_name = if !summary.last_traveled_teleporter.trim().is_empty() {
-            summary.last_traveled_teleporter.clone()
+        let map_name = if let Some(canonical) = summary.resolved_first_hour_map_name() {
+            canonical.to_string()
         } else {
-            "Glacial_P".to_string()
+            let cleaned_station =
+                sanitize_display_text(&summary.last_traveled_teleporter, MAX_DISPLAY_MAP_CHARS);
+            if !cleaned_station.is_empty() && !cleaned_station.eq_ignore_ascii_case("none") {
+                cleaned_station
+            } else {
+                "Glacial_P".to_string()
+            }
         };
         let active_mission = summary
             .mission_playthroughs
             .first()
             .and_then(|pt| {
-                if !pt.active_mission.trim().is_empty() {
-                    Some(pt.active_mission.as_str())
+                let active_clean = sanitize_display_text(&pt.active_mission, MAX_DISPLAY_NAME_CHARS);
+                if !active_clean.is_empty() {
+                    Some(active_clean)
                 } else {
-                    pt.missions.first().map(|m| m.mission_name.as_str())
+                    pt.missions
+                        .first()
+                        .map(|m| sanitize_display_text(&m.mission_name, MAX_DISPLAY_NAME_CHARS))
                 }
             })
-            .map(|m| m.rsplit('.').next().unwrap_or(m).to_string())
+            .map(|m| {
+                let leaf = m.rsplit('.').next().unwrap_or(&m);
+                sanitize_display_text(leaf, MAX_DISPLAY_NAME_CHARS)
+            })
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| friendly_map_title(&map_name));
-        let plot_mission = friendly_map_title(&map_name);
+            .unwrap_or_else(|| human_readable_map_name(&map_name));
+        let plot_mission = human_readable_map_name(&map_name);
         let level = summary.exp_level.max(1);
         let played_time = format_played_time(f64::from(summary.total_play_time_seconds));
         let playthrough = match summary.playthroughs_completed {
@@ -430,19 +470,35 @@ impl LoadCharacterEntry {
     }
 }
 
-/// Discovers `.owsv` saves in `owsv_dir` (if provided) and `.sav` files in `bl2_sav_dir` (or
-/// `discover_installed_bl2_saves()` when `bl2_sav_dir` is `None`), followed by `"Create New <Class>"`
-/// entries for every class in `available_classes`.
+/// Discovers `.owsv` saves in `owsv_dir` (if provided, with automatic `.bak` fallback recovery on
+/// corrupted primary files) and `.sav` files in `bl2_sav_dir` (or `discover_installed_bl2_saves()`
+/// when `bl2_sav_dir` is `None`), followed by `"Create New <Class>"` entries for every class in
+/// `available_classes`.
 pub fn discover_load_character_entries(
     owsv_dir: Option<&Path>,
     bl2_sav_dir: Option<&Path>,
     available_classes: &[VaultHunterClass],
     strings: &LoadCharacterStrings,
 ) -> Vec<LoadCharacterEntry> {
-    let mut entries = Vec::new();
-    let max_owsv_u64 = MAX_SESSION_BYTES as u64;
+    discover_load_character_entries_with_health(owsv_dir, bl2_sav_dir, available_classes, strings)
+        .into_iter()
+        .map(|(entry, _badge)| entry)
+        .collect()
+}
 
-    // 1. Discover OpenWillow `.owsv` saves using bounded single-handle reads.
+/// Like [`discover_load_character_entries`], but also returns the exact [`SaveSlotHealthBadge`]
+/// derived from load recovery status (`Clean`, `RecoveredFromBackup`, `ImportedBl2Sav`, or `None`
+/// for `"Create New <Class>"` rows; `UNVERIFIED` host UX).
+pub fn discover_load_character_entries_with_health(
+    owsv_dir: Option<&Path>,
+    bl2_sav_dir: Option<&Path>,
+    available_classes: &[VaultHunterClass],
+    strings: &LoadCharacterStrings,
+) -> Vec<(LoadCharacterEntry, Option<SaveSlotHealthBadge>)> {
+    let mut entries = Vec::new();
+    let _max_owsv_u64 = MAX_SESSION_BYTES as u64;
+
+    // 1. Discover OpenWillow `.owsv` saves with bounded `.bak` fallback recovery.
     if let Some(dir) = owsv_dir
         && dir.is_dir()
         && let Ok(rd) = fs::read_dir(dir)
@@ -459,11 +515,8 @@ pub fn discover_load_character_entries(
             .collect();
         paths.sort();
         for path in paths.into_iter().take(MAX_DISCOVERED_SAVES) {
-            let Some(bytes) = read_file_bytes_bounded(&path, max_owsv_u64) else {
-                continue;
-            };
-            let save = match decode_host_session(&bytes) {
-                Ok(save) => save,
+            let (save, recovery) = match read_host_session_file_with_backup_fallback(&path) {
+                Ok(pair) => pair,
                 Err(err) => {
                     eprintln!(
                         "load_character_movie: skipping unreadable .owsv {}: {err}",
@@ -472,12 +525,19 @@ pub fn discover_load_character_entries(
                     continue;
                 }
             };
+            let badge = SaveSlotHealthBadge::for_save_origin(
+                false,
+                recovery == LoadRecovery::RecoveredFromBackup,
+            );
             let slot = path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .and_then(|s| s.strip_prefix("slot_"))
                 .and_then(|n| n.parse::<u32>().ok());
-            entries.push(LoadCharacterEntry::from_owsv(path, slot, save, false));
+            entries.push((
+                LoadCharacterEntry::from_owsv(path, slot, save, false),
+                Some(badge),
+            ));
         }
     }
 
@@ -492,7 +552,10 @@ pub fn discover_load_character_entries(
     {
         match import_bl2_sav_file(&path) {
             Ok((_save, summary)) => {
-                entries.push(LoadCharacterEntry::from_bl2_sav(path, summary, false));
+                entries.push((
+                    LoadCharacterEntry::from_bl2_sav(path, summary, false),
+                    Some(SaveSlotHealthBadge::ImportedBl2Sav),
+                ));
             }
             Err(err) => {
                 eprintln!(
@@ -510,7 +573,7 @@ pub fn discover_load_character_entries(
         available_classes
     };
     for &class in classes {
-        entries.push(LoadCharacterEntry::create_new(class, strings));
+        entries.push((LoadCharacterEntry::create_new(class, strings), None));
     }
     entries
 }
@@ -695,11 +758,28 @@ pub fn human_readable_map_name(map_name: &str) -> String {
         .or_else(|| stem.strip_suffix(".UPK"))
         .unwrap_or(stem);
     match stem.to_ascii_lowercase().as_str() {
-        "glacial_p" | "glacial" | "glacialintro_p" | "glacialintro" => "Windshear Waste".to_string(),
-        "southernshelf_p" | "southernshelf" => "Southern Shelf".to_string(),
+        "glacial_p"
+        | "glacial"
+        | "glacialintro_p"
+        | "glacialintro"
+        | "glacialigloo"
+        | "windshearwaste"
+        | "claptrapsplace"
+        | "station_windshearwaste"
+        | "station_claptrapsplace" => "Windshear Waste".to_string(),
+        "southernshelf_p"
+        | "southernshelf"
+        | "southernshelftown"
+        | "liarsberg"
+        | "station_liarsberg"
+        | "station_southernshelf" => "Southern Shelf".to_string(),
         "southernshelfboss_p" => "Southern Shelf - Bay".to_string(),
-        "ice_p" | "ice" => "Three Horns - Divide".to_string(),
-        "sanctuary_p" | "sanctuary" | "sanctuaryair_p" => "Sanctuary".to_string(),
+        "ice_p" | "ice" | "iceeast" | "threehornsdivide" | "station_threehornsdivide" => {
+            "Three Horns - Divide".to_string()
+        }
+        "sanctuary_p" | "sanctuary" | "sanctuaryair_p" | "station_sanctuary" => {
+            "Sanctuary".to_string()
+        }
         _ => title_case_ascii_words(&friendly_map_title(trimmed)),
     }
 }
@@ -805,19 +885,25 @@ impl LoadCharacterEntry {
     /// name, cash/Eridium readout, and active mission label (`UNVERIFIED` host formatting).
     pub fn format_slot_summary(&self) -> CharacterSlotSummary {
         let is_create_new = self.is_create_new();
-        let class_label = if self.class_title.trim().is_empty() {
-            self.class.class_title().to_string()
-        } else {
-            self.class_title.trim().to_string()
+        let class_label = {
+            let cleaned = sanitize_display_text(&self.class_title, MAX_DISPLAY_NAME_CHARS);
+            if cleaned.is_empty() {
+                self.class.class_title().to_string()
+            } else {
+                cleaned
+            }
         };
-        let char_name = if self.character_name.trim().is_empty() {
-            class_label.clone()
-        } else {
-            self.character_name.trim().to_string()
+        let char_name = {
+            let cleaned = sanitize_display_text(&self.character_name, MAX_DISPLAY_NAME_CHARS);
+            if cleaned.is_empty() {
+                class_label.clone()
+            } else {
+                cleaned
+            }
         };
         let level = self.level.max(1);
         let level_label = format!("Lv.{level}");
-        let map_name = human_readable_map_name(&self.map_name);
+        let map_name = sanitize_display_text(&human_readable_map_name(&self.map_name), MAX_DISPLAY_MAP_CHARS);
         let (cash, eridium) = self.wallet_currencies();
         let currency_readout = if is_create_new {
             String::new()
@@ -826,10 +912,13 @@ impl LoadCharacterEntry {
         };
         let active_mission = if is_create_new {
             "New Campaign".to_string()
-        } else if self.active_mission.trim().is_empty() {
-            map_name.clone()
         } else {
-            self.active_mission.trim().to_string()
+            let cleaned = sanitize_display_text(&self.active_mission, MAX_DISPLAY_NAME_CHARS);
+            if cleaned.is_empty() {
+                map_name.clone()
+            } else {
+                cleaned
+            }
         };
         let slot_label = match self.slot_number() {
             Some(n) => format!("Slot {n}"),

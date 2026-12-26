@@ -3286,7 +3286,7 @@ impl<'a> DecoderCursor<'a> {
         self.buf.len().saturating_sub(self.pos)
     }
 
-    fn peek_magic(&self) -> Option<[u8; 4]> {
+    pub(crate) fn peek_magic(&self) -> Option<[u8; 4]> {
         let end = self.pos.checked_add(4)?;
         let slice = self.buf.get(self.pos..end)?;
         Some([slice[0], slice[1], slice[2], slice[3]])

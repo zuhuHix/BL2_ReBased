@@ -25,11 +25,16 @@
 //!   secret_stash: [HostStoredItem; secret_stash_count]
 //!   unlocked_cosmetics_count: u32 LE (0..=MAX_UNLOCKED_COSMETICS)
 //!   unlocked_cosmetics: [u32 len + UTF-8 bytes; unlocked_cosmetics_count]
+//!   optional trailing extension (omitted when `user_options` is empty for legacy `OWPF` v1 parity):
+//!     magic: "OWOP" (4 bytes)
+//!     version: u32 LE (1)
+//!     entry_count: u32 LE (0..=MAX_PROFILE_OPTION_ENTRIES)
+//!     entries: [(key: u32 len + UTF-8, val: u32 len + UTF-8); entry_count] (sorted by key)
 //! trailer:
 //!   crc32: u32 LE (IEEE 802.3 CRC-32 over header + payload)
 //! ```
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::model::{
@@ -69,6 +74,22 @@ pub const MAX_COSMETIC_ID_LEN: usize = 128;
 /// `UNVERIFIED`).
 pub const PROFILE_BADASS_STAT_COUNT: usize = BADASS_STAT_COUNT;
 
+/// Four-byte magic introducing the optional `OWOP` user-options extension section appended inside
+/// `OWPF` v1 profiles when non-empty (`UNVERIFIED` host stand-in).
+pub const PROFILE_OPTIONS_SECTION_MAGIC: [u8; 4] = *b"OWOP";
+
+/// Wire version of the optional `OWOP` user-options section (`UNVERIFIED` host stand-in).
+pub const PROFILE_OPTIONS_SECTION_VERSION: u32 = 1;
+
+/// Maximum number of persisted user-option key/value entries inside `OWOP` (`UNVERIFIED`).
+pub const MAX_PROFILE_OPTION_ENTRIES: usize = 64;
+
+/// Maximum UTF-8 byte length of one `OWOP` option key (`UNVERIFIED`).
+pub const MAX_PROFILE_OPTION_KEY_LEN: usize = 64;
+
+/// Maximum UTF-8 byte length of one `OWOP` option value (`UNVERIFIED`).
+pub const MAX_PROFILE_OPTION_VAL_LEN: usize = 128;
+
 /// Header size: 4-byte magic + 4-byte little-endian version.
 const HEADER_LEN: usize = 8;
 
@@ -92,6 +113,25 @@ pub struct PlayerProfile {
     pub badass_bonuses_enabled: bool,
     pub badass_stat_bonus_tenths: [u32; PROFILE_BADASS_STAT_COUNT],
     pub unlocked_cosmetics: Vec<String>,
+    /// Optional sorted key/value snapshot of host user options persisted inside the `OWOP`
+    /// extension section (`UNVERIFIED` host stand-in; omitted when empty for legacy v1 parity).
+    pub user_options: BTreeMap<String, String>,
+}
+
+/// Metadata emitted by [`decode_profile_with_migration`] describing whether an older profile
+/// payload was upgraded into the current [`PlayerProfile`] schema (`UNVERIFIED`).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProfileMigrationReport {
+    /// Wire version found in the source buffer header.
+    pub source_version: u32,
+    /// True when the profile was upgraded from an older version or lacked the optional `OWOP`
+    /// extension section.
+    pub migrated: bool,
+    /// True when the source buffer carried an `OWOP` user-options extension section.
+    pub had_options_section: bool,
+    /// Number of user-option entries decoded from the source buffer.
+    pub options_count: usize,
 }
 
 impl Default for PlayerProfile {
@@ -105,6 +145,7 @@ impl Default for PlayerProfile {
             badass_bonuses_enabled: true,
             badass_stat_bonus_tenths: [0; PROFILE_BADASS_STAT_COUNT],
             unlocked_cosmetics: Vec::new(),
+            user_options: BTreeMap::new(),
         }
     }
 }
@@ -222,6 +263,44 @@ impl PlayerProfile {
             .any(|existing| existing.eq_ignore_ascii_case(trimmed))
     }
 
+    /// True when at least one host user-option entry is stored on this profile.
+    pub fn has_user_options(&self) -> bool {
+        !self.user_options.is_empty()
+    }
+
+    /// Insert or update a host user option persisted inside the optional `OWOP` extension section.
+    /// Returns `Ok(true)` if the key was newly added or its value changed.
+    pub fn set_user_option(&mut self, key: &str, value: &str) -> Result<bool, SaveError> {
+        let k = key.trim();
+        let v = value.trim();
+        validate_option_key(k)?;
+        validate_option_value(v)?;
+        if !self.user_options.contains_key(k)
+            && self.user_options.len() >= MAX_PROFILE_OPTION_ENTRIES
+        {
+            return Err(SaveError::CollectionTooLarge {
+                field: "profile.user_options",
+                count: self.user_options.len().saturating_add(1),
+                max: MAX_PROFILE_OPTION_ENTRIES,
+            });
+        }
+        let changed = self.user_options.get(k).map(String::as_str) != Some(v);
+        if changed {
+            self.user_options.insert(k.to_owned(), v.to_owned());
+        }
+        Ok(changed)
+    }
+
+    /// Retrieve a stored host user option by exact trimmed key.
+    pub fn get_user_option(&self, key: &str) -> Option<&str> {
+        self.user_options.get(key.trim()).map(String::as_str)
+    }
+
+    /// Remove a stored host user option by exact trimmed key.
+    pub fn remove_user_option(&mut self, key: &str) -> Option<String> {
+        self.user_options.remove(key.trim())
+    }
+
     /// Validate all fields, bounds, and item invariants before encoding or accepting a decoded
     /// profile.
     pub fn validate(&self) -> Result<(), SaveError> {
@@ -254,11 +333,21 @@ impl PlayerProfile {
         for cosmetic in &self.unlocked_cosmetics {
             validate_cosmetic_id(cosmetic)?;
         }
+        check_collection_len(
+            "profile.user_options",
+            self.user_options.len(),
+            MAX_PROFILE_OPTION_ENTRIES,
+        )?;
+        for (key, value) in &self.user_options {
+            validate_option_key(key)?;
+            validate_option_value(value)?;
+        }
         Ok(())
     }
 
     /// Canonicalize profile fields in place: reset schema version, clamp Golden Keys, truncate and
-    /// canonicalize the 4-slot Secret Stash, and trim/filter/deduplicate unlocked cosmetics.
+    /// canonicalize the 4-slot Secret Stash, trim/filter/deduplicate unlocked cosmetics, and
+    /// sanitize/cap user option entries.
     pub fn normalize_for_load(&mut self) {
         self.schema_version = PROFILE_VERSION;
         self.golden_keys = self.golden_keys.min(MAX_GOLDEN_KEYS);
@@ -288,6 +377,31 @@ impl PlayerProfile {
             }
         }
         self.unlocked_cosmetics = deduped;
+
+        let mut cleaned_options = BTreeMap::new();
+        for (raw_k, raw_v) in std::mem::take(&mut self.user_options) {
+            if cleaned_options.len() >= MAX_PROFILE_OPTION_ENTRIES {
+                break;
+            }
+            let k: String = raw_k
+                .trim()
+                .chars()
+                .filter(|ch| !ch.is_control() && !ch.is_whitespace())
+                .collect();
+            let v: String = raw_v
+                .trim()
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .collect();
+            if k.is_empty()
+                || k.len() > MAX_PROFILE_OPTION_KEY_LEN
+                || v.len() > MAX_PROFILE_OPTION_VAL_LEN
+            {
+                continue;
+            }
+            cleaned_options.insert(k, v);
+        }
+        self.user_options = cleaned_options;
     }
 
     /// Validate and encode this profile into an `OWPF` v1 binary buffer with trailing IEEE CRC-32.
@@ -338,6 +452,28 @@ pub fn encode_profile(profile: &PlayerProfile) -> Result<Vec<u8>, SaveError> {
         )?;
     }
 
+    // Optional trailing OWOP section (omitted when empty so legacy OWPF v1 payloads remain
+    // byte-identical).
+    if !profile.user_options.is_empty() {
+        out.extend_from_slice(&PROFILE_OPTIONS_SECTION_MAGIC);
+        write_u32(&mut out, PROFILE_OPTIONS_SECTION_VERSION);
+        write_len(&mut out, profile.user_options.len())?;
+        for (key, value) in &profile.user_options {
+            write_str_capped(
+                &mut out,
+                key,
+                MAX_PROFILE_OPTION_KEY_LEN,
+                "profile.user_options[].key",
+            )?;
+            write_str_capped(
+                &mut out,
+                value,
+                MAX_PROFILE_OPTION_VAL_LEN,
+                "profile.user_options[].value",
+            )?;
+        }
+    }
+
     let total_with_trailer = out.len().saturating_add(TRAILER_LEN);
     if total_with_trailer > MAX_PROFILE_BYTES {
         return Err(SaveError::PayloadTooLarge {
@@ -353,6 +489,23 @@ pub fn encode_profile(profile: &PlayerProfile) -> Result<Vec<u8>, SaveError> {
 
 /// Decode, verify CRC-32, bounds-check, and validate an `OWPF` v1 binary profile buffer.
 pub fn decode_profile(bytes: &[u8]) -> Result<PlayerProfile, SaveError> {
+    let (profile, _report) = decode_profile_inner(bytes, false)?;
+    Ok(profile)
+}
+
+/// Decode an `OWPF` profile buffer while migrating older `version == 0` payloads or legacy `OWPF`
+/// v1 payloads lacking the optional `OWOP` user-options section into the current
+/// [`PlayerProfile`] schema without losing any existing fields (`UNVERIFIED` host stand-in).
+pub fn decode_profile_with_migration(
+    bytes: &[u8],
+) -> Result<(PlayerProfile, ProfileMigrationReport), SaveError> {
+    decode_profile_inner(bytes, true)
+}
+
+fn decode_profile_inner(
+    bytes: &[u8],
+    allow_legacy_v0: bool,
+) -> Result<(PlayerProfile, ProfileMigrationReport), SaveError> {
     if bytes.len() > MAX_PROFILE_BYTES {
         return Err(SaveError::PayloadTooLarge {
             size: bytes.len(),
@@ -371,7 +524,8 @@ pub fn decode_profile(bytes: &[u8]) -> Result<PlayerProfile, SaveError> {
     }
 
     let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    if version != PROFILE_VERSION {
+    let is_legacy_v0 = allow_legacy_v0 && version == 0;
+    if version != PROFILE_VERSION && !is_legacy_v0 {
         return Err(SaveError::UnsupportedSchemaVersion {
             found: version,
             expected: PROFILE_VERSION,
@@ -428,14 +582,40 @@ pub fn decode_profile(bytes: &[u8]) -> Result<PlayerProfile, SaveError> {
             .push(cur.read_string_capped("profile.unlocked_cosmetics[]", MAX_COSMETIC_ID_LEN)?);
     }
 
+    let mut had_options_section = false;
+    let mut user_options = BTreeMap::new();
+    if !is_legacy_v0 && cur.peek_magic() == Some(PROFILE_OPTIONS_SECTION_MAGIC) {
+        had_options_section = true;
+        let _ = cur.read_u32("profile.options.magic")?;
+        let opt_ver = cur.read_u32("profile.options.version")?;
+        if opt_ver != PROFILE_OPTIONS_SECTION_VERSION {
+            return Err(SaveError::UnsupportedSchemaVersion {
+                found: opt_ver,
+                expected: PROFILE_OPTIONS_SECTION_VERSION,
+            });
+        }
+        let opt_count =
+            cur.read_bounded_count("profile.user_options", MAX_PROFILE_OPTION_ENTRIES, 8)?;
+        for _ in 0..opt_count {
+            let key =
+                cur.read_string_capped("profile.user_options[].key", MAX_PROFILE_OPTION_KEY_LEN)?;
+            let value =
+                cur.read_string_capped("profile.user_options[].value", MAX_PROFILE_OPTION_VAL_LEN)?;
+            validate_option_key(&key)?;
+            validate_option_value(&value)?;
+            user_options.insert(key, value);
+        }
+    }
+
     if cur.remaining() != 0 {
         return Err(SaveError::TrailingBytes {
             remaining: cur.remaining(),
         });
     }
 
+    let options_count = user_options.len();
     let profile = PlayerProfile {
-        schema_version: version,
+        schema_version: PROFILE_VERSION,
         golden_keys,
         secret_stash,
         badass_rank,
@@ -443,9 +623,16 @@ pub fn decode_profile(bytes: &[u8]) -> Result<PlayerProfile, SaveError> {
         badass_bonuses_enabled,
         badass_stat_bonus_tenths,
         unlocked_cosmetics,
+        user_options,
     };
     profile.validate()?;
-    Ok(profile)
+    let report = ProfileMigrationReport {
+        source_version: version,
+        migrated: is_legacy_v0 || !had_options_section,
+        had_options_section,
+        options_count,
+    };
+    Ok((profile, report))
 }
 
 /// Atomically write an `OWPF` v1 cross-character profile to `path` via sibling temp file,
@@ -773,6 +960,38 @@ fn validate_cosmetic_id(id: &str) -> Result<(), SaveError> {
     if let Some(ch) = id.chars().find(|ch| ch.is_control()) {
         return Err(SaveError::InvalidTag {
             field: "profile.unlocked_cosmetics[]",
+            value: u8::try_from(u32::from(ch)).unwrap_or(0xFF),
+        });
+    }
+    Ok(())
+}
+
+fn validate_option_key(key: &str) -> Result<(), SaveError> {
+    check_str_len_max("profile.user_options[].key", key, MAX_PROFILE_OPTION_KEY_LEN)?;
+    if key.is_empty() {
+        return Err(SaveError::InvalidTag {
+            field: "profile.user_options[].key",
+            value: 0,
+        });
+    }
+    if let Some(ch) = key.chars().find(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err(SaveError::InvalidTag {
+            field: "profile.user_options[].key",
+            value: u8::try_from(u32::from(ch)).unwrap_or(0xFF),
+        });
+    }
+    Ok(())
+}
+
+fn validate_option_value(value: &str) -> Result<(), SaveError> {
+    check_str_len_max(
+        "profile.user_options[].value",
+        value,
+        MAX_PROFILE_OPTION_VAL_LEN,
+    )?;
+    if let Some(ch) = value.chars().find(|ch| ch.is_control()) {
+        return Err(SaveError::InvalidTag {
+            field: "profile.user_options[].value",
             value: u8::try_from(u32::from(ch)).unwrap_or(0xFF),
         });
     }
