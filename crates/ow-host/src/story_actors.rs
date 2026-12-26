@@ -38,8 +38,12 @@ use ow_package::package::Package;
 use ow_package::props::NoArrayTypes;
 
 use crate::anim::gpu::{
-    MAX_BONES, MasterGunGpuParams, SkinnedMaterialInput, SkinnedMaterialSpec, SkinnedMesh,
-    SkinnedSharedPipelines, bind_normals,
+    MAX_BONES, MasterGunGpuParams, OUT_VERTEX_BYTES, SkinnedMaterialInput, SkinnedMaterialSpec,
+    SkinnedMesh, SkinnedSharedPipelines, WORKGROUP, bind_normals, bind_tangents,
+};
+use crate::sm3_runtime::{
+    Sm3FallbackViews, Sm3FrameUniforms, Sm3PassKind, Sm3ShaderLibrary, Sm3SkinnedRuntime,
+    Sm3SkinnedSectionInput,
 };
 use crate::anim::math::{
     Quat, affine as anim_affine, dot as quat_dot, mul as quat_mul, nlerp,
@@ -1955,7 +1959,7 @@ fn select_prioritized_story_actor_indices_with_filter(
     camera_eye_uu: Option<[f32; 3]>,
     max_total: usize,
     max_per_archetype: usize,
-    allow_archetype: impl Fn(StoryActorArchetype) -> bool,
+    allow_instance: impl Fn(&StoryActorDrawInstance) -> bool,
 ) -> Vec<usize> {
     if instances.is_empty() || max_total == 0 || max_per_archetype == 0 {
         return Vec::new();
@@ -1964,7 +1968,7 @@ fn select_prioritized_story_actor_indices_with_filter(
     let mut candidates: Vec<(u8, f64, usize)> = Vec::with_capacity(instances.len());
     for (idx, inst) in instances.iter().enumerate() {
         if !inst.visible
-            || !allow_archetype(inst.archetype)
+            || !allow_instance(inst)
             || !inst.feet_pos_uu.iter().all(|c| c.is_finite())
             || !inst.yaw_rad.is_finite()
         {
@@ -5269,6 +5273,1136 @@ fn resolve_notify_world_pos_uu(
     }
 }
 
+/// Maximum cached dynamic `bHidden` visibility overrides retained on [`StoryActorLayer`]
+/// (**UNVERIFIED** host guard).
+const MAX_STORY_VISIBILITY_OVERRIDES: usize = 256;
+
+/// Cooked per-material-slot SM3 shader metadata and decoded RGBA8 texture cache for one
+/// [`StoryActorArchetype`], ready to bind compiled BL2 `FGPUSkinVertexFactory` shaders via
+/// [`crate::render::SceneRenderer::build_sm3_skinned_runtime`] (`UNVERIFIED` against live
+/// `Borderlands2.exe`).
+#[derive(Debug, Clone, Default)]
+pub struct StoryActorSm3MaterialBundle {
+    /// Resolved [`crate::draw::Sm3MaterialData`] per material slot (parallel to
+    /// `SkeletalMesh::materials` / `NativeSkeletalMesh::material_paths`).
+    pub slot_sm3: Vec<Option<crate::draw::Sm3MaterialData>>,
+    /// Decoded RGBA8 textures keyed by lowercase UE3 texture path (`(width, height, rgba)`).
+    pub texture_cache: DetMap<String, (u32, u32, Vec<u8>)>,
+}
+
+/// Summary SM3->WGSL `FGPUSkinVertexFactory` binding and active draw statistics for
+/// [`StoryActorLayer`] (`UNVERIFIED` against live `Borderlands2.exe`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StoryActorSm3Stats {
+    /// Number of loaded archetypes that bound at least one compiled SM3 skinned section.
+    pub sm3_archetypes: usize,
+    /// Total sections bound to [`Sm3SkinnedRuntime`] across all loaded archetypes.
+    pub bound_sections: usize,
+    /// Total draw sections inspected across all archetypes that built an [`Sm3SkinnedRuntime`].
+    pub total_sections: usize,
+    /// Number of bound sections using `FGPUSkinVertexFactory` / `FGPUSkinMorphVertexFactory`.
+    pub gpu_skin_vf_sections: usize,
+    /// Number of sections falling back cleanly to [`SkinnedMesh`].
+    pub fallback_sections: usize,
+    /// Number of active instances drawn via [`Sm3SkinnedRuntime`] during the last `prepare`.
+    pub active_sm3_instances: usize,
+    /// Number of active instances drawn via fallback [`SkinnedMesh`] during the last `prepare`.
+    pub active_fallback_instances: usize,
+}
+
+fn sm3_mat_path_is_head_or_face(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("head") || lower.contains("face")
+}
+
+fn sm3_mat_path_is_body(path: &str) -> bool {
+    path.to_ascii_lowercase().contains("body")
+}
+
+fn sm3_mat_path_is_secondary_detail(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("head")
+        || lower.contains("face")
+        || lower.contains("hair")
+        || lower.contains("eye")
+        || lower.contains("glass")
+        || lower.contains("lens")
+        || lower.contains("hat")
+        || lower.contains("helmet")
+        || lower.contains("mask")
+        || lower.contains("beard")
+        || lower.contains("teeth")
+        || lower.contains("gear")
+}
+
+fn sm3_slot_material_candidates<'a>(
+    slot_paths: &'a [String],
+    slot_idx: usize,
+    dominant_slot: usize,
+    material_overrides: &'a [&'a str],
+) -> Vec<&'a str> {
+    let mut out: Vec<&'a str> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut push_unique = |raw: &'a str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("none")
+            && seen.insert(trimmed.to_ascii_lowercase())
+        {
+            out.push(trimmed);
+        }
+    };
+    let Some(slot_path) = slot_paths.get(slot_idx).map(String::as_str) else {
+        for &ov in material_overrides {
+            push_unique(ov);
+        }
+        return out;
+    };
+    if slot_paths.len() <= 1 {
+        for &ov in material_overrides {
+            push_unique(ov);
+        }
+        push_unique(slot_path);
+        return out;
+    }
+    if sm3_mat_path_is_head_or_face(slot_path) {
+        for &ov in material_overrides {
+            if sm3_mat_path_is_head_or_face(ov) {
+                push_unique(ov);
+            }
+        }
+        push_unique(slot_path);
+    } else if sm3_mat_path_is_body(slot_path) {
+        for &ov in material_overrides {
+            if sm3_mat_path_is_body(ov) {
+                push_unique(ov);
+            }
+        }
+        for &ov in material_overrides {
+            if !sm3_mat_path_is_head_or_face(ov) && !sm3_mat_path_is_body(ov) {
+                push_unique(ov);
+            }
+        }
+        push_unique(slot_path);
+    } else if slot_idx == dominant_slot && !sm3_mat_path_is_secondary_detail(slot_path) {
+        for &ov in material_overrides {
+            if !sm3_mat_path_is_head_or_face(ov) {
+                push_unique(ov);
+            }
+        }
+        push_unique(slot_path);
+    } else {
+        push_unique(slot_path);
+    }
+    out
+}
+
+/// Resolves per-material-slot [`crate::draw::Sm3MaterialData`] and mip-capped RGBA8 textures for
+/// each requested [`StoryActorArchetype`] from an already-open [`ow_assets::scene::Scene`] and
+/// [`crate::material::MaterialLibrary`] (`UNVERIFIED` against live `Borderlands2.exe`).
+pub fn extract_story_actor_sm3_materials_from_scene(
+    defs: &mut ow_defs::DefStore,
+    space: &mut ow_object::heap::ObjectSpace,
+    scene: &ow_assets::scene::Scene,
+    mat_lib: &mut crate::material::MaterialLibrary,
+    archetypes: &[StoryActorArchetype],
+) -> DetMap<StoryActorArchetype, StoryActorSm3MaterialBundle> {
+    let mut out = DetMap::new();
+    if archetypes.is_empty() {
+        return out;
+    }
+    // Index all `SkeletalMesh` exports across loaded scene sublevels once.
+    struct IndexedSkelExport {
+        pkg_id: ow_package::package::PackageId,
+        export_1based: i32,
+        rel_lower: String,
+        leaf_lower: String,
+    }
+    let mut skel_exports: Vec<IndexedSkelExport> = Vec::new();
+    for level in &scene.levels {
+        let pkg = defs.packages().shared(level.package);
+        for (ei, exp) in pkg.exports.iter().enumerate() {
+            let Ok(cls) = pkg.path_of(exp.class) else {
+                continue;
+            };
+            if !cls.ends_with("SkeletalMesh") {
+                continue;
+            }
+            let Ok(rel) = pkg.path_of(ei as i32 + 1) else {
+                continue;
+            };
+            let rel_lower = rel.to_ascii_lowercase();
+            let leaf_lower = rel_lower
+                .rsplit('.')
+                .next()
+                .unwrap_or(&rel_lower)
+                .to_owned();
+            skel_exports.push(IndexedSkelExport {
+                pkg_id: level.package,
+                export_1based: ei as i32 + 1,
+                rel_lower,
+                leaf_lower,
+            });
+        }
+    }
+
+    let mut resolved_mat_cache: DetMap<String, Option<crate::draw::Sm3MaterialData>> = DetMap::new();
+    let mut decoded_tex_cache: DetMap<String, Option<(u32, u32, Vec<u8>)>> = DetMap::new();
+    let mut mesh_slots_cache: DetMap<(ow_package::package::PackageId, i32), Option<(Vec<String>, usize)>> =
+        DetMap::new();
+
+    for &archetype in archetypes {
+        if out.contains_key(&archetype) {
+            continue;
+        }
+        let hints = archetype.mesh_search_hints();
+        // Match the archetype's cooked `SkeletalMesh` export (exact suffix first, then leaf name).
+        let mut matched_export: Option<(ow_package::package::PackageId, i32)> = None;
+        for &want in hints.mesh_exports {
+            let wl = want.to_ascii_lowercase();
+            if let Some(hit) = skel_exports.iter().find(|e| {
+                e.rel_lower == wl || e.rel_lower.ends_with(&format!(".{wl}"))
+            }) {
+                matched_export = Some((hit.pkg_id, hit.export_1based));
+                break;
+            }
+        }
+        if matched_export.is_none() {
+            for &want in hints.mesh_exports {
+                let leaf = want.rsplit('.').next().unwrap_or(want).to_ascii_lowercase();
+                if let Some(hit) = skel_exports.iter().find(|e| e.leaf_lower == leaf) {
+                    matched_export = Some((hit.pkg_id, hit.export_1based));
+                    break;
+                }
+            }
+        }
+
+        let (slot_paths, dominant_slot): (Vec<String>, usize) = if let Some(key) = matched_export {
+            let entry = mesh_slots_cache.entry(key).or_insert_with(|| {
+                let pkg = defs.packages().shared(key.0);
+                let native = ow_assets::skeletal_lods::lod0_to_skeletal_mesh(&pkg, key.1).ok()?;
+                let paths = if !native.material_paths.is_empty() {
+                    native.material_paths
+                } else {
+                    native.mesh.materials
+                };
+                if paths.is_empty() {
+                    return None;
+                }
+                let mut tri_totals = vec![0usize; paths.len()];
+                for sec in &native.mesh.sections {
+                    if let Some(tot) = tri_totals.get_mut(sec.material) {
+                        *tot = tot.saturating_add(sec.triangle_count);
+                    }
+                }
+                let dom = (0..paths.len())
+                    .max_by(|&a, &b| tri_totals[a].cmp(&tri_totals[b]).then_with(|| b.cmp(&a)))
+                    .unwrap_or(0);
+                Some((paths, dom))
+            });
+            match entry {
+                Some((paths, dom)) => (paths.clone(), *dom),
+                None => (Vec::new(), 0),
+            }
+        } else {
+            (Vec::new(), 0)
+        };
+
+        let mut bundle = StoryActorSm3MaterialBundle::default();
+        let slot_count = if slot_paths.is_empty() {
+            hints.material_overrides.len().min(1)
+        } else {
+            slot_paths.len()
+        };
+        bundle.slot_sm3.reserve(slot_count);
+
+        for slot_idx in 0..slot_count {
+            let candidates = sm3_slot_material_candidates(
+                &slot_paths,
+                slot_idx,
+                dominant_slot,
+                hints.material_overrides,
+            );
+            let mut chosen: Option<crate::draw::Sm3MaterialData> = None;
+            let mut fallback_any: Option<crate::draw::Sm3MaterialData> = None;
+            for mat_path in candidates {
+                let key = mat_path.to_ascii_lowercase();
+                let resolved = if let Some(cached) = resolved_mat_cache.get(&key) {
+                    cached.clone()
+                } else {
+                    let r = mat_lib.resolve_material_sm3_data(defs, space, scene, mat_path);
+                    resolved_mat_cache.insert(key, r.clone());
+                    r
+                };
+                if let Some(data) = resolved {
+                    if data.material_id.is_some() || data.base_material_id.is_some() {
+                        chosen = Some(data);
+                        break;
+                    }
+                    if fallback_any.is_none() {
+                        fallback_any = Some(data);
+                    }
+                }
+            }
+            let chosen = chosen.or(fallback_any);
+            if let Some(ref data) = chosen {
+                for tp in data
+                    .cooked_textures
+                    .iter()
+                    .flatten()
+                    .map(String::as_str)
+                    .chain(data.named_textures.iter().map(|(_, p)| p.as_str()))
+                {
+                    let tkey = tp.to_ascii_lowercase();
+                    if bundle.texture_cache.contains_key(&tkey) {
+                        continue;
+                    }
+                    let decoded = if let Some(cached) = decoded_tex_cache.get(&tkey) {
+                        cached.clone()
+                    } else {
+                        let d = crate::material::decode_texture_capped(
+                            defs,
+                            scene,
+                            mat_lib,
+                            tp,
+                            Some(STORY_ACTOR_MIP_CAP),
+                        )
+                        .ok()
+                        .and_then(|tex| {
+                            let mip = tex.mips.first()?;
+                            let expected = (mip.width as usize)
+                                .checked_mul(mip.height as usize)?
+                                .checked_mul(4)?;
+                            (mip.width > 0 && mip.height > 0 && mip.rgba.len() == expected)
+                                .then(|| (mip.width, mip.height, mip.rgba.clone()))
+                        });
+                        decoded_tex_cache.insert(tkey.clone(), d.clone());
+                        d
+                    };
+                    if let Some(tex_entry) = decoded {
+                        bundle.texture_cache.insert(tkey, tex_entry);
+                    }
+                }
+            }
+            bundle.slot_sm3.push(chosen);
+        }
+
+        if bundle.slot_sm3.iter().any(Option::is_some) {
+            out.insert(archetype, bundle);
+        }
+    }
+    out
+}
+
+/// Standalone CPU helper loading cooked SM3 material bundles for `archetypes` on `map_name` from
+/// `cooked_dir` (`UNVERIFIED` against live `Borderlands2.exe`).
+pub fn load_story_actor_sm3_materials_for_map(
+    cooked_dir: &Path,
+    map_name: &str,
+    archetypes: &[StoryActorArchetype],
+) -> DetMap<StoryActorArchetype, StoryActorSm3MaterialBundle> {
+    let Ok((scene, mut defs, mut space)) =
+        ow_assets::scene::Scene::load_at_cached(cooked_dir, map_name, None)
+    else {
+        return DetMap::new();
+    };
+    let mut mat_lib = crate::material::MaterialLibrary::read(&mut defs, &mut space, &scene);
+    extract_story_actor_sm3_materials_from_scene(&mut defs, &mut space, &scene, &mut mat_lib, archetypes)
+}
+
+const STORY_SM3_SKIN_COMPUTE_WGSL: &str = r#"
+struct Params {
+    place: mat4x4<f32>,
+    count: vec4<u32>,
+};
+
+@group(0) @binding(0) var<storage, read> src: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read> bones: array<vec4<u32>>;
+@group(0) @binding(2) var<storage, read> palette: array<mat4x4<f32>>;
+@group(0) @binding(3) var<storage, read_write> dst: array<vec4<f32>>;
+@group(0) @binding(4) var<uniform> params: Params;
+
+@compute @workgroup_size(64)
+fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
+    let i = id.x;
+    if (i >= params.count.x) {
+        return;
+    }
+    let p = vec4<f32>(src[4u * i].xyz, 1.0);
+    let n = vec4<f32>(src[4u * i + 1u].xyz, 0.0);
+    let t_src = src[4u * i + 2u];
+    let t = vec4<f32>(t_src.xyz, 0.0);
+    let w = src[4u * i + 3u];
+    let b = bones[i];
+    var sp = vec4<f32>(0.0);
+    var sn = vec4<f32>(0.0);
+    var st = vec4<f32>(0.0);
+    for (var k = 0u; k < 4u; k = k + 1u) {
+        if (w[k] != 0.0) {
+            let m = palette[b[k]];
+            sp = sp + w[k] * (m * p);
+            sn = sn + w[k] * (m * n);
+            st = st + w[k] * (m * t);
+        }
+    }
+    dst[3u * i] = params.place * vec4<f32>(sp.xyz, 1.0);
+    dst[3u * i + 1u] = params.place * vec4<f32>(sn.xyz, 0.0);
+    let placed_t = (params.place * vec4<f32>(st.xyz, 0.0)).xyz;
+    dst[3u * i + 2u] = vec4<f32>(placed_t, t_src.w);
+}
+"#;
+
+const STORY_SM3_SHADOW_CASTER_WGSL: &str = r#"
+struct ShadowCasterUniform {
+    light_view_proj: mat4x4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> shadow_caster: ShadowCasterUniform;
+
+@vertex
+fn vs_shadow_skinned(@location(0) position: vec4<f32>) -> @builtin(position) vec4<f32> {
+    return shadow_caster.light_view_proj * vec4<f32>(position.xyz, 1.0);
+}
+"#;
+
+const STORY_SM3_SKIN_PARAMS_BYTES: u64 = 80;
+
+struct StorySm3SkinCompute {
+    compute_layout: wgpu::BindGroupLayout,
+    compute_pipeline: wgpu::ComputePipeline,
+    shadow_caster_buf: wgpu::Buffer,
+    shadow_caster_group: wgpu::BindGroup,
+    shadow_caster_pipeline: wgpu::RenderPipeline,
+}
+
+impl StorySm3SkinCompute {
+    fn new(device: &wgpu::Device) -> Option<Self> {
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let cs_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("story sm3 skin compute"),
+            source: wgpu::ShaderSource::Wgsl(STORY_SM3_SKIN_COMPUTE_WGSL.into()),
+        });
+        let compute_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("story sm3 skin compute layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: std::num::NonZeroU64::new(STORY_SM3_SKIN_PARAMS_BYTES),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let compute_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("story sm3 skin compute pipeline layout"),
+            bind_group_layouts: &[Some(&compute_layout)],
+            immediate_size: 0,
+        });
+        let compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("story sm3 skin compute pipeline"),
+            layout: Some(&compute_pipe_layout),
+            module: &cs_mod,
+            entry_point: Some("cs_main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let sh_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("story sm3 shadow caster"),
+            source: wgpu::ShaderSource::Wgsl(STORY_SM3_SHADOW_CASTER_WGSL.into()),
+        });
+        let sh_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("story sm3 shadow caster layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: std::num::NonZeroU64::new(64),
+                },
+                count: None,
+            }],
+        });
+        let sh_pipe_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("story sm3 shadow caster pipeline layout"),
+            bind_group_layouts: &[Some(&sh_layout)],
+            immediate_size: 0,
+        });
+        let shadow_caster_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("story sm3 shadow caster uniform"),
+            size: 64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let shadow_caster_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("story sm3 shadow caster group"),
+            layout: &sh_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: shadow_caster_buf.as_entire_binding(),
+            }],
+        });
+        let shadow_caster_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("story sm3 shadow caster pipeline"),
+                layout: Some(&sh_pipe_layout),
+                vertex: wgpu::VertexState {
+                    module: &sh_mod,
+                    entry_point: Some("vs_shadow_skinned"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: OUT_VERTEX_BYTES,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x4],
+                    })],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: crate::render::FRONT_FACE,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: None,
+                multiview_mask: None,
+                cache: None,
+            });
+        if crate::executor::block_on(scope.pop()).is_some() {
+            return None;
+        }
+        Some(Self {
+            compute_layout,
+            compute_pipeline,
+            shadow_caster_buf,
+            shadow_caster_group,
+            shadow_caster_pipeline,
+        })
+    }
+
+    fn set_shadow_caster_view_proj(&self, queue: &wgpu::Queue, light_view_proj: &Mat4) {
+        if !light_view_proj.is_finite() {
+            return;
+        }
+        let mut bytes = [0u8; 64];
+        let mut off = 0usize;
+        for col in &light_view_proj.cols {
+            for &v in col {
+                bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                off += 4;
+            }
+        }
+        queue.write_buffer(&self.shadow_caster_buf, 0, &bytes);
+    }
+
+    fn draw_shadow(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        out_vb: &wgpu::Buffer,
+        index_buf: &wgpu::Buffer,
+        sections: &[StorySm3SectionDraw],
+    ) {
+        if sections.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.shadow_caster_pipeline);
+        pass.set_bind_group(0, &self.shadow_caster_group, &[]);
+        pass.set_vertex_buffer(0, out_vb.slice(..));
+        pass.set_index_buffer(index_buf.slice(..), wgpu::IndexFormat::Uint32);
+        for sec in sections {
+            pass.draw_indexed(sec.index_range.clone(), 0, 0..1);
+        }
+    }
+}
+
+struct StorySm3SectionDraw {
+    section_index: usize,
+    index_range: std::ops::Range<u32>,
+    is_sm3_bound: bool,
+}
+
+struct StoryActorSm3TemplateGpu {
+    runtime: Sm3SkinnedRuntime,
+    src_vb: wgpu::Buffer,
+    bones_vb: wgpu::Buffer,
+    uv_vb: wgpu::Buffer,
+    index_buf: wgpu::Buffer,
+    vertex_count: u32,
+    bone_count: usize,
+    sections: Vec<StorySm3SectionDraw>,
+    any_section_bound: bool,
+    has_unbound_sections: bool,
+    unbound_fallback_mesh: Option<SkeletalMesh>,
+}
+
+struct StorySm3InstanceSlot {
+    palette_buf: wgpu::Buffer,
+    out_vb: wgpu::Buffer,
+    params_buf: wgpu::Buffer,
+    compute_group: wgpu::BindGroup,
+}
+
+impl StorySm3InstanceSlot {
+    fn new(
+        device: &wgpu::Device,
+        compute: &StorySm3SkinCompute,
+        tpl: &StoryActorSm3TemplateGpu,
+    ) -> Option<Self> {
+        let palette_bytes = (tpl.bone_count.checked_mul(64)?) as u64;
+        let out_bytes = u64::from(tpl.vertex_count).checked_mul(OUT_VERTEX_BYTES)?;
+        if palette_bytes == 0 || out_bytes == 0 {
+            return None;
+        }
+        let palette_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("story sm3 palette"),
+            size: palette_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let out_vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("story sm3 skinned out vb"),
+            size: out_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::VERTEX,
+            mapped_at_creation: false,
+        });
+        let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("story sm3 skin params"),
+            size: STORY_SM3_SKIN_PARAMS_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let compute_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("story sm3 skin compute group"),
+            layout: &compute.compute_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: tpl.src_vb.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: tpl.bones_vb.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: palette_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: out_vb.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: params_buf.as_entire_binding(),
+                },
+            ],
+        });
+        Some(Self {
+            palette_buf,
+            out_vb,
+            params_buf,
+            compute_group,
+        })
+    }
+
+    fn upload_inputs(
+        &self,
+        queue: &wgpu::Queue,
+        bone_count: usize,
+        vertex_count: u32,
+        palette: &[Mat4],
+        place: &Mat4,
+    ) -> bool {
+        if palette.len() != bone_count
+            || vertex_count == 0
+            || !place.is_finite()
+            || !palette.iter().all(Mat4::is_finite)
+        {
+            return false;
+        }
+        let mut pal_bytes = Vec::with_capacity(bone_count * 64);
+        for m in palette {
+            for col in &m.cols {
+                for &v in col {
+                    pal_bytes.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        queue.write_buffer(&self.palette_buf, 0, &pal_bytes);
+        let mut params = [0u8; STORY_SM3_SKIN_PARAMS_BYTES as usize];
+        let mut off = 0usize;
+        for col in &place.cols {
+            for &v in col {
+                params[off..off + 4].copy_from_slice(&v.to_le_bytes());
+                off += 4;
+            }
+        }
+        params[64..68].copy_from_slice(&vertex_count.to_le_bytes());
+        queue.write_buffer(&self.params_buf, 0, &params);
+        true
+    }
+}
+
+fn has_active_emissive_tint(tint: [f32; 3]) -> bool {
+    tint.iter().any(|&c| c.is_finite() && c > 1e-4)
+}
+
+fn classify_held_prop_visibility_target(actor_id_or_path: &str) -> Option<StoryHeldPropKind> {
+    let lower = actor_id_or_path.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("shovel") {
+        return Some(StoryHeldPropKind::Shovel);
+    }
+    if lower.contains("echo_communicator") || lower.contains("echodevice") {
+        return Some(StoryHeldPropKind::EchoDevice);
+    }
+    if lower.contains("claptrapeye") || lower.contains("claptrap_eye") {
+        return Some(StoryHeldPropKind::ClaptrapEye);
+    }
+    None
+}
+
+fn invert_mat4_f64_clean(m: &Mat4) -> Option<Mat4> {
+    if !m.is_finite() {
+        return None;
+    }
+    let mut aug = [[0.0f64; 8]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            aug[r][c] = f64::from(m.cols[c][r]);
+        }
+        aug[r][4 + r] = 1.0;
+    }
+    for col in 0..4 {
+        let mut pivot_row = col;
+        let mut pivot_abs = aug[col][col].abs();
+        for (r, row) in aug.iter().enumerate().skip(col + 1) {
+            let v = row[col].abs();
+            if v > pivot_abs {
+                pivot_abs = v;
+                pivot_row = r;
+            }
+        }
+        if !pivot_abs.is_finite() || pivot_abs <= 1e-12 {
+            return None;
+        }
+        if pivot_row != col {
+            aug.swap(col, pivot_row);
+        }
+        let inv_piv = 1.0 / aug[col][col];
+        for entry in aug[col].iter_mut().skip(col) {
+            *entry *= inv_piv;
+        }
+        for r in 0..4 {
+            if r == col {
+                continue;
+            }
+            let factor = aug[r][col];
+            if factor == 0.0 {
+                continue;
+            }
+            for k in col..8 {
+                aug[r][k] -= factor * aug[col][k];
+            }
+        }
+    }
+    let mut cols = [[0.0f32; 4]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            let v = aug[r][4 + c];
+            if !v.is_finite() {
+                return None;
+            }
+            cols[c][r] = v as f32;
+        }
+    }
+    let out = Mat4 { cols };
+    out.is_finite().then_some(out)
+}
+
+fn build_story_sm3_frame_uniforms(
+    renderer: Option<&crate::render::SceneRenderer>,
+    size: (u32, u32),
+    vp: &Mat4,
+    camera_eye: [f32; 3],
+    lighting: &Lighting,
+    world_elapsed_secs: f32,
+    shadow_active: bool,
+) -> Sm3FrameUniforms {
+    let inv_vp_opt = invert_mat4_f64_clean(vp);
+    let safe_eye = if camera_eye.iter().all(|c| c.is_finite()) { camera_eye } else { [0.0; 3] };
+    let safe_time = if world_elapsed_secs.is_finite() && world_elapsed_secs >= 0.0 {
+        world_elapsed_secs
+    } else { 0.0 };
+    let (raw_u, raw_l) = lighting
+        .fog
+        .raw_sky
+        .unwrap_or((lighting.sky_upper, lighting.sky_lower));
+    let lm_tint = lighting.fog.lightmap_tint.unwrap_or([1.0, 1.0, 1.0]);
+    let tod_spec = lighting.fog.tod_specular_tint.unwrap_or(lm_tint);
+    if let Some(last) = renderer.and_then(crate::render::SceneRenderer::last_sm3_frame_uniforms) {
+        let mut u = last.clone();
+        if vp.is_finite() {
+            u.view_proj = *vp;
+        }
+        if let Some(inv_vp) = inv_vp_opt {
+            u.inv_view_proj = inv_vp;
+        }
+        if size.0 > 0 && size.1 > 0 {
+            u.viewport_size = [size.0, size.1];
+        }
+        u.camera_pos = safe_eye;
+        u.sun_dir = lighting.sun_direction;
+        u.sun_color = lighting.sun;
+        u.sky_upper = lighting.sky_upper;
+        u.sky_lower = lighting.sky_lower;
+        u.raw_sky_upper = raw_u;
+        u.raw_sky_lower = raw_l;
+        u.receive_dynamic_shadows = shadow_active && inv_vp_opt.is_some();
+        if u.time_sec == 0.0 && safe_time > 0.0 {
+            u.time_sec = safe_time;
+        }
+        return u;
+    }
+    Sm3FrameUniforms {
+        view_proj: if vp.is_finite() { *vp } else { Mat4::IDENTITY },
+        inv_view_proj: inv_vp_opt.unwrap_or(Mat4::IDENTITY),
+        viewport_size: [size.0.max(1), size.1.max(1)],
+        near_plane: crate::camera::NEAR,
+        camera_pos: safe_eye,
+        sun_dir: lighting.sun_direction,
+        sun_color: lighting.sun,
+        sky_upper: lighting.sky_upper,
+        sky_lower: lighting.sky_lower,
+        raw_sky_upper: raw_u,
+        raw_sky_lower: raw_l,
+        lightmap_tint: lm_tint,
+        tod_specular_tint: tod_spec,
+        sdf_shadow_params: lighting.fog.sdf_shadow_params,
+        rim_color: lighting.rim_color().unwrap_or([0.0, 0.0, 0.0]),
+        exposure: if lighting.exposure.is_finite() && lighting.exposure > 0.0 {
+            lighting.exposure
+        } else { 1.0 },
+        time_sec: safe_time,
+        receive_dynamic_shadows: shadow_active && inv_vp_opt.is_some(),
+        sky_time_of_day_override: lighting.fog.sky_time_of_day,
+        sky_brightness_override: lighting.fog.sky_brightness_override,
+        cloud_brightness_override: lighting.fog.sky_cloud_brightness_override,
+        cloud_cap_opacity_override: lighting.fog.sky_cloud_cap_opacity_override,
+        sun_spot_brightness_override: (lighting.fog.sky_sun_spot_brightness.is_finite()
+            && lighting.fog.sky_sun_spot_brightness > 0.0)
+            .then_some(lighting.fog.sky_sun_spot_brightness),
+        enable_aurora_override: lighting.fog.enable_aurora_override,
+        sky_horizon_color_multiplier_override: lighting.fog.sky_horizon_color_multiplier_override,
+    }
+}
+
+fn upload_story_sm3_rgba_view(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    w: u32,
+    h: u32,
+    rgba: &[u8],
+    srgb: bool,
+) -> Option<wgpu::TextureView> {
+    use wgpu::util::DeviceExt as _;
+    let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    if w == 0 || h == 0 || rgba.len() != expected {
+        return None;
+    }
+    let fmt = if srgb {
+        wgpu::TextureFormat::Rgba8UnormSrgb
+    } else {
+        wgpu::TextureFormat::Rgba8Unorm
+    };
+    let tex = device.create_texture_with_data(
+        queue,
+        &wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        },
+        wgpu::util::TextureDataOrder::LayerMajor,
+        rgba,
+    );
+    Some(tex.create_view(&wgpu::TextureViewDescriptor::default()))
+}
+
+fn compute_skeletal_local_center_radius(mesh: &SkeletalMesh) -> [f32; 4] {
+    let mut min_p = [f32::INFINITY; 3];
+    let mut max_p = [f32::NEG_INFINITY; 3];
+    let mut any = false;
+    for v in &mesh.vertices {
+        if !v.position.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        any = true;
+        for k in 0..3 {
+            min_p[k] = min_p[k].min(v.position[k]);
+            max_p[k] = max_p[k].max(v.position[k]);
+        }
+    }
+    if !any {
+        return [0.0, 0.0, 0.0, 128.0];
+    }
+    let cx = 0.5 * (min_p[0] + max_p[0]);
+    let cy = 0.5 * (min_p[1] + max_p[1]);
+    let cz = 0.5 * (min_p[2] + max_p[2]);
+    let rx = 0.5 * (max_p[0] - min_p[0]);
+    let ry = 0.5 * (max_p[1] - min_p[1]);
+    let rz = 0.5 * (max_p[2] - min_p[2]);
+    let rad = (sqrt_f64(f64::from(rx * rx + ry * ry + rz * rz)) as f32).max(32.0);
+    [cx, cy, cz, rad]
+}
+
+fn build_story_actor_sm3_template_gpu<F>(
+    device: &wgpu::Device,
+    template: &StoryActorTemplate,
+    bundle: &StoryActorSm3MaterialBundle,
+    build_runtime: F,
+) -> Option<StoryActorSm3TemplateGpu>
+where
+    F: FnOnce(&[Sm3SkinnedSectionInput<'_>]) -> Option<Sm3SkinnedRuntime>,
+{
+    use wgpu::util::DeviceExt as _;
+    let mesh = &template.mesh;
+    let bone_count = mesh.bones.len();
+    if bone_count == 0
+        || bone_count > MAX_BONES
+        || mesh.vertices.is_empty()
+        || mesh.indices.is_empty()
+        || template.normals.len() != mesh.vertices.len()
+    {
+        return None;
+    }
+    let vertex_count = u32::try_from(mesh.vertices.len()).ok()?;
+    let index_count = u32::try_from(mesh.indices.len()).ok()?;
+    if mesh.indices.iter().any(|&i| i >= vertex_count) {
+        return None;
+    }
+    for (v, n) in mesh.vertices.iter().zip(&template.normals) {
+        if !v.position.iter().all(|c| c.is_finite())
+            || !n.iter().all(|c| c.is_finite())
+            || !v.uv.iter().all(|c| c.is_finite())
+            || !v.uv1.iter().all(|c| c.is_finite())
+            || v.influences.len() > 4
+            || v.influences
+                .iter()
+                .any(|inf| inf.bone >= bone_count || !inf.weight.is_finite())
+        {
+            return None;
+        }
+    }
+
+    let raw_sections: Vec<(usize, usize, std::ops::Range<u32>)> = if mesh.sections.is_empty() {
+        vec![(0, 0, 0..index_count)]
+    } else {
+        mesh.sections
+            .iter()
+            .enumerate()
+            .filter_map(|(si, sec)| {
+                let start = u32::try_from(sec.first_index).ok()?;
+                let tris = u32::try_from(sec.triangle_count).ok()?;
+                let end = start.checked_add(tris.checked_mul(3)?)?;
+                (end <= index_count && start < end).then_some((si, sec.material, start..end))
+            })
+            .collect()
+    };
+    if raw_sections.is_empty() {
+        return None;
+    }
+
+    let center_radius = compute_skeletal_local_center_radius(mesh);
+    let sm3_inputs: Vec<Sm3SkinnedSectionInput<'_>> = raw_sections
+        .iter()
+        .map(|&(si, mat_slot, _)| {
+            let mat_name = mesh.materials.get(mat_slot).map(String::as_str).unwrap_or("");
+            let is_synthetic_beacon = mat_name == CLAPTRAP_ANTENNA_BEACON_MAT;
+            let sm3_data = if is_synthetic_beacon {
+                None
+            } else {
+                bundle.slot_sm3.get(mat_slot).and_then(Option::as_ref)
+            };
+            Sm3SkinnedSectionInput {
+                section_index: si,
+                sm3_data,
+                pass: Sm3PassKind::Opaque,
+                // Match `SkinnedMesh` (`cull_mode: None`) so thin character cloth hems, straps,
+                // collars, and mirrored skeletal UV chunks never back-face cull away (`UNVERIFIED`).
+                two_sided: true,
+                unlit: false,
+                fallback_diffuse_path: None,
+                object_center_radius: center_radius,
+            }
+        })
+        .collect();
+
+    let runtime = build_runtime(&sm3_inputs)?;
+    let mut sections = Vec::with_capacity(raw_sections.len());
+    let mut unbound_mesh_sections: Vec<SkinSection> = Vec::new();
+    let mut any_section_bound = false;
+    for &(si, mat_slot, ref range) in &raw_sections {
+        let is_sm3_bound = runtime.has_section(si);
+        any_section_bound |= is_sm3_bound;
+        sections.push(StorySm3SectionDraw {
+            section_index: si,
+            index_range: range.clone(),
+            is_sm3_bound,
+        });
+        if !is_sm3_bound {
+            let tri_count = (range.end.saturating_sub(range.start) / 3) as usize;
+            if tri_count > 0 {
+                unbound_mesh_sections.push(SkinSection::new(
+                    mat_slot,
+                    range.start as usize,
+                    tri_count,
+                ));
+            }
+        }
+    }
+    if !any_section_bound {
+        return None;
+    }
+
+    let has_unbound_sections = !unbound_mesh_sections.is_empty();
+    let unbound_fallback_mesh = has_unbound_sections.then(|| {
+        let mut partial = mesh.clone();
+        partial.sections = unbound_mesh_sections;
+        partial
+    });
+
+    let tangents = bind_tangents(mesh, &template.normals);
+    let mut src_bytes = Vec::with_capacity(mesh.vertices.len() * 64);
+    let mut bones_bytes = Vec::with_capacity(mesh.vertices.len() * 16);
+    let mut uv_bytes = Vec::with_capacity(mesh.vertices.len() * 16);
+    for ((v, n), t) in mesh.vertices.iter().zip(&template.normals).zip(&tangents) {
+        let mut w = [0.0f32; 4];
+        let mut b = [0u32; 4];
+        for (k, inf) in v.influences.iter().enumerate() {
+            w[k] = inf.weight;
+            b[k] = inf.bone as u32;
+        }
+        let pos4 = [v.position[0], v.position[1], v.position[2], 1.0];
+        let nrm4 = [n[0], n[1], n[2], 0.0];
+        for f in [
+            pos4[0], pos4[1], pos4[2], pos4[3],
+            nrm4[0], nrm4[1], nrm4[2], nrm4[3],
+            t[0], t[1], t[2], t[3],
+            w[0], w[1], w[2], w[3],
+        ] {
+            src_bytes.extend_from_slice(&f.to_le_bytes());
+        }
+        for bi in b {
+            bones_bytes.extend_from_slice(&bi.to_le_bytes());
+        }
+        for f in [v.uv[0], v.uv[1], v.uv1[0], v.uv1[1]] {
+            uv_bytes.extend_from_slice(&f.to_le_bytes());
+        }
+    }
+    let mut index_bytes = Vec::with_capacity(mesh.indices.len() * 4);
+    for &idx in &mesh.indices {
+        index_bytes.extend_from_slice(&idx.to_le_bytes());
+    }
+
+    let src_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("story sm3 src vb"),
+        contents: &src_bytes,
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let bones_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("story sm3 bones vb"),
+        contents: &bones_bytes,
+        usage: wgpu::BufferUsages::STORAGE,
+    });
+    let uv_vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("story sm3 uv vb"),
+        contents: &uv_bytes,
+        usage: wgpu::BufferUsages::VERTEX,
+    });
+    let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("story sm3 ib"),
+        contents: &index_bytes,
+        usage: wgpu::BufferUsages::INDEX,
+    });
+
+    Some(StoryActorSm3TemplateGpu {
+        runtime,
+        src_vb,
+        bones_vb,
+        uv_vb,
+        index_buf,
+        vertex_count,
+        bone_count,
+        sections,
+        any_section_bound,
+        has_unbound_sections,
+        unbound_fallback_mesh,
+    })
+}
+
 /// Pooled GPU-skinned world character renderer for opening-campaign story NPCs, enemies, and bosses.
 ///
 /// Starts completely empty and lazy: zero disk I/O and zero GPU pipeline compilation occur until
@@ -5286,6 +6420,36 @@ pub struct StoryActorLayer {
     prop_pools: DetMap<(StoryActorArchetype, StoryHeldPropKind), Vec<SkinnedMesh>>,
     active_draws: Vec<(StoryActorArchetype, usize, bool)>,
     active_prop_draws: Vec<(StoryActorArchetype, StoryHeldPropKind, usize)>,
+    /// Master toggle enabling compiled BL2 `FGPUSkinVertexFactory` [`Sm3SkinnedRuntime`] draws
+    /// (with clean automatic per-section / per-instance fallback to [`SkinnedMesh`]; **UNVERIFIED**).
+    sm3_enabled: bool,
+    /// Shared lazy GPU compute-skinning + directional shadow-caster pipelines for SM3 story actors.
+    sm3_skin_compute: Option<StorySm3SkinCompute>,
+    /// Cooked per-archetype SM3 material metadata + decoded texture caches awaiting or backing
+    /// [`Sm3SkinnedRuntime`] builds.
+    sm3_material_bundles: DetMap<StoryActorArchetype, StoryActorSm3MaterialBundle>,
+    /// Built per-archetype [`Sm3SkinnedRuntime`] + shared immutable bind-pose buffers.
+    sm3_templates: DetMap<StoryActorArchetype, StoryActorSm3TemplateGpu>,
+    /// Archetypes whose SM3 build was already attempted for the current bundle/mesh/format.
+    sm3_build_attempted: BTreeSet<StoryActorArchetype>,
+    /// Pooled per-instance dynamic skinning buffers (`palette`, `out_vb`, `params`) for SM3 draws.
+    sm3_pools: DetMap<StoryActorArchetype, Vec<StorySm3InstanceSlot>>,
+    /// Pooled per-instance fallback [`SkinnedMesh`] slots covering ONLY unbound sections on
+    /// partially-SM3-bound archetypes (zero double-draws, zero missing sections).
+    sm3_partial_fallback_pools: DetMap<StoryActorArchetype, Vec<SkinnedMesh>>,
+    /// Shared uploaded SM3 RGBA texture views keyed by `(lowercase_path, srgb)` across archetypes.
+    sm3_uploaded_texture_views: DetMap<(String, bool), wgpu::TextureView>,
+    /// Last `SceneRenderer::scene_copy_target_size()` bound into [`Sm3SkinnedRuntime`] targets.
+    sm3_last_viewport_size: Option<(u32, u32)>,
+    /// Scene target format for which `sm3_templates` were built.
+    sm3_target_format: Option<wgpu::TextureFormat>,
+    /// Active SM3-drawn instances for the current frame: `(archetype, sm3_slot, optional_partial_fallback_slot)`.
+    active_sm3_draws: Vec<(StoryActorArchetype, usize, Option<usize>)>,
+    /// Dynamic Kismet/Matinee `bHidden` actor visibility overrides keyed by lowercase ID/path
+    /// (`false` = hidden, `true` = visible; **UNVERIFIED**).
+    actor_visibility_overrides: DetMap<String, bool>,
+    /// Dynamic `bHidden` visibility overrides for held props (e.g. Claptrap's shovel; `false` = hidden).
+    held_prop_visibility_overrides: DetMap<StoryHeldPropKind, bool>,
     active_glow_flares: Vec<crate::vfx::GlowFlareVisual>,
     active_ground_shadows: Vec<crate::vfx::GroundShadowVisual>,
     active_eye_spotlight_cones: Vec<EyeSpotlightConeVisual>,
@@ -5336,6 +6500,19 @@ impl StoryActorLayer {
             prop_pools: DetMap::new(),
             active_draws: Vec::new(),
             active_prop_draws: Vec::new(),
+            sm3_enabled: true,
+            sm3_skin_compute: None,
+            sm3_material_bundles: DetMap::new(),
+            sm3_templates: DetMap::new(),
+            sm3_build_attempted: BTreeSet::new(),
+            sm3_pools: DetMap::new(),
+            sm3_partial_fallback_pools: DetMap::new(),
+            sm3_uploaded_texture_views: DetMap::new(),
+            sm3_last_viewport_size: None,
+            sm3_target_format: None,
+            active_sm3_draws: Vec::new(),
+            actor_visibility_overrides: DetMap::new(),
+            held_prop_visibility_overrides: DetMap::new(),
             active_glow_flares: Vec::new(),
             active_ground_shadows: Vec::new(),
             active_eye_spotlight_cones: Vec::new(),
@@ -5349,6 +6526,306 @@ impl StoryActorLayer {
             frame_counter: 0,
             claptrap_blinded: false,
             claptrap_pool_rebuild_count: 0,
+        }
+    }
+
+    /// Enables or disables compiled BL2 `FGPUSkinVertexFactory` [`Sm3SkinnedRuntime`] rendering
+    /// (falling back cleanly to [`SkinnedMesh`] when `false`; default `true`; **UNVERIFIED**).
+    pub fn set_sm3_enabled(&mut self, enabled: bool) {
+        self.sm3_enabled = enabled;
+    }
+
+    /// Returns whether compiled [`Sm3SkinnedRuntime`] rendering is enabled on this layer.
+    pub fn is_sm3_enabled(&self) -> bool {
+        self.sm3_enabled
+    }
+
+    /// Ingests CPU-extracted per-archetype SM3 material bundles (`Sm3MaterialData` + decoded RGBA8
+    /// textures), scheduling lazy [`Sm3SkinnedRuntime`] compilation on the next renderer-backed
+    /// prepare pass (zero blocking during ingest; **UNVERIFIED**).
+    pub fn ingest_sm3_materials(
+        &mut self,
+        bundles: DetMap<StoryActorArchetype, StoryActorSm3MaterialBundle>,
+    ) {
+        for (archetype, bundle) in bundles {
+            self.sm3_material_bundles.insert(archetype, bundle);
+            self.sm3_templates.remove(&archetype);
+            self.sm3_build_attempted.remove(&archetype);
+            self.sm3_pools.remove(&archetype);
+            self.sm3_partial_fallback_pools.remove(&archetype);
+        }
+    }
+
+    /// Number of archetypes currently holding ingested SM3 material bundles.
+    pub fn sm3_material_bundle_count(&self) -> usize {
+        self.sm3_material_bundles.len()
+    }
+
+    /// Returns `true` when `archetype` has at least one section bound in [`Sm3SkinnedRuntime`].
+    pub fn has_sm3_archetype(&self, archetype: StoryActorArchetype) -> bool {
+        self.sm3_templates
+            .get(&archetype)
+            .is_some_and(|t| t.any_section_bound)
+    }
+
+    /// Returns combined SM3 skinned binding and active draw statistics across all loaded archetypes.
+    pub fn sm3_stats(&self) -> StoryActorSm3Stats {
+        let mut stats = StoryActorSm3Stats {
+            active_sm3_instances: self.active_sm3_draws.len(),
+            active_fallback_instances: self.active_draws.len(),
+            ..Default::default()
+        };
+        for tpl in self.sm3_templates.values() {
+            if tpl.any_section_bound {
+                stats.sm3_archetypes += 1;
+            }
+            stats.bound_sections += tpl.runtime.stats.bound_sections;
+            stats.total_sections += tpl.runtime.stats.total_sections;
+            stats.gpu_skin_vf_sections += tpl.runtime.stats.gpu_skin_vf_sections;
+            stats.fallback_sections += tpl.runtime.stats.fallback_sections;
+        }
+        stats
+    }
+
+    /// Number of active instances drawn via [`Sm3SkinnedRuntime`] on the current frame.
+    pub fn active_sm3_draw_count(&self) -> usize {
+        self.active_sm3_draws.len()
+    }
+
+    /// Number of active instances drawn via fallback [`SkinnedMesh`] on the current frame.
+    pub fn active_fallback_draw_count(&self) -> usize {
+        self.active_draws.len()
+    }
+
+    /// Records a dynamic Kismet/Matinee visibility override (`visible == false` corresponds to
+    /// UE3 `Actor.bHidden = true`) for an actor ID/path or held prop (such as Claptrap's shovel).
+    pub fn set_actor_visibility_override(&mut self, actor_id_or_path: &str, visible: bool) {
+        let trimmed = actor_id_or_path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(prop_kind) = classify_held_prop_visibility_target(trimmed) {
+            self.held_prop_visibility_overrides.insert(prop_kind, visible);
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if !self.actor_visibility_overrides.contains_key(&lower)
+            && self.actor_visibility_overrides.len() >= MAX_STORY_VISIBILITY_OVERRIDES
+            && let Some(first_key) = self.actor_visibility_overrides.keys().next().cloned()
+        {
+            self.actor_visibility_overrides.remove(&first_key);
+        }
+        self.actor_visibility_overrides.insert(lower, visible);
+    }
+
+    /// Clears a previously recorded dynamic visibility override for `actor_id_or_path`.
+    pub fn clear_actor_visibility_override(&mut self, actor_id_or_path: &str) {
+        let lower = actor_id_or_path.trim().to_ascii_lowercase();
+        if !lower.is_empty() {
+            self.actor_visibility_overrides.remove(&lower);
+        }
+        if let Some(prop_kind) = classify_held_prop_visibility_target(actor_id_or_path) {
+            self.held_prop_visibility_overrides.remove(&prop_kind);
+        }
+    }
+
+    /// Resets all dynamic `bHidden` actor and held-prop visibility overrides.
+    pub fn reset_actor_visibility_overrides(&mut self) {
+        self.actor_visibility_overrides.clear();
+        self.held_prop_visibility_overrides.clear();
+    }
+
+    /// Returns `true` when `actor_id` is hidden by a dynamic `bHidden` visibility override.
+    pub fn is_actor_hidden_by_override(&self, actor_id: &str) -> bool {
+        if self.actor_visibility_overrides.is_empty() {
+            return false;
+        }
+        let lower = actor_id.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return false;
+        }
+        if let Some(&vis) = self.actor_visibility_overrides.get(&lower) {
+            return !vis;
+        }
+        for (path, &vis) in &self.actor_visibility_overrides {
+            if let Some(leaf) = path.rsplit('.').next()
+                && leaf == lower
+            {
+                return !vis;
+            }
+        }
+        false
+    }
+
+    /// Explicitly sets dynamic `bHidden` visibility for a held prop kind (e.g. Claptrap's shovel).
+    pub fn set_held_prop_visibility(&mut self, prop: StoryHeldPropKind, visible: bool) {
+        if prop != StoryHeldPropKind::None {
+            self.held_prop_visibility_overrides.insert(prop, visible);
+        }
+    }
+
+    /// Returns `true` when `prop` is hidden by a dynamic `bHidden` visibility override.
+    pub fn is_held_prop_hidden_by_override(&self, prop: StoryHeldPropKind) -> bool {
+        self.held_prop_visibility_overrides
+            .get(&prop)
+            .copied()
+            .is_some_and(|vis| !vis)
+    }
+
+    /// Explicitly compiles and binds [`Sm3SkinnedRuntime`] pipelines for all loaded archetypes that
+    /// have ingested [`StoryActorSm3MaterialBundle`]s using a caller-provided [`Sm3ShaderLibrary`]
+    /// (enables synthetic headless `wgpu` tests without requiring an installed `RefShaderCache`;
+    /// **UNVERIFIED**).
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_sm3_with_library(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        globals_layout: &wgpu::BindGroupLayout,
+        library: &Sm3ShaderLibrary,
+        scene_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+        front_face: wgpu::FrontFace,
+        fallbacks: &Sm3FallbackViews<'_>,
+    ) -> StoryActorSm3Stats {
+        if self.sm3_target_format != Some(scene_format) {
+            self.sm3_templates.clear();
+            self.sm3_build_attempted.clear();
+            self.sm3_pools.clear();
+            self.sm3_partial_fallback_pools.clear();
+            self.sm3_target_format = Some(scene_format);
+        }
+        let archetypes: Vec<StoryActorArchetype> = self
+            .templates
+            .keys()
+            .copied()
+            .filter(|a| {
+                self.sm3_material_bundles.contains_key(a) && !self.sm3_build_attempted.contains(a)
+            })
+            .collect();
+        for arch in archetypes {
+            self.sm3_build_attempted.insert(arch);
+            let (Some(template), Some(bundle)) = (
+                self.templates.get(&arch),
+                self.sm3_material_bundles.get(&arch),
+            ) else {
+                continue;
+            };
+            let tex_cache = &bundle.texture_cache;
+            let uploaded = &mut self.sm3_uploaded_texture_views;
+            let built = build_story_actor_sm3_template_gpu(device, template, bundle, |sections| {
+                Some(Sm3SkinnedRuntime::build(
+                    device,
+                    queue,
+                    globals_layout,
+                    library,
+                    scene_format,
+                    depth_format,
+                    front_face,
+                    sections,
+                    fallbacks,
+                    |path, srgb| {
+                        let key = (path.to_ascii_lowercase(), srgb);
+                        if let Some(v) = uploaded.get(&key) {
+                            return Some(v.clone());
+                        }
+                        let entry = tex_cache.get(&key.0).or_else(|| {
+                            let leaf = key.0.rsplit('.').next().unwrap_or(&key.0);
+                            tex_cache.iter().find_map(|(k, v)| {
+                                k.rsplit('.').next().is_some_and(|kl| kl == leaf).then_some(v)
+                            })
+                        })?;
+                        let view = upload_story_sm3_rgba_view(
+                            device, queue, path, entry.0, entry.1, &entry.2, srgb,
+                        )?;
+                        uploaded.insert(key, view.clone());
+                        Some(view)
+                    },
+                ))
+            });
+            if let Some(sm3_tpl) = built {
+                self.sm3_templates.insert(arch, sm3_tpl);
+                self.sm3_pools.remove(&arch);
+                self.sm3_partial_fallback_pools.remove(&arch);
+            }
+        }
+        if !self.sm3_templates.is_empty() && self.sm3_skin_compute.is_none() {
+            self.sm3_skin_compute = StorySm3SkinCompute::new(device);
+        }
+        self.sm3_stats()
+    }
+
+    fn ensure_sm3_templates_for_renderer(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        renderer: &crate::render::SceneRenderer,
+        scene_format: wgpu::TextureFormat,
+    ) {
+        if !self.sm3_enabled || renderer.sm3_shader_library().is_none() {
+            return;
+        }
+        if self.sm3_target_format != Some(scene_format) {
+            self.sm3_templates.clear();
+            self.sm3_build_attempted.clear();
+            self.sm3_pools.clear();
+            self.sm3_partial_fallback_pools.clear();
+            self.sm3_target_format = Some(scene_format);
+            self.sm3_last_viewport_size = None;
+        }
+        let archetypes: Vec<StoryActorArchetype> = self
+            .templates
+            .keys()
+            .copied()
+            .filter(|a| {
+                self.sm3_material_bundles.contains_key(a) && !self.sm3_build_attempted.contains(a)
+            })
+            .collect();
+        let mut built_any = false;
+        for arch in archetypes {
+            self.sm3_build_attempted.insert(arch);
+            let (Some(template), Some(bundle)) = (
+                self.templates.get(&arch),
+                self.sm3_material_bundles.get(&arch),
+            ) else {
+                continue;
+            };
+            let tex_cache = &bundle.texture_cache;
+            let uploaded = &mut self.sm3_uploaded_texture_views;
+            let built = build_story_actor_sm3_template_gpu(device, template, bundle, |sections| {
+                renderer.build_sm3_skinned_runtime(device, queue, sections, |path, srgb| {
+                    let key = (path.to_ascii_lowercase(), srgb);
+                    if let Some(v) = uploaded.get(&key) {
+                        return Some(v.clone());
+                    }
+                    let entry = tex_cache.get(&key.0).or_else(|| {
+                        let leaf = key.0.rsplit('.').next().unwrap_or(&key.0);
+                        tex_cache.iter().find_map(|(k, v)| {
+                            k.rsplit('.').next().is_some_and(|kl| kl == leaf).then_some(v)
+                        })
+                    })?;
+                    let view = upload_story_sm3_rgba_view(
+                        device, queue, path, entry.0, entry.1, &entry.2, srgb,
+                    )?;
+                    uploaded.insert(key, view.clone());
+                    Some(view)
+                })
+            });
+            if let Some(sm3_tpl) = built {
+                self.sm3_templates.insert(arch, sm3_tpl);
+                self.sm3_pools.remove(&arch);
+                self.sm3_partial_fallback_pools.remove(&arch);
+                built_any = true;
+            }
+        }
+        if !self.sm3_templates.is_empty() && self.sm3_skin_compute.is_none() {
+            self.sm3_skin_compute = StorySm3SkinCompute::new(device);
+        }
+        let cur_vp_size = renderer.scene_copy_target_size();
+        if (built_any || cur_vp_size != self.sm3_last_viewport_size) && !self.sm3_templates.is_empty() {
+            for tpl in self.sm3_templates.values_mut() {
+                let _ = renderer.rebind_sm3_skinned_targets(device, &mut tpl.runtime);
+            }
+            self.sm3_last_viewport_size = cur_vp_size;
         }
     }
 
@@ -5522,6 +6999,7 @@ impl StoryActorLayer {
     /// templates and GPU pools across map/encounter resets.
     pub fn reset_runtime_states(&mut self) {
         self.active_draws.clear();
+        self.active_sm3_draws.clear();
         self.active_prop_draws.clear();
         self.active_glow_flares.clear();
         self.active_ground_shadows.clear();
@@ -5532,6 +7010,8 @@ impl StoryActorLayer {
         self.held_prop_overrides.clear();
         self.pose_overrides.clear();
         self.look_at_targets.clear();
+        self.actor_visibility_overrides.clear();
+        self.held_prop_visibility_overrides.clear();
         self.pending_anim_notify_audio_events.clear();
     }
 
@@ -5584,7 +7064,10 @@ impl StoryActorLayer {
             None,
             MAX_STORY_ACTOR_INSTANCES,
             MAX_SLOTS_PER_ARCHETYPE,
-            |arch| self.templates.contains_key(&arch),
+            |inst| {
+                self.templates.contains_key(&inst.archetype)
+                    && !self.is_actor_hidden_by_override(&inst.id)
+            },
         );
         let grounded_refs =
             self.collect_grounded_refs(instances, &selected_indices, &mut |_, _| None);
@@ -5691,6 +7174,10 @@ impl StoryActorLayer {
             template.clip_notifies = clip_notifies;
             self.templates.insert(archetype, template);
             self.pools.remove(&archetype);
+            self.sm3_templates.remove(&archetype);
+            self.sm3_build_attempted.remove(&archetype);
+            self.sm3_pools.remove(&archetype);
+            self.sm3_partial_fallback_pools.remove(&archetype);
             if archetype == StoryActorArchetype::Claptrap {
                 self.claptrap_blind_pools.clear();
             }
@@ -5723,7 +7210,10 @@ impl StoryActorLayer {
             None,
             MAX_STORY_ACTOR_INSTANCES,
             MAX_SLOTS_PER_ARCHETYPE,
-            |arch| self.templates.contains_key(&arch),
+            |inst| {
+                self.templates.contains_key(&inst.archetype)
+                    && !self.is_actor_hidden_by_override(&inst.id)
+            },
         );
         let grounded_refs =
             self.collect_grounded_refs(instances, &selected_indices, &mut |_, _| None);
@@ -5954,6 +7444,10 @@ impl StoryActorLayer {
                 self.templates.insert(archetype, template);
                 // Drop stale GPU slots if an archetype was reloaded.
                 self.pools.remove(&archetype);
+                self.sm3_templates.remove(&archetype);
+                self.sm3_build_attempted.remove(&archetype);
+                self.sm3_pools.remove(&archetype);
+                self.sm3_partial_fallback_pools.remove(&archetype);
                 if archetype == StoryActorArchetype::Claptrap {
                     self.claptrap_blind_pools.clear();
                 }
@@ -5974,6 +7468,94 @@ impl StoryActorLayer {
     /// [`Self::prepare_with_dt_and_ground_z`].
     ///
     /// Returns the number of drawable instances prepared for [`Self::draw`].
+    /// Renderer-aware variant of [`Self::prepare_with_shadow`] that lazily builds and binds
+    /// compiled BL2 `FGPUSkinVertexFactory` [`Sm3SkinnedRuntime`] shaders from `renderer`'s
+    /// `RefShaderCache` whenever SM3 materials are available, rebinds viewport targets
+    /// (`LightAttenuationTexture` / `SceneColorCopy` / `SceneDepthCopy`) on resize, updates
+    /// live SM3 lighting/shadow uniforms, and automatically falls back per-section or per-instance
+    /// to [`SkinnedMesh`] when shaders are absent, fail compilation, or active status coatings /
+    /// blinded-eye swaps require host shader uniforms (**UNVERIFIED**).
+    ///
+    /// Pair with [`Self::draw_with_sm3`] inside the scene opaque render pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_with_renderer(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        renderer: &crate::render::SceneRenderer,
+        size: (u32, u32),
+        vp: &Mat4,
+        camera_eye: [f32; 3],
+        lighting: &Lighting,
+        world_elapsed_secs: f32,
+        shadow_binding: Option<(&wgpu::TextureView, &wgpu::Sampler, Mat4, [f32; 4])>,
+        instances: &[StoryActorDrawInstance],
+    ) -> usize {
+        self.poll_background_load();
+        let scene_format = renderer.scene_color_format();
+        self.ensure_sm3_templates_for_renderer(device, queue, renderer, scene_format);
+        let shadow_active = shadow_binding.is_some_and(|(_, _, _, p)| p[3].is_finite() && p[3] > 0.5);
+        let frame_uniforms = if self.sm3_enabled && !self.sm3_templates.is_empty() {
+            Some(build_story_sm3_frame_uniforms(
+                Some(renderer),
+                size,
+                vp,
+                camera_eye,
+                lighting,
+                world_elapsed_secs,
+                shadow_active,
+            ))
+        } else {
+            None
+        };
+        self.prepare_internal(
+            device,
+            queue,
+            encoder,
+            scene_format,
+            vp,
+            lighting,
+            shadow_binding,
+            frame_uniforms.as_ref(),
+            instances,
+            None,
+            |_, _| None,
+        )
+    }
+
+    /// Prepares story actors using already-bound [`Sm3SkinnedRuntime`]s (e.g. via
+    /// [`Self::bind_sm3_with_library`]) and explicit [`Sm3FrameUniforms`], with automatic
+    /// fallback to [`SkinnedMesh`] (**UNVERIFIED**).
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_with_sm3_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        scene_format: wgpu::TextureFormat,
+        vp: &Mat4,
+        lighting: &Lighting,
+        shadow_binding: Option<(&wgpu::TextureView, &wgpu::Sampler, Mat4, [f32; 4])>,
+        sm3_frame: Option<&Sm3FrameUniforms>,
+        instances: &[StoryActorDrawInstance],
+        explicit_dt_sec: Option<f32>,
+    ) -> usize {
+        self.prepare_internal(
+            device,
+            queue,
+            encoder,
+            scene_format,
+            vp,
+            lighting,
+            shadow_binding,
+            sm3_frame,
+            instances,
+            explicit_dt_sec,
+            |_, _| None,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
@@ -5992,6 +7574,7 @@ impl StoryActorLayer {
             scene_format,
             vp,
             lighting,
+            None,
             None,
             instances,
             None,
@@ -6024,6 +7607,7 @@ impl StoryActorLayer {
             vp,
             lighting,
             shadow_binding,
+            None,
             instances,
             None,
             |_, _| None,
@@ -6052,6 +7636,7 @@ impl StoryActorLayer {
             scene_format,
             vp,
             lighting,
+            None,
             None,
             instances,
             Some(dt_sec),
@@ -6087,6 +7672,7 @@ impl StoryActorLayer {
             vp,
             lighting,
             None,
+            None,
             instances,
             Some(dt_sec),
             ground_z_fn,
@@ -6120,6 +7706,7 @@ impl StoryActorLayer {
             vp,
             lighting,
             shadow_binding,
+            None,
             instances,
             Some(dt_sec),
             ground_z_fn,
@@ -6138,7 +7725,7 @@ impl StoryActorLayer {
         let mut refs = Vec::new();
         for &idx in selected_indices {
             let inst = &instances[idx];
-            if !inst.visible {
+            if !inst.visible || self.is_actor_hidden_by_override(&inst.id) {
                 continue;
             }
             let xy = [inst.feet_pos_uu[0], inst.feet_pos_uu[1]];
@@ -6187,7 +7774,10 @@ impl StoryActorLayer {
             None,
             MAX_STORY_ACTOR_INSTANCES,
             MAX_SLOTS_PER_ARCHETYPE,
-            |arch| self.templates.contains_key(&arch),
+            |inst| {
+                self.templates.contains_key(&inst.archetype)
+                    && !self.is_actor_hidden_by_override(&inst.id)
+            },
         );
         let grounded_refs = self.collect_grounded_refs(instances, &selected_indices, &mut ground_z_fn);
         let mut results = Vec::with_capacity(selected_indices.len());
@@ -6237,6 +7827,7 @@ impl StoryActorLayer {
         vp: &Mat4,
         lighting: &Lighting,
         shadow_binding: Option<(&wgpu::TextureView, &wgpu::Sampler, Mat4, [f32; 4])>,
+        sm3_frame: Option<&Sm3FrameUniforms>,
         instances: &[StoryActorDrawInstance],
         explicit_dt_sec: Option<f32>,
         mut ground_z_fn: F,
@@ -6245,6 +7836,7 @@ impl StoryActorLayer {
         F: FnMut(&StoryActorDrawInstance, [f32; 2]) -> Option<f32>,
     {
         self.active_draws.clear();
+        self.active_sm3_draws.clear();
         self.active_prop_draws.clear();
         self.active_glow_flares.clear();
         self.active_ground_shadows.clear();
@@ -6268,7 +7860,7 @@ impl StoryActorLayer {
         if !self.status_visuals.is_empty() {
             let visible_ids: BTreeSet<&str> = instances
                 .iter()
-                .filter(|inst| inst.visible)
+                .filter(|inst| inst.visible && !self.is_actor_hidden_by_override(&inst.id))
                 .map(|inst| inst.id.as_str())
                 .collect();
             self.status_visuals
@@ -6287,12 +7879,29 @@ impl StoryActorLayer {
             self.pools.clear();
             self.claptrap_blind_pools.clear();
             self.prop_pools.clear();
+            self.sm3_partial_fallback_pools.clear();
         }
         let Some(shared) = self.shared_pipelines.as_ref().map(Arc::clone) else {
             return 0;
         };
         if let Some((_, _, shadow_vp, _)) = shadow_binding {
             shared.set_shadow_caster_view_proj(queue, &shadow_vp);
+            if let Some(sm3_compute) = self.sm3_skin_compute.as_ref() {
+                sm3_compute.set_shadow_caster_view_proj(queue, &shadow_vp);
+            }
+        }
+
+        let sm3_ready = self.sm3_enabled
+            && sm3_frame.is_some()
+            && self.sm3_skin_compute.is_some()
+            && self.sm3_target_format == Some(scene_format)
+            && !self.sm3_templates.is_empty();
+        if sm3_ready && let Some(frame_u) = sm3_frame {
+            for tpl in self.sm3_templates.values_mut() {
+                if tpl.any_section_bound {
+                    tpl.runtime.update_uniforms(queue, frame_u);
+                }
+            }
         }
 
         let camera_eye_uu = camera_eye_from_vp(vp);
@@ -6301,28 +7910,35 @@ impl StoryActorLayer {
             camera_eye_uu,
             MAX_STORY_ACTOR_INSTANCES,
             MAX_SLOTS_PER_ARCHETYPE,
-            |arch| self.templates.contains_key(&arch),
+            |inst| {
+                self.templates.contains_key(&inst.archetype)
+                    && !self.is_actor_hidden_by_override(&inst.id)
+            },
         );
         let grounded_refs =
             self.collect_grounded_refs(instances, &selected_indices, &mut ground_z_fn);
 
-        let mut used_slots: DetMap<StoryActorArchetype, usize> = DetMap::new();
+        let mut used_fallback_slots: DetMap<StoryActorArchetype, usize> = DetMap::new();
+        let mut used_sm3_slots: DetMap<StoryActorArchetype, usize> = DetMap::new();
+        let mut used_partial_fb_slots: DetMap<StoryActorArchetype, usize> = DetMap::new();
         let mut used_prop_slots: DetMap<(StoryActorArchetype, StoryHeldPropKind), usize> =
             DetMap::new();
+        let mut pending_sm3_dispatches: Vec<(StoryActorArchetype, usize)> = Vec::new();
 
         for idx in selected_indices {
             let inst = &instances[idx];
-            if self.active_draws.len() >= MAX_STORY_ACTOR_INSTANCES {
+            if self.active_draws.len() + self.active_sm3_draws.len() >= MAX_STORY_ACTOR_INSTANCES {
                 break;
             }
-            if !inst.visible {
+            if !inst.visible || self.is_actor_hidden_by_override(&inst.id) {
                 continue;
             }
             let Some(template) = self.templates.get(&inst.archetype) else {
                 continue;
             };
-            let slot_idx = *used_slots.get(&inst.archetype).unwrap_or(&0);
-            if slot_idx >= MAX_SLOTS_PER_ARCHETYPE {
+            let fb_slot_idx = *used_fallback_slots.get(&inst.archetype).unwrap_or(&0);
+            let sm3_slot_idx = *used_sm3_slots.get(&inst.archetype).unwrap_or(&0);
+            if fb_slot_idx + sm3_slot_idx >= MAX_SLOTS_PER_ARCHETYPE {
                 continue;
             }
 
@@ -6353,89 +7969,206 @@ impl StoryActorLayer {
             let palette: &[Mat4] = &eval.palette;
 
             let claptrap_eye_hidden = self.is_claptrap_eye_hidden(inst, pose_override.as_ref());
-
-            // Pre-warm BOTH normal and eye-damaged Claptrap GPU pools on first upload so the
-            // `8.20 s` Eye-Rip `ToggleEyeOff` beat swaps pools in O(1) with ZERO GPU rebuild hitch!
-            // Always grow pools safely via `while` + `.get_mut(slot_idx)` (zero unchecked indexing),
-            // and never skip drawing normal Claptrap if pre-warming the blind pool fails.
             let use_blind_pool =
                 inst.archetype == StoryActorArchetype::Claptrap && claptrap_eye_hidden;
-            let slot: &mut SkinnedMesh = if inst.archetype == StoryActorArchetype::Claptrap {
-                let normal_pool = self.pools.entry(StoryActorArchetype::Claptrap).or_default();
-                while normal_pool.len() <= slot_idx {
-                    match template.build_skinned_slot_with_claptrap_eye(
-                        device,
-                        queue,
-                        Arc::clone(&shared),
-                        false,
-                    ) {
-                        Ok(slot) => normal_pool.push(slot),
-                        Err(_) => break,
-                    }
-                }
-                while self.claptrap_blind_pools.len() <= slot_idx {
-                    match template.build_skinned_slot_with_claptrap_eye(
-                        device,
-                        queue,
-                        Arc::clone(&shared),
-                        true,
-                    ) {
-                        Ok(slot) => self.claptrap_blind_pools.push(slot),
-                        Err(_) => break,
-                    }
-                }
-                let chosen = if use_blind_pool {
-                    self.claptrap_blind_pools.get_mut(slot_idx)
-                } else {
-                    normal_pool.get_mut(slot_idx)
-                };
-                let Some(slot) = chosen else {
-                    continue;
-                };
-                slot
-            } else {
-                let pool = self.pools.entry(inst.archetype).or_default();
-                while pool.len() <= slot_idx {
-                    match template.build_skinned_slot_with_claptrap_eye(
-                        device,
-                        queue,
-                        Arc::clone(&shared),
-                        false,
-                    ) {
-                        Ok(slot) => pool.push(slot),
-                        Err(_) => break,
-                    }
-                }
-                let Some(slot) = pool.get_mut(slot_idx) else {
-                    continue;
-                };
-                slot
-            };
-
-            if slot.skin(queue, encoder, palette, &world_mat).is_err() {
-                continue;
-            }
-            slot.set_foot_grounding(if inst.matinee_driven {
-                None
-            } else {
-                Some(inst.feet_pos_uu[2])
-            });
-            if let Some((shadow_view, shadow_sampler, shadow_vp, shadow_params)) = shadow_binding {
-                slot.set_directional_shadow_map(device, shadow_view, shadow_sampler);
-                slot.set_directional_shadow(shadow_vp, shadow_params);
-            } else {
-                slot.set_directional_shadow(Mat4::IDENTITY, [0.0; 4]);
-            }
-            let (status_tint, fresnel_rim) = self
+            let status_visual = self
                 .status_visuals
                 .get(&inst.id)
                 .copied()
-                .unwrap_or_else(StatusEffectVisual::neutral)
-                .to_gpu_uniforms();
-            slot.set_status_tint(status_tint);
-            slot.set_fresnel_rim(fresnel_rim);
+                .unwrap_or_else(StatusEffectVisual::neutral);
             let inst_lighting = apply_emissive_tint_to_lighting(lighting, inst.emissive_tint);
-            slot.set_story_actor_view(queue, vp, &inst_lighting);
+
+            // Use compiled BL2 `FGPUSkinVertexFactory` `Sm3SkinnedRuntime` whenever bound AND the
+            // instance does not require host status coatings, hit/Phaselock emissive tinting, or
+            // Claptrap's dimmed blind-eye swap (those route seamlessly per-instance to `SkinnedMesh`
+            // and return to `Sm3SkinnedRuntime` as soon as the effect clears; **UNVERIFIED**).
+            let wants_sm3 = sm3_ready
+                && !use_blind_pool
+                && status_visual.is_neutral()
+                && !has_active_emissive_tint(inst.emissive_tint)
+                && self
+                    .sm3_templates
+                    .get(&inst.archetype)
+                    .is_some_and(|t| t.any_section_bound);
+
+            let mut drew_via_sm3 = false;
+            if wants_sm3
+                && let (Some(sm3_compute), Some(sm3_tpl)) = (
+                    self.sm3_skin_compute.as_ref(),
+                    self.sm3_templates.get(&inst.archetype),
+                )
+            {
+                // If this archetype has partial SM3 coverage (e.g. Claptrap's synthetic antenna
+                // beacon or a secondary material absent from `RefShaderCache`), prepare a partial
+                // fallback `SkinnedMesh` covering ONLY the unbound sections (zero double-draws!).
+                let mut partial_fb_idx: Option<usize> = None;
+                let mut partial_ok = true;
+                if sm3_tpl.has_unbound_sections {
+                    let p_idx = *used_partial_fb_slots.get(&inst.archetype).unwrap_or(&0);
+                    if p_idx < MAX_SLOTS_PER_ARCHETYPE
+                        && let Some(unbound_mesh) = sm3_tpl.unbound_fallback_mesh.as_ref()
+                    {
+                        let p_pool = self
+                            .sm3_partial_fallback_pools
+                            .entry(inst.archetype)
+                            .or_default();
+                        while p_pool.len() <= p_idx {
+                            let specs = template.material_specs_with_claptrap_eye_hidden(false);
+                            match SkinnedMesh::new_with_shared_pipelines_and_mip_cap(
+                                device,
+                                queue,
+                                Arc::clone(&shared),
+                                unbound_mesh,
+                                Some(&template.normals),
+                                &specs,
+                                Some(STORY_ACTOR_MIP_CAP),
+                            ) {
+                                Ok(slot) => p_pool.push(slot),
+                                Err(_) => break,
+                            }
+                        }
+                        if let Some(p_slot) = p_pool.get_mut(p_idx)
+                            && p_slot.skin(queue, encoder, palette, &world_mat).is_ok()
+                        {
+                            p_slot.set_foot_grounding(if inst.matinee_driven {
+                                None
+                            } else {
+                                Some(inst.feet_pos_uu[2])
+                            });
+                            if let Some((shadow_view, shadow_sampler, shadow_vp, shadow_params)) =
+                                shadow_binding
+                            {
+                                p_slot.set_directional_shadow_map(
+                                    device,
+                                    shadow_view,
+                                    shadow_sampler,
+                                );
+                                p_slot.set_directional_shadow(shadow_vp, shadow_params);
+                            } else {
+                                p_slot.set_directional_shadow(Mat4::IDENTITY, [0.0; 4]);
+                            }
+                            p_slot.set_status_tint([0.0; 4]);
+                            p_slot.set_fresnel_rim([0.0; 4]);
+                            p_slot.set_story_actor_view(queue, vp, &inst_lighting);
+                            partial_fb_idx = Some(p_idx);
+                        } else {
+                            partial_ok = false;
+                        }
+                    } else {
+                        partial_ok = false;
+                    }
+                }
+
+                if partial_ok {
+                    let sm3_pool = self.sm3_pools.entry(inst.archetype).or_default();
+                    while sm3_pool.len() <= sm3_slot_idx {
+                        match StorySm3InstanceSlot::new(device, sm3_compute, sm3_tpl) {
+                            Some(slot) => sm3_pool.push(slot),
+                            None => break,
+                        }
+                    }
+                    if let Some(slot) = sm3_pool.get(sm3_slot_idx)
+                        && slot.upload_inputs(
+                            queue,
+                            sm3_tpl.bone_count,
+                            sm3_tpl.vertex_count,
+                            palette,
+                            &world_mat,
+                        )
+                    {
+                        if let Some(p_idx) = partial_fb_idx {
+                            *used_partial_fb_slots.entry(inst.archetype).or_insert(0) = p_idx + 1;
+                        }
+                        *used_sm3_slots.entry(inst.archetype).or_insert(0) = sm3_slot_idx + 1;
+                        pending_sm3_dispatches.push((inst.archetype, sm3_slot_idx));
+                        self.active_sm3_draws
+                            .push((inst.archetype, sm3_slot_idx, partial_fb_idx));
+                        drew_via_sm3 = true;
+                    }
+                }
+            }
+
+            if !drew_via_sm3 {
+                // Pre-warm BOTH normal and eye-damaged Claptrap GPU pools on first upload so the
+                // `8.20 s` Eye-Rip `ToggleEyeOff` beat swaps pools in O(1) with ZERO GPU rebuild hitch!
+                // Always grow pools safely via `while` + `.get_mut(fb_slot_idx)` (zero unchecked indexing),
+                // and never skip drawing normal Claptrap if pre-warming the blind pool fails.
+                let slot: &mut SkinnedMesh = if inst.archetype == StoryActorArchetype::Claptrap {
+                    let normal_pool = self.pools.entry(StoryActorArchetype::Claptrap).or_default();
+                    while normal_pool.len() <= fb_slot_idx {
+                        match template.build_skinned_slot_with_claptrap_eye(
+                            device,
+                            queue,
+                            Arc::clone(&shared),
+                            false,
+                        ) {
+                            Ok(slot) => normal_pool.push(slot),
+                            Err(_) => break,
+                        }
+                    }
+                    while self.claptrap_blind_pools.len() <= fb_slot_idx {
+                        match template.build_skinned_slot_with_claptrap_eye(
+                            device,
+                            queue,
+                            Arc::clone(&shared),
+                            true,
+                        ) {
+                            Ok(slot) => self.claptrap_blind_pools.push(slot),
+                            Err(_) => break,
+                        }
+                    }
+                    let chosen = if use_blind_pool {
+                        self.claptrap_blind_pools.get_mut(fb_slot_idx)
+                    } else {
+                        normal_pool.get_mut(fb_slot_idx)
+                    };
+                    let Some(slot) = chosen else {
+                        continue;
+                    };
+                    slot
+                } else {
+                    let pool = self.pools.entry(inst.archetype).or_default();
+                    while pool.len() <= fb_slot_idx {
+                        match template.build_skinned_slot_with_claptrap_eye(
+                            device,
+                            queue,
+                            Arc::clone(&shared),
+                            false,
+                        ) {
+                            Ok(slot) => pool.push(slot),
+                            Err(_) => break,
+                        }
+                    }
+                    let Some(slot) = pool.get_mut(fb_slot_idx) else {
+                        continue;
+                    };
+                    slot
+                };
+
+                if slot.skin(queue, encoder, palette, &world_mat).is_err() {
+                    continue;
+                }
+                slot.set_foot_grounding(if inst.matinee_driven {
+                    None
+                } else {
+                    Some(inst.feet_pos_uu[2])
+                });
+                if let Some((shadow_view, shadow_sampler, shadow_vp, shadow_params)) = shadow_binding
+                {
+                    slot.set_directional_shadow_map(device, shadow_view, shadow_sampler);
+                    slot.set_directional_shadow(shadow_vp, shadow_params);
+                } else {
+                    slot.set_directional_shadow(Mat4::IDENTITY, [0.0; 4]);
+                }
+                let (status_tint, fresnel_rim) = status_visual.to_gpu_uniforms();
+                slot.set_status_tint(status_tint);
+                slot.set_fresnel_rim(fresnel_rim);
+                slot.set_story_actor_view(queue, vp, &inst_lighting);
+
+                *used_fallback_slots.entry(inst.archetype).or_insert(0) = fb_slot_idx + 1;
+                self.active_draws
+                    .push((inst.archetype, fb_slot_idx, use_blind_pool));
+            }
 
             // Collect per-frame un-inked additive optical flares (Claptrap antenna beacon halo +
             // eye bloom) and directional ground contact shadow ellipses for `VfxRenderer`
@@ -6481,11 +8214,12 @@ impl StoryActorLayer {
             }
 
             // Prepare any active bone-attached rigid 3D hand/socket prop (`Shovel`, `EchoDevice`,
-            // `ClaptrapEye`) directly on the evaluated parent bone so `StoryActorLayer::draw`
-            // renders it automatically with zero extra wiring in `play/drawer.rs`.
+            // `ClaptrapEye`) directly on the evaluated parent bone so `StoryActorLayer::draw` /
+            // `draw_with_sm3` renders it automatically while honoring dynamic `bHidden` overrides.
             let any_claptrap_blind = self.claptrap_blinded
                 || instances.iter().any(|i| {
                     i.visible
+                        && !self.is_actor_hidden_by_override(&i.id)
                         && i.archetype == StoryActorArchetype::Claptrap
                         && (matches!(i.anim_role, StoryAnimRole::BlindIdle | StoryAnimRole::BlindMove)
                             || (i.anim_role == StoryAnimRole::EyeRipVictim
@@ -6496,6 +8230,7 @@ impl StoryActorLayer {
                 .or_else(|| self.held_prop_overrides.get(&inst.id).copied())
                 .unwrap_or_else(|| infer_story_actor_held_prop(inst, any_claptrap_blind));
             if desired_prop != StoryHeldPropKind::None
+                && !self.is_held_prop_hidden_by_override(desired_prop)
                 && let Some(prop_tpl) = template.held_prop(desired_prop)
                 && let Some(bone_model) = eval.bone_models.get(prop_tpl.bone_index)
                 && let Some(prop_world_mat) =
@@ -6543,17 +8278,34 @@ impl StoryActorLayer {
                     }
                 }
             }
+        }
 
-            *used_slots.entry(inst.archetype).or_insert(0) = slot_idx + 1;
-            self.active_draws
-                .push((inst.archetype, slot_idx, use_blind_pool));
+        // Batch all SM3 skinned actor compute dispatches inside a single GPU compute pass.
+        if !pending_sm3_dispatches.is_empty()
+            && let Some(sm3_compute) = self.sm3_skin_compute.as_ref()
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("story actors sm3 skin batch"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&sm3_compute.compute_pipeline);
+            for (arch, sm3_slot_idx) in pending_sm3_dispatches {
+                if let (Some(sm3_tpl), Some(slot)) = (
+                    self.sm3_templates.get(&arch),
+                    self.sm3_pools.get(&arch).and_then(|p| p.get(sm3_slot_idx)),
+                ) && sm3_tpl.vertex_count > 0
+                {
+                    cpass.set_bind_group(0, &slot.compute_group, &[]);
+                    cpass.dispatch_workgroups(sm3_tpl.vertex_count.div_ceil(WORKGROUP), 1, 1);
+                }
+            }
         }
 
         if let Some(dt) = explicit_dt_sec {
             self.tick_actor_status_visuals(dt);
         }
         self.prune_stale_actor_states();
-        self.active_draws.len()
+        self.active_draws.len() + self.active_sm3_draws.len()
     }
 
     /// Un-inked additive optical glow flares collected during the most recent [`Self::prepare`]
@@ -6575,7 +8327,7 @@ impl StoryActorLayer {
     }
 
     /// Draws every story actor (and its bone-attached 3D held props) prepared during the most
-    /// recent [`Self::prepare`] call into the scene render pass.
+    /// recent [`Self::prepare`] call into the scene render pass (fallback [`SkinnedMesh`] path).
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         for &(archetype, slot_idx, use_blind_pool) in &self.active_draws {
             let slot = if use_blind_pool && archetype == StoryActorArchetype::Claptrap {
@@ -6598,18 +8350,80 @@ impl StoryActorLayer {
         }
     }
 
+    /// Draws all prepared story actors using compiled BL2 `FGPUSkinVertexFactory`
+    /// [`Sm3SkinnedRuntime`] shaders for every bound section, partial fallback [`SkinnedMesh`] for
+    /// any unbound sections, full fallback [`SkinnedMesh`] for unbound / status-coated / blinded
+    /// instances, and all active bone-attached 3D held props (**UNVERIFIED**).
+    pub fn draw_with_sm3(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        globals_group: &wgpu::BindGroup,
+        sun_active: bool,
+    ) {
+        for &(archetype, sm3_slot_idx, partial_fb_idx) in &self.active_sm3_draws {
+            if let (Some(sm3_tpl), Some(slot)) = (
+                self.sm3_templates.get(&archetype),
+                self.sm3_pools.get(&archetype).and_then(|p| p.get(sm3_slot_idx)),
+            ) {
+                for sec in &sm3_tpl.sections {
+                    if sec.is_sm3_bound {
+                        let _ = sm3_tpl.runtime.draw_section(
+                            pass,
+                            sec.section_index,
+                            globals_group,
+                            slot.out_vb.slice(..),
+                            sm3_tpl.uv_vb.slice(..),
+                            sm3_tpl.index_buf.slice(..),
+                            sec.index_range.clone(),
+                            sun_active,
+                        );
+                    }
+                }
+                if let Some(fb_idx) = partial_fb_idx
+                    && let Some(fb_slot) = self
+                        .sm3_partial_fallback_pools
+                        .get(&archetype)
+                        .and_then(|p| p.get(fb_idx))
+                {
+                    fb_slot.draw_in(pass);
+                }
+            }
+        }
+        self.draw(pass);
+    }
+
     /// Updates the light-space view-projection matrix used by [`Self::draw_shadows`] for all
-    /// pooled story actors and held props sharing this layer's [`SkinnedSharedPipelines`].
+    /// pooled story actors and held props sharing this layer's [`SkinnedSharedPipelines`] and
+    /// SM3 skinned shadow-caster pipeline.
     pub fn set_shadow_caster_view_proj(&self, queue: &wgpu::Queue, light_view_proj: &Mat4) {
         if let Some(shared) = self.shared_pipelines.as_ref() {
             shared.set_shadow_caster_view_proj(queue, light_view_proj);
         }
+        if let Some(sm3_compute) = self.sm3_skin_compute.as_ref() {
+            sm3_compute.set_shadow_caster_view_proj(queue, light_view_proj);
+        }
     }
 
-    /// Draws every visible, prepared story actor (and its bone-attached 3D held props) into a
-    /// caller-owned `Depth32Float` directional sun shadow render pass using the already-skinned
-    /// `dst` vertex buffers (**UNVERIFIED** real-time skinned shadow casting).
+    /// Draws every visible, prepared story actor (both [`Sm3SkinnedRuntime`] and fallback
+    /// [`SkinnedMesh`], plus bone-attached 3D held props) into a caller-owned `Depth32Float`
+    /// directional sun shadow render pass using the already-skinned `dst` vertex buffers
+    /// (**UNVERIFIED** real-time skinned shadow casting).
     pub fn draw_shadows(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if let Some(sm3_compute) = self.sm3_skin_compute.as_ref() {
+            for &(archetype, sm3_slot_idx, _) in &self.active_sm3_draws {
+                if let (Some(sm3_tpl), Some(slot)) = (
+                    self.sm3_templates.get(&archetype),
+                    self.sm3_pools.get(&archetype).and_then(|p| p.get(sm3_slot_idx)),
+                ) {
+                    sm3_compute.draw_shadow(
+                        pass,
+                        &slot.out_vb,
+                        &sm3_tpl.index_buf,
+                        &sm3_tpl.sections,
+                    );
+                }
+            }
+        }
         for &(archetype, slot_idx, use_blind_pool) in &self.active_draws {
             let slot = if use_blind_pool && archetype == StoryActorArchetype::Claptrap {
                 self.claptrap_blind_pools.get(slot_idx)
@@ -6643,7 +8457,10 @@ impl StoryActorLayer {
         light_view_proj: &Mat4,
         clear: bool,
     ) {
-        if self.active_draws.is_empty() && self.active_prop_draws.is_empty() {
+        if self.active_draws.is_empty()
+            && self.active_sm3_draws.is_empty()
+            && self.active_prop_draws.is_empty()
+        {
             return;
         }
         if !light_view_proj.is_finite() {
@@ -6672,7 +8489,7 @@ impl StoryActorLayer {
 
     /// Returns `true` when at least one story actor is prepared and ready to draw this frame.
     pub fn has_ready_draws(&self) -> bool {
-        !self.active_draws.is_empty()
+        !self.active_draws.is_empty() || !self.active_sm3_draws.is_empty()
     }
 
     /// Returns the number of loaded [`StoryActorArchetype`] templates ready for rendering.

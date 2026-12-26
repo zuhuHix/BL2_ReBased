@@ -589,6 +589,10 @@ pub struct LoadedWorldMapExtras {
     pub skeletal_props: Vec<DecodedWorldSkeletalProp>,
     pub sm3_bullymong_pile: Option<DecodedSm3BullymongPile>,
     pub sm3_texture_cache: ow_core::DetMap<String, (u32, u32, Vec<u8>)>,
+    pub story_actor_sm3_materials: ow_core::DetMap<
+        ow_assets::story_cast::StoryActorArchetype,
+        crate::story_actors::StoryActorSm3MaterialBundle,
+    >,
     pub ambient_sounds: Vec<ow_assets::scene::AmbientSoundPlacement>,
     pub claptrap_eye_mesh: Option<(Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u32>)>,
     pub dynamic_actors_scene: Option<ow_assets::scene::Scene>,
@@ -1404,6 +1408,7 @@ pub fn load_world_map_extras_cpu(
         skeletal_props: Vec::new(),
         sm3_bullymong_pile: None,
         sm3_texture_cache: ow_core::DetMap::new(),
+        story_actor_sm3_materials: ow_core::DetMap::new(),
         ambient_sounds: Vec::new(),
         claptrap_eye_mesh: None,
         dynamic_actors_scene: None,
@@ -1473,6 +1478,21 @@ pub fn load_world_map_extras_cpu(
     let raw_skels = scene.extract_skeletal_actors(&defs);
     let deduped = deduplicate_world_skeletal_placements(raw_skels, exclude_positions_uu, 24.0);
     let mut mat_lib = crate::material::MaterialLibrary::read(&mut defs, &mut space, &scene);
+
+    // Wave 35: extract cooked per-archetype SM3 material metadata and mip-capped textures for
+    // `StoryActorLayer`'s compiled `FGPUSkinVertexFactory` `Sm3SkinnedRuntime` (Claptrap, Knuckle
+    // Dragger, Hammerlock, Boom/Bewm, Captain Flynt, Sanctuary cast, etc.) off the render thread!
+    let map_story_archetypes = crate::story_actors::story_archetypes_for_map(map_name);
+    if !map_story_archetypes.is_empty() {
+        out.story_actor_sm3_materials =
+            crate::story_actors::extract_story_actor_sm3_materials_from_scene(
+                &mut defs,
+                &mut space,
+                &scene,
+                &mut mat_lib,
+                map_story_archetypes,
+            );
+    }
 
     let resolve_tex = |tex_path: &str,
                        cache: &mut ow_core::DetMap<String, (u32, u32, Vec<u8>)>,
