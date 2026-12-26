@@ -209,8 +209,8 @@ fn apply_full_screen_movie_ini(cfg: &mut FullScreenMovieConfig, text: &str, rese
         if trimmed.is_empty() || trimmed.starts_with(';') || trimmed.starts_with('#') || trimmed.starts_with("//") {
             continue;
         }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            let section = trimmed[1..trimmed.len() - 1].trim();
+        if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let section = inner.trim();
             in_section = section.eq_ignore_ascii_case("FullScreenMovie");
             continue;
         }
@@ -233,7 +233,10 @@ fn apply_full_screen_movie_ini(cfg: &mut FullScreenMovieConfig, text: &str, rese
         }
         let first_ch = key_trimmed.chars().next().unwrap_or('\0');
         let (op, key_name) = match first_ch {
-            '+' | '-' | '.' | '!' => (Some(first_ch), key_trimmed[1..].trim()),
+            '+' | '-' | '.' | '!' => (
+                Some(first_ch),
+                key_trimmed.strip_prefix(first_ch).unwrap_or("").trim(),
+            ),
             _ => (None, key_trimmed),
         };
         let key_lower = key_name.to_ascii_lowercase();

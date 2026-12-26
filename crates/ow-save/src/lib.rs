@@ -25,11 +25,13 @@ pub use model::{
     read_host_session_file_with_backup_fallback, write_host_session_file,
 };
 pub use profile::{
-    MAX_COSMETIC_ID_LEN, MAX_GOLDEN_KEYS, MAX_PROFILE_BYTES, MAX_UNLOCKED_COSMETICS,
-    PROFILE_BADASS_STAT_COUNT, PROFILE_MAGIC, PROFILE_VERSION, PlayerProfile, ProfileSyncReport,
-    SECRET_STASH_SLOTS, decode_profile, encode_profile, read_profile_file,
-    read_profile_file_with_backup_fallback, reconcile_profile_and_save, validate_profile_sync,
-    write_profile_file,
+    MAX_COSMETIC_ID_LEN, MAX_GOLDEN_KEYS, MAX_PROFILE_BYTES, MAX_PROFILE_OPTION_ENTRIES,
+    MAX_PROFILE_OPTION_KEY_LEN, MAX_PROFILE_OPTION_VAL_LEN, MAX_UNLOCKED_COSMETICS,
+    PROFILE_BADASS_STAT_COUNT, PROFILE_MAGIC, PROFILE_OPTIONS_SECTION_MAGIC,
+    PROFILE_OPTIONS_SECTION_VERSION, PROFILE_VERSION, PlayerProfile, ProfileMigrationReport,
+    ProfileSyncReport, SECRET_STASH_SLOTS, decode_profile, decode_profile_with_migration,
+    encode_profile, read_profile_file, read_profile_file_with_backup_fallback,
+    reconcile_profile_and_save, validate_profile_sync, write_profile_file,
 };
 
 #[cfg(test)]

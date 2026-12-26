@@ -2158,6 +2158,68 @@ impl HostUserOptions {
         }
     }
 
+    /// Returns the sibling `.bak` backup path for an options config file (e.g.
+    /// `options.cfg` -> `options.cfg.bak`; `UNVERIFIED` host stand-in).
+    pub fn backup_config_path(path: &std::path::Path) -> std::path::PathBuf {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".bak");
+        std::path::PathBuf::from(os)
+    }
+
+    /// Loads options from `path`, falling back to its sibling `.bak` backup if the primary file
+    /// is missing, empty, or invalid UTF-8. Returns `(options, recovered_from_backup)` cleanly
+    /// without mutating disk or panicking (`UNVERIFIED` host stand-in).
+    pub fn load_from_path_with_backup_fallback(path: impl AsRef<std::path::Path>) -> (Self, bool) {
+        let path = path.as_ref();
+        if let Ok(text) = std::fs::read_to_string(path)
+            && !text.trim().is_empty()
+        {
+            return (Self::parse_ini_str(&text), false);
+        }
+        let bak = Self::backup_config_path(path);
+        if let Ok(text) = std::fs::read_to_string(&bak)
+            && !text.trim().is_empty()
+        {
+            return (Self::parse_ini_str(&text), true);
+        }
+        (Self::default(), false)
+    }
+
+    /// Exports sanitized options into a bounded key/value map suitable for persistence inside
+    /// `ow_save::PlayerProfile::user_options` (`profile.owpf` `OWOP` section; `UNVERIFIED`).
+    pub fn to_profile_options_map(&self) -> std::collections::BTreeMap<String, String> {
+        let mut map = std::collections::BTreeMap::new();
+        for line in self.to_ini_string().lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let key = k.trim();
+                let val = v.trim();
+                if !key.is_empty() && !val.is_empty() {
+                    map.insert(key.to_owned(), val.to_owned());
+                }
+            }
+        }
+        map
+    }
+
+    /// Reconstructs sanitized [`HostUserOptions`] from a key/value map stored in
+    /// `ow_save::PlayerProfile::user_options` (`profile.owpf` `OWOP` section; `UNVERIFIED`).
+    pub fn from_profile_options_map(
+        map: &std::collections::BTreeMap<String, String>,
+    ) -> Self {
+        let mut text = String::new();
+        for (k, v) in map {
+            text.push_str(k);
+            text.push('=');
+            text.push_str(v);
+            text.push('\n');
+        }
+        Self::parse_ini_str(&text)
+    }
+
     /// Strict I/O variant of [`Self::load_from_path`] that surfaces filesystem read errors to
     /// callers while still sanitizing parsed values cleanly.
     pub fn try_load_from_path(path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
@@ -2171,11 +2233,12 @@ impl HostUserOptions {
         Self::load_from_path(Self::default_config_path())
     }
 
-    /// Persists sanitized options to `path` as plain `key=value` INI lines, creating missing
-    /// parent directories and writing atomically via a unique sibling temp file + rename.
+    /// Persists sanitized options to `path` as plain `key=value` lines, creating missing parent
+    /// directories, rotating a clean sibling `.bak` copy when the existing primary is valid non-empty
+    /// UTF-8, and writing atomically via a unique sibling temp file + `sync_all()` + `rename()`.
     ///
     /// Never panics if the target path is unwritable or read-only; returns `Err(io::Error)` and
-    /// cleans up any temporary file on failure.
+    /// cleans up any temporary file on failure without corrupting the existing primary or `.bak`.
     pub fn save_to_path(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
         use std::io::Write as _;
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -2190,34 +2253,55 @@ impl HostUserOptions {
         }
 
         let body = self.to_ini_string();
-        let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("options.cfg");
-        let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
-        let tmp_path = match path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
-            _ => std::path::PathBuf::from(tmp_name),
+        let make_tmp = |target: &std::path::Path| -> std::path::PathBuf {
+            let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let file_name = target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("options.cfg");
+            let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
+            match target.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+                _ => std::path::PathBuf::from(tmp_name),
+            }
         };
 
-        {
-            let mut tmp_file = std::fs::File::create(&tmp_path)?;
-            if let Err(write_err) = tmp_file.write_all(body.as_bytes()) {
-                drop(tmp_file);
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(write_err);
+        let tmp_path = make_tmp(path);
+        let write_tmp = |dst: &std::path::Path, bytes: &[u8]| -> std::io::Result<()> {
+            let mut f = std::fs::File::create(dst)?;
+            if let Err(err) = f.write_all(bytes) {
+                drop(f);
+                let _ = std::fs::remove_file(dst);
+                return Err(err);
             }
-            let _ = tmp_file.sync_all();
+            if let Err(err) = f.sync_all() {
+                drop(f);
+                let _ = std::fs::remove_file(dst);
+                return Err(err);
+            }
+            Ok(())
+        };
+
+        write_tmp(&tmp_path, body.as_bytes())?;
+
+        // Rotate valid non-empty existing primary -> sibling `.bak` before replacing primary;
+        // never overwrite a clean `.bak` with truncated or invalid-UTF-8 garbage.
+        if let Ok(existing) = std::fs::read_to_string(path)
+            && !existing.trim().is_empty()
+        {
+            let bak_path = Self::backup_config_path(path);
+            let bak_tmp = make_tmp(&bak_path);
+            if write_tmp(&bak_tmp, existing.as_bytes()).is_ok()
+                && std::fs::rename(&bak_tmp, &bak_path).is_err()
+            {
+                let _ = std::fs::remove_file(&bak_tmp);
+            }
         }
 
         if let Err(rename_err) = std::fs::rename(&tmp_path, path) {
-            // Fallback direct overwrite if Windows target replacement hits transient rename lock;
-            // always clean up sibling temp file afterwards.
-            let fallback = std::fs::write(path, body.as_bytes());
             let _ = std::fs::remove_file(&tmp_path);
-            return fallback.map_err(|_| rename_err);
+            return Err(rename_err);
         }
         Ok(())
     }
@@ -4264,8 +4348,8 @@ pub fn load_front_end_labels_from_cooked(cooked_dir: &Path) -> BTreeMap<FrontEnd
         if trimmed.is_empty() || trimmed.starts_with(';') {
             continue;
         }
-        if trimmed.starts_with('[') && trimmed.ends_with(']') {
-            section = trimmed[1..trimmed.len() - 1].trim().to_ascii_lowercase();
+        if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = inner.trim().to_ascii_lowercase();
             continue;
         }
         let Some((k, v)) = trimmed.split_once('=') else {
@@ -12655,15 +12739,20 @@ mod tests {
             .save_to_path(&nested_ini)
             .expect("atomic overwrite must succeed");
         assert_eq!(HostUserOptions::load_from_path(&nested_ini), updated);
-        let siblings: Vec<String> = std::fs::read_dir(nested_ini.parent().unwrap())
+        let mut siblings: Vec<String> = std::fs::read_dir(nested_ini.parent().unwrap())
             .unwrap()
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
+        siblings.sort();
         assert_eq!(
             siblings,
-            vec!["options.cfg".to_string()],
-            "atomic save must leave zero stray temp files: {siblings:?}"
+            vec!["options.cfg".to_string(), "options.cfg.bak".to_string()],
+            "atomic save must leave zero stray temp files and rotate clean .bak: {siblings:?}"
+        );
+        assert_eq!(
+            HostUserOptions::load_from_path(HostUserOptions::backup_config_path(&nested_ini)),
+            custom
         );
 
         // 3. Malformed, NaN, ±Inf, and out-of-range values are strictly sanitized.
