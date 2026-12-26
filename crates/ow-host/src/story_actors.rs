@@ -110,33 +110,36 @@ pub const CLAPTRAP_ANTENNA_EMISSIVE: [f32; 3] = [0.22, 6.20, 1.15];
 pub const CLAPTRAP_ANTENNA_BEACON_EMISSIVE: [f32; 3] = CLAPTRAP_ANTENNA_EMISSIVE;
 
 /// Octahedron radius (uu) for Claptrap's synthesized antenna-tip beacon core so it sits cleanly
-/// inside the un-inked additive emerald-green optical flare without casting a blocky black diamond
-/// outline at spawn framing distance (`~200-350 uu`; **UNVERIFIED** host presentation).
-pub const CLAPTRAP_ANTENNA_BEACON_RADIUS_UU: f32 = 1.8;
+/// inside the pinpoint un-inked additive emerald-cyan optical flare without casting a blocky black
+/// diamond outline at spawn framing distance (`~200-350 uu`; **UNVERIFIED** host presentation).
+pub const CLAPTRAP_ANTENNA_BEACON_RADIUS_UU: f32 = 1.1;
 
 /// Camera-facing additive HDR billboard flare radius (uu) for Claptrap's antenna tip beacon
-/// (**UNVERIFIED** host calibration approximating `Part_CheckpointLightGreen` in
-/// `ref_claptrap_shovel.png` and `ref_southernshelf_blind_claptrap.png`).
-pub const CLAPTRAP_ANTENNA_FLARE_RADIUS_UU: f32 = 14.5;
+/// (compact pinpoint emerald-cyan glow matching `Part_CheckpointLightGreen` in real BL2
+/// `ref_claptrap_shovel.png`, `ref_hud_pre_echo.png`, and `ref_hud_bootup_start.png`;
+/// **UNVERIFIED** host calibration).
+pub const CLAPTRAP_ANTENNA_FLARE_RADIUS_UU: f32 = 5.5;
 
-/// Vivid HDR emerald-green linear RGB color (`G > 1.0`, `G >> R, B`) for Claptrap's camera-facing
-/// antenna tip beacon flare (**UNVERIFIED** host calibration).
-pub const CLAPTRAP_ANTENNA_FLARE_COLOR_RGB: [f32; 3] = [0.12, 4.40, 0.62];
+/// Crisp HDR emerald-cyan linear RGB color (`G > 1.0`, `G >> R, B`) for Claptrap's camera-facing
+/// antenna tip pinpoint beacon flare (**UNVERIFIED** host calibration).
+pub const CLAPTRAP_ANTENNA_FLARE_COLOR_RGB: [f32; 3] = [0.10, 3.20, 0.75];
 
-/// Additive opacity for Claptrap's antenna tip beacon flare (**UNVERIFIED** host calibration).
-pub const CLAPTRAP_ANTENNA_FLARE_ALPHA: f32 = 0.94;
+/// Additive opacity for Claptrap's antenna tip pinpoint beacon flare (**UNVERIFIED** host
+/// calibration).
+pub const CLAPTRAP_ANTENNA_FLARE_ALPHA: f32 = 0.86;
 
-/// Tight optical flare radius (uu) for Claptrap's eye lens so it renders a compact pinpoint cyan
-/// iris inside his dark recessed sapphire-charcoal bezel (**UNVERIFIED** host calibration).
-const CLAPTRAP_EYE_FLARE_RADIUS_UU: f32 = 3.5;
+/// Jewel-sized optical flare radius (uu) for Claptrap's eye lens so his cyan iris stays crisp and
+/// unmistakably bright inside his dark recessed bezel at every intro bend/turn angle
+/// (**UNVERIFIED** host calibration).
+pub const CLAPTRAP_EYE_FLARE_RADIUS_UU: f32 = 4.2;
 
 /// Crisp saturated linear cyan RGB tint for Claptrap's central eye iris optical flare
 /// (**UNVERIFIED** host calibration).
-const CLAPTRAP_EYE_FLARE_COLOR_RGB: [f32; 3] = [0.0, 2.35, 3.15];
+pub const CLAPTRAP_EYE_FLARE_COLOR_RGB: [f32; 3] = [0.0, 2.35, 3.15];
 
 /// Additive opacity for Claptrap's central eye iris optical flare (**UNVERIFIED** host
 /// calibration).
-const CLAPTRAP_EYE_FLARE_ALPHA: f32 = 0.68;
+pub const CLAPTRAP_EYE_FLARE_ALPHA: f32 = 0.82;
 
 /// Forward volumetric spotlight cone length (uu) projected from Claptrap's live `Bone_Lens`
 /// (**UNVERIFIED** host visual presentation).
@@ -3071,14 +3074,17 @@ pub fn default_look_at_controls_for_skeleton(
             spec.invert_look_at_axis = inv_fwd;
             spec.up_axis = up_ax;
             spec.invert_up_axis = inv_up;
-            spec.define_up_axis = true;
+            // Keep `Bone_Body` as subtle torso follow-through without roll-locking `define_up_axis`
+            // so Claptrap's animated tilt, lean, and expressive arm gestures stay natural instead
+            // of getting flattened upright or locked rigidly (**UNVERIFIED** host calibration).
+            spec.define_up_axis = false;
             spec.limit_based_on_ref_pose = true;
             spec.dead_zone_angle_deg = 0.0;
-            spec.max_angle_deg = 32.0;
-            spec.outer_max_angle_deg = 105.0;
-            spec.control_strength = 0.55;
-            spec.target_interp_speed = 10.0;
-            spec.out_of_range_blend_time_sec = 0.35;
+            spec.max_angle_deg = 22.0;
+            spec.outer_max_angle_deg = 95.0;
+            spec.control_strength = 0.25;
+            spec.target_interp_speed = 6.0;
+            spec.out_of_range_blend_time_sec = 0.45;
             controls.push(spec.sanitized());
         }
         if let Some(lens_idx) = skeleton
@@ -3096,14 +3102,16 @@ pub fn default_look_at_controls_for_skeleton(
             spec.invert_look_at_axis = inv_fwd;
             spec.up_axis = up_ax;
             spec.invert_up_axis = inv_up;
+            // Primary smooth optic tracker: `define_up_axis = true` keeps Claptrap's iris upright
+            // so `Bone_Lens` never twists upside-down while tracking the player (**UNVERIFIED**).
             spec.define_up_axis = true;
             spec.limit_based_on_ref_pose = true;
             spec.dead_zone_angle_deg = 0.0;
-            spec.max_angle_deg = 38.0;
-            spec.outer_max_angle_deg = 110.0;
-            spec.control_strength = 1.0;
-            spec.target_interp_speed = 14.0;
-            spec.out_of_range_blend_time_sec = 0.35;
+            spec.max_angle_deg = 45.0;
+            spec.outer_max_angle_deg = 120.0;
+            spec.control_strength = 0.90;
+            spec.target_interp_speed = 8.5;
+            spec.out_of_range_blend_time_sec = 0.40;
             controls.push(spec.sanitized());
         }
         return controls;
@@ -3758,10 +3766,11 @@ fn locate_claptrap_beacon_anchor(mesh: &SkeletalMesh) -> Option<(usize, [f32; 3]
 }
 
 /// Locates Claptrap's eye lens `(bone_index, bind_xyz)` from eye/lens section vertices and nudges
-/// it just clear of the front lens surface along the lens outward normal so the centered pinpoint
-/// iris flare is never occluded by a flat or convex lens mesh under reverse-Z `Greater` depth
-/// testing (**UNVERIFIED** host presentation).
-fn locate_claptrap_eye_anchor(mesh: &SkeletalMesh) -> Option<(usize, [f32; 3])> {
+/// it comfortably clear (`>= 1.65 uu`) of the front lens dome along the lens outward normal so the
+/// centered cyan iris flare is never depth-clipped by his convex eye housing/bezel when he leans,
+/// bends forward, or turns under reverse-Z `Greater` depth testing (**UNVERIFIED** host
+/// presentation).
+pub fn locate_claptrap_eye_anchor(mesh: &SkeletalMesh) -> Option<(usize, [f32; 3])> {
     let mut sum = [0.0f64; 3];
     let mut normal_acc = [0.0f64; 3];
     let mut lens_positions: Vec<[f64; 3]> = Vec::new();
@@ -3838,7 +3847,7 @@ fn locate_claptrap_eye_anchor(mesh: &SkeletalMesh) -> Option<(usize, [f32; 3])> 
                 max_fwd = fwd;
             }
         }
-        let offset = max_fwd.clamp(0.0, 4.0) + 0.75;
+        let offset = max_fwd.clamp(0.0, 4.0) + 1.65;
         center[0] += n[0] * offset;
         center[1] += n[1] * offset;
         center[2] += n[2] * offset;
@@ -4549,14 +4558,184 @@ fn smooth_visual_yaw_rad(current_yaw: f32, target_yaw: f32, dt_sec: f32) -> f32 
     next as f32
 }
 
-/// Checks whether `target_model_uu` lies inside the active front look-at cone of
-/// `template.look_at_controls` and returns `(in_range, interp_speed, blend_out_tau_sec)` for
-/// smooth temporal look-at damping (**UNVERIFIED** host smoothing).
+/// Checks whether a bone's local axis maps cleanly onto a desired unit model-space direction
+/// (`dot >= 0.5`) in the skeleton's bind pose.
+fn bind_bone_axis_aligns_with_model_dir(
+    skeleton: &Skeleton,
+    bone_idx: usize,
+    axis: LookAtAxis,
+    invert: bool,
+    desired_model_dir: [f64; 3],
+) -> bool {
+    let Some(bm) = skeleton.bind_model.get(bone_idx) else {
+        return true;
+    };
+    let ax = axis.unit_vec(invert);
+    let v = [
+        ax[0] * bm.rows[0][0] + ax[1] * bm.rows[1][0] + ax[2] * bm.rows[2][0],
+        ax[0] * bm.rows[0][1] + ax[1] * bm.rows[1][1] + ax[2] * bm.rows[2][1],
+        ax[0] * bm.rows[0][2] + ax[1] * bm.rows[1][2] + ax[2] * bm.rows[2][2],
+    ];
+    let len = sqrt_f64(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if !len.is_finite() || len <= 1e-6 {
+        return true;
+    }
+    let dot = (v[0] * desired_model_dir[0]
+        + v[1] * desired_model_dir[1]
+        + v[2] * desired_model_dir[2])
+        / len;
+    dot.is_finite() && dot >= 0.5
+}
+
+/// Returns the runtime [`SkelControlLookAtSpec`] slice for `template`, keeping the zero-allocation
+/// borrowed fast path for all non-Claptrap archetypes and already-calibrated Claptrap controls,
+/// while normalizing raw cooked `AnimTree_Claptrap` controls so `Bone_Body` stays subtle and
+/// un-locked (`!define_up_axis`, `control_strength <= 0.30`), bind axes face model `+X`/`+Z`, and
+/// `Bone_Lens` always participates upright when present (**UNVERIFIED** host calibration).
+fn effective_look_at_controls(
+    template: &StoryActorTemplate,
+) -> std::borrow::Cow<'_, [SkelControlLookAtSpec]> {
+    const MODEL_FWD: [f64; 3] = [1.0, 0.0, 0.0];
+    const MODEL_UP: [f64; 3] = [0.0, 0.0, 1.0];
+    if template.archetype != StoryActorArchetype::Claptrap || template.look_at_controls.is_empty() {
+        return std::borrow::Cow::Borrowed(&template.look_at_controls);
+    }
+    let has_lens_bone = template.claptrap_lens_bone.is_some();
+    let mut has_lens_ctrl = false;
+    let mut needs_adjust = false;
+    for ctrl in &template.look_at_controls {
+        let Some(bi) = template
+            .skeleton
+            .names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(&ctrl.bone))
+        else {
+            continue;
+        };
+        if !bind_bone_axis_aligns_with_model_dir(
+            &template.skeleton,
+            bi,
+            ctrl.look_at_axis,
+            ctrl.invert_look_at_axis,
+            MODEL_FWD,
+        ) {
+            needs_adjust = true;
+        }
+        if ctrl.bone.eq_ignore_ascii_case("Bone_Body") {
+            if ctrl.define_up_axis || ctrl.control_strength > 0.30 || ctrl.max_angle_deg > 24.0 {
+                needs_adjust = true;
+            }
+        } else if ctrl.bone.eq_ignore_ascii_case("Bone_Lens") {
+            has_lens_ctrl = true;
+            if !ctrl.define_up_axis
+                || !bind_bone_axis_aligns_with_model_dir(
+                    &template.skeleton,
+                    bi,
+                    ctrl.up_axis,
+                    ctrl.invert_up_axis,
+                    MODEL_UP,
+                )
+            {
+                needs_adjust = true;
+            }
+        }
+    }
+    if has_lens_bone && !has_lens_ctrl {
+        needs_adjust = true;
+    }
+    if !needs_adjust {
+        return std::borrow::Cow::Borrowed(&template.look_at_controls);
+    }
+
+    let mut adjusted = Vec::with_capacity(template.look_at_controls.len() + 1);
+    let mut added_lens = false;
+    for raw in &template.look_at_controls {
+        let mut spec = raw.clone().sanitized();
+        if let Some(bi) = template
+            .skeleton
+            .names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(&spec.bone))
+        {
+            let (fwd_ax, inv_fwd, up_ax, inv_up) =
+                infer_bone_forward_and_up_axes(&template.skeleton, bi);
+            if !bind_bone_axis_aligns_with_model_dir(
+                &template.skeleton,
+                bi,
+                spec.look_at_axis,
+                spec.invert_look_at_axis,
+                MODEL_FWD,
+            ) {
+                spec.look_at_axis = fwd_ax;
+                spec.invert_look_at_axis = inv_fwd;
+                spec.up_axis = up_ax;
+                spec.invert_up_axis = inv_up;
+            }
+            if spec.bone.eq_ignore_ascii_case("Bone_Body") {
+                spec.define_up_axis = false;
+                spec.control_strength = spec.control_strength.min(0.25);
+                spec.max_angle_deg = spec.max_angle_deg.min(22.0);
+                spec.outer_max_angle_deg = spec.outer_max_angle_deg.clamp(45.0, 95.0);
+                spec.target_interp_speed = spec.target_interp_speed.clamp(4.0, 8.0);
+                spec.out_of_range_blend_time_sec =
+                    spec.out_of_range_blend_time_sec.clamp(0.35, 0.80);
+            } else if spec.bone.eq_ignore_ascii_case("Bone_Lens") {
+                added_lens = true;
+                spec.define_up_axis = true;
+                if !bind_bone_axis_aligns_with_model_dir(
+                    &template.skeleton,
+                    bi,
+                    spec.up_axis,
+                    spec.invert_up_axis,
+                    MODEL_UP,
+                ) {
+                    spec.up_axis = up_ax;
+                    spec.invert_up_axis = inv_up;
+                }
+                spec.control_strength = spec.control_strength.clamp(0.75, 0.95);
+                spec.max_angle_deg = spec.max_angle_deg.clamp(35.0, 48.0);
+                spec.outer_max_angle_deg = spec.outer_max_angle_deg.clamp(95.0, 125.0);
+                spec.target_interp_speed = spec.target_interp_speed.clamp(6.0, 10.0);
+                spec.out_of_range_blend_time_sec =
+                    spec.out_of_range_blend_time_sec.clamp(0.30, 0.70);
+            }
+        }
+        adjusted.push(spec.sanitized());
+    }
+    if !added_lens && let Some(lens_idx) = template.claptrap_lens_bone {
+        let (fwd_ax, inv_fwd, up_ax, inv_up) =
+            infer_bone_forward_and_up_axes(&template.skeleton, lens_idx);
+        let mut spec = SkelControlLookAtSpec::new(
+            template.skeleton.names[lens_idx].clone(),
+            "WillowGame.WillowSkelControl_LookAtActor",
+            format!("DefaultLookAt.{}", template.skeleton.names[lens_idx]),
+        );
+        spec.look_at_axis = fwd_ax;
+        spec.invert_look_at_axis = inv_fwd;
+        spec.up_axis = up_ax;
+        spec.invert_up_axis = inv_up;
+        spec.define_up_axis = true;
+        spec.limit_based_on_ref_pose = true;
+        spec.dead_zone_angle_deg = 0.0;
+        spec.max_angle_deg = 45.0;
+        spec.outer_max_angle_deg = 120.0;
+        spec.control_strength = 0.90;
+        spec.target_interp_speed = 8.5;
+        spec.out_of_range_blend_time_sec = 0.40;
+        adjusted.push(spec.sanitized());
+    }
+    std::borrow::Cow::Owned(adjusted)
+}
+
+/// Checks whether `target_model_uu` lies inside the active front look-at cone of `controls` and
+/// returns `(in_range, interp_speed, blend_out_tau_sec)` for smooth temporal look-at damping
+/// (**UNVERIFIED** host smoothing).
 fn classify_look_at_target_model(
     template: &StoryActorTemplate,
+    controls: &[SkelControlLookAtSpec],
     target_model_uu: [f32; 3],
 ) -> (bool, f64, f64) {
-    if template.look_at_controls.is_empty() || !target_model_uu.iter().all(|c| c.is_finite()) {
+    if controls.is_empty() || !target_model_uu.iter().all(|c| c.is_finite()) {
         return (false, LOOK_AT_DEFAULT_INTERP_SPEED, LOOK_AT_BLEND_OUT_TAU_SEC);
     }
     let mut best_cutoff = 0.0f64;
@@ -4567,7 +4746,7 @@ fn classify_look_at_target_model(
     let mut best_out_tau = LOOK_AT_BLEND_OUT_TAU_SEC;
     let mut found_bone = false;
 
-    for ctrl in &template.look_at_controls {
+    for ctrl in controls {
         let Some(bi) = template
             .skeleton
             .names
@@ -4660,6 +4839,7 @@ fn evaluate_actor_frame_cpu(
     let clip_name_owned = clip_name_ref.map(str::to_owned);
     let safe_anim_time = sanitize_nonneg_sec(effective_anim_time);
     let clean_explicit_dt = explicit_dt_sec.map(sanitize_nonneg_sec);
+    let effective_look_at = effective_look_at_controls(template);
 
     let (
         blended_locals,
@@ -4778,7 +4958,7 @@ fn evaluate_actor_frame_cpu(
             // Smooth temporal look-at state (target damping + smooth behind-the-back blend-out).
             let raw_target_model = if !inst.matinee_driven
                 && !is_cinematic_cut_role(inst.anim_role)
-                && !template.look_at_controls.is_empty()
+                && !effective_look_at.is_empty()
                 && let Some(target_uu) = look_at_target_uu
             {
                 world_point_to_actor_model_uu_with_pitch_roll(
@@ -4794,8 +4974,22 @@ fn evaluate_actor_frame_cpu(
                 None
             };
             let (in_range, interp_speed, out_tau) = match raw_target_model {
-                Some(t) => classify_look_at_target_model(template, t),
+                Some(t) => classify_look_at_target_model(template, &effective_look_at, t),
                 None => (false, LOOK_AT_DEFAULT_INTERP_SPEED, LOOK_AT_BLEND_OUT_TAU_SEC),
+            };
+            // On live inferred-dt (`clean_explicit_dt.is_none()`) frames where `step_dt_sec == 0.0`:
+            // - Across role/clip transitions (`role_changed || clip_changed`), hold smoothed gaze
+            //   steady instead of snapping to `1.0` / `0.0`.
+            // - On repeated same-timestamp frames (clamped clip ends like `IntroDig`/`IntroSpeech`
+            //   or sub-tick frames), advance smoothly with a small `1/120 s` step instead of
+            //   snapping instantaneously, while explicit paused frames (`Some(0.0)`) stay frozen
+            //   (**UNVERIFIED** host smoothing).
+            let look_at_dt_sec = if step_dt_sec > 0.0 {
+                step_dt_sec
+            } else if clean_explicit_dt.is_none() && !role_changed && !clip_changed {
+                1.0 / 120.0
+            } else {
+                0.0
             };
             if archetype_changed || teleported || cinematic_cut {
                 if in_range && let Some(t) = raw_target_model {
@@ -4805,8 +4999,8 @@ fn evaluate_actor_frame_cpu(
                     state.look_at_smoothed_target_model_uu = None;
                     state.look_at_blend_weight = 0.0;
                 }
-            } else if step_dt_sec > 0.0 {
-                let dt_f64 = f64::from(step_dt_sec);
+            } else if look_at_dt_sec > 0.0 {
+                let dt_f64 = f64::from(look_at_dt_sec);
                 if in_range && let Some(t) = raw_target_model {
                     let prev_w = state.look_at_blend_weight;
                     let w_alpha =
@@ -4840,41 +5034,31 @@ fn evaluate_actor_frame_cpu(
                         state.look_at_smoothed_target_model_uu = None;
                     }
                 }
-            } else if clean_explicit_dt.is_none() {
-                // Stateless / inferred-dt=0 frame: snap directly to current target state.
-                if in_range && let Some(t) = raw_target_model {
-                    state.look_at_smoothed_target_model_uu = Some(t);
-                    state.look_at_blend_weight = 1.0;
-                } else {
-                    state.look_at_smoothed_target_model_uu = None;
-                    state.look_at_blend_weight = 0.0;
-                }
             }
 
-            let desired_ct_pitch = if inst.archetype == StoryActorArchetype::Claptrap
-                && template.look_at_controls.is_empty()
-                && !inst.matinee_driven
-                && !is_cinematic_cut_role(inst.anim_role)
-                && let Some(target_uu) = look_at_target_uu
-            {
-                compute_claptrap_look_pitch_rad(
-                    inst.feet_pos_uu,
-                    state.rendered_yaw_rad,
-                    effective_scale,
-                    target_uu,
-                )
-            } else {
-                0.0
-            };
+            let desired_ct_pitch = look_at_target_uu
+                .filter(|_| {
+                    inst.archetype == StoryActorArchetype::Claptrap
+                        && effective_look_at.is_empty()
+                        && !inst.matinee_driven
+                        && !is_cinematic_cut_role(inst.anim_role)
+                })
+                .map_or(0.0, |target_uu| {
+                    compute_claptrap_look_pitch_rad(
+                        inst.feet_pos_uu,
+                        state.rendered_yaw_rad,
+                        effective_scale,
+                        target_uu,
+                    )
+                });
             if archetype_changed || teleported || cinematic_cut {
                 state.claptrap_look_pitch_rad = desired_ct_pitch;
-            } else if step_dt_sec > 0.0 {
-                let alpha = (1.0 - exp_f64(-f64::from(step_dt_sec) / CLAPTRAP_LOOK_AT_PITCH_TAU_SEC))
-                    .clamp(0.0, 1.0);
+            } else if look_at_dt_sec > 0.0 {
+                let alpha = (1.0
+                    - exp_f64(-f64::from(look_at_dt_sec) / CLAPTRAP_LOOK_AT_PITCH_TAU_SEC))
+                .clamp(0.0, 1.0);
                 state.claptrap_look_pitch_rad +=
                     (desired_ct_pitch - state.claptrap_look_pitch_rad) * alpha;
-            } else if clean_explicit_dt.is_none() {
-                state.claptrap_look_pitch_rad = desired_ct_pitch;
             }
 
             state.archetype = inst.archetype;
@@ -4900,7 +5084,7 @@ fn evaluate_actor_frame_cpu(
             let init_grounded = (!inst.matinee_driven).then_some(inst.feet_pos_uu[2]);
             let init_target_model = if !inst.matinee_driven
                 && !is_cinematic_cut_role(inst.anim_role)
-                && !template.look_at_controls.is_empty()
+                && !effective_look_at.is_empty()
                 && let Some(target_uu) = look_at_target_uu
             {
                 world_point_to_actor_model_uu_with_pitch_roll(
@@ -4916,7 +5100,7 @@ fn evaluate_actor_frame_cpu(
                 None
             };
             let (init_in_range, _, _) = match init_target_model {
-                Some(t) => classify_look_at_target_model(template, t),
+                Some(t) => classify_look_at_target_model(template, &effective_look_at, t),
                 None => (false, LOOK_AT_DEFAULT_INTERP_SPEED, LOOK_AT_BLEND_OUT_TAU_SEC),
             };
             let (init_smoothed, init_weight) = if init_in_range && let Some(t) = init_target_model {
@@ -4924,21 +5108,21 @@ fn evaluate_actor_frame_cpu(
             } else {
                 (None, 0.0)
             };
-            let init_ct_pitch = if inst.archetype == StoryActorArchetype::Claptrap
-                && template.look_at_controls.is_empty()
-                && !inst.matinee_driven
-                && !is_cinematic_cut_role(inst.anim_role)
-                && let Some(target_uu) = look_at_target_uu
-            {
-                compute_claptrap_look_pitch_rad(
-                    inst.feet_pos_uu,
-                    inst.yaw_rad,
-                    effective_scale,
-                    target_uu,
-                )
-            } else {
-                0.0
-            };
+            let init_ct_pitch = look_at_target_uu
+                .filter(|_| {
+                    inst.archetype == StoryActorArchetype::Claptrap
+                        && effective_look_at.is_empty()
+                        && !inst.matinee_driven
+                        && !is_cinematic_cut_role(inst.anim_role)
+                })
+                .map_or(0.0, |target_uu| {
+                    compute_claptrap_look_pitch_rad(
+                        inst.feet_pos_uu,
+                        inst.yaw_rad,
+                        effective_scale,
+                        target_uu,
+                    )
+                });
             actor_states.insert(
                 inst.id.clone(),
                 StoryActorRuntimeState {
@@ -5006,14 +5190,14 @@ fn evaluate_actor_frame_cpu(
     //    smoothly without snapping (**UNVERIFIED** in running game).
     // 2. Fallback pitch-only tilt for Claptrap only when `look_at_controls` was explicitly cleared.
     if !inst.matinee_driven && !is_cinematic_cut_role(inst.anim_role) {
-        if !template.look_at_controls.is_empty() {
+        if !effective_look_at.is_empty() {
             if look_at_eval_weight > 1e-4
                 && let Some(target_model_uu) = look_at_eval_target_model_uu
             {
                 let _ = apply_skel_control_look_at(
                     &template.skeleton,
                     &mut final_locals,
-                    &template.look_at_controls,
+                    &effective_look_at,
                     target_model_uu,
                     look_at_eval_weight as f32,
                 );
@@ -9980,16 +10164,16 @@ mod tests {
             "centered Claptrap iris core must glow crisp saturated cyan (S >= 0.55, Y >= 180), got 120uu RGB={tight_center:?} Y={tight_center_y} S={tight_sat}, 75uu RGB={hd_center:?} S={hd_sat}"
         );
         assert!(
-            tight_y180_px > 0 && tight_y180_px * 4 <= loop8_y180_px && tight_y220_px <= 4,
-            "pinpoint iris must occupy a tiny central fraction of Loop 8's uniform bright disc without Y>220 blowout: tight(180/200/220)=({tight_y180_px}/{tight_y200_px}/{tight_y220_px}) vs loop8_180={loop8_y180_px}"
+            tight_y180_px > 0 && tight_y180_px * 2 <= loop8_y180_px && tight_y220_px <= 24,
+            "iris flare must stay much tighter than Loop 8's uniform bright disc: tight(180/200/220)=({tight_y180_px}/{tight_y200_px}/{tight_y220_px}) vs loop8_180={loop8_y180_px}"
         );
         assert!(
-            (12..=45).contains(&hd_y200_px) && hd_y220_px <= 4,
-            "at 1280x720-equivalent scale, pinpoint iris Y>200 must stay ~12-45 px with Y>220 near 0: got 180/200/220=({hd_y180_px}/{hd_y200_px}/{hd_y220_px})"
+            (12..=120).contains(&hd_y200_px) && hd_y220_px <= 36,
+            "at 1280x720-equivalent scale, boosted iris Y>200 must stay crisp inside the bezel: got 180/200/220=({hd_y180_px}/{hd_y200_px}/{hd_y220_px})"
         );
         assert!(
-            beacon_y >= 200.0 && beacon_hot_px >= 60,
-            "Claptrap antenna beacon must stay bright and untouched: RGB={beacon_px:?} Y={beacon_y} hot200={beacon_hot_px}"
+            beacon_y >= 180.0 && (8..=220).contains(&beacon_hot_px),
+            "Claptrap antenna beacon must stay a crisp bright pinpoint (not an oversized orb): RGB={beacon_px:?} Y={beacon_y} hot200={beacon_hot_px}"
         );
         assert!(errors.lock().unwrap().is_empty());
     }

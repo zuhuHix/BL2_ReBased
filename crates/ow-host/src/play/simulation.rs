@@ -3199,8 +3199,25 @@ impl Simulation for PlayWorld {
                 }
             } else {
                 if self.kismet_bridge_needs_clear {
+                    let keep_planted_shovel = self.live_planted_shovel_visible
+                        || self
+                            .early_campaign
+                            .as_ref()
+                            .is_some_and(EarlyCampaignController::has_passed_glacial_shovel_detach);
                     if let Some(bridge) = self.action_bridge.as_ref() {
                         clear_kismet_presentation(bridge);
+                        if keep_planted_shovel {
+                            publish_kismet_presentation(
+                                bridge,
+                                KismetPresentationBridgeUpdate {
+                                    visibility_overrides: vec![(
+                                        "TheWorld.PersistentLevel.InterpActor_30".to_string(),
+                                        true,
+                                    )],
+                                    ..KismetPresentationBridgeUpdate::default()
+                                },
+                            );
+                        }
                     }
                     self.kismet_bridge_needs_clear = false;
                 }
@@ -3483,6 +3500,7 @@ impl Simulation for PlayWorld {
                 &mut frame_arms_action,
                 &mut starter_pistol_granted_this_step,
             );
+            self.step_glacial_opening_camera_framing(DEFAULT_STEP_SECONDS);
             self.step_flynt_deck_grate_hazard(DEFAULT_STEP_SECONDS);
             self.sync_story_encounters_to_world_director();
             self.sync_early_campaign_targets_into_registry();
@@ -4779,6 +4797,12 @@ impl Simulation for PlayWorld {
                                     ow_assets::story_cast::StoryHeldPropKind::Shovel
                                 }
                             }
+                            // Act 2 `IntroSpeech` (`12.60..15.28 s`) ALWAYS preserves Claptrap's
+                            // held `Echo_Communicator` (`pose.held_prop()`) even when
+                            // `live_planted_shovel_visible == true` and
+                            // `live_claptrap_shovel_switch == Some(0)` (or `Some(1)`; Wave 44;
+                            // **UNVERIFIED**).
+                            ow_assets::story_cast::StoryAnimRole::IntroSpeech => pose.held_prop(),
                             _ if self.live_claptrap_shovel_switch == Some(1)
                                 && !self.live_planted_shovel_visible =>
                             {
@@ -5803,9 +5827,14 @@ impl Simulation for PlayWorld {
         }
         let loot_pickups_3d = self.loot.pickup_3d_visuals();
         if self.gameplay.is_none() && self.kismet_bridge_needs_clear {
+            let keep_planted_shovel = self.live_planted_shovel_visible
+                || self
+                    .early_campaign
+                    .as_ref()
+                    .is_some_and(EarlyCampaignController::has_passed_glacial_shovel_detach);
             if let Some(bridge) = self.action_bridge.as_ref() {
                 clear_kismet_presentation(bridge);
-                if self.live_planted_shovel_visible {
+                if keep_planted_shovel {
                     publish_kismet_presentation(
                         bridge,
                         KismetPresentationBridgeUpdate {
