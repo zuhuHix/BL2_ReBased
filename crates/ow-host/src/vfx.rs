@@ -4590,6 +4590,214 @@ impl VfxState {
         true
     }
 
+    /// Spawns Bad Maw's frontal riot-shield deflection VFX: bright metallic steel/white impact
+    /// flash, tight directional spark fan away from `shield_normal`, and glancing ricochet tracer
+    /// streaks (**UNVERIFIED** clean-room host approximation).
+    ///
+    /// Rejects non-finite `hit_pos` or `shield_normal` (`false`); a zero-length normal falls back
+    /// safely to `+Z`.
+    pub fn spawn_riot_shield_deflect_fx(
+        &mut self,
+        hit_pos: [f32; 3],
+        shield_normal: [f32; 3],
+    ) -> bool {
+        if !is_finite_3(hit_pos) || !is_finite_3(shield_normal) {
+            return false;
+        }
+        let n = normalize_or_default(shield_normal, [0.0, 0.0, 1.0]);
+        let (t1, t2) = orthonormal_basis(n);
+        let steel_rgb = [2.85, 3.05, 3.35];
+        let hot_white = [3.90, 3.85, 3.65];
+
+        // Crisp metallic impact flash pushed slightly off the shield face.
+        let flash_vel = [(n[0] * 14.0) as f32, (n[1] * 14.0) as f32, (n[2] * 14.0) as f32];
+        self.push_spark(SparkEffect {
+            position: hit_pos, velocity: flash_vel, half_size: 7.5, color: hot_white,
+            shape: SHAPE_BEACON_FLARE, age: 0.0, duration: 0.11,
+        });
+        // Tight directional steel/white spark fan deflecting away from the shield surface.
+        self.emit_spark_cone_spec(
+            hit_pos, n, t1, t2,
+            SparkConeSpec {
+                count: 10, colors: [steel_rgb, hot_white], elev_range: (0.18, 0.82),
+                speed_range: (150.0, 320.0), half_size_range: (1.5, 2.6), dur_range: (0.12, 0.24),
+            },
+        );
+        // Glancing metallic ricochet streaks skimming outward away from the shield normal.
+        for i in 0..3usize {
+            let az = (i as f64 / 3.0) * std::f64::consts::TAU + f64::from(self.next_unit()) * 0.7;
+            let (sa, ca) = (sin_f64(az), cos_f64(az));
+            let reach = 42.0 + f64::from(self.next_unit()) * 34.0;
+            let lift = 18.0 + f64::from(self.next_unit()) * 20.0;
+            let end = [
+                (f64::from(hit_pos[0]) + (t1[0] * ca + t2[0] * sa) * reach + n[0] * lift) as f32,
+                (f64::from(hit_pos[1]) + (t1[1] * ca + t2[1] * sa) * reach + n[1] * lift) as f32,
+                (f64::from(hit_pos[2]) + (t1[2] * ca + t2[2] * sa) * reach + n[2] * lift) as f32,
+            ];
+            let _ = self.spawn_tracer(hit_pos, end, hot_white);
+        }
+        true
+    }
+
+    /// Spawns a Tesla grenade periodic pulse VFX: bright cyan-white core shock flash, expanding
+    /// electric ring, crackling `SHAPE_SHOCK_ARC` tendrils, and radial shock sparks
+    /// (**UNVERIFIED** clean-room host approximation).
+    ///
+    /// Rejects non-finite `center` or non-finite / non-positive `radius_uu` (`false`).
+    pub fn spawn_tesla_arc_pulse_fx(&mut self, center: [f32; 3], radius_uu: f32) -> bool {
+        if !is_finite_3(center) || !radius_uu.is_finite() || radius_uu <= 0.0 {
+            return false;
+        }
+        let r = radius_uu.clamp(24.0, 900.0);
+        let shock_rgb = VfxElement::Shock.element_color_rgb();
+        let arc_hot = [0.78, 2.95, 4.0];
+
+        // Core shock flash.
+        self.push_spark(SparkEffect {
+            position: center, velocity: [0.0, 0.0, 6.0], half_size: (r * 0.18).clamp(12.0, 48.0),
+            color: arc_hot, shape: SHAPE_BEACON_FLARE, age: 0.0, duration: 0.16,
+        });
+        // Expanding cyan-blue electric pulse ring.
+        self.push_burst_ring_shaped(
+            center, (r * 0.85).clamp(28.0, 480.0), shock_rgb, 0.26, false,
+            SHAPE_SHIELD_RING, Some([0.0, 0.0, 1.0]),
+        );
+        // Crackling radial electric arc streaks.
+        let arc_reach = f64::from((r * 0.72).clamp(26.0, 320.0));
+        for i in 0..6usize {
+            let az = (i as f64 / 6.0) * std::f64::consts::TAU + f64::from(self.next_unit()) * 0.55;
+            let elev = (f64::from(self.next_unit()) - 0.35) * 0.95;
+            let (sa, ca) = (sin_f64(az), cos_f64(az));
+            let (se, ce) = (sin_f64(elev), cos_f64(elev));
+            let reach = arc_reach * (0.65 + f64::from(self.next_unit()) * 0.45);
+            let end = [
+                (f64::from(center[0]) + ca * ce * reach) as f32,
+                (f64::from(center[1]) + sa * ce * reach) as f32,
+                (f64::from(center[2]) + se * reach) as f32,
+            ];
+            let phase_seed = self.next_unit() * std::f32::consts::TAU;
+            let color = if i % 2 == 0 { shock_rgb } else { arc_hot };
+            self.push_tendril(TendrilArcEffect {
+                mode: TendrilMode::StaticArc, start: center, end,
+                orbit_radius: 0.0, orbit_angle: 0.0, orbit_speed: 0.0, orbit_tilt: 0.0,
+                half_width: 2.6, color, shape: SHAPE_SHOCK_ARC, phase_seed, age: 0.0, duration: 0.22,
+            });
+        }
+        // Electric discharge motes.
+        let up = [0.0, 0.0, 1.0];
+        let (t1, t2) = orthonormal_basis(up);
+        self.emit_spark_cone_spec(
+            center, up, t1, t2,
+            SparkConeSpec {
+                count: 8, colors: [shock_rgb, arc_hot], elev_range: (-0.25, 0.85),
+                speed_range: (90.0, 230.0), half_size_range: (1.6, 2.8), dur_range: (0.14, 0.26),
+            },
+        );
+        true
+    }
+
+    /// Spawns a MIRV grenade mid-air cluster-split burst VFX: bright separation flash, compact
+    /// expanding cluster ring, and radial outward ember streaks matching the clamped child count
+    /// (`1..=16`; **UNVERIFIED** clean-room host approximation).
+    ///
+    /// Rejects non-finite `apex_pos` or `child_count == 0` (`false`).
+    pub fn spawn_mirv_split_burst_fx(&mut self, apex_pos: [f32; 3], child_count: usize) -> bool {
+        if !is_finite_3(apex_pos) || child_count == 0 {
+            return false;
+        }
+        let count = child_count.min(16);
+        let flash_rgb = [3.85, 2.45, 0.55];
+        let ember_rgb = VfxElement::Explosive.element_color_rgb();
+
+        let _ = self.spawn_muzzle_flash(apex_pos, 24.0 + (count as f32) * 1.5);
+        self.push_burst_ring(apex_pos, 68.0 + (count as f32) * 8.0, flash_rgb, 0.22, false);
+        for i in 0..count {
+            let az = (i as f64 / count as f64) * std::f64::consts::TAU
+                + f64::from(self.next_unit()) * 0.22;
+            let (sa, ca) = (sin_f64(az), cos_f64(az));
+            let streak_len = 52.0 + f64::from(self.next_unit()) * 28.0;
+            let rise = 16.0 + f64::from(self.next_unit()) * 18.0;
+            let end = [
+                (f64::from(apex_pos[0]) + ca * streak_len) as f32,
+                (f64::from(apex_pos[1]) + sa * streak_len) as f32,
+                (f64::from(apex_pos[2]) + rise) as f32,
+            ];
+            let _ = self.spawn_tracer(apex_pos, end, ember_rgb);
+
+            let speed = 135.0 + f64::from(self.next_unit()) * 85.0;
+            let vz = (65.0 + f64::from(self.next_unit()) * 55.0) as f32;
+            let half_size = 2.8 + self.next_unit() * 1.6;
+            let duration = 0.20 + self.next_unit() * 0.14;
+            let color = if i % 2 == 0 { flash_rgb } else { ember_rgb };
+            self.push_spark(SparkEffect {
+                position: apex_pos, velocity: [(ca * speed) as f32, (sa * speed) as f32, vz],
+                half_size, color, shape: SHAPE_SPARK, age: 0.0, duration,
+            });
+        }
+        true
+    }
+
+    /// Spawns a Bouncing Betty spinning 360-degree horizontal pulse VFX: ground-aligned elemental
+    /// sweep ring plus rotating radial flash streaks around `yaw_rad` (**UNVERIFIED** clean-room
+    /// host approximation).
+    ///
+    /// Rejects non-finite `center` or non-finite `yaw_rad` (`false`).
+    pub fn spawn_bouncing_betty_pulse_fx(
+        &mut self,
+        center: [f32; 3],
+        yaw_rad: f32,
+        element: VfxElement,
+    ) -> bool {
+        if !is_finite_3(center) || !yaw_rad.is_finite() {
+            return false;
+        }
+        let rgb = element.element_color_rgb();
+        let hot_rgb = element.muzzle_color_rgb();
+        let base_yaw = f64::from(yaw_rad);
+
+        // Horizontal 360-degree ground-sweep ring.
+        self.push_burst_ring_shaped(
+            center, 150.0, rgb, 0.28, false, SHAPE_NOVA_RING, Some([0.0, 0.0, 1.0]),
+        );
+
+        let sweep_shape = match element {
+            VfxElement::Fire | VfxElement::Explosive => SHAPE_FLAME_WISP,
+            _ => SHAPE_SPARK,
+        };
+        let spoke_count = 6usize;
+        for i in 0..spoke_count {
+            let az = base_yaw + (i as f64 / spoke_count as f64) * std::f64::consts::TAU;
+            let (sa, ca) = (sin_f64(az), cos_f64(az));
+            let streak_len = 86.0 + f64::from(self.next_unit()) * 28.0;
+            let end = [
+                (f64::from(center[0]) + ca * streak_len) as f32,
+                (f64::from(center[1]) + sa * streak_len) as f32,
+                center[2] + 6.0,
+            ];
+            let _ = self.spawn_tracer(center, end, hot_rgb);
+
+            let speed = 165.0 + f64::from(self.next_unit()) * 75.0;
+            let vz = (18.0 + f64::from(self.next_unit()) * 24.0) as f32;
+            let half_size = 4.5 + self.next_unit() * 2.2;
+            let duration = 0.22 + self.next_unit() * 0.12;
+            let color = if i % 2 == 0 { rgb } else { hot_rgb };
+            self.push_spark(SparkEffect {
+                position: center, velocity: [(ca * speed) as f32, (sa * speed) as f32, vz],
+                half_size, color, shape: sweep_shape, age: 0.0, duration,
+            });
+
+            if element == VfxElement::Shock {
+                let phase_seed = self.next_unit() * std::f32::consts::TAU;
+                self.push_tendril(TendrilArcEffect {
+                    mode: TendrilMode::StaticArc, start: center, end,
+                    orbit_radius: 0.0, orbit_angle: 0.0, orbit_speed: 0.0, orbit_tilt: 0.0,
+                    half_width: 2.1, color: rgb, shape: SHAPE_SHOCK_ARC, phase_seed, age: 0.0, duration: 0.20,
+                });
+            }
+        }
+        true
+    }
+
     fn push_tendril(&mut self, tendril: TendrilArcEffect) {
         if !is_finite_3(tendril.start)
             || !is_finite_3(tendril.end)
