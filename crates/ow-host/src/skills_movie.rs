@@ -1285,10 +1285,20 @@ pub fn maya_skill_fallback_stats_by_grade(skill_id: MayaSkillId) -> Vec<Vec<Skil
                     vec![line("Reflect Chance: ", format!("{}", r * 10), "%")]
                 }
                 MayaSkillId::Sustenance => {
-                    vec![line("Health Regen: +", format!("0.{}", r * 4), "%/s")]
+                    let tenths = r * 4;
+                    vec![line(
+                        "Health Regen: +",
+                        format!("{}.{}", tenths / 10, tenths % 10),
+                        "%/s",
+                    )]
                 }
                 MayaSkillId::LifeTap => {
-                    vec![line("Life Steal: ", format!("0.{}", r * 6), "%")]
+                    let tenths = r * 6;
+                    vec![line(
+                        "Life Steal: ",
+                        format!("{}.{}", tenths / 10, tenths % 10),
+                        "%",
+                    )]
                 }
                 MayaSkillId::Scorn => vec![line("Slag Orb Cooldown: ", "18s".to_string(), "")],
                 MayaSkillId::Flicker => {

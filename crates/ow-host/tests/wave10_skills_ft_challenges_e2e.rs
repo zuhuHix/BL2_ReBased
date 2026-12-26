@@ -31,8 +31,8 @@ use ow_host::inventory_movie::status_tabs::SkillSpendError;
 use ow_host::skill_effects::MayaSkillId;
 use ow_host::skills_movie::{
     LoadedSkillsRuntime, SkillsNavDirection, build_maya_30_skill_branches,
-    maya_skill_display_name, maya_skill_own_words_summary, navigate_skills_tree,
-    skill_info_html,
+    maya_skill_display_name, maya_skill_fallback_stats_by_grade, maya_skill_own_words_summary,
+    navigate_skills_tree, skill_info_html,
 };
 
 #[test]
@@ -233,6 +233,21 @@ fn maya_30_skill_tree_tier_gating_capstones_tooltips_and_respec() {
     assert!(navigate_skills_tree(tree, SkillsNavDirection::Down));
     assert!(navigate_skills_tree(tree, SkillsNavDirection::Down));
     assert!(tree.selected_skill_desc().is_some());
+
+    // Verify exact tenths decimal formatting across ranks 1..=5 for Sustenance and LifeTap.
+    let sustenance = maya_skill_fallback_stats_by_grade(MayaSkillId::Sustenance);
+    let sustenance_nums: Vec<&str> = sustenance[1..=5]
+        .iter()
+        .map(|lines| lines[0].number.as_str())
+        .collect();
+    assert_eq!(sustenance_nums, vec!["0.4", "0.8", "1.2", "1.6", "2.0"]);
+
+    let lifetap = maya_skill_fallback_stats_by_grade(MayaSkillId::LifeTap);
+    let lifetap_nums: Vec<&str> = lifetap[1..=5]
+        .iter()
+        .map(|lines| lines[0].number.as_str())
+        .collect();
+    assert_eq!(lifetap_nums, vec!["0.6", "1.2", "1.8", "2.4", "3.0"]);
 
     // Full respec refunds 100% of spent points and zeroes all invested ranks.
     let refunded = tree.refund_all();
