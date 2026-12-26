@@ -1260,7 +1260,8 @@ impl PlayerSaveGame {
         }
 
         let mut seen_teleporters = BTreeSet::new();
-        let mut clean_teleporters = Vec::with_capacity(self.world.visited_teleporters.len());
+        let mut clean_teleporters =
+            Vec::with_capacity(self.world.visited_teleporters.len().min(MAX_TELEPORTERS));
         for raw_station in self.world.visited_teleporters.drain(..) {
             let trimmed = raw_station.trim();
             if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
@@ -3190,7 +3191,7 @@ fn decode_bank_section(
 }
 
 fn encode_challenge_section(challenges: &[SavedChallengeProgress]) -> Result<Vec<u8>, SaveError> {
-    let mut out = Vec::with_capacity(16 + challenges.len() * 24);
+    let mut out = Vec::with_capacity(challenges.len().saturating_mul(24).saturating_add(16));
     write_len(&mut out, challenges.len())?;
     for ch in challenges {
         write_str_capped(&mut out, &ch.id, MAX_CHALLENGE_ID_LEN, "challenge_progress[].id")?;
