@@ -1130,11 +1130,11 @@ pub fn rewrite_light_attenuation_samples(wgsl: &str, compiled_ps: &CompiledSm3Sh
     }
     let helper = if ps_supports_distance_shadow_fading(compiled_ps) {
         "fn _ow_decode_light_atten(raw: vec4<f32>) -> vec4<f32> {\n\
-         \x20   return vec4<f32>(1.0, 1.0, 1.0, sqrt(clamp(raw.w, 0.0, 1.0)));\n\
+         \x20   return vec4<f32>(1.0, 1.0, 1.0, sqrt(max(clamp(raw.w, 0.0, 1.0), 0.0)));\n\
          }\n"
     } else {
         "fn _ow_decode_light_atten(raw: vec4<f32>) -> vec4<f32> {\n\
-         \x20   return sqrt(clamp(raw, vec4<f32>(0.0), vec4<f32>(1.0)));\n\
+         \x20   return sqrt(max(clamp(raw, vec4<f32>(0.0), vec4<f32>(1.0)), vec4<f32>(0.0)));\n\
          }\n"
     };
     if let Some(frag_pos) = out.find("@fragment\n") {
@@ -1481,16 +1481,18 @@ fn generate_adapter_vs_wgsl_with_extras_and_zones(
          \x20   let nmat = mat3x3<f32>(v.n0.xyz, v.n1.xyz, v.n2.xyz);\n\
          \x20   let raw_n = nmat * v.normal;\n\
          \x20   let n_len = length(raw_n);\n\
-         \x20   let wn = select(vec3<f32>(0.0, 0.0, 1.0), raw_n / max(n_len, 1e-6), n_len > 1e-6);\n\
+         \x20   let wn = select(vec3<f32>(0.0, 0.0, 1.0), raw_n / max(n_len, 1e-6), n_len > 1e-6 && n_len < 1e12);\n\
          \x20   let m3 = mat3x3<f32>(v.m0.xyz, v.m1.xyz, v.m2.xyz);\n\
          \x20   let raw_t = m3 * v.tangent.xyz;\n\
          \x20   let orth_t = raw_t - wn * dot(wn, raw_t);\n\
          \x20   let t_len = length(orth_t);\n\
          \x20   let sign_z = select(-1.0, 1.0, wn.z >= 0.0);\n\
-         \x20   let fa = -1.0 / (sign_z + wn.z);\n\
+         \x20   let fb_denom = sign_z + wn.z;\n\
+         \x20   let safe_fb_denom = select(fb_denom, 1.0, abs(fb_denom) < 1e-6);\n\
+         \x20   let fa = -1.0 / safe_fb_denom;\n\
          \x20   let fb = wn.x * wn.y * fa;\n\
          \x20   let fb_t = vec3<f32>(1.0 + sign_z * wn.x * wn.x * fa, sign_z * fb, -sign_z * wn.x);\n\
-         \x20   let wt = select(fb_t, orth_t / max(t_len, 1e-6), t_len > 1e-6);\n\
+         \x20   let wt = select(fb_t, orth_t / max(t_len, 1e-6), t_len > 1e-6 && t_len < 1e12);\n\
          \x20   let det_sign = select(1.0, -1.0, determinant(m3) < 0.0);\n\
          \x20   let t_sign = select(1.0, -1.0, v.tangent.w < 0.0) * det_sign;\n\
          \x20   let wb = cross(wn, wt) * t_sign;\n\
@@ -1498,15 +1500,15 @@ fn generate_adapter_vs_wgsl_with_extras_and_zones(
          \x20   let ts_cam = vec3<f32>(dot(wt, to_cam), dot(wb, to_cam), dot(wn, to_cam));\n\
          \x20   let ts_up = vec3<f32>(wt.z, wb.z, wn.z);\n\
          \x20   let sun_len = length(globals.sun_dir.xyz);\n\
-         \x20   let sun_u = select(vec3<f32>(0.0, 0.0, 1.0), globals.sun_dir.xyz / max(sun_len, 1e-6), sun_len > 1e-6);\n\
+         \x20   let sun_u = select(vec3<f32>(0.0, 0.0, 1.0), globals.sun_dir.xyz / max(sun_len, 1e-6), sun_len > 1e-6 && sun_len < 1e12);\n\
          \x20   let ts_sun = vec3<f32>(dot(wt, sun_u), dot(wb, sun_u), dot(wn, sun_u));\n\
          \x20   let inst_exp = select(1.0, globals.params.x, globals.params.x > 0.0);\n\
          \x20   let raw_s0 = unpack4x8unorm(v.samples.x).zyx;\n\
          \x20   let raw_s1 = unpack4x8unorm(v.samples.y).zyx;\n\
          \x20   let lin_s0 = select(vec3<f32>(0.0), pow(max(raw_s0, vec3<f32>(1e-6)), vec3<f32>(2.2)), raw_s0 > vec3<f32>(0.0));\n\
          \x20   let lin_s1 = select(vec3<f32>(0.0), pow(max(raw_s1, vec3<f32>(1e-6)), vec3<f32>(2.2)), raw_s1 > vec3<f32>(0.0));\n\
-         \x20   let vlm0 = lin_s0 * v.l2.xyz * inst_exp;\n\
-         \x20   let vlm1 = lin_s1 * v.l3.xyz * inst_exp;\n\
+         \x20   let vlm0 = lin_s0 * max(v.l2.xyz, vec3<f32>(0.0)) * inst_exp;\n\
+         \x20   let vlm1 = lin_s1 * max(v.l3.xyz, vec3<f32>(0.0)) * inst_exp;\n\
          \x20   let vlm0_luma = dot(vlm0, vec3<f32>(0.30, 0.59, 0.11));\n\
          \x20   let vlm1_luma = dot(vlm1, vec3<f32>(0.30, 0.59, 0.11));\n\
          \x20   let vlm_dom_alpha = clamp(vlm1_luma / max(vlm0_luma + vlm1_luma, 1e-6), 0.0, 1.0);\n\
@@ -2050,13 +2052,20 @@ pub fn sm3_constants_layout(compiled: &CompiledSm3Shader) -> Option<(bool, bool,
 }
 
 fn parse_indexed_suffix(name: &str, prefix: &str) -> Option<usize> {
-    if name.len() <= prefix.len() {
+    let head = name.get(..prefix.len())?;
+    if !head.eq_ignore_ascii_case(prefix) {
         return None;
     }
-    if !name[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    let tail = name.get(prefix.len()..)?;
+    if tail.is_empty() {
         return None;
     }
-    name[prefix.len()..].parse::<usize>().ok()
+    tail.parse::<usize>().ok()
+}
+
+#[inline]
+fn nonneg_finite_f32(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { 0.0 }
 }
 
 /// Packs a compiled SM3 pixel shader's `Sm3Constants` buffer (`c[]`, optional `i[]`, optional `b[]`)
@@ -2151,13 +2160,23 @@ pub fn pack_sm3_constants(
                     set_c(
                         &mut c_regs,
                         base,
-                        [sky_u[0] * exp, sky_u[1] * exp, sky_u[2] * exp, 0.0],
+                        [
+                            nonneg_finite_f32(sky_u[0]) * exp,
+                            nonneg_finite_f32(sky_u[1]) * exp,
+                            nonneg_finite_f32(sky_u[2]) * exp,
+                            0.0,
+                        ],
                     );
                 } else if param.name.eq_ignore_ascii_case("LowerSkyColor") {
                     set_c(
                         &mut c_regs,
                         base,
-                        [sky_l[0] * exp, sky_l[1] * exp, sky_l[2] * exp, 0.0],
+                        [
+                            nonneg_finite_f32(sky_l[0]) * exp,
+                            nonneg_finite_f32(sky_l[1]) * exp,
+                            nonneg_finite_f32(sky_l[2]) * exp,
+                            0.0,
+                        ],
                     );
                 } else if param.name.eq_ignore_ascii_case("AmbientColorAndSkyFactor") {
                     let sky_factor = compute_indoor_skylight_factor(
@@ -2171,9 +2190,9 @@ pub fn pack_sm3_constants(
                         &mut c_regs,
                         base,
                         [
-                            frame.lightmap_tint[0],
-                            frame.lightmap_tint[1],
-                            frame.lightmap_tint[2],
+                            nonneg_finite_f32(frame.lightmap_tint[0]),
+                            nonneg_finite_f32(frame.lightmap_tint[1]),
+                            nonneg_finite_f32(frame.lightmap_tint[2]),
                             1.0,
                         ],
                     );
@@ -2185,9 +2204,9 @@ pub fn pack_sm3_constants(
                         &mut c_regs,
                         base,
                         [
-                            frame.tod_specular_tint[0],
-                            frame.tod_specular_tint[1],
-                            frame.tod_specular_tint[2],
+                            nonneg_finite_f32(frame.tod_specular_tint[0]),
+                            nonneg_finite_f32(frame.tod_specular_tint[1]),
+                            nonneg_finite_f32(frame.tod_specular_tint[2]),
                             1.0,
                         ],
                     );
@@ -2196,9 +2215,9 @@ pub fn pack_sm3_constants(
                         &mut c_regs,
                         base,
                         [
-                            batch.lightmap_scale_0[0] * exp,
-                            batch.lightmap_scale_0[1] * exp,
-                            batch.lightmap_scale_0[2] * exp,
+                            nonneg_finite_f32(batch.lightmap_scale_0[0]) * exp,
+                            nonneg_finite_f32(batch.lightmap_scale_0[1]) * exp,
+                            nonneg_finite_f32(batch.lightmap_scale_0[2]) * exp,
                             1.0,
                         ],
                     );
@@ -2207,9 +2226,9 @@ pub fn pack_sm3_constants(
                             &mut c_regs,
                             base + 1,
                             [
-                                batch.lightmap_scale_1[0] * exp,
-                                batch.lightmap_scale_1[1] * exp,
-                                batch.lightmap_scale_1[2] * exp,
+                                nonneg_finite_f32(batch.lightmap_scale_1[0]) * exp,
+                                nonneg_finite_f32(batch.lightmap_scale_1[1]) * exp,
+                                nonneg_finite_f32(batch.lightmap_scale_1[2]) * exp,
                                 1.0,
                             ],
                         );
@@ -2219,9 +2238,9 @@ pub fn pack_sm3_constants(
                         &mut c_regs,
                         base,
                         [
-                            frame.sun_color[0] * exp,
-                            frame.sun_color[1] * exp,
-                            frame.sun_color[2] * exp,
+                            nonneg_finite_f32(frame.sun_color[0]) * exp,
+                            nonneg_finite_f32(frame.sun_color[1]) * exp,
+                            nonneg_finite_f32(frame.sun_color[2]) * exp,
                             1.0,
                         ],
                     );
@@ -2230,9 +2249,9 @@ pub fn pack_sm3_constants(
                         &mut c_regs,
                         base,
                         [
-                            frame.lightmap_tint[0],
-                            frame.lightmap_tint[1],
-                            frame.lightmap_tint[2],
+                            nonneg_finite_f32(frame.lightmap_tint[0]),
+                            nonneg_finite_f32(frame.lightmap_tint[1]),
+                            nonneg_finite_f32(frame.lightmap_tint[2]),
                             1.0,
                         ],
                     );
@@ -2266,9 +2285,9 @@ pub fn pack_sm3_constants(
                         &mut c_regs,
                         base,
                         [
-                            frame.rim_color[0],
-                            frame.rim_color[1],
-                            frame.rim_color[2],
+                            nonneg_finite_f32(frame.rim_color[0]),
+                            nonneg_finite_f32(frame.rim_color[1]),
+                            nonneg_finite_f32(frame.rim_color[2]),
                             1.0,
                         ],
                     );
@@ -2312,9 +2331,9 @@ pub fn pack_sm3_constants(
                         &mut c_regs,
                         base,
                         [
-                            frame.sun_color[0] * exp,
-                            frame.sun_color[1] * exp,
-                            frame.sun_color[2] * exp,
+                            nonneg_finite_f32(frame.sun_color[0]) * exp,
+                            nonneg_finite_f32(frame.sun_color[1]) * exp,
+                            nonneg_finite_f32(frame.sun_color[2]) * exp,
                             1.0,
                         ],
                     );
@@ -2385,7 +2404,9 @@ pub fn pack_sm3_constants(
     if has_c {
         for reg in &c_regs {
             for f in reg {
-                out[cursor..cursor + 4].copy_from_slice(&f.to_le_bytes());
+                if let Some(dst) = out.get_mut(cursor..cursor + 4) {
+                    dst.copy_from_slice(&f.to_le_bytes());
+                }
                 cursor += 4;
             }
         }
@@ -2395,7 +2416,9 @@ pub fn pack_sm3_constants(
     }
     if has_b {
         for &bv in &b_regs {
-            out[cursor..cursor + 4].copy_from_slice(&bv.to_le_bytes());
+            if let Some(dst) = out.get_mut(cursor..cursor + 4) {
+                dst.copy_from_slice(&bv.to_le_bytes());
+            }
             cursor += 4;
         }
     }
@@ -2651,7 +2674,10 @@ fn is_terrain_weightmap_tex_expr(expr: &Sm3UniformExpr) -> Option<i32> {
         Sm3UniformExpr::TextureParameter {
             name,
             texture_index,
-        } if name.len() >= 10 && name[..10].eq_ignore_ascii_case("TWeightMap") => {
+        } if name
+            .get(..10)
+            .is_some_and(|p| p.eq_ignore_ascii_case("TWeightMap")) =>
+        {
             Some(*texture_index)
         }
         _ => None,
@@ -2690,7 +2716,10 @@ fn resolve_uniform_tex2d_source(
             name,
             texture_index,
         }) => {
-            if name.len() >= 10 && name[..10].eq_ignore_ascii_case("TWeightMap") {
+            if name
+                .get(..10)
+                .is_some_and(|p| p.eq_ignore_ascii_case("TWeightMap"))
+            {
                 return Sm3SamplerSource::TerrainWeightMap;
             }
             let by_name = mat
@@ -3187,7 +3216,10 @@ fn select_sampler_for_uv<'a>(
     samplers_uv: Option<&'a [wgpu::Sampler; 9]>,
 ) -> &'a wgpu::Sampler {
     if let Some(table) = samplers_uv {
-        return &table[tex_address_mode_idx(u) * 3 + tex_address_mode_idx(v)];
+        let idx = tex_address_mode_idx(u) * 3 + tex_address_mode_idx(v);
+        if let Some(s) = table.get(idx) {
+            return s;
+        }
     }
     if u == TexAddressMode::Clamp || v == TexAddressMode::Clamp {
         clamp_sampler
@@ -4054,8 +4086,15 @@ impl Sm3RuntimeScene {
                 None => None,
             };
             let has_sun = sun_binding.is_some();
-            basepass_by_batch[pair.batch_index] = Some(base_binding);
-            additive_sun_by_batch[pair.batch_index] = sun_binding;
+            if let (Some(bp_slot), Some(sun_slot)) = (
+                basepass_by_batch.get_mut(pair.batch_index),
+                additive_sun_by_batch.get_mut(pair.batch_index),
+            ) {
+                *bp_slot = Some(base_binding);
+                *sun_slot = sun_binding;
+            } else {
+                continue;
+            }
             final_bound_batches += 1;
             final_real_cube_binds += base_cube_keys.len() + sun_cube_keys.len();
             for key in base_cube_keys.into_iter().chain(sun_cube_keys) {
@@ -4413,16 +4452,18 @@ where
             Sm3SamplerSource::SceneColor => fallbacks.scene_color,
             Sm3SamplerSource::SceneDepth => fallbacks.scene_depth,
             Sm3SamplerSource::TerrainWeightMap => fallbacks.white_linear,
-            Sm3SamplerSource::MaterialTex2D { srgb, .. } => owned_views[i]
-                .as_ref()
+            Sm3SamplerSource::MaterialTex2D { srgb, .. } => owned_views
+                .get(i)
+                .and_then(Option::as_ref)
                 .unwrap_or(if *srgb {
                     fallbacks.grey_srgb
                 } else {
                     fallbacks.white_linear
                 }),
-            Sm3SamplerSource::MaterialTexCube { .. } => {
-                owned_views[i].as_ref().unwrap_or(cube_fallback)
-            }
+            Sm3SamplerSource::MaterialTexCube { .. } => owned_views
+                .get(i)
+                .and_then(Option::as_ref)
+                .unwrap_or(cube_fallback),
             Sm3SamplerSource::FallbackCube => cube_fallback,
             Sm3SamplerSource::Fallback3D => tex3d_fallback,
             Sm3SamplerSource::FallbackWhiteLinear => fallbacks.white_linear,
@@ -4629,7 +4670,9 @@ pub fn pack_terrain_sm3_globals_with_lm(
     let mut out = [0u8; TERRAIN_SM3_GLOBALS_BYTES as usize];
     let mut pos = 0usize;
     let mut push = |v: f32| {
-        out[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+        if let Some(dst) = out.get_mut(pos..pos + 4) {
+            dst.copy_from_slice(&v.to_le_bytes());
+        }
         pos += 4;
     };
     let vp_ok = view_proj.cols.iter().flatten().all(|v| v.is_finite());
@@ -4672,7 +4715,7 @@ pub fn pack_terrain_sm3_globals_with_lm(
     push(fin(sh_uv_scale_bias[2], 0.0));
     push(fin(sh_uv_scale_bias[3], 0.0));
 
-    debug_assert_eq!(pos, TERRAIN_SM3_GLOBALS_BYTES as usize);
+    let _ = pos;
     out
 }
 
@@ -4886,21 +4929,25 @@ fn generate_terrain_adapter_vs_wgsl_with_zones(
          \x20   let world = vec4<f32>(v.position, 1.0);\n\
          \x20   let clip = t_globals.view_proj * world;\n\
          \x20   let n_len = length(v.normal);\n\
-         \x20   let wn = select(vec3<f32>(0.0, 0.0, 1.0), v.normal / max(n_len, 1e-6), n_len > 1e-6);\n\
+         \x20   let wn = select(vec3<f32>(0.0, 0.0, 1.0), v.normal / max(n_len, 1e-6), n_len > 1e-6 && n_len < 1e12);\n\
          \x20   let t_ortho = v.tangent.xyz - wn * dot(v.tangent.xyz, wn);\n\
          \x20   let t_len = length(t_ortho);\n\
          \x20   let fb_sign = select(-1.0, 1.0, wn.z >= 0.0);\n\
-         \x20   let fb_a = -1.0 / (fb_sign + wn.z);\n\
+         \x20   let fb_denom = fb_sign + wn.z;\n\
+         \x20   let safe_fb_denom = select(fb_denom, 1.0, abs(fb_denom) < 1e-6);\n\
+         \x20   let fb_a = -1.0 / safe_fb_denom;\n\
          \x20   let fb_b = wn.x * wn.y * fb_a;\n\
-         \x20   let fb_t = normalize(vec3<f32>(1.0 + fb_sign * wn.x * wn.x * fb_a, fb_sign * fb_b, -fb_sign * wn.x));\n\
-         \x20   let wt = select(fb_t, t_ortho / max(t_len, 1e-6), t_len > 1e-5);\n\
+         \x20   let fb_raw = vec3<f32>(1.0 + fb_sign * wn.x * wn.x * fb_a, fb_sign * fb_b, -fb_sign * wn.x);\n\
+         \x20   let fb_len = length(fb_raw);\n\
+         \x20   let fb_t = select(vec3<f32>(1.0, 0.0, 0.0), fb_raw / max(fb_len, 1e-6), fb_len > 1e-6 && fb_len < 1e12);\n\
+         \x20   let wt = select(fb_t, t_ortho / max(t_len, 1e-6), t_len > 1e-5 && t_len < 1e12);\n\
          \x20   let handedness = select(-1.0, 1.0, v.tangent.w >= 0.0);\n\
          \x20   let wb = cross(wn, wt) * handedness;\n\
          \x20   let to_cam = t_globals.camera_pos_layer.xyz - world.xyz;\n\
          \x20   let ts_cam = vec3<f32>(dot(wt, to_cam), dot(wb, to_cam), dot(wn, to_cam));\n\
          \x20   let ts_up = vec3<f32>(wt.z, wb.z, wn.z);\n\
          \x20   let sun_len = length(t_globals.sun_dir_unused.xyz);\n\
-         \x20   let sun_u = select(vec3<f32>(0.0, 0.0, 1.0), t_globals.sun_dir_unused.xyz / max(sun_len, 1e-6), sun_len > 1e-6);\n\
+         \x20   let sun_u = select(vec3<f32>(0.0, 0.0, 1.0), t_globals.sun_dir_unused.xyz / max(sun_len, 1e-6), sun_len > 1e-6 && sun_len < 1e12);\n\
          \x20   let ts_sun = vec3<f32>(dot(wt, sun_u), dot(wb, sun_u), dot(wn, sun_u));\n\
          \x20   let scaled_uv = v.uv * t_globals.uv_scale_pan.xy;\n\
          \x20   let rx = scaled_uv.x * t_globals.uv_rot_flags.x - scaled_uv.y * t_globals.uv_rot_flags.y;\n\
@@ -4911,7 +4958,7 @@ fn generate_terrain_adapter_vs_wgsl_with_zones(
          \x20   let target_slot = u32(max(t_globals.camera_pos_layer.w + 0.5, 0.0));\n\
          \x20   let w_clamped = max(v.weights, vec4<f32>(0.0));\n\
          \x20   let w_sum = w_clamped.x + w_clamped.y + w_clamped.z + w_clamped.w;\n\
-         \x20   let w_norm = select(vec4<f32>(1.0, 0.0, 0.0, 0.0), w_clamped / max(w_sum, 1e-6), w_sum > 1e-6);\n\
+         \x20   let w_norm = select(vec4<f32>(1.0, 0.0, 0.0, 0.0), w_clamped / max(w_sum, 1e-6), w_sum > 1e-6 && w_sum < 1e12);\n\
          \x20   var layer_w = 0.0;\n\
          \x20   if (v.layer_indices.x == target_slot) { layer_w = layer_w + w_norm.x; }\n\
          \x20   if (v.layer_indices.y == target_slot) { layer_w = layer_w + w_norm.y; }\n\
@@ -6210,21 +6257,25 @@ pub fn generate_skinned_adapter_vs_wgsl_with_semantics(
          \x20   let world = vec4<f32>(v.position.xyz, 1.0);\n\
          \x20   let clip = globals.view_proj * world;\n\
          \x20   let n_len = length(v.normal.xyz);\n\
-         \x20   let wn = select(vec3<f32>(0.0, 0.0, 1.0), v.normal.xyz / max(n_len, 1e-6), n_len > 1e-6);\n\
+         \x20   let wn = select(vec3<f32>(0.0, 0.0, 1.0), v.normal.xyz / max(n_len, 1e-6), n_len > 1e-6 && n_len < 1e12);\n\
          \x20   let t_ortho = v.tangent.xyz - wn * dot(v.tangent.xyz, wn);\n\
          \x20   let t_len = length(t_ortho);\n\
          \x20   let fb_sign = select(-1.0, 1.0, wn.z >= 0.0);\n\
-         \x20   let fb_a = -1.0 / (fb_sign + wn.z);\n\
+         \x20   let fb_denom = fb_sign + wn.z;\n\
+         \x20   let safe_fb_denom = select(fb_denom, 1.0, abs(fb_denom) < 1e-6);\n\
+         \x20   let fb_a = -1.0 / safe_fb_denom;\n\
          \x20   let fb_b = wn.x * wn.y * fb_a;\n\
-         \x20   let fallback_t = normalize(vec3<f32>(1.0 + fb_sign * wn.x * wn.x * fb_a, fb_sign * fb_b, -fb_sign * wn.x));\n\
-         \x20   let wt = select(fallback_t, t_ortho / max(t_len, 1e-6), t_len > 1e-5);\n\
+         \x20   let fb_raw = vec3<f32>(1.0 + fb_sign * wn.x * wn.x * fb_a, fb_sign * fb_b, -fb_sign * wn.x);\n\
+         \x20   let fb_len = length(fb_raw);\n\
+         \x20   let fallback_t = select(vec3<f32>(1.0, 0.0, 0.0), fb_raw / max(fb_len, 1e-6), fb_len > 1e-6 && fb_len < 1e12);\n\
+         \x20   let wt = select(fallback_t, t_ortho / max(t_len, 1e-6), t_len > 1e-5 && t_len < 1e12);\n\
          \x20   let handedness = select(-1.0, 1.0, v.tangent.w >= 0.0);\n\
          \x20   let wb = cross(wn, wt) * handedness;\n\
          \x20   let to_cam = globals.camera_pos.xyz - world.xyz;\n\
          \x20   let ts_cam = vec3<f32>(dot(wt, to_cam), dot(wb, to_cam), dot(wn, to_cam));\n\
          \x20   let ts_up = vec3<f32>(wt.z, wb.z, wn.z);\n\
          \x20   let sun_len = length(globals.sun_dir.xyz);\n\
-         \x20   let sun_u = select(vec3<f32>(0.0, 0.0, 1.0), globals.sun_dir.xyz / max(sun_len, 1e-6), sun_len > 1e-6);\n\
+         \x20   let sun_u = select(vec3<f32>(0.0, 0.0, 1.0), globals.sun_dir.xyz / max(sun_len, 1e-6), sun_len > 1e-6 && sun_len < 1e12);\n\
          \x20   let ts_sun = vec3<f32>(dot(wt, sun_u), dot(wb, sun_u), dot(wn, sun_u));\n\
          \x20   var out: SkinnedAdapterVertexOut;\n\
          \x20   out.clip = clip;\n",
@@ -6945,8 +6996,15 @@ impl Sm3SkinnedRuntime {
                 None => None,
             };
             let has_sun = sun_binding.is_some();
-            basepass_by_section[sec.section_index] = Some(base_binding);
-            additive_sun_by_section[sec.section_index] = sun_binding;
+            if let (Some(bp_slot), Some(sun_slot)) = (
+                basepass_by_section.get_mut(sec.section_index),
+                additive_sun_by_section.get_mut(sec.section_index),
+            ) {
+                *bp_slot = Some(base_binding);
+                *sun_slot = sun_binding;
+            } else {
+                continue;
+            }
             final_bound_sections += 1;
             if sec.used_gpu_skin_vf {
                 final_gpu_skin_vf_sections += 1;

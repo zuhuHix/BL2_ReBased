@@ -230,66 +230,82 @@ impl DecalMaterialSpec {
         atten: f32,
         fog_transmittance: f32,
     ) -> [f32; 3] {
+        let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let tex_rgb = [fin(tex_rgb[0]), fin(tex_rgb[1]), fin(tex_rgb[2])];
         let c_mod = match self.channel_mode {
             DecalChannelMode::Rgb => tex_rgb,
             DecalChannelMode::BlueChannel => [tex_rgb[2]; 3],
             DecalChannelMode::GreenChannelNeutralLerp { neutral_lerp } => {
                 let g = tex_rgb[1];
                 [
-                    g + (1.0 - g) * neutral_lerp[0],
-                    g + (1.0 - g) * neutral_lerp[1],
-                    g + (1.0 - g) * neutral_lerp[2],
+                    g + (1.0 - g) * fin(neutral_lerp[0]),
+                    g + (1.0 - g) * fin(neutral_lerp[1]),
+                    g + (1.0 - g) * fin(neutral_lerp[2]),
                 ]
             }
-            DecalChannelMode::RgbPlusBrightness { brightness } => [
-                tex_rgb[0] + brightness,
-                tex_rgb[1] + brightness,
-                tex_rgb[2] + brightness,
-            ],
+            DecalChannelMode::RgbPlusBrightness { brightness } => {
+                let b = fin(brightness);
+                [tex_rgb[0] + b, tex_rgb[1] + b, tex_rgb[2] + b]
+            }
             DecalChannelMode::TranslucentRedAlpha { diffuse_scale, .. } => [
-                tex_rgb[0] * diffuse_scale[0],
-                tex_rgb[1] * diffuse_scale[1],
-                tex_rgb[2] * diffuse_scale[2],
+                tex_rgb[0] * fin(diffuse_scale[0]),
+                tex_rgb[1] * fin(diffuse_scale[1]),
+                tex_rgb[2] * fin(diffuse_scale[2]),
             ],
             DecalChannelMode::TranslucentConstantRedAlpha {
                 constant_diffuse, ..
-            } => constant_diffuse,
+            } => [
+                fin(constant_diffuse[0]),
+                fin(constant_diffuse[1]),
+                fin(constant_diffuse[2]),
+            ],
         };
-        let t_fog = fog_transmittance.clamp(0.0, 1.0);
-        let scale = t_fog * t_fog * atten.clamp(0.0, 1.0);
+        let t_fog = fin(fog_transmittance).clamp(0.0, 1.0);
+        let scale = t_fog * t_fog * fin(atten).clamp(0.0, 1.0);
         [
-            1.0 + scale * (c_mod[0] - 1.0).min(3.0),
-            1.0 + scale * (c_mod[1] - 1.0).min(3.0),
-            1.0 + scale * (c_mod[2] - 1.0).min(3.0),
+            fin(1.0 + scale * (fin(c_mod[0]) - 1.0).min(3.0)),
+            fin(1.0 + scale * (fin(c_mod[1]) - 1.0).min(3.0)),
+            fin(1.0 + scale * (fin(c_mod[2]) - 1.0).min(3.0)),
         ]
     }
 
     /// Evaluates the compiled `BLEND_Translucent` decal diffuse colour and alpha for one sampled
     /// `tex_rgba` and decal depth/angle attenuation `atten` (`basepass_fog_sky_spec.md` §3.2).
     pub fn evaluate_translucent(&self, tex_rgba: [f32; 4], atten: f32) -> ([f32; 3], f32) {
-        let a = atten.clamp(0.0, 1.0);
+        let fin = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let tex_rgba = [
+            fin(tex_rgba[0]),
+            fin(tex_rgba[1]),
+            fin(tex_rgba[2]),
+            fin(tex_rgba[3]),
+        ];
+        let a = fin(atten).clamp(0.0, 1.0);
         match self.channel_mode {
             DecalChannelMode::TranslucentRedAlpha {
                 diffuse_scale,
                 alpha_scale,
             } => (
                 [
-                    tex_rgba[0] * diffuse_scale[0],
-                    tex_rgba[1] * diffuse_scale[1],
-                    tex_rgba[2] * diffuse_scale[2],
+                    fin(tex_rgba[0] * fin(diffuse_scale[0])),
+                    fin(tex_rgba[1] * fin(diffuse_scale[1])),
+                    fin(tex_rgba[2] * fin(diffuse_scale[2])),
                 ],
-                (tex_rgba[0] * alpha_scale * a).clamp(0.0, 1.0),
+                fin(tex_rgba[0] * fin(alpha_scale) * a).clamp(0.0, 1.0),
             ),
             DecalChannelMode::TranslucentConstantRedAlpha {
                 constant_diffuse,
                 alpha_scale,
             } => (
-                constant_diffuse,
-                (tex_rgba[0] * alpha_scale * a).clamp(0.0, 1.0),
+                [
+                    fin(constant_diffuse[0]),
+                    fin(constant_diffuse[1]),
+                    fin(constant_diffuse[2]),
+                ],
+                fin(tex_rgba[0] * fin(alpha_scale) * a).clamp(0.0, 1.0),
             ),
             _ => (
                 [tex_rgba[0], tex_rgba[1], tex_rgba[2]],
-                (tex_rgba[3] * a).clamp(0.0, 1.0),
+                fin(tex_rgba[3] * a).clamp(0.0, 1.0),
             ),
         }
     }
@@ -382,12 +398,18 @@ pub fn decal_material_spec(
         };
     }
     if leaf.eq_ignore_ascii_case("Mat_DecalSnow") {
+        let diffuse_scale = color_multiplier_override
+            .filter(|c| c.iter().all(|v| v.is_finite() && *v >= 0.0))
+            .unwrap_or([1.0, 1.0, 1.0]);
+        let alpha_scale = opacity_override
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or(1.0);
         return DecalMaterialSpec {
             blend: blend_override.unwrap_or(Blend::Translucent),
             unlit: unlit_override.unwrap_or(false),
             channel_mode: DecalChannelMode::TranslucentRedAlpha {
-                diffuse_scale: color_multiplier_override.unwrap_or([1.0, 1.0, 1.0]),
-                alpha_scale: opacity_override.unwrap_or(1.0),
+                diffuse_scale,
+                alpha_scale,
             },
         };
     }
@@ -409,8 +431,12 @@ pub fn decal_material_spec(
     let unlit = unlit_override.unwrap_or(matches!(blend, Blend::Modulate | Blend::Additive));
     let channel_mode = if blend == Blend::Translucent {
         DecalChannelMode::TranslucentRedAlpha {
-            diffuse_scale: color_multiplier_override.unwrap_or([1.0, 1.0, 1.0]),
-            alpha_scale: opacity_override.unwrap_or(1.0),
+            diffuse_scale: color_multiplier_override
+                .filter(|c| c.iter().all(|v| v.is_finite() && *v >= 0.0))
+                .unwrap_or([1.0, 1.0, 1.0]),
+            alpha_scale: opacity_override
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or(1.0),
         }
     } else {
         DecalChannelMode::Rgb
@@ -1039,13 +1065,10 @@ pub fn transform_aabb(
     local: ([f32; 3], [f32; 3]),
     world: &Mat4,
 ) -> Option<([f32; 3], [f32; 3])> {
-    let (lmin, lmax) = local;
-    if !lmin.iter().all(|c| c.is_finite())
-        || !lmax.iter().all(|c| c.is_finite())
-        || !world.is_finite()
-    {
+    if !is_valid_aabb(local) || !world.is_finite() {
         return None;
     }
+    let (lmin, lmax) = local;
     let mut wmin = [f32::INFINITY; 3];
     let mut wmax = [f32::NEG_INFINITY; 3];
     for &x in &[lmin[0], lmax[0]] {
@@ -2674,10 +2697,14 @@ fn aabb_overlaps(a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3])) -> bool {
 
 /// Euclidean diagonal length of a world-space AABB `(min, max)` in `f64` using `ow_core::num::sqrt_f64`.
 pub fn aabb_diagonal_f64(bounds: ([f32; 3], [f32; 3])) -> f64 {
+    if !is_valid_aabb(bounds) {
+        return 0.0;
+    }
     let dx = f64::from(bounds.1[0]) - f64::from(bounds.0[0]);
     let dy = f64::from(bounds.1[1]) - f64::from(bounds.0[1]);
     let dz = f64::from(bounds.1[2]) - f64::from(bounds.0[2]);
-    sqrt_f64(dx * dx + dy * dy + dz * dz)
+    let d = sqrt_f64(dx * dx + dy * dy + dz * dz);
+    if d.is_finite() { d } else { 0.0 }
 }
 
 fn spatial_cell_coord(v: f64, cell_size: f64) -> i32 {
@@ -2708,6 +2735,13 @@ pub fn split_wide_opaque_batch(
     local_bounds: ([f32; 3], [f32; 3]),
     full_bounds: ([f32; 3], [f32; 3]),
 ) -> Vec<Batch> {
+    if instances.is_empty() {
+        return vec![Batch {
+            key,
+            instances,
+            bounds: None,
+        }];
+    }
     if !is_valid_aabb(local_bounds) || !is_valid_aabb(full_bounds) {
         return vec![Batch {
             key,
@@ -2786,7 +2820,9 @@ pub fn split_wide_opaque_batch(
             let Some(only_idx) = cells.get(&sk).and_then(|v| (v.len() == 1).then_some(v[0])) else {
                 continue;
             };
-            let sc = items[only_idx].2;
+            let Some(&(_, _, sc)) = items.get(only_idx) else {
+                continue;
+            };
             let mut best_neighbor: Option<(f64, (i32, i32, i32))> = None;
             for dx in -1..=1 {
                 for dy in -1..=1 {
@@ -2805,14 +2841,21 @@ pub fn split_wide_opaque_batch(
                         if nlist.is_empty() {
                             continue;
                         }
-                        let inv = 1.0 / (nlist.len() as f64);
                         let mut nc = [0.0f64; 3];
+                        let mut valid_n = 0usize;
                         for &ni in nlist {
-                            let c = items[ni].2;
+                            let Some(&(_, _, c)) = items.get(ni) else {
+                                continue;
+                            };
                             nc[0] += c[0];
                             nc[1] += c[1];
                             nc[2] += c[2];
+                            valid_n += 1;
                         }
+                        if valid_n == 0 {
+                            continue;
+                        }
+                        let inv = 1.0 / (valid_n as f64);
                         nc[0] *= inv;
                         nc[1] *= inv;
                         nc[2] *= inv;
@@ -2866,7 +2909,9 @@ pub fn split_wide_opaque_batch(
             let mut sum = [0.0f64; 3];
             let mut n = 0usize;
             for &i in idxs {
-                let c = items[i].2;
+                let Some(&(_, _, c)) = items.get(i) else {
+                    continue;
+                };
                 sum[0] += c[0];
                 sum[1] += c[1];
                 sum[2] += c[2];
@@ -2923,7 +2968,9 @@ pub fn split_wide_opaque_batch(
         let mut sub_instances = Vec::with_capacity(idxs.len());
         let mut sub_bounds: Option<([f32; 3], [f32; 3])> = None;
         for idx in idxs {
-            let (inst, ib, _) = items[idx];
+            let Some(&(inst, ib, _)) = items.get(idx) else {
+                continue;
+            };
             sub_instances.push(inst);
             sub_bounds = Some(match sub_bounds {
                 Some(prev) => union_aabb(prev, ib),
@@ -2955,25 +3002,36 @@ fn clip_poly_plane(
     keep_ge: bool,
 ) {
     dst.clear();
-    if src.len() < 3 {
+    if src.len() < 3 || axis >= 3 || !bound.is_finite() {
         return;
     }
+    let Some(mut prev) = src.last().copied() else {
+        return;
+    };
     let inside = |p: [f64; 3]| if keep_ge { p[axis] >= bound } else { p[axis] <= bound };
-    let mut prev = src[src.len() - 1];
     let mut prev_in = inside(prev);
     for &curr in src {
+        if !curr.iter().all(|v| v.is_finite()) {
+            dst.clear();
+            return;
+        }
         let curr_in = inside(curr);
         if curr_in != prev_in {
             let denom = curr[axis] - prev[axis];
-            if denom.abs() > 1e-12 {
-                let t = ((bound - prev[axis]) / denom).clamp(0.0, 1.0);
-                let mut hit = [
-                    prev[0] + (curr[0] - prev[0]) * t,
-                    prev[1] + (curr[1] - prev[1]) * t,
-                    prev[2] + (curr[2] - prev[2]) * t,
-                ];
-                hit[axis] = bound;
-                dst.push(hit);
+            if denom.is_finite() && denom.abs() > 1e-12 {
+                let raw_t = (bound - prev[axis]) / denom;
+                if raw_t.is_finite() {
+                    let t = raw_t.clamp(0.0, 1.0);
+                    let mut hit = [
+                        prev[0] + (curr[0] - prev[0]) * t,
+                        prev[1] + (curr[1] - prev[1]) * t,
+                        prev[2] + (curr[2] - prev[2]) * t,
+                    ];
+                    hit[axis] = bound;
+                    if hit.iter().all(|v| v.is_finite()) {
+                        dst.push(hit);
+                    }
+                }
             }
         }
         if curr_in {
@@ -2992,24 +3050,39 @@ fn clip_poly_2d_halfspace(
     c: f64,
 ) {
     dst.clear();
-    if src.len() < 3 {
+    if src.len() < 3 || !a.is_finite() || !b.is_finite() || !c.is_finite() {
         return;
     }
+    let Some(mut prev) = src.last().copied() else {
+        return;
+    };
     let eval = |p: [f64; 2]| a * p[0] + b * p[1] + c;
-    let mut prev = src[src.len() - 1];
     let mut prev_val = eval(prev);
+    if !prev_val.is_finite() {
+        return;
+    }
     let mut prev_in = prev_val >= 0.0;
     for &curr in src {
         let curr_val = eval(curr);
+        if !curr_val.is_finite() {
+            dst.clear();
+            return;
+        }
         let curr_in = curr_val >= 0.0;
         if curr_in != prev_in {
             let denom = prev_val - curr_val;
-            if denom.abs() > 1e-12 {
-                let t = (prev_val / denom).clamp(0.0, 1.0);
-                dst.push([
-                    prev[0] + (curr[0] - prev[0]) * t,
-                    prev[1] + (curr[1] - prev[1]) * t,
-                ]);
+            if denom.is_finite() && denom.abs() > 1e-12 {
+                let raw_t = prev_val / denom;
+                if raw_t.is_finite() {
+                    let t = raw_t.clamp(0.0, 1.0);
+                    let hit = [
+                        prev[0] + (curr[0] - prev[0]) * t,
+                        prev[1] + (curr[1] - prev[1]) * t,
+                    ];
+                    if hit[0].is_finite() && hit[1].is_finite() {
+                        dst.push(hit);
+                    }
+                }
             }
         }
         if curr_in {
@@ -3250,6 +3323,9 @@ fn clip_decal_to_scene_walls(
         d_max[k] = (mid_k + ext) as f32;
     }
     let decal_aabb = (d_min, d_max);
+    if !is_valid_aabb(decal_aabb) {
+        return None;
+    }
 
     let mut candidates: Vec<ClippedDecalCandidate> = Vec::new();
     let mut poly_a: Vec<[f64; 3]> = Vec::with_capacity(12);
@@ -3268,12 +3344,13 @@ fn clip_decal_to_scene_walls(
         ]
     };
 
-    'collect: for batch in &plan.batches[..base_batches_len] {
+    let capped_batches_len = base_batches_len.min(plan.batches.len());
+    'collect: for batch in &plan.batches[..capped_batches_len] {
         if !is_opaque_decal_receiver_batch(plan, batch) {
             continue;
         }
         if let Some(batch_bounds) = batch.bounds
-            && !aabb_overlaps(batch_bounds, decal_aabb)
+            && (!is_valid_aabb(batch_bounds) || !aabb_overlaps(batch_bounds, decal_aabb))
         {
             continue;
         }
@@ -3290,7 +3367,9 @@ fn clip_decal_to_scene_walls(
         let end = start
             .saturating_add(section.index_count as usize)
             .min(mesh.indices.len());
-        let sec_indices = &mesh.indices[start..end];
+        let Some(sec_indices) = mesh.indices.get(start..end) else {
+            continue;
+        };
 
         for inst in &batch.instances {
             let Some(inst_bounds) = transform_aabb(local_bounds, &inst.world) else {
@@ -3319,6 +3398,12 @@ fn clip_decal_to_scene_walls(
                 let w0 = inst.world.apply([v0.position[0], v0.position[1], v0.position[2], 1.0]);
                 let w1 = inst.world.apply([v1.position[0], v1.position[1], v1.position[2], 1.0]);
                 let w2 = inst.world.apply([v2.position[0], v2.position[1], v2.position[2], 1.0]);
+                if !w0[..3].iter().all(|v| v.is_finite())
+                    || !w1[..3].iter().all(|v| v.is_finite())
+                    || !w2[..3].iter().all(|v| v.is_finite())
+                {
+                    continue;
+                }
                 let p0 = [f64::from(w0[0]), f64::from(w0[1]), f64::from(w0[2])];
                 let p1 = [f64::from(w1[0]), f64::from(w1[1]), f64::from(w1[2])];
                 let p2 = [f64::from(w2[0]), f64::from(w2[1]), f64::from(w2[2])];
@@ -3477,32 +3562,53 @@ fn clip_decal_to_scene_walls(
         let Ok(base) = u32::try_from(vertices.len()) else {
             break 'emit;
         };
+        let mut poly_verts: Vec<Vertex> = Vec::with_capacity(poly_a.len());
+        let mut poly_ok = true;
         for &[lx, ly, ld] in &poly_a {
-            let wx = basis.center_raw[0]
+            let wx = (basis.center_raw[0]
                 + basis.u[0] * (lx * basis.w)
                 + basis.v[0] * (ly * basis.h)
-                + basis.n[0] * (ld + bias);
-            let wy = basis.center_raw[1]
+                + basis.n[0] * (ld + bias)) as f32;
+            let wy = (basis.center_raw[1]
                 + basis.u[1] * (lx * basis.w)
                 + basis.v[1] * (ly * basis.h)
-                + basis.n[1] * (ld + bias);
-            let wz = basis.center_raw[2]
+                + basis.n[1] * (ld + bias)) as f32;
+            let wz = (basis.center_raw[2]
                 + basis.u[2] * (lx * basis.w)
                 + basis.v[2] * (ly * basis.h)
-                + basis.n[2] * (ld + bias);
+                + basis.n[2] * (ld + bias)) as f32;
             let uv = [ox + (lx as f32 + 0.5) * tx, oy + (ly as f32 + 0.5) * ty];
-            vertices.push(Vertex {
-                position: [wx as f32, wy as f32, wz as f32],
+            if !wx.is_finite()
+                || !wy.is_finite()
+                || !wz.is_finite()
+                || !uv[0].is_finite()
+                || !uv[1].is_finite()
+            {
+                poly_ok = false;
+                break;
+            }
+            poly_verts.push(Vertex {
+                position: [wx, wy, wz],
                 normal: out_normal,
                 uv,
                 lightmap_uv: uv,
             });
         }
-        let m = poly_a.len();
+        if !poly_ok || poly_verts.len() < 3 {
+            continue;
+        }
+        let m = poly_verts.len();
+        vertices.extend(poly_verts);
         for i in 1..(m - 1) {
+            let (Ok(i1), Ok(i2)) = (u32::try_from(i), u32::try_from(i + 1)) else {
+                break 'emit;
+            };
+            let (Some(v1), Some(v2)) = (base.checked_add(i1), base.checked_add(i2)) else {
+                break 'emit;
+            };
             indices.push(base);
-            indices.push(base + i as u32);
-            indices.push(base + (i + 1) as u32);
+            indices.push(v1);
+            indices.push(v2);
             emitted_tris += 1;
             if emitted_tris >= DECAL_MAX_CLIPPED_TRIS {
                 break 'emit;
