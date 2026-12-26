@@ -273,9 +273,7 @@ pub(crate) fn real(r: &mut Reader<'_>) -> Result<f32, AssetError> {
 /// An `i32` element count whose `stride`-byte elements fit between the cursor and the reader's end (C++ `count`).
 pub(crate) fn count(r: &mut Reader<'_>, stride: usize) -> Result<usize, AssetError> {
     check(stride != 0, AssetError::ZeroStride)?;
-    let number = r.i32()?;
-    check(number >= 0, AssetError::NegativeCount)?;
-    let number = number as usize;
+    let number = usize::try_from(r.i32()?).map_err(|_| AssetError::NegativeCount)?;
     let end = r.bytes().len().min(r.limit());
     check(
         r.pos() <= end && number <= (end - r.pos()) / stride,
@@ -590,6 +588,14 @@ impl CompressedTextureAsset {
         let mut mips = Vec::with_capacity(self.mips.len());
         let mut total_decoded = 0usize;
         for mip in self.mips {
+            let expected = self.format.expected_bytes(mip.width, mip.height)?;
+            check(mip.data.len() == expected, AssetError::DxtSize)?;
+            let rgba_len =
+                rgba_byte_len(mip.width, mip.height).map_err(|_| AssetError::DecodedLimit)?;
+            check(
+                rgba_len <= 512 * MIB && total_decoded <= 512 * MIB - rgba_len,
+                AssetError::DecodedLimit,
+            )?;
             let rgba = self.format.decode_rgba(&mip.data, mip.width, mip.height)?;
             check(
                 rgba.len() <= 512 * MIB && total_decoded <= 512 * MIB - rgba.len(),
@@ -1015,6 +1021,37 @@ fn read_mips(
             parsed.object_end,
             record,
         )?;
+        // Validate dimensions, payload byte count, and cumulative 512 MiB decoded budget before
+        // allocating a full RGBA buffer so oversized multi-mip chains fail fast without OOM, while
+        // preserving exact C++ error precedence (TextureDimensions -> format size -> DecodedLimit).
+        match parsed.format {
+            PixelFormat::G8 => {
+                texture_dimensions(record.width, record.height)?;
+                let expected = usize::try_from(record.width)
+                    .ok()
+                    .and_then(|w| usize::try_from(record.height).ok().and_then(|h| w.checked_mul(h)))
+                    .ok_or(AssetError::TextureDimensions)?;
+                check(payload.len() == expected, AssetError::G8Size)?;
+            }
+            PixelFormat::A8R8G8B8 => {
+                let expected = rgba_byte_len(record.width, record.height)?;
+                check(payload.len() == expected, AssetError::ArgbSize)?;
+            }
+            PixelFormat::Dxt1 => {
+                let expected = CompressedFormat::Bc1.expected_bytes(record.width, record.height)?;
+                check(payload.len() == expected, AssetError::DxtSize)?;
+            }
+            PixelFormat::Dxt5 => {
+                let expected = CompressedFormat::Bc3.expected_bytes(record.width, record.height)?;
+                check(payload.len() == expected, AssetError::DxtSize)?;
+            }
+        }
+        let decoded_rgba_len =
+            rgba_byte_len(record.width, record.height).map_err(|_| AssetError::DecodedLimit)?;
+        check(
+            decoded_rgba_len <= 512 * MIB && total_decoded <= 512 * MIB - decoded_rgba_len,
+            AssetError::DecodedLimit,
+        )?;
         let rgba = match parsed.format {
             PixelFormat::G8 => grayscale(&payload, record.width, record.height)?,
             PixelFormat::A8R8G8B8 => argb(payload.into_owned(), record.width, record.height)?,
@@ -1082,10 +1119,8 @@ fn read_mips_for_gpu(
             )?;
             let expected = format.expected_bytes(record.width, record.height)?;
             check(payload.len() == expected, AssetError::DxtSize)?;
-            let decoded_rgba_len = (record.width as usize)
-                .checked_mul(record.height as usize)
-                .and_then(|px| px.checked_mul(4))
-                .ok_or(AssetError::DecodedLimit)?;
+            let decoded_rgba_len = rgba_byte_len(record.width, record.height)
+                .map_err(|_| AssetError::DecodedLimit)?;
             check(
                 decoded_rgba_len <= 512 * MIB && total_decoded <= 512 * MIB - decoded_rgba_len,
                 AssetError::DecodedLimit,
@@ -1176,7 +1211,8 @@ fn read_name_cow<'a>(r: &mut Reader<'_>, names: &'a [String]) -> Result<Cow<'a, 
     if number == 0 {
         Ok(Cow::Borrowed(base.as_str()))
     } else {
-        Ok(Cow::Owned(format!("{base}_{}", number - 1)))
+        let suffix = number.checked_sub(1).ok_or(ReadError::InvalidName)?;
+        Ok(Cow::Owned(format!("{base}_{suffix}")))
     }
 }
 
@@ -1475,7 +1511,7 @@ fn decode_dxt1(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>, AssetError> {
         .zip(blocks.chunks_exact(blocks_x))
         .enumerate()
     {
-        let strip_rows = h.saturating_sub(by_idx * 4).min(4);
+        let strip_rows = h.saturating_sub(by_idx.saturating_mul(4)).min(4);
         if strip_rows == 4 {
             let (r0, rest) = strip
                 .split_at_mut_checked(row_bytes)
@@ -1526,7 +1562,7 @@ fn decode_dxt1(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>, AssetError> {
                 let x_off = bx_idx
                     .checked_mul(16)
                     .ok_or(AssetError::TextureDimensions)?;
-                let rem_x = w.saturating_sub(bx_idx * 4).min(4);
+                let rem_x = w.saturating_sub(bx_idx.saturating_mul(4)).min(4);
                 let rem_bytes = rem_x.checked_mul(4).ok_or(AssetError::TextureDimensions)?;
                 for (ry, &row_bits) in block[4..8].iter().take(strip_rows).enumerate() {
                     let start = ry
@@ -1572,7 +1608,7 @@ fn decode_dxt5(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>, AssetError> {
         .zip(blocks.chunks_exact(blocks_x))
         .enumerate()
     {
-        let strip_rows = h.saturating_sub(by_idx * 4).min(4);
+        let strip_rows = h.saturating_sub(by_idx.saturating_mul(4)).min(4);
         if strip_rows == 4 {
             let (r0, rest) = strip
                 .split_at_mut_checked(row_bytes)
@@ -1642,7 +1678,7 @@ fn decode_dxt5(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>, AssetError> {
                 let x_off = bx_idx
                     .checked_mul(16)
                     .ok_or(AssetError::TextureDimensions)?;
-                let rem_x = w.saturating_sub(bx_idx * 4).min(4);
+                let rem_x = w.saturating_sub(bx_idx.saturating_mul(4)).min(4);
                 let rem_bytes = rem_x.checked_mul(4).ok_or(AssetError::TextureDimensions)?;
                 for (ry, &row_bits) in block[12..16].iter().take(strip_rows).enumerate() {
                     let row_alpha = (alpha_bits >> (ry * 12)) as usize;
@@ -1679,7 +1715,8 @@ pub fn dxt(data: &[u8], width: u32, height: u32, dxt5: bool) -> Result<Vec<u8>, 
     };
     let expected = format.expected_bytes(width, height)?;
     check(data.len() == expected, AssetError::DxtSize)?;
-    let (w, h) = (width as usize, height as usize);
+    let w = usize::try_from(width).map_err(|_| AssetError::TextureDimensions)?;
+    let h = usize::try_from(height).map_err(|_| AssetError::TextureDimensions)?;
     if dxt5 {
         decode_dxt5(data, w, h)
     } else {
@@ -1696,7 +1733,8 @@ pub fn bc1_has_alpha_below_255(
 ) -> Result<bool, AssetError> {
     let expected = CompressedFormat::Bc1.expected_bytes(width, height)?;
     check(data.len() == expected, AssetError::DxtSize)?;
-    let (w, h) = (width as usize, height as usize);
+    let w = usize::try_from(width).map_err(|_| AssetError::TextureDimensions)?;
+    let h = usize::try_from(height).map_err(|_| AssetError::TextureDimensions)?;
     let (blocks, _) = data.as_chunks::<8>();
     if w % 4 == 0 && h % 4 == 0 {
         for block in blocks {
@@ -1714,8 +1752,8 @@ pub fn bc1_has_alpha_below_255(
     }
     let blocks_x = w.div_ceil(4);
     for (by_idx, block_row) in blocks.chunks_exact(blocks_x).enumerate() {
-        let by = by_idx * 4;
-        let full_y = by + 4 <= h;
+        let by = by_idx.saturating_mul(4);
+        let full_y = by.checked_add(4).is_some_and(|end| end <= h);
         for (bx_idx, block) in block_row.iter().enumerate() {
             let color0 = u16::from_le_bytes([block[0], block[1]]);
             let color1 = u16::from_le_bytes([block[2], block[3]]);
@@ -1724,8 +1762,8 @@ pub fn bc1_has_alpha_below_255(
                 continue;
             }
             let bits = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
-            let bx = bx_idx * 4;
-            if full_y && bx + 4 <= w {
+            let bx = bx_idx.saturating_mul(4);
+            if full_y && bx.checked_add(4).is_some_and(|end| end <= w) {
                 // Any 2-bit index equal to 0b11 maps to transparent black (alpha = 0).
                 if ((bits & (bits >> 1)) & 0x5555_5555) != 0 {
                     return Ok(true);
@@ -1781,7 +1819,8 @@ pub fn bc3_has_alpha_below_255(
 ) -> Result<bool, AssetError> {
     let expected = CompressedFormat::Bc3.expected_bytes(width, height)?;
     check(data.len() == expected, AssetError::DxtSize)?;
-    let (w, h) = (width as usize, height as usize);
+    let w = usize::try_from(width).map_err(|_| AssetError::TextureDimensions)?;
+    let h = usize::try_from(height).map_err(|_| AssetError::TextureDimensions)?;
     let (blocks, _) = data.as_chunks::<16>();
     if w % 4 == 0 && h % 4 == 0 {
         for block in blocks {
@@ -1793,11 +1832,11 @@ pub fn bc3_has_alpha_below_255(
     }
     let blocks_x = w.div_ceil(4);
     for (by_idx, block_row) in blocks.chunks_exact(blocks_x).enumerate() {
-        let by = by_idx * 4;
-        let full_y = by + 4 <= h;
+        let by = by_idx.saturating_mul(4);
+        let full_y = by.checked_add(4).is_some_and(|end| end <= h);
         for (bx_idx, block) in block_row.iter().enumerate() {
-            let bx = bx_idx * 4;
-            if full_y && bx + 4 <= w {
+            let bx = bx_idx.saturating_mul(4);
+            if full_y && bx.checked_add(4).is_some_and(|end| end <= w) {
                 if bc3_full_block_has_alpha_below_255(block) {
                     return Ok(true);
                 }
