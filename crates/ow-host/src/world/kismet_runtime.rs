@@ -148,6 +148,37 @@ pub struct KismetSwitchCommand {
     pub new_value: i32,
 }
 
+/// Scalar material parameter command emitted by `Engine.SeqAct_SetMatInstScalarParam` (`UNVERIFIED` in game).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KismetMaterialScalarCommand {
+    pub op_class: String,
+    pub op_name: String,
+    pub material_path: Option<String>,
+    pub param_name: String,
+    pub value: f32,
+}
+
+/// Camera shake / camera animation command emitted by `GearboxFramework.GearboxSeqAct_CameraShake` or
+/// `Engine.SeqAct_PlayCameraAnim` (`UNVERIFIED` in game).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KismetCameraShakeCommand {
+    pub op_class: String,
+    pub op_name: String,
+    pub asset_path: Option<String>,
+    pub scale: f32,
+    pub targets: Vec<String>,
+}
+
+/// Movie playback / movie-texture control command emitted by `WillowGame.SeqAct_PlayBinkMovie` or
+/// `Engine.SeqAct_ControlMovieTexture` (`UNVERIFIED` in game).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KismetMovieCommand {
+    pub op_class: String,
+    pub op_name: String,
+    pub movie_name: Option<String>,
+    pub action: String,
+}
+
 /// One frame's drained Kismet + Matinee presentation and gameplay command outputs (`Send` across threads).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct KismetFrameOutputs {
@@ -168,11 +199,37 @@ pub struct KismetFrameOutputs {
     pub attachment_cmds: Vec<KismetAttachmentCommand>,
     /// Bounded instance-data switch updates emitted by `Behavior_ChangeInstanceDataSwitch` (`UNVERIFIED`).
     pub switch_cmds: Vec<KismetSwitchCommand>,
+    /// Bounded material scalar parameter updates emitted by `Engine.SeqAct_SetMatInstScalarParam` (`UNVERIFIED`).
+    pub material_scalar_cmds: Vec<KismetMaterialScalarCommand>,
+    /// Bounded camera shake / camera anim commands emitted by `GearboxSeqAct_CameraShake` / `SeqAct_PlayCameraAnim`
+    /// (`UNVERIFIED`).
+    pub camera_shake_cmds: Vec<KismetCameraShakeCommand>,
+    /// Bounded movie playback/control commands emitted by `SeqAct_PlayBinkMovie` / `SeqAct_ControlMovieTexture`
+    /// (`UNVERIFIED`).
+    pub movie_cmds: Vec<KismetMovieCommand>,
     /// Active cinematic mode state toggled by `Engine.SeqAct_ToggleCinematicMode` (`UNVERIFIED`).
     pub cinematic_mode: Option<bool>,
     /// Active player input lock state toggled by `Engine.SeqAct_ToggleInput` (`UNVERIFIED`).
     pub input_locked: Option<bool>,
+    /// Active god-mode state toggled by `Engine.SeqAct_ToggleGodMode` (`UNVERIFIED`).
+    pub god_mode: Option<bool>,
     pub diagnostics: KismetRuntimeDiagnostics,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FloatArithOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntArithOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
 }
 
 #[derive(Debug, Clone)]
@@ -303,8 +360,12 @@ pub struct KismetRuntime {
     frame_visibility_overrides: VecDeque<(String, bool)>,
     frame_attachment_cmds: VecDeque<KismetAttachmentCommand>,
     frame_switch_cmds: VecDeque<KismetSwitchCommand>,
+    frame_material_scalar_cmds: VecDeque<KismetMaterialScalarCommand>,
+    frame_camera_shake_cmds: VecDeque<KismetCameraShakeCommand>,
+    frame_movie_cmds: VecDeque<KismetMovieCommand>,
     cinematic_mode: Option<bool>,
     input_locked: Option<bool>,
+    god_mode: Option<bool>,
     /// Bounded runtime telemetry.
     diagnostics: KismetRuntimeDiagnostics,
     /// Optional execution trace (bounded to last 512 entries for debugging/tests).
@@ -402,8 +463,12 @@ impl KismetRuntime {
             frame_visibility_overrides: VecDeque::new(),
             frame_attachment_cmds: VecDeque::new(),
             frame_switch_cmds: VecDeque::new(),
+            frame_material_scalar_cmds: VecDeque::new(),
+            frame_camera_shake_cmds: VecDeque::new(),
+            frame_movie_cmds: VecDeque::new(),
             cinematic_mode: None,
             input_locked: None,
+            god_mode: None,
             diagnostics: KismetRuntimeDiagnostics::default(),
             trace: VecDeque::new(),
         }
@@ -455,6 +520,10 @@ impl KismetRuntime {
 
     pub fn input_locked(&self) -> Option<bool> {
         self.input_locked
+    }
+
+    pub fn god_mode(&self) -> Option<bool> {
+        self.god_mode
     }
 
     /// Seeds the active camera fade state before Kismet ticks run (e.g. seeding a held white `1.0` screen fade on
@@ -532,8 +601,18 @@ impl KismetRuntime {
             switch_cmds: std::mem::take(&mut self.frame_switch_cmds)
                 .into_iter()
                 .collect(),
+            material_scalar_cmds: std::mem::take(&mut self.frame_material_scalar_cmds)
+                .into_iter()
+                .collect(),
+            camera_shake_cmds: std::mem::take(&mut self.frame_camera_shake_cmds)
+                .into_iter()
+                .collect(),
+            movie_cmds: std::mem::take(&mut self.frame_movie_cmds)
+                .into_iter()
+                .collect(),
             cinematic_mode: self.cinematic_mode,
             input_locked: self.input_locked,
+            god_mode: self.god_mode,
             diagnostics: self.diagnostics.clone(),
         }
     }
@@ -1581,6 +1660,150 @@ impl KismetRuntime {
             self.exec_compare_object(vm, op);
             return;
         }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqCond_CompareString")
+            || leaf.eq_ignore_ascii_case("SeqCond_CompareString")
+        {
+            self.exec_compare_string(vm, op);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_AddFloat")
+            || leaf.eq_ignore_ascii_case("SeqAct_AddFloat")
+        {
+            self.exec_float_arith(vm, op, FloatArithOp::Add);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_SubtractFloat")
+            || leaf.eq_ignore_ascii_case("SeqAct_SubtractFloat")
+        {
+            self.exec_float_arith(vm, op, FloatArithOp::Sub);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_MultiplyFloat")
+            || leaf.eq_ignore_ascii_case("SeqAct_MultiplyFloat")
+        {
+            self.exec_float_arith(vm, op, FloatArithOp::Mul);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_DivideFloat")
+            || leaf.eq_ignore_ascii_case("SeqAct_DivideFloat")
+        {
+            self.exec_float_arith(vm, op, FloatArithOp::Div);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_AddInt")
+            || leaf.eq_ignore_ascii_case("SeqAct_AddInt")
+        {
+            self.exec_int_arith(vm, op, IntArithOp::Add);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_SubtractInt")
+            || leaf.eq_ignore_ascii_case("SeqAct_SubtractInt")
+        {
+            self.exec_int_arith(vm, op, IntArithOp::Sub);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_MultiplyInt")
+            || leaf.eq_ignore_ascii_case("SeqAct_MultiplyInt")
+        {
+            self.exec_int_arith(vm, op, IntArithOp::Mul);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_DivideInt")
+            || leaf.eq_ignore_ascii_case("SeqAct_DivideInt")
+        {
+            self.exec_int_arith(vm, op, IntArithOp::Div);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_ModifyObjectList")
+            || leaf.eq_ignore_ascii_case("SeqAct_ModifyObjectList")
+        {
+            self.exec_modify_object_list(vm, op, input_idx, &input_desc);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_SetPhysics")
+            || leaf.eq_ignore_ascii_case("SeqAct_SetPhysics")
+        {
+            self.exec_set_physics(vm, op);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_SetVelocity")
+            || leaf.eq_ignore_ascii_case("SeqAct_SetVelocity")
+        {
+            self.exec_set_velocity(vm, op);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_ToggleGodMode")
+            || leaf.eq_ignore_ascii_case("SeqAct_ToggleGodMode")
+        {
+            self.exec_toggle_god_mode(vm, op, input_idx, &input_desc);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_SetBlockRigidBody")
+            || leaf.eq_ignore_ascii_case("SeqAct_SetBlockRigidBody")
+        {
+            self.exec_set_block_rigid_body(vm, op, input_idx, &input_desc);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_SetMatInstScalarParam")
+            || leaf.eq_ignore_ascii_case("SeqAct_SetMatInstScalarParam")
+        {
+            self.exec_set_mat_inst_scalar_param(vm, op, &cls_path);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_SetMaterial")
+            || leaf.eq_ignore_ascii_case("SeqAct_SetMaterial")
+            || is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_SetParticleSysParam")
+            || leaf.eq_ignore_ascii_case("SeqAct_SetParticleSysParam")
+            || is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_ForceFeedback")
+            || leaf.eq_ignore_ascii_case("SeqAct_ForceFeedback")
+            || leaf.eq_ignore_ascii_case("WillowSeqAct_TurnOffCombatMusic")
+        {
+            // Headless-safe presentation / rumble / music no-op (`UNVERIFIED` in game).
+            self.fire_named_or_zero(vm, op, "Out");
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_ConsoleCommand")
+            || leaf.eq_ignore_ascii_case("SeqAct_ConsoleCommand")
+        {
+            // Log-only trace (never executes arbitrary console commands; `UNVERIFIED` in game).
+            self.push_trace(format!("console_cmd_noop {}", object_leaf_name(&vm.space, op)));
+            self.fire_named_or_zero(vm, op, "Out");
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_LevelVisibility")
+            || leaf.eq_ignore_ascii_case("SeqAct_LevelVisibility")
+        {
+            if let Some(idx) = output_index_by_desc(&vm.space, op, "Finished") {
+                self.fire_output_index(vm, op, idx);
+            }
+            self.fire_named_or_zero(vm, op, "Out");
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_PhysXSwitch")
+            || leaf.eq_ignore_ascii_case("SeqAct_PhysXSwitch")
+        {
+            // Host runs CPU/Low PhysX profile (`UNVERIFIED` in game).
+            if let Some(idx) = output_index_by_desc(&vm.space, op, "Low") {
+                self.fire_output_index(vm, op, idx);
+            } else {
+                self.fire_named_or_zero(vm, op, "Out");
+            }
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_PlayCameraAnim")
+            || leaf.eq_ignore_ascii_case("SeqAct_PlayCameraAnim")
+            || leaf.eq_ignore_ascii_case("GearboxSeqAct_CameraShake")
+        {
+            self.exec_camera_shake(vm, op, &cls_path);
+            return;
+        }
+        if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_ControlMovieTexture")
+            || leaf.eq_ignore_ascii_case("SeqAct_ControlMovieTexture")
+            || leaf.eq_ignore_ascii_case("SeqAct_PlayBinkMovie")
+        {
+            self.exec_movie_op(vm, op, &cls_path, &leaf, &input_desc);
+            return;
+        }
         if is_class_or_child(&vm.space, cls_id, &cls_path, "Engine.SeqAct_ModifyProperty") {
             self.exec_modify_property(vm, op);
             return;
@@ -1725,8 +1948,58 @@ impl KismetRuntime {
             self.exec_mission_op(vm, op, &cls_path, &leaf, &input_desc);
             return;
         }
-        if leaf.contains("AIScripted") {
+        if leaf.contains("AIScripted")
+            || leaf.eq_ignore_ascii_case("WillowSeqAct_AIProvoke")
+            || leaf.eq_ignore_ascii_case("WillowSeqAct_AICombatVolume")
+            || leaf.eq_ignore_ascii_case("SeqAct_AIAbortMoveToActor")
+            || leaf.eq_ignore_ascii_case("WillowSeqAct_AILookAt")
+            || leaf.eq_ignore_ascii_case("WillowSeqAct_AISetItemTossTarget")
+            || leaf.eq_ignore_ascii_case("WillowSeqAct_ExitVehicle")
+            || leaf.eq_ignore_ascii_case("WillowSeqAct_InterpPawn")
+        {
             self.exec_ai_scripted(vm, op, &cls_path, &leaf, &input_desc);
+            return;
+        }
+        if leaf.eq_ignore_ascii_case("SeqAct_SetChallengeCompleted") {
+            let challenge = read(&vm.space, op, "Challenge")
+                .or_else(|| read(&vm.space, op, "ChallengeObject"))
+                .and_then(|v| object_full_path_from_value(vm, &v))
+                .or_else(|| read_text_prop(&vm.space, op, "ChallengeName"));
+            push_bounded_cmd(
+                &mut self.frame_mission_cmds,
+                &mut self.diagnostics,
+                "frame_mission_cmds_overflow",
+                KismetMissionCommand {
+                    op_class: cls_path.clone(),
+                    op_name: object_leaf_name(&vm.space, op),
+                    action: "SetChallengeCompleted".to_string(),
+                    mission_path: None,
+                    objective_name: challenge,
+                    event_name: None,
+                },
+            );
+            self.fire_named_or_zero(vm, op, "Out");
+            return;
+        }
+        if leaf.eq_ignore_ascii_case("WillowSeqAct_ElevatorFinished") {
+            self.exec_door_op(vm, op, &cls_path, if input_desc.is_empty() { "ElevatorFinished" } else { &input_desc });
+            return;
+        }
+        if leaf.eq_ignore_ascii_case("SeqCond_GetLanguage") {
+            // Host defaults to INT locale (`UNVERIFIED` in game).
+            if let Some(idx) = output_index_by_desc(&vm.space, op, "INT") {
+                self.fire_output_index(vm, op, idx);
+            } else {
+                self.fire_named_or_zero(vm, op, "Out");
+            }
+            return;
+        }
+        if leaf.eq_ignore_ascii_case("SeqAct_AllPlayersInVolume") {
+            self.exec_all_players_in_volume(vm, op);
+            return;
+        }
+        if leaf.eq_ignore_ascii_case("SeqAct_GetAttributeValue") {
+            self.exec_get_attribute_value(vm, op);
             return;
         }
         if leaf.contains("Population") {
@@ -3096,6 +3369,398 @@ impl KismetRuntime {
         }
     }
 
+    /// Stock UE3 `Engine.SeqCond_CompareString` (`UNVERIFIED` in game).
+    fn exec_compare_string(&mut self, vm: &mut Vm, op: ObjRef) {
+        let a = self
+            .read_first_string_var(vm, op, "A")
+            .or_else(|| read_text_prop(&vm.space, op, "ValueA"))
+            .unwrap_or_default();
+        let b = self
+            .read_first_string_var(vm, op, "B")
+            .or_else(|| read_text_prop(&vm.space, op, "ValueB"))
+            .unwrap_or_default();
+        if a == b {
+            self.fire_named_output(vm, op, "A == B");
+        } else {
+            self.fire_named_output(vm, op, "A != B");
+        }
+    }
+
+    /// Stock UE3 float arithmetic (`AddFloat`, `SubtractFloat`, `MultiplyFloat`, `DivideFloat`;
+    /// finite & divide-by-zero guarded; `UNVERIFIED` in game).
+    fn exec_float_arith(&mut self, vm: &mut Vm, op: ObjRef, kind: FloatArithOp) {
+        let a = self
+            .read_first_float_var(vm, op, "A")
+            .or_else(|| read_f64_prop(&vm.space, op, "ValueA"))
+            .unwrap_or(0.0);
+        let b = self
+            .read_first_float_var(vm, op, "B")
+            .or_else(|| read_f64_prop(&vm.space, op, "ValueB"))
+            .unwrap_or(0.0);
+        let raw = match kind {
+            FloatArithOp::Add => a + b,
+            FloatArithOp::Sub => a - b,
+            FloatArithOp::Mul => a * b,
+            FloatArithOp::Div => {
+                if !b.is_finite() || b.abs() <= 1e-12 {
+                    0.0
+                } else {
+                    a / b
+                }
+            }
+        };
+        let finite_f64 = if raw.is_finite() { raw } else { 0.0 };
+        let res_f32 = finite_f64 as f32;
+        let res_f32 = if res_f32.is_finite() { res_f32 } else { 0.0 };
+        let res_i32 = finite_f64.trunc().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+        self.write_float_vars(vm, op, "FloatResult", res_f32);
+        self.write_float_vars(vm, op, "Result", res_f32);
+        self.write_int_vars(vm, op, "IntResult", res_i32);
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    /// Stock UE3 integer arithmetic (`AddInt`, `SubtractInt`, `MultiplyInt`, `DivideInt`;
+    /// saturating & divide-by-zero guarded; `UNVERIFIED` in game).
+    fn exec_int_arith(&mut self, vm: &mut Vm, op: ObjRef, kind: IntArithOp) {
+        let a = self
+            .read_first_int_var(vm, op, "A")
+            .or_else(|| read_int_prop(&vm.space, op, "ValueA"))
+            .unwrap_or(0);
+        let b = self
+            .read_first_int_var(vm, op, "B")
+            .or_else(|| read_int_prop(&vm.space, op, "ValueB"))
+            .unwrap_or(0);
+        let res = match kind {
+            IntArithOp::Add => a.saturating_add(b),
+            IntArithOp::Sub => a.saturating_sub(b),
+            IntArithOp::Mul => a.saturating_mul(b),
+            IntArithOp::Div => {
+                if b == 0 {
+                    0
+                } else {
+                    a.saturating_div(b)
+                }
+            }
+        };
+        self.write_int_vars(vm, op, "IntResult", res);
+        self.write_int_vars(vm, op, "Result", res);
+        self.write_float_vars(vm, op, "FloatResult", res as f32);
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    /// Stock UE3 `Engine.SeqAct_ModifyObjectList` (`Add To List` / `Remove From List` / `Empty List`;
+    /// `UNVERIFIED` in game).
+    fn exec_modify_object_list(&mut self, vm: &mut Vm, op: ObjRef, input_idx: i32, input_desc: &str) {
+        let desc = input_desc.to_ascii_lowercase();
+        let mode = if desc.contains("empty") || desc.contains("clear") {
+            2
+        } else if desc.contains("remove") {
+            1
+        } else if desc.contains("add") {
+            0
+        } else {
+            input_idx
+        };
+        let list_vars = self.linked_variable_handles(vm, op, "Object List");
+        let refs = self.resolve_object_vars(vm, op, "Object Ref");
+        let mut last_len: i32 = 0;
+        for var in list_vars {
+            let mut items: Vec<ObjRef> = match read(&vm.space, var, "ObjList") {
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|v| match v {
+                        Value::Object(Some(r)) => Some(*r),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            match mode {
+                0 => {
+                    for &r in &refs {
+                        if !items.contains(&r) {
+                            items.push(r);
+                        }
+                    }
+                }
+                1 => {
+                    items.retain(|existing| !refs.contains(existing));
+                }
+                2 => {
+                    items.clear();
+                }
+                _ => {}
+            }
+            last_len = i32::try_from(items.len()).unwrap_or(i32::MAX);
+            let _ = write_object_list_prop(&mut vm.space, var, "ObjList", &items);
+        }
+        self.write_int_vars(vm, op, "List Entries Count", last_len);
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    /// Stock UE3 `Engine.SeqAct_SetPhysics` (`NewPhysics` byte/enum written to `Target` actors; `UNVERIFIED`).
+    fn exec_set_physics(&mut self, vm: &mut Vm, op: ObjRef) {
+        let targets = self.resolve_object_vars(vm, op, "Target");
+        if let Some(raw_phys) = read_int_prop(&vm.space, op, "NewPhysics")
+            && let Ok(phys_byte) = u8::try_from(raw_phys)
+        {
+            for target in targets {
+                let _ = write_byte_prop(&mut vm.space, target, "Physics", phys_byte);
+            }
+        }
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    /// Stock UE3 `Engine.SeqAct_SetVelocity` (finite-guarded `VelocityDir * VelocityMag` written to
+    /// `Target` actors' `Velocity`, honoring `bVelocityRelativeToActorRotation`; `UNVERIFIED`).
+    fn exec_set_velocity(&mut self, vm: &mut Vm, op: ObjRef) {
+        let targets = self.resolve_object_vars(vm, op, "Target");
+        let dir = match read(&vm.space, op, "VelocityDir") {
+            Some(v) => {
+                let Some(vec) = vector_of(&vm.space, &v) else {
+                    self.fire_named_or_zero(vm, op, "Out");
+                    return;
+                };
+                vec
+            }
+            None => [0.0; 3],
+        };
+        let mag = match read(&vm.space, op, "VelocityMag") {
+            Some(Value::Float(f)) => {
+                if !f.is_finite() {
+                    self.fire_named_or_zero(vm, op, "Out");
+                    return;
+                }
+                f64::from(f)
+            }
+            Some(Value::Int(i)) => f64::from(i),
+            Some(Value::Byte(b)) => f64::from(b),
+            None => 1.0,
+            _ => {
+                self.fire_named_or_zero(vm, op, "Out");
+                return;
+            }
+        };
+        let relative = read_bool_prop(&vm.space, op, "bVelocityRelativeToActorRotation").unwrap_or(false);
+        if !dir.iter().all(|c| c.is_finite()) || !mag.is_finite() {
+            self.fire_named_or_zero(vm, op, "Out");
+            return;
+        }
+        let base_vel = [
+            f64::from(dir[0]) * mag,
+            f64::from(dir[1]) * mag,
+            f64::from(dir[2]) * mag,
+        ];
+        for target in targets {
+            let final_vel_f64 = if relative
+                && let Some(rot) = read(&vm.space, target, "Rotation").and_then(|v| rotator_of(&vm.space, &v))
+            {
+                let axes = crate::frame::rotator_axes(rot);
+                [
+                    base_vel[0] * axes[0][0] + base_vel[1] * axes[1][0] + base_vel[2] * axes[2][0],
+                    base_vel[0] * axes[0][1] + base_vel[1] * axes[1][1] + base_vel[2] * axes[2][1],
+                    base_vel[0] * axes[0][2] + base_vel[1] * axes[1][2] + base_vel[2] * axes[2][2],
+                ]
+            } else {
+                base_vel
+            };
+            if final_vel_f64.iter().all(|c| crate::frame::fits_f32(*c)) {
+                let vel = [
+                    final_vel_f64[0] as f32,
+                    final_vel_f64[1] as f32,
+                    final_vel_f64[2] as f32,
+                ];
+                let _ = write_vector_prop(&mut vm.space, target, "Velocity", vel);
+            }
+        }
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    /// Stock UE3 `Engine.SeqAct_ToggleGodMode` (records bounded host god-mode state; `UNVERIFIED` in game).
+    fn exec_toggle_god_mode(&mut self, vm: &mut Vm, op: ObjRef, input_idx: i32, input_desc: &str) {
+        let desc = input_desc.to_ascii_lowercase();
+        let next = match desc.as_str() {
+            "enable" | "on" | "turn on" => true,
+            "disable" | "off" | "turn off" => false,
+            "toggle" => !self.god_mode.unwrap_or(false),
+            _ => match input_idx {
+                0 => true,
+                1 => false,
+                _ => !self.god_mode.unwrap_or(false),
+            },
+        };
+        self.god_mode = Some(next);
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    /// Stock UE3 `Engine.SeqAct_SetBlockRigidBody` (safe collision toggle / state emission; `UNVERIFIED`).
+    fn exec_set_block_rigid_body(&mut self, vm: &mut Vm, op: ObjRef, input_idx: i32, input_desc: &str) {
+        let targets = self.resolve_object_vars(vm, op, "Target");
+        let desc = input_desc.to_ascii_lowercase();
+        let enabled = match desc.as_str() {
+            "turn on" | "on" | "enable" => true,
+            "turn off" | "off" | "disable" => false,
+            _ => input_idx == 0,
+        };
+        let op_class = self.op_class_of(vm, op);
+        let op_name = object_leaf_name(&vm.space, op);
+        for target in targets {
+            let _ = write_bool_prop(&mut vm.space, target, "bBlockActors", enabled);
+            let actor_path = object_full_path(vm, target);
+            if !actor_path.is_empty() {
+                push_bounded_cmd(
+                    &mut self.frame_collision_toggles,
+                    &mut self.diagnostics,
+                    "frame_collision_toggles_overflow",
+                    KismetCollisionToggleCommand {
+                        op_class: op_class.clone(),
+                        op_name: op_name.clone(),
+                        actor_path,
+                        enabled,
+                    },
+                );
+            }
+        }
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    /// Stock UE3 `Engine.SeqAct_SetMatInstScalarParam` (emits bounded `KismetMaterialScalarCommand`;
+    /// finite-guarded; `UNVERIFIED` in game).
+    fn exec_set_mat_inst_scalar_param(&mut self, vm: &mut Vm, op: ObjRef, cls_path: &str) {
+        let param_name = read_text_prop(&vm.space, op, "ParamName")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("None"))
+            .unwrap_or_default();
+        let raw_val = self
+            .read_first_float_var(vm, op, "ScalarValue")
+            .or_else(|| self.read_first_float_var(vm, op, "Value"))
+            .or_else(|| read_f64_prop(&vm.space, op, "ScalarValue"))
+            .unwrap_or(0.0);
+        let value = if raw_val.is_finite() {
+            let v = raw_val as f32;
+            if v.is_finite() { v } else { 0.0 }
+        } else {
+            0.0
+        };
+        let material_path = read(&vm.space, op, "MatInst")
+            .and_then(|v| object_full_path_from_value(vm, &v))
+            .or_else(|| self.resolve_first_object_var(vm, op, "Target").map(|a| object_full_path(vm, a)));
+        push_bounded_cmd(
+            &mut self.frame_material_scalar_cmds,
+            &mut self.diagnostics,
+            "frame_material_scalar_cmds_overflow",
+            KismetMaterialScalarCommand {
+                op_class: cls_path.to_string(),
+                op_name: object_leaf_name(&vm.space, op),
+                material_path,
+                param_name,
+                value,
+            },
+        );
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    /// `GearboxFramework.GearboxSeqAct_CameraShake` & `Engine.SeqAct_PlayCameraAnim` (emits bounded
+    /// `KismetCameraShakeCommand`, finite-guarded; `UNVERIFIED` in game).
+    fn exec_camera_shake(&mut self, vm: &mut Vm, op: ObjRef, cls_path: &str) {
+        let asset_path = read(&vm.space, op, "Shake")
+            .or_else(|| read(&vm.space, op, "CameraAnim"))
+            .or_else(|| read(&vm.space, op, "Anim"))
+            .and_then(|v| object_full_path_from_value(vm, &v));
+        let raw_scale = read_f64_prop(&vm.space, op, "Scale")
+            .or_else(|| read_f64_prop(&vm.space, op, "IntensityScale"))
+            .unwrap_or(1.0);
+        let scale = if raw_scale.is_finite() && raw_scale >= 0.0 {
+            (raw_scale as f32).clamp(0.0, 100.0)
+        } else {
+            1.0
+        };
+        let targets: Vec<String> = self
+            .resolve_object_vars(vm, op, "Target")
+            .into_iter()
+            .map(|a| object_full_path(vm, a))
+            .collect();
+        push_bounded_cmd(
+            &mut self.frame_camera_shake_cmds,
+            &mut self.diagnostics,
+            "frame_camera_shake_cmds_overflow",
+            KismetCameraShakeCommand {
+                op_class: cls_path.to_string(),
+                op_name: object_leaf_name(&vm.space, op),
+                asset_path,
+                scale,
+                targets,
+            },
+        );
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
+    /// `WillowGame.SeqAct_PlayBinkMovie` & `Engine.SeqAct_ControlMovieTexture` (emits bounded
+    /// `KismetMovieCommand` and fires `Out` + `Finished` cleanly so opening/arrival sequences never stall;
+    /// `UNVERIFIED` in game).
+    fn exec_movie_op(&mut self, vm: &mut Vm, op: ObjRef, cls_path: &str, leaf: &str, input_desc: &str) {
+        let movie_name = read_text_prop(&vm.space, op, "MovieName")
+            .or_else(|| {
+                read(&vm.space, op, "MovieTexture").and_then(|v| object_full_path_from_value(vm, &v))
+            })
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("None"));
+        let action = if input_desc.is_empty() {
+            leaf.to_string()
+        } else {
+            input_desc.to_string()
+        };
+        push_bounded_cmd(
+            &mut self.frame_movie_cmds,
+            &mut self.diagnostics,
+            "frame_movie_cmds_overflow",
+            KismetMovieCommand {
+                op_class: cls_path.to_string(),
+                op_name: object_leaf_name(&vm.space, op),
+                movie_name,
+                action,
+            },
+        );
+        let out_idx = output_index_by_desc(&vm.space, op, "Out");
+        let fin_idx = output_index_by_desc(&vm.space, op, "Finished");
+        if let Some(o) = out_idx {
+            self.fire_output_index(vm, op, o);
+        }
+        if let Some(f) = fin_idx
+            && Some(f) != out_idx
+        {
+            self.fire_output_index(vm, op, f);
+        }
+        if out_idx.is_none() && fin_idx.is_none() {
+            self.fire_named_or_zero(vm, op, "Out");
+        }
+    }
+
+    /// `GearboxFramework.SeqAct_AllPlayersInVolume` (deterministic host fallback; `UNVERIFIED` in game).
+    fn exec_all_players_in_volume(&mut self, vm: &mut Vm, op: ObjRef) {
+        if let Some(idx) = output_index_by_desc(&vm.space, op, "False")
+            .or_else(|| output_index_by_desc(&vm.space, op, "Not All"))
+            .or_else(|| output_index_by_desc(&vm.space, op, "Out"))
+        {
+            self.fire_output_index(vm, op, idx);
+        } else {
+            self.fire_named_or_zero(vm, op, "Out");
+        }
+    }
+
+    /// `WillowGame.SeqAct_GetAttributeValue` (reads linked default or evaluates finite `0.0` into
+    /// `Float Value` / `Int Value` / `Result` variables; `UNVERIFIED` in game).
+    fn exec_get_attribute_value(&mut self, vm: &mut Vm, op: ObjRef) {
+        let val = read_f64_prop(&vm.space, op, "DefaultValue")
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let f32_val = val as f32;
+        let i32_val = val.trunc().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+        self.write_float_vars(vm, op, "Float Value", f32_val);
+        self.write_float_vars(vm, op, "Result", f32_val);
+        self.write_int_vars(vm, op, "Int Value", i32_val);
+        self.fire_named_or_zero(vm, op, "Out");
+    }
+
     fn exec_modify_property(&mut self, vm: &mut Vm, op: ObjRef) {
         let targets = self.resolve_object_vars(vm, op, "Target");
         let props_arr = match read(&vm.space, op, "Properties") {
@@ -4116,6 +4781,44 @@ fn write_object_prop(space: &mut ObjectSpace, o: ObjRef, name: &str, value: Opti
         return false;
     }
     space.write(o, PropAddr::scalar(p), Value::Object(value)).is_ok()
+}
+
+fn write_byte_prop(space: &mut ObjectSpace, o: ObjRef, name: &str, value: u8) -> bool {
+    let Ok(class) = space.heap.get(o).map(|obj| obj.class) else {
+        return false;
+    };
+    let Some(p) = space.prop(class, name) else {
+        return false;
+    };
+    let Some(decl) = space.classes.decl(p) else {
+        return false;
+    };
+    if decl.array_dim != 1 {
+        return false;
+    }
+    let val = match decl.kind {
+        PropKind::Byte { .. } => Value::Byte(value),
+        PropKind::Int => Value::Int(i32::from(value)),
+        _ => return false,
+    };
+    space.write(o, PropAddr::scalar(p), val).is_ok()
+}
+
+fn write_object_list_prop(space: &mut ObjectSpace, o: ObjRef, name: &str, items: &[ObjRef]) -> bool {
+    let Ok(class) = space.heap.get(o).map(|obj| obj.class) else {
+        return false;
+    };
+    let Some(p) = space.prop(class, name) else {
+        return false;
+    };
+    let Some(decl) = space.classes.decl(p) else {
+        return false;
+    };
+    if decl.array_dim != 1 || !matches!(decl.kind, PropKind::Array(_)) {
+        return false;
+    }
+    let arr: Vec<Value> = items.iter().map(|&r| Value::Object(Some(r))).collect();
+    space.write(o, PropAddr::scalar(p), Value::array(arr)).is_ok()
 }
 
 fn write_vector_prop(space: &mut ObjectSpace, o: ObjRef, name: &str, v: [f32; 3]) -> bool {
