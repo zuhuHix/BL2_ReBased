@@ -696,6 +696,35 @@ pub(super) fn globals_bytes(view_proj: &Mat4, eye: [f32; 3], lighting: &Lighting
     globals_bytes_with_sky_time(view_proj, eye, lighting, lighting.sky_time_of_day())
 }
 
+/// Wrap period (seconds) for live world/sky shader animation time (`sky_time_sec` / SM3 `Time`).
+///
+/// `10_000.0 s` (~2.78 h) is an exact integer multiple of every `Mat_SkyTimeOfDay_Master` and
+/// `Master_ArauraBorealis` scroll/wave period (`10 s`, `100 s`, `250 s`, `500 s`) while keeping
+/// `f32` precision sub-millisecond (`<= 2^-10 s`) across multi-hour sessions (**UNVERIFIED**).
+pub const WORLD_TIME_WRAP_SECS: f32 = 10_000.0;
+
+/// Byte offset of `Globals.celestial_b` (`vec4<f32>`) inside [`GLOBALS_BYTES`].
+pub(super) const GLOBALS_CELESTIAL_B_OFFSET: usize = 352;
+
+/// Sanitizes an elapsed world animation clock in seconds into `[0.0, WORLD_TIME_WRAP_SECS)`:
+/// non-finite (`NaN`, `±inf`) and non-positive (`<= 0.0`, including `-0.0`) values clamp cleanly
+/// to `0.0`, and values `>= WORLD_TIME_WRAP_SECS` wrap via `f64` Euclidean remainder without
+/// `f32` precision collapse.
+pub fn sanitize_world_time_sec(secs: f32) -> f32 {
+    if !secs.is_finite() || secs <= 0.0 {
+        return 0.0;
+    }
+    if secs < WORLD_TIME_WRAP_SECS {
+        return secs;
+    }
+    let wrapped = f64::from(secs).rem_euclid(f64::from(WORLD_TIME_WRAP_SECS)) as f32;
+    if wrapped.is_finite() && wrapped > 0.0 && wrapped < WORLD_TIME_WRAP_SECS {
+        wrapped
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 pub(super) fn globals_bytes_with_sky_time(
     view_proj: &Mat4,
@@ -817,7 +846,7 @@ pub(super) fn globals_bytes_full(
     let celestial_b = [
         fog.cloud_brightness.clamp(0.0, 4.0),
         fog.sunlit_horizon_glow.clamp(0.0, 2.0),
-        if fog.sky_time_sec.is_finite() { fog.sky_time_sec } else { 0.0 },
+        sanitize_world_time_sec(fog.sky_time_sec),
         SKY_HORIZON_TRACK_COLOR_MULT,
     ];
     let sky_tint_row = match sky_tint_rgb.filter(|c| c.iter().all(|v| v.is_finite() && *v >= 0.0)) {
@@ -1958,7 +1987,7 @@ impl FogParams {
             sky_horizon_color_multiplier_override: self
                 .sky_horizon_color_multiplier_override
                 .filter(|rgb| rgb.iter().all(|c| c.is_finite() && *c >= 0.0)),
-            sky_time_sec: if self.sky_time_sec.is_finite() { self.sky_time_sec } else { 0.0 },
+            sky_time_sec: sanitize_world_time_sec(self.sky_time_sec),
             bl2_active_fog: self.bl2_active_fog.map(FogLayerParams::sanitized),
             bl2_active_fog2: self.bl2_active_fog2.map(FogLayerParams::sanitized),
             has_scene_fog: self.has_scene_fog,
@@ -2237,6 +2266,18 @@ impl Lighting {
     /// driving the sky dome strip column (`material.sky.x` / `globals.fog2_extra.z`; **UNVERIFIED**).
     pub fn with_sky_time_of_day(mut self, time_of_day: Option<f32>) -> Lighting {
         self.fog.sky_time_of_day = time_of_day.filter(|t| t.is_finite());
+        self
+    }
+
+    /// Returns the sanitized live world/sky animation time (seconds, defaulting to `0.0`).
+    pub fn world_time_sec(&self) -> f32 {
+        sanitize_world_time_sec(self.fog.sky_time_sec)
+    }
+
+    /// Returns a copy of this lighting preset with live world/sky animation time (`sky_time_sec`)
+    /// sanitized into `[0.0, WORLD_TIME_WRAP_SECS)`.
+    pub fn with_world_time_sec(mut self, secs: f32) -> Lighting {
+        self.fog.sky_time_sec = sanitize_world_time_sec(secs);
         self
     }
 

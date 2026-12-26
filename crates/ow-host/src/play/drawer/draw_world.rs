@@ -575,6 +575,7 @@ pub(in crate::play) fn draw_world(
     active_podium_class: VaultHunterClass,
     cooked: Option<&Path>,
 ) -> Result<(), String> {
+    renderer.set_world_time_sec(world_elapsed_secs);
     let scene_fmt = renderer.scene_color_format();
     let twilight_weight = lighting.fog.sky_twilight_weight.clamp(0.0, 1.0);
     let draw_bsp = if let Some(bsp) = bsp_renderer.as_ref()

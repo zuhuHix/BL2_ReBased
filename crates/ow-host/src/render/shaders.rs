@@ -1902,7 +1902,14 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let n_down = 0.5 - 0.5 * shaded_n.z;
         let w_up = n_up * n_up;
         let w_down = n_down * n_down;
-        let sky_hemi_lm = w_up * globals.raw_sky_upper.rgb + w_down * globals.raw_sky_lower.rgb;
+        // Zero outdoor SkyLight hemisphere on `sun_occluded` lightmapped fallback static meshes so
+        // indoor geometry never absorbs outdoor cobalt-blue sky light (`UNVERIFIED` indoor sky
+        // occlusion fallback).
+        let sky_hemi_lm = select(
+            w_up * globals.raw_sky_upper.rgb + w_down * globals.raw_sky_lower.rgb,
+            vec3<f32>(0.0),
+            sun_occluded,
+        );
         var indirect = w_up * globals.sky_upper.rgb + w_down * globals.sky_lower.rgb;
         var l_spec_lm = vec3<f32>(0.0);
         let has_spec = max(spec_albedo.r, max(spec_albedo.g, spec_albedo.b)) > 1e-6;
@@ -1969,7 +1976,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             if (!sun_occluded && shadow_strength > 0.0 && globals.shadow_params.w > 0.5) {
                 rt_shadow = sample_directional_shadow(in.world_pos, unit, sun_dir);
             }
-            let rt_vis = mix(1.0, rt_shadow * rt_shadow, shadow_strength);
+            // Linear UE3 `LightAttenuationTexture` shadow visibility (avoids squaring PCF penumbras).
+            let rt_vis = mix(1.0, rt_shadow, shadow_strength);
             visible = visible * rt_vis;
             if (sun_ndotl > 1e-6) {
                 sun = globals.sun.rgb * sun_ndotl;
