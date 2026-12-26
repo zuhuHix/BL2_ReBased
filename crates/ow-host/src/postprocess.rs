@@ -83,8 +83,19 @@ pub const BLOOM_WIDE_BLUR_STEP_SCALE: f32 = 1.65;
 
 /// Default relative blend weight for the `1/8`-resolution wide bloom octave before
 /// energy-conserving normalization (`wide = w / (1 + w)`, `quarter = 1 / (1 + w)`; **UNVERIFIED**
-/// host approximation).
-pub const DEFAULT_BLOOM_WIDE_OCTAVE_WEIGHT: f32 = 0.45;
+/// host approximation, recalibrated from `0.45` to `0.35` in Wave 39 to curb wide sky veiling
+/// glare into dark snow shadows while preserving emitter halos).
+pub const DEFAULT_BLOOM_WIDE_OCTAVE_WEIGHT: f32 = 0.35;
+
+/// Lower linear-HDR peak cutoff below which faint distant `1/8`-resolution wide-octave veiling
+/// glare tails fade cleanly to `0.0` so bright skies do not lift dark shadow troughs
+/// (**UNVERIFIED** host calibration).
+pub const WIDE_BLOOM_VEIL_FLOOR_LOW: f32 = 0.005;
+
+/// Upper linear-HDR peak cutoff at which `1/8`-resolution wide-octave bloom reaches full
+/// energy-conserving blend weight (`1.0`), preserving bright emitter halos and uniform snow
+/// energy conservation (**UNVERIFIED** host calibration).
+pub const WIDE_BLOOM_VEIL_FLOOR_HIGH: f32 = 0.050;
 
 /// Maximum finite clamp for the `1/8`-resolution wide bloom octave blend weight (**UNVERIFIED**
 /// safety clamp).
@@ -114,6 +125,35 @@ pub fn dual_octave_bloom_weights(wide_bloom_weight: f32) -> (f32, f32) {
     let w = wide_bloom_weight.clamp(0.0, MAX_BLOOM_WIDE_OCTAVE_WEIGHT);
     let wide = w / (1.0 + w);
     (1.0 - wide, wide)
+}
+
+/// Evaluates the smooth veiling-glare floor factor in `[0.0, 1.0]` applied to the `1/8`-resolution
+/// wide bloom octave in WGSL `fs_bloom_upsample_add` (**UNVERIFIED** host calibration):
+/// - Peak linear radiance `<= WIDE_BLOOM_VEIL_FLOOR_LOW` (`0.005`) or non-finite -> `0.0` (eliminates
+///   distant bright-sky veiling glare bleeding across dark shadow floors).
+/// - Peak linear radiance `>= WIDE_BLOOM_VEIL_FLOOR_HIGH` (`0.050`) -> `1.0` (preserves full
+///   energy-conserving dual-octave wide halos on emitters and sunlit snow).
+pub fn eval_wide_bloom_veiling_factor(wide_rgb: [f32; 3]) -> f32 {
+    let mut peak = 0.0f32;
+    for ch in wide_rgb {
+        if ch.is_finite() && ch > peak {
+            peak = ch;
+        }
+    }
+    smoothstep_f32(WIDE_BLOOM_VEIL_FLOOR_LOW, WIDE_BLOOM_VEIL_FLOOR_HIGH, peak)
+}
+
+/// Evaluates the exact BL2 net bloom composite scale (`Bloom_Scale^2 * BLOOM_COMPOSITE_SCALE_GAIN`,
+/// clamped to `0.0..=MAX_EFFECTIVE_BLOOM_SCALE`): in BL2, `TBloomGather` scales gathered bright
+/// radiance by `Bloom_Scale` (`* 0.0625`) and `FUberPostProcessBlend` scales `Bloom_Tint` by
+/// `Bloom_Scale` a second time (`* 4.0`), yielding net quadratic `Bloom_Scale^2` gain
+/// (`0.5 -> 0.25`, `0.35 -> 0.1225`, `1.0 -> 1.0`). Non-finite or negative inputs return `0.0`.
+pub fn eval_bl2_bloom_composite_scale(bloom_scale: f32) -> f32 {
+    if !bloom_scale.is_finite() || bloom_scale <= 0.0 {
+        return 0.0;
+    }
+    let s = bloom_scale.clamp(0.0, 4.0);
+    (s * s * BLOOM_COMPOSITE_SCALE_GAIN).clamp(0.0, MAX_EFFECTIVE_BLOOM_SCALE)
 }
 
 /// Computes the `1/8`-resolution wide Gaussian bloom blur step multiplier from cooked UE3
@@ -426,15 +466,20 @@ fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
 }
 
 // Pass 7 (dual-octave wide bloom): bilinearly upsample the 1/8-res wide bloom octave and apply
-// energy-conserving weighting (`mix_alpha = w / (1.0 + w)`) for `One + (1 - src.a) * dst` blend
-// onto the 1/4-res bloom target, keeping total weight == 1.0 on uniform snow highlights while
-// extending wide soft halos around localized emitters (UNVERIFIED host approximation).
+// energy-conserving weighting (`eff_alpha = (w / (1.0 + w)) * veil_keep`) for
+// `One + (1 - src.a) * dst` blend onto the 1/4-res bloom target, suppressing faint distant
+// sky/snow veiling-glare tails (`<= 0.005` linear) into dark shadows while keeping total
+// weight == 1.0 on uniform snow highlights and full wide halos around emitters (UNVERIFIED host
+// approximation).
 @fragment
 fn fs_bloom_upsample_add(in: VsOut) -> @location(0) vec4<f32> {
     let wide = sanitize_hdr(textureSampleLevel(src_tex, linear_sampler, in.uv, 0.0).rgb);
     let weight = clamp(params.dir_exp_clamp.z, 0.0, 2.0);
     let mix_alpha = weight / (1.0 + weight);
-    return vec4<f32>(min(wide * mix_alpha, vec3<f32>(params.dir_exp_clamp.w)), mix_alpha);
+    let wide_peak = max(wide.r, max(wide.g, wide.b));
+    let veil_keep = smoothstep(0.005, 0.050, wide_peak);
+    let eff_alpha = mix_alpha * veil_keep;
+    return vec4<f32>(min(wide * eff_alpha, vec3<f32>(params.dir_exp_clamp.w)), eff_alpha);
 }
 "#;
 
@@ -2095,7 +2140,7 @@ pub struct PostProcessConfig {
     /// **UNVERIFIED** host approximation).
     pub wide_bloom_enabled: bool,
     /// Additive blend weight for the `1/8`-resolution wide bloom octave (clamped finite to
-    /// `0.0..=MAX_BLOOM_WIDE_OCTAVE_WEIGHT`, default `0.45`; **UNVERIFIED** host approximation).
+    /// `0.0..=MAX_BLOOM_WIDE_OCTAVE_WEIGHT`, default `0.35`; **UNVERIFIED** host approximation).
     pub wide_bloom_weight: f32,
     /// Master toggle for distance-based World Depth-of-Field (`false` gates world DOF off cleanly
     /// on low/integrated GPU profiles while keeping Inventory/FFYL/New-U uniform blur intact;
@@ -2262,14 +2307,15 @@ impl PostProcessConfig {
         (s.bloom_scale * BLOOM_COMPOSITE_SCALE_GAIN).clamp(0.0, MAX_EFFECTIVE_BLOOM_SCALE)
     }
 
-    /// Effective clamped HDR resolve bloom composite scale (`1.0 * Bloom_Scale` exact BL2 net
-    /// composite gain, capped at [`MAX_EFFECTIVE_BLOOM_SCALE`]).
+    /// Effective clamped HDR resolve bloom composite scale (`Bloom_Scale^2 * 1.0` matching BL2's
+    /// `TBloomGather` × `FUberPostProcessBlend` quadratic `Bloom_Scale` gain, capped at
+    /// [`MAX_EFFECTIVE_BLOOM_SCALE`]).
     pub fn effective_bloom_composite_scale(&self) -> f32 {
         if !self.hdr_enabled || !self.bloom_enabled || !self.settings.enable_bloom {
             return 0.0;
         }
         let s = self.settings.sanitized();
-        (s.bloom_scale * BLOOM_COMPOSITE_SCALE_GAIN).clamp(0.0, MAX_EFFECTIVE_BLOOM_SCALE)
+        eval_bl2_bloom_composite_scale(s.bloom_scale)
     }
 
     /// Effective clamped bright-pass threshold (`0.1..=8.0`).
