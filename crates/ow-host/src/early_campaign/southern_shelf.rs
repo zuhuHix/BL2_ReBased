@@ -1212,7 +1212,199 @@ impl EarlyCampaignController {
             }
         }
 
+        // Backfill prior ship-ascent checkpoints only when a ship-ascent flag is already set so
+        // legacy saves without Wave 23 checkpoint data see zero unexpected repair churn.
+        if let Some(cp) = SouthernShelfShipAscentCheckpoint::from_explicit_flags(&self.save) {
+            repairs += cp.sync_into_save(&mut self.save);
+        }
+        let opt = SouthernShelfOptionalQuestState::from_save(&self.save);
+        if opt.midgemong_defeated && self.save.record_boss_defeated(BOSS_ID_OPT_MIDGEMONG) {
+            repairs += 1;
+        }
+        if opt.fur_turn_in_choice.is_some()
+            && self.save.mark_story_flag(FLAG_CH2_OPT_FUR_ACCEPTED)
+        {
+            repairs += 1;
+        }
+
         repairs
+    }
+
+    /// Returns the active Chapter 2 ship-ascent checkpoint slug (`"gate_breach"` ..
+    /// `"claptrap_boat_exit"`), or `None` outside Chapter 2 or before `GateBreach` is reached
+    /// (**UNVERIFIED** host checkpoint progression).
+    pub fn chapter2_ship_ascent_checkpoint(&self) -> Option<&'static str> {
+        if self.mode != MapMode::Chapter2SouthernShelf {
+            return None;
+        }
+        SouthernShelfShipAscentCheckpoint::from_save(&self.save).map(|cp| cp.as_str())
+    }
+
+    /// Returns the 0-indexed Chapter 2 ship-ascent checkpoint step (`0..=4`), or `None` outside
+    /// Chapter 2 or before `GateBreach` is reached (**UNVERIFIED**).
+    pub fn chapter2_ship_ascent_step_index(&self) -> Option<u8> {
+        if self.mode != MapMode::Chapter2SouthernShelf {
+            return None;
+        }
+        SouthernShelfShipAscentCheckpoint::from_save(&self.save).map(|cp| cp.step_index())
+    }
+
+    /// Monotonically advances the Chapter 2 ship-ascent checkpoint to `checkpoint` (accepting
+    /// snake_case or PascalCase tokens). Returns `true` only when progression strictly advances;
+    /// repeating or attempting to regress returns `false` (**UNVERIFIED**).
+    pub fn advance_chapter2_ship_ascent(&mut self, checkpoint: &str) -> bool {
+        if self.mode != MapMode::Chapter2SouthernShelf {
+            return false;
+        }
+        let Some(target) = SouthernShelfShipAscentCheckpoint::parse(checkpoint) else {
+            return false;
+        };
+        let mut current = SouthernShelfShipAscentCheckpoint::from_save(&self.save);
+        let advanced = match &mut current {
+            Some(existing) => existing.advance_idempotent(target),
+            None => {
+                current = Some(target);
+                true
+            }
+        };
+        if let Some(cp) = current {
+            let synced = cp.sync_into_save(&mut self.save);
+            if cp == SouthernShelfShipAscentCheckpoint::ClaptrapBoatExit {
+                self.save.record_boss_defeated(BOSS_ID_CAPTAIN_FLYNT);
+                self.save.mark_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED);
+                self.save.mark_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED_ALIAS);
+                self.save.mark_story_flag(FLAG_SOUTHERN_SHELF_EXIT_UNLOCKED);
+            }
+            if cp.step_index() >= SouthernShelfShipAscentCheckpoint::LowerDeck.step_index() {
+                self.save.mark_story_flag(FLAG_FLYNT_ELEVATOR_ACTIVATED);
+            }
+            return advanced || synced > 0;
+        }
+        false
+    }
+
+    /// Looks up the finite world-space respawn anchor (`[x, y, z]` uu) associated with the
+    /// highest reached Chapter 2 ship-ascent checkpoint, falling back to `spawn_origin_uu` when
+    /// no checkpoint is active (**UNVERIFIED** host coordinates).
+    pub fn chapter2_ship_ascent_respawn_anchor(&self) -> Option<[f32; 3]> {
+        if self.mode != MapMode::Chapter2SouthernShelf {
+            return None;
+        }
+        let cp = SouthernShelfShipAscentCheckpoint::from_save(&self.save)?;
+        let boat_portal = self.portal_position_for_destination("Ice_P");
+        Some(cp.respawn_anchor(
+            self.spawn_origin_uu,
+            self.spawn_yaw_rad,
+            &self.cooked_ch2_anchors,
+            boat_portal,
+        ))
+    }
+
+    /// Returns the ordered `(checkpoint_slug, reached)` checklist for Chapter 2's ship ascent
+    /// (**UNVERIFIED**).
+    pub fn chapter2_ship_ascent_summary(&self) -> Vec<(&'static str, bool)> {
+        if self.mode != MapMode::Chapter2SouthernShelf {
+            return Vec::new();
+        }
+        let active = SouthernShelfShipAscentCheckpoint::from_save(&self.save);
+        SouthernShelfShipAscentCheckpoint::ALL
+            .into_iter()
+            .map(|cp| {
+                let reached = active.is_some_and(|cur| cur.step_index() >= cp.step_index());
+                (cp.as_str(), reached)
+            })
+            .collect()
+    }
+
+    /// Accepts Hammerlock's optional fur-collection branch in Southern Shelf idempotently
+    /// (**UNVERIFIED** stand-in).
+    pub fn chapter2_accept_fur_collection(&mut self) -> bool {
+        if self.mode != MapMode::Chapter2SouthernShelf {
+            return false;
+        }
+        let mut opt = SouthernShelfOptionalQuestState::from_save(&self.save);
+        if !opt.accept_fur_quest() {
+            return false;
+        }
+        opt.sync_into_save(&mut self.save);
+        true
+    }
+
+    /// Records one collected fur sample (capped at [`SOUTHERN_SHELF_FUR_SAMPLE_TARGET`]) and
+    /// returns the current total count (**UNVERIFIED** stand-in).
+    pub fn chapter2_collect_fur_sample(&mut self) -> u8 {
+        if self.mode != MapMode::Chapter2SouthernShelf {
+            return 0;
+        }
+        let mut opt = SouthernShelfOptionalQuestState::from_save(&self.save);
+        let _ = opt.record_fur_sample();
+        opt.sync_into_save(&mut self.save);
+        opt.fur_samples_collected
+    }
+
+    /// Returns `true` once all required fur samples are collected and no turn-in choice has
+    /// been finalized yet (**UNVERIFIED**).
+    pub fn chapter2_fur_collection_ready(&self) -> bool {
+        self.mode == MapMode::Chapter2SouthernShelf
+            && SouthernShelfOptionalQuestState::from_save(&self.save).is_fur_ready_to_turn_in()
+    }
+
+    /// Turns in Hammerlock's optional fur-collection branch to either `"hammerlock"` or
+    /// `"claptrap"`. The choice is locked once completed and returns a clean-room reward tag
+    /// (**UNVERIFIED**).
+    pub fn chapter2_turn_in_fur_collection(
+        &mut self,
+        target: &str,
+    ) -> Result<&'static str, &'static str> {
+        if self.mode != MapMode::Chapter2SouthernShelf {
+            return Err("not_in_chapter2");
+        }
+        let Some(parsed) = SouthernShelfFurTurnInTarget::parse(target) else {
+            return Err("invalid_turn_in_target");
+        };
+        let mut opt = SouthernShelfOptionalQuestState::from_save(&self.save);
+        let reward_tag = opt.turn_in_fur_quest(parsed)?;
+        opt.sync_into_save(&mut self.save);
+        Ok(reward_tag)
+    }
+
+    /// Returns the locked turn-in choice (`"hammerlock"` or `"claptrap"`) if finalized, else `None`.
+    pub fn chapter2_fur_turn_in_choice(&self) -> Option<&'static str> {
+        if self.mode != MapMode::Chapter2SouthernShelf {
+            return None;
+        }
+        SouthernShelfOptionalQuestState::from_save(&self.save)
+            .fur_turn_in_choice
+            .map(|t| t.as_str())
+    }
+
+    /// Records defeating the optional cove miniboss Midgemong idempotently, returning `true`
+    /// only on the first clear (**UNVERIFIED**).
+    pub fn chapter2_record_midgemong_defeat(&mut self) -> bool {
+        if self.mode != MapMode::Chapter2SouthernShelf {
+            return false;
+        }
+        let mut opt = SouthernShelfOptionalQuestState::from_save(&self.save);
+        if !opt.record_midgemong_defeat() {
+            return false;
+        }
+        opt.sync_into_save(&mut self.save);
+        true
+    }
+
+    /// Returns `true` once Midgemong's optional cove encounter is marked defeated (**UNVERIFIED**).
+    pub fn chapter2_midgemong_defeated(&self) -> bool {
+        self.mode == MapMode::Chapter2SouthernShelf
+            && SouthernShelfOptionalQuestState::from_save(&self.save).midgemong_defeated
+    }
+
+    /// Returns an ordered `(key, done)` summary of Chapter 2's optional side-quest objectives
+    /// (**UNVERIFIED**).
+    pub fn chapter2_optional_quest_summary(&self) -> Vec<(&'static str, bool)> {
+        if self.mode != MapMode::Chapter2SouthernShelf {
+            return Vec::new();
+        }
+        SouthernShelfOptionalQuestState::from_save(&self.save).objective_summary()
     }
 }
 
@@ -1360,5 +1552,515 @@ pub fn evaluate_flynt_deck_grate_hazard(
         cue_tag,
         vfx_flame_active: is_burning,
         audio_fire_loop_active: is_telegraphing || is_burning,
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Wave 23B: Ship-Ascent Checkpoints & Optional Side-Quest State (`UNVERIFIED` stand-ins)
+// ------------------------------------------------------------------------------------------------
+
+const FLAG_CH2_SHIP_GATE_BREACH: &str = "ep2_ship_gate_breach";
+const FLAG_CH2_SHIP_LOWER_DECK: &str = "ep2_ship_lower_deck";
+const FLAG_CH2_SHIP_UPPER_DECK: &str = "ep2_ship_upper_deck";
+const FLAG_CH2_SHIP_FLYNT_ARENA: &str = "ep2_ship_flynt_arena";
+const FLAG_CH2_SHIP_CLAPTRAP_BOAT_EXIT: &str = "ep2_ship_claptrap_boat_exit";
+
+const FLAG_CH2_OPT_FUR_ACCEPTED: &str = "ep2_opt_fur_accepted";
+const FLAG_CH2_OPT_FUR_TURNIN_HAMMERLOCK: &str = "ep2_opt_fur_turnin_hammerlock";
+const FLAG_CH2_OPT_FUR_TURNIN_CLAPTRAP: &str = "ep2_opt_fur_turnin_claptrap";
+const FLAG_CH2_OPT_MIDGEMONG_DEFEATED: &str = "ep2_opt_midgemong_defeated";
+const BOSS_ID_OPT_MIDGEMONG: &str = "midgemong";
+
+const FUR_SAMPLE_FLAGS: [&str; 4] = [
+    "ep2_opt_fur_sample_1",
+    "ep2_opt_fur_sample_2",
+    "ep2_opt_fur_sample_3",
+    "ep2_opt_fur_sample_4",
+];
+
+/// Stand-in count of creature fur samples required for the optional Hammerlock branch
+/// (`UNVERIFIED` against running `Borderlands2.exe`).
+pub const SOUTHERN_SHELF_FUR_SAMPLE_TARGET: u8 = 4;
+
+/// Monotonic checkpoint sequence for ascending Captain Flynt's ship in `SouthernShelf_P`
+/// (clean-room own-words progression; **`UNVERIFIED`** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SouthernShelfShipAscentCheckpoint {
+    GateBreach,
+    LowerDeck,
+    UpperDeck,
+    FlyntArena,
+    ClaptrapBoatExit,
+}
+
+impl SouthernShelfShipAscentCheckpoint {
+    /// Canonical ordered list of all five ship-ascent checkpoints.
+    pub const ALL: [Self; 5] = [
+        Self::GateBreach,
+        Self::LowerDeck,
+        Self::UpperDeck,
+        Self::FlyntArena,
+        Self::ClaptrapBoatExit,
+    ];
+
+    /// Returns the 0-indexed progression step (`0..=4`).
+    pub const fn step_index(self) -> u8 {
+        match self {
+            Self::GateBreach => 0,
+            Self::LowerDeck => 1,
+            Self::UpperDeck => 2,
+            Self::FlyntArena => 3,
+            Self::ClaptrapBoatExit => 4,
+        }
+    }
+
+    /// Returns the canonical snake_case identifier for this checkpoint.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::GateBreach => "gate_breach",
+            Self::LowerDeck => "lower_deck",
+            Self::UpperDeck => "upper_deck",
+            Self::FlyntArena => "flynt_arena",
+            Self::ClaptrapBoatExit => "claptrap_boat_exit",
+        }
+    }
+
+    /// Returns a clean-room own-words display label (**UNVERIFIED**).
+    #[allow(dead_code)]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::GateBreach => "Outer Gate Breach",
+            Self::LowerDeck => "Lower Ship Deck",
+            Self::UpperDeck => "Upper Ship Deck",
+            Self::FlyntArena => "Captain Arena",
+            Self::ClaptrapBoatExit => "Boat Departure Dock",
+        }
+    }
+
+    /// Returns the persistent story flag key backing this checkpoint.
+    pub const fn story_flag(self) -> &'static str {
+        match self {
+            Self::GateBreach => FLAG_CH2_SHIP_GATE_BREACH,
+            Self::LowerDeck => FLAG_CH2_SHIP_LOWER_DECK,
+            Self::UpperDeck => FLAG_CH2_SHIP_UPPER_DECK,
+            Self::FlyntArena => FLAG_CH2_SHIP_FLYNT_ARENA,
+            Self::ClaptrapBoatExit => FLAG_CH2_SHIP_CLAPTRAP_BOAT_EXIT,
+        }
+    }
+
+    /// Returns the next checkpoint in the ship-ascent sequence, or `None` at the boat exit.
+    #[allow(dead_code)]
+    pub const fn next(self) -> Option<Self> {
+        match self {
+            Self::GateBreach => Some(Self::LowerDeck),
+            Self::LowerDeck => Some(Self::UpperDeck),
+            Self::UpperDeck => Some(Self::FlyntArena),
+            Self::FlyntArena => Some(Self::ClaptrapBoatExit),
+            Self::ClaptrapBoatExit => None,
+        }
+    }
+
+    /// Parses a checkpoint token (snake_case or PascalCase, case-insensitive).
+    pub fn parse(token: &str) -> Option<Self> {
+        let norm: String = token
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        match norm.as_str() {
+            "gatebreach" => Some(Self::GateBreach),
+            "lowerdeck" => Some(Self::LowerDeck),
+            "upperdeck" => Some(Self::UpperDeck),
+            "flyntarena" => Some(Self::FlyntArena),
+            "claptrapboatexit" | "boatexit" => Some(Self::ClaptrapBoatExit),
+            _ => None,
+        }
+    }
+
+    /// Advances `self` monotonically forward to `target`. Returns `true` only if `self` moved
+    /// strictly forward; equal or earlier targets are no-ops returning `false`.
+    pub fn advance_idempotent(&mut self, target: Self) -> bool {
+        if target.step_index() > self.step_index() {
+            *self = target;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Computes a finite world-space respawn anchor (`[x, y, z]` uu) for this checkpoint using
+    /// cooked anchors where available and spawn-relative fallbacks otherwise (**UNVERIFIED**).
+    pub fn respawn_anchor(
+        self,
+        spawn_origin_uu: [f32; 3],
+        spawn_yaw_rad: f32,
+        cooked: &CookedChapter2Anchors,
+        boat_portal_uu: Option<[f32; 3]>,
+    ) -> [f32; 3] {
+        let origin = sanitize_pos(spawn_origin_uu);
+        let yaw = if spawn_yaw_rad.is_finite() {
+            spawn_yaw_rad
+        } else {
+            0.0
+        };
+        let pos = match self {
+            Self::GateBreach => cooked
+                .boom_bewm_arena
+                .filter(|p| is_finite_vec3(*p))
+                .unwrap_or_else(|| anchor_yaw(origin, yaw, [2050.0, 0.0, 0.0])),
+            Self::LowerDeck => cooked
+                .flynt_elevator_lever
+                .filter(|p| is_finite_vec3(*p))
+                .map(|p| anchor_yaw(p, yaw, [-120.0, 0.0, 0.0]))
+                .unwrap_or_else(|| anchor_yaw(origin, yaw, [2520.0, 0.0, 0.0])),
+            Self::UpperDeck => cooked
+                .flynt_elevator_lever
+                .filter(|p| is_finite_vec3(*p))
+                .map(|p| anchor_yaw(p, yaw, [140.0, 0.0, CookedChapter2Anchors::FLYNT_ELEVATOR_Z_TRAVEL_UU]))
+                .unwrap_or_else(|| {
+                    anchor_yaw(
+                        origin,
+                        yaw,
+                        [2820.0, 0.0, CookedChapter2Anchors::FLYNT_ELEVATOR_Z_TRAVEL_UU],
+                    )
+                }),
+            Self::FlyntArena => cooked
+                .captain_flynt_arena
+                .filter(|p| is_finite_vec3(*p))
+                .map(|p| anchor_yaw(p, yaw, [-140.0, 0.0, 0.0]))
+                .unwrap_or_else(|| {
+                    anchor_yaw(
+                        origin,
+                        yaw,
+                        [2940.0, 0.0, CookedChapter2Anchors::FLYNT_ELEVATOR_Z_TRAVEL_UU],
+                    )
+                }),
+            Self::ClaptrapBoatExit => boat_portal_uu
+                .filter(|p| is_finite_vec3(*p))
+                .unwrap_or_else(|| anchor_yaw(origin, yaw, [3320.0, 0.0, 0.0])),
+        };
+        sanitize_pos(pos)
+    }
+
+    /// Reads the highest explicit `ep2_ship_*` checkpoint flag recorded on `save`, if any.
+    pub fn from_explicit_flags(save: &CampaignSaveState) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .rev()
+            .find(|cp| save.has_story_flag(cp.story_flag()))
+    }
+
+    /// Reconstructs the highest reached checkpoint from explicit flags plus implied mandatory
+    /// Chapter 2 story milestones (**UNVERIFIED**).
+    pub fn from_save(save: &CampaignSaveState) -> Option<Self> {
+        let mut best = Self::from_explicit_flags(save);
+        let promote = |cur: &mut Option<Self>, candidate: Self| {
+            if cur.is_none_or(|c| candidate.step_index() > c.step_index()) {
+                *cur = Some(candidate);
+            }
+        };
+        if save.has_story_flag(FLAG_SOUTHERN_SHELF_EXIT_UNLOCKED)
+            || save.is_boss_defeated(BOSS_ID_CAPTAIN_FLYNT)
+            || save.has_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED)
+            || save.has_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED_ALIAS)
+        {
+            promote(&mut best, Self::ClaptrapBoatExit);
+        } else if save.has_story_flag(FLAG_FLYNT_ELEVATOR_ACTIVATED) {
+            promote(&mut best, Self::LowerDeck);
+        } else if save.is_boss_defeated(BOSS_ID_BOOM_BEWM)
+            || save.has_story_flag(FLAG_BOOM_BEWM_DEFEATED)
+        {
+            promote(&mut best, Self::GateBreach);
+        }
+        best
+    }
+
+    /// Marks this checkpoint and every preceding checkpoint idempotently in `save`, returning the
+    /// number of newly added flags.
+    pub fn sync_into_save(self, save: &mut CampaignSaveState) -> usize {
+        let mut added = 0usize;
+        for cp in Self::ALL {
+            if cp.step_index() <= self.step_index() && save.mark_story_flag(cp.story_flag()) {
+                added += 1;
+            }
+        }
+        added
+    }
+}
+
+/// Optional turn-in recipient choice for Southern Shelf's fur-collection side branch
+/// (clean-room own-words choice; **`UNVERIFIED`**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SouthernShelfFurTurnInTarget {
+    Hammerlock,
+    Claptrap,
+}
+
+impl SouthernShelfFurTurnInTarget {
+    /// Returns the canonical snake_case recipient ID.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hammerlock => "hammerlock",
+            Self::Claptrap => "claptrap",
+        }
+    }
+
+    /// Returns a clean-room display label (**UNVERIFIED**).
+    #[allow(dead_code)]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Hammerlock => "Sir Hammerlock",
+            Self::Claptrap => "Claptrap",
+        }
+    }
+
+    /// Returns the clean-room reward descriptor tag locked by this choice (**UNVERIFIED**).
+    pub const fn reward_tag(self) -> &'static str {
+        match self {
+            Self::Hammerlock => "hammerlock_precision_reward",
+            Self::Claptrap => "claptrap_novelty_reward",
+        }
+    }
+
+    /// Returns the persistent story flag key recording this turn-in choice.
+    pub const fn story_flag(self) -> &'static str {
+        match self {
+            Self::Hammerlock => FLAG_CH2_OPT_FUR_TURNIN_HAMMERLOCK,
+            Self::Claptrap => FLAG_CH2_OPT_FUR_TURNIN_CLAPTRAP,
+        }
+    }
+
+    /// Parses a turn-in target token (case-insensitive).
+    pub fn parse(token: &str) -> Option<Self> {
+        let norm = token.trim().to_ascii_lowercase();
+        match norm.as_str() {
+            "hammerlock" | "sir_hammerlock" | "sirhammerlock" => Some(Self::Hammerlock),
+            "claptrap" => Some(Self::Claptrap),
+            _ => None,
+        }
+    }
+}
+
+/// State machine for Southern Shelf's optional First-Hour branches: Hammerlock's fur-collection
+/// quest (with mutually exclusive `Hammerlock` vs `Claptrap` turn-in) and the Midgemong cove
+/// miniboss encounter (clean-room own-words state; **`UNVERIFIED`**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SouthernShelfOptionalQuestState {
+    pub fur_quest_accepted: bool,
+    pub fur_samples_collected: u8,
+    pub fur_sample_target: u8,
+    pub fur_turn_in_choice: Option<SouthernShelfFurTurnInTarget>,
+    pub midgemong_defeated: bool,
+}
+
+impl Default for SouthernShelfOptionalQuestState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SouthernShelfOptionalQuestState {
+    /// Creates an initial unstarted optional quest state.
+    pub const fn new() -> Self {
+        Self {
+            fur_quest_accepted: false,
+            fur_samples_collected: 0,
+            fur_sample_target: SOUTHERN_SHELF_FUR_SAMPLE_TARGET,
+            fur_turn_in_choice: None,
+            midgemong_defeated: false,
+        }
+    }
+
+    /// Accepts the fur-collection optional branch idempotently.
+    pub fn accept_fur_quest(&mut self) -> bool {
+        if self.fur_quest_accepted || self.fur_turn_in_choice.is_some() {
+            return false;
+        }
+        self.fur_quest_accepted = true;
+        true
+    }
+
+    /// Records one collected fur sample (auto-accepting if needed), capped at `fur_sample_target`.
+    /// Returns `true` only when the counter strictly increased.
+    pub fn record_fur_sample(&mut self) -> bool {
+        if self.fur_turn_in_choice.is_some()
+            || self.fur_samples_collected >= self.fur_sample_target
+        {
+            return false;
+        }
+        self.fur_quest_accepted = true;
+        self.fur_samples_collected = self.fur_samples_collected.saturating_add(1);
+        true
+    }
+
+    /// Returns `true` when all required fur samples are gathered and turn-in is still open.
+    pub const fn is_fur_ready_to_turn_in(&self) -> bool {
+        self.fur_quest_accepted
+            && self.fur_samples_collected >= self.fur_sample_target
+            && self.fur_turn_in_choice.is_none()
+    }
+
+    /// Locks the optional turn-in choice to `target`, returning the clean-room reward tag.
+    /// Rejects premature turn-ins and refuses to overwrite an already finalized choice.
+    pub fn turn_in_fur_quest(
+        &mut self,
+        target: SouthernShelfFurTurnInTarget,
+    ) -> Result<&'static str, &'static str> {
+        if self.fur_turn_in_choice.is_some() {
+            return Err("fur_quest_already_turned_in");
+        }
+        if self.fur_samples_collected < self.fur_sample_target {
+            return Err("fur_samples_incomplete");
+        }
+        self.fur_quest_accepted = true;
+        self.fur_turn_in_choice = Some(target);
+        Ok(target.reward_tag())
+    }
+
+    /// Marks the optional Midgemong cove miniboss defeated idempotently.
+    pub fn record_midgemong_defeat(&mut self) -> bool {
+        if self.midgemong_defeated {
+            return false;
+        }
+        self.midgemong_defeated = true;
+        true
+    }
+
+    /// Reconstructs optional quest state from persistent `CampaignSaveState` story flags.
+    pub fn from_save(save: &CampaignSaveState) -> Self {
+        let mut samples = 0u8;
+        for (idx, flag) in FUR_SAMPLE_FLAGS.iter().enumerate() {
+            if save.has_story_flag(flag) {
+                samples = (idx + 1) as u8;
+            }
+        }
+        let choice = if save.has_story_flag(FLAG_CH2_OPT_FUR_TURNIN_HAMMERLOCK) {
+            Some(SouthernShelfFurTurnInTarget::Hammerlock)
+        } else if save.has_story_flag(FLAG_CH2_OPT_FUR_TURNIN_CLAPTRAP) {
+            Some(SouthernShelfFurTurnInTarget::Claptrap)
+        } else {
+            None
+        };
+        if choice.is_some() {
+            samples = SOUTHERN_SHELF_FUR_SAMPLE_TARGET;
+        }
+        let accepted =
+            save.has_story_flag(FLAG_CH2_OPT_FUR_ACCEPTED) || samples > 0 || choice.is_some();
+        let midgemong = save.has_story_flag(FLAG_CH2_OPT_MIDGEMONG_DEFEATED)
+            || save.is_boss_defeated(BOSS_ID_OPT_MIDGEMONG);
+        Self {
+            fur_quest_accepted: accepted,
+            fur_samples_collected: samples,
+            fur_sample_target: SOUTHERN_SHELF_FUR_SAMPLE_TARGET,
+            fur_turn_in_choice: choice,
+            midgemong_defeated: midgemong,
+        }
+    }
+
+    /// Persists optional quest flags idempotently into `save`, returning count of newly set flags.
+    pub fn sync_into_save(&self, save: &mut CampaignSaveState) -> usize {
+        let mut added = 0usize;
+        if self.fur_quest_accepted && save.mark_story_flag(FLAG_CH2_OPT_FUR_ACCEPTED) {
+            added += 1;
+        }
+        let capped = (self.fur_samples_collected as usize).min(FUR_SAMPLE_FLAGS.len());
+        for flag in &FUR_SAMPLE_FLAGS[..capped] {
+            if save.mark_story_flag(flag) {
+                added += 1;
+            }
+        }
+        if let Some(target) = self.fur_turn_in_choice
+            && save.mark_story_flag(target.story_flag())
+        {
+            added += 1;
+        }
+        if self.midgemong_defeated {
+            if save.mark_story_flag(FLAG_CH2_OPT_MIDGEMONG_DEFEATED) {
+                added += 1;
+            }
+            if save.record_boss_defeated(BOSS_ID_OPT_MIDGEMONG) {
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Returns a deterministic `(objective_key, completed)` summary.
+    pub fn objective_summary(&self) -> Vec<(&'static str, bool)> {
+        vec![
+            ("fur_quest_accepted", self.fur_quest_accepted),
+            (
+                "fur_samples_complete",
+                self.fur_samples_collected >= self.fur_sample_target,
+            ),
+            ("fur_quest_turned_in", self.fur_turn_in_choice.is_some()),
+            (
+                "fur_turned_in_to_hammerlock",
+                self.fur_turn_in_choice == Some(SouthernShelfFurTurnInTarget::Hammerlock),
+            ),
+            (
+                "fur_turned_in_to_claptrap",
+                self.fur_turn_in_choice == Some(SouthernShelfFurTurnInTarget::Claptrap),
+            ),
+            ("midgemong_defeated", self.midgemong_defeated),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod wave23_southern_shelf_unit_tests {
+    use super::*;
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn ship_ascent_and_optional_quests_are_send_sync_and_monotonic() {
+        assert_send_sync::<SouthernShelfShipAscentCheckpoint>();
+        assert_send_sync::<SouthernShelfFurTurnInTarget>();
+        assert_send_sync::<SouthernShelfOptionalQuestState>();
+
+        let mut cp = SouthernShelfShipAscentCheckpoint::GateBreach;
+        assert!(!cp.advance_idempotent(SouthernShelfShipAscentCheckpoint::GateBreach));
+        assert!(cp.advance_idempotent(SouthernShelfShipAscentCheckpoint::UpperDeck));
+        assert!(!cp.advance_idempotent(SouthernShelfShipAscentCheckpoint::LowerDeck));
+        assert_eq!(cp, SouthernShelfShipAscentCheckpoint::UpperDeck);
+        assert_eq!(cp.next(), Some(SouthernShelfShipAscentCheckpoint::FlyntArena));
+        assert!(cp.advance_idempotent(SouthernShelfShipAscentCheckpoint::ClaptrapBoatExit));
+        assert_eq!(cp.next(), None);
+
+        let cooked = CookedChapter2Anchors {
+            captain_flynt_arena: Some([1000.0, 200.0, 300.0]),
+            ..CookedChapter2Anchors::default()
+        };
+        let arena_anchor = SouthernShelfShipAscentCheckpoint::FlyntArena.respawn_anchor(
+            [0.0, 0.0, 0.0],
+            0.0,
+            &cooked,
+            Some([2000.0, 0.0, 0.0]),
+        );
+        assert!(arena_anchor.iter().all(|v| v.is_finite()));
+        assert!((arena_anchor[0] - 860.0).abs() < 1e-3);
+
+        let mut opt = SouthernShelfOptionalQuestState::new();
+        assert_eq!(
+            opt.turn_in_fur_quest(SouthernShelfFurTurnInTarget::Hammerlock),
+            Err("fur_samples_incomplete")
+        );
+        for _ in 0..4 {
+            assert!(opt.record_fur_sample());
+        }
+        assert!(!opt.record_fur_sample());
+        assert!(opt.is_fur_ready_to_turn_in());
+        assert_eq!(
+            opt.turn_in_fur_quest(SouthernShelfFurTurnInTarget::Claptrap),
+            Ok("claptrap_novelty_reward")
+        );
+        assert_eq!(
+            opt.turn_in_fur_quest(SouthernShelfFurTurnInTarget::Hammerlock),
+            Err("fur_quest_already_turned_in")
+        );
+        assert!(opt.record_midgemong_defeat());
+        assert!(!opt.record_midgemong_defeat());
     }
 }

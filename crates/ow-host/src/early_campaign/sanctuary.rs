@@ -1605,4 +1605,351 @@ impl EarlyCampaignController {
         ]
     }
 
+    /// Completes one First-Hour Sanctuary hub onboarding tour beat idempotently (accepting
+    /// snake_case or PascalCase tokens). Returns `true` only on the first completion
+    /// (**UNVERIFIED** stand-in progression).
+    pub fn complete_sanctuary_hub_tour_beat(&mut self, beat: &str) -> bool {
+        if self.mode != MapMode::SanctuaryHub {
+            return false;
+        }
+        let Some(parsed) = SanctuaryHubTourBeat::parse(beat) else {
+            return false;
+        };
+        let mut tour = SanctuaryHubTourState::from_save(&self.save);
+        if !tour.complete_beat(parsed) {
+            return false;
+        }
+        tour.sync_into_save(&mut self.save);
+        true
+    }
+
+    /// Returns `true` if the named Sanctuary hub tour beat has been completed (**UNVERIFIED**).
+    pub fn is_sanctuary_hub_tour_beat_completed(&self, beat: &str) -> bool {
+        if self.mode != MapMode::SanctuaryHub {
+            return false;
+        }
+        let Some(parsed) = SanctuaryHubTourBeat::parse(beat) else {
+            return false;
+        };
+        SanctuaryHubTourState::from_save(&self.save).is_beat_completed(parsed)
+    }
+
+    /// Returns how many of the 6 Sanctuary hub onboarding tour beats are complete (`0..=6`).
+    pub fn sanctuary_hub_tour_completed_count(&self) -> usize {
+        if self.mode != MapMode::SanctuaryHub {
+            return 0;
+        }
+        SanctuaryHubTourState::from_save(&self.save).completed_count()
+    }
+
+    /// Returns `true` once all 6 Sanctuary hub onboarding tour beats are completed (**UNVERIFIED**).
+    pub fn is_sanctuary_hub_tour_complete(&self) -> bool {
+        self.mode == MapMode::SanctuaryHub
+            && SanctuaryHubTourState::from_save(&self.save).is_complete()
+    }
+
+    /// Returns the slug of the next incomplete Sanctuary hub tour beat, or `None` when complete
+    /// (or outside Sanctuary).
+    pub fn sanctuary_hub_tour_next_beat(&self) -> Option<&'static str> {
+        if self.mode != MapMode::SanctuaryHub {
+            return None;
+        }
+        SanctuaryHubTourState::from_save(&self.save)
+            .next_pending_beat()
+            .map(|b| b.as_str())
+    }
+
+    /// Returns a clean-room own-words objective summary for the next pending Sanctuary hub tour
+    /// beat, or a completion string once all 6 beats are finished (**UNVERIFIED**).
+    pub fn sanctuary_hub_tour_objective_summary(&self) -> &'static str {
+        if self.mode != MapMode::SanctuaryHub {
+            return "Sanctuary hub tour unavailable outside Sanctuary";
+        }
+        SanctuaryHubTourState::from_save(&self.save).next_objective_summary()
+    }
+
+    /// Returns the ordered `(beat_slug, completed)` checklist for all 6 Sanctuary hub onboarding
+    /// beats (**UNVERIFIED**).
+    pub fn sanctuary_hub_tour_checklist(&self) -> Vec<(&'static str, bool)> {
+        if self.mode != MapMode::SanctuaryHub {
+            return Vec::new();
+        }
+        SanctuaryHubTourState::from_save(&self.save).checklist()
+    }
+
+}
+
+// ------------------------------------------------------------------------------------------------
+// Wave 23B: Sanctuary Hub Onboarding Tour State Machine (`UNVERIFIED` clean-room stand-in)
+// ------------------------------------------------------------------------------------------------
+
+const FLAG_SANC_TOUR_CRIMSON_HQ_BRIEFING: &str = "ep4_tour_crimson_hq_briefing";
+const FLAG_SANC_TOUR_MARCUS_TARGET_PRACTICE: &str = "ep4_tour_marcus_target_practice";
+const FLAG_SANC_TOUR_ZED_MED_INTRO: &str = "ep4_tour_zed_med_intro";
+const FLAG_SANC_TOUR_SCOOTER_GARAGE_VISIT: &str = "ep4_tour_scooter_garage_visit";
+const FLAG_SANC_TOUR_EARL_ERIDIUM_SHOP: &str = "ep4_tour_earl_eridium_shop";
+const FLAG_SANC_TOUR_MOXXI_LOUNGE_VISIT: &str = "ep4_tour_moxxi_lounge_visit";
+
+/// First-Hour Sanctuary hub onboarding tour beats (clean-room own-words labels; **`UNVERIFIED`**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SanctuaryHubTourBeat {
+    CrimsonHqBriefing,
+    MarcusTargetPractice,
+    ZedMedIntro,
+    ScooterGarageVisit,
+    EarlEridiumShop,
+    MoxxiLoungeVisit,
+}
+
+impl SanctuaryHubTourBeat {
+    /// Canonical ordered list of all six Sanctuary hub onboarding tour beats.
+    pub const ALL: [Self; 6] = [
+        Self::CrimsonHqBriefing,
+        Self::MarcusTargetPractice,
+        Self::ZedMedIntro,
+        Self::ScooterGarageVisit,
+        Self::EarlEridiumShop,
+        Self::MoxxiLoungeVisit,
+    ];
+
+    /// Returns the canonical snake_case identifier for this beat.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CrimsonHqBriefing => "crimson_hq_briefing",
+            Self::MarcusTargetPractice => "marcus_target_practice",
+            Self::ZedMedIntro => "zed_med_intro",
+            Self::ScooterGarageVisit => "scooter_garage_visit",
+            Self::EarlEridiumShop => "earl_eridium_shop",
+            Self::MoxxiLoungeVisit => "moxxi_lounge_visit",
+        }
+    }
+
+    /// Returns a clean-room display label (**UNVERIFIED**).
+    #[allow(dead_code)]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CrimsonHqBriefing => "Headquarters Briefing",
+            Self::MarcusTargetPractice => "Firing Range Check-In",
+            Self::ZedMedIntro => "Clinic Introduction",
+            Self::ScooterGarageVisit => "Garage Visit",
+            Self::EarlEridiumShop => "Black Market Door",
+            Self::MoxxiLoungeVisit => "Lounge Visit",
+        }
+    }
+
+    /// Returns a clean-room own-words objective hint (**UNVERIFIED**).
+    pub const fn objective_hint(self) -> &'static str {
+        match self {
+            Self::CrimsonHqBriefing => "Meet the command team inside headquarters",
+            Self::MarcusTargetPractice => "Visit the munitions counter and test the range",
+            Self::ZedMedIntro => "Check in at the town clinic",
+            Self::ScooterGarageVisit => "Stop by the vehicle workshop garage",
+            Self::EarlEridiumShop => "Locate the rare-mineral black market window",
+            Self::MoxxiLoungeVisit => "Drop into the town lounge",
+        }
+    }
+
+    /// Returns the primary NPC actor ID associated with this beat.
+    #[allow(dead_code)]
+    pub const fn npc_id(self) -> &'static str {
+        match self {
+            Self::CrimsonHqBriefing => "roland",
+            Self::MarcusTargetPractice => "marcus",
+            Self::ZedMedIntro => "dr_zed",
+            Self::ScooterGarageVisit => "scooter",
+            Self::EarlEridiumShop => "crazy_earl",
+            Self::MoxxiLoungeVisit => "moxxi",
+        }
+    }
+
+    /// Returns the persistent story flag key recording completion of this beat.
+    pub const fn story_flag(self) -> &'static str {
+        match self {
+            Self::CrimsonHqBriefing => FLAG_SANC_TOUR_CRIMSON_HQ_BRIEFING,
+            Self::MarcusTargetPractice => FLAG_SANC_TOUR_MARCUS_TARGET_PRACTICE,
+            Self::ZedMedIntro => FLAG_SANC_TOUR_ZED_MED_INTRO,
+            Self::ScooterGarageVisit => FLAG_SANC_TOUR_SCOOTER_GARAGE_VISIT,
+            Self::EarlEridiumShop => FLAG_SANC_TOUR_EARL_ERIDIUM_SHOP,
+            Self::MoxxiLoungeVisit => FLAG_SANC_TOUR_MOXXI_LOUNGE_VISIT,
+        }
+    }
+
+    /// Parses a hub tour beat token (snake_case or PascalCase, case-insensitive).
+    pub fn parse(token: &str) -> Option<Self> {
+        let norm: String = token
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        match norm.as_str() {
+            "crimsonhqbriefing" => Some(Self::CrimsonHqBriefing),
+            "marcustargetpractice" => Some(Self::MarcusTargetPractice),
+            "zedmedintro" => Some(Self::ZedMedIntro),
+            "scootergaragevisit" => Some(Self::ScooterGarageVisit),
+            "earleridiumshop" => Some(Self::EarlEridiumShop),
+            "moxxiloungevisit" => Some(Self::MoxxiLoungeVisit),
+            _ => None,
+        }
+    }
+}
+
+/// Idempotent tracker for the six First-Hour Sanctuary hub onboarding tour beats
+/// (clean-room own-words state; **`UNVERIFIED`**).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SanctuaryHubTourState {
+    pub crimson_hq_briefing: bool,
+    pub marcus_target_practice: bool,
+    pub zed_med_intro: bool,
+    pub scooter_garage_visit: bool,
+    pub earl_eridium_shop: bool,
+    pub moxxi_lounge_visit: bool,
+}
+
+impl SanctuaryHubTourState {
+    /// Creates an initial tour state with all six beats pending.
+    #[allow(dead_code)]
+    pub const fn new() -> Self {
+        Self {
+            crimson_hq_briefing: false,
+            marcus_target_practice: false,
+            zed_med_intro: false,
+            scooter_garage_visit: false,
+            earl_eridium_shop: false,
+            moxxi_lounge_visit: false,
+        }
+    }
+
+    /// Marks `beat` complete idempotently, returning `true` only on the first completion.
+    pub fn complete_beat(&mut self, beat: SanctuaryHubTourBeat) -> bool {
+        let slot = match beat {
+            SanctuaryHubTourBeat::CrimsonHqBriefing => &mut self.crimson_hq_briefing,
+            SanctuaryHubTourBeat::MarcusTargetPractice => &mut self.marcus_target_practice,
+            SanctuaryHubTourBeat::ZedMedIntro => &mut self.zed_med_intro,
+            SanctuaryHubTourBeat::ScooterGarageVisit => &mut self.scooter_garage_visit,
+            SanctuaryHubTourBeat::EarlEridiumShop => &mut self.earl_eridium_shop,
+            SanctuaryHubTourBeat::MoxxiLoungeVisit => &mut self.moxxi_lounge_visit,
+        };
+        if *slot {
+            return false;
+        }
+        *slot = true;
+        true
+    }
+
+    /// Returns `true` if `beat` has been completed.
+    pub const fn is_beat_completed(&self, beat: SanctuaryHubTourBeat) -> bool {
+        match beat {
+            SanctuaryHubTourBeat::CrimsonHqBriefing => self.crimson_hq_briefing,
+            SanctuaryHubTourBeat::MarcusTargetPractice => self.marcus_target_practice,
+            SanctuaryHubTourBeat::ZedMedIntro => self.zed_med_intro,
+            SanctuaryHubTourBeat::ScooterGarageVisit => self.scooter_garage_visit,
+            SanctuaryHubTourBeat::EarlEridiumShop => self.earl_eridium_shop,
+            SanctuaryHubTourBeat::MoxxiLoungeVisit => self.moxxi_lounge_visit,
+        }
+    }
+
+    /// Returns how many beats are currently completed (`0..=6`).
+    pub const fn completed_count(&self) -> usize {
+        (self.crimson_hq_briefing as usize)
+            + (self.marcus_target_practice as usize)
+            + (self.zed_med_intro as usize)
+            + (self.scooter_garage_visit as usize)
+            + (self.earl_eridium_shop as usize)
+            + (self.moxxi_lounge_visit as usize)
+    }
+
+    /// Returns the total number of onboarding tour beats (`6`).
+    pub const fn total_count(&self) -> usize {
+        SanctuaryHubTourBeat::ALL.len()
+    }
+
+    /// Returns `true` when all six beats are complete.
+    pub const fn is_complete(&self) -> bool {
+        self.completed_count() == self.total_count()
+    }
+
+    /// Returns the first incomplete beat in canonical order, or `None` once all are done.
+    pub fn next_pending_beat(&self) -> Option<SanctuaryHubTourBeat> {
+        SanctuaryHubTourBeat::ALL
+            .into_iter()
+            .find(|&beat| !self.is_beat_completed(beat))
+    }
+
+    /// Returns a concise clean-room summary of the next pending beat, or completion text.
+    pub fn next_objective_summary(&self) -> &'static str {
+        match self.next_pending_beat() {
+            Some(beat) => beat.objective_hint(),
+            None => "Sanctuary hub onboarding complete",
+        }
+    }
+
+    /// Returns the ordered `(beat_slug, completed)` checklist.
+    pub fn checklist(&self) -> Vec<(&'static str, bool)> {
+        SanctuaryHubTourBeat::ALL
+            .into_iter()
+            .map(|beat| (beat.as_str(), self.is_beat_completed(beat)))
+            .collect()
+    }
+
+    /// Reconstructs tour state from `CampaignSaveState` story flags.
+    pub fn from_save(save: &CampaignSaveState) -> Self {
+        Self {
+            crimson_hq_briefing: save.has_story_flag(FLAG_SANC_TOUR_CRIMSON_HQ_BRIEFING),
+            marcus_target_practice: save.has_story_flag(FLAG_SANC_TOUR_MARCUS_TARGET_PRACTICE),
+            zed_med_intro: save.has_story_flag(FLAG_SANC_TOUR_ZED_MED_INTRO),
+            scooter_garage_visit: save.has_story_flag(FLAG_SANC_TOUR_SCOOTER_GARAGE_VISIT),
+            earl_eridium_shop: save.has_story_flag(FLAG_SANC_TOUR_EARL_ERIDIUM_SHOP),
+            moxxi_lounge_visit: save.has_story_flag(FLAG_SANC_TOUR_MOXXI_LOUNGE_VISIT),
+        }
+    }
+
+    /// Persists completed tour beat flags idempotently into `save`.
+    pub fn sync_into_save(&self, save: &mut CampaignSaveState) -> usize {
+        let mut added = 0usize;
+        for beat in SanctuaryHubTourBeat::ALL {
+            if self.is_beat_completed(beat) && save.mark_story_flag(beat.story_flag()) {
+                added += 1;
+            }
+        }
+        added
+    }
+}
+
+#[cfg(test)]
+mod wave23_sanctuary_unit_tests {
+    use super::*;
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn sanctuary_hub_tour_is_send_sync_and_idempotent() {
+        assert_send_sync::<SanctuaryHubTourBeat>();
+        assert_send_sync::<SanctuaryHubTourState>();
+
+        let mut tour = SanctuaryHubTourState::new();
+        assert_eq!(tour.completed_count(), 0);
+        assert_eq!(tour.total_count(), 6);
+        assert!(!tour.is_complete());
+        assert_eq!(
+            tour.next_pending_beat(),
+            Some(SanctuaryHubTourBeat::CrimsonHqBriefing)
+        );
+        assert!(tour.complete_beat(SanctuaryHubTourBeat::MarcusTargetPractice));
+        assert!(!tour.complete_beat(SanctuaryHubTourBeat::MarcusTargetPractice));
+        assert_eq!(tour.completed_count(), 1);
+        assert_eq!(
+            tour.next_pending_beat(),
+            Some(SanctuaryHubTourBeat::CrimsonHqBriefing)
+        );
+        for beat in SanctuaryHubTourBeat::ALL {
+            let _ = tour.complete_beat(beat);
+        }
+        assert!(tour.is_complete());
+        assert_eq!(tour.next_pending_beat(), None);
+        assert_eq!(
+            tour.next_objective_summary(),
+            "Sanctuary hub onboarding complete"
+        );
+    }
 }

@@ -1000,7 +1000,586 @@ impl EarlyCampaignController {
             let _ = doors.set_open_by_tag(DOOR_TAG_SANCTUARY_OUTER_GATE, true);
         }
 
+        // Backfill prior power-core sequence stages only when an explicit sequence flag is present
+        // so legacy saves see zero unexpected repair churn.
+        if let Some(stage) = ThreeHornsPowerCoreSequence::from_explicit_flags(&self.save) {
+            repairs += stage.sync_into_save(&mut self.save);
+        }
+        let mb = ThreeHornsMinibossTracker::from_save(&self.save);
+        if mb.savage_lee_defeated {
+            if self.save.record_boss_defeated(BOSS_ID_OPT_SAVAGE_LEE) {
+                repairs += 1;
+            }
+            if self.save.mark_story_flag(FLAG_CH3_OPT_SAVAGE_LEE_DEFEATED) {
+                repairs += 1;
+            }
+            if self.save.mark_story_flag(FLAG_CH3_OPT_SAVAGE_LEE_REWARD_CLAIMED) {
+                repairs += 1;
+            }
+        }
+        if mb.boll_defeated {
+            if self.save.record_boss_defeated(BOSS_ID_OPT_BOLL) {
+                repairs += 1;
+            }
+            if self.save.mark_story_flag(FLAG_CH3_OPT_BOLL_DEFEATED) {
+                repairs += 1;
+            }
+            if self.save.mark_story_flag(FLAG_CH3_OPT_BOLL_REWARD_CLAIMED) {
+                repairs += 1;
+            }
+        }
+
         repairs
     }
 
+    /// Returns the active Chapter 3 power-core sequence stage slug (`"catch_a_ride_unlock"` ..
+    /// `"city_entered"`), or `None` outside Chapter 3 or before progression begins
+    /// (**UNVERIFIED**).
+    pub fn chapter3_power_core_stage(&self) -> Option<&'static str> {
+        if self.mode != MapMode::Chapter3ThreeHornsDivide {
+            return None;
+        }
+        ThreeHornsPowerCoreSequence::from_save(&self.save).map(|s| s.as_str())
+    }
+
+    /// Returns the 0-indexed Chapter 3 power-core sequence step (`0..=5`), or `None` outside
+    /// Chapter 3 or before progression begins (**UNVERIFIED**).
+    pub fn chapter3_power_core_step_index(&self) -> Option<u8> {
+        if self.mode != MapMode::Chapter3ThreeHornsDivide {
+            return None;
+        }
+        ThreeHornsPowerCoreSequence::from_save(&self.save).map(|s| s.step_index())
+    }
+
+    /// Monotonically advances the Chapter 3 power-core sequence to `stage` (accepting snake_case
+    /// or PascalCase tokens). Returns `true` only when progression strictly advances; repeats or
+    /// regressions return `false` (**UNVERIFIED**).
+    pub fn advance_chapter3_power_core_stage(&mut self, stage: &str) -> bool {
+        if self.mode != MapMode::Chapter3ThreeHornsDivide {
+            return false;
+        }
+        let Some(target) = ThreeHornsPowerCoreSequence::parse(stage) else {
+            return false;
+        };
+        let mut current = ThreeHornsPowerCoreSequence::from_save(&self.save);
+        let advanced = match &mut current {
+            Some(existing) => existing.advance_idempotent(target),
+            None => {
+                current = Some(target);
+                true
+            }
+        };
+        if let Some(seq) = current {
+            let synced = seq.sync_into_save(&mut self.save);
+            if seq.step_index() >= ThreeHornsPowerCoreSequence::CatchARideUnlock.step_index() {
+                self.save.mark_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED);
+            }
+            if seq.step_index() >= ThreeHornsPowerCoreSequence::ReissAmbush.step_index() {
+                self.save.mark_story_flag(FLAG_REISS_BANDITS_DEFEATED);
+            }
+            if seq.step_index() >= ThreeHornsPowerCoreSequence::PowerCoreLooted.step_index() {
+                self.save.mark_story_flag(FLAG_POWER_CORE_COLLECTED);
+                self.save.mark_story_flag(FLAG_POWER_CORE_RECOVERED);
+            }
+            if seq.step_index() >= ThreeHornsPowerCoreSequence::SanctuaryGatePowered.step_index() {
+                self.save.mark_story_flag(FLAG_SANCTUARY_GATE_POWERED);
+                self.save.mark_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED);
+                self.save.mark_story_flag(FLAG_ICE_SANCTUARY_GATE_UNLOCKED);
+                self.save.complete_mission(MISSION_ROAD_TO_SANCTUARY);
+            }
+            return advanced || synced > 0;
+        }
+        false
+    }
+
+    /// Returns the ordered `(stage_slug, reached)` checklist for Chapter 3's power-core sequence
+    /// (**UNVERIFIED**).
+    pub fn chapter3_power_core_summary(&self) -> Vec<(&'static str, bool)> {
+        if self.mode != MapMode::Chapter3ThreeHornsDivide {
+            return Vec::new();
+        }
+        let active = ThreeHornsPowerCoreSequence::from_save(&self.save);
+        ThreeHornsPowerCoreSequence::ALL
+            .into_iter()
+            .map(|s| {
+                let reached = active.is_some_and(|cur| cur.step_index() >= s.step_index());
+                (s.as_str(), reached)
+            })
+            .collect()
+    }
+
+    /// Records defeating an optional Three Horns miniboss (`"savage_lee"` or `"boll"`)
+    /// idempotently. Returns `Some((xp_reward, loot_tag))` ONLY on the first defeat so repeated
+    /// calls or reloads never double-grant loot/XP (**UNVERIFIED** stand-in rewards).
+    pub fn chapter3_record_miniboss_defeat(&mut self, boss: &str) -> Option<(u32, &'static str)> {
+        if self.mode != MapMode::Chapter3ThreeHornsDivide {
+            return None;
+        }
+        let parsed = ThreeHornsMiniboss::parse(boss)?;
+        let mut tracker = ThreeHornsMinibossTracker::from_save(&self.save);
+        let reward = tracker.record_defeat(parsed)?;
+        tracker.sync_into_save(&mut self.save);
+        Some((reward.xp_granted, reward.loot_tag))
+    }
+
+    /// Returns `true` once the named optional Three Horns miniboss (`"savage_lee"` or `"boll"`)
+    /// is marked defeated (**UNVERIFIED**).
+    pub fn chapter3_is_miniboss_defeated(&self, boss: &str) -> bool {
+        if self.mode != MapMode::Chapter3ThreeHornsDivide {
+            return false;
+        }
+        let Some(parsed) = ThreeHornsMiniboss::parse(boss) else {
+            return false;
+        };
+        ThreeHornsMinibossTracker::from_save(&self.save).is_defeated(parsed)
+    }
+
+    /// Returns `true` once the one-time reward for the named optional Three Horns miniboss has
+    /// been claimed (**UNVERIFIED**).
+    pub fn chapter3_is_miniboss_reward_claimed(&self, boss: &str) -> bool {
+        if self.mode != MapMode::Chapter3ThreeHornsDivide {
+            return false;
+        }
+        let Some(parsed) = ThreeHornsMiniboss::parse(boss) else {
+            return false;
+        };
+        ThreeHornsMinibossTracker::from_save(&self.save).is_reward_claimed(parsed)
+    }
+
+    /// Returns a deterministic `(flag_key, state)` summary of Three Horns optional minibosses
+    /// (**UNVERIFIED**).
+    pub fn chapter3_miniboss_summary(&self) -> Vec<(&'static str, bool)> {
+        if self.mode != MapMode::Chapter3ThreeHornsDivide {
+            return Vec::new();
+        }
+        ThreeHornsMinibossTracker::from_save(&self.save).summary()
+    }
+
+}
+
+// ------------------------------------------------------------------------------------------------
+// Wave 23B: Three Horns Power-Core Sequence & Optional Miniboss Trackers (`UNVERIFIED` stand-ins)
+// ------------------------------------------------------------------------------------------------
+
+const FLAG_CH3_SEQ_CATCH_A_RIDE_UNLOCK: &str = "ep3_seq_catch_a_ride_unlock";
+const FLAG_CH3_SEQ_FUEL_CELL_RETRIEVED: &str = "ep3_seq_fuel_cell_retrieved";
+const FLAG_CH3_SEQ_REISS_AMBUSH: &str = "ep3_seq_reiss_ambush";
+const FLAG_CH3_SEQ_POWER_CORE_LOOTED: &str = "ep3_seq_power_core_looted";
+const FLAG_CH3_SEQ_SANCTUARY_GATE_POWERED: &str = "ep3_seq_sanctuary_gate_powered";
+const FLAG_CH3_SEQ_CITY_ENTERED: &str = "ep3_seq_city_entered";
+
+const BOSS_ID_OPT_SAVAGE_LEE: &str = "savage_lee";
+const BOSS_ID_OPT_BOLL: &str = "boll";
+const FLAG_CH3_OPT_SAVAGE_LEE_DEFEATED: &str = "ep3_opt_savage_lee_defeated";
+const FLAG_CH3_OPT_SAVAGE_LEE_REWARD_CLAIMED: &str = "ep3_opt_savage_lee_reward";
+const FLAG_CH3_OPT_BOLL_DEFEATED: &str = "ep3_opt_boll_defeated";
+const FLAG_CH3_OPT_BOLL_REWARD_CLAIMED: &str = "ep3_opt_boll_reward";
+
+/// Stand-in XP rewards for optional Three Horns minibosses (`UNVERIFIED`).
+pub const SAVAGE_LEE_XP_REWARD: u32 = 380;
+pub const BOLL_XP_REWARD: u32 = 320;
+
+/// Monotonic progression sequence for powering Sanctuary's gate in `Ice_P` (Three Horns Divide)
+/// (clean-room own-words progression; **`UNVERIFIED`** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ThreeHornsPowerCoreSequence {
+    CatchARideUnlock,
+    FuelCellRetrieved,
+    ReissAmbush,
+    PowerCoreLooted,
+    SanctuaryGatePowered,
+    CityEntered,
+}
+
+impl ThreeHornsPowerCoreSequence {
+    /// Canonical ordered list of all six power-core sequence stages.
+    pub const ALL: [Self; 6] = [
+        Self::CatchARideUnlock,
+        Self::FuelCellRetrieved,
+        Self::ReissAmbush,
+        Self::PowerCoreLooted,
+        Self::SanctuaryGatePowered,
+        Self::CityEntered,
+    ];
+
+    /// Returns the 0-indexed progression step (`0..=5`).
+    pub const fn step_index(self) -> u8 {
+        match self {
+            Self::CatchARideUnlock => 0,
+            Self::FuelCellRetrieved => 1,
+            Self::ReissAmbush => 2,
+            Self::PowerCoreLooted => 3,
+            Self::SanctuaryGatePowered => 4,
+            Self::CityEntered => 5,
+        }
+    }
+
+    /// Returns the canonical snake_case identifier for this stage.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CatchARideUnlock => "catch_a_ride_unlock",
+            Self::FuelCellRetrieved => "fuel_cell_retrieved",
+            Self::ReissAmbush => "reiss_ambush",
+            Self::PowerCoreLooted => "power_core_looted",
+            Self::SanctuaryGatePowered => "sanctuary_gate_powered",
+            Self::CityEntered => "city_entered",
+        }
+    }
+
+    /// Returns a clean-room own-words display label (**UNVERIFIED**).
+    #[allow(dead_code)]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CatchARideUnlock => "Vehicle Terminal Unlocked",
+            Self::FuelCellRetrieved => "Fuel Cell Retrieved",
+            Self::ReissAmbush => "Ambush Cleared",
+            Self::PowerCoreLooted => "Power Core Recovered",
+            Self::SanctuaryGatePowered => "Outer Gate Powered",
+            Self::CityEntered => "Hub City Entered",
+        }
+    }
+
+    /// Returns the persistent story flag key backing this stage.
+    pub const fn story_flag(self) -> &'static str {
+        match self {
+            Self::CatchARideUnlock => FLAG_CH3_SEQ_CATCH_A_RIDE_UNLOCK,
+            Self::FuelCellRetrieved => FLAG_CH3_SEQ_FUEL_CELL_RETRIEVED,
+            Self::ReissAmbush => FLAG_CH3_SEQ_REISS_AMBUSH,
+            Self::PowerCoreLooted => FLAG_CH3_SEQ_POWER_CORE_LOOTED,
+            Self::SanctuaryGatePowered => FLAG_CH3_SEQ_SANCTUARY_GATE_POWERED,
+            Self::CityEntered => FLAG_CH3_SEQ_CITY_ENTERED,
+        }
+    }
+
+    /// Returns the next stage in the power-core sequence, or `None` once the city is entered.
+    #[allow(dead_code)]
+    pub const fn next(self) -> Option<Self> {
+        match self {
+            Self::CatchARideUnlock => Some(Self::FuelCellRetrieved),
+            Self::FuelCellRetrieved => Some(Self::ReissAmbush),
+            Self::ReissAmbush => Some(Self::PowerCoreLooted),
+            Self::PowerCoreLooted => Some(Self::SanctuaryGatePowered),
+            Self::SanctuaryGatePowered => Some(Self::CityEntered),
+            Self::CityEntered => None,
+        }
+    }
+
+    /// Parses a stage token (snake_case or PascalCase, case-insensitive).
+    pub fn parse(token: &str) -> Option<Self> {
+        let norm: String = token
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        match norm.as_str() {
+            "catcharideunlock" => Some(Self::CatchARideUnlock),
+            "fuelcellretrieved" => Some(Self::FuelCellRetrieved),
+            "reissambush" => Some(Self::ReissAmbush),
+            "powercorelooted" => Some(Self::PowerCoreLooted),
+            "sanctuarygatepowered" => Some(Self::SanctuaryGatePowered),
+            "cityentered" => Some(Self::CityEntered),
+            _ => None,
+        }
+    }
+
+    /// Advances `self` monotonically forward to `target`. Returns `true` only when `self` moved
+    /// strictly forward; repeats or regressions return `false`.
+    pub fn advance_idempotent(&mut self, target: Self) -> bool {
+        if target.step_index() > self.step_index() {
+            *self = target;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Reads the highest explicit `ep3_seq_*` flag on `save`, if any.
+    pub fn from_explicit_flags(save: &CampaignSaveState) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .rev()
+            .find(|s| save.has_story_flag(s.story_flag()))
+    }
+
+    /// Reconstructs the highest reached stage from explicit flags plus implied Chapter 3 story
+    /// milestones (**UNVERIFIED**).
+    pub fn from_save(save: &CampaignSaveState) -> Option<Self> {
+        let mut best = Self::from_explicit_flags(save);
+        let promote = |cur: &mut Option<Self>, candidate: Self| {
+            if cur.is_none_or(|c| candidate.step_index() > c.step_index()) {
+                *cur = Some(candidate);
+            }
+        };
+        if save.has_story_flag(FLAG_SANCTUARY_GATE_POWERED)
+            || save.has_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED)
+            || save.has_story_flag(FLAG_ICE_SANCTUARY_GATE_UNLOCKED)
+            || save.mission_status(MISSION_ROAD_TO_SANCTUARY) == MissionSaveStatus::Completed
+        {
+            promote(&mut best, Self::SanctuaryGatePowered);
+        } else if save.has_story_flag(FLAG_POWER_CORE_COLLECTED)
+            || save.has_story_flag(FLAG_POWER_CORE_RECOVERED)
+        {
+            promote(&mut best, Self::PowerCoreLooted);
+        } else if save.has_story_flag(FLAG_REISS_BANDITS_DEFEATED) {
+            promote(&mut best, Self::ReissAmbush);
+        } else if save.has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED) {
+            promote(&mut best, Self::CatchARideUnlock);
+        }
+        best
+    }
+
+    /// Marks this stage and every preceding stage idempotently in `save`, returning newly added count.
+    pub fn sync_into_save(self, save: &mut CampaignSaveState) -> usize {
+        let mut added = 0usize;
+        for s in Self::ALL {
+            if s.step_index() <= self.step_index() && save.mark_story_flag(s.story_flag()) {
+                added += 1;
+            }
+        }
+        added
+    }
+}
+
+/// Optional miniboss encounters in Three Horns Divide (`Ice_P`; **`UNVERIFIED`** stand-ins).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ThreeHornsMiniboss {
+    SavageLee,
+    Boll,
+}
+
+impl ThreeHornsMiniboss {
+    /// Returns the canonical snake_case identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SavageLee => BOSS_ID_OPT_SAVAGE_LEE,
+            Self::Boll => BOSS_ID_OPT_BOLL,
+        }
+    }
+
+    /// Returns the boss ID recorded in `CampaignSaveState::defeated_bosses`.
+    pub const fn boss_id(self) -> &'static str {
+        self.as_str()
+    }
+
+    /// Returns the persistent defeated flag key.
+    pub const fn defeated_flag(self) -> &'static str {
+        match self {
+            Self::SavageLee => FLAG_CH3_OPT_SAVAGE_LEE_DEFEATED,
+            Self::Boll => FLAG_CH3_OPT_BOLL_DEFEATED,
+        }
+    }
+
+    /// Returns the persistent one-time reward-claimed flag key.
+    pub const fn reward_flag(self) -> &'static str {
+        match self {
+            Self::SavageLee => FLAG_CH3_OPT_SAVAGE_LEE_REWARD_CLAIMED,
+            Self::Boll => FLAG_CH3_OPT_BOLL_REWARD_CLAIMED,
+        }
+    }
+
+    /// Returns the stand-in one-time XP grant (**UNVERIFIED**).
+    pub const fn xp_reward(self) -> u32 {
+        match self {
+            Self::SavageLee => SAVAGE_LEE_XP_REWARD,
+            Self::Boll => BOLL_XP_REWARD,
+        }
+    }
+
+    /// Returns the clean-room one-time loot descriptor tag (**UNVERIFIED**).
+    pub const fn loot_tag(self) -> &'static str {
+        match self {
+            Self::SavageLee => "savage_lee_explosive_pistol_drop",
+            Self::Boll => "boll_homing_grenade_drop",
+        }
+    }
+
+    /// Parses a miniboss token (case-insensitive).
+    pub fn parse(token: &str) -> Option<Self> {
+        let norm: String = token
+            .trim()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect();
+        match norm.as_str() {
+            "savagelee" => Some(Self::SavageLee),
+            "boll" => Some(Self::Boll),
+            _ => None,
+        }
+    }
+}
+
+/// One-time reward emitted the first time an optional Three Horns miniboss is defeated
+/// (**UNVERIFIED** stand-in values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreeHornsMinibossReward {
+    pub boss: ThreeHornsMiniboss,
+    pub xp_granted: u32,
+    pub loot_tag: &'static str,
+}
+
+/// Idempotent defeat and loot/XP reward tracker for Three Horns optional minibosses
+/// (`Savage Lee` and `Boll`; **`UNVERIFIED`** stand-ins).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ThreeHornsMinibossTracker {
+    pub savage_lee_defeated: bool,
+    pub savage_lee_reward_claimed: bool,
+    pub boll_defeated: bool,
+    pub boll_reward_claimed: bool,
+}
+
+impl ThreeHornsMinibossTracker {
+    /// Creates an empty tracker with neither miniboss defeated.
+    #[allow(dead_code)]
+    pub const fn new() -> Self {
+        Self {
+            savage_lee_defeated: false,
+            savage_lee_reward_claimed: false,
+            boll_defeated: false,
+            boll_reward_claimed: false,
+        }
+    }
+
+    /// Records a defeat for `boss`. Returns `Some(reward)` only on the very first clear so
+    /// subsequent calls never double-grant loot or XP.
+    pub fn record_defeat(&mut self, boss: ThreeHornsMiniboss) -> Option<ThreeHornsMinibossReward> {
+        let (defeated, claimed) = match boss {
+            ThreeHornsMiniboss::SavageLee => (
+                &mut self.savage_lee_defeated,
+                &mut self.savage_lee_reward_claimed,
+            ),
+            ThreeHornsMiniboss::Boll => (&mut self.boll_defeated, &mut self.boll_reward_claimed),
+        };
+        if *defeated && *claimed {
+            return None;
+        }
+        *defeated = true;
+        if *claimed {
+            return None;
+        }
+        *claimed = true;
+        Some(ThreeHornsMinibossReward {
+            boss,
+            xp_granted: boss.xp_reward(),
+            loot_tag: boss.loot_tag(),
+        })
+    }
+
+    /// Returns `true` if `boss` has been defeated.
+    pub const fn is_defeated(&self, boss: ThreeHornsMiniboss) -> bool {
+        match boss {
+            ThreeHornsMiniboss::SavageLee => self.savage_lee_defeated,
+            ThreeHornsMiniboss::Boll => self.boll_defeated,
+        }
+    }
+
+    /// Returns `true` if `boss`'s one-time reward has already been claimed.
+    pub const fn is_reward_claimed(&self, boss: ThreeHornsMiniboss) -> bool {
+        match boss {
+            ThreeHornsMiniboss::SavageLee => self.savage_lee_reward_claimed,
+            ThreeHornsMiniboss::Boll => self.boll_reward_claimed,
+        }
+    }
+
+    /// Returns how many optional Three Horns minibosses have been defeated (`0..=2`).
+    #[allow(dead_code)]
+    pub const fn defeated_count(&self) -> usize {
+        (self.savage_lee_defeated as usize) + (self.boll_defeated as usize)
+    }
+
+    /// Reconstructs tracker state from `CampaignSaveState`.
+    pub fn from_save(save: &CampaignSaveState) -> Self {
+        let sl_def = save.has_story_flag(FLAG_CH3_OPT_SAVAGE_LEE_DEFEATED)
+            || save.is_boss_defeated(BOSS_ID_OPT_SAVAGE_LEE);
+        let sl_rew = save.has_story_flag(FLAG_CH3_OPT_SAVAGE_LEE_REWARD_CLAIMED);
+        let b_def = save.has_story_flag(FLAG_CH3_OPT_BOLL_DEFEATED)
+            || save.is_boss_defeated(BOSS_ID_OPT_BOLL);
+        let b_rew = save.has_story_flag(FLAG_CH3_OPT_BOLL_REWARD_CLAIMED);
+        Self {
+            savage_lee_defeated: sl_def,
+            savage_lee_reward_claimed: sl_rew,
+            boll_defeated: b_def,
+            boll_reward_claimed: b_rew,
+        }
+    }
+
+    /// Persists tracker flags and defeated boss IDs idempotently into `save`.
+    pub fn sync_into_save(&self, save: &mut CampaignSaveState) -> usize {
+        let mut added = 0usize;
+        for (boss, def, rew) in [
+            (
+                ThreeHornsMiniboss::SavageLee,
+                self.savage_lee_defeated,
+                self.savage_lee_reward_claimed,
+            ),
+            (
+                ThreeHornsMiniboss::Boll,
+                self.boll_defeated,
+                self.boll_reward_claimed,
+            ),
+        ] {
+            if def {
+                if save.mark_story_flag(boss.defeated_flag()) {
+                    added += 1;
+                }
+                if save.record_boss_defeated(boss.boss_id()) {
+                    added += 1;
+                }
+            }
+            if rew && save.mark_story_flag(boss.reward_flag()) {
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Returns a deterministic `(key, flag)` summary of miniboss defeats and reward claims.
+    pub fn summary(&self) -> Vec<(&'static str, bool)> {
+        vec![
+            ("savage_lee_defeated", self.savage_lee_defeated),
+            ("savage_lee_reward_claimed", self.savage_lee_reward_claimed),
+            ("boll_defeated", self.boll_defeated),
+            ("boll_reward_claimed", self.boll_reward_claimed),
+        ]
+    }
+}
+
+#[cfg(test)]
+mod wave23_three_horns_unit_tests {
+    use super::*;
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    #[test]
+    fn power_core_sequence_and_miniboss_tracker_are_send_sync_and_idempotent() {
+        assert_send_sync::<ThreeHornsPowerCoreSequence>();
+        assert_send_sync::<ThreeHornsMiniboss>();
+        assert_send_sync::<ThreeHornsMinibossReward>();
+        assert_send_sync::<ThreeHornsMinibossTracker>();
+
+        let mut seq = ThreeHornsPowerCoreSequence::CatchARideUnlock;
+        assert!(!seq.advance_idempotent(ThreeHornsPowerCoreSequence::CatchARideUnlock));
+        assert!(seq.advance_idempotent(ThreeHornsPowerCoreSequence::ReissAmbush));
+        assert!(!seq.advance_idempotent(ThreeHornsPowerCoreSequence::FuelCellRetrieved));
+        assert_eq!(seq, ThreeHornsPowerCoreSequence::ReissAmbush);
+        assert!(seq.advance_idempotent(ThreeHornsPowerCoreSequence::CityEntered));
+        assert_eq!(seq.next(), None);
+
+        let mut tracker = ThreeHornsMinibossTracker::new();
+        let r1 = tracker.record_defeat(ThreeHornsMiniboss::SavageLee);
+        assert_eq!(
+            r1,
+            Some(ThreeHornsMinibossReward {
+                boss: ThreeHornsMiniboss::SavageLee,
+                xp_granted: SAVAGE_LEE_XP_REWARD,
+                loot_tag: "savage_lee_explosive_pistol_drop",
+            })
+        );
+        assert_eq!(tracker.record_defeat(ThreeHornsMiniboss::SavageLee), None);
+        assert_eq!(tracker.defeated_count(), 1);
+        assert!(tracker.record_defeat(ThreeHornsMiniboss::Boll).is_some());
+        assert_eq!(tracker.defeated_count(), 2);
+        assert_eq!(tracker.record_defeat(ThreeHornsMiniboss::Boll), None);
+    }
 }
