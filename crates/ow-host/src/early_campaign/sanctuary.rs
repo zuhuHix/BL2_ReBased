@@ -687,6 +687,10 @@ pub(super) fn init_sanctuary_hub(
         }
     }
     actors.push(claptrap);
+
+    // Normalize any partial Sanctuary hub tour flags already present on reload (0 writes on clean saves).
+    let tour = SanctuaryHubTourState::from_save(save);
+    let _ = tour.sync_into_save(save);
 }
 
 
@@ -1513,6 +1517,8 @@ impl EarlyCampaignController {
             }
         }
 
+        repairs += SanctuaryHubTourState::from_save(&self.save).sync_into_save(&mut self.save);
+
         repairs
     }
 
@@ -1732,6 +1738,49 @@ impl EarlyCampaignController {
         SanctuaryHubTourState::from_save(&self.save).checklist()
     }
 
+    /// Returns a read-only snapshot `(completed_count, total_count, is_complete, next_beat_slug,
+    /// next_objective_summary)` of [`SanctuaryHubTourState`] while in `Sanctuary_P`, or `None` on
+    /// all other maps (**UNVERIFIED** host stand-in).
+    pub fn sanctuary_hub_tour_snapshot(
+        &self,
+    ) -> Option<(usize, usize, bool, Option<&'static str>, &'static str)> {
+        if self.mode != MapMode::SanctuaryHub {
+            return None;
+        }
+        let tour = SanctuaryHubTourState::from_save(&self.save);
+        Some((
+            tour.completed_count(),
+            tour.total_count(),
+            tour.is_complete(),
+            tour.next_pending_beat().map(|b| b.as_str()),
+            tour.next_objective_summary(),
+        ))
+    }
+
+    /// Per-tick Sanctuary hub tour invariant sync (strict no-op outside `Sanctuary_P`; zero
+    /// writes on clean saves; **UNVERIFIED** host stand-in).
+    pub(super) fn tick_sanctuary_hub_tour(&mut self) {
+        if self.mode != MapMode::SanctuaryHub {
+            return;
+        }
+        let tour = SanctuaryHubTourState::from_save(&self.save);
+        let _ = tour.sync_into_save(&mut self.save);
+    }
+
+}
+
+/// Maps a Sanctuary NPC actor ID to its corresponding [`SanctuaryHubTourBeat`], if any
+/// (**UNVERIFIED** host stand-in).
+pub(super) fn sanctuary_hub_tour_beat_for_npc(npc_id: &str) -> Option<SanctuaryHubTourBeat> {
+    match npc_id.trim().to_ascii_lowercase().as_str() {
+        "roland" => Some(SanctuaryHubTourBeat::CrimsonHqBriefing),
+        "marcus" => Some(SanctuaryHubTourBeat::MarcusTargetPractice),
+        "dr_zed" | "zed" => Some(SanctuaryHubTourBeat::ZedMedIntro),
+        "scooter" => Some(SanctuaryHubTourBeat::ScooterGarageVisit),
+        "crazy_earl" | "earl" => Some(SanctuaryHubTourBeat::EarlEridiumShop),
+        "moxxi" => Some(SanctuaryHubTourBeat::MoxxiLoungeVisit),
+        _ => None,
+    }
 }
 
 // ------------------------------------------------------------------------------------------------

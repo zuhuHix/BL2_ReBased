@@ -1018,6 +1018,11 @@ impl EarlyCampaignController {
         self.step_glacial_front_door_sequence(dt, safe_player_pos, player_pos_valid, doors);
         self.step_glacial_eye_rip_cutscene(dt, safe_player_pos, player_pos_valid, doors);
 
+        // 4c. Keep Chapter 2 optional side-quest and Sanctuary hub tour state synced from save
+        //     (`UNVERIFIED` host stand-ins; strict map isolation, zero side-effects outside Ch2/Ch4).
+        self.tick_chapter2_optional_quest();
+        self.tick_sanctuary_hub_tour();
+
         // 5. Compute unified post-proximity boss freeze state so BOTH hostile actors and Big Bertha
         //    stay completely paused on the exact tick a boss intro card or Eye-Rip ambush triggers.
         let mut hostile_attacks: Vec<StoryHostileAttack> = Vec::new();
@@ -4112,6 +4117,23 @@ impl EarlyCampaignController {
                         .push(StoryKismetSignal::InteractableActivated {
                             tag: INTERACTABLE_REISS_POWER_CORE.to_string(),
                         });
+                } else if self.mode == MapMode::Chapter2SouthernShelf
+                    && southern_shelf::is_fur_sample_interactable_id(&id)
+                {
+                    // UNVERIFIED: Optional Chapter 2 fur-sample pickup wired to
+                    // `SouthernShelfOptionalQuestState` without affecting main story progression.
+                    let before = self.chapter2_fur_samples_collected();
+                    let after = self.chapter2_collect_fur_sample();
+                    if after > before
+                        && self.chapter2_fur_collection_ready()
+                        && self.mission_fanfare.is_none()
+                    {
+                        self.trigger_mission_fanfare(
+                            MissionFanfareKind::ReadyToTurnIn,
+                            "FUR COLLECTION",
+                            Some("Return fur samples to Sir Hammerlock or Claptrap"),
+                        );
+                    }
                 }
 
                 EarlyCampaignInteractOutcome {
@@ -4479,6 +4501,33 @@ impl EarlyCampaignController {
                         Some(VO_EP2_HAMMERLOCK_GREETING),
                     );
                 } else {
+                    // UNVERIFIED: Hammerlock optional fur-collection branch (accept / turn-in)
+                    // runs strictly after main-story turn-in/accept and eye repair complete.
+                    let mut opt = southern_shelf::SouthernShelfOptionalQuestState::from_save(&self.save);
+                    if opt.is_fur_ready_to_turn_in()
+                        && opt
+                            .turn_in_fur_quest(southern_shelf::SouthernShelfFurTurnInTarget::Hammerlock)
+                            .is_ok()
+                    {
+                        let _ = opt.sync_into_save(&mut self.save);
+                        xp_reward = 150;
+                        cash_reward = 60;
+                        self.trigger_mission_fanfare(
+                            MissionFanfareKind::Completed,
+                            "FUR COLLECTION",
+                            Some("Turned in to Sir Hammerlock"),
+                        );
+                    } else if !opt.fur_quest_accepted
+                        && opt.fur_turn_in_choice.is_none()
+                        && opt.accept_fur_quest()
+                    {
+                        let _ = opt.sync_into_save(&mut self.save);
+                        self.trigger_mission_fanfare(
+                            MissionFanfareKind::Accepted,
+                            "FUR COLLECTION",
+                            Some("Collect creature fur samples"),
+                        );
+                    }
                     // UNVERIFIED: Hammerlock Liar's Berg repeat-interact cue.
                     self.queue_dialog_with_event(
                         "Sir Hammerlock",
@@ -4488,6 +4537,34 @@ impl EarlyCampaignController {
                         Some(VO_SANCTUARY_HAMMERLOCK_GREET),
                     );
                 }
+            }
+            (MapMode::Chapter2SouthernShelf, "claptrap") => {
+                self.actors[actor_idx].wave_timer_sec = 1.4;
+                self.actors[actor_idx].talk_timer_sec = 3.0;
+                // UNVERIFIED: Optional Chapter 2 fur-collection turn-in to Claptrap.
+                let mut opt = southern_shelf::SouthernShelfOptionalQuestState::from_save(&self.save);
+                if opt.is_fur_ready_to_turn_in()
+                    && opt
+                        .turn_in_fur_quest(southern_shelf::SouthernShelfFurTurnInTarget::Claptrap)
+                        .is_ok()
+                {
+                    let _ = opt.sync_into_save(&mut self.save);
+                    xp_reward = 150;
+                    cash_reward = 60;
+                    self.trigger_mission_fanfare(
+                        MissionFanfareKind::Completed,
+                        "FUR COLLECTION",
+                        Some("Turned in to Claptrap"),
+                    );
+                }
+                // UNVERIFIED: Claptrap Southern Shelf repeat-interact greeting cue.
+                self.queue_dialog_with_event(
+                    "Claptrap",
+                    "Echo-Claptrap",
+                    "",
+                    DialogDelivery { is_echo: false, priority: 90, duration_sec: 2.8 },
+                    Some(VO_SANCTUARY_CLAPTRAP_GREET),
+                );
             }
             (MapMode::Chapter3ThreeHornsDivide, "corporal_reiss") => {
                 if !self.save.has_story_flag(FLAG_REISS_BANDITS_DEFEATED) {
@@ -4519,6 +4596,20 @@ impl EarlyCampaignController {
                     );
                 }
             }
+            (MapMode::SanctuaryHub, "roland") => {
+                // UNVERIFIED: Sanctuary Roland HQ briefing repeat-interact cue.
+                self.queue_dialog_with_event(
+                    "Roland",
+                    "Echo-Roland",
+                    "",
+                    DialogDelivery {
+                        is_echo: true,
+                        priority: 80,
+                        duration_sec: constants::VO_SANCTUARY_ROLAND_HQ_DURATION_SEC,
+                    },
+                    Some(constants::VO_SANCTUARY_ROLAND_HQ),
+                );
+            }
             (MapMode::SanctuaryHub, "marcus") => {
                 // UNVERIFIED: Sanctuary Marcus repeat-interact cue.
                 self.queue_dialog_with_event(
@@ -4529,6 +4620,20 @@ impl EarlyCampaignController {
                     Some(VO_SANCTUARY_MARCUS_GREET),
                 );
             }
+            (MapMode::SanctuaryHub, "dr_zed") => {
+                // UNVERIFIED: Sanctuary Dr. Zed clinic intro repeat-interact cue.
+                self.queue_dialog_with_event(
+                    "Dr. Zed",
+                    "Echo-Generic",
+                    "",
+                    DialogDelivery {
+                        is_echo: false,
+                        priority: 65,
+                        duration_sec: constants::VO_SANCTUARY_ZED_GREET_DURATION_SEC,
+                    },
+                    Some(constants::VO_SANCTUARY_ZED_GREET),
+                );
+            }
             (MapMode::SanctuaryHub, "scooter") => {
                 // UNVERIFIED: Sanctuary Scooter repeat-interact cue.
                 self.queue_dialog_with_event(
@@ -4537,6 +4642,34 @@ impl EarlyCampaignController {
                     "",
                     DialogDelivery { is_echo: false, priority: 65, duration_sec: 2.5 },
                     Some(VO_SANCTUARY_SCOOTER_GREET),
+                );
+            }
+            (MapMode::SanctuaryHub, "crazy_earl") => {
+                // UNVERIFIED: Sanctuary Crazy Earl Black Market repeat-interact cue.
+                self.queue_dialog_with_event(
+                    "Crazy Earl",
+                    "Echo-Generic",
+                    "",
+                    DialogDelivery {
+                        is_echo: false,
+                        priority: 65,
+                        duration_sec: constants::VO_SANCTUARY_EARL_GREET_DURATION_SEC,
+                    },
+                    Some(constants::VO_SANCTUARY_EARL_GREET),
+                );
+            }
+            (MapMode::SanctuaryHub, "moxxi") => {
+                // UNVERIFIED: Sanctuary Moxxi lounge repeat-interact cue.
+                self.queue_dialog_with_event(
+                    "Moxxi",
+                    "Echo-Generic",
+                    "",
+                    DialogDelivery {
+                        is_echo: false,
+                        priority: 65,
+                        duration_sec: constants::VO_SANCTUARY_MOXXI_GREET_DURATION_SEC,
+                    },
+                    Some(constants::VO_SANCTUARY_MOXXI_GREET),
                 );
             }
             (MapMode::SanctuaryHub, "sir_hammerlock") => {
@@ -4562,6 +4695,28 @@ impl EarlyCampaignController {
                 );
             }
             _ => {}
+        }
+
+        // Advance Sanctuary hub onboarding tour beats live when talking to their matching NPC
+        // (`UNVERIFIED` host stand-in; strictly scoped to `SanctuaryHub` and idempotent).
+        if self.mode == MapMode::SanctuaryHub
+            && let Some(beat) = sanctuary::sanctuary_hub_tour_beat_for_npc(&actor_id)
+            && self.complete_sanctuary_hub_tour_beat(beat.as_str())
+        {
+            let tour = sanctuary::SanctuaryHubTourState::from_save(&self.save);
+            if tour.is_complete() {
+                self.trigger_mission_fanfare(
+                    MissionFanfareKind::Completed,
+                    "SANCTUARY HUB TOUR",
+                    Some(tour.next_objective_summary()),
+                );
+            } else {
+                self.trigger_mission_fanfare(
+                    MissionFanfareKind::ObjectiveComplete,
+                    "SANCTUARY HUB TOUR",
+                    Some(beat.label()),
+                );
+            }
         }
 
         EarlyCampaignInteractOutcome {
@@ -4645,6 +4800,13 @@ impl EarlyCampaignController {
             .iter()
             .any(|a| a.boss_key == Some(boss_key) && a.alive);
         if any_alive {
+            return;
+        }
+
+        // Strict map isolation: optional Southern Shelf miniboss Midgemong only records on Ch2.
+        if boss_key == southern_shelf::BOSS_ID_OPT_MIDGEMONG
+            && self.mode != MapMode::Chapter2SouthernShelf
+        {
             return;
         }
 
@@ -4877,6 +5039,20 @@ impl EarlyCampaignController {
                         wave_tag: "captain_flynt_wave".to_string(),
                     });
             }
+            southern_shelf::BOSS_ID_OPT_MIDGEMONG => {
+                // Record persistent optional-encounter flag + boss defeat idempotently through
+                // `SouthernShelfOptionalQuestState` (`UNVERIFIED` host stand-in); zero impact on
+                // main-story mission progression.
+                let opt = southern_shelf::SouthernShelfOptionalQuestState::from_save(&self.save);
+                let _ = opt.sync_into_save(&mut self.save);
+                if self.mission_fanfare.is_none() {
+                    self.trigger_mission_fanfare(
+                        MissionFanfareKind::ObjectiveComplete,
+                        "OPTIONAL ENCOUNTER",
+                        Some("Midgemong defeated"),
+                    );
+                }
+            }
             _ => {}
         }
     }
@@ -5079,16 +5255,43 @@ impl EarlyCampaignController {
                     Some(StoryNpcMarker::Available) => {
                         Some("[E] Accept: Best Minion Ever".to_string())
                     }
-                    None => Some("[E] Talk to Sir Hammerlock".to_string()),
+                    None => {
+                        if self.chapter2_fur_collection_ready() {
+                            Some("[E] Turn In: Fur Collection (Sir Hammerlock)".to_string())
+                        } else if !self.chapter2_fur_quest_accepted()
+                            && self.chapter2_fur_turn_in_choice().is_none()
+                            && self.save.has_story_flag(FLAG_HAMMERLOCK_MET)
+                        {
+                            Some("[E] Accept: Fur Collection".to_string())
+                        } else {
+                            Some("[E] Talk to Sir Hammerlock".to_string())
+                        }
+                    }
                 }
             }
             (MapMode::Chapter2SouthernShelf, "claptrap") => {
-                Some("[E] Talk to Claptrap".to_string())
+                if self.chapter2_fur_collection_ready() {
+                    Some("[E] Turn In: Fur Collection (Claptrap)".to_string())
+                } else {
+                    Some("[E] Talk to Claptrap".to_string())
+                }
             }
             (MapMode::Chapter3ThreeHornsDivide, "corporal_reiss") => {
                 Some("[E] Talk to Corporal Reiss".to_string())
             }
-            (MapMode::SanctuaryHub, _) => Some(format!("[E] Talk to {}", actor.display_name)),
+            (MapMode::SanctuaryHub, id) => {
+                if let Some(beat) = sanctuary::sanctuary_hub_tour_beat_for_npc(id)
+                    && !self.is_sanctuary_hub_tour_beat_completed(beat.as_str())
+                {
+                    Some(format!(
+                        "[E] Talk to {} ({})",
+                        actor.display_name,
+                        beat.label()
+                    ))
+                } else {
+                    Some(format!("[E] Talk to {}", actor.display_name))
+                }
+            }
             _ => None,
         }
     }
