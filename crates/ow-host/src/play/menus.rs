@@ -1756,6 +1756,8 @@ impl PlayWorld {
                 hud.max_shield = Some(0.0);
             }
         }
+        // Reset ECHO StatusMenu open/close audio edge tracker cleanly on save reload (`UNVERIFIED`).
+        self.reset_echo_menu_audio_for_travel();
     }
 
     /// Populates `PlayWorld`'s Badass Rank / Challenges tab state from extracted `Startup.upk`
@@ -2636,6 +2638,7 @@ impl PlayWorld {
             }
             PauseMenuAction::ReturnToSanctuary => {
                 let _ = self.force_close_quick_change_for_transition_or_death();
+                self.reset_echo_menu_audio_for_travel();
                 self.mover.params = self.standing_params;
                 self.mover.location = self.spawn_location;
                 self.mover.velocity = ZERO;
@@ -2694,6 +2697,7 @@ impl PlayWorld {
     /// cross-map [`MapTransitionRequest`] onto [`ActionBridge`] (lane WE-INT; AI-assisted
     /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
     pub(super) fn trigger_menumap_live_transition(&mut self, target_map: String) {
+        self.reset_echo_menu_audio_for_travel();
         self.entered_live_play = true;
         self.front_end_menu.open = false;
         self.front_end_menu.status_hint = None;
@@ -4187,6 +4191,77 @@ impl QuickChangeUiEntry {
 thread_local! {
     static QUICK_CHANGE_UI_STATE_MAP: RefCell<BTreeMap<usize, QuickChangeUiEntry>> =
         const { RefCell::new(BTreeMap::new()) };
+    static ECHO_AUDIO_TRANSITION_MAP: RefCell<BTreeMap<usize, EchoAudioTransitionEntry>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Edge-triggered visibility tracker for ECHO `StatusMenu` open/close audio feedback
+/// (`PlayAudioCue::EchoOpen` on `closed -> open`, `PlayAudioCue::EchoClose` on `open -> closed`,
+/// zero re-fire on `open -> open` tab switches across `Tab`/`I`/`K`/`M`/`L`/`B`, and silent reset
+/// on map travel/reload; `UNVERIFIED` host transition cadence).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EchoMenuAudioTracker {
+    last_open: bool,
+    last_tab: StatusMenuTab,
+}
+
+impl EchoMenuAudioTracker {
+    /// Creates a closed tracker initialized on the default [`StatusMenuTab::Inventory`] tab.
+    pub const fn new() -> Self {
+        Self {
+            last_open: false,
+            last_tab: StatusMenuTab::Inventory,
+        }
+    }
+
+    /// Current tracked ECHO `StatusMenu` open visibility.
+    pub const fn is_open(&self) -> bool {
+        self.last_open
+    }
+
+    /// Most recently observed ECHO `StatusMenu` tab.
+    pub const fn last_tab(&self) -> StatusMenuTab {
+        self.last_tab
+    }
+
+    /// Evaluates one visibility/tab state sample (`UNVERIFIED` host transition cadence):
+    /// - `closed -> open`: returns `Some(PlayAudioCue::EchoOpen)`
+    /// - `open -> closed`: returns `Some(PlayAudioCue::EchoClose)`
+    /// - `open -> open` (including switching between `MissionLog`/`Map`/`Inventory`/`Skills`/`BadassRank`
+    ///   tabs while already open): returns `None` (NEVER re-fires `EchoOpen`)
+    /// - `closed -> closed`: returns `None`
+    pub fn update(
+        &mut self,
+        is_open: bool,
+        active_tab: StatusMenuTab,
+    ) -> Option<PlayAudioCue> {
+        let prev_open = self.last_open;
+        self.last_open = is_open;
+        self.last_tab = active_tab;
+        match (prev_open, is_open) {
+            (false, true) => Some(PlayAudioCue::EchoOpen),
+            (true, false) => Some(PlayAudioCue::EchoClose),
+            _ => None,
+        }
+    }
+
+    /// Resets tracked visibility silently on map travel or reload so the next ECHO open emits
+    /// `PlayAudioCue::EchoOpen` without emitting a stale `EchoClose` during level unload.
+    pub fn reset_for_map_travel(&mut self) {
+        self.last_open = false;
+        self.last_tab = StatusMenuTab::Inventory;
+    }
+}
+
+struct EchoAudioTransitionEntry {
+    owner: std::rc::Weak<RefCell<crate::missions_movie::MissionTurnInState>>,
+    tracker: EchoMenuAudioTracker,
+}
+
+impl EchoAudioTransitionEntry {
+    fn is_live_for(&self, handle: &MissionTurnInHandle) -> bool {
+        self.owner.strong_count() > 0 && std::ptr::eq(self.owner.as_ptr(), Rc::as_ptr(handle))
+    }
 }
 
 /// Applies ordered [`StatusMenuAction`] commands emitted by [`PlayWorld`] onto [`WindowedUiLayer`]
@@ -4301,7 +4376,12 @@ pub(super) fn sync_map_live_pose(ui: &mut WindowedUiLayer, map_name: &str, view:
     };
     let _ = ui
         .status_tabs_mut()
-        .set_map_live_pose(map_label, player_position, compass_heading_deg);
+        .set_map_live_pose(map_label.clone(), player_position, compass_heading_deg);
+    let _ = ui.sync_echo_map_pose_and_fog(
+        &map_label,
+        player_position,
+        f64::from(compass_heading_deg),
+    );
 }
 
 /// Synchronizes live read-only `MapTabView`, `MissionLogTabView`, and `BadassRankTabView` snapshots
@@ -4366,8 +4446,10 @@ pub(super) fn sync_status_menu_views_with_mission(
         *seeded_skill_level = Some(raw_level);
     }
 
-    // 1b. Sync equipped Siren Class Mod title & `+N` skill bonuses into MayaSkillTreeState (revision-guarded, 0 idle churn).
+    // 1b. Sync equipped Siren Class Mod title & `+N` skill bonuses into MayaSkillTreeState (revision-guarded, 0 idle churn),
+    //     and refresh Wave 37 live Maya `0..=11/5` rank, Phaselock & Respec previews (`#1500`).
     let _ = ui.skill_tree_mut().sync_class_mod_from_inventory(inv_view);
+    let _ = ui.sync_echo_skills_live_summary(inv_view.money);
 
     // 2. MapTabView (quantized finite coordinates & heading — seeded once on first open, then
     //    updated ONLY while on the Map tab so player pose changes never churn `status_tabs.revision`
@@ -4415,7 +4497,7 @@ pub(super) fn sync_status_menu_views_with_mission(
         let preserve_existing_missions =
             mission_text.is_none() && !ui.status_tabs().mission_log().tracked_missions.is_empty();
         if !preserve_existing_missions {
-            let _ = ui.status_tabs_mut().set_mission_log(MissionLogTabView {
+            let _ = ui.set_mission_log_view(MissionLogTabView {
                 active_mission_title,
                 active_mission_summary: String::new(),
                 active_mission_level: raw_level,
@@ -4425,6 +4507,8 @@ pub(super) fn sync_status_menu_views_with_mission(
                 xp_percent: 0,
                 ..Default::default()
             });
+        } else {
+            let _ = ui.sync_echo_missions_from_tab_view();
         }
     }
 
@@ -4712,6 +4796,191 @@ impl PlayWorld {
             &self.fast_travel_menu,
             &self.map_label,
             &installed_stems,
+        )
+    }
+
+    // --------------------------------------------------------------------------------------------
+    // Wave 37: Live ECHO Map POIs, Exploration Sync & ECHO Open/Close Audio Edge Transitions
+    // --------------------------------------------------------------------------------------------
+
+    /// Tracks ECHO `StatusMenu` visibility edge transitions on this [`PlayWorld`] (`UNVERIFIED`
+    /// host transition cadence):
+    /// - `closed -> open`: pushes `PlayAudioCue::EchoOpen`
+    /// - `open -> closed`: pushes `PlayAudioCue::EchoClose`
+    /// - `open -> open` (including switching between `Tab`/`I`/`K`/`M`/`L`/`B` tabs): emits `None`
+    pub fn sync_echo_menu_audio_transition(
+        &mut self,
+        is_open: bool,
+        active_tab: StatusMenuTab,
+    ) -> Option<PlayAudioCue> {
+        let key = self.quick_change_ui_key();
+        let handle = self.mission_turn_in.clone();
+        let cue = ECHO_AUDIO_TRANSITION_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, e| e.owner.strong_count() > 0);
+            let entry = guard
+                .entry(key)
+                .or_insert_with(|| EchoAudioTransitionEntry {
+                    owner: Rc::downgrade(&handle),
+                    tracker: EchoMenuAudioTracker::new(),
+                });
+            if !entry.is_live_for(&handle) {
+                *entry = EchoAudioTransitionEntry {
+                    owner: Rc::downgrade(&handle),
+                    tracker: EchoMenuAudioTracker::new(),
+                };
+            }
+            entry.tracker.update(is_open, active_tab)
+        });
+        if let Some(c) = cue {
+            self.push_audio_cue(c);
+        }
+        cue
+    }
+
+    /// Resets the ECHO `StatusMenu` open/close audio edge tracker silently on map travel or reload
+    /// so no stale `EchoClose` fires during level transition (`UNVERIFIED` host transition cadence).
+    pub fn reset_echo_menu_audio_for_travel(&mut self) {
+        let key = self.quick_change_ui_key();
+        ECHO_AUDIO_TRANSITION_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, e| e.owner.strong_count() > 0);
+            if let Some(entry) = guard
+                .get_mut(&key)
+                .filter(|e| e.is_live_for(&self.mission_turn_in))
+            {
+                entry.tracker.reset_for_map_travel();
+            }
+        });
+    }
+
+    /// Read-only view of queued one-shot extra audio cues pending drain on this [`PlayWorld`].
+    pub fn pending_extra_audio_cues(&self) -> &[PlayAudioCue] {
+        &self.pending_extra_audio_cues
+    }
+
+    /// Drains queued one-shot extra audio cues on this [`PlayWorld`] (used by tests and host bridges).
+    pub fn drain_pending_extra_audio_cues(&mut self) -> Vec<PlayAudioCue> {
+        std::mem::take(&mut self.pending_extra_audio_cues)
+    }
+
+    /// Collects active First-Hour ECHO Map POI markers from live [`PlayWorld`] subsystems
+    /// (Vending Machines, First-Hour zone portals, and active Sanctuary mission objective/turn-in)
+    /// bounded strictly to `MAX_MAP_POIS` (`512`; `UNVERIFIED` host projection).
+    pub fn collect_live_echo_map_pois(&self) -> Vec<crate::map_movie::MapPoiMarker> {
+        let mut pois: Vec<crate::map_movie::MapPoiMarker> = Vec::new();
+        let cap = crate::map_movie::MAX_MAP_POIS;
+
+        // 1. Live placed vending machines (Weapons / Meds / Ammo / Black Market).
+        for (idx, machine) in self.vendors.machines().iter().enumerate() {
+            if pois.len() >= cap {
+                break;
+            }
+            let kind = match machine.kind {
+                ow_mission::vendors::ShopKind::Weapons => crate::map_movie::MapPoiKind::GunVendor,
+                ow_mission::vendors::ShopKind::Health => crate::map_movie::MapPoiKind::MedVendor,
+                ow_mission::vendors::ShopKind::Items => crate::map_movie::MapPoiKind::AmmoVendor,
+                ow_mission::vendors::ShopKind::BlackMarket => {
+                    crate::map_movie::MapPoiKind::BlackMarket
+                }
+                _ => crate::map_movie::MapPoiKind::GunVendor,
+            };
+            pois.push(crate::map_movie::MapPoiMarker::new(
+                format!("vendor_{idx}"),
+                kind,
+                machine.display_name.clone(),
+                machine.location,
+            ));
+        }
+
+        // 2. Active Sanctuary Fire Mission objective / turn-in marker when running.
+        if let Some(mission) = self.sanctuary_mission.as_ref()
+            && pois.len() < cap
+        {
+            let range_pos = [
+                DEFAULT_RANGE_CENTER[0] as f32,
+                DEFAULT_RANGE_CENTER[1] as f32,
+                DEFAULT_RANGE_CENTER[2] as f32,
+            ];
+            match mission.stage() {
+                SanctuaryFireMissionStage::GoToRange
+                | SanctuaryFireMissionStage::KillTargetWithFire => {
+                    pois.push(
+                        crate::map_movie::MapPoiMarker::new(
+                            "sanctuary_mission_obj",
+                            crate::map_movie::MapPoiKind::MissionWaypoint,
+                            "Shooting Range Objective",
+                            range_pos,
+                        )
+                        .with_subtitle("Main"),
+                    );
+                }
+                SanctuaryFireMissionStage::ReadyToTurnIn => {
+                    pois.push(
+                        crate::map_movie::MapPoiMarker::new(
+                            "sanctuary_mission_turnin",
+                            crate::map_movie::MapPoiKind::MissionTurnIn,
+                            "Marcus Turn-In",
+                            range_pos,
+                        )
+                        .with_subtitle("Main Turn-In"),
+                    );
+                }
+                SanctuaryFireMissionStage::NotStarted | SanctuaryFireMissionStage::Complete => {}
+            }
+        }
+
+        // 3. First-Hour outgoing zone-transition portals (`Glacial_P <-> SouthernShelf_P <-> Ice_P <-> Sanctuary_P`).
+        for portal in crate::map_movie::first_hour_zone_portals(&self.map_label) {
+            if pois.len() >= cap {
+                break;
+            }
+            pois.push(portal.to_poi_marker([0.0, 0.0]));
+        }
+
+        pois.truncate(cap);
+        pois
+    }
+
+    /// Synchronizes live player position, facing cone, fog-of-war reveal, active First-Hour POIs
+    /// (plus any caller-supplied `extra_pois`), and custom waypoint toggle/clear into `ui` via
+    /// `#1500`'s `sync_live_exploration_frame` (`UNVERIFIED` host live wire).
+    pub fn sync_live_echo_map(
+        &self,
+        ui: &mut WindowedUiLayer,
+        extra_pois: &[crate::map_movie::MapPoiMarker],
+        toggle_waypoint_at_world: Option<[f32; 3]>,
+        clear_waypoint: bool,
+    ) -> crate::map_movie::LiveExplorationFrameState {
+        let eye = self.mover.eye();
+        let player_pos = [eye[0] as f32, eye[1] as f32, eye[2] as f32];
+        let heading_deg = (f64::from(self.mover.view.yaw) * (360.0 / 65536.0)).rem_euclid(360.0);
+        let mut pois = self.collect_live_echo_map_pois();
+        for poi in extra_pois {
+            if pois.len() >= crate::map_movie::MAX_MAP_POIS {
+                break;
+            }
+            pois.push(poi.clone());
+        }
+        let map_label = if self.map_label.trim().is_empty() {
+            "Sanctuary_P"
+        } else {
+            self.map_label.trim()
+        };
+        let _ = ui.status_tabs_mut().set_map_live_pose(
+            map_label.to_string(),
+            player_pos,
+            heading_deg as f32,
+        );
+        ui.sync_echo_map_exploration_frame(
+            map_label,
+            player_pos,
+            heading_deg,
+            [0.0, 0.0],
+            None,
+            &pois,
+            toggle_waypoint_at_world,
+            clear_waypoint,
         )
     }
 }
