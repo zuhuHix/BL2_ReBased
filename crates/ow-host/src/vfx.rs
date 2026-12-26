@@ -270,6 +270,10 @@ pub enum VfxElement {
 }
 
 impl VfxElement {
+    /// Alias for [`VfxElement::Kinetic`] for callers referring to non-elemental weapons as `Physical`.
+    #[allow(non_upper_case_globals)]
+    pub const Physical: Self = Self::Kinetic;
+
     /// Distinct HDR linear RGB signature matching BL2's iconic elemental tints (**UNVERIFIED** host palette).
     pub const fn element_color_rgb(self) -> [f32; 3] {
         match self {
@@ -397,6 +401,7 @@ pub enum ImpactSurfaceKind {
     #[default]
     Metal,
     Stone,
+    Rock,
     Snow,
     Ice,
     Flesh,
@@ -414,6 +419,7 @@ impl ImpactSurfaceKind {
             ImpactSurfaceKind::Snow | ImpactSurfaceKind::Ice => Some(ImpactDecalKind::IceCrack),
             ImpactSurfaceKind::Metal
             | ImpactSurfaceKind::Stone
+            | ImpactSurfaceKind::Rock
             | ImpactSurfaceKind::Armor
             | ImpactSurfaceKind::Wood => Some(ImpactDecalKind::BulletHole),
             ImpactSurfaceKind::Shield => None,
@@ -4041,7 +4047,7 @@ impl VfxState {
                     (3.5, 4.2), (10.5, 12.5), 0.38, 2.5, (0.26, 0.38),
                 );
             }
-            ImpactSurfaceKind::Stone => {
+            ImpactSurfaceKind::Stone | ImpactSurfaceKind::Rock => {
                 // Warm dusty mineral plumes + short gritty flint sparks.
                 self.emit_alpha_cone(
                     pos, n, t1, t2, 5, SHAPE_SMOKE_WISP,
@@ -10052,6 +10058,8 @@ impl VfxRenderer {
         self.draw_screen_splats(pass);
     }
 }
+
+mod surface_impacts;
 
 #[cfg(test)]
 mod tests;
