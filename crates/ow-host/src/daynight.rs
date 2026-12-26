@@ -86,6 +86,10 @@ pub fn sky_time_of_day_to_strip_axis(raw_tod: f32) -> f32 {
 /// on `SouthernShelf_Light`'s 200 s Day/Night Matinee cycle (**UNVERIFIED**).
 pub const SOUTHERN_SHELF_INITIAL_CYCLE_FRACTION: f32 = 0.0;
 
+/// Normalized cycle position (`t / duration`) for `Ice_P` (Three Horns - Divide) on
+/// `Ice_Light.upk`'s 200 s Day/Night Matinee cycle (`0.0` daytime anchor; **UNVERIFIED**).
+pub const ICE_INITIAL_CYCLE_FRACTION: f32 = 0.0;
+
 /// Normalized cycle position (`t / duration`) for `Menumap`'s sunlit Pandora daytime anchor
 /// (`0.0 s / 200.0 s = 0.0`, where `Sun` is `[1.0, 1.0, 1.0]`, `SkyLight` upper brightness is
 /// `1.0`, `GBXDominantLightmapDiffuseColor` brightness is `0.10`, `cloud_brightness` is `1.0`,
@@ -1360,6 +1364,8 @@ impl DayNightCycle {
 ///   arctic twilight at `41.90 s / 200 s`).
 /// - `SouthernShelf_P`: [`SOUTHERN_SHELF_INITIAL_CYCLE_FRACTION`] (`0.0`, sunlit daytime anchor
 ///   for `SouthernShelf_Light`'s 200 s cycle; **UNVERIFIED**).
+/// - `Ice_P`: [`ICE_INITIAL_CYCLE_FRACTION`] (`0.0`, initial daytime anchor for `Ice_Light`'s
+///   200 s cycle; **UNVERIFIED**).
 /// - `Menumap`: [`MENUMAP_INITIAL_CYCLE_FRACTION`] (`0.0`, sunlit Pandora daytime anchor on
 ///   `Menumap`'s 200 s cycle; **UNVERIFIED**).
 /// - `Sanctuary_P` and all other maps: [`DEFAULT_DAYTIME_CYCLE_FRACTION`] (`0.0`; **UNVERIFIED**).
@@ -1368,6 +1374,8 @@ pub fn initial_cycle_fraction_for_map(map_name: &str) -> f32 {
         GLACIAL_INITIAL_CYCLE_FRACTION
     } else if is_southern_shelf_map(map_name) {
         SOUTHERN_SHELF_INITIAL_CYCLE_FRACTION
+    } else if is_ice_map(map_name) {
+        ICE_INITIAL_CYCLE_FRACTION
     } else if crate::pause_movie::is_front_end_menu_map(map_name) {
         MENUMAP_INITIAL_CYCLE_FRACTION
     } else {
@@ -1380,6 +1388,9 @@ pub fn initial_cycle_fraction_for_map(map_name: &str) -> f32 {
 /// - `Glacial_P`: `true` (applies live-confirmed twilight `0.2095` = `41.90 s / 200 s`).
 /// - `SouthernShelf_P`: `true` (applies `SouthernShelf_Light`'s crisp sunlit daytime anchor `0.0`,
 ///   matching live `Borderlands2.exe` map start).
+/// - `Ice_P`: `true` (applies `Ice_Light.upk`'s 200 s Day/Night Matinee initial sun, sky, fog,
+///   aurora, and light-shaft state at [`ICE_INITIAL_CYCLE_FRACTION`]; initial start time
+///   **UNVERIFIED**).
 /// - `Menumap`: `true` (applies [`MENUMAP_INITIAL_CYCLE_FRACTION`] so the front-end menu map
 ///   receives its cooked Pandora Day/Night sun, sky, and fog instead of raw CDO defaults;
 ///   **UNVERIFIED**).
@@ -1387,6 +1398,7 @@ pub fn initial_cycle_fraction_for_map(map_name: &str) -> f32 {
 pub fn should_apply_initial_on_load(map_name: &str) -> bool {
     is_glacial_map(map_name)
         || is_southern_shelf_map(map_name)
+        || is_ice_map(map_name)
         || crate::pause_movie::is_front_end_menu_map(map_name)
 }
 
@@ -1626,6 +1638,16 @@ pub fn is_southern_shelf_map(map_name: &str) -> bool {
     matches!(
         strip_upk_suffix(map_name).to_ascii_lowercase().as_str(),
         "southernshelf_p" | "southernshelf" | "southern_shelf" | "southern_shelf_p"
+    )
+}
+
+/// Returns `true` when `map_name` names Three Horns - Divide (`Ice_P` or `Ice`, ignoring `.upk`
+/// suffix, surrounding whitespace, and ASCII case; token-safe so `IceEast_P`, `IceCanyon_P`, and
+/// `Cove_P_Ice` do not match; **UNVERIFIED**).
+pub fn is_ice_map(map_name: &str) -> bool {
+    matches!(
+        strip_upk_suffix(map_name).to_ascii_lowercase().as_str(),
+        "ice_p" | "ice"
     )
 }
 
@@ -2518,11 +2540,10 @@ impl PandoraSkyPreset {
         let stem = strip_upk_suffix(map_name).to_ascii_lowercase();
         if is_glacial_map(&stem)
             || is_southern_shelf_map(&stem)
+            || is_ice_map(&stem)
             || matches!(
                 stem.as_str(),
-                "ice_p"
-                    | "ice"
-                    | "iceeast_p"
+                "iceeast_p"
                     | "icecanyon_p"
                     | "frost_p"
                     | "frost"

@@ -8,7 +8,7 @@
 //! 3. Dynamic `Tonemapper_Customizable` (`S = TonemapperScale`, `R = TonemapperRange = 14.0`,
 //!    `T = TonemapperToeFactor = 0.0`, `A = 0.22 / S`, `B = 1 + A / R`, `Z = sqrt(B * A / S) - A`,
 //!    `pow(max(c * S, 1e-6), 1/2.2)` toe + rational shoulder).
-//! 4. Exact `FLUTBlender` gamma-space grading (`max(c0 - Shadows, 0) / max(HighLights, 1e-4)`,
+//! 4. Exact `FLUTBlender` gamma-space grading (`clamp(c0 - Shadows, 0, 1) / max(HighLights, 1e-4)`,
 //!    unclamped into `pow(max(c1, 1e-6), MidTones)`, Rec.601 `Desaturation`, and `Colorize`,
 //!    applied after optional `256x16` `ColorGrading_LookupTable`).
 //!
@@ -21,7 +21,7 @@
 //!   `TonemapperToeFactor = 0.0`, `VignetteColor = (1.39559, 0.56675, 0.23907)`,
 //!   `VignetteBrightness = 0.3`, `Vignette_Gray` `256x128` mirrored `PF_G8`, `TBloomGather` `0.5`
 //!   ramp slope, `exp2(-3 * luma) * Bloom_ScreenBlendThreshold` composite, and `FLUTBlender`
-//!   `max(c0 - Shadows, 0) / HighLights` -> `pow(..., MidTones)` -> `Desaturation` -> `Colorize`.
+//!   `clamp(c0 - Shadows, 0, 1) / HighLights` -> `pow(..., MidTones)` -> `Desaturation` -> `Colorize`.
 //! - **UNVERIFIED (host-only approximations):** half-res reverse-Z SSAO, single-level 7-tap bloom
 //!   blur, analytic `Vignette_Gray` fallback when cooked texture is not uploaded, Inventory ECHO
 //!   backdrop, FFYL/New-U tunnel effects, optional `--live-tune` contrast/saturation overrides,
@@ -701,15 +701,16 @@ fn sample_lut_256x16_gamma(gamma_rgb: vec3<f32>) -> vec3<f32> {
 
 // Exact BL2 `FLUTBlender` post-tonemap gamma-space grading (ALWAYS applied, even after an authored
 // 256x16 LUT sample):
-//   1. Shadows & Highlights: C_1 = max(C_0 - Scene_Shadows, 0.0) / max(Scene_HighLights, 1e-4)
-//      (divides by Scene_HighLights alone, NO upper clamp before pow!)
+//   1. Shadows & Highlights: C_1 = clamp(C_0 - Scene_Shadows, 0.0, 1.0) / max(Scene_HighLights, 1e-4)
+//      (UE3 saturates `C_0 - Scene_Shadows` to `[0.0, 1.0]` BEFORE dividing by `Scene_HighLights`
+//      so negative `Scene_Shadows` cannot overshoot highlights, while leaving `C_1` unclamped into pow)
 //   2. MidTones power: C_2 = pow(max(C_1, 1e-6), Scene_MidTones) (with 0 -> 0)
 //   3. Rec.601 Desaturation: C_3 = mix(C_2, vec3(dot(C_2, vec3(0.3, 0.59, 0.11))), Scene_Desaturation)
 //   4. Colorize: C_4 = clamp(C_3 * Scene_Colorize, 0.0, 1.0)
 fn apply_flut_blender_grade(c0: vec3<f32>) -> vec3<f32> {
     let shadows = pp.shadows.rgb;
     let highlights = max(pp.high_lights.rgb, vec3<f32>(1e-4));
-    let c1 = max(c0 - shadows, vec3<f32>(0.0)) / highlights;
+    let c1 = clamp(c0 - shadows, vec3<f32>(0.0), vec3<f32>(1.0)) / highlights;
 
     let mid = clamp(pp.mid_tones.rgb, vec3<f32>(0.25), vec3<f32>(4.0));
     let c2 = select(pow(max(c1, vec3<f32>(1e-6)), mid), vec3<f32>(0.0), c1 <= vec3<f32>(0.0));
@@ -2665,15 +2666,16 @@ pub fn srgb_to_linear_exact_f32(v: f32) -> f32 {
 }
 
 /// CPU mirror of exact BL2 `FLUTBlender` post-tonemap gamma-space grading:
-/// `c1 = max(c0 - Scene_Shadows, 0.0) / max(Scene_HighLights, 1e-4)` (unclamped into
-/// `pow(max(c1, 1e-6), Scene_MidTones)`), Rec.601 `Desaturation`, and `Colorize`, returning
-/// gamma-encoded `C_4` in `[0, 1]`.
+/// `c1 = clamp(c0 - Scene_Shadows, 0.0, 1.0) / max(Scene_HighLights, 1e-4)` (saturating
+/// `c0 - Scene_Shadows` to `[0.0, 1.0]` before dividing by `Scene_HighLights`, leaving `c1`
+/// unclamped into `pow(max(c1, 1e-6), Scene_MidTones)`), Rec.601 `Desaturation`, and `Colorize`,
+/// returning gamma-encoded `C_4` in `[0, 1]`.
 pub fn eval_flut_blender_grade_gamma(c0: [f32; 3], settings: &PostProcessSettings) -> [f32; 3] {
     let s = settings.sanitized();
     let mut c2 = [0.0f32; 3];
     for i in 0..3 {
         let highlights = s.high_lights[i].max(1e-4);
-        let c1 = (c0[i] - s.shadows[i]).max(0.0) / highlights;
+        let c1 = (c0[i] - s.shadows[i]).clamp(0.0, 1.0) / highlights;
         let mid = s.mid_tones[i].clamp(0.25, 4.0);
         c2[i] = if c1 <= 0.0 {
             0.0
