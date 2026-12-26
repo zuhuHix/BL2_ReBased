@@ -59,6 +59,142 @@ pub const MAX_LIVE_WGSL_BYTES: u64 = 2 * 1024 * 1024;
 /// (`100 ms`).
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+/// Exposure multiplier clamp bounds for live-tune overrides (**UNVERIFIED** host dev tooling).
+pub const MIN_EXPOSURE_SCALE: f32 = 0.05;
+pub const MAX_EXPOSURE_SCALE: f32 = 10.0;
+
+/// Time-of-day clamp bounds for live-tune overrides (**UNVERIFIED** host dev tooling).
+pub const MIN_TIME_OF_DAY: f32 = 0.0;
+pub const MAX_TIME_OF_DAY: f32 = 256.0;
+
+/// Frame-rate cap bounds for host numeric validation (`0.0` = uncapped; **UNVERIFIED** host cap).
+pub const MIN_FPS_CAP: f64 = 1.0;
+pub const MAX_FPS_CAP: f64 = 1000.0;
+
+/// Physical viewport resolution bounds for host numeric validation (**UNVERIFIED** host cap).
+pub const MIN_LIVE_TUNE_RESOLUTION_PX: u32 = 1;
+pub const MAX_LIVE_TUNE_RESOLUTION_PX: u32 = 16_384;
+
+/// Typed validation error returned by live-tune numeric guards (**UNVERIFIED** host dev tooling).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum LiveTuneValidationError {
+    NonFinite { field: &'static str },
+    Negative { field: &'static str, value: f64 },
+    OutOfRange { field: &'static str, value: f64, min: f64, max: f64 },
+    InvalidResolution { width: u32, height: u32, max: u32 },
+}
+
+impl std::fmt::Display for LiveTuneValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LiveTuneValidationError::NonFinite { field } => {
+                write!(f, "{field} must be a finite number (no NaN or Inf)")
+            }
+            LiveTuneValidationError::Negative { field, value } => {
+                write!(f, "{field} must not be negative (got {value})")
+            }
+            LiveTuneValidationError::OutOfRange { field, value, min, max } => {
+                write!(f, "{field} value {value} out of allowed range [{min}, {max}]")
+            }
+            LiveTuneValidationError::InvalidResolution { width, height, max } => {
+                write!(f, "resolution {width}x{height} must be within 1..={max} on both axes")
+            }
+        }
+    }
+}
+
+impl std::error::Error for LiveTuneValidationError {}
+
+/// Validates an exposure multiplier strictly against `[MIN_EXPOSURE_SCALE, MAX_EXPOSURE_SCALE]`
+/// (**UNVERIFIED** host dev-tooling guard).
+pub fn validate_exposure_scale(raw: f32) -> Result<f32, LiveTuneValidationError> {
+    if !raw.is_finite() {
+        return Err(LiveTuneValidationError::NonFinite { field: "exposure_scale" });
+    }
+    if raw < 0.0 {
+        return Err(LiveTuneValidationError::Negative {
+            field: "exposure_scale",
+            value: f64::from(raw),
+        });
+    }
+    if raw < MIN_EXPOSURE_SCALE || raw > MAX_EXPOSURE_SCALE {
+        return Err(LiveTuneValidationError::OutOfRange {
+            field: "exposure_scale",
+            value: f64::from(raw),
+            min: f64::from(MIN_EXPOSURE_SCALE),
+            max: f64::from(MAX_EXPOSURE_SCALE),
+        });
+    }
+    Ok(raw)
+}
+
+/// Validates a time-of-day override strictly against `[MIN_TIME_OF_DAY, MAX_TIME_OF_DAY]`
+/// (**UNVERIFIED** host dev-tooling guard).
+pub fn validate_time_of_day(raw: f32) -> Result<f32, LiveTuneValidationError> {
+    if !raw.is_finite() {
+        return Err(LiveTuneValidationError::NonFinite { field: "time_of_day" });
+    }
+    if raw < 0.0 {
+        return Err(LiveTuneValidationError::Negative {
+            field: "time_of_day",
+            value: f64::from(raw),
+        });
+    }
+    if raw < MIN_TIME_OF_DAY || raw > MAX_TIME_OF_DAY {
+        return Err(LiveTuneValidationError::OutOfRange {
+            field: "time_of_day",
+            value: f64::from(raw),
+            min: f64::from(MIN_TIME_OF_DAY),
+            max: f64::from(MAX_TIME_OF_DAY),
+        });
+    }
+    Ok(if raw == 0.0 { 0.0 } else { raw })
+}
+
+/// Validates an optional FPS cap override (`0.0` disables the cap and returns `Ok(None)`;
+/// positive values must lie within `[MIN_FPS_CAP, MAX_FPS_CAP]`; **UNVERIFIED** host guard).
+pub fn validate_fps_cap(raw: f64) -> Result<Option<f64>, LiveTuneValidationError> {
+    if !raw.is_finite() {
+        return Err(LiveTuneValidationError::NonFinite { field: "fps_cap" });
+    }
+    if raw < 0.0 {
+        return Err(LiveTuneValidationError::Negative {
+            field: "fps_cap",
+            value: raw,
+        });
+    }
+    if raw == 0.0 {
+        return Ok(None);
+    }
+    if raw < MIN_FPS_CAP || raw > MAX_FPS_CAP {
+        return Err(LiveTuneValidationError::OutOfRange {
+            field: "fps_cap",
+            value: raw,
+            min: MIN_FPS_CAP,
+            max: MAX_FPS_CAP,
+        });
+    }
+    Ok(Some(raw))
+}
+
+/// Validates a physical viewport resolution override against
+/// `[MIN_LIVE_TUNE_RESOLUTION_PX, MAX_LIVE_TUNE_RESOLUTION_PX]` (**UNVERIFIED** host guard).
+pub fn validate_resolution_px(width: u32, height: u32) -> Result<(u32, u32), LiveTuneValidationError> {
+    if width < MIN_LIVE_TUNE_RESOLUTION_PX
+        || height < MIN_LIVE_TUNE_RESOLUTION_PX
+        || width > MAX_LIVE_TUNE_RESOLUTION_PX
+        || height > MAX_LIVE_TUNE_RESOLUTION_PX
+    {
+        return Err(LiveTuneValidationError::InvalidResolution {
+            width,
+            height,
+            max: MAX_LIVE_TUNE_RESOLUTION_PX,
+        });
+    }
+    Ok((width, height))
+}
+
 const MAX_JSON_DEPTH: usize = 32;
 const MAX_JSON_COLLECTION_LEN: usize = 256;
 const MAX_CAMERA_COORD_UU: f32 = 1.0e7;
@@ -229,12 +365,15 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_literal(&mut self, expected: &[u8], value: JsonValue) -> Result<JsonValue, String> {
+        let Some(end) = self.pos.checked_add(expected.len()) else {
+            return Err(format!("invalid JSON literal at byte {}", self.pos));
+        };
         if self
             .bytes
-            .get(self.pos..self.pos + expected.len())
+            .get(self.pos..end)
             .is_some_and(|slice| slice == expected)
         {
-            self.pos += expected.len();
+            self.pos = end;
             Ok(value)
         } else {
             Err(format!("invalid JSON literal at byte {}", self.pos))
@@ -328,15 +467,19 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_hex4(&mut self) -> Result<u16, String> {
+        let end = self
+            .pos
+            .checked_add(4)
+            .ok_or_else(|| format!("truncated \\uXXXX escape at byte {}", self.pos))?;
         let slice = self
             .bytes
-            .get(self.pos..self.pos + 4)
+            .get(self.pos..end)
             .ok_or_else(|| format!("truncated \\uXXXX escape at byte {}", self.pos))?;
         let text =
             std::str::from_utf8(slice).map_err(|_| "invalid UTF-8 in \\uXXXX escape".to_string())?;
         let code = u16::from_str_radix(text, 16)
             .map_err(|_| format!("invalid \\uXXXX hex {text:?} at byte {}", self.pos))?;
-        self.pos += 4;
+        self.pos = end;
         Ok(code)
     }
 
@@ -473,7 +616,11 @@ impl<'a> JsonParser<'a> {
                 self.pos += 1;
             }
         }
-        let text = std::str::from_utf8(&self.bytes[start..self.pos])
+        let slice = self
+            .bytes
+            .get(start..self.pos)
+            .ok_or_else(|| "JSON number slice out of bounds".to_string())?;
+        let text = std::str::from_utf8(slice)
             .map_err(|_| "invalid UTF-8 in JSON number".to_string())?;
         let value = text
             .parse::<f64>()
@@ -731,7 +878,7 @@ impl LiveTuneParams {
             sun_color_rgb: sanitize_opt_vec3(self.sun_color_rgb, 0.0, 4.0),
             shadow_strength: sanitize_opt_f32(self.shadow_strength, 0.0, 1.0),
             shadow_bias: sanitize_opt_f32(self.shadow_bias, 0.0, 0.05),
-            time_of_day: sanitize_opt_f32(self.time_of_day, 0.0, 256.0),
+            time_of_day: sanitize_opt_f32(self.time_of_day, MIN_TIME_OF_DAY, MAX_TIME_OF_DAY),
 
             sky_tint_rgb: sanitize_opt_vec3(self.sky_tint_rgb, 0.0, 4.0),
             aurora_intensity: sanitize_opt_f32(self.aurora_intensity, 0.0, 5.0),
@@ -749,7 +896,11 @@ impl LiveTuneParams {
             ),
             ink_far_fade_start_uu,
             ink_far_fade_end_uu,
-            exposure_scale: sanitize_opt_f32(self.exposure_scale, 0.05, 10.0),
+            exposure_scale: sanitize_opt_f32(
+                self.exposure_scale,
+                MIN_EXPOSURE_SCALE,
+                MAX_EXPOSURE_SCALE,
+            ),
             bloom_intensity: sanitize_opt_f32(self.bloom_intensity, 0.0, 5.0),
             bloom_threshold: sanitize_opt_f32(self.bloom_threshold, 0.0, 10.0),
             ssao_strength: sanitize_opt_f32(self.ssao_strength, 0.0, 4.0),
@@ -1377,7 +1528,7 @@ impl LiveTuneSession {
             return None;
         }
 
-        self.revision += 1;
+        self.revision = self.revision.saturating_add(1);
         eprintln!("[live-tune] applied rev {}", self.revision);
 
         Some(LiveTuneUpdate {
@@ -1449,13 +1600,15 @@ pub fn write_camera_telemetry_json(
     if !eye_xyz.iter().all(|v| v.is_finite()) {
         return Err("camera telemetry eye_xyz contains non-finite coordinate".into());
     }
-    if !fov_deg.is_finite() {
-        return Err("camera telemetry fov_deg is non-finite".into());
+    if !fov_deg.is_finite() || fov_deg <= 0.0 || fov_deg >= 180.0 {
+        return Err("camera telemetry fov_deg must be finite and in (0, 180)".into());
     }
     if let Some(tod) = time_of_day
-        && !tod.is_finite()
+        && (!tod.is_finite() || tod < MIN_TIME_OF_DAY || tod > MAX_TIME_OF_DAY)
     {
-        return Err("camera telemetry time_of_day is non-finite".into());
+        return Err(format!(
+            "camera telemetry time_of_day must be finite and in [{MIN_TIME_OF_DAY}, {MAX_TIME_OF_DAY}]"
+        ));
     }
 
     let rot_deg = [

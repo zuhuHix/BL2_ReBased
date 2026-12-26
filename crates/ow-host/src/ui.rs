@@ -208,6 +208,49 @@ impl Menu3dTilt {
         }
     }
 
+    /// Returns a finite-checked sanitized copy of `self`, replacing any non-finite or invalid
+    /// perspective field with [`Self::identity`] defaults (**UNVERIFIED** host UI guard).
+    pub fn sanitized(&self) -> Self {
+        let id = Self::identity();
+        Self {
+            y_rotation_deg: if self.y_rotation_deg.is_finite() {
+                self.y_rotation_deg
+            } else {
+                id.y_rotation_deg
+            },
+            x_rotation_deg: if self.x_rotation_deg.is_finite() {
+                self.x_rotation_deg
+            } else {
+                id.x_rotation_deg
+            },
+            origin_x: if self.origin_x.is_finite() {
+                self.origin_x
+            } else {
+                id.origin_x
+            },
+            origin_y: if self.origin_y.is_finite() {
+                self.origin_y
+            } else {
+                id.origin_y
+            },
+            focal_length: if self.focal_length.is_finite() && self.focal_length > 1.0 {
+                self.focal_length
+            } else {
+                id.focal_length
+            },
+            scale: if self.scale.is_finite() && self.scale > 0.0 {
+                self.scale
+            } else {
+                id.scale
+            },
+            alpha: if self.alpha.is_finite() {
+                self.alpha.clamp(0.0, 1.0)
+            } else {
+                id.alpha
+            },
+        }
+    }
+
     /// Composes subtle mouse-parallax sway (`sway_yaw_deg` clamped to `[-3.0, 3.0]`,
     /// `sway_pitch_deg` clamped to `[-2.0, 2.0]`) and a smooth cubic ease-out (`1 - (1 - t)^3`)
     /// open/close GPU transition (`transition_t` in `0.0..=1.0`) on top of `self`.
@@ -221,6 +264,7 @@ impl Menu3dTilt {
         sway_pitch_deg: f32,
         transition_t: f32,
     ) -> Self {
+        let base = self.sanitized();
         let t = if transition_t.is_finite() {
             transition_t.clamp(0.0, 1.0)
         } else {
@@ -238,34 +282,14 @@ impl Menu3dTilt {
         } else {
             0.0
         };
-        let base_y = if self.y_rotation_deg.is_finite() {
-            self.y_rotation_deg
-        } else {
-            0.0
-        };
-        let base_x = if self.x_rotation_deg.is_finite() {
-            self.x_rotation_deg
-        } else {
-            0.0
-        };
-        let base_scale = if self.scale.is_finite() && self.scale > 0.0 {
-            self.scale
-        } else {
-            1.0
-        };
-        let base_alpha = if self.alpha.is_finite() {
-            self.alpha.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
         Self {
-            y_rotation_deg: base_y + (1.0 - ease) * 12.0 + yaw_sway * ease,
-            x_rotation_deg: base_x + pitch_sway * ease,
-            origin_x: self.origin_x,
-            origin_y: self.origin_y,
-            focal_length: self.focal_length,
-            scale: base_scale * (0.94 + 0.06 * ease),
-            alpha: (base_alpha * ease).clamp(0.0, 1.0),
+            y_rotation_deg: base.y_rotation_deg + (1.0 - ease) * 12.0 + yaw_sway * ease,
+            x_rotation_deg: base.x_rotation_deg + pitch_sway * ease,
+            origin_x: base.origin_x,
+            origin_y: base.origin_y,
+            focal_length: base.focal_length,
+            scale: base.scale * (0.94 + 0.06 * ease),
+            alpha: (base.alpha * ease).clamp(0.0, 1.0),
         }
     }
 
@@ -319,12 +343,16 @@ impl Menu3dTilt {
     /// (scale about `(origin_x, origin_y)`, yaw `y_rotation_deg` around Y, pitch `x_rotation_deg`
     /// around X, then perspective projection with `focal_length`).
     pub fn project_stage_to_clip(&self, x: f32, y: f32) -> [f32; 3] {
+        if !x.is_finite() || !y.is_finite() {
+            return [0.0, 0.0, 1.0];
+        }
         let stage_w = MENU_3D_STAGE_WIDTH;
         let stage_h = MENU_3D_STAGE_HEIGHT;
         if !self.is_active() {
             let clip_x = (x / stage_w) * 2.0 - 1.0;
             let clip_y = 1.0 - (y / stage_h) * 2.0;
-            return [clip_x, clip_y, 1.0];
+            let out = [clip_x, clip_y, 1.0];
+            return if out.iter().all(|v| v.is_finite()) { out } else { [0.0, 0.0, 1.0] };
         }
         let ox = self.origin_x;
         let oy = self.origin_y;
@@ -351,12 +379,16 @@ impl Menu3dTilt {
         let y_num = oy * w_persp + py;
         let clip_x = (x_num / stage_w) * 2.0 - w_persp;
         let clip_y = w_persp - (y_num / stage_h) * 2.0;
-        [clip_x, clip_y, w_persp]
+        let out = [clip_x, clip_y, w_persp];
+        if out.iter().all(|v| v.is_finite()) { out } else { [0.0, 0.0, 1.0] }
     }
 
     /// Forward projection from unturned `1280x720` movie coordinates to tilted `1280x720` screen coordinates
     /// (`tools/hud_overlay/menu3d.js` `toScreen`, extended with uniform `scale` and X-axis pitch).
     pub fn to_screen(&self, x: f64, y: f64) -> (f64, f64) {
+        if !x.is_finite() || !y.is_finite() {
+            return (0.0, 0.0);
+        }
         if !self.is_active() {
             return (x, y);
         }
@@ -378,16 +410,25 @@ impl Menu3dTilt {
         let py = dy * cos_x - rz * sin_x;
         let pz = dy * sin_x + rz * cos_x;
         let denom = f + pz;
-        if denom.abs() < 1.0e-6 {
+        if !denom.is_finite() || denom.abs() < 1.0e-6 {
             return (x, y);
         }
         let k = f / denom;
-        (ox + px * k, oy + py * k)
+        let ox_out = ox + px * k;
+        let oy_out = oy + py * k;
+        if ox_out.is_finite() && oy_out.is_finite() {
+            (ox_out, oy_out)
+        } else {
+            (0.0, 0.0)
+        }
     }
 
     /// Inverse projection from tilted `1280x720` screen coordinates back to unturned movie coordinates
     /// (`tools/hud_overlay/menu3d.js` `toMovie`, exact inverse for any `scale`, Y-yaw, and X-pitch).
     pub fn to_movie(&self, xs: f64, ys: f64) -> (f64, f64) {
+        if !xs.is_finite() || !ys.is_finite() {
+            return (0.0, 0.0);
+        }
         if !self.is_active() {
             return (xs, ys);
         }
@@ -417,19 +458,37 @@ impl Menu3dTilt {
         let a10 = f * m10 - sy * m20;
         let a11 = f * m11 - sy * m21;
         let det = a00 * a11 - a01 * a10;
-        if det.abs() < 1.0e-9 {
+        if !det.is_finite() || det.abs() < 1.0e-9 {
             return (xs, ys);
         }
         let b0 = sx * f;
         let b1 = sy * f;
         let dx = (b0 * a11 - a01 * b1) / det;
         let dy = (a00 * b1 - b0 * a10) / det;
-        (ox + dx / s, oy + dy / s)
+        let mx = ox + dx / s;
+        let my = oy + dy / s;
+        if mx.is_finite() && my.is_finite() {
+            (mx, my)
+        } else {
+            (0.0, 0.0)
+        }
     }
 
     /// Projects a `1280x720` movie-space [`ClipBounds`] rectangle to its screen-space AABB
     /// (`tools/hud_overlay/menu3d.js` `projectBounds`).
     pub fn project_bounds(&self, bounds: ClipBounds) -> ClipBounds {
+        if !bounds.x_min.is_finite()
+            || !bounds.y_min.is_finite()
+            || !bounds.x_max.is_finite()
+            || !bounds.y_max.is_finite()
+        {
+            return ClipBounds {
+                x_min: 0.0,
+                y_min: 0.0,
+                x_max: 0.0,
+                y_max: 0.0,
+            };
+        }
         let corners = [
             self.to_screen(bounds.x_min, bounds.y_min),
             self.to_screen(bounds.x_max, bounds.y_min),
@@ -441,10 +500,20 @@ impl Menu3dTilt {
         let mut x_max = f64::NEG_INFINITY;
         let mut y_max = f64::NEG_INFINITY;
         for (px, py) in corners {
-            x_min = x_min.min(px);
-            y_min = y_min.min(py);
-            x_max = x_max.max(px);
-            y_max = y_max.max(py);
+            if px.is_finite() && py.is_finite() {
+                x_min = x_min.min(px);
+                y_min = y_min.min(py);
+                x_max = x_max.max(px);
+                y_max = y_max.max(py);
+            }
+        }
+        if !x_min.is_finite() || !y_min.is_finite() || !x_max.is_finite() || !y_max.is_finite() {
+            return ClipBounds {
+                x_min: 0.0,
+                y_min: 0.0,
+                x_max: 0.0,
+                y_max: 0.0,
+            };
         }
         ClipBounds {
             x_min,
@@ -1974,13 +2043,16 @@ impl Avm1Asm {
 
     fn finish(mut self) -> Vec<u8> {
         for (patch_pos, target) in self.fixups {
-            let dest = *self
-                .labels
-                .get(target)
-                .expect("internal AVM1 assembler label must exist");
-            let origin = patch_pos + 2;
-            let delta = (dest as isize - origin as isize) as i16;
-            self.code[patch_pos..patch_pos + 2].copy_from_slice(&delta.to_le_bytes());
+            let Some(&dest) = self.labels.get(target) else {
+                continue;
+            };
+            let Some(origin) = patch_pos.checked_add(2) else {
+                continue;
+            };
+            let delta = (dest as isize).wrapping_sub(origin as isize) as i16;
+            if let Some(slot) = self.code.get_mut(patch_pos..origin) {
+                slot.copy_from_slice(&delta.to_le_bytes());
+            }
         }
         self.code
     }
@@ -4220,31 +4292,34 @@ fn encode_hud_warp_uniform_bytes(warp: &Hud3dWarp) -> [u8; HUD_WARP_UNIFORM_BYTE
     let mut out = [0u8; HUD_WARP_UNIFORM_BYTES];
     let count = warp.regions.len().min(MAX_HUD_WARP_REGIONS);
     out[0..4].copy_from_slice(&(count as u32).to_le_bytes());
+    let finite_or_zero = |v: f32| if v.is_finite() { v } else { 0.0 };
     for (idx, compiled) in warp.regions.iter().take(count).enumerate() {
         let base = 16 + idx * 64;
         let b = compiled.back_uv;
         let r = compiled.src_uv_rect;
         let vals: [f32; 16] = [
-            b[0] as f32,
-            b[1] as f32,
-            b[2] as f32,
+            finite_or_zero(b[0] as f32),
+            finite_or_zero(b[1] as f32),
+            finite_or_zero(b[2] as f32),
             0.0,
-            b[3] as f32,
-            b[4] as f32,
-            b[5] as f32,
+            finite_or_zero(b[3] as f32),
+            finite_or_zero(b[4] as f32),
+            finite_or_zero(b[5] as f32),
             0.0,
-            b[6] as f32,
-            b[7] as f32,
-            b[8] as f32,
+            finite_or_zero(b[6] as f32),
+            finite_or_zero(b[7] as f32),
+            finite_or_zero(b[8] as f32),
             0.0,
-            r[0],
-            r[1],
-            r[2],
-            r[3],
+            finite_or_zero(r[0]),
+            finite_or_zero(r[1]),
+            finite_or_zero(r[2]),
+            finite_or_zero(r[3]),
         ];
         for (i, v) in vals.iter().enumerate() {
             let off = base + i * 4;
-            out[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            if let Some(slot) = out.get_mut(off..off + 4) {
+                slot.copy_from_slice(&v.to_le_bytes());
+            }
         }
     }
     out
@@ -4614,11 +4689,7 @@ impl UiCompositor {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: true,
         });
-        {
-            let mut mapped = tilt_uniform
-                .slice(..)
-                .get_mapped_range_mut()
-                .expect("mapped_at_creation tilt uniform buffer must be writable");
+        if let Ok(mut mapped) = tilt_uniform.slice(..).get_mapped_range_mut() {
             mapped.copy_from_slice(&initial_tilt);
         }
         tilt_uniform.unmap();
@@ -4758,11 +4829,7 @@ impl UiCompositor {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: true,
         });
-        {
-            let mut mapped = hud_warp_uniform
-                .slice(..)
-                .get_mapped_range_mut()
-                .expect("mapped_at_creation hud warp uniform buffer must be writable");
+        if let Ok(mut mapped) = hud_warp_uniform.slice(..).get_mapped_range_mut() {
             mapped.copy_from_slice(&initial_hud_warp);
         }
         hud_warp_uniform.unmap();
@@ -5168,11 +5235,7 @@ impl UiCompositor {
             usage: wgpu::BufferUsages::UNIFORM,
             mapped_at_creation: true,
         });
-        {
-            let mut mapped = uniform
-                .slice(..)
-                .get_mapped_range_mut()
-                .expect("mapped_at_creation tilt uniform buffer must be writable");
+        if let Ok(mut mapped) = uniform.slice(..).get_mapped_range_mut() {
             mapped.copy_from_slice(&bytes);
         }
         uniform.unmap();
@@ -5373,11 +5436,7 @@ impl UiCompositor {
             usage: wgpu::BufferUsages::UNIFORM,
             mapped_at_creation: true,
         });
-        {
-            let mut mapped = uniform
-                .slice(..)
-                .get_mapped_range_mut()
-                .expect("mapped_at_creation hud warp uniform buffer must be writable");
+        if let Ok(mut mapped) = uniform.slice(..).get_mapped_range_mut() {
             mapped.copy_from_slice(&bytes);
         }
         uniform.unmap();
