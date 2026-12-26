@@ -2860,6 +2860,50 @@ pub fn material_shader_flags_for_slot(
 
 /// Whether `path` or `base` identifies `Prop_Glacier.Materials.Mat_FrozenLake` (or a child MIC
 /// inheriting from it).
+/// Computes the exact UE3 `FTerrainComponent` directional lightmap / shadowmap UV `[scale_u,
+/// scale_v, bias_u, bias_v]` mapping patch coordinates `(u, v)` (`u in [x0..=x0+sx]`, `v in
+/// [y0..=y0+sy]`) into `[coord_bias, coord_bias + coord_scale]` of the packed lightmap atlas.
+///
+/// UE3 pads each terrain component's lightmap sub-rect by `border = max(static_lighting_res, 4)`
+/// texels on every side (`total_w = sx * res + 2 * border + 1`, `total_h = sy * res + 2 * border + 1`),
+/// structurally corroborated to `0.0` texels across 16/16 cooked `TerrainComponent`s in `Glacial_P`
+/// (`res = 16, 8, 1`; live runtime **UNVERIFIED**).
+pub fn compute_terrain_lightmap_uv_scale_bias(
+    coord_scale: [f32; 2],
+    coord_bias: [f32; 2],
+    x0: i32,
+    y0: i32,
+    sx: i32,
+    sy: i32,
+    static_lighting_res: i32,
+) -> [f32; 4] {
+    if sx <= 0
+        || sy <= 0
+        || !coord_scale.iter().all(|v| v.is_finite() && *v > 0.0)
+        || !coord_bias.iter().all(|v| v.is_finite())
+    {
+        return [1.0, 1.0, 0.0, 0.0];
+    }
+    let res = f64::from(static_lighting_res.max(1));
+    let border = res.max(4.0);
+    let total_w = f64::from(sx) * res + 2.0 * border + 1.0;
+    let total_h = f64::from(sy) * res + 2.0 * border + 1.0;
+    let cs_u = f64::from(coord_scale[0]);
+    let cs_v = f64::from(coord_scale[1]);
+    let cb_u = f64::from(coord_bias[0]);
+    let cb_v = f64::from(coord_bias[1]);
+    let su = cs_u * (res / total_w);
+    let sv = cs_v * (res / total_h);
+    let bu = cb_u + cs_u * ((border + 0.5) / total_w) - f64::from(x0) * su;
+    let bv = cb_v + cs_v * ((border + 0.5) / total_h) - f64::from(y0) * sv;
+    let out = [su as f32, sv as f32, bu as f32, bv as f32];
+    if out.iter().all(|v| v.is_finite()) {
+        out
+    } else {
+        [1.0, 1.0, 0.0, 0.0]
+    }
+}
+
 pub fn is_frozen_lake_material(path: &str, base: Option<&str>) -> bool {
     let short = strip_package_prefix(path);
     if short.eq_ignore_ascii_case(MAT_FROZEN_LAKE_PATH) {
@@ -3795,7 +3839,7 @@ impl MaterialLibrary {
         // (e.g. `Glacial_P.Terrain_0` 50x50 vs `Glacial_Dynamic.Terrain_0` 56x30). Match by
         // both name AND exact `(SectionBaseX/Y, SectionSizeX/Y, vertex_count)` so we never bind
         // one sublevel's lightmap/shadowmap onto a different sublevel's terrain!
-        let mut matched: Option<(PackageId, i32, props::TaggedProps, i32, i32, i32, i32)> = None;
+        let mut matched: Option<(PackageId, i32, props::TaggedProps, i32, i32, i32, i32, i32)> = None;
         for level in &scene.levels {
             let pkg = defs.packages().get(level.package);
             let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
@@ -3827,6 +3871,16 @@ impl MaterialLibrary {
                 ) else {
                     continue;
                 };
+                let static_lighting_res = t_props
+                    .entries
+                    .iter()
+                    .rev()
+                    .find(|e| e.name == "StaticLightingResolution" && e.index == 0)
+                    .and_then(|e| match e.value {
+                        PropValue::Int(v) if v > 0 => Some(v),
+                        _ => None,
+                    })
+                    .unwrap_or(4);
                 let Some(comp_refs) = t_props
                     .entries
                     .iter()
@@ -3890,14 +3944,14 @@ impl MaterialLibrary {
                         continue;
                     }
                 }
-                matched = Some((level.package, comp_exp, c_props, x0, y0, sx, sy));
+                matched = Some((level.package, comp_exp, c_props, x0, y0, sx, sy, static_lighting_res));
                 break;
             }
             if matched.is_some() {
                 break;
             }
         }
-        let (pkg_id, comp_exp, c_props, x0, y0, sx, sy) = matched?;
+        let (pkg_id, comp_exp, c_props, x0, y0, sx, sy, static_lighting_res) = matched?;
         let pkg = defs.packages().get(pkg_id);
 
         let comp_entry = pkg.object(comp_exp).ok()?;
@@ -3980,14 +4034,15 @@ impl MaterialLibrary {
         let lm0_path = register_lighting_export(lm0_ref, "Engine.LightMapTexture2D")?;
         let lm1_path = register_lighting_export(lm1_ref, "Engine.LightMapTexture2D")?;
 
-        let lm_sx = coord_scale[0] / (sx as f32);
-        let lm_sy = coord_scale[1] / (sy as f32);
-        let lm_uv_scale_bias = [
-            lm_sx,
-            lm_sy,
-            coord_bias[0] - (x0 as f32) * lm_sx,
-            coord_bias[1] - (y0 as f32) * lm_sy,
-        ];
+        let lm_uv_scale_bias = compute_terrain_lightmap_uv_scale_bias(
+            coord_scale,
+            coord_bias,
+            x0,
+            y0,
+            sx,
+            sy,
+            static_lighting_res,
+        );
 
         // Optional ShadowMap2D from `TerrainComponent.ShadowMaps[0]`.
         let mut shadow_path: Option<String> = None;
@@ -4071,15 +4126,17 @@ impl MaterialLibrary {
             } else {
                 coord_bias
             };
-            let ssx = sh_scale[0] / (sx as f32);
-            let ssy = sh_scale[1] / (sy as f32);
-            if ssx.is_finite() && ssy.is_finite() {
-                sh_uv_scale_bias = [
-                    ssx,
-                    ssy,
-                    sh_bias[0] - (x0 as f32) * ssx,
-                    sh_bias[1] - (y0 as f32) * ssy,
-                ];
+            let sh_uv = compute_terrain_lightmap_uv_scale_bias(
+                sh_scale,
+                sh_bias,
+                x0,
+                y0,
+                sx,
+                sy,
+                static_lighting_res,
+            );
+            if sh_uv.iter().all(|v| v.is_finite()) {
+                sh_uv_scale_bias = sh_uv;
                 shadow_path = Some(path);
             }
         }

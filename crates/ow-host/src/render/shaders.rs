@@ -275,16 +275,12 @@ fn fs_edge_apply(in: EdgeVertOut) -> @location(0) vec4<f32> {
     if (!(d_c > 1e-6) || (!is_fg && d_c <= d_sky_cutoff)) {
         discard;
     }
-    // Proportional tap step across 720p/1080p/1440p/4K (720p -> 1px, 1080p -> 2px, 1440p -> 3px,
-    // 4K -> 4px) so 720p renders crisp 1px ink instead of clamped 2px / 1.5x over-thick bars,
-    // while slightly tightening the sub-1080p interior edge threshold without greying out true
-    // jet-black silhouettes (UNVERIFIED).
-    let scale_x = max(w / 1920.0, 0.25);
-    let scale_y = max(h / 1080.0, 0.25);
-    let sx = max(i32(round(2.0 * scale_x)), 1);
-    let sy = max(i32(round(2.0 * scale_y)), 1);
-    let res_scale = clamp(min(scale_x, scale_y), 0.5, 1.0);
-    let edge_lo = mix(0.18, 0.10, smoothstep(0.5, 1.0, res_scale));
+    // Real BL2 `FEdgeDetectionPostProcessBlendPixelShader` preserves crisp 2px Sobel comic ink
+    // silhouettes at <=1080p (matching `ref_01_final.png` / `ref_03_final.png` at 1280x720) and
+    // scales proportionally above 1080p (1440p -> 3px, 4K -> 4px) with exact `edge_lo = 0.10`.
+    let sx = max(i32(round(2.0 * max(w / 1920.0, 1.0))), 1);
+    let sy = max(i32(round(2.0 * max(h / 1080.0, 1.0))), 1);
+    let edge_lo = 0.10;
 
     let d_t = load_depth_clamped(c + vec2<i32>(  0, -sy), max_c);
     let d_l = load_depth_clamped(c + vec2<i32>(-sx,   0), max_c);

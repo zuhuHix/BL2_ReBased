@@ -513,9 +513,9 @@ fn edge_apply_dissolves_distant_silhouette_ink_under_fog_and_scales_720p_vs_1080
         "blizzard HeightFog must dissolve 6000 uu ink strongly: clear={far_edge_clear}, fog={far_edge_fog}"
     );
 
-    // 3. Proportional 720p vs 1080p line width & weight:
-    //    - At 1080p (sx=2), both x=959 (1px from step) and x=958 (2px from step) are inked with full weight.
-    //    - At 720p (sx=1), x=639 (1px from step) is inked with lighter proportional weight and x=638 (2px away) is NOT inked (255).
+    // 3. Real BL2 <=1080p 2px silhouette width & >1080p proportional scaling:
+    //    - At both 720p and 1080p (sx=2), x=w/2-1 (1px) and x=w/2-2 (2px) keep crisp dark ink
+    //      matching `ref_01_final.png` / `ref_03_final.png` at 1280x720, while 3px away stays clean.
     let near_720p = run_edge_apply_step_pass(
         &device,
         &queue,
@@ -530,17 +530,22 @@ fn edge_apply_dissolves_distant_silhouette_ink_under_fog_and_scales_720p_vs_1080
     let p1080_2px = px(&near_clear, 1920, 958, 540);
     let p720_1px = px(&near_720p, 1280, 639, 360);
     let p720_2px = px(&near_720p, 1280, 638, 360);
+    let p720_3px = px(&near_720p, 1280, 637, 360);
     assert!(
         p1080_2px < 30,
         "1080p (sx=2) must ink 2px from silhouette step, got {p1080_2px}"
     );
+    assert!(
+        p720_2px < 30,
+        "720p (sx=2) must match real BL2 2px silhouette ink, got {p720_2px}"
+    );
     assert_eq!(
-        p720_2px, 255,
-        "720p (sx=1) must NOT over-ink 2px from silhouette step, got {p720_2px}"
+        p720_3px, 255,
+        "720p (sx=2) must NOT ink 3px away from silhouette step, got {p720_3px}"
     );
     assert!(
         p720_1px < 20,
-        "720p (sx=1) must keep crisp jet-black 1px silhouette ink: 720p={p720_1px}, 1080p={p1080_1px}"
+        "720p (sx=2) must keep crisp jet-black 1px silhouette ink: 720p={p720_1px}, 1080p={p1080_1px}"
     );
 
     // 4. Optional 4-tap cardinal fast mode detects the same silhouette cleanly.

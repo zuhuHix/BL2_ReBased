@@ -2541,7 +2541,10 @@ impl SceneRenderer {
             .sun[0]
             .max(eff_lighting.sun[1])
             .max(eff_lighting.sun[2]);
-        let has_terrain_shadow_casters = self.terrain.as_ref().is_some_and(|t| t.mesh_count() > 0);
+        let has_terrain_shadow_casters = self
+            .terrain
+            .as_ref()
+            .is_some_and(|t| t.shadow_caster_mesh_count() > 0);
         let shadow_vp_opt = if shadow_strength > 0.0
             && sun_peak.is_finite()
             && sun_peak > 1e-4
@@ -3520,7 +3523,11 @@ impl SceneRenderer {
     /// directional shadows are disabled (`shadow_strength <= 0.0`, `DebugPassMode::NoDShadowNoFogNoPost`,
     /// or zero sun), or on zero-sized targets.
     pub fn last_terrain_shadow_pass_drawn(&self) -> bool {
-        if !self.terrain.as_ref().is_some_and(|t| t.mesh_count() > 0) {
+        if !self
+            .terrain
+            .as_ref()
+            .is_some_and(|t| t.shadow_caster_mesh_count() > 0)
+        {
             return false;
         }
         let Some(bytes) = self.last_terrain_shadow_bytes else {
@@ -3781,7 +3788,10 @@ impl SceneRenderer {
             .sun[0]
             .max(eff_lighting.sun[1])
             .max(eff_lighting.sun[2]);
-        let has_terrain_shadow_casters = self.terrain.as_ref().is_some_and(|t| t.mesh_count() > 0);
+        let has_terrain_shadow_casters = self
+            .terrain
+            .as_ref()
+            .is_some_and(|t| t.shadow_caster_mesh_count() > 0);
         let has_shadow_casters = hooks.shadow_casters.is_some() || has_terrain_shadow_casters;
         let shadow_vp_opt = if shadow_strength > 0.0
             && sun_peak.is_finite()
@@ -4214,7 +4224,7 @@ impl SceneRenderer {
                 shadow_casters(&mut spass, &shadow_vp);
             }
             if let Some(terrain) = &self.terrain
-                && terrain.mesh_count() > 0
+                && terrain.shadow_caster_mesh_count() > 0
             {
                 terrain.draw_shadow_pass(&mut spass);
             }
