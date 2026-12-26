@@ -246,11 +246,17 @@ fn diag(reason: String) -> AttrError {
     bad(format!("NounAttributeValueResolver: {reason}"))
 }
 
+/// Maximum outer-chain hops walked by [`object_path`] (matches `eval::object_path`).
+const MAX_OBJECT_PATH_HOPS: usize = 64;
+
 /// The object path of `o` (its outer chain's names), for the diagnostics.
 fn object_path(space: &ObjectSpace, o: ObjRef) -> String {
     let mut parts = Vec::new();
     let mut cur = Some(o);
     while let Some(x) = cur {
+        if parts.len() >= MAX_OBJECT_PATH_HOPS {
+            break;
+        }
         match space.heap.get(x) {
             Ok(obj) => {
                 parts.push(space.names.get(obj.name).map(|t| t.to_string()).unwrap_or_default());
@@ -1039,5 +1045,31 @@ impl ValueResolver for Noun {
             ParityMode::Off => locate(sys, resolver, context, cx, Op::Probe(op)).map(|_| ()),
             ParityMode::Reference => Err(reference_write()),
         }
+    }
+}
+
+#[cfg(test)]
+mod path_guard_tests {
+    use super::{MAX_OBJECT_PATH_HOPS, object_path};
+    use ow_object::heap::{ObjectSpace, Origin};
+
+    #[test]
+    fn object_path_terminates_on_self_and_pair_cycles() {
+        let mut space = ObjectSpace::new();
+        let cls = space.classes.define("Core.Object", None, vec![]).unwrap();
+        let a_name = space.names.intern("A");
+        let b_name = space.names.intern("B");
+        let a = space.heap.alloc(&space.classes, cls, a_name, None, Origin::Runtime).unwrap();
+        let b = space.heap.alloc(&space.classes, cls, b_name, Some(a), Origin::Runtime).unwrap();
+
+        // Self-cycle: A.outer = A
+        space.heap.get_mut(a).unwrap().outer = Some(a);
+        let self_path = object_path(&space, a);
+        assert_eq!(self_path.split('.').count(), MAX_OBJECT_PATH_HOPS);
+
+        // Pair-cycle: A.outer = B, B.outer = A
+        space.heap.get_mut(a).unwrap().outer = Some(b);
+        let pair_path = object_path(&space, a);
+        assert_eq!(pair_path.split('.').count(), MAX_OBJECT_PATH_HOPS);
     }
 }
