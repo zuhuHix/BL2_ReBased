@@ -87,9 +87,54 @@ pub const PAWN_HIT_BRUSH_SENTINEL: u32 = u32::MAX;
 /// [`install_first_hour_off_mode_services`] (`ParityMode::Off` only; **UNVERIFIED**).
 pub const DEFAULT_NETWORK_PC_DETACH_RECORDS: usize = 64;
 
+/// Default bounded record capacity for [`ow_vm::interp::UnboundDelegateNoOp`] installed by
+/// [`install_first_hour_off_mode_services`] (`ParityMode::Off` only; **UNVERIFIED**).
+pub const DEFAULT_UNBOUND_DELEGATE_RECORDS: usize = 64;
+
+/// Default bounded record capacity for [`ow_world::world::component_setters::DeferredReattachQueue`]
+/// installed by [`install_first_hour_off_mode_services`] (`ParityMode::Off` only; **UNVERIFIED**).
+pub const DEFAULT_DEFERRED_REATTACH_RECORDS: usize = 64;
+
+/// Default bounded record capacity for [`ow_world::world::collision_setters::CollisionFilterUpdateQueue`]
+/// installed by [`install_first_hour_off_mode_services`] (`ParityMode::Off` only; **UNVERIFIED**).
+pub const DEFAULT_COLLISION_FILTER_RECORDS: usize = 64;
+
+/// Default bounded record capacity for [`ow_world::world::proxy_natives::CollisionSizeTouchStub`]
+/// installed by [`install_first_hour_off_mode_services`] (`ParityMode::Off` only; **UNVERIFIED**).
+pub const DEFAULT_COLLISION_SIZE_TOUCH_RECORDS: usize = 64;
+
 /// Default initial Golden Key balance seeded into [`ow_vm::api::GoldenKeyBalance`] during
 /// [`GameplayWorld::new`] (`ParityMode::Off` only; **UNVERIFIED**).
 pub const DEFAULT_INITIAL_GOLDEN_KEYS: u32 = 1;
+
+/// Per-tick bounded telemetry drained from the `#1485` opt-in `ParityMode::Off` VM/world services
+/// (`UnboundDelegateNoOp`, `DeferredReattachQueue`, `CollisionFilterUpdateQueue`,
+/// `CollisionSizeTouchStub`, `RenderHookNoOpState`; **UNVERIFIED** in the running game).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OffServiceDrainTelemetry {
+    /// Unbound or pending-kill delegate calls drained from `UnboundDelegateNoOp` during this tick.
+    pub unbound_delegate_drained: u64,
+    /// Cumulative records dropped by `UnboundDelegateNoOp` when its bounded ring reached capacity.
+    pub unbound_delegate_dropped: u64,
+    /// Cumulative unbound delegate calls observed by `UnboundDelegateNoOp`.
+    pub unbound_delegate_unbound_total: u64,
+    /// Cumulative pending-kill delegate calls observed by `UnboundDelegateNoOp`.
+    pub unbound_delegate_pending_kill_total: u64,
+    /// Deferred component reattach records drained from `DeferredReattachQueue` during this tick.
+    pub deferred_reattach_drained: u64,
+    /// Cumulative records dropped by `DeferredReattachQueue` when its bounded ring reached capacity.
+    pub deferred_reattach_dropped: u64,
+    /// Rigid-body / actor-collision filter records drained from `CollisionFilterUpdateQueue` during this tick.
+    pub collision_filter_drained: u64,
+    /// Cumulative records dropped by `CollisionFilterUpdateQueue` when its bounded ring reached capacity.
+    pub collision_filter_dropped: u64,
+    /// Geometry-bearing `SetCollisionSize` touch stub records drained from `CollisionSizeTouchStub` during this tick.
+    pub collision_size_touch_drained: u64,
+    /// Cumulative records dropped by `CollisionSizeTouchStub` when its bounded ring reached capacity.
+    pub collision_size_touch_dropped: u64,
+    /// `true` when `RenderHookNoOpState` is installed on the VM (`ParityMode::Off`).
+    pub render_hook_noop_installed: bool,
+}
 
 /// Summary returned by [`install_first_hour_off_mode_services`] reporting which opt-in
 /// `ParityMode::Off` core VM services were newly installed, already present, or failed to install
@@ -203,7 +248,8 @@ pub fn install_first_hour_off_mode_services(
         return report;
     }
 
-    // ow-vm (#1457) — Golden Keys, outerless Object.PathName, read-only QueryInterface fallback (UNVERIFIED).
+    // ow-vm (#1457 + #1485) — Golden Keys, outerless Object.PathName, read-only QueryInterface fallback,
+    // and bounded UnboundDelegateNoOp (UNVERIFIED).
     let keys_i32 = clamp_golden_keys_i32(initial_golden_keys);
     install_off_service::<ow_vm::api::GoldenKeyBalance>(
         vm,
@@ -223,8 +269,16 @@ pub fn install_first_hour_off_mode_services(
         "ow_vm::ReadOnlyInterfaceFallback",
         ow_vm::api::enable_read_only_interface_fallback,
     );
+    install_off_service::<ow_vm::interp::UnboundDelegateNoOp>(
+        vm,
+        &mut report,
+        "ow_vm::UnboundDelegateNoOp",
+        |v| ow_vm::interp::enable_unbound_delegate_noop(v, DEFAULT_UNBOUND_DELEGATE_RECORDS).map(|_| ()),
+    );
 
-    // ow-world (#1457 + Hub Ruling R1) — network PC destroy detach & headless destroy presentation (UNVERIFIED).
+    // ow-world (#1457 + Hub Ruling R1 + #1485) — network PC destroy detach, headless destroy presentation,
+    // deferred reattach queue, collision filter update queue, geometry-bearing SetCollisionSize touch stub,
+    // and read-only body-composition render hook no-op state (UNVERIFIED).
     install_off_service::<ow_world::actors::NetworkPcDestroyDetach>(
         vm,
         &mut report,
@@ -236,6 +290,48 @@ pub fn install_first_hour_off_mode_services(
         &mut report,
         "ow_world::HeadlessDestroyPresentation",
         ow_world::actors::enable_headless_destroy_presentation,
+    );
+    install_off_service::<ow_world::world::component_setters::DeferredReattachQueue>(
+        vm,
+        &mut report,
+        "ow_world::DeferredReattachQueue",
+        |v| {
+            ow_world::world::component_setters::enable_deferred_reattach_queue(
+                v,
+                DEFAULT_DEFERRED_REATTACH_RECORDS,
+            )
+            .map(|_| ())
+        },
+    );
+    install_off_service::<ow_world::world::collision_setters::CollisionFilterUpdateQueue>(
+        vm,
+        &mut report,
+        "ow_world::CollisionFilterUpdateQueue",
+        |v| {
+            ow_world::world::collision_setters::enable_collision_filter_update_queue(
+                v,
+                DEFAULT_COLLISION_FILTER_RECORDS,
+            )
+            .map(|_| ())
+        },
+    );
+    install_off_service::<ow_world::world::proxy_natives::CollisionSizeTouchStub>(
+        vm,
+        &mut report,
+        "ow_world::CollisionSizeTouchStub",
+        |v| {
+            ow_world::world::proxy_natives::enable_collision_size_touch_stub(
+                v,
+                DEFAULT_COLLISION_SIZE_TOUCH_RECORDS,
+            )
+            .map(|_| ())
+        },
+    );
+    install_off_service::<ow_world::world::render_hooks::RenderHookNoOpState>(
+        vm,
+        &mut report,
+        "ow_world::RenderHookNoOpState",
+        ow_world::world::render_hooks::enable_render_hook_noop_state,
     );
 
     // ow-combat (#1467 + headless presentation stand-ins) — shield depletion, Phaselock socket fallback,
@@ -482,6 +578,50 @@ pub fn read_golden_key_balance(vm: &Vm) -> Option<u32> {
     u32::try_from(balance.count().max(0)).ok()
 }
 
+/// Drains bounded per-tick telemetry from the `#1485` opt-in `ParityMode::Off` services
+/// (`UnboundDelegateNoOp`, `DeferredReattachQueue`, `CollisionFilterUpdateQueue`,
+/// `CollisionSizeTouchStub`, `RenderHookNoOpState`; **UNVERIFIED** in the running game).
+///
+/// **`ParityMode::Reference` invariance:** returns [`OffServiceDrainTelemetry::default`] immediately
+/// with zero borrows or mutations whenever `vm.parity != ParityMode::Off`. Never panics even if a
+/// service is transiently borrowed.
+pub fn drain_off_service_telemetry(vm: &Vm) -> OffServiceDrainTelemetry {
+    if vm.parity != ParityMode::Off {
+        return OffServiceDrainTelemetry::default();
+    }
+    let mut out = OffServiceDrainTelemetry::default();
+    if let Some(svc) = vm.service::<ow_vm::interp::UnboundDelegateNoOp>()
+        && let Ok(mut guard) = svc.try_borrow_mut()
+    {
+        out.unbound_delegate_drained = guard.drain().len() as u64;
+        out.unbound_delegate_dropped = guard.dropped_records();
+        out.unbound_delegate_unbound_total = guard.unbound_calls();
+        out.unbound_delegate_pending_kill_total = guard.pending_kill_calls();
+    }
+    if let Some(svc) = vm.service::<ow_world::world::component_setters::DeferredReattachQueue>()
+        && let Ok(mut guard) = svc.try_borrow_mut()
+    {
+        out.deferred_reattach_drained = guard.drain().len() as u64;
+        out.deferred_reattach_dropped = guard.dropped_records();
+    }
+    if let Some(svc) = vm.service::<ow_world::world::collision_setters::CollisionFilterUpdateQueue>()
+        && let Ok(mut guard) = svc.try_borrow_mut()
+    {
+        out.collision_filter_drained = guard.drain().len() as u64;
+        out.collision_filter_dropped = guard.dropped_records();
+    }
+    if let Some(svc) = vm.service::<ow_world::world::proxy_natives::CollisionSizeTouchStub>()
+        && let Ok(mut guard) = svc.try_borrow_mut()
+    {
+        out.collision_size_touch_drained = guard.drain().len() as u64;
+        out.collision_size_touch_dropped = guard.dropped_records();
+    }
+    out.render_hook_noop_installed = vm
+        .service::<ow_world::world::render_hooks::RenderHookNoOpState>()
+        .is_some();
+    out
+}
+
 /// One host-resolved projectile, splash, Tediore throw, or elemental DOT damage event bridged from
 /// [`crate::play::PlayWorld`] into [`GameplayWorld`] so live VM enemy pawns take real damage, die, trigger
 /// Second Wind recovery, drop loot, and advance Fire Mission kill counters (lane A1/A3; **UNVERIFIED**).
@@ -646,6 +786,9 @@ pub struct GameplayStepReply {
     /// Active and ready-to-turn-in cooked mission snapshots read from [`WorldMissionBridge`] after this tick
     /// (Wave A3; **UNVERIFIED**).
     pub active_missions: Vec<ActiveMissionSnapshot>,
+    /// Bounded per-tick telemetry drained from the `#1485` opt-in `ParityMode::Off` VM/world services
+    /// (Wave 33; **UNVERIFIED**).
+    pub off_service_telemetry: OffServiceDrainTelemetry,
     pub diagnostics: Vec<GameplayStop>,
 }
 
@@ -687,6 +830,7 @@ impl Default for GameplayStepReply {
             mission_events: Vec::new(),
             behavior_effects: Vec::new(),
             active_missions: Vec::new(),
+            off_service_telemetry: OffServiceDrainTelemetry::default(),
             diagnostics: Vec::new(),
         }
     }
@@ -697,6 +841,7 @@ const _: fn() = || {
     fn is_send<T: Send>() {}
     is_send::<HostProjectileDamage>();
     is_send::<FirstHourOffServiceReport>();
+    is_send::<OffServiceDrainTelemetry>();
     is_send::<GameplayStepCmd>();
     is_send::<GameplayStepRequest>();
     is_send::<GameplayStepReply>();
@@ -2816,6 +2961,7 @@ impl GameplayWorld {
             mission_events,
             behavior_effects,
             active_missions,
+            off_service_telemetry: drain_off_service_telemetry(&self.world.vm),
             diagnostics,
         }
     }
@@ -2962,6 +3108,7 @@ fn clear_transient_reply_state(reply: &mut GameplayStepReply) {
     reply.mission_events.clear();
     reply.behavior_effects.clear();
     reply.active_missions.clear();
+    reply.off_service_telemetry = OffServiceDrainTelemetry::default();
 }
 
 impl GameplayWorldLink {
