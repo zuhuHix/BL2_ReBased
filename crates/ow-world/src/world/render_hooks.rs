@@ -155,6 +155,44 @@ fn settled(vm: &Vm, template: ObjRef) -> Result<(), VmError> {
     Ok(())
 }
 
+const RENDER_HOOK_NOOP_KEY: &str = "RenderHookNoOpState";
+
+/// Opt-in, read-only `ParityMode::Off` marker allowing `InitializeBodyComposition`'s pure rendering hooks
+/// ([`GEAR_REFRESH`] and [`STATIC_LIGHTMAP`]) to no-op cleanly without writing or logging (**UNVERIFIED** in game).
+///
+/// Never installed automatically: `ParityMode::Reference` refuses registration, and unconfigured `ParityMode::Off`
+/// keeps both `LayerAbsent` refusals unchanged.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RenderHookNoOpState;
+
+/// Enables [`RenderHookNoOpState`] on `vm` (`ParityMode::Off` only; **UNVERIFIED** in game).
+/// Refuses `ParityMode::Reference` and duplicate registration with [`VmError::Registration`].
+pub fn enable_render_hook_noop_state(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: RENDER_HOOK_NOOP_KEY.to_string(),
+            reason: "RenderHookNoOpState is an Off-only opt-in; Reference keeps render hook refusals unchanged",
+        });
+    }
+    vm.add_service(RenderHookNoOpState)?;
+    Ok(())
+}
+
+fn render_hook_noop_enabled(vm: &Vm) -> Result<bool, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(false);
+    }
+    match vm.service::<RenderHookNoOpState>() {
+        Some(svc) => {
+            let _ = svc
+                .try_borrow()
+                .map_err(|_| VmError::ServiceBorrowed(RENDER_HOOK_NOOP_KEY))?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
 /// Hook 1 (module documentation) for a made component of `class`.
 pub fn gear_likeness(vm: &Vm, class: ClassId) -> Result<(), VmError> {
     let Some(iface) = vm.space.classes.by_path(GEAR_LIKENESS) else {
@@ -166,9 +204,11 @@ pub fn gear_likeness(vm: &Vm, class: ClassId) -> Result<(), VmError> {
     };
     // UNVERIFIED stand-in (module documentation): the nearest class of the chain the code index holds (a hand-declared
     // class has its package parent's tables), or no when there is none.
+    let max_steps = vm.space.classes.len();
     let mut cursor = Some(class);
     let mut key = None;
-    while let Some(c) = cursor {
+    for _ in 0..max_steps {
+        let Some(c) = cursor else { break };
         if let Some(k) = code.key_of(c) {
             key = Some(k);
             break;
@@ -189,6 +229,9 @@ pub fn gear_likeness(vm: &Vm, class: ClassId) -> Result<(), VmError> {
         code.implements_structurally(ck, ik)
     };
     if implements {
+        if render_hook_noop_enabled(vm)? {
+            return Ok(());
+        }
         return Err(NotYet::layer_absent(GEAR_REFRESH, RENDER_LAYER, RECORD).into());
     }
     Ok(())
@@ -199,8 +242,10 @@ pub fn gear_likeness(vm: &Vm, class: ClassId) -> Result<(), VmError> {
 /// `set_physics` walks it. `None` when no class of the chain is native. Reads only: no class code is loaded.
 pub fn first_native(vm: &Vm, class: ClassId) -> Option<String> {
     let code = vm.defs.code();
+    let max_steps = vm.space.classes.len();
     let mut cursor = Some(class);
-    while let Some(c) = cursor {
+    for _ in 0..max_steps {
+        let c = cursor?;
         let layout = vm.space.classes.get_layout(c)?;
         let native = match code.key_of(c) {
             Some(k) => code.class(k).body.as_ref().map_or(true, |b| b.is_native()),
@@ -457,6 +502,9 @@ pub fn light_environment(vm: &Vm, pawn: ObjRef, template: ObjRef, class: ClassId
     // Section 2.3 of `GAPS_RECORD`: a made static mesh component's first-LOD lightmap test reads native bulk
     // `LODData`, which the port does not decode -> LayerAbsent.
     if is_a(vm, class, STATIC_MESH) {
+        if render_hook_noop_enabled(vm)? {
+            return Ok(None);
+        }
         return Err(NotYet::layer_absent(STATIC_LIGHTMAP, STATIC_LIGHTMAP_LAYER, GAPS_RECORD).into());
     }
     // Step 3: `SetLightEnvironment(Pawn.LightEnvironment)`'s planner, on the slots the attach produces (`Owner` the

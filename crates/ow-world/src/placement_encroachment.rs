@@ -91,8 +91,10 @@ fn resident(vm: &Vm, o: ObjRef, label: impl FnOnce() -> Result<String, VmError>)
 
 /// Whether `class` or a loaded ancestor has `path` (case-insensitive). Loads nothing.
 fn derives_from_path(space: &ObjectSpace, class: ClassId, path: &str) -> bool {
+    let max_steps = space.classes.len();
     let mut cursor = Some(class);
-    while let Some(c) = cursor {
+    for _ in 0..max_steps {
+        let Some(c) = cursor else { break };
         let Some(layout) = space.classes.get_layout(c) else {
             return false;
         };

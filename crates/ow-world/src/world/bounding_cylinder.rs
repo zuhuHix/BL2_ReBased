@@ -333,8 +333,10 @@ fn actor_default(vm: &Vm, this: ObjRef) -> Result<(f32, f32), VmError> {
 pub(crate) fn component_check(space: &ObjectSpace, c: ObjRef) -> Result<(), VmError> {
     let refuse = || -> VmError { NotYet::not_read(format!("{CHAIN_NOT_READ} {}", class_path(space, c)), SKIP_RECORD).into() };
     let primitive = space.classes.by_path(PRIMITIVE_COMPONENT).ok_or_else(refuse)?;
+    let max_steps = space.classes.len();
     let mut cursor = Some(space.heap.get(c)?.class);
-    while let Some(class) = cursor {
+    for _ in 0..max_steps {
+        let Some(class) = cursor else { break };
         let layout = space.classes.get_layout(class).filter(|l| l.is_defined()).ok_or_else(refuse)?;
         if class == primitive {
             return Ok(());

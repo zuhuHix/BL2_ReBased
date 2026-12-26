@@ -147,8 +147,10 @@ fn name_of(vm: &Vm, o: ObjRef, prop: &str) -> Result<NameId, VmError> {
 /// Whether `o`'s class is the class named `short`, or a subclass of it (by the class names up the chain, whatever
 /// their package).
 fn is_kind(vm: &Vm, o: ObjRef, short: &str) -> Result<bool, VmError> {
+    let max_steps = vm.space.classes.len();
     let mut cursor = Some(vm.space.heap.get(o)?.class);
-    while let Some(c) = cursor {
+    for _ in 0..max_steps {
+        let Some(c) = cursor else { break };
         let Some(layout) = vm.space.classes.get_layout(c) else {
             break;
         };

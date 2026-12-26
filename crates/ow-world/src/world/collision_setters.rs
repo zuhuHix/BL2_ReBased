@@ -23,14 +23,142 @@
 //! no owner `REATTACH_SCENE` for a non-zero `Scene`, refused first); a change with `collide` and `always` set and an
 //! `Owner` also reaches the spatial-collision owner step ([`OWNER_STEP`], `LayerAbsent(SPATIAL_LAYER)`); then `BlockActors` := `block`.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 
-use ow_core::NotYet;
+use ow_core::{NotYet, ParityMode};
 use ow_object::ids::ObjRef;
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, Vm};
 use ow_vm::error::VmError;
+
+/// Hard upper bound on retained records in [`CollisionFilterUpdateQueue`].
+pub const HARD_MAX_COLLISION_RECORDS: usize = 4_096;
+const COLLISION_FILTER_QUEUE_KEY: &str = "CollisionFilterUpdateQueue";
+
+/// Which collision-filter update was queued in [`CollisionFilterUpdateQueue`] (`ParityMode::Off` only; **UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CollisionFilterUpdateKind {
+    RbChannel(u8),
+    BlockRigidBody(bool),
+    NotifyRigidBodyCollision(bool),
+    ActorCollisionOwnerStep { collide: bool, block: bool, always: bool },
+}
+
+/// One bounded commit-time record in [`CollisionFilterUpdateQueue`] (`ParityMode::Off` only; **UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CollisionFilterUpdateRecord {
+    pub seq: u64,
+    pub component: ObjRef,
+    pub owner: Option<ObjRef>,
+    pub kind: CollisionFilterUpdateKind,
+}
+
+/// Opt-in, bounded `ParityMode::Off` queue accepting rigid-body filter updates and `SetActorCollision` owner steps
+/// instead of refusing with [`RB_FILTER`] or [`OWNER_STEP`] (**UNVERIFIED** in the running game).
+///
+/// Never installed automatically: `ParityMode::Reference` refuses registration, and unconfigured `ParityMode::Off`
+/// keeps every refusal unchanged. Preflight checks borrow readiness without writing; records append only at commit.
+#[derive(Debug)]
+pub struct CollisionFilterUpdateQueue {
+    max_records: usize,
+    next_seq: u64,
+    dropped_records: u64,
+    records: VecDeque<CollisionFilterUpdateRecord>,
+}
+
+impl CollisionFilterUpdateQueue {
+    /// Creates an empty queue with capacity clamped to `0..=HARD_MAX_COLLISION_RECORDS`.
+    pub fn new(max_records: usize) -> Self {
+        Self {
+            max_records: max_records.min(HARD_MAX_COLLISION_RECORDS),
+            next_seq: 0,
+            dropped_records: 0,
+            records: VecDeque::new(),
+        }
+    }
+
+    pub fn max_records(&self) -> usize {
+        self.max_records
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    pub fn dropped_records(&self) -> u64 {
+        self.dropped_records
+    }
+
+    pub fn snapshot(&self) -> Vec<CollisionFilterUpdateRecord> {
+        self.records.iter().copied().collect()
+    }
+
+    pub fn drain(&mut self) -> Vec<CollisionFilterUpdateRecord> {
+        self.records.drain(..).collect()
+    }
+
+    pub fn clear(&mut self) {
+        self.records.clear();
+    }
+
+    pub fn record(
+        &mut self,
+        component: ObjRef,
+        owner: Option<ObjRef>,
+        kind: CollisionFilterUpdateKind,
+    ) -> bool {
+        if self.records.len() >= self.max_records {
+            self.dropped_records = self.dropped_records.saturating_add(1);
+            return false;
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.records.push_back(CollisionFilterUpdateRecord {
+            seq,
+            component,
+            owner,
+            kind,
+        });
+        true
+    }
+}
+
+/// Enables [`CollisionFilterUpdateQueue`] on `vm` (`ParityMode::Off` only; **UNVERIFIED** in game).
+/// Refuses `ParityMode::Reference` and duplicate registration with [`VmError::Registration`].
+pub fn enable_collision_filter_update_queue(
+    vm: &mut Vm,
+    max_records: usize,
+) -> Result<Rc<RefCell<CollisionFilterUpdateQueue>>, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: COLLISION_FILTER_QUEUE_KEY.to_string(),
+            reason: "CollisionFilterUpdateQueue is an Off-only opt-in; Reference keeps filter refusals unchanged",
+        });
+    }
+    vm.add_service(CollisionFilterUpdateQueue::new(max_records))
+}
+
+fn collision_filter_queue_opt_in(vm: &Vm) -> Result<Option<Rc<RefCell<CollisionFilterUpdateQueue>>>, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(None);
+    }
+    match vm.service::<CollisionFilterUpdateQueue>() {
+        Some(q) => {
+            let _ = q
+                .try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed(COLLISION_FILTER_QUEUE_KEY))?;
+            Ok(Some(q))
+        }
+        None => Ok(None),
+    }
+}
 
 use super::component_setters::{REATTACH_FIELDS, Slots, Want, bad, bool_of, declared, object_of, reattach_check, schemas, write};
 
@@ -77,13 +205,33 @@ fn bodies_present(vm: &Vm, o: ObjRef, what: &str) -> Result<bool, VmError> {
     Ok(object_of(&read(vm, o, field)?, what)?.is_some())
 }
 
-/// 2.D, 2.E and 2.H: `field` := `v` (declared as `kind`), refused first when the component has physics bodies.
-fn body_setter(vm: &mut Vm, o: ObjRef, field: &str, kind: Want, v: Value, what: &str) -> Result<(), VmError> {
+/// 2.D, 2.E and 2.H: `field` := `v` (declared as `kind`), refused first when the component has physics bodies
+/// unless opt-in [`CollisionFilterUpdateQueue`] is enabled under `ParityMode::Off`.
+fn body_setter(
+    vm: &mut Vm,
+    o: ObjRef,
+    field: &str,
+    kind: Want,
+    v: Value,
+    update_kind: CollisionFilterUpdateKind,
+    what: &str,
+) -> Result<(), VmError> {
     schemas(vm, o, &[(field, kind)], what)?;
-    if bodies_present(vm, o, what)? {
-        return Err(NotYet::layer_absent(RB_FILTER, RB_LAYER, RECORD).into());
+    let queue = if bodies_present(vm, o, what)? {
+        match collision_filter_queue_opt_in(vm)? {
+            Some(q) => Some(q),
+            None => return Err(NotYet::layer_absent(RB_FILTER, RB_LAYER, RECORD).into()),
+        }
+    } else {
+        None
+    };
+    write(vm, o, field, v, what)?;
+    if let Some(q) = queue {
+        q.try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed(COLLISION_FILTER_QUEUE_KEY))?
+            .record(o, None, update_kind);
     }
-    write(vm, o, field, v, what)
+    Ok(())
 }
 
 /// `PrimitiveComponent.SetRBChannel(byte Channel)` (2.D).
@@ -97,10 +245,20 @@ pub fn set_rb_channel(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if !matches!(declared(c.vm, o, "RBChannel", WHAT)?, PropKind::Byte { .. }) {
         return Err(bad(WHAT, "RBChannel is not declared as a byte"));
     }
-    if bodies_present(c.vm, o, WHAT)? {
-        return Err(NotYet::layer_absent(RB_FILTER, RB_LAYER, RECORD).into());
-    }
+    let queue = if bodies_present(c.vm, o, WHAT)? {
+        match collision_filter_queue_opt_in(c.vm)? {
+            Some(q) => Some(q),
+            None => return Err(NotYet::layer_absent(RB_FILTER, RB_LAYER, RECORD).into()),
+        }
+    } else {
+        None
+    };
     write(c.vm, o, "RBChannel", Value::Byte(channel), WHAT)?;
+    if let Some(q) = queue {
+        q.try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed(COLLISION_FILTER_QUEUE_KEY))?
+            .record(o, None, CollisionFilterUpdateKind::RbChannel(channel));
+    }
     Ok(Value::None)
 }
 
@@ -109,7 +267,15 @@ pub fn set_block_rigid_body(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "PrimitiveComponent.SetBlockRigidBody";
     let o = component(c, WHAT)?;
     let b = bool_arg(c, 0, WHAT)?;
-    body_setter(c.vm, o, "BlockRigidBody", Want::Bool, Value::Bool(b), WHAT)?;
+    body_setter(
+        c.vm,
+        o,
+        "BlockRigidBody",
+        Want::Bool,
+        Value::Bool(b),
+        CollisionFilterUpdateKind::BlockRigidBody(b),
+        WHAT,
+    )?;
     Ok(Value::None)
 }
 
@@ -118,7 +284,15 @@ pub fn set_notify_rigid_body_collision(c: &mut NativeCall<'_>) -> Result<Value, 
     const WHAT: &str = "PrimitiveComponent.SetNotifyRigidBodyCollision";
     let o = component(c, WHAT)?;
     let b = bool_arg(c, 0, WHAT)?;
-    body_setter(c.vm, o, "bNotifyRigidBodyCollision", Want::Bool, Value::Bool(b), WHAT)?;
+    body_setter(
+        c.vm,
+        o,
+        "bNotifyRigidBodyCollision",
+        Want::Bool,
+        Value::Bool(b),
+        CollisionFilterUpdateKind::NotifyRigidBodyCollision(b),
+        WHAT,
+    )?;
     Ok(Value::None)
 }
 
@@ -147,13 +321,17 @@ pub fn set_actor_collision(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     )?;
     super::component_setters::check_not_skipped(c.vm, o, "CollideActors", WHAT, RECORD)?;
     let change = bool_of(&read(c.vm, o, "CollideActors")?, "CollideActors", WHAT)? != collide;
+    let mut owner_step: Option<(Rc<RefCell<CollisionFilterUpdateQueue>>, ObjRef)> = None;
     if change {
         schemas(c.vm, o, &REATTACH_FIELDS, WHAT)?;
         reattach_check(c.vm, Slots::of(o), WHAT)?;
         super::component_setters::check_not_skipped(c.vm, o, "Owner", WHAT, RECORD)?;
         let owner = object_of(&read(c.vm, o, "Owner")?, WHAT)?;
-        if collide && always && owner.is_some() {
-            return Err(NotYet::layer_absent(OWNER_STEP, SPATIAL_LAYER, RECORD).into());
+        if collide && always && let Some(owner_obj) = owner {
+            match collision_filter_queue_opt_in(c.vm)? {
+                Some(q) => owner_step = Some((q, owner_obj)),
+                None => return Err(NotYet::layer_absent(OWNER_STEP, SPATIAL_LAYER, RECORD).into()),
+            }
         }
     }
     // Writes.
@@ -162,8 +340,19 @@ pub fn set_actor_collision(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         if change {
             write(c.vm, o, "CollideActors", Value::Bool(collide), WHAT)?;
             write(c.vm, o, "bNeedsReattach", Value::Bool(true), WHAT)?;
+            super::component_setters::maybe_record_reattach(c.vm, o, WHAT)?;
         }
-        write(c.vm, o, "BlockActors", Value::Bool(block), WHAT)
+        write(c.vm, o, "BlockActors", Value::Bool(block), WHAT)?;
+        if let Some((q, owner_obj)) = owner_step {
+            q.try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed(COLLISION_FILTER_QUEUE_KEY))?
+                .record(
+                    o,
+                    Some(owner_obj),
+                    CollisionFilterUpdateKind::ActorCollisionOwnerStep { collide, block, always },
+                );
+        }
+        Ok(())
     })();
     rest.map_err(super::component_setters::after_writes)?;
     Ok(Value::None)

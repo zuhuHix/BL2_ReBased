@@ -134,8 +134,10 @@ fn rule_error(rule: &str, message: String) -> VmError {
 /// Whether a class in `o`'s class chain (its own included) is named `name`, any case. Classes are matched by name,
 /// not package, as `ow_attr::effects::owner_notification` does.
 pub(crate) fn is_a(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<bool, VmError> {
+    let max_steps = space.classes.len();
     let mut cursor = Some(space.heap.get(o)?.class);
-    while let Some(c) = cursor {
+    for _ in 0..max_steps {
+        let Some(c) = cursor else { break };
         let Some(layout) = space.classes.get_layout(c) else {
             break;
         };

@@ -446,8 +446,10 @@ pub const STEAMWORKS: &str = "OnlineSubsystemSteamworks.OnlineSubsystemSteamwork
 /// is looked up or loaded. A class id the table did not make is a data error.
 fn descends_from(vm: &Vm, class: ow_object::ids::ClassId, path: &str) -> Result<bool, VmError> {
     let target = ow_core::ObjectPath::parse(path).map_err(|_| bad(&format!("{path} is not an object path")))?;
+    let max_steps = vm.space.classes.len();
     let mut cursor = Some(class);
-    while let Some(c) = cursor {
+    for _ in 0..max_steps {
+        let Some(c) = cursor else { break };
         let layout = vm.space.classes.get_layout(c).ok_or_else(|| bad("a class id the layout table did not make"))?;
         if *layout.path() == target {
             return Ok(true);

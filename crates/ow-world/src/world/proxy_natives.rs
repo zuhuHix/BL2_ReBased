@@ -31,6 +31,10 @@
 //! `SetBase` checks `this.bDeleteMe`, and `bNotifyActor = false` suppresses `BaseChange` on both internal `SetBase`
 //! calls while `Detach`/`Attach` still fire). A refusal after the first write is prefixed.
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
 use ow_core::{NotYet, ParityMode};
 use ow_object::heap::Origin;
 use ow_object::ids::ObjRef;
@@ -67,6 +71,119 @@ pub const NOTHING_TOUCHED_INPUT: &str = "harness input: the world turns on SetCo
      (the hub's ruling on review of #802; UNVERIFIED)";
 const SIZE: &str = "Actor.SetCollisionSize";
 const HARD: &str = "Actor.SetHardAttach";
+
+/// Hard upper bound on retained records in [`CollisionSizeTouchStub`].
+pub const HARD_MAX_TOUCH_STUB_RECORDS: usize = 4_096;
+const TOUCH_STUB_KEY: &str = "CollisionSizeTouchStub";
+
+/// One bounded commit-time record emitted by [`CollisionSizeTouchStub`] (`ParityMode::Off` only; **UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CollisionSizeTouchRecord {
+    pub seq: u64,
+    pub actor: ObjRef,
+    pub radius: f32,
+    pub height: f32,
+}
+
+/// Opt-in, bounded `ParityMode::Off` touch-update stub for `Actor.SetCollisionSize` when a geometry-bearing
+/// collision model is installed (**UNVERIFIED** in the running game).
+///
+/// Never installed automatically: `ParityMode::Reference` refuses registration, and both unconfigured `ParityMode::Off`
+/// and [`NothingTouched`] keep their exact prior behavior. Preflight checks borrow readiness without writing or
+/// logging; records append only at commit time.
+#[derive(Debug)]
+pub struct CollisionSizeTouchStub {
+    max_records: usize,
+    next_seq: u64,
+    dropped_records: u64,
+    records: VecDeque<CollisionSizeTouchRecord>,
+}
+
+impl CollisionSizeTouchStub {
+    /// Creates an empty stub with capacity clamped to `0..=HARD_MAX_TOUCH_STUB_RECORDS`.
+    pub fn new(max_records: usize) -> Self {
+        Self {
+            max_records: max_records.min(HARD_MAX_TOUCH_STUB_RECORDS),
+            next_seq: 0,
+            dropped_records: 0,
+            records: VecDeque::new(),
+        }
+    }
+
+    pub fn max_records(&self) -> usize {
+        self.max_records
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    pub fn dropped_records(&self) -> u64 {
+        self.dropped_records
+    }
+
+    pub fn snapshot(&self) -> Vec<CollisionSizeTouchRecord> {
+        self.records.iter().copied().collect()
+    }
+
+    pub fn drain(&mut self) -> Vec<CollisionSizeTouchRecord> {
+        self.records.drain(..).collect()
+    }
+
+    pub fn clear(&mut self) {
+        self.records.clear();
+    }
+
+    pub fn record(&mut self, actor: ObjRef, radius: f32, height: f32) -> bool {
+        if self.records.len() >= self.max_records {
+            self.dropped_records = self.dropped_records.saturating_add(1);
+            return false;
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.records.push_back(CollisionSizeTouchRecord {
+            seq,
+            actor,
+            radius,
+            height,
+        });
+        true
+    }
+}
+
+/// Enables [`CollisionSizeTouchStub`] on `vm` (`ParityMode::Off` only; **UNVERIFIED** in game).
+/// Refuses `ParityMode::Reference` and duplicate registration with [`VmError::Registration`].
+pub fn enable_collision_size_touch_stub(
+    vm: &mut Vm,
+    max_records: usize,
+) -> Result<Rc<RefCell<CollisionSizeTouchStub>>, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: TOUCH_STUB_KEY.to_string(),
+            reason: "CollisionSizeTouchStub is an Off-only opt-in; Reference binds nothing",
+        });
+    }
+    vm.add_service(CollisionSizeTouchStub::new(max_records))
+}
+
+fn touch_stub_enabled(vm: &Vm) -> Result<bool, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(false);
+    }
+    match vm.service::<CollisionSizeTouchStub>() {
+        Some(svc) => {
+            let _ = svc
+                .try_borrow()
+                .map_err(|_| VmError::ServiceBorrowed(TOUCH_STUB_KEY))?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
 
 /// The Off-only harness setting of the touch update's stand-in (a VM service; its presence turns it on).
 #[derive(Debug, Clone, Copy, Default)]
@@ -216,6 +333,7 @@ pub fn plan_collision_size(vm: &Vm, actor: ObjRef) -> Result<SizePlan, VmError> 
         // A service with no geometry (link 9's NoLevel, which the combat world installs since #807) under the setting:
         // the same stand-in (lane IMPL-PLAYER-PAWN-FLAG; UNVERIFIED, NATIVE_SPAWN_SETBASEVALUE.md open question 4).
         Some(m) if m.holds_no_geometry() && setting => Some(NOTHING_TOUCHED_NO_LEVEL_LINE),
+        Some(_) if touch_stub_enabled(vm)? => None,
         Some(_) => return Err(NotYet::not_ported(TOUCH_RULE, RECORD_GAPS).into()),
         None if setting => Some(NOTHING_TOUCHED_LINE),
         None => return Err(NotYet::layer_absent(TOUCH_UPDATE, TOUCH_LAYER, RECORD).into()),
@@ -226,15 +344,26 @@ pub fn plan_collision_size(vm: &Vm, actor: ObjRef) -> Result<SizePlan, VmError> 
 /// `SetCollisionSize(radius, height)` on `actor` (module documentation).
 pub fn set_collision_size(vm: &mut Vm, actor: ObjRef, radius: f32, height: f32) -> Result<(), VmError> {
     let plan = plan_collision_size(vm, actor)?;
+    let record_touch_stub = plan.stand_in.is_none()
+        && vm.parity == ParityMode::Off
+        && vm.service::<CollisionSizeTouchStub>().is_some()
+        && crate::placement::collision_model(vm)?.is_some();
     let entry = marks(vm);
     let run = (|| -> Result<(), VmError> {
         if let Some(c) = plan.cylinder {
             setters::write(vm, c, "CollisionHeight", Value::Float(height), SIZE)?;
             setters::write(vm, c, "CollisionRadius", Value::Float(radius), SIZE)?;
             setters::write(vm, c, "bNeedsReattach", Value::Bool(true), SIZE)?;
+            setters::maybe_record_reattach(vm, c, SIZE)?;
         }
         if let Some(line) = plan.stand_in {
             vm.log.push(line.to_string());
+        } else if record_touch_stub
+            && let Some(svc) = vm.service::<CollisionSizeTouchStub>()
+        {
+            svc.try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed(TOUCH_STUB_KEY))?
+                .record(actor, radius, height);
         }
         if plan.event {
             crate::actors::send_event(vm, actor, "CollisionChanged", vec![])?;
