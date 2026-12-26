@@ -1,6 +1,311 @@
 use super::*;
 use crate::bink_video::{IntroVideoSkipKey, IntroVideoTransitionState};
 
+// ---------------------------------------------------------------------------------------------
+// Wave 12: Smooth Crouch Eye-Height Lerp & Damped Landing Camera Dip (**UNVERIFIED** host feel)
+//
+// AI-assisted (Antigravity / Gemini Helium).
+// Deterministic, dt-rate-independent (closed-form exponential lerp + critically damped spring),
+// safe across 60 / 144 / 240 Hz, NaN/Inf guarded, and zero fall damage (preserving BL2 parity).
+// ---------------------------------------------------------------------------------------------
+
+/// Exponential smoothing rate (1/s) for crouching/standing eye-height blend (`~95%` settled in
+/// `~0.25 s`; **UNVERIFIED** host feel).
+pub const CROUCH_EYE_LERP_RATE: f64 = 12.0;
+
+/// Vertical eye offset (uu) when fully crouched (`crouch_eye_blend == 1.0`, shifting Maya's
+/// `70.0 uu` standing eye down to `44.0 uu`; **UNVERIFIED** host feel).
+pub const CROUCH_EYE_OFFSET_UU: f64 = -26.0;
+
+/// Minimum downward impact velocity `vz` (uu/s) required to trigger a landing camera dip
+/// (**UNVERIFIED** host feel).
+pub const LANDING_DIP_MIN_VZ_UU_S: f64 = -220.0;
+
+/// Downward impact velocity `vz` (uu/s) where landing dip saturates at [`LANDING_DIP_MAX_UU`]
+/// (**UNVERIFIED** host feel).
+pub const LANDING_DIP_MAX_VZ_UU_S: f64 = -1200.0;
+
+/// Maximum downward landing camera dip in uu (strictly negative; **UNVERIFIED** host feel).
+pub const LANDING_DIP_MAX_UU: f64 = -18.0;
+
+/// Natural angular frequency `omega` (rad/s) for the critically damped landing recovery spring
+/// (`zeta = 1.0`, recovering `~96%` within `0.25 s` with zero overshoot; **UNVERIFIED** host feel).
+pub const LANDING_DIP_SPRING_OMEGA: f64 = 20.0;
+
+/// Minimum safe camera eye height (uu) after applying crouch + landing dip offsets.
+const MIN_COMBINED_EYE_HEIGHT_UU: f64 = 20.0;
+
+/// Per-`PlayWorld` state for smooth crouch eye-height interpolation and critically damped landing
+/// camera dip (**UNVERIFIED** host feel; zero fall damage).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct MoveCameraFeelState {
+    /// Smoothly interpolated crouch blend in `0.0` (standing) ..= `1.0` (crouched).
+    pub crouch_eye_blend: f64,
+    /// Current damped downward landing camera offset in uu (`LANDING_DIP_MAX_UU..=0.0`).
+    pub landing_dip_uu: f64,
+    /// Velocity term (uu/s) of the critically damped landing camera recovery spring.
+    pub landing_dip_vel_uu_s: f64,
+    /// Last `sim_time_sec` observed for automatic reset on time rewind / map reload.
+    prev_sim_time_sec: f32,
+    /// FNV-1a hash of the active `map_label` for automatic reset on map transition.
+    map_label_hash: u64,
+}
+
+impl MoveCameraFeelState {
+    /// Resets crouch blend and landing camera dip immediately to neutral standing (`0.0`).
+    pub fn reset(&mut self) {
+        self.crouch_eye_blend = 0.0;
+        self.landing_dip_uu = 0.0;
+        self.landing_dip_vel_uu_s = 0.0;
+    }
+
+    /// Triggers a bounded downward landing camera dip proportional to `impact_vz_uu_s` when
+    /// `impact_vz_uu_s < LANDING_DIP_MIN_VZ_UU_S`. Returns the dip amplitude applied (`<= 0.0`).
+    /// Never applies fall damage (**UNVERIFIED** host feel).
+    pub fn trigger_landing_dip(&mut self, impact_vz_uu_s: f64) -> f64 {
+        if !impact_vz_uu_s.is_finite() || impact_vz_uu_s >= LANDING_DIP_MIN_VZ_UU_S {
+            return 0.0;
+        }
+        let span = (LANDING_DIP_MIN_VZ_UU_S - LANDING_DIP_MAX_VZ_UU_S).max(1.0);
+        let t = ((LANDING_DIP_MIN_VZ_UU_S - impact_vz_uu_s) / span).clamp(0.0, 1.0);
+        let dip = (LANDING_DIP_MAX_UU * t).clamp(LANDING_DIP_MAX_UU, 0.0);
+        if dip.is_finite() && dip < 0.0 {
+            let current = if self.landing_dip_uu.is_finite() {
+                self.landing_dip_uu.clamp(LANDING_DIP_MAX_UU, 0.0)
+            } else {
+                0.0
+            };
+            self.landing_dip_uu = current.min(dip).clamp(LANDING_DIP_MAX_UU, 0.0);
+            self.landing_dip_vel_uu_s = 0.0;
+            return dip;
+        }
+        0.0
+    }
+
+    /// Advances `crouch_eye_blend` (exact exponential lerp) and `landing_dip_uu` (exact closed-form
+    /// critically damped spring recovery) by `dt_sec`. Rate-independent across 60 / 144 / 240 Hz
+    /// and guarded against NaN/Inf or non-positive `dt_sec` (**UNVERIFIED** host feel).
+    pub fn step(&mut self, target_crouched: bool, dt_sec: f64) {
+        if !self.crouch_eye_blend.is_finite() {
+            self.crouch_eye_blend = 0.0;
+        }
+        if !self.landing_dip_uu.is_finite() {
+            self.landing_dip_uu = 0.0;
+        }
+        if !self.landing_dip_vel_uu_s.is_finite() {
+            self.landing_dip_vel_uu_s = 0.0;
+        }
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return;
+        }
+        let dt = dt_sec.min(0.25);
+
+        let target = if target_crouched { 1.0 } else { 0.0 };
+        let alpha = (1.0 - ow_core::num::exp_f64(-CROUCH_EYE_LERP_RATE * dt)).clamp(0.0, 1.0);
+        if alpha.is_finite() {
+            let next_blend = (self.crouch_eye_blend + (target - self.crouch_eye_blend) * alpha)
+                .clamp(0.0, 1.0);
+            self.crouch_eye_blend = if (next_blend - target).abs() < 1e-4 {
+                target
+            } else {
+                next_blend
+            };
+        }
+
+        if self.landing_dip_uu.abs() > 0.0 || self.landing_dip_vel_uu_s.abs() > 0.0 {
+            let w = LANDING_DIP_SPRING_OMEGA;
+            let e = ow_core::num::exp_f64(-w * dt);
+            let x0 = self.landing_dip_uu.clamp(LANDING_DIP_MAX_UU, 0.0);
+            let v0 = self.landing_dip_vel_uu_s;
+            let c = v0 + w * x0;
+            let next_x = (x0 + c * dt) * e;
+            let next_v = (v0 - c * w * dt) * e;
+            if next_x.is_finite() && next_v.is_finite() {
+                if next_x.abs() < 1e-4 && next_v.abs() < 1e-2 {
+                    self.landing_dip_uu = 0.0;
+                    self.landing_dip_vel_uu_s = 0.0;
+                } else {
+                    self.landing_dip_uu = next_x.clamp(LANDING_DIP_MAX_UU, 0.0);
+                    self.landing_dip_vel_uu_s = next_v;
+                }
+            } else {
+                self.landing_dip_uu = 0.0;
+                self.landing_dip_vel_uu_s = 0.0;
+            }
+        }
+    }
+
+    /// Combined vertical camera eye offset in uu (`<= 0.0`, clamped and finite-guarded).
+    pub fn combined_eye_offset_uu(&self) -> f64 {
+        let blend = if self.crouch_eye_blend.is_finite() {
+            self.crouch_eye_blend.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let dip = if self.landing_dip_uu.is_finite() {
+            self.landing_dip_uu.clamp(LANDING_DIP_MAX_UU, 0.0)
+        } else {
+            0.0
+        };
+        (blend * CROUCH_EYE_OFFSET_UU + dip)
+            .clamp(CROUCH_EYE_OFFSET_UU + LANDING_DIP_MAX_UU, 0.0)
+    }
+}
+
+fn fnv1a_hash_str(s: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+struct MoveCameraFeelEntry {
+    owner: std::rc::Weak<RefCell<crate::missions_movie::MissionTurnInState>>,
+    state: MoveCameraFeelState,
+}
+
+impl MoveCameraFeelEntry {
+    fn is_live_for(&self, handle: &MissionTurnInHandle) -> bool {
+        self.owner.strong_count() > 0 && std::ptr::eq(self.owner.as_ptr(), Rc::as_ptr(handle))
+    }
+}
+
+thread_local! {
+    static MOVE_CAMERA_FEEL_MAP: RefCell<std::collections::BTreeMap<usize, MoveCameraFeelEntry>> =
+        const { RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+impl PlayWorld {
+    /// Reads the current smooth crouch eye-height blend & damped landing camera dip state for
+    /// this world (**UNVERIFIED** host feel).
+    pub fn move_camera_feel(&self) -> MoveCameraFeelState {
+        let key = self as *const PlayWorld as usize;
+        let map_hash = fnv1a_hash_str(&self.map_label);
+        MOVE_CAMERA_FEEL_MAP.with(|map| {
+            let guard = map.borrow();
+            match guard.get(&key) {
+                Some(entry)
+                    if entry.is_live_for(&self.mission_turn_in)
+                        && entry.state.map_label_hash == map_hash
+                        && self.sim_time_sec >= entry.state.prev_sim_time_sec =>
+                {
+                    entry.state
+                }
+                _ => MoveCameraFeelState {
+                    map_label_hash: map_hash,
+                    prev_sim_time_sec: self.sim_time_sec,
+                    ..MoveCameraFeelState::default()
+                },
+            }
+        })
+    }
+
+    /// Resets crouch eye-height blend and landing camera dip cleanly to neutral (`0.0`).
+    pub fn reset_move_camera_feel(&mut self) {
+        let key = self as *const PlayWorld as usize;
+        let map_hash = fnv1a_hash_str(&self.map_label);
+        let owner = Rc::downgrade(&self.mission_turn_in);
+        MOVE_CAMERA_FEEL_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, entry| entry.owner.strong_count() > 0);
+            guard.insert(
+                key,
+                MoveCameraFeelEntry {
+                    owner,
+                    state: MoveCameraFeelState {
+                        map_label_hash: map_hash,
+                        prev_sim_time_sec: self.sim_time_sec,
+                        ..MoveCameraFeelState::default()
+                    },
+                },
+            );
+        });
+    }
+
+    /// Triggers a bounded landing camera dip for downward impact velocity `impact_vz_uu_s`
+    /// (`vz < -220 uu/s`, max `-18 uu`, zero fall damage; **UNVERIFIED** host feel).
+    pub fn trigger_landing_camera_dip(&mut self, impact_vz_uu_s: f64) -> f64 {
+        let key = self as *const PlayWorld as usize;
+        let map_hash = fnv1a_hash_str(&self.map_label);
+        let owner = Rc::downgrade(&self.mission_turn_in);
+        MOVE_CAMERA_FEEL_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, entry| entry.owner.strong_count() > 0);
+            let entry = guard.entry(key).or_insert_with(|| MoveCameraFeelEntry {
+                owner: owner.clone(),
+                state: MoveCameraFeelState {
+                    map_label_hash: map_hash,
+                    prev_sim_time_sec: self.sim_time_sec,
+                    ..MoveCameraFeelState::default()
+                },
+            });
+            if !entry.is_live_for(&self.mission_turn_in) {
+                entry.owner = owner;
+                entry.state = MoveCameraFeelState {
+                    map_label_hash: map_hash,
+                    prev_sim_time_sec: self.sim_time_sec,
+                    ..MoveCameraFeelState::default()
+                };
+            } else if entry.state.map_label_hash != map_hash
+                || self.sim_time_sec < entry.state.prev_sim_time_sec
+            {
+                entry.state.reset();
+                entry.state.map_label_hash = map_hash;
+            }
+            entry.state.prev_sim_time_sec = self.sim_time_sec;
+            entry.state.trigger_landing_dip(impact_vz_uu_s)
+        })
+    }
+
+    /// Advances smooth crouch eye-height interpolation and damped landing camera dip by `dt_sec`
+    /// (**UNVERIFIED** host feel).
+    pub fn step_move_camera_feel(
+        &mut self,
+        target_crouched: bool,
+        dt_sec: f64,
+    ) -> MoveCameraFeelState {
+        let key = self as *const PlayWorld as usize;
+        let map_hash = fnv1a_hash_str(&self.map_label);
+        let owner = Rc::downgrade(&self.mission_turn_in);
+        MOVE_CAMERA_FEEL_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, entry| entry.owner.strong_count() > 0);
+            let entry = guard.entry(key).or_insert_with(|| MoveCameraFeelEntry {
+                owner: owner.clone(),
+                state: MoveCameraFeelState {
+                    map_label_hash: map_hash,
+                    prev_sim_time_sec: self.sim_time_sec,
+                    ..MoveCameraFeelState::default()
+                },
+            });
+            if !entry.is_live_for(&self.mission_turn_in) {
+                entry.owner = owner;
+                entry.state = MoveCameraFeelState {
+                    map_label_hash: map_hash,
+                    prev_sim_time_sec: self.sim_time_sec,
+                    ..MoveCameraFeelState::default()
+                };
+            } else if entry.state.map_label_hash != map_hash
+                || self.sim_time_sec < entry.state.prev_sim_time_sec
+            {
+                entry.state.reset();
+                entry.state.map_label_hash = map_hash;
+            }
+            entry.state.prev_sim_time_sec = self.sim_time_sec;
+            entry.state.step(target_crouched, dt_sec);
+            entry.state
+        })
+    }
+
+    /// Combined vertical camera eye offset in uu (`crouch_eye_blend * -26.0 + landing_dip_uu`),
+    /// `0.0` when standing settled (**UNVERIFIED** host feel).
+    pub fn combined_move_eye_offset_uu(&self) -> f64 {
+        self.move_camera_feel().combined_eye_offset_uu()
+    }
+}
+
 impl PlayWorld {
     /// Configures an optional dirty-tracked options persistence path (`None` disables disk flush)
     /// without touching disk or marking options dirty. Edits made in Pause/Front-End Options or
@@ -1769,8 +2074,22 @@ impl Simulation for PlayWorld {
                     self.movement_controller.jump_buffer_remaining_sec = 0.0;
                 }
                 let jumped_now = was_walking && input.jump && !self.mover.is_crouched();
+                let pre_tick_vz = self.mover.velocity[2];
                 self.mover.tick(&self.world, &input, dt);
                 let landed_now = !was_walking && self.mover.physics == Physics::Walking;
+                if self.host_down.phase() != DownPhase::Alive || self.is_in_respawn_cinematic() {
+                    self.reset_move_camera_feel();
+                } else {
+                    if landed_now {
+                        let impact_vz = if self.mover.landing_impact_speed_uu_s > 0.0 {
+                            -f64::from(self.mover.landing_impact_speed_uu_s)
+                        } else {
+                            pre_tick_vz
+                        };
+                        let _ = self.trigger_landing_camera_dip(impact_vz);
+                    }
+                    let _ = self.step_move_camera_feel(self.mover.is_crouched(), dt);
+                }
                 if self.mover.physics == Physics::Walking {
                     if landed_now && can_use_jump_buffer {
                         self.movement_controller.jump_buffer_remaining_sec =
@@ -4347,7 +4666,17 @@ impl Simulation for PlayWorld {
                 0.0,
             )
         };
-        let down_camera = self.host_down.camera_overlay(self.sim_time_sec);
+        let mut down_camera = self.host_down.camera_overlay(self.sim_time_sec);
+        if self.host_down.phase() == DownPhase::Alive
+            && !self.vehicles.is_driving()
+            && !self.is_in_respawn_cinematic()
+        {
+            let move_eye_off = self.combined_move_eye_offset_uu();
+            if move_eye_off.is_finite() && move_eye_off != 0.0 {
+                down_camera.eye_height_uu = (down_camera.eye_height_uu + move_eye_off)
+                    .max(MIN_COMBINED_EYE_HEIGHT_UU);
+            }
+        }
         let loadout_slots_sync = if self.loadout_revision != self.last_emitted_loadout_revision {
             self.last_emitted_loadout_revision = self.loadout_revision;
             self.loadout.as_ref().map(|lo| lo.slots.clone())
