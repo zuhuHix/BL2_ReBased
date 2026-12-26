@@ -1084,7 +1084,22 @@ impl Drawer for PlayDrawer {
                     let _ = audio.trigger_eye_rip_token(sfx.event_name);
                 }
             }
-            audio.sync_snapshot_with_options(snapshot, audio_dt, played_container_open_sfx);
+            let per_actor_surfaces = self
+                .action_bridge
+                .as_ref()
+                .and_then(super::read_actor_footstep_surfaces);
+            let default_surface = snapshot.footstep_surface;
+            audio.sync_snapshot_with_options_and_surfaces(
+                snapshot,
+                audio_dt,
+                played_container_open_sfx,
+                |actor| {
+                    per_actor_surfaces
+                        .as_ref()
+                        .and_then(|map| map.get(&actor.id).copied())
+                        .unwrap_or(default_surface)
+                },
+            );
             let now_s = snapshot.sim_time.as_secs_f64();
             let listener_pos = self.view.map(|v| v.eye);
             let world_has_chest_open = snapshot.world_audio_cues.contains(&WorldAudioCue::ChestOpen);
