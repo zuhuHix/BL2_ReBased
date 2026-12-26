@@ -2838,6 +2838,8 @@ pub struct SceneRenderer {
     pub(super) cached_vm_edge_bg: Option<CachedVmEdgeBindGroup>,
     pub(super) encode_bind_group_rebuilds: usize,
     pub(super) live_overrides: LiveRenderOverrides,
+    pub(super) aurora_sky_override: Option<AuroraSkyParams>,
+    pub(super) last_aurora_palette_words: Option<[u32; 2]>,
     pub(super) dynamic_light_count: AtomicUsize,
     pub(super) light_cache: Mutex<DynamicLightCache>,
     pub(super) dynamic_light_cull_distance_uu: f32,

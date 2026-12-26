@@ -320,6 +320,104 @@ pub enum DebugPassMode {
     NoDShadowNoFogNoPost,
 }
 
+/// Physically-bounded Pandoran / Arctic-Glacial night-sky aurora borealis ribbon parameters
+/// uploaded to the sky-dome shader (`Globals.aurora_primary` / `Globals.aurora_secondary` +
+/// `Globals.celestial_a`; **UNVERIFIED** host sky-dome shader tuning).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AuroraSkyParams {
+    /// Primary linear RGB tint for lower-altitude aurora curtain glow (e.g. emerald-cyan
+    /// `[0.18, 0.92, 0.72]`; **UNVERIFIED**).
+    pub primary_rgb: [f32; 3],
+    /// Secondary linear RGB tint for upper-altitude aurora curtain fade (e.g. violet-magenta
+    /// `[0.46, 0.34, 0.96]`; **UNVERIFIED**).
+    pub secondary_rgb: [f32; 3],
+    /// Curtain drift & harmonic wave phase wrapped into `[0.0, 1.0)` (**UNVERIFIED**).
+    pub ribbon_phase: f32,
+    /// Aurora emission intensity clamped to `[0.0, 2.0]` (`<= 1e-5` early-skips aurora emission
+    /// for bit-identical daytime output; **UNVERIFIED**).
+    pub intensity: f32,
+}
+
+impl Default for AuroraSkyParams {
+    fn default() -> Self {
+        Self {
+            primary_rgb: crate::daynight::AURORA_GLACIAL_PRIMARY_RGB,
+            secondary_rgb: crate::daynight::AURORA_GLACIAL_SECONDARY_RGB,
+            ribbon_phase: 0.0,
+            intensity: 0.0,
+        }
+    }
+}
+
+impl AuroraSkyParams {
+    /// Constructs sanitized [`AuroraSkyParams`] directly from a [`crate::daynight::CelestialSkyState`]
+    /// sample (**UNVERIFIED** host sky-dome calibration).
+    pub fn from_celestial_sky(sky: &crate::daynight::CelestialSkyState) -> Self {
+        Self {
+            primary_rgb: sky.aurora_primary_rgb,
+            secondary_rgb: sky.aurora_secondary_rgb,
+            ribbon_phase: sky.aurora_ribbon_phase,
+            intensity: sky.aurora_intensity,
+        }
+        .sanitized()
+    }
+
+    /// Clamps non-finite (`NaN`/`±inf`) and negative values to `0.0`, clamps linear RGB tint
+    /// channels to `[0.0, 2.0]`, wraps finite `ribbon_phase` into `[0.0, 1.0)`, and clamps
+    /// `intensity` to `[0.0, 2.0]` (**UNVERIFIED**).
+    pub fn sanitized(self) -> Self {
+        let sanitize_rgb_ch = |v: f32| -> f32 {
+            if v.is_finite() && v > 0.0 {
+                v.clamp(0.0, 2.0)
+            } else {
+                0.0
+            }
+        };
+        let ribbon_phase = if self.ribbon_phase.is_finite() {
+            let wrapped = self.ribbon_phase.rem_euclid(1.0);
+            if wrapped.is_finite() && (0.0..1.0).contains(&wrapped) {
+                wrapped
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+        let intensity = if self.intensity.is_finite() && self.intensity > 0.0 {
+            self.intensity.clamp(0.0, 2.0)
+        } else {
+            0.0
+        };
+        Self {
+            primary_rgb: [
+                sanitize_rgb_ch(self.primary_rgb[0]),
+                sanitize_rgb_ch(self.primary_rgb[1]),
+                sanitize_rgb_ch(self.primary_rgb[2]),
+            ],
+            secondary_rgb: [
+                sanitize_rgb_ch(self.secondary_rgb[0]),
+                sanitize_rgb_ch(self.secondary_rgb[1]),
+                sanitize_rgb_ch(self.secondary_rgb[2]),
+            ],
+            ribbon_phase,
+            intensity,
+        }
+    }
+}
+
+/// Packs a linear RGB aurora ribbon tint (`[0.0, 2.0]` per channel) into 30 bits (`10:10:10`)
+/// plus bit 31 = `1u` ("explicit palette present") for `LightBuffer.count.yz` (**UNVERIFIED**).
+pub(super) fn pack_aurora_rgb10(rgb: [f32; 3]) -> u32 {
+    let ch = |v: f32| -> u32 {
+        if v.is_finite() && v > 0.0 {
+            ((v.clamp(0.0, 2.0) * (1023.0 / 2.0)).round() as u32).min(1023)
+        } else {
+            0
+        }
+    };
+    0x8000_0000u32 | ch(rgb[0]) | (ch(rgb[1]) << 10) | (ch(rgb[2]) << 20)
+}
+
 /// Optional per-frame live visual tuning overrides for `--live-tune` and runtime diagnostics.
 /// Every `None` field leaves the scene's cooked/computed lighting untouched (**UNVERIFIED**).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1409,6 +1507,10 @@ pub struct FogParams {
     pub(crate) aurora_intensity: f32,
     /// Procedural Glacial aurora borealis curtain phase in `[0.0, 1.0)` (**UNVERIFIED**).
     pub(crate) aurora_ribbon_phase: f32,
+    /// Primary linear RGB tint for night-sky aurora borealis ribbons (**UNVERIFIED**).
+    pub(crate) aurora_primary_rgb: [f32; 3],
+    /// Secondary linear RGB tint for night-sky aurora borealis ribbons (**UNVERIFIED**).
+    pub(crate) aurora_secondary_rgb: [f32; 3],
     /// Procedural upper-sky pinpoint starfield visibility (`0.0` disables; **UNVERIFIED**).
     pub(crate) star_visibility: f32,
     /// Procedural starfield twinkle phase in `[0.0, 1.0)` (**UNVERIFIED**).
@@ -1887,6 +1989,8 @@ impl FogParams {
             sky_time_of_day: None,
             aurora_intensity: 0.0,
             aurora_ribbon_phase: 0.0,
+            aurora_primary_rgb: crate::daynight::AURORA_GLACIAL_PRIMARY_RGB,
+            aurora_secondary_rgb: crate::daynight::AURORA_GLACIAL_SECONDARY_RGB,
             star_visibility: 0.0,
             star_twinkle_phase: 0.0,
             cloud_brightness: 1.0,
@@ -2139,8 +2243,17 @@ impl FogParams {
             0.0
         };
         let sky_time_of_day = self.sky_time_of_day.filter(|t| t.is_finite());
-        let aurora_intensity = if self.aurora_intensity.is_finite() { self.aurora_intensity.clamp(0.0, 2.0) } else { 0.0 };
-        let aurora_ribbon_phase = if self.aurora_ribbon_phase.is_finite() { self.aurora_ribbon_phase.rem_euclid(1.0) } else { 0.0 };
+        let aurora = AuroraSkyParams {
+            primary_rgb: self.aurora_primary_rgb,
+            secondary_rgb: self.aurora_secondary_rgb,
+            ribbon_phase: self.aurora_ribbon_phase,
+            intensity: self.aurora_intensity,
+        }
+        .sanitized();
+        let aurora_intensity = aurora.intensity;
+        let aurora_ribbon_phase = aurora.ribbon_phase;
+        let aurora_primary_rgb = aurora.primary_rgb;
+        let aurora_secondary_rgb = aurora.secondary_rgb;
         let star_visibility = if self.star_visibility.is_finite() { self.star_visibility.clamp(0.0, 2.0) } else { 0.0 };
         let star_twinkle_phase = if self.star_twinkle_phase.is_finite() { self.star_twinkle_phase.rem_euclid(1.0) } else { 0.0 };
         let cloud_brightness = if self.cloud_brightness.is_finite() && self.cloud_brightness > 0.0 { self.cloud_brightness.clamp(0.0, 4.0) } else { 1.0 };
@@ -2163,6 +2276,8 @@ impl FogParams {
             sky_time_of_day,
             aurora_intensity,
             aurora_ribbon_phase,
+            aurora_primary_rgb,
+            aurora_secondary_rgb,
             star_visibility,
             star_twinkle_phase,
             cloud_brightness,
@@ -2426,6 +2541,8 @@ impl Lighting {
         {
             fog.aurora_intensity = self.fog.aurora_intensity;
             fog.aurora_ribbon_phase = self.fog.aurora_ribbon_phase;
+            fog.aurora_primary_rgb = self.fog.aurora_primary_rgb;
+            fog.aurora_secondary_rgb = self.fog.aurora_secondary_rgb;
             fog.star_visibility = self.fog.star_visibility;
             fog.star_twinkle_phase = self.fog.star_twinkle_phase;
             fog.cloud_brightness = self.fog.cloud_brightness;
@@ -2438,8 +2555,11 @@ impl Lighting {
     /// Attaches [`crate::daynight::CelestialSkyState`] aurora, starfield, sunlit cloud brightness,
     /// and solar horizon glow parameters onto this [`Lighting`] preset (**UNVERIFIED**).
     pub fn with_celestial_sky(mut self, sky: &crate::daynight::CelestialSkyState) -> Lighting {
-        self.fog.aurora_intensity = if sky.aurora_intensity.is_finite() { sky.aurora_intensity.clamp(0.0, 2.0) } else { 0.0 };
-        self.fog.aurora_ribbon_phase = if sky.aurora_ribbon_phase.is_finite() { sky.aurora_ribbon_phase.rem_euclid(1.0) } else { 0.0 };
+        let aurora = AuroraSkyParams::from_celestial_sky(sky);
+        self.fog.aurora_intensity = aurora.intensity;
+        self.fog.aurora_ribbon_phase = aurora.ribbon_phase;
+        self.fog.aurora_primary_rgb = aurora.primary_rgb;
+        self.fog.aurora_secondary_rgb = aurora.secondary_rgb;
         self.fog.star_visibility = if sky.star_visibility.is_finite() { sky.star_visibility.clamp(0.0, 2.0) } else { 0.0 };
         self.fog.star_twinkle_phase = if sky.star_twinkle_phase.is_finite() { sky.star_twinkle_phase.rem_euclid(1.0) } else { 0.0 };
         self.fog.cloud_brightness = if sky.cloud_brightness.is_finite() && sky.cloud_brightness > 0.0 { sky.cloud_brightness.clamp(0.0, 4.0) } else { 1.0 };
@@ -2679,6 +2799,8 @@ impl Lighting {
         } else {
             out.fog.aurora_intensity = self.fog.aurora_intensity;
             out.fog.aurora_ribbon_phase = self.fog.aurora_ribbon_phase;
+            out.fog.aurora_primary_rgb = self.fog.aurora_primary_rgb;
+            out.fog.aurora_secondary_rgb = self.fog.aurora_secondary_rgb;
             out.fog.star_visibility = self.fog.star_visibility;
             out.fog.star_twinkle_phase = self.fog.star_twinkle_phase;
             out.fog.cloud_brightness = self.fog.cloud_brightness;

@@ -455,7 +455,8 @@ fn eval_classic_slab_t(
     if (density <= 0.0 || h_max <= h_min) {
         return 1.0;
     }
-    let inv_dz = select(1.0 / dz, 1000.0, abs(dz) < 0.001);
+    let safe_dz = select(dz, 0.001, abs(dz) < 0.001);
+    let inv_dz = select(1.0 / safe_dz, 1000.0, abs(dz) < 0.001);
     let t_min = clamp((h_min - eye_z) * inv_dz, 0.0, 1.0);
     let t_max = clamp((h_max - eye_z) * inv_dz, 0.0, 1.0);
     let path = abs(t_max - t_min) * max(z_view - start_dist, 0.0);
@@ -489,7 +490,8 @@ fn eval_exp_fog_t(
         let d_cam = d0 * exp2(-clamp(hf * (eye_z - height), -20.0, 20.0));
         let vz_safe = select(dz, 0.01, abs(dz) < 0.01);
         let x = clamp(vz_safe * hf, -20.0, 20.0);
-        let i_line = select((1.0 - exp2(-x)) / x, 0.69314718, abs(x) < 1e-4);
+        let x_safe = select(x, 1.0, abs(x) < 1e-4);
+        let i_line = select((1.0 - exp2(-x_safe)) / x_safe, 0.69314718, abs(x) < 1e-4);
         let tau = max(euclid_dist - start_dist, 0.0) * d_cam * i_line;
         return max(clamp(exp2(-min(max(tau, 0.0), 40.0)), 0.0, 1.0), 1.0 - clamp(max_opacity, 0.0, 1.0));
     }
@@ -497,7 +499,8 @@ fn eval_exp_fog_t(
     let hf = max(height_falloff, 0.0);
     let d_cam = density * exp(-clamp(hf * (eye_z - height), -20.0, 20.0));
     let x = clamp(dz * hf, -20.0, 20.0);
-    let i_line = select((1.0 - exp(-x)) / x, 1.0, abs(x) < 1e-4);
+    let x_safe = select(x, 1.0, abs(x) < 1e-4);
+    let i_line = select((1.0 - exp(-x_safe)) / x_safe, 1.0, abs(x) < 1e-4);
     let tau = d_eff * d_cam * i_line;
     return max(clamp(exp(-min(max(tau, 0.0), 40.0)), 0.0, 1.0), 1.0 - clamp(max_opacity, 0.0, 1.0));
 }
@@ -906,6 +909,9 @@ struct GpuLight {
 
 struct LightBuffer {
     // x = active dynamic light count (0..=128)
+    // y = packed RGB10 aurora primary linear RGB tint (bit 31 = explicit palette valid; UNVERIFIED)
+    // z = packed RGB10 aurora secondary linear RGB tint (bit 31 = explicit palette valid; UNVERIFIED)
+    // w = reserved (0u)
     count: vec4<u32>,
     lights: array<GpuLight, 128>,
 };
@@ -1058,6 +1064,12 @@ fn vs_main(v: VertexIn) -> VertexOut {
     return out;
 }
 
+// Length-guarded 3D vector normalization that never produces NaN/Inf on zero-length inputs.
+fn safe_normalize3(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let len = length(v);
+    return select(fallback, v / max(len, 1e-6), len > 1e-6);
+}
+
 // Projects world-space view_dir into the local tangent frame (guarded against degenerate UV derivatives).
 fn view_to_tangent_space(
     unit_n: vec3<f32>,
@@ -1075,7 +1087,7 @@ fn view_to_tangent_space(
     let b_len = length(bitangent);
     if (t_len <= 1e-6 || b_len <= 1e-6) {
         let up_ref = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(unit_n.z) > 0.9);
-        let t_fb = normalize(cross(up_ref, unit_n));
+        let t_fb = safe_normalize3(cross(up_ref, unit_n), vec3<f32>(1.0, 0.0, 0.0));
         let b_fb = cross(unit_n, t_fb);
         return vec3<f32>(dot(view_dir, t_fb), dot(view_dir, b_fb), max(dot(view_dir, unit_n), 0.1));
     }
@@ -1153,44 +1165,85 @@ fn sample_directional_shadow(world_pos: vec3<f32>, geom_n: vec3<f32>, sun_dir: v
     return mix(1.0, pcf, edge_fade);
 }
 
-// Layered translucent Glacial aurora borealis ribbons across the upper twilight/night hemisphere
-// in emerald-cyan (#38e8b8 linear) with faint violet upper edge (#7068e8 linear; UNVERIFIED).
-fn eval_glacial_aurora(ray_dir: vec3<f32>, intensity: f32, phase: f32) -> vec3<f32> {
-    if (intensity <= 1e-4 || ray_dir.z <= 0.08) {
+// Decodes a 10-bit-per-channel packed linear RGB tint in `[0.0, 2.0]` (bit 31 = explicit palette flag),
+// falling back cleanly when legacy harnesses leave `dynamic_lights.count.yz == 0u` (UNVERIFIED).
+fn unpack_aurora_rgb10(packed: u32, fallback: vec3<f32>) -> vec3<f32> {
+    if ((packed & 0x80000000u) == 0u) {
+        return fallback;
+    }
+    let scale = 2.0 / 1023.0;
+    let r = f32(packed & 1023u) * scale;
+    let g = f32((packed >> 10u) & 1023u) * scale;
+    let b = f32((packed >> 20u) & 1023u) * scale;
+    return vec3<f32>(r, g, b);
+}
+
+// Smooth, physically-bounded Pandoran / Arctic-Glacial night-sky aurora borealis ribbons across
+// the upper hemisphere (altitude-gated to `ray_dir.z > 0.08` and early-skipped when
+// `intensity <= 1e-5` for bit-identical daytime output; UNVERIFIED host sky-dome shader tuning).
+fn eval_glacial_aurora(
+    ray_dir: vec3<f32>,
+    intensity: f32,
+    phase: f32,
+    primary_rgb: vec3<f32>,
+    secondary_rgb: vec3<f32>,
+) -> vec3<f32> {
+    if (intensity <= 1e-5 || ray_dir.z <= 0.08) {
         return vec3<f32>(0.0);
     }
     let elev = clamp(ray_dir.z, 0.0, 1.0);
-    let v_fade = smoothstep(0.10, 0.24, elev) * (1.0 - smoothstep(0.65, 0.92, elev));
-    if (v_fade <= 1e-4) {
+    let v_fade = smoothstep(0.08, 0.22, elev) * (1.0 - smoothstep(0.68, 0.94, elev));
+    if (v_fade <= 1e-5) {
         return vec3<f32>(0.0);
     }
-    let az = atan2(ray_dir.y, ray_dir.x);
+    let p_col = clamp(primary_rgb, vec3<f32>(0.0), vec3<f32>(2.0));
+    let s_col = clamp(secondary_rgb, vec3<f32>(0.0), vec3<f32>(2.0));
+    let palette_peak = max(max(p_col.r, max(p_col.g, p_col.b)), max(s_col.r, max(s_col.g, s_col.b)));
+    if (palette_peak <= 1e-5) {
+        return vec3<f32>(0.0);
+    }
+
+    // Guard atan2 against zenith degeneracy (`ray_dir.xy == 0`).
+    let horiz_sq = ray_dir.x * ray_dir.x + ray_dir.y * ray_dir.y;
+    let safe_x = select(1.0, ray_dir.x, horiz_sq > 1e-10);
+    let safe_y = select(0.0, ray_dir.y, horiz_sq > 1e-10);
+    let az = atan2(safe_y, safe_x);
     let dome_uv = ray_dir.xy / (elev + 0.35);
     let t = phase * 6.2831853;
 
-    // Layer 1: Primary crisp arching emerald-cyan aurora ribbon (integer azimuth harmonics +
-    // continuous dome_uv noise so there is zero seam across atan2 = +/-pi).
-    let wave1 = sin(az * 2.0 + t * 0.5 + 0.6) * 0.075 + sin(az * 5.0 - t * 0.35 + 1.4) * 0.032;
-    let d1 = elev - (0.35 + wave1);
-    let asym1 = select(d1 * 2.1, d1 * 0.85, d1 > 0.0);
-    let band1_core = exp(-min(asym1 * asym1 * 280.0, 20.0));
-    let streak1 = 0.55 + 0.45 * value_noise_2d(dome_uv * 3.4 + vec2<f32>(t * 0.22, -t * 0.14));
-    let curtain1 = band1_core * streak1;
+    // Continuous vertical curtain striations across dome_uv (zero seam across atan2 = +/-pi).
+    let ray_shimmer_a = 0.62 + 0.38 * value_noise_2d(dome_uv * vec2<f32>(5.2, 1.9) + vec2<f32>(t * 0.28, -t * 0.16));
+    let ray_shimmer_b = 0.58 + 0.42 * value_noise_2d(dome_uv * vec2<f32>(3.8, 2.3) + vec2<f32>(-t * 0.21, t * 0.13));
 
-    // Layer 2: Secondary fainter higher ribbon accent (integer harmonics, seamless 360 deg).
-    let wave2 = sin(az * 2.0 - t * 0.4 + 2.5) * 0.065 + cos(az * 4.0 + t * 0.3) * 0.028;
-    let d2 = elev - (0.46 + wave2);
-    let asym2 = select(d2 * 2.2, d2 * 0.90, d2 > 0.0);
-    let band2_core = exp(-min(asym2 * asym2 * 340.0, 20.0));
-    let streak2 = 0.50 + 0.50 * value_noise_2d(dome_uv * 2.6 + vec2<f32>(t * 0.15, -t * 0.1));
-    let curtain2 = band2_core * streak2 * 0.55;
+    // Band 1: Primary bright sweeping lower-altitude curtain (sharp lower edge, soft upper trail).
+    let wave1 = sin(az * 2.0 + t + 0.6) * 0.078 + sin(az * 5.0 - t * 0.7 + 1.4) * 0.030;
+    let d1 = elev - (0.34 + wave1);
+    let asym1 = select(d1 * 2.25, d1 * 0.82, d1 > 0.0);
+    let band1_core = exp(-min(asym1 * asym1 * 250.0, 20.0));
+    let curtain1 = band1_core * ray_shimmer_a;
 
-    let total_ribbon = clamp(curtain1 + curtain2, 0.0, 1.2);
-    let upper_edge = smoothstep(0.02, 0.14, max(d1, d2));
-    let emerald_cyan = vec3<f32>(0.045, 0.80, 0.50);
-    let violet_top = vec3<f32>(0.18, 0.16, 0.82);
-    let ribbon_col = mix(emerald_cyan, violet_top, upper_edge * 0.38);
-    return ribbon_col * (total_ribbon * v_fade * clamp(intensity, 0.0, 2.0) * 0.30);
+    // Band 2: Secondary counter-drifting mid-altitude curtain accent.
+    let wave2 = sin(az * 2.0 - t * 0.85 + 2.5) * 0.068 + cos(az * 4.0 + t * 0.6) * 0.028;
+    let d2 = elev - (0.47 + wave2);
+    let asym2 = select(d2 * 2.15, d2 * 0.86, d2 > 0.0);
+    let band2_core = exp(-min(asym2 * asym2 * 310.0, 20.0));
+    let curtain2 = band2_core * ray_shimmer_b * 0.62;
+
+    // Band 3: Soft high-altitude atmospheric veil linking bands 1 and 2.
+    let wave3 = cos(az * 3.0 + t * 0.5 + 0.9) * 0.055;
+    let d3 = elev - (0.58 + wave3);
+    let asym3 = select(d3 * 1.9, d3 * 0.95, d3 > 0.0);
+    let band3_core = exp(-min(asym3 * asym3 * 220.0, 20.0));
+    let curtain3 = band3_core * (0.55 + 0.45 * ray_shimmer_b) * 0.34;
+
+    let ribbon_sum = curtain1 + curtain2 + curtain3;
+    let total_ribbon = clamp(ribbon_sum, 0.0, 1.35);
+    let alt_blend = smoothstep(0.01, 0.15, max(d1, max(d2, d3)));
+    let sec_share = (curtain2 * 0.55 + curtain3 * 0.85) / max(ribbon_sum, 1e-4);
+    let color_t = clamp(alt_blend * 0.55 + sec_share * 0.45, 0.0, 1.0);
+    let ribbon_col = mix(p_col, s_col, color_t);
+    let energy = total_ribbon * v_fade * clamp(intensity, 0.0, 2.0) * 0.34;
+    return min(ribbon_col * energy, vec3<f32>(1.8));
 }
 
 // Multi-scale procedural pinpoint starfield across the upper twilight/night sky hemisphere,
@@ -1286,7 +1339,8 @@ fn eval_classic_slab_transmittance(
     if (density <= 0.0 || h_max <= h_min) {
         return 1.0;
     }
-    let inv_dz = select(1.0 / dz, 1000.0, abs(dz) < 0.001);
+    let safe_dz = select(dz, 0.001, abs(dz) < 0.001);
+    let inv_dz = select(1.0 / safe_dz, 1000.0, abs(dz) < 0.001);
     let t_min = clamp((h_min - eye_z) * inv_dz, 0.0, 1.0);
     let t_max = clamp((h_max - eye_z) * inv_dz, 0.0, 1.0);
     let path = abs(t_max - t_min) * max(z_view - start_dist, 0.0);
@@ -1320,7 +1374,8 @@ fn eval_exp_fog_transmittance(
         let d_cam = d0 * exp2(-clamp(hf * (eye_z - height), -20.0, 20.0));
         let vz_safe = select(dz, 0.01, abs(dz) < 0.01);
         let x = clamp(vz_safe * hf, -20.0, 20.0);
-        let i_line = select((1.0 - exp2(-x)) / x, 0.69314718, abs(x) < 1e-4);
+        let x_safe = select(x, 1.0, abs(x) < 1e-4);
+        let i_line = select((1.0 - exp2(-x_safe)) / x_safe, 0.69314718, abs(x) < 1e-4);
         let tau = max(euclid_dist - start_dist, 0.0) * d_cam * i_line;
         return max(clamp(exp2(-min(max(tau, 0.0), 40.0)), 0.0, 1.0), 1.0 - clamp(max_opacity, 0.0, 1.0));
     }
@@ -1328,7 +1383,8 @@ fn eval_exp_fog_transmittance(
     let hf = max(height_falloff, 0.0);
     let d_cam = density * exp(-clamp(hf * (eye_z - height), -20.0, 20.0));
     let x = clamp(dz * hf, -20.0, 20.0);
-    let i_line = select((1.0 - exp(-x)) / x, 1.0, abs(x) < 1e-4);
+    let x_safe = select(x, 1.0, abs(x) < 1e-4);
+    let i_line = select((1.0 - exp(-x_safe)) / x_safe, 1.0, abs(x) < 1e-4);
     let tau = d_eff * d_cam * i_line;
     return max(clamp(exp(-min(max(tau, 0.0), 40.0)), 0.0, 1.0), 1.0 - clamp(max_opacity, 0.0, 1.0));
 }
@@ -1566,8 +1622,19 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             }
         }
         let has_borealis = globals.cam_fwd_ctrl.w > 0.5;
-        if (!has_borealis && globals.celestial_a.x > 1e-4) {
-            sky_rgb = min(sky_rgb + eval_glacial_aurora(ray_dir, globals.celestial_a.x, globals.celestial_a.y), vec3<f32>(4.0));
+        if (!has_borealis && globals.celestial_a.x > 1e-5) {
+            let aurora_pri = unpack_aurora_rgb10(dynamic_lights.count.y, vec3<f32>(0.18, 0.92, 0.72));
+            let aurora_sec = unpack_aurora_rgb10(dynamic_lights.count.z, vec3<f32>(0.46, 0.34, 0.96));
+            sky_rgb = min(
+                sky_rgb + eval_glacial_aurora(
+                    ray_dir,
+                    globals.celestial_a.x,
+                    globals.celestial_a.y,
+                    aurora_pri,
+                    aurora_sec,
+                ),
+                vec3<f32>(4.0),
+            );
         }
         if (!has_masks && globals.celestial_a.z > 1e-4) {
             sky_rgb = min(sky_rgb + eval_sky_starfield(ray_dir, globals.celestial_a.z, globals.celestial_a.w, clamp(cloud, 0.0, 1.0)), vec3<f32>(4.0));
@@ -1595,11 +1662,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
     // Exact BL2 `Master_ArauraBorealis` (`BorealisMesh` additive 3D sky ribbons; `basepass_fog_sky_spec.md` §5.2).
     if (is_borealis_aurora) {
-        let len_n = length(in.normal);
-        let unit_n = select(vec3<f32>(0.0, 0.0, 1.0), in.normal / len_n, len_n > 1e-6);
+        let unit_n = safe_normalize3(in.normal, vec3<f32>(0.0, 0.0, 1.0));
         let view_raw = globals.camera_pos.xyz - in.world_pos;
-        let view_len = length(view_raw);
-        let view_dir = select(vec3<f32>(0.0, 0.0, 1.0), view_raw / view_len, view_len > 1e-6);
+        let view_dir = safe_normalize3(view_raw, vec3<f32>(0.0, 0.0, 1.0));
         let v_ts = view_to_tangent_space(unit_n, view_dir, dp1, dp2, duv1, duv2);
         let v_z = abs(v_ts.z);
         let f_view = v_z * v_z;
@@ -1733,18 +1798,21 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let w_phase_b = dot(in.world_pos.xy * 0.026 + in.uv * 8.2, vec2<f32>(-0.82, 1.24)) - sky_t * 1.65;
             let w_rip_x = sin(w_phase_a) * 0.16 + cos(w_phase_b) * 0.11;
             let w_rip_y = cos(w_phase_a * 0.93) * 0.14 - sin(w_phase_b * 1.07) * 0.10;
-            let w_ts = normalize(vec3<f32>(
-                clamp(w_map_xy.x + w_rip_x, -0.75, 0.75),
-                clamp(w_map_xy.y + w_rip_y, -0.75, 0.75),
-                1.0,
-            ));
+            let w_ts = safe_normalize3(
+                vec3<f32>(
+                    clamp(w_map_xy.x + w_rip_x, -0.75, 0.75),
+                    clamp(w_map_xy.y + w_rip_y, -0.75, 0.75),
+                    1.0,
+                ),
+                vec3<f32>(0.0, 0.0, 1.0),
+            );
             n_tangent_z = clamp(w_ts.z, 0.0, 1.0);
             let w_nrm_packed = w_ts * 0.5 + 0.5;
             shaded_n = perturb_normal(unit, dp1, dp2, duv1, duv2, w_nrm_packed, 1.0);
         } else if (material.flags.z > 0.0 && !is_frozen_lake) {
             let map_xy = (normal_texel.xy * 2.0 - 1.0) * material.flags.z;
             let map_z = max(normal_texel.z * 2.0 - 1.0, 0.001);
-            let n_ts = normalize(vec3<f32>(map_xy, map_z));
+            let n_ts = safe_normalize3(vec3<f32>(map_xy, map_z), vec3<f32>(0.0, 0.0, 1.0));
             n_tangent_z = clamp(n_ts.z, 0.0, 1.0);
             shaded_n = perturb_normal(unit, dp1, dp2, duv1, duv2, normal_texel, material.flags.z);
         }
@@ -1863,7 +1931,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 let nrm_strength = material.flags.z * mix(0.35, 1.45, ice_mask);
                 let xy_comb = clamp((xy_main * 0.85 + xy_det * 0.55) * nrm_strength, vec2<f32>(-1.5), vec2<f32>(1.5));
                 let z_comb = max(min(nrm_main.z, nrm_det.z) * 2.0 - 1.0, 0.18);
-                let n_ts = normalize(vec3<f32>(xy_comb, z_comb));
+                let n_ts = safe_normalize3(vec3<f32>(xy_comb, z_comb), vec3<f32>(0.0, 0.0, 1.0));
                 n_tangent_z = clamp(n_ts.z, 0.0, 1.0);
                 let nrm_packed = n_ts * 0.5 + 0.5;
                 // Scale `dw*_main` by 360.0 to avoid `max_sq <= 1e-8` underflow at close range while
