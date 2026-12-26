@@ -22,7 +22,13 @@ pub use self::glacial::{CookedAiMoveNode, CookedTriggerShape, Chapter1Rendezvous
 use self::glacial::{read_move_node_props, anchor_prop_rotator_yaw_rad, anchor_prop_object_refs, is_default_subobject_path, read_placed_actor_props, anchor_prop_vec3, anchor_prop_object, collect_object_ref_paths, visit_scene_level_packages, matinee_camera_sentinel_obj_ref, init_chapter1_glacial, door_blocks_claptrap, find_blocking_door_for_step, is_one_shot_ep1_opening_vo, stamp_claptrap_blind_idle};
 #[cfg(test)]
 use self::glacial::door_matches_mesh_hint;
-pub use self::southern_shelf::{CookedChapter2Anchors, discover_cooked_chapter2_anchors_in_packages, discover_cooked_chapter2_anchors};
+pub use self::southern_shelf::{
+    CookedChapter2Anchors, FLYNT_DECK_GRATE_FIRE_DPS, FLYNT_DECK_GRATE_FLOOR_BAND_Z_UU,
+    FLYNT_DECK_GRATE_HALF_EXTENTS_XY_UU, FLYNT_DECK_GRATE_TICK_INTERVAL_SEC,
+    FlyntDeckGrateHazardEval, FlyntDeckGrateHazardState, FlyntDeckGratePhase,
+    discover_cooked_chapter2_anchors, discover_cooked_chapter2_anchors_in_packages,
+    evaluate_flynt_deck_grate_hazard,
+};
 use self::southern_shelf::init_chapter2_southern_shelf;
 pub use self::three_horns::{CookedChapter3Anchors, discover_cooked_chapter3_anchors};
 use self::three_horns::init_chapter3_three_horns;

@@ -297,7 +297,7 @@ pub(super) fn parse_early_campaign_prop_target_id(name: &str) -> Option<&str> {
 const DOT_FX_NON_WORLD_TARGET_BIT: u64 = 1u64 << 63;
 
 /// Hard cap on per-frame queued elemental bursts (`UNVERIFIED` host guardrail).
-const MAX_PENDING_ELEMENTAL_BURSTS: usize = 32;
+pub(super) const MAX_PENDING_ELEMENTAL_BURSTS: usize = 32;
 
 /// Hard cap on per-frame queued spatial world SFX events (`UNVERIFIED` host guardrail).
 const MAX_PENDING_WORLD_SFX_EVENTS: usize = 64;
@@ -874,16 +874,22 @@ impl PlayWorld {
             return;
         };
         let surface = self.target_registry.target_surface(target);
-        self.push_audio_cue(Self::target_surface_impact_cue(surface));
-        if surface == TargetSurface::Shield {
-            self.pending_wave5_vfx
-                .shield_hits
-                .push((hit_pt_f32, hit_norm_f32, hit.element));
-        }
-        if hit.is_crit {
-            self.pending_wave5_vfx
-                .crit_sparks
-                .push((hit_pt_f32, hit_norm_f32, hit.element));
+        let target_info = self.target_registry.alive_target_info(target);
+        let is_world_enemy_target = target_info.as_ref().is_some_and(|(name, _, _)| {
+            parse_world_enemy_target_id(name).is_some() && self.world_encounters.is_some()
+        });
+        if !is_world_enemy_target {
+            self.push_audio_cue(Self::target_surface_impact_cue(surface));
+            if surface == TargetSurface::Shield {
+                self.pending_wave5_vfx
+                    .shield_hits
+                    .push((hit_pt_f32, hit_norm_f32, hit.element));
+            }
+            if hit.is_crit {
+                self.pending_wave5_vfx
+                    .crit_sparks
+                    .push((hit_pt_f32, hit_norm_f32, hit.element));
+            }
         }
         let slag_mult = self.status_tracker.slag_damage_multiplier(target, hit.element);
         let surf_mult = element_surface_multiplier(hit.element, surface);
@@ -897,7 +903,6 @@ impl PlayWorld {
             }
             spec
         });
-        let target_info = self.target_registry.alive_target_info(target);
         // Cataclysm `Reaper`: +8%/rank gun damage strictly against targets above 50% health (`UNVERIFIED`).
         let reaper_mult = if self.front_end_menu.selected_class == VaultHunterClass::Siren {
             target_info.as_ref().map_or(1.0, |(_, cur_hp, max_hp)| {
@@ -927,7 +932,8 @@ impl PlayWorld {
                 (spec.dps as f32, dur)
             });
             let raw_scaled = (hit.damage * crit_mult * reaper_mult) as f32;
-            if let Some(outcome) = self.damage_world_enemy(
+            let shooter_origin = self.mover.eye();
+            if let Some(outcome) = self.damage_world_enemy_from_origin(
                 entity_id,
                 raw_scaled,
                 world_elem,
@@ -935,7 +941,22 @@ impl PlayWorld {
                 status_dps,
                 status_dur,
                 Some(hit.point),
+                shooter_origin,
+                false,
             ) {
+                if outcome.total_damage > 0.0 {
+                    self.push_audio_cue(Self::target_surface_impact_cue(surface));
+                    if surface == TargetSurface::Shield {
+                        self.pending_wave5_vfx
+                            .shield_hits
+                            .push((hit_pt_f32, hit_norm_f32, hit.element));
+                    }
+                    if hit.is_crit {
+                        self.pending_wave5_vfx
+                            .crit_sparks
+                            .push((hit_pt_f32, hit_norm_f32, hit.element));
+                    }
+                }
                 if outcome.killed {
                     self.status_tracker.clear_target(target);
                 }
@@ -949,26 +970,28 @@ impl PlayWorld {
                     is_crit: hit.is_crit,
                     killed: outcome.killed,
                 });
-                // Cataclysm `Immolate`: bonus Fire damage on shots fired while Maya is in FFYL (`UNVERIFIED`).
-                if !outcome.killed {
-                    self.maybe_apply_maya_immolate_world_enemy(
+                if outcome.total_damage > 0.0 {
+                    // Cataclysm `Immolate`: bonus Fire damage on shots fired while Maya is in FFYL (`UNVERIFIED`).
+                    if !outcome.killed {
+                        self.maybe_apply_maya_immolate_world_enemy(
+                            step,
+                            entity_id,
+                            target,
+                            &name,
+                            raw_scaled,
+                            hit.point,
+                        );
+                    }
+                    // Cataclysm `Chain Reaction`: 1-hop ricochet while Phaselock is active (`UNVERIFIED`).
+                    self.maybe_trigger_maya_chain_reaction(
                         step,
                         entity_id,
-                        target,
-                        &name,
-                        raw_scaled,
                         hit.point,
+                        raw_scaled,
+                        hit.element,
+                        frame_impacts,
                     );
                 }
-                // Cataclysm `Chain Reaction`: 1-hop ricochet while Phaselock is active (`UNVERIFIED`).
-                self.maybe_trigger_maya_chain_reaction(
-                    step,
-                    entity_id,
-                    hit.point,
-                    raw_scaled,
-                    hit.element,
-                    frame_impacts,
-                );
             }
             return;
         }
@@ -1245,7 +1268,8 @@ impl PlayWorld {
                 };
                 (spec.dps as f32, dur)
             });
-            if let Some(outcome) = self.damage_world_enemy(
+            let shooter_origin = self.mover.eye();
+            if let Some(outcome) = self.damage_world_enemy_from_origin(
                 entity_id,
                 hit.damage as f32,
                 world_elem,
@@ -1253,6 +1277,8 @@ impl PlayWorld {
                 status_dps,
                 status_dur,
                 None,
+                shooter_origin,
+                true,
             ) {
                 if outcome.killed {
                     self.status_tracker.clear_target(hit.target);
@@ -1623,6 +1649,7 @@ impl PlayWorld {
                 0.0,
                 None,
                 true,
+                None,
             ) {
                 if outcome.total_damage > 0.0 {
                     // `damage_world_enemy_inner` already emits the floating DoT damage popup &
@@ -2013,11 +2040,28 @@ impl PlayWorld {
                 1.0
             };
             damage_val *= gear_gun_mult * skill_gun_mult;
-            let (amp_dmg, amp_drain) = eval_amp_shot(
-                self.host_shield,
-                self.host_max_shield,
-                &self.equipped_gear_stats.shield,
-            );
+            let (amp_dmg, amp_drain) = if let Ok(stats) = self.gun.stats() {
+                crate::loadout::eval_amp_shot_for_weapon(
+                    self.host_shield,
+                    self.host_max_shield,
+                    &self.equipped_gear_stats.shield,
+                    stats,
+                )
+            } else if pellet_count <= 1 {
+                eval_amp_shot(
+                    self.host_shield,
+                    self.host_max_shield,
+                    &self.equipped_gear_stats.shield,
+                )
+            } else {
+                let pellets = u32::try_from(pellet_count).unwrap_or(u32::MAX);
+                crate::loadout::eval_amp_shot_for_pellets(
+                    self.host_shield,
+                    self.host_max_shield,
+                    &self.equipped_gear_stats.shield,
+                    pellets,
+                )
+            };
             if amp_dmg > 0.0 {
                 damage_val += f64::from(amp_dmg);
                 if amp_drain > 0.0 {
@@ -2544,6 +2588,38 @@ impl PlayWorld {
             status_duration,
             hit_pos,
             false,
+            None,
+        )
+    }
+
+    /// Routes directional player/turret gunfire or splash damage into a live
+    /// [`crate::ai::WorldEncounterDirector`] enemy via
+    /// [`crate::ai::WorldEncounterDirector::apply_damage_from_origin`], enforcing Bad Maw's frontal
+    /// riot-shield deflection cone for non-splash shots while flanking, rear, splash/explosive,
+    /// Phaselocked, and staggered hits deal full damage (`UNVERIFIED` host stand-in).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn damage_world_enemy_from_origin(
+        &mut self,
+        entity_id: u64,
+        raw_damage: f32,
+        element: Option<crate::ai::ElementalDotKind>,
+        is_crit: bool,
+        status_dps: f32,
+        status_duration: f32,
+        hit_pos: Option<[f64; 3]>,
+        shooter_origin: [f64; 3],
+        is_splash: bool,
+    ) -> Option<crate::ai::WorldEnemyDamageOutcome> {
+        self.damage_world_enemy_inner(
+            entity_id,
+            raw_damage,
+            element,
+            is_crit,
+            status_dps,
+            status_duration,
+            hit_pos,
+            false,
+            Some((shooter_origin, is_splash)),
         )
     }
 
@@ -2558,6 +2634,7 @@ impl PlayWorld {
         status_duration: f32,
         hit_pos: Option<[f64; 3]>,
         pre_multiplied_dot: bool,
+        incoming_origin: Option<([f64; 3], bool)>,
     ) -> Option<crate::ai::WorldEnemyDamageOutcome> {
         if !raw_damage.is_finite() || raw_damage <= 0.0 {
             return None;
@@ -2567,7 +2644,9 @@ impl PlayWorld {
             .early_campaign
             .as_ref()
             .is_some_and(|ec| ec.is_boss_fire_immune(crate::early_campaign::BOSS_ID_CAPTAIN_FLYNT));
-        let (archetype, is_boss, enemy_loc, boss_sync, outcome, pending_sfx) = {
+        let host_phaselocked =
+            self.is_locked_phaselock_target(&world_enemy_target_name(entity_id));
+        let (archetype, is_boss, enemy_loc, boss_sync, outcome, pending_sfx, was_shield_blocked) = {
             let director = self.world_encounters.as_mut()?;
             let (
                 archetype,
@@ -2668,10 +2747,40 @@ impl PlayWorld {
             } else {
                 scaled_damage
             };
-            let outcome = director.apply_damage(entity_id, director_damage, element)?;
+            let (outcome, was_shield_blocked) =
+                if let Some((shooter_origin, is_splash)) = incoming_origin
+                    && !pre_multiplied_dot
+                {
+                    let blocks_before = director.pending_shield_blocks().len();
+                    let impact = if is_splash {
+                        crate::ai::EnemyHitImpactKind::ExplosiveHeavy
+                    } else if is_crit {
+                        crate::ai::EnemyHitImpactKind::CriticalHit
+                    } else {
+                        crate::ai::EnemyHitImpactKind::BodyHit
+                    };
+                    let out = director.apply_damage_from_origin(
+                        entity_id,
+                        director_damage,
+                        element,
+                        impact,
+                        shooter_origin,
+                        is_splash || host_phaselocked,
+                    )?;
+                    let blocked = director.pending_shield_blocks().len() > blocks_before
+                        || (!is_splash
+                            && !host_phaselocked
+                            && out.total_damage <= 0.0
+                            && out.shield_damage <= 0.0
+                            && out.health_damage <= 0.0
+                            && !out.killed);
+                    (out, blocked)
+                } else {
+                    (director.apply_damage(entity_id, director_damage, element)?, false)
+                };
             if outcome.killed {
                 let _ = director.trigger_death_collapse(entity_id);
-            } else if !pre_multiplied_dot {
+            } else if !pre_multiplied_dot && !was_shield_blocked {
                 // Trigger hit-flinch / stagger and knockback impulse away from the player on crits or heavy hits.
                 let max_hp = director.enemy(entity_id).map_or(100.0, |e| e.max_hp.max(1.0));
                 if is_crit || outcome.total_damage >= max_hp * 0.12 {
@@ -2686,6 +2795,7 @@ impl PlayWorld {
             }
             let pending_sfx = director.drain_pending_sfx_events();
             if !outcome.killed
+                && !was_shield_blocked
                 && let Some(dot_kind) = element
                 && status_duration.is_finite()
                 && status_duration > 0.0
@@ -2705,10 +2815,24 @@ impl PlayWorld {
                 .enemy(entity_id)
                 .filter(|e| e.is_alive())
                 .map(|e| (boss_id, member_id, e.hp, e.max_hp));
-            (archetype, is_boss, enemy_loc, boss_sync, outcome, pending_sfx)
+            (
+                archetype,
+                is_boss,
+                enemy_loc,
+                boss_sync,
+                outcome,
+                pending_sfx,
+                was_shield_blocked,
+            )
         };
         if !pending_sfx.is_empty() {
             self.pending_world_sfx_events.extend(pending_sfx);
+        }
+        if was_shield_blocked {
+            // Deflected by Bad Maw's frontal riot shield: emit metallic ricochet cue feedback
+            // without HP damage, hitmarker, or elemental DoT (`UNVERIFIED` host stand-in).
+            self.push_audio_cue(PlayAudioCue::BulletImpactMetal);
+            return Some(outcome);
         }
         if let Some((ref bid, ref mid, cur_hp, cur_max_hp)) = boss_sync
             && let Some(ec) = self.early_campaign.as_mut()
@@ -4896,7 +5020,17 @@ impl PlayWorld {
             })
             .unwrap_or_default();
         for id in world_ids {
-            let _ = self.damage_world_enemy(id, damage, element, false, 0.0, 0.0, None);
+            let _ = self.damage_world_enemy_from_origin(
+                id,
+                damage,
+                element,
+                false,
+                0.0,
+                0.0,
+                None,
+                center,
+                true,
+            );
         }
         let range_ids: Vec<String> = self
             .sanctuary_range
@@ -5051,7 +5185,17 @@ impl PlayWorld {
                     None,
                 );
             } else if let Some(wid) = hit_world_id {
-                let _ = self.damage_world_enemy(wid, shot.damage, None, false, 0.0, 0.0, Some(impact));
+                let _ = self.damage_world_enemy_from_origin(
+                    wid,
+                    shot.damage,
+                    None,
+                    false,
+                    0.0,
+                    0.0,
+                    Some(impact),
+                    orig,
+                    false,
+                );
             } else if let Some(rid) = hit_range_id {
                 if let Some(dmg_ev) = self.sanctuary_range.apply_elemental_damage(
                     &rid,
