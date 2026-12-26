@@ -2587,3 +2587,1365 @@ impl SanctuaryHubDirector {
     }
 }
 
+
+
+// ------------------------------------------------------------------------------------------------ Part 8: Sanctuary Living-World Stations, NPC Chatter & Michael Mamaril (Wave 14 #2)
+//
+// AI-assisted (Antigravity / Gemini Helium). Clean-room, self-contained state machines ready for
+// live-wire integration in Wave 14C. Aligned with cooked `Sanctuary_Dynamic.upk` object names
+// (`MO_Ep5_MoxxiTipJar`, `Pop_SlotMachine`, `EpicChest_Golden`, `Pop_JohnMamaril`; object names
+// only, `AGENTS.md` rule 1). All host-tuned odds, cooldowns, timers, item tags, and neutral
+// own-words labels below are **UNVERIFIED** in the running game (`AGENTS.md` rules 1 & 7); zero
+// verbatim Gearbox dialogue or hardcoded real Sanctuary world coordinates are included.
+
+/// Cooked `Sanctuary_Dynamic.upk` population / interactive object name for Moxxi's tip jar.
+pub const COOKED_MOXXI_TIP_JAR_NAME: &str = "MO_Ep5_MoxxiTipJar";
+
+/// Cooked `Sanctuary_Dynamic.upk` population name for Sanctuary's slot machines.
+pub const COOKED_SLOT_MACHINE_POP_NAME: &str = "Pop_SlotMachine";
+
+/// Cooked `Sanctuary_Dynamic.upk` object name for Sanctuary's Golden Chest.
+pub const COOKED_GOLDEN_CHEST_NAME: &str = "EpicChest_Golden";
+
+/// Cooked `Sanctuary_Dynamic.upk` population name for Michael Mamaril's rare Sanctuary spawn.
+pub const COOKED_MICHAEL_MAMARIL_POP_NAME: &str = "Pop_JohnMamaril";
+
+/// Gratitude event cooldown for Moxxi's tip jar in seconds (`UNVERIFIED` host stand-in).
+pub const MOXXI_TIP_GRATITUDE_COOLDOWN_SEC: f32 = 4.5;
+
+/// Cumulative tip increment between repeatable Good Touch awards after Bad Touch is granted
+/// (`UNVERIFIED` host stand-in).
+pub const MOXXI_REPEAT_MILESTONE_STEP: u32 = 2_000;
+
+/// Stable host item tag for Moxxi's one-time corrosive SMG reward (`UNVERIFIED` own-words spec).
+pub const MOXXI_BAD_TOUCH_ITEM_TAG: &str = "SanctuaryHub.Moxxi_BadTouch_CorrosiveSMG";
+
+/// Stable host item tag for Moxxi's repeatable incendiary SMG reward (`UNVERIFIED` own-words spec).
+pub const MOXXI_GOOD_TOUCH_ITEM_TAG: &str = "SanctuaryHub.Moxxi_GoodTouch_IncendiarySMG";
+
+/// Tip denomination supported by Moxxi's Sanctuary tip jar (`MO_Ep5_MoxxiTipJar`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MoxxiTipAmount {
+    /// Primary tip action (`MOXXI_TIP_PRIMARY_AMOUNT`, `$100`).
+    Small,
+    /// Secondary tip action (`MOXXI_TIP_SECONDARY_AMOUNT`, `$1,000`).
+    Large,
+}
+
+impl MoxxiTipAmount {
+    /// Cash cost deducted from the player wallet for this tip action.
+    pub const fn cost(self) -> u32 {
+        match self {
+            Self::Small => MOXXI_TIP_PRIMARY_AMOUNT,
+            Self::Large => MOXXI_TIP_SECONDARY_AMOUNT,
+        }
+    }
+}
+
+/// Cooldown-gated Moxxi gratitude event kind emitted by [`MoxxiTipJarState::tip`] (`UNVERIFIED`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MoxxiGratitudeKind {
+    SmallAck,
+    LargeAck,
+    MilestoneHint,
+    WeaponPresentedBadTouch,
+    WeaponPresentedGoodTouch,
+    InsufficientFunds,
+}
+
+impl MoxxiGratitudeKind {
+    /// Neutral own-words toast label (`UNVERIFIED`; zero verbatim game dialogue).
+    pub const fn neutral_line(self) -> &'static str {
+        match self {
+            Self::SmallAck => "Moxxi: Thanks for the tip.",
+            Self::LargeAck => "Moxxi: Generous tip — much appreciated.",
+            Self::MilestoneHint => "Moxxi: Keep it coming, there is a special reward close by.",
+            Self::WeaponPresentedBadTouch => "Moxxi: Reward earned — corrosive SMG presented.",
+            Self::WeaponPresentedGoodTouch => "Moxxi: Reward earned — incendiary SMG presented.",
+            Self::InsufficientFunds => "Moxxi: Come back when you have enough cash to tip.",
+        }
+    }
+}
+
+/// Own-words descriptor for a Moxxi tip-jar SMG milestone reward (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoxxiTipRewardSpec {
+    pub item_tag: String,
+    pub display_label: String,
+    pub element_name: &'static str,
+    pub weapon_type: &'static str,
+    pub level: u32,
+    pub rarity_tier: u8,
+    pub is_bad_touch: bool,
+    pub life_steal_note: &'static str,
+}
+
+/// Outcome returned by [`MoxxiTipJarState::tip`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoxxiTipActionResult {
+    pub accepted: bool,
+    pub amount_paid: u32,
+    pub cumulative_tipped: u32,
+    pub gratitude: Option<MoxxiGratitudeKind>,
+    pub toast: String,
+    pub reward: Option<MoxxiTipRewardSpec>,
+}
+
+/// Snapshot hook for persisting/restoring [`MoxxiTipJarState`] across saves (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MoxxiTipJarSnapshot {
+    pub cumulative_tipped: u32,
+    pub bad_touch_awarded: bool,
+    pub good_touch_count: u32,
+    pub next_reward_threshold: u32,
+}
+
+/// Dedicated living-world state machine for Moxxi's Sanctuary tip jar (`MO_Ep5_MoxxiTipJar`;
+/// host-tuned cooldowns and repeat cadence are `UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MoxxiTipJarState {
+    cumulative_tipped: u32,
+    bad_touch_awarded: bool,
+    good_touch_count: u32,
+    next_reward_threshold: u32,
+    gratitude_cooldown_sec: f32,
+}
+
+impl Default for MoxxiTipJarState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MoxxiTipJarState {
+    /// Creates a fresh tip jar starting at `$0` with Bad Touch queued at
+    /// [`MOXXI_TIP_MILESTONE_PRIMARY`] (`$10,000`).
+    pub const fn new() -> Self {
+        Self {
+            cumulative_tipped: 0,
+            bad_touch_awarded: false,
+            good_touch_count: 0,
+            next_reward_threshold: MOXXI_TIP_MILESTONE_PRIMARY,
+            gratitude_cooldown_sec: 0.0,
+        }
+    }
+
+    /// Restores tip-jar progression from a save snapshot.
+    pub fn from_snapshot(snap: MoxxiTipJarSnapshot) -> Self {
+        let min_threshold = if !snap.bad_touch_awarded {
+            MOXXI_TIP_MILESTONE_PRIMARY
+        } else {
+            snap.cumulative_tipped
+                .saturating_add(MOXXI_REPEAT_MILESTONE_STEP)
+        };
+        let threshold = if snap.next_reward_threshold > snap.cumulative_tipped {
+            snap.next_reward_threshold
+        } else {
+            min_threshold
+        };
+        Self {
+            cumulative_tipped: snap.cumulative_tipped,
+            bad_touch_awarded: snap.bad_touch_awarded,
+            good_touch_count: snap.good_touch_count,
+            next_reward_threshold: threshold,
+            gratitude_cooldown_sec: 0.0,
+        }
+    }
+
+    /// Exports a plain snapshot suitable for save serialization.
+    pub const fn to_snapshot(&self) -> MoxxiTipJarSnapshot {
+        MoxxiTipJarSnapshot {
+            cumulative_tipped: self.cumulative_tipped,
+            bad_touch_awarded: self.bad_touch_awarded,
+            good_touch_count: self.good_touch_count,
+            next_reward_threshold: self.next_reward_threshold,
+        }
+    }
+
+    /// Cumulative cash tipped into the jar.
+    pub const fn cumulative_tipped(&self) -> u32 {
+        self.cumulative_tipped
+    }
+
+    /// True once the one-per-playthrough corrosive SMG (Bad Touch) has been granted.
+    pub const fn bad_touch_awarded(&self) -> bool {
+        self.bad_touch_awarded
+    }
+
+    /// Number of repeatable incendiary SMGs (Good Touch) granted so far.
+    pub const fn good_touch_count(&self) -> u32 {
+        self.good_touch_count
+    }
+
+    /// Cumulative tip total required to earn the next SMG reward.
+    pub const fn next_reward_threshold(&self) -> u32 {
+        self.next_reward_threshold
+    }
+
+    /// Remaining cooldown before the next non-milestone gratitude event may fire.
+    pub const fn gratitude_cooldown_remaining_sec(&self) -> f32 {
+        self.gratitude_cooldown_sec
+    }
+
+    /// Advances the gratitude cooldown timer by `dt_sec` (ignores non-finite or negative inputs).
+    pub fn step(&mut self, dt_sec: f32) {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return;
+        }
+        self.gratitude_cooldown_sec = (self.gratitude_cooldown_sec - dt_sec).max(0.0);
+    }
+
+    /// Performs a `$100` or `$1,000` tip action against `player_cash`, awarding Bad Touch once
+    /// and repeatable Good Touch SMGs thereafter at `player_level` (clamped `1..=80`).
+    pub fn tip(
+        &mut self,
+        amount: MoxxiTipAmount,
+        player_cash: &mut u32,
+        player_level: u32,
+    ) -> MoxxiTipActionResult {
+        let cost = amount.cost();
+        if *player_cash < cost {
+            let gratitude = if self.gratitude_cooldown_sec <= 0.0 {
+                self.gratitude_cooldown_sec = MOXXI_TIP_GRATITUDE_COOLDOWN_SEC;
+                Some(MoxxiGratitudeKind::InsufficientFunds)
+            } else {
+                None
+            };
+            return MoxxiTipActionResult {
+                accepted: false,
+                amount_paid: 0,
+                cumulative_tipped: self.cumulative_tipped,
+                gratitude,
+                toast: format!("Not enough cash to tip ${cost}."),
+                reward: None,
+            };
+        }
+
+        *player_cash -= cost;
+        self.cumulative_tipped = self.cumulative_tipped.saturating_add(cost);
+        let level = player_level.clamp(1, 80);
+
+        if self.cumulative_tipped >= self.next_reward_threshold {
+            let (is_bad_touch, reward, gratitude) = if !self.bad_touch_awarded {
+                self.bad_touch_awarded = true;
+                let next = self
+                    .cumulative_tipped
+                    .saturating_add(MOXXI_REPEAT_MILESTONE_STEP)
+                    .max(MOXXI_TIP_MILESTONE_SECONDARY);
+                self.next_reward_threshold = next;
+                let spec = MoxxiTipRewardSpec {
+                    item_tag: MOXXI_BAD_TOUCH_ITEM_TAG.to_string(),
+                    display_label: "Moxxi Corrosive SMG (Bad Touch stand-in)".to_string(),
+                    element_name: "Corrosive",
+                    weapon_type: "SMG",
+                    level,
+                    rarity_tier: 3,
+                    is_bad_touch: true,
+                    life_steal_note: "Heals a small fraction of weapon damage dealt (UNVERIFIED).",
+                };
+                (true, spec, MoxxiGratitudeKind::WeaponPresentedBadTouch)
+            } else {
+                self.good_touch_count = self.good_touch_count.saturating_add(1);
+                self.next_reward_threshold = self
+                    .cumulative_tipped
+                    .saturating_add(MOXXI_REPEAT_MILESTONE_STEP);
+                let spec = MoxxiTipRewardSpec {
+                    item_tag: MOXXI_GOOD_TOUCH_ITEM_TAG.to_string(),
+                    display_label: "Moxxi Incendiary SMG (Good Touch stand-in)".to_string(),
+                    element_name: "Incendiary",
+                    weapon_type: "SMG",
+                    level,
+                    rarity_tier: 3,
+                    is_bad_touch: false,
+                    life_steal_note: "Heals a small fraction of weapon damage dealt (UNVERIFIED).",
+                };
+                (false, spec, MoxxiGratitudeKind::WeaponPresentedGoodTouch)
+            };
+            self.gratitude_cooldown_sec = MOXXI_TIP_GRATITUDE_COOLDOWN_SEC;
+            let toast = if is_bad_touch {
+                format!(
+                    "Tipped ${cost} (Total ${}) — Moxxi granted her corrosive SMG!",
+                    self.cumulative_tipped
+                )
+            } else {
+                format!(
+                    "Tipped ${cost} (Total ${}) — Moxxi granted her incendiary SMG!",
+                    self.cumulative_tipped
+                )
+            };
+            return MoxxiTipActionResult {
+                accepted: true,
+                amount_paid: cost,
+                cumulative_tipped: self.cumulative_tipped,
+                gratitude: Some(gratitude),
+                toast,
+                reward: Some(reward),
+            };
+        }
+
+        let gratitude = if self.gratitude_cooldown_sec <= 0.0 {
+            self.gratitude_cooldown_sec = MOXXI_TIP_GRATITUDE_COOLDOWN_SEC;
+            let remaining = self
+                .next_reward_threshold
+                .saturating_sub(self.cumulative_tipped);
+            let kind = if remaining <= MOXXI_TIP_SECONDARY_AMOUNT {
+                MoxxiGratitudeKind::MilestoneHint
+            } else if matches!(amount, MoxxiTipAmount::Large) {
+                MoxxiGratitudeKind::LargeAck
+            } else {
+                MoxxiGratitudeKind::SmallAck
+            };
+            Some(kind)
+        } else {
+            None
+        };
+
+        let toast = format!(
+            "Tipped ${cost} to Moxxi (Total ${}, next reward at ${}).",
+            self.cumulative_tipped, self.next_reward_threshold
+        );
+        MoxxiTipActionResult {
+            accepted: true,
+            amount_paid: cost,
+            cumulative_tipped: self.cumulative_tipped,
+            gratitude,
+            toast,
+            reward: None,
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ Slot Machine State Machine (Pop_SlotMachine)
+
+/// Slot machine reel spin animation duration in seconds (`UNVERIFIED` host stand-in).
+pub const SLOT_MACHINE_SPIN_DURATION_SEC: f32 = 1.6;
+
+/// Slot machine payout showcase duration in seconds (`UNVERIFIED` host stand-in).
+pub const SLOT_MACHINE_PAYOUT_DURATION_SEC: f32 = 1.2;
+
+/// Slot machine post-payout anti-spam cooldown in seconds (`UNVERIFIED` host stand-in).
+pub const SLOT_MACHINE_COOLDOWN_SEC: f32 = 0.5;
+
+/// Triple Psycho live grenade fuse delay in seconds (`UNVERIFIED` host stand-in).
+pub const SLOT_PSYCHO_GRENADE_FUSE_SEC: f32 = 2.5;
+
+/// Visible reel icon symbols on Moxxi's 3-reel slot machines (`Pop_SlotMachine`; `UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SlotReelSymbol {
+    Cherry,
+    Bell,
+    Bar,
+    SingleCoin,
+    Seven,
+    Eridium,
+    BorderlandsVault,
+    Psycho,
+}
+
+/// Bounded payout descriptor rolled by [`SlotMachineState::pull`] (`UNVERIFIED` host odds/amounts).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SlotPayoutKind {
+    Miss,
+    CashSmall { amount: u32 },
+    CashMedium { amount: u32 },
+    CashJackpot { amount: u32 },
+    EridiumSingle { bars: u32 },
+    EridiumDouble { bars: u32 },
+    EridiumTriple { bars: u32 },
+    GearWhite { level: u32, rarity_tier: u8 },
+    GearGreen { level: u32, rarity_tier: u8 },
+    GearBlue { level: u32, rarity_tier: u8 },
+    GearPurple { level: u32, rarity_tier: u8 },
+    GearLegendary { level: u32, rarity_tier: u8 },
+    LiveGrenadeHazard { fuse_sec: f32, damage_hint: u32 },
+}
+
+/// Deterministic 3-reel spin outcome produced by [`SlotMachineState`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlotMachineSpinResult {
+    pub reels: [SlotReelSymbol; 3],
+    pub payout: SlotPayoutKind,
+    pub cost_paid: u32,
+    pub level: u32,
+    pub toast: String,
+}
+
+/// Lifecycle phase of [`SlotMachineState`] enforcing anti-spam spin locking.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SlotMachinePhase {
+    Idle,
+    Spinning {
+        remaining_sec: f32,
+    },
+    Payout {
+        remaining_sec: f32,
+        outcome: SlotMachineSpinResult,
+    },
+    Cooldown {
+        remaining_sec: f32,
+    },
+}
+
+/// Error returned when a pull attempt is rejected by [`SlotMachineState::pull`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotMachinePullError {
+    /// Machine is currently spinning, displaying a payout, or cooling down.
+    Busy,
+    /// Player wallet cannot cover the level-scaled spin cost.
+    InsufficientFunds { required: u32, available: u32 },
+}
+
+/// Event descriptor emitted by [`SlotMachineState::step`] for Wave 14C live-glue (`Send + Sync`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum SlotMachineEvent {
+    PayoutTriggered(SlotMachineSpinResult),
+    ReturnedToIdle,
+}
+
+/// Deterministic/seeded 3-reel state machine for Moxxi's Sanctuary slot machines (`Pop_SlotMachine`;
+/// `UNVERIFIED` host odds, timers, and grenade hazard scaling).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlotMachineState {
+    phase: SlotMachinePhase,
+    pending_outcome: Option<SlotMachineSpinResult>,
+    last_result: Option<SlotMachineSpinResult>,
+    rng_state: u64,
+    spin_count: u32,
+}
+
+impl Default for SlotMachineState {
+    fn default() -> Self {
+        Self::new(0x5A1C_70A1_5107_2026)
+    }
+}
+
+impl SlotMachineState {
+    /// Creates a new idle slot machine with the supplied deterministic PRNG seed.
+    pub const fn new(seed: u64) -> Self {
+        let safe_seed = if seed == 0 {
+            0x5A1C_70A1_5107_2026
+        } else {
+            seed
+        };
+        Self {
+            phase: SlotMachinePhase::Idle,
+            pending_outcome: None,
+            last_result: None,
+            rng_state: safe_seed,
+            spin_count: 0,
+        }
+    }
+
+    /// Current lifecycle phase.
+    pub const fn phase(&self) -> &SlotMachinePhase {
+        &self.phase
+    }
+
+    /// True while the machine is locked against new pulls (`Spinning`, `Payout`, or `Cooldown`).
+    pub const fn is_locked(&self) -> bool {
+        !matches!(self.phase, SlotMachinePhase::Idle)
+    }
+
+    /// Total accepted pulls completed on this machine.
+    pub const fn spin_count(&self) -> u32 {
+        self.spin_count
+    }
+
+    /// Most recent completed or in-flight spin result, if any.
+    pub const fn last_result(&self) -> Option<&SlotMachineSpinResult> {
+        self.last_result.as_ref()
+    }
+
+    /// Level-scaled spin cost anchored at cooked [`SLOT_MACHINE_BASE_COST`] (`$463` at level 8).
+    pub fn cost_for_level(level: u32) -> u32 {
+        SanctuaryHubDirector::slot_machine_cost_for_level(level)
+    }
+
+    /// Attempts to pull the lever: validates idle lock and player cash, deducts the level-scaled
+    /// cost, computes the seeded 3-reel outcome, and enters [`SlotMachinePhase::Spinning`].
+    pub fn pull(
+        &mut self,
+        player_cash: &mut u32,
+        level: u32,
+    ) -> Result<SlotMachineSpinResult, SlotMachinePullError> {
+        if self.is_locked() {
+            return Err(SlotMachinePullError::Busy);
+        }
+        let clamped_level = level.clamp(1, 80);
+        let cost = Self::cost_for_level(clamped_level);
+        if *player_cash < cost {
+            return Err(SlotMachinePullError::InsufficientFunds {
+                required: cost,
+                available: *player_cash,
+            });
+        }
+        *player_cash -= cost;
+        self.spin_count = self.spin_count.saturating_add(1);
+
+        let roll = next_unit_f32(&mut self.rng_state);
+        let (reels, payout, toast) = Self::evaluate_roll(roll, cost, clamped_level);
+        let result = SlotMachineSpinResult {
+            reels,
+            payout,
+            cost_paid: cost,
+            level: clamped_level,
+            toast,
+        };
+        self.pending_outcome = Some(result.clone());
+        self.last_result = Some(result.clone());
+        self.phase = SlotMachinePhase::Spinning {
+            remaining_sec: SLOT_MACHINE_SPIN_DURATION_SEC,
+        };
+        Ok(result)
+    }
+
+    /// Maps a unit sample in `[0.0, 1.0)` to a bounded 3-reel payout (`UNVERIFIED` host table).
+    fn evaluate_roll(
+        roll: f32,
+        cost: u32,
+        level: u32,
+    ) -> ([SlotReelSymbol; 3], SlotPayoutKind, String) {
+        if roll < 0.30 {
+            (
+                [SlotReelSymbol::Cherry, SlotReelSymbol::Bell, SlotReelSymbol::Bar],
+                SlotPayoutKind::Miss,
+                "Slot Machine: No prize this spin.".to_string(),
+            )
+        } else if roll < 0.46 {
+            let amount = cost.saturating_mul(2);
+            (
+                [
+                    SlotReelSymbol::Cherry,
+                    SlotReelSymbol::Cherry,
+                    SlotReelSymbol::SingleCoin,
+                ],
+                SlotPayoutKind::CashSmall { amount },
+                format!("Slot Machine: Small cash win +${amount}!"),
+            )
+        } else if roll < 0.56 {
+            let amount = cost.saturating_mul(5);
+            (
+                [SlotReelSymbol::Bell, SlotReelSymbol::Bell, SlotReelSymbol::Bell],
+                SlotPayoutKind::CashMedium { amount },
+                format!("Slot Machine: Cash win +${amount}!"),
+            )
+        } else if roll < 0.60 {
+            let amount = cost.saturating_mul(12);
+            (
+                [SlotReelSymbol::Seven, SlotReelSymbol::Seven, SlotReelSymbol::Seven],
+                SlotPayoutKind::CashJackpot { amount },
+                format!("Slot Machine: Cash jackpot +${amount}!"),
+            )
+        } else if roll < 0.69 {
+            (
+                [
+                    SlotReelSymbol::Eridium,
+                    SlotReelSymbol::Cherry,
+                    SlotReelSymbol::Bar,
+                ],
+                SlotPayoutKind::EridiumSingle { bars: 1 },
+                "Slot Machine: Won 1 Eridium bar!".to_string(),
+            )
+        } else if roll < 0.74 {
+            (
+                [
+                    SlotReelSymbol::Eridium,
+                    SlotReelSymbol::Eridium,
+                    SlotReelSymbol::Bar,
+                ],
+                SlotPayoutKind::EridiumDouble { bars: 4 },
+                "Slot Machine: Won 4 Eridium bars!".to_string(),
+            )
+        } else if roll < 0.76 {
+            (
+                [
+                    SlotReelSymbol::Eridium,
+                    SlotReelSymbol::Eridium,
+                    SlotReelSymbol::Eridium,
+                ],
+                SlotPayoutKind::EridiumTriple { bars: 12 },
+                "Slot Machine: Eridium jackpot — 12 bars!".to_string(),
+            )
+        } else if roll < 0.83 {
+            (
+                [
+                    SlotReelSymbol::SingleCoin,
+                    SlotReelSymbol::Bar,
+                    SlotReelSymbol::Bar,
+                ],
+                SlotPayoutKind::GearWhite {
+                    level,
+                    rarity_tier: 0,
+                },
+                "Slot Machine: Common gear dispensed.".to_string(),
+            )
+        } else if roll < 0.89 {
+            (
+                [
+                    SlotReelSymbol::SingleCoin,
+                    SlotReelSymbol::SingleCoin,
+                    SlotReelSymbol::Bar,
+                ],
+                SlotPayoutKind::GearGreen {
+                    level,
+                    rarity_tier: 1,
+                },
+                "Slot Machine: Uncommon gear dispensed!".to_string(),
+            )
+        } else if roll < 0.93 {
+            (
+                [
+                    SlotReelSymbol::SingleCoin,
+                    SlotReelSymbol::SingleCoin,
+                    SlotReelSymbol::SingleCoin,
+                ],
+                SlotPayoutKind::GearBlue {
+                    level,
+                    rarity_tier: 2,
+                },
+                "Slot Machine: Rare gear dispensed!".to_string(),
+            )
+        } else if roll < 0.955 {
+            (
+                [
+                    SlotReelSymbol::BorderlandsVault,
+                    SlotReelSymbol::BorderlandsVault,
+                    SlotReelSymbol::Seven,
+                ],
+                SlotPayoutKind::GearPurple {
+                    level,
+                    rarity_tier: 3,
+                },
+                "Slot Machine: Epic gear dispensed!".to_string(),
+            )
+        } else if roll < 0.96 {
+            (
+                [
+                    SlotReelSymbol::BorderlandsVault,
+                    SlotReelSymbol::BorderlandsVault,
+                    SlotReelSymbol::BorderlandsVault,
+                ],
+                SlotPayoutKind::GearLegendary {
+                    level,
+                    rarity_tier: 4,
+                },
+                "Slot Machine: Triple Vault jackpot — Legendary gear!".to_string(),
+            )
+        } else {
+            let damage_hint = 20u32.saturating_add(level.saturating_mul(12));
+            (
+                [
+                    SlotReelSymbol::Psycho,
+                    SlotReelSymbol::Psycho,
+                    SlotReelSymbol::Psycho,
+                ],
+                SlotPayoutKind::LiveGrenadeHazard {
+                    fuse_sec: SLOT_PSYCHO_GRENADE_FUSE_SEC,
+                    damage_hint,
+                },
+                "Slot Machine: Triple Psycho — live grenade dropped!".to_string(),
+            )
+        }
+    }
+
+    /// Advances the reel animation, payout showcase, and cooldown timers, emitting live-glue events.
+    pub fn step(&mut self, dt_sec: f32) -> Vec<SlotMachineEvent> {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        let mut remaining_dt = dt_sec;
+
+        loop {
+            match &mut self.phase {
+                SlotMachinePhase::Idle => break,
+                SlotMachinePhase::Spinning { remaining_sec } => {
+                    if remaining_dt < *remaining_sec {
+                        *remaining_sec -= remaining_dt;
+                        break;
+                    }
+                    remaining_dt -= *remaining_sec;
+                    let outcome = self
+                        .pending_outcome
+                        .take()
+                        .or_else(|| self.last_result.clone());
+                    if let Some(res) = outcome {
+                        events.push(SlotMachineEvent::PayoutTriggered(res.clone()));
+                        self.phase = SlotMachinePhase::Payout {
+                            remaining_sec: SLOT_MACHINE_PAYOUT_DURATION_SEC,
+                            outcome: res,
+                        };
+                    } else {
+                        self.phase = SlotMachinePhase::Cooldown {
+                            remaining_sec: SLOT_MACHINE_COOLDOWN_SEC,
+                        };
+                    }
+                }
+                SlotMachinePhase::Payout { remaining_sec, .. } => {
+                    if remaining_dt < *remaining_sec {
+                        *remaining_sec -= remaining_dt;
+                        break;
+                    }
+                    remaining_dt -= *remaining_sec;
+                    self.phase = SlotMachinePhase::Cooldown {
+                        remaining_sec: SLOT_MACHINE_COOLDOWN_SEC,
+                    };
+                }
+                SlotMachinePhase::Cooldown { remaining_sec } => {
+                    if remaining_dt < *remaining_sec {
+                        *remaining_sec -= remaining_dt;
+                        break;
+                    }
+                    self.phase = SlotMachinePhase::Idle;
+                    events.push(SlotMachineEvent::ReturnedToIdle);
+                    break;
+                }
+            }
+        }
+
+        events
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ Golden Chest State Machine (EpicChest_Golden)
+
+/// Golden Chest lid opening duration in seconds (`UNVERIFIED` host stand-in).
+pub const GOLDEN_CHEST_OPENING_SEC: f32 = 1.0;
+
+/// Golden Chest open hold duration matching cooked `EpicChest_Golden` open curve (`3.6086s`;
+/// `UNVERIFIED` in live game).
+pub const GOLDEN_CHEST_OPEN_HOLD_SEC: f32 = 3.6086;
+
+/// Golden Chest lid closing duration in seconds (`UNVERIFIED` host stand-in).
+pub const GOLDEN_CHEST_CLOSING_SEC: f32 = 0.8;
+
+/// Guaranteed high-tier rarity emitted by [`GoldenChestState`] (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GoldenChestRarityRoll {
+    Purple,
+    ETech,
+}
+
+/// One guaranteed level-matched item descriptor from Sanctuary's Golden Chest (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoldenChestItemDescriptor {
+    pub item_tag: String,
+    pub rarity: GoldenChestRarityRoll,
+    pub rarity_tier: u8,
+    pub weapon_family: &'static str,
+    pub level: u32,
+}
+
+/// Paired Purple / E-Tech loot roll dispensed on each Golden Chest opening (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoldenChestLootPair {
+    pub level: u32,
+    pub slot_a: GoldenChestItemDescriptor,
+    pub slot_b: GoldenChestItemDescriptor,
+}
+
+/// Lid animation lifecycle of [`GoldenChestState`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GoldenChestPhase {
+    Closed,
+    Opening { remaining_sec: f32 },
+    Open { remaining_sec: f32 },
+    Closing { remaining_sec: f32 },
+}
+
+/// Error returned when [`GoldenChestState::try_open`] rejects an open attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoldenChestOpenError {
+    /// Chest lid is currently opening, open, or closing.
+    Busy,
+    /// Player does not have enough Golden Keys.
+    NoGoldenKeys { required: u32, available: u32 },
+}
+
+/// Event descriptor emitted by [`GoldenChestState::step`] for Wave 14C live-glue (`Send + Sync`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GoldenChestEvent {
+    LidOpened { loot: GoldenChestLootPair },
+    LidClosed,
+}
+
+/// Stateful Golden Chest controller (`EpicChest_Golden`) with key validation, guaranteed
+/// level-matched Purple/E-Tech paired loot roll, and repeating lid open/close cycle (`UNVERIFIED`
+/// host timers & odds).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GoldenChestState {
+    phase: GoldenChestPhase,
+    pending_loot: Option<GoldenChestLootPair>,
+    last_loot: Option<GoldenChestLootPair>,
+    open_count: u32,
+    rng_state: u64,
+}
+
+impl Default for GoldenChestState {
+    fn default() -> Self {
+        Self::new(0x601D_E4C4_E570_2026)
+    }
+}
+
+impl GoldenChestState {
+    const FAMILIES: [&'static str; 6] = [
+        "Pistol",
+        "SMG",
+        "Shotgun",
+        "AssaultRifle",
+        "SniperRifle",
+        "RocketLauncher",
+    ];
+
+    /// Creates a closed Golden Chest with the supplied deterministic PRNG seed.
+    pub const fn new(seed: u64) -> Self {
+        let safe_seed = if seed == 0 {
+            0x601D_E4C4_E570_2026
+        } else {
+            seed
+        };
+        Self {
+            phase: GoldenChestPhase::Closed,
+            pending_loot: None,
+            last_loot: None,
+            open_count: 0,
+            rng_state: safe_seed,
+        }
+    }
+
+    /// Current lid animation phase.
+    pub const fn phase(&self) -> GoldenChestPhase {
+        self.phase
+    }
+
+    /// True while the chest lid is in `Opening`, `Open`, or `Closing`.
+    pub const fn is_busy(&self) -> bool {
+        !matches!(self.phase, GoldenChestPhase::Closed)
+    }
+
+    /// Number of times the chest has been opened on this state instance.
+    pub const fn open_count(&self) -> u32 {
+        self.open_count
+    }
+
+    /// Most recent rolled loot pair, if any.
+    pub const fn last_loot(&self) -> Option<&GoldenChestLootPair> {
+        self.last_loot.as_ref()
+    }
+
+    fn roll_item(&mut self, slot_label: &str, level: u32) -> GoldenChestItemDescriptor {
+        let rarity_roll = next_unit_f32(&mut self.rng_state);
+        let (rarity, rarity_tier, tag_suffix) = if rarity_roll >= 0.72 {
+            (GoldenChestRarityRoll::ETech, 4, "ETech")
+        } else {
+            (GoldenChestRarityRoll::Purple, 3, "Purple")
+        };
+        let fam_idx = (next_unit_f32(&mut self.rng_state) * (Self::FAMILIES.len() as f32)) as usize;
+        let weapon_family = Self::FAMILIES[fam_idx.min(Self::FAMILIES.len() - 1)];
+        GoldenChestItemDescriptor {
+            item_tag: format!("SanctuaryHub.GoldenChest.{tag_suffix}_{weapon_family}_{slot_label}"),
+            rarity,
+            rarity_tier,
+            weapon_family,
+            level,
+        }
+    }
+
+    /// Attempts to spend [`GOLDEN_CHEST_KEY_COST`] Golden Key and open the chest, generating a
+    /// guaranteed level-matched Purple / E-Tech paired loot roll.
+    pub fn try_open(
+        &mut self,
+        player_golden_keys: &mut u32,
+        player_level: u32,
+    ) -> Result<GoldenChestLootPair, GoldenChestOpenError> {
+        if self.is_busy() {
+            return Err(GoldenChestOpenError::Busy);
+        }
+        if *player_golden_keys < GOLDEN_CHEST_KEY_COST {
+            return Err(GoldenChestOpenError::NoGoldenKeys {
+                required: GOLDEN_CHEST_KEY_COST,
+                available: *player_golden_keys,
+            });
+        }
+        *player_golden_keys -= GOLDEN_CHEST_KEY_COST;
+        self.open_count = self.open_count.saturating_add(1);
+        let level = player_level.clamp(1, 80);
+        let loot = GoldenChestLootPair {
+            level,
+            slot_a: self.roll_item("A", level),
+            slot_b: self.roll_item("B", level),
+        };
+        self.pending_loot = Some(loot.clone());
+        self.last_loot = Some(loot.clone());
+        self.phase = GoldenChestPhase::Opening {
+            remaining_sec: GOLDEN_CHEST_OPENING_SEC,
+        };
+        Ok(loot)
+    }
+
+    /// Advances the lid open/close cycle, returning to [`GoldenChestPhase::Closed`] so the chest
+    /// can be opened again when keys remain.
+    pub fn step(&mut self, dt_sec: f32) -> Vec<GoldenChestEvent> {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        let mut remaining_dt = dt_sec;
+
+        loop {
+            match &mut self.phase {
+                GoldenChestPhase::Closed => break,
+                GoldenChestPhase::Opening { remaining_sec } => {
+                    if remaining_dt < *remaining_sec {
+                        *remaining_sec -= remaining_dt;
+                        break;
+                    }
+                    remaining_dt -= *remaining_sec;
+                    if let Some(loot) = self.pending_loot.take().or_else(|| self.last_loot.clone()) {
+                        events.push(GoldenChestEvent::LidOpened { loot });
+                    }
+                    self.phase = GoldenChestPhase::Open {
+                        remaining_sec: GOLDEN_CHEST_OPEN_HOLD_SEC,
+                    };
+                }
+                GoldenChestPhase::Open { remaining_sec } => {
+                    if remaining_dt < *remaining_sec {
+                        *remaining_sec -= remaining_dt;
+                        break;
+                    }
+                    remaining_dt -= *remaining_sec;
+                    self.phase = GoldenChestPhase::Closing {
+                        remaining_sec: GOLDEN_CHEST_CLOSING_SEC,
+                    };
+                }
+                GoldenChestPhase::Closing { remaining_sec } => {
+                    if remaining_dt < *remaining_sec {
+                        *remaining_sec -= remaining_dt;
+                        break;
+                    }
+                    self.phase = GoldenChestPhase::Closed;
+                    events.push(GoldenChestEvent::LidClosed);
+                    break;
+                }
+            }
+        }
+
+        events
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ NPC Proximity Chatter & Michael Mamaril (Pop_JohnMamaril)
+
+/// Per-NPC proximity/ambient chatter cooldown in seconds (`UNVERIFIED` host stand-in).
+pub const NPC_CHATTER_COOLDOWN_SEC: f32 = 18.0;
+
+/// Global hub chatter spacing cooldown in seconds (`UNVERIFIED` host stand-in).
+pub const GLOBAL_CHATTER_COOLDOWN_SEC: f32 = 5.0;
+
+/// Default proximity trigger radius around a named Sanctuary NPC in uu (`UNVERIFIED`).
+pub const NPC_CHATTER_RADIUS_UU: f64 = 420.0;
+
+/// Spawn probability for Michael Mamaril (`Pop_JohnMamaril`) per Sanctuary visit (`UNVERIFIED`).
+pub const MICHAEL_MAMARIL_SPAWN_CHANCE: f32 = 0.10;
+
+/// Category of chatter event emitted by [`NpcChatterCoordinator`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NpcChatterKind {
+    ProximityGreeting,
+    AmbientIdle,
+    StationComment,
+}
+
+/// Thread-safe event descriptor ready for Wave 14C live-glue (`Send + Sync`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NpcChatterEvent {
+    pub npc: SanctuaryHubNpcKind,
+    pub kind: NpcChatterKind,
+    pub line_key: String,
+    pub display_line: String,
+    pub distance_uu: f64,
+}
+
+/// Returns 3 distinct neutral own-words lines per named Sanctuary NPC (zero verbatim Gearbox
+/// dialogue, `AGENTS.md` rule 1; `UNVERIFIED` host stand-ins).
+const fn neutral_npc_chatter_lines(npc: SanctuaryHubNpcKind) -> [&'static str; 3] {
+    match npc {
+        SanctuaryHubNpcKind::Marcus => [
+            "Marcus: Keep your magazine topped up before leaving the walls.",
+            "Marcus: Step downstairs if you want to practice elemental shots.",
+            "Marcus: New munitions stock rotates regularly.",
+        ],
+        SanctuaryHubNpcKind::Moxxi => [
+            "Moxxi: Drinks are cold and the slot reels are warmed up.",
+            "Moxxi: Drop a tip in the jar if you are feeling generous.",
+            "Moxxi: Mind the third reel if you hit three masks.",
+        ],
+        SanctuaryHubNpcKind::DrZed => [
+            "Dr. Zed: Stop by the clinic whenever your health dips low.",
+            "Dr. Zed: Check the med vendor for fresh shield refills.",
+            "Dr. Zed: Patch yourself up before heading back into the snow.",
+        ],
+        SanctuaryHubNpcKind::Scooter => [
+            "Scooter: The garage bay is clear for vehicle inspections.",
+            "Scooter: Tune-ups are free for friendly raiders.",
+            "Scooter: Let me know if the town gate needs mechanical help.",
+        ],
+        SanctuaryHubNpcKind::Roland => [
+            "Roland: Keep an eye on the perimeter readings.",
+            "Roland: Check the HQ board for updated orders.",
+            "Roland: Sanctuary depends on a steady defense.",
+        ],
+        SanctuaryHubNpcKind::Lilith => [
+            "Lilith: Stay alert when traveling outside the shield.",
+            "Lilith: Let me know if you spot unusual energy readings.",
+            "Lilith: The raiders are counting on your field reports.",
+        ],
+        SanctuaryHubNpcKind::Tannis => [
+            "Tannis: Log any alien artifacts you encounter outside town.",
+            "Tannis: Eridium samples continue to yield surprising data.",
+            "Tannis: Please avoid disturbing the lab equipment.",
+        ],
+        SanctuaryHubNpcKind::CrazyEarl => [
+            "Crazy Earl: Upgrades cost Eridium — no refunds.",
+            "Crazy Earl: Bring more bars if you want extra pack space.",
+            "Crazy Earl: Keep the knocking brief.",
+        ],
+        SanctuaryHubNpcKind::SirHammerlock => [
+            "Sir Hammerlock: Curious fauna wander just beyond the gate.",
+            "Sir Hammerlock: Field specimens are always worth cataloging.",
+            "Sir Hammerlock: Fine weather for a disciplined expedition.",
+        ],
+        SanctuaryHubNpcKind::Claptrap => [
+            "Claptrap: My transfer stash is open for your spare gear.",
+            "Claptrap: Do not forget to check the town bulletin.",
+            "Claptrap: Everything in Sanctuary runs smoothly under my watch.",
+        ],
+    }
+}
+
+/// Non-repeating proximity greeting and ambient cooldown coordinator for all 10 named Sanctuary
+/// NPCs (`UNVERIFIED` host timings & own-words lines).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NpcChatterCoordinator {
+    npc_cooldowns: BTreeMap<SanctuaryHubNpcKind, f32>,
+    last_line_index: BTreeMap<SanctuaryHubNpcKind, usize>,
+    global_cooldown_sec: f32,
+    trigger_radius_uu: f64,
+    per_npc_cooldown_sec: f32,
+}
+
+impl Default for NpcChatterCoordinator {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NpcChatterCoordinator {
+    /// Creates a new coordinator covering all 10 named Sanctuary NPCs with default `UNVERIFIED`
+    /// radii and cooldowns.
+    pub fn new() -> Self {
+        Self {
+            npc_cooldowns: BTreeMap::new(),
+            last_line_index: BTreeMap::new(),
+            global_cooldown_sec: 0.0,
+            trigger_radius_uu: NPC_CHATTER_RADIUS_UU,
+            per_npc_cooldown_sec: NPC_CHATTER_COOLDOWN_SEC,
+        }
+    }
+
+    /// Remaining global chatter cooldown in seconds.
+    pub const fn global_cooldown_remaining(&self) -> f32 {
+        self.global_cooldown_sec
+    }
+
+    /// Remaining cooldown for `npc` in seconds.
+    pub fn npc_cooldown_remaining(&self, npc: SanctuaryHubNpcKind) -> f32 {
+        self.npc_cooldowns.get(&npc).copied().unwrap_or(0.0)
+    }
+
+    /// Advances global and per-NPC cooldowns by `dt_sec`.
+    pub fn step(&mut self, dt_sec: f32) {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return;
+        }
+        self.global_cooldown_sec = (self.global_cooldown_sec - dt_sec).max(0.0);
+        for cd in self.npc_cooldowns.values_mut() {
+            *cd = (*cd - dt_sec).max(0.0);
+        }
+    }
+
+    fn emit_line(
+        &mut self,
+        npc: SanctuaryHubNpcKind,
+        kind: NpcChatterKind,
+        distance_uu: f64,
+    ) -> NpcChatterEvent {
+        let lines = neutral_npc_chatter_lines(npc);
+        let next_idx = match self.last_line_index.get(&npc).copied() {
+            Some(prev) => (prev + 1) % lines.len(),
+            None => 0,
+        };
+        self.last_line_index.insert(npc, next_idx);
+        self.npc_cooldowns.insert(npc, self.per_npc_cooldown_sec);
+        self.global_cooldown_sec = GLOBAL_CHATTER_COOLDOWN_SEC;
+        let slug = npc
+            .mission_giver_key()
+            .to_ascii_lowercase()
+            .replace([' ', '.'], "_");
+        NpcChatterEvent {
+            npc,
+            kind,
+            line_key: format!("sanctuary.{slug}.{next_idx}"),
+            display_line: lines[next_idx].to_string(),
+            distance_uu,
+        }
+    }
+
+    /// Attempts to emit a proximity greeting when the player is within [`NPC_CHATTER_RADIUS_UU`]
+    /// and both global and per-NPC cooldowns have elapsed.
+    pub fn try_trigger_proximity(
+        &mut self,
+        npc: SanctuaryHubNpcKind,
+        distance_uu: f64,
+    ) -> Option<NpcChatterEvent> {
+        if !distance_uu.is_finite() || distance_uu < 0.0 || distance_uu > self.trigger_radius_uu {
+            return None;
+        }
+        if self.global_cooldown_sec > 0.0 || self.npc_cooldown_remaining(npc) > 0.0 {
+            return None;
+        }
+        Some(self.emit_line(npc, NpcChatterKind::ProximityGreeting, distance_uu))
+    }
+
+    /// Attempts to emit an ambient/station line for `npc` when cooldowns allow.
+    pub fn try_trigger_ambient(
+        &mut self,
+        npc: SanctuaryHubNpcKind,
+        kind: NpcChatterKind,
+    ) -> Option<NpcChatterEvent> {
+        if self.global_cooldown_sec > 0.0 || self.npc_cooldown_remaining(npc) > 0.0 {
+            return None;
+        }
+        Some(self.emit_line(npc, kind, 0.0))
+    }
+
+    /// Scans dynamically registered Sanctuary NPC anchors and triggers a greeting for the nearest
+    /// eligible NPC within [`NPC_CHATTER_RADIUS_UU`].
+    pub fn poll_nearest_proximity(
+        &mut self,
+        player_pos: [f64; 3],
+        anchors: &[SanctuaryHubNpcAnchor],
+    ) -> Option<NpcChatterEvent> {
+        if !all_finite_v3(player_pos) || self.global_cooldown_sec > 0.0 {
+            return None;
+        }
+        let mut best: Option<(SanctuaryHubNpcKind, f64)> = None;
+        for anchor in anchors {
+            let Some(dist) = distance_v3(player_pos, anchor.location_uu) else {
+                continue;
+            };
+            if dist > self.trigger_radius_uu || self.npc_cooldown_remaining(anchor.kind) > 0.0 {
+                continue;
+            }
+            if best.is_none_or(|(_, d)| dist < d) {
+                best = Some((anchor.kind, dist));
+            }
+        }
+        best.map(|(npc, dist)| self.emit_line(npc, NpcChatterKind::ProximityGreeting, dist))
+    }
+}
+
+/// One of Michael Mamaril's (`Pop_JohnMamaril`) 10 Sanctuary spawn spots (own-words district
+/// labels and clean-room stand-in offsets; `UNVERIFIED` in live game, `AGENTS.md` rule 1).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MichaelMamarilSpot {
+    pub spot_index: u8,
+    pub label: &'static str,
+    pub offset_hint_uu: [f64; 3],
+}
+
+/// The 10 Sanctuary spawn spots evaluated by [`MichaelMamarilSpawn::roll_visit`] (`UNVERIFIED`).
+pub const MICHAEL_MAMARIL_SPOTS: [MichaelMamarilSpot; 10] = [
+    MichaelMamarilSpot {
+        spot_index: 0,
+        label: "Crimson Raiders HQ",
+        offset_hint_uu: [0.0, 0.0, 0.0],
+    },
+    MichaelMamarilSpot {
+        spot_index: 1,
+        label: "Moxxi's Bar",
+        offset_hint_uu: [120.0, -40.0, 0.0],
+    },
+    MichaelMamarilSpot {
+        spot_index: 2,
+        label: "Dr. Zed's Clinic",
+        offset_hint_uu: [-80.0, 60.0, 0.0],
+    },
+    MichaelMamarilSpot {
+        spot_index: 3,
+        label: "Marcus Munitions",
+        offset_hint_uu: [90.0, 110.0, 0.0],
+    },
+    MichaelMamarilSpot {
+        spot_index: 4,
+        label: "Scooter's Garage",
+        offset_hint_uu: [-140.0, -60.0, 0.0],
+    },
+    MichaelMamarilSpot {
+        spot_index: 5,
+        label: "Town Square",
+        offset_hint_uu: [40.0, 40.0, 0.0],
+    },
+    MichaelMamarilSpot {
+        spot_index: 6,
+        label: "Alleyway by HQ",
+        offset_hint_uu: [-50.0, -120.0, 0.0],
+    },
+    MichaelMamarilSpot {
+        spot_index: 7,
+        label: "Black Market Entrance",
+        offset_hint_uu: [160.0, 30.0, 0.0],
+    },
+    MichaelMamarilSpot {
+        spot_index: 8,
+        label: "Claptrap's Corner",
+        offset_hint_uu: [-110.0, 130.0, 0.0],
+    },
+    MichaelMamarilSpot {
+        spot_index: 9,
+        label: "Upper Balcony",
+        offset_hint_uu: [60.0, -140.0, 180.0],
+    },
+];
+
+/// Guaranteed Blue+ weapon gift descriptor dispensed once per visit by [`MichaelMamarilSpawn`]
+/// (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MichaelMamarilGift {
+    pub item_tag: String,
+    pub display_label: String,
+    /// Rarity tier (`3` = Blue, `4` = Purple, `5` = Legendary; always `>= 3`).
+    pub rarity_tier: u8,
+    pub weapon_family: &'static str,
+    pub level: u32,
+}
+
+/// Rare-spawn presence and once-per-visit guaranteed Blue+ gift controller for Michael Mamaril
+/// (`Pop_JohnMamaril`; `Send + Sync`, `UNVERIFIED` spawn chance & rarity weights).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MichaelMamarilSpawn {
+    rng_state: u64,
+    active_spot: Option<MichaelMamarilSpot>,
+    gift_claimed: bool,
+    gifts_given_total: u32,
+}
+
+impl Default for MichaelMamarilSpawn {
+    fn default() -> Self {
+        Self::new(0x1C4A_E11A_0010_2026)
+    }
+}
+
+impl MichaelMamarilSpawn {
+    const GIFT_FAMILIES: [&'static str; 5] = [
+        "Pistol",
+        "SMG",
+        "Shotgun",
+        "AssaultRifle",
+        "SniperRifle",
+    ];
+
+    /// Creates a new spawn controller with the supplied deterministic PRNG seed.
+    pub const fn new(seed: u64) -> Self {
+        let safe_seed = if seed == 0 {
+            0x1C4A_E11A_0010_2026
+        } else {
+            seed
+        };
+        Self {
+            rng_state: safe_seed,
+            active_spot: None,
+            gift_claimed: false,
+            gifts_given_total: 0,
+        }
+    }
+
+    /// Currently active spawn spot for this Sanctuary visit, if present.
+    pub const fn active_spot(&self) -> Option<MichaelMamarilSpot> {
+        self.active_spot
+    }
+
+    /// True if Michael Mamaril is present on the current Sanctuary visit.
+    pub const fn is_present(&self) -> bool {
+        self.active_spot.is_some()
+    }
+
+    /// True if the once-per-visit gift has already been claimed on this visit.
+    pub const fn gift_claimed(&self) -> bool {
+        self.gift_claimed
+    }
+
+    /// Total gifts awarded across all visits tracked by this controller.
+    pub const fn gifts_given_total(&self) -> u32 {
+        self.gifts_given_total
+    }
+
+    /// Rolls presence for a fresh Sanctuary visit using [`MICHAEL_MAMARIL_SPAWN_CHANCE`] and
+    /// selects one of the 10 [`MICHAEL_MAMARIL_SPOTS`], resetting the per-visit gift cooldown.
+    pub fn roll_visit(&mut self) -> Option<MichaelMamarilSpot> {
+        self.gift_claimed = false;
+        let present_roll = next_unit_f32(&mut self.rng_state);
+        if present_roll >= MICHAEL_MAMARIL_SPAWN_CHANCE {
+            self.active_spot = None;
+            return None;
+        }
+        let spot_roll = next_unit_f32(&mut self.rng_state);
+        let idx = ((spot_roll * (MICHAEL_MAMARIL_SPOTS.len() as f32)) as usize)
+            .min(MICHAEL_MAMARIL_SPOTS.len() - 1);
+        let spot = MICHAEL_MAMARIL_SPOTS[idx];
+        self.active_spot = Some(spot);
+        Some(spot)
+    }
+
+    /// Deterministically places Michael Mamaril at `spot_index` (`0..10`) for testing or scripted
+    /// events, resetting the per-visit gift cooldown.
+    pub fn force_spawn_at_spot(&mut self, spot_index: u8) -> Option<MichaelMamarilSpot> {
+        let spot = MICHAEL_MAMARIL_SPOTS.get(spot_index as usize).copied()?;
+        self.active_spot = Some(spot);
+        self.gift_claimed = false;
+        Some(spot)
+    }
+
+    /// Claims the once-per-visit guaranteed Blue+ gift when Michael Mamaril is present and the
+    /// gift has not yet been claimed on this visit.
+    pub fn claim_gift(&mut self, player_level: u32) -> Option<MichaelMamarilGift> {
+        if self.active_spot.is_none() || self.gift_claimed {
+            return None;
+        }
+        self.gift_claimed = true;
+        self.gifts_given_total = self.gifts_given_total.saturating_add(1);
+        let level = player_level.clamp(1, 80);
+
+        let rarity_roll = next_unit_f32(&mut self.rng_state);
+        let (rarity_tier, tier_label) = if rarity_roll < 0.72 {
+            (3, "Blue")
+        } else if rarity_roll < 0.96 {
+            (4, "Purple")
+        } else {
+            (5, "Legendary")
+        };
+        let fam_idx =
+            (next_unit_f32(&mut self.rng_state) * (Self::GIFT_FAMILIES.len() as f32)) as usize;
+        let weapon_family = Self::GIFT_FAMILIES[fam_idx.min(Self::GIFT_FAMILIES.len() - 1)];
+
+        Some(MichaelMamarilGift {
+            item_tag: format!("SanctuaryHub.MichaelGift.{tier_label}_{weapon_family}"),
+            display_label: format!("Michael's {tier_label} {weapon_family} Gift"),
+            rarity_tier,
+            weapon_family,
+            level,
+        })
+    }
+}

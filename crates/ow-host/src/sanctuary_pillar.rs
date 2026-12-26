@@ -1113,6 +1113,27 @@ impl SanctuarySkeletalPropKind {
             SanctuarySkeletalPropKind::ClothBanner | SanctuarySkeletalPropKind::ClothTarp
         )
     }
+
+    /// Host-tuned interaction radius (uu) for interactable Sanctuary skeletal props
+    /// (`UNVERIFIED` stand-in; `None` for non-interactive cloth props).
+    pub const fn interact_radius_uu(self) -> Option<f64> {
+        match self {
+            SanctuarySkeletalPropKind::SlotMachine => Some(240.0),
+            SanctuarySkeletalPropKind::PylonFuelCell => Some(220.0),
+            SanctuarySkeletalPropKind::ShieldGenerator => Some(260.0),
+            SanctuarySkeletalPropKind::ClothBanner | SanctuarySkeletalPropKind::ClothTarp => None,
+        }
+    }
+
+    /// Neutral display label for interactable Sanctuary skeletal props (`UNVERIFIED`).
+    pub const fn interact_label(self) -> Option<&'static str> {
+        match self {
+            SanctuarySkeletalPropKind::SlotMachine => Some("Slot Machine"),
+            SanctuarySkeletalPropKind::PylonFuelCell => Some("Shield Pylon Fuel Cell"),
+            SanctuarySkeletalPropKind::ShieldGenerator => Some("Sanctuary Shield Generator"),
+            SanctuarySkeletalPropKind::ClothBanner | SanctuarySkeletalPropKind::ClothTarp => None,
+        }
+    }
 }
 
 /// Resolved material appearance for one skeletal prop material path (`UNVERIFIED` host approximation).
@@ -1360,6 +1381,23 @@ impl SanctuarySkeletalProps {
 
     pub fn count_by_kind(&self, kind: SanctuarySkeletalPropKind) -> usize {
         self.props.iter().filter(|p| p.kind == kind).count()
+    }
+
+    /// Returns `(actor_path, world_center_uu)` anchors for all placed Sanctuary slot machines so
+    /// Wave 14C live-glue can bind visual reels directly to `SlotMachineState`.
+    pub fn slot_machine_anchors(&self) -> Vec<(String, [f64; 3])> {
+        self.props
+            .iter()
+            .filter(|p| p.kind == SanctuarySkeletalPropKind::SlotMachine)
+            .map(|p| {
+                let c = [
+                    0.5 * (f64::from(p.world_aabb.min[0]) + f64::from(p.world_aabb.max[0])),
+                    0.5 * (f64::from(p.world_aabb.min[1]) + f64::from(p.world_aabb.max[1])),
+                    0.5 * (f64::from(p.world_aabb.min[2]) + f64::from(p.world_aabb.max[2])),
+                ];
+                (p.actor_path.clone(), c)
+            })
+            .collect()
     }
 
     /// Concise startup log summary of discovered Sanctuary cloth banners, tarps, slot machines, and pylons.
