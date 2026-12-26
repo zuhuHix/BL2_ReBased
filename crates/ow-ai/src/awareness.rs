@@ -126,11 +126,14 @@ pub fn length_2d(v: Vec3) -> f32 {
     ow_core::num::sqrt_f64(x * x + y * y) as f32
 }
 
-/// The dot product of `a` with the unit vector of `b` (0 when `b` is the zero vector).
+/// The dot product of `a` with the unit vector of `b` (0 when `b` is zero or non-finite).
 pub fn dot_unit(a: Vec3, b: Vec3) -> f32 {
-    let n = length(b);
-    if n == 0.0 {
+    let (bx, by, bz) = (f64::from(b[0]), f64::from(b[1]), f64::from(b[2]));
+    let n = ow_core::num::sqrt_f64(bx * bx + by * by + bz * bz);
+    if !n.is_finite() || n == 0.0 {
         return 0.0;
     }
-    (a[0] * b[0] + a[1] * b[1] + a[2] * b[2]) / n
+    let dot = f64::from(a[0]) * bx + f64::from(a[1]) * by + f64::from(a[2]) * bz;
+    let out = (dot / n) as f32;
+    if out.is_finite() { out } else { 0.0 }
 }

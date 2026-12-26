@@ -460,8 +460,11 @@ fn n_wait_for_turn(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 /// A direction's yaw in Unreal rotation units: `atan2(y, x) * 65535 / (2 pi)`, rounded to the nearest integer. The
 /// note does not give the precision; this computes in double through `ow_core::num` (UNVERIFIED).
 pub fn yaw_of(x: f32, y: f32) -> i32 {
+    if !x.is_finite() || !y.is_finite() {
+        return 0;
+    }
     let turns = ow_core::num::atan2_f64(f64::from(y), f64::from(x)) * 65535.0 / std::f64::consts::TAU;
-    turns.round() as i32
+    ow_core::num::trunc_i32_f64(turns.round())
 }
 
 /// An angle wrapped to a signed 16-bit angle.

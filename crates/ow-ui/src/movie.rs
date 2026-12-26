@@ -153,7 +153,17 @@ impl AsValue {
         match self {
             AsValue::Null => AsScriptValue::null(),
             AsValue::Bool(b) => AsScriptValue::boolean(*b),
-            AsValue::Number(n) => AsScriptValue::number(*n as f32),
+            AsValue::Number(n) => {
+                if !n.is_finite() {
+                    return AsScriptValue::undefined();
+                }
+                let narrowed = *n as f32;
+                if narrowed.is_finite() {
+                    AsScriptValue::number(narrowed)
+                } else {
+                    AsScriptValue::undefined()
+                }
+            }
             AsValue::String(s) => AsScriptValue::string(s.clone()),
             AsValue::Undefined | AsValue::Object(_) | AsValue::Array(_) | AsValue::Record(_) => {
                 AsScriptValue::undefined()
@@ -177,9 +187,13 @@ impl AsValue {
     }
 
     /// Narrows an ActionScript number to `f32` (`NATIVE_GFX_BRIDGE.md` "Locale of numbers", UNVERIFIED).
+    /// Returns `None` when the source or narrowed `f32` is non-finite (e.g. `f64` overflow past `f32::MAX`).
     pub fn to_as_float(&self) -> Option<f32> {
         match self {
-            AsValue::Number(n) if n.is_finite() => Some(*n as f32),
+            AsValue::Number(n) if n.is_finite() => {
+                let narrowed = *n as f32;
+                narrowed.is_finite().then_some(narrowed)
+            }
             _ => None,
         }
     }
@@ -474,6 +488,12 @@ pub fn write_script_as_value(
                         "ASValue.{name} must be scalar (array_dim == 1), got {}",
                         field.array_dim
                     ),
+                });
+            }
+            if slot >= fields.len() {
+                return Err(MovieError::BadScriptStruct {
+                    operation,
+                    reason: format!("ASValue.{name} slot {slot} out of range (len {})", fields.len()),
                 });
             }
             Ok(())
@@ -1015,6 +1035,160 @@ impl<P: MoviePlayer> MovieBridge<P> {
     /// Whether `object` belongs to the currently loaded movie session (false after unloading `close(true)`).
     pub fn is_wrapper_live(&self, object: AsObjectHandle) -> bool {
         self.active_movie().is_some() && self.wrappers.contains(&object)
+    }
+
+    /// Reads member `member` on a live ActionScript object wrapper (`GFxObject.Get*`, UNVERIFIED).
+    /// Validates `member` write-free; returns `AsValue::Undefined` when no movie is loaded or `object`
+    /// is not a live registered wrapper in this session.
+    pub fn get_member(
+        &mut self,
+        object: AsObjectHandle,
+        member: &str,
+    ) -> Result<AsValue, MovieError> {
+        validate_non_empty_name(member, "MovieBridge::get_member", "member name")?;
+        let Some(handle) = self.active_movie() else {
+            return Ok(AsValue::Undefined);
+        };
+        if !self.wrappers.contains(&object) {
+            return Ok(AsValue::Undefined);
+        }
+        self.player.get_member(handle, object, member)
+    }
+
+    /// Reads member `member` on a live ActionScript object wrapper converted to [`AsScriptValue`]
+    /// (UNVERIFIED).
+    pub fn get_member_script(
+        &mut self,
+        object: AsObjectHandle,
+        member: &str,
+    ) -> Result<AsScriptValue, MovieError> {
+        Ok(self.get_member(object, member)?.to_script_value())
+    }
+
+    /// Writes member `member` on a live ActionScript object wrapper (`GFxObject.Set*`, UNVERIFIED).
+    /// Validates `member` and finite numbers write-free; drops writes when no movie is loaded or
+    /// `object` is not a live registered wrapper.
+    pub fn set_member(
+        &mut self,
+        object: AsObjectHandle,
+        member: &str,
+        value: AsValue,
+    ) -> Result<(), MovieError> {
+        validate_non_empty_name(member, "MovieBridge::set_member", "member name")?;
+        value.validate_finite("MovieBridge::set_member")?;
+        let Some(handle) = self.active_movie() else {
+            return Ok(());
+        };
+        if !self.wrappers.contains(&object) {
+            return Ok(());
+        }
+        self.player.set_member(handle, object, member, value)
+    }
+
+    /// Writes member `member` on a live ActionScript object wrapper from [`AsScriptValue`] (UNVERIFIED).
+    pub fn set_member_script(
+        &mut self,
+        object: AsObjectHandle,
+        member: &str,
+        value: &AsScriptValue,
+    ) -> Result<(), MovieError> {
+        validate_non_empty_name(member, "MovieBridge::set_member_script", "member name")?;
+        let converted = value.to_as_value("MovieBridge::set_member_script")?;
+        let Some(handle) = self.active_movie() else {
+            return Ok(());
+        };
+        if !self.wrappers.contains(&object) {
+            return Ok(());
+        }
+        self.player.set_member(handle, object, member, converted)
+    }
+
+    /// Invokes `method` on a live ActionScript object wrapper (`GFxObject.Invoke`, UNVERIFIED).
+    /// Validates `method` and all arguments write-free; returns `AsValue::Undefined` when no movie
+    /// is loaded or `object` is not a live registered wrapper.
+    pub fn invoke_on(
+        &mut self,
+        object: AsObjectHandle,
+        method: &str,
+        args: &[AsValue],
+    ) -> Result<AsValue, MovieError> {
+        validate_non_empty_name(method, "MovieBridge::invoke_on", "method name")?;
+        for arg in args {
+            arg.validate_finite("MovieBridge::invoke_on")?;
+        }
+        let Some(handle) = self.active_movie() else {
+            return Ok(AsValue::Undefined);
+        };
+        if !self.wrappers.contains(&object) {
+            return Ok(AsValue::Undefined);
+        }
+        self.player.invoke_on(handle, object, method, args)
+    }
+
+    /// Invokes `method` on a live ActionScript object wrapper using [`AsScriptValue`] arguments and
+    /// result conversion (UNVERIFIED).
+    pub fn invoke_on_script(
+        &mut self,
+        object: AsObjectHandle,
+        method: &str,
+        args: &[AsScriptValue],
+    ) -> Result<AsScriptValue, MovieError> {
+        validate_non_empty_name(method, "MovieBridge::invoke_on_script", "method name")?;
+        let mut converted = Vec::with_capacity(args.len());
+        for arg in args {
+            converted.push(arg.to_as_value("MovieBridge::invoke_on_script")?);
+        }
+        let Some(handle) = self.active_movie() else {
+            return Ok(AsScriptValue::undefined());
+        };
+        if !self.wrappers.contains(&object) {
+            return Ok(AsScriptValue::undefined());
+        }
+        let result = self.player.invoke_on(handle, object, method, &converted)?;
+        Ok(result.to_script_value())
+    }
+
+    /// Instantiates a new ActionScript object of `as_class` (`GFxMoviePlayer.CreateObject`, UNVERIFIED)
+    /// and registers the returned handle as a live wrapper in this session.
+    pub fn create_object(
+        &mut self,
+        as_class: &str,
+    ) -> Result<Option<AsObjectHandle>, MovieError> {
+        validate_non_empty_name(as_class, "MovieBridge::create_object", "ActionScript class")?;
+        let Some(handle) = self.active_movie() else {
+            return Ok(None);
+        };
+        let created = self.player.create_object(handle, as_class)?;
+        if let Some(obj) = created {
+            self.wrappers.insert(obj);
+        }
+        Ok(created)
+    }
+
+    /// Instantiates an empty ActionScript array (`GFxMoviePlayer.CreateArray`, UNVERIFIED) and registers
+    /// the returned handle as a live wrapper in this session.
+    pub fn create_array(&mut self) -> Result<Option<AsObjectHandle>, MovieError> {
+        let Some(handle) = self.active_movie() else {
+            return Ok(None);
+        };
+        let created = self.player.create_array(handle)?;
+        if let Some(obj) = created {
+            self.wrappers.insert(obj);
+        }
+        Ok(created)
+    }
+
+    /// Reports whether live wrapper `object` is a plain object, array, or display object
+    /// (`NATIVE_GFX_BRIDGE.md`, UNVERIFIED). Returns `Ok(None)` when no movie is loaded or `object` is
+    /// not a live registered wrapper.
+    pub fn object_kind(&self, object: AsObjectHandle) -> Result<Option<AsObjectKind>, MovieError> {
+        let Some(handle) = self.active_movie() else {
+            return Ok(None);
+        };
+        if !self.wrappers.contains(&object) {
+            return Ok(None);
+        }
+        self.player.object_kind(handle, object)
     }
 }
 
