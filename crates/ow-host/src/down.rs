@@ -524,10 +524,18 @@ pub struct HostDownState {
 }
 
 impl HostDownState {
-    /// Remaining FFYL bleed-out time in seconds (`0.0` when `bleedout_total <= 0.0` or expired).
+    /// Remaining FFYL bleed-out time in seconds (`0.0` when `bleedout_total` is non-finite, `<= 0.0`, or expired).
     pub fn bleedout_remaining(&self) -> f32 {
-        if self.bleedout_total > 0.0 && self.bleedout_elapsed.is_finite() {
-            (self.bleedout_total - self.bleedout_elapsed).max(0.0)
+        if self.bleedout_total.is_finite()
+            && self.bleedout_total > 0.0
+            && self.bleedout_elapsed.is_finite()
+        {
+            let rem = self.bleedout_total - self.bleedout_elapsed.max(0.0);
+            if rem.is_finite() {
+                rem.clamp(0.0, self.bleedout_total)
+            } else {
+                0.0
+            }
         } else {
             0.0
         }
@@ -535,8 +543,13 @@ impl HostDownState {
 
     /// Remaining FFYL bleed-out fraction in `[0.0, 1.0]`.
     pub fn bleedout_fraction(&self) -> f32 {
-        if self.bleedout_total > 0.0 {
-            (self.bleedout_remaining() / self.bleedout_total).clamp(0.0, 1.0)
+        if self.bleedout_total.is_finite() && self.bleedout_total > 0.0 {
+            let frac = self.bleedout_remaining() / self.bleedout_total;
+            if frac.is_finite() {
+                frac.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
         } else {
             0.0
         }
@@ -3708,12 +3721,16 @@ impl HostPlayDownRuntime {
     /// Remaining Second Wind post-recovery invulnerability grace frame in seconds (`0.0` when inactive;
     /// **UNVERIFIED** host feel stand-in).
     pub fn second_wind_invuln_remaining_sec(&self) -> f32 {
-        self.second_wind_invuln_sec
+        if self.second_wind_invuln_sec.is_finite() {
+            self.second_wind_invuln_sec.max(0.0)
+        } else {
+            0.0
+        }
     }
 
     /// True while the brief post-Second-Wind invulnerability grace frame is active (**UNVERIFIED**).
     pub fn is_second_wind_invulnerable(&self) -> bool {
-        self.second_wind_invuln_sec > 0.0
+        self.second_wind_invuln_sec.is_finite() && self.second_wind_invuln_sec > 0.0
     }
 
     /// Triggers Second Wind recovery when currently in [`DownPhase::Downed`], restoring full shield
@@ -3906,6 +3923,10 @@ impl HostPlayDownRuntime {
                         self.recent_downs = 0;
                         self.time_since_last_down_sec = 0.0;
                         self.give_up_hold_sec = 0.0;
+                        self.second_wind_flash_sec = 0.0;
+                        self.second_wind_invuln_sec = 0.0;
+                        self.heartbeat_phase_rad = 0.0;
+                        self.pending_cost_notice = None;
                         self.respawn_flash_sec = HOST_PLAY_RESPAWN_FLASH_SEC;
                         self.respawn_count = self.respawn_count.saturating_add(1);
                         self.rerez_elapsed_sec = 0.0;
