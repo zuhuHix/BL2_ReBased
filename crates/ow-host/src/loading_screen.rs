@@ -1131,6 +1131,249 @@ pub fn smooth_progress_step(current: f32, target: f32, dt_sec: f32) -> f32 {
     }
 }
 
+/// Monotonic smooth progress bar interpolation clamped to `[0.0, 1.0]` (`UNVERIFIED` host timing).
+///
+/// Unlike [`smooth_progress_step`], this helper NEVER slides backward: if `target < current`,
+/// `current` is returned unchanged. Non-finite inputs (`NaN`, `Inf`) and non-positive `dt_sec`
+/// are guarded safely without panicking.
+pub fn smooth_progress_01(current: f32, target: f32, dt_sec: f32) -> f32 {
+    let cur = clamp_unit_fraction(current);
+    let tgt = clamp_unit_fraction(target).max(cur);
+    if (tgt - cur) <= 0.0015 {
+        return tgt;
+    }
+    if !dt_sec.is_finite() || dt_sec <= 0.0 {
+        return cur;
+    }
+    let dt = dt_sec.min(MAX_ANIM_DT_SEC);
+    // Bounded ease-out blend factor in [0, 1] without transcendental libm calls (N3 clean).
+    let t = (dt * 6.5).clamp(0.0, 1.0);
+    let blend = (t * (2.0 - t)).clamp(0.0, 1.0);
+    let next = (cur + (tgt - cur) * blend).clamp(cur, tgt);
+    if (tgt - next) <= 0.0015 {
+        tgt
+    } else {
+        next
+    }
+}
+
+/// Clean-room region display banner metadata for loading screen headers (`UNVERIFIED` host copy).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegionDisplayBanner {
+    pub package_stem: String,
+    pub title: String,
+    pub subtitle: String,
+    pub is_first_hour_region: bool,
+}
+
+/// Resolves a clean display banner (title, subtitle, package stem) for any map name.
+///
+/// Aligns with [`MapLoadingCard::for_map`] and [`friendly_map_title`].
+pub fn region_display_banner(map_name: &str) -> RegionDisplayBanner {
+    if let Some(known) = VerticalSliceLoadingMap::from_map_name(map_name) {
+        let card = MapLoadingCard::for_vertical_slice(known);
+        return RegionDisplayBanner {
+            package_stem: card.package_stem,
+            title: card.title,
+            subtitle: card.region_subtitle,
+            is_first_hour_region: true,
+        };
+    }
+    let stem = normalize_map_stem(map_name);
+    let package_stem = if stem.is_empty() {
+        "PANDORA".to_string()
+    } else {
+        stem.to_string()
+    };
+    RegionDisplayBanner {
+        package_stem,
+        title: friendly_map_title(map_name),
+        subtitle: String::new(),
+        is_first_hour_region: false,
+    }
+}
+
+/// Own-words clean-room gameplay hints for `Glacial_P` (zero verbatim game tips; `UNVERIFIED`).
+const HINTS_GLACIAL: &[&str] = &[
+    "Check open lockers and frozen crates before leaving shelter.",
+    "Aim slightly high on crouched enemies to land cleaner critical hits.",
+    "Shields recharge faster once you break line of sight behind cover.",
+    "Watch for glowing loot beams on the snow after clearing a pack.",
+];
+
+/// Own-words clean-room gameplay hints for `SouthernShelf_P` (zero verbatim game tips; `UNVERIFIED`).
+const HINTS_SOUTHERN_SHELF: &[&str] = &[
+    "Compare elemental damage-over-time stats when swapping sidearms.",
+    "Explosive barrels along catwalks can soften armored raiders quickly.",
+    "Return to vending machines near the ridge to top up ammo before a push.",
+    "High ground on the docks lets you spot flanking psychos early.",
+];
+
+/// Own-words clean-room gameplay hints for `Ice_P` (zero verbatim game tips; `UNVERIFIED`).
+const HINTS_THREE_HORNS_DIVIDE: &[&str] = &[
+    "Open fields reward longer-range optics or disciplined burst fire.",
+    "Keep an eye on your radar ring for distant patrols and ambush packs.",
+    "Fast-travel stations shorten trips back to town between errands.",
+    "Matching weapon elements to enemy defenses saves ammunition.",
+];
+
+/// Own-words clean-room gameplay hints for `Sanctuary_P` (zero verbatim game tips; `UNVERIFIED`).
+const HINTS_SANCTUARY: &[&str] = &[
+    "Visit town vendors periodically as gear scales with your level.",
+    "Use storage lockers to hold favorite weapons for later encounters.",
+    "Spend unspent skill points before heading back out into the field.",
+    "Check the mission tracker to pick your next objective before traveling.",
+];
+
+/// Own-words clean-room general gameplay hints shared across all regions (`UNVERIFIED`).
+const HINTS_GENERAL: &[&str] = &[
+    "Reloading behind hard cover keeps your shield recharge uninterrupted.",
+    "Sprinting while moving sideways helps evade slow projectile salvos.",
+    "Different weapon manufacturers trade magazine size for fire rate or accuracy.",
+    "Crouching narrows hip-fire spread when aiming without scopes.",
+];
+
+/// Returns the static clean-room hint pool for a given map name (region-specific hints first,
+/// followed by general hints; zero verbatim Gearbox prose; `UNVERIFIED`).
+pub fn region_hint_pool(map_name: &str) -> Vec<&'static str> {
+    let mut out = Vec::with_capacity(8);
+    match VerticalSliceLoadingMap::from_map_name(map_name) {
+        Some(VerticalSliceLoadingMap::Glacial) => out.extend_from_slice(HINTS_GLACIAL),
+        Some(VerticalSliceLoadingMap::SouthernShelf) => {
+            out.extend_from_slice(HINTS_SOUTHERN_SHELF);
+        }
+        Some(VerticalSliceLoadingMap::ThreeHornsDivide) => {
+            out.extend_from_slice(HINTS_THREE_HORNS_DIVIDE);
+        }
+        Some(VerticalSliceLoadingMap::Sanctuary) => out.extend_from_slice(HINTS_SANCTUARY),
+        None => {}
+    }
+    out.extend_from_slice(HINTS_GENERAL);
+    out
+}
+
+/// Non-repeating, session-seeded deck of clean-room loading screen gameplay hints (`UNVERIFIED`).
+///
+/// Deals every hint in the region's deck once before reshuffling deterministically for the next
+/// cycle, guaranteeing no back-to-back repeat across cycle boundaries when `total_hints() > 1`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadingHintDeck {
+    banner: RegionDisplayBanner,
+    hints: Vec<&'static str>,
+    order: Vec<usize>,
+    cursor: usize,
+    cycle: u64,
+    seed: u64,
+    last_drawn: Option<usize>,
+}
+
+impl LoadingHintDeck {
+    /// Builds a new region-aware hint deck for `map_name` with deterministic session `seed`.
+    pub fn for_map(map_name: &str, seed: u64) -> Self {
+        let banner = region_display_banner(map_name);
+        let hints = region_hint_pool(map_name);
+        let mut deck = Self {
+            banner,
+            hints,
+            order: Vec::new(),
+            cursor: 0,
+            cycle: 0,
+            seed,
+            last_drawn: None,
+        };
+        deck.reshuffle_cycle();
+        deck
+    }
+
+    fn splitmix64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn reshuffle_cycle(&mut self) {
+        let len = self.hints.len();
+        self.order.clear();
+        self.order.reserve(len);
+        for i in 0..len {
+            self.order.push(i);
+        }
+        let mut rng = self
+            .seed
+            .wrapping_add(self.cycle.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        for i in (1..len).rev() {
+            let j = (Self::splitmix64(&mut rng) as usize) % (i + 1);
+            self.order.swap(i, j);
+        }
+        // Prevent immediate back-to-back repeat across cycle boundaries.
+        if len > 1
+            && let Some(prev) = self.last_drawn
+            && self.order.first().copied() == Some(prev)
+        {
+            self.order.swap(0, len - 1);
+        }
+        self.cursor = 0;
+    }
+
+    /// Draws the next non-repeating hint from the deck, reshuffling once the cycle empties.
+    pub fn next_hint(&mut self) -> &'static str {
+        if self.hints.is_empty() {
+            return "";
+        }
+        if self.cursor >= self.order.len() {
+            self.cycle = self.cycle.wrapping_add(1);
+            self.reshuffle_cycle();
+        }
+        let idx = self.order.get(self.cursor).copied().unwrap_or(0);
+        self.cursor = self.cursor.saturating_add(1);
+        self.last_drawn = Some(idx);
+        self.hints.get(idx).copied().unwrap_or("")
+    }
+
+    /// Peeks the most recently drawn hint (or the upcoming hint if none was drawn yet).
+    pub fn peek_current(&self) -> &'static str {
+        if self.hints.is_empty() {
+            return "";
+        }
+        let idx = self
+            .last_drawn
+            .or_else(|| self.order.first().copied())
+            .unwrap_or(0);
+        self.hints.get(idx).copied().unwrap_or("")
+    }
+
+    /// Returns how many hints remain undrawn in the current non-repeating cycle.
+    pub fn remaining_in_cycle(&self) -> usize {
+        self.order.len().saturating_sub(self.cursor)
+    }
+
+    /// Total number of hints in this deck.
+    pub fn total_hints(&self) -> usize {
+        self.hints.len()
+    }
+
+    /// Current cycle number (increments after every full pass through the deck).
+    pub fn cycle(&self) -> u64 {
+        self.cycle
+    }
+
+    /// Associated region display banner metadata.
+    pub fn region_banner(&self) -> &RegionDisplayBanner {
+        &self.banner
+    }
+
+    /// Resets the deck back to cycle 0 with a new deterministic seed.
+    pub fn reset_with_seed(&mut self, seed: u64) {
+        self.seed = seed;
+        self.cycle = 0;
+        self.cursor = 0;
+        self.last_drawn = None;
+        self.reshuffle_cycle();
+    }
+}
+
 /// Deterministic rotating loading-tip carousel supporting dynamic extraction from cooked `.int`
 /// localization files and `Movies/<MapName>.txt` cue scripts (zero verbatim game tips embedded per
 /// `AGENTS.md` rule 1).

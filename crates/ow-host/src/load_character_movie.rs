@@ -624,6 +624,283 @@ impl LoadCharacterState {
     pub fn is_active(&self) -> bool {
         self.outcome.is_none()
     }
+
+    /// Reorders entries according to `mode` while keeping `"Create New <Class>"` entries grouped
+    /// cleanly at the end in their original order (`UNVERIFIED` host picker UX).
+    pub fn sort_entries(&mut self, mode: CharacterPickerSortMode) {
+        let selected_key = self
+            .selected_entry()
+            .map(|e| (e.is_create_new(), e.character_name.clone(), e.map_name.clone()));
+        let mut saves: Vec<LoadCharacterEntry> = Vec::new();
+        let mut create_new: Vec<LoadCharacterEntry> = Vec::new();
+        for entry in self.entries.drain(..) {
+            if entry.is_create_new() {
+                create_new.push(entry);
+            } else {
+                saves.push(entry);
+            }
+        }
+        sort_save_entries(&mut saves, mode);
+        saves.extend(create_new);
+        self.entries = saves;
+
+        // Keep selection anchored on the previously selected item when possible.
+        if let Some((is_new, name, map)) = selected_key
+            && let Some(new_idx) = self
+                .entries
+                .iter()
+                .position(|e| e.is_create_new() == is_new && e.character_name == name && e.map_name == map)
+        {
+            self.selected_index = new_idx;
+        } else {
+            self.selected_index = self.selected_index.min(self.entries.len().saturating_sub(1));
+        }
+        if self.selected_index < self.top_index {
+            self.top_index = self.selected_index;
+        } else if self.selected_index >= self.top_index.saturating_add(self.visible_slots) {
+            self.top_index = self
+                .selected_index
+                .saturating_sub(self.visible_slots)
+                .saturating_add(1);
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Rich Save-Slot Formatting & Deterministic Picker Sorting (`UNVERIFIED` host UX)
+// ------------------------------------------------------------------------------------------------
+
+/// Deterministic sort orders for the save-slot / character picker (`UNVERIFIED` host UX).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CharacterPickerSortMode {
+    /// Highest play-time / recency proxy first, breaking ties deterministically by slot then name.
+    Recent,
+    /// Highest Vault Hunter level first, breaking ties by name then slot.
+    Level,
+    /// Case-insensitive Unicode-safe character name ascending, breaking ties by level desc then slot.
+    Name,
+    /// Numeric save slot ascending (`.owsv` slot or `.sav` `save_game_id`), unslotted last.
+    Slot,
+}
+
+/// Human-readable Title Case map name for save slot summaries (`UNVERIFIED` host display labels).
+pub fn human_readable_map_name(map_name: &str) -> String {
+    let trimmed = map_name.trim();
+    if trimmed.is_empty() {
+        return "Pandora".to_string();
+    }
+    let stem = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let stem = stem
+        .strip_suffix(".upk")
+        .or_else(|| stem.strip_suffix(".UPK"))
+        .unwrap_or(stem);
+    match stem.to_ascii_lowercase().as_str() {
+        "glacial_p" | "glacial" | "glacialintro_p" | "glacialintro" => "Windshear Waste".to_string(),
+        "southernshelf_p" | "southernshelf" => "Southern Shelf".to_string(),
+        "southernshelfboss_p" => "Southern Shelf - Bay".to_string(),
+        "ice_p" | "ice" => "Three Horns - Divide".to_string(),
+        "sanctuary_p" | "sanctuary" | "sanctuaryair_p" => "Sanctuary".to_string(),
+        _ => title_case_ascii_words(&friendly_map_title(trimmed)),
+    }
+}
+
+fn title_case_ascii_words(upper: &str) -> String {
+    let mut out = String::with_capacity(upper.len());
+    let mut start_of_word = true;
+    for ch in upper.chars() {
+        if ch.is_alphabetic() {
+            if start_of_word {
+                for up in ch.to_uppercase() {
+                    out.push(up);
+                }
+                start_of_word = false;
+            } else {
+                for lo in ch.to_lowercase() {
+                    out.push(lo);
+                }
+            }
+        } else {
+            out.push(ch);
+            start_of_word = ch.is_whitespace() || ch == '-' || ch == '/';
+        }
+    }
+    out
+}
+
+/// Formats a currency integer with ASCII thousands separators (`12345` -> `"12,345"`).
+pub fn format_currency_commas(amount: u32) -> String {
+    let digits = amount.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (len - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Rich formatted summary for one save-slot or discovered BL2 PC `.sav` entry (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CharacterSlotSummary {
+    pub slot_label: String,
+    pub character_name: String,
+    pub class_label: String,
+    pub level: u32,
+    pub level_label: String,
+    pub map_name: String,
+    pub cash: u32,
+    pub eridium: u32,
+    pub currency_readout: String,
+    pub active_mission: String,
+    pub is_create_new: bool,
+    pub summary_line: String,
+}
+
+impl LoadCharacterEntry {
+    /// Returns numeric slot ID when available (`.owsv` slot or BL2 `.sav` `save_game_id`).
+    pub fn slot_number(&self) -> Option<u32> {
+        match &self.kind {
+            LoadCharacterEntryKind::SavedOwsv { slot, save, .. } => {
+                (*slot).or((save.save_slot_id > 0).then_some(save.save_slot_id))
+            }
+            LoadCharacterEntryKind::SavedBl2 { summary, .. } => {
+                (summary.save_game_id > 0).then_some(summary.save_game_id)
+            }
+            LoadCharacterEntryKind::CreateNew { .. } => None,
+        }
+    }
+
+    /// Returns `(cash, eridium)` wallet amounts for saved entries (`(0, 0)` for `CreateNew`).
+    pub fn wallet_currencies(&self) -> (u32, u32) {
+        match &self.kind {
+            LoadCharacterEntryKind::SavedOwsv { save, .. } => {
+                (save.wallet.money, save.wallet.eridium)
+            }
+            LoadCharacterEntryKind::SavedBl2 { summary, .. } => {
+                (summary.money, summary.eridium)
+            }
+            LoadCharacterEntryKind::CreateNew { .. } => (0, 0),
+        }
+    }
+
+    /// Returns total recorded play time in seconds (`0.0` for `CreateNew` or non-finite values).
+    pub fn play_time_seconds(&self) -> f64 {
+        let raw = match &self.kind {
+            LoadCharacterEntryKind::SavedOwsv { save, .. } => save.world.play_time_seconds,
+            LoadCharacterEntryKind::SavedBl2 { summary, .. } => {
+                f64::from(summary.total_play_time_seconds)
+            }
+            LoadCharacterEntryKind::CreateNew { .. } => 0.0,
+        };
+        if raw.is_finite() && raw > 0.0 {
+            raw
+        } else {
+            0.0
+        }
+    }
+
+    /// Produces a rich, Unicode-safe display summary with class label, level, human-readable map
+    /// name, cash/Eridium readout, and active mission label (`UNVERIFIED` host formatting).
+    pub fn format_slot_summary(&self) -> CharacterSlotSummary {
+        let is_create_new = self.is_create_new();
+        let class_label = if self.class_title.trim().is_empty() {
+            self.class.class_title().to_string()
+        } else {
+            self.class_title.trim().to_string()
+        };
+        let char_name = if self.character_name.trim().is_empty() {
+            class_label.clone()
+        } else {
+            self.character_name.trim().to_string()
+        };
+        let level = self.level.max(1);
+        let level_label = format!("Lv.{level}");
+        let map_name = human_readable_map_name(&self.map_name);
+        let (cash, eridium) = self.wallet_currencies();
+        let currency_readout = if is_create_new {
+            String::new()
+        } else {
+            format!("${} | {} Eridium", format_currency_commas(cash), format_currency_commas(eridium))
+        };
+        let active_mission = if is_create_new {
+            "New Campaign".to_string()
+        } else if self.active_mission.trim().is_empty() {
+            map_name.clone()
+        } else {
+            self.active_mission.trim().to_string()
+        };
+        let slot_label = match self.slot_number() {
+            Some(n) => format!("Slot {n}"),
+            None if is_create_new => "New".to_string(),
+            None => "Import".to_string(),
+        };
+        let summary_line = if is_create_new {
+            format!("[{slot_label}] {char_name} ({class_label}, {level_label}) - {map_name}")
+        } else {
+            format!(
+                "[{slot_label}] {char_name} - {class_label} {level_label} | {map_name} | {currency_readout} | {active_mission}"
+            )
+        };
+        CharacterSlotSummary {
+            slot_label,
+            character_name: char_name,
+            class_label,
+            level,
+            level_label,
+            map_name,
+            cash,
+            eridium,
+            currency_readout,
+            active_mission,
+            is_create_new,
+            summary_line,
+        }
+    }
+}
+
+fn normalized_sort_name(entry: &LoadCharacterEntry) -> String {
+    let base = if entry.character_name.trim().is_empty() {
+        entry.class_title.trim()
+    } else {
+        entry.character_name.trim()
+    };
+    base.chars().flat_map(char::to_lowercase).collect()
+}
+
+/// Deterministically sorts saved entries in place according to `mode`.
+pub fn sort_save_entries(entries: &mut [LoadCharacterEntry], mode: CharacterPickerSortMode) {
+    entries.sort_by(|a, b| {
+        let slot_a = a.slot_number().unwrap_or(u32::MAX);
+        let slot_b = b.slot_number().unwrap_or(u32::MAX);
+        let name_a = normalized_sort_name(a);
+        let name_b = normalized_sort_name(b);
+        match mode {
+            CharacterPickerSortMode::Recent => {
+                let ta = a.play_time_seconds().to_bits();
+                let tb = b.play_time_seconds().to_bits();
+                b.play_time_seconds()
+                    .total_cmp(&a.play_time_seconds())
+                    .then_with(|| tb.cmp(&ta))
+                    .then_with(|| slot_a.cmp(&slot_b))
+                    .then_with(|| name_a.cmp(&name_b))
+            }
+            CharacterPickerSortMode::Level => b
+                .level
+                .cmp(&a.level)
+                .then_with(|| name_a.cmp(&name_b))
+                .then_with(|| slot_a.cmp(&slot_b)),
+            CharacterPickerSortMode::Name => name_a
+                .cmp(&name_b)
+                .then_with(|| b.level.cmp(&a.level))
+                .then_with(|| slot_a.cmp(&slot_b)),
+            CharacterPickerSortMode::Slot => slot_a
+                .cmp(&slot_b)
+                .then_with(|| name_a.cmp(&name_b))
+                .then_with(|| b.level.cmp(&a.level)),
+        }
+    });
 }
 
 // ------------------------------------------------------------------------------------------------
