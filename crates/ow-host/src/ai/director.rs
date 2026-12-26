@@ -57,6 +57,43 @@ pub fn bad_maw_riot_shield_blocks_hit(
     (facing_dot.is_finite() && facing_dot >= BAD_MAW_SHIELD_CONE_COS).then_some(facing_dot)
 }
 
+/// Evaluates whether an incoming non-splash attack from `incoming_origin_uu` targeting `hit_zone`
+/// is deflected by an enemy's frontal physical shield ([`FirstHourEnemySubtype::BadMaw`] or
+/// [`FirstHourEnemySubtype::NomadShieldBearer`]).
+///
+/// - Only [`EnemyShieldHitZone::Body`] is deflected; [`EnemyShieldHitZone::Head`], [`EnemyShieldHitZone::Feet`],
+///   flanking/rear origins, explosive splash (`is_splash == true`), Phaselock, stagger, and sustained-stagger
+///   expose windows (`shield_expose_remaining_sec > 0.0`) bypass cleanly (`UNVERIFIED` host stand-in).
+pub fn frontal_shield_blocks_hit(
+    enemy: &WorldEnemyInstance,
+    incoming_origin_uu: [f64; 3],
+    is_splash: bool,
+    hit_zone: EnemyShieldHitZone,
+) -> Option<f64> {
+    if is_splash
+        || hit_zone != EnemyShieldHitZone::Body
+        || !enemy.is_alive()
+        || !enemy.has_frontal_shield()
+        || enemy.is_shield_exposed()
+        || !enemy.yaw_deg.is_finite()
+        || !enemy.location.iter().all(|c| c.is_finite())
+        || !incoming_origin_uu.iter().all(|c| c.is_finite())
+    {
+        return None;
+    }
+    let (to_x, to_y) = unit_dir_2d(enemy.location, incoming_origin_uu)?;
+    let yaw_rad = f64::from(enemy.yaw_deg) * (std::f64::consts::PI / 180.0);
+    let fwd_x = cos_f64(yaw_rad);
+    let fwd_y = sin_f64(yaw_rad);
+    let facing_dot = fwd_x * to_x + fwd_y * to_y;
+    let cone_cos = if enemy.subtype == FirstHourEnemySubtype::BadMaw {
+        BAD_MAW_SHIELD_CONE_COS
+    } else {
+        NOMAD_SHIELD_CONE_COS
+    };
+    (facing_dot.is_finite() && facing_dot >= cone_cos).then_some(facing_dot)
+}
+
 /// Deterministic encounter director that spawns world enemies from [`WorldEnemySpawnPoint`] dens as the player
 /// approaches, steps melee/ranged combat AI, ticks elemental DoTs & Slag multipliers, recharges shields, emits
 /// [`EnemyLootExplosion`] on death, and manages leash returns & timed den respawns (HOST STAND-IN, UNVERIFIED).
@@ -78,6 +115,7 @@ pub struct WorldEncounterDirector {
     pending_sfx_events: Vec<crate::early_campaign::StoryWorldSfxEvent>,
     pending_shield_blocks: Vec<RiotShieldBlockEvent>,
     shield_ricochet_cooldown_sec: f32,
+    dropped_live_grenades: Vec<DroppedLiveGrenade>,
     multi_wave_encounters: Vec<MultiWaveRuntimeState>,
     bark_coordinator: CombatBarkCoordinator,
 }
@@ -154,9 +192,43 @@ impl WorldEncounterDirector {
             pending_sfx_events: Vec::new(),
             pending_shield_blocks: Vec::new(),
             shield_ricochet_cooldown_sec: 0.0,
+            dropped_live_grenades: Vec::new(),
             multi_wave_encounters: Vec::new(),
             bark_coordinator: CombatBarkCoordinator::new(),
         }
+    }
+
+    /// Inspects live grenades dropped by headshotted/killed armed Suicide Psychos (`UNVERIFIED`).
+    pub fn dropped_live_grenades(&self) -> &[DroppedLiveGrenade] {
+        &self.dropped_live_grenades
+    }
+
+    /// Applies a sanitized [`BadassModifier`] to an alive enemy, scaling HP/shield pools and clamping
+    /// `scale_factor` strictly to `1.25..=1.40` (`UNVERIFIED` host stand-in).
+    pub fn apply_badass_modifier(&mut self, entity_id: u64, modifier: BadassModifier) -> bool {
+        let Some(enemy) = self.enemies.get_mut(&entity_id) else {
+            return false;
+        };
+        if !enemy.is_alive() {
+            return false;
+        }
+        let m = modifier.sanitized();
+        let prev_hp_mult = enemy.badass_modifier.map(|p| p.sanitized().hp_mult).unwrap_or(1.0);
+        let prev_sh_mult = enemy.badass_modifier.map(|p| p.sanitized().shield_mult).unwrap_or(1.0);
+        let hp_frac = enemy.health_fraction();
+        let sh_frac = if enemy.max_shield > 0.0 {
+            enemy.shield_fraction()
+        } else {
+            1.0
+        };
+        let base_hp = (enemy.max_hp / prev_hp_mult).max(1.0);
+        let base_sh = (enemy.max_shield / prev_sh_mult).max(0.0);
+        enemy.max_hp = (base_hp * m.hp_mult).max(1.0);
+        enemy.hp = (enemy.max_hp * hp_frac).clamp(1.0, enemy.max_hp);
+        enemy.max_shield = (base_sh * m.shield_mult).max(0.0);
+        enemy.shield = (enemy.max_shield * sh_frac).clamp(0.0, enemy.max_shield);
+        enemy.badass_modifier = Some(m);
+        true
     }
 
     /// Inspects queued Bad Maw frontal riot-shield deflection events not yet drained (`UNVERIFIED`).
@@ -402,6 +474,7 @@ impl WorldEncounterDirector {
         };
         let mag_capacity = default_mag_capacity_for_enemy(spec.archetype, subtype);
 
+        let badass_modifier = blueprint.as_ref().and_then(|bp| bp.infer_badass_modifier());
         let inst = WorldEnemyInstance {
             entity_id,
             spawn_id,
@@ -473,6 +546,12 @@ impl WorldEncounterDirector {
             reload_remaining_sec: 0.0,
             flank_switch_count: 0,
             death_bark_emitted: false,
+            shield_expose_remaining_sec: 0.0,
+            shield_stagger_accum_frac: 0.0,
+            psycho_frenzy_active: false,
+            suicide_fuse: (subtype == FirstHourEnemySubtype::SuicidePsycho)
+                .then(SuicidePsychoFuseState::default),
+            badass_modifier,
         };
         self.enemies.insert(entity_id, inst);
         Some(entity_id)
@@ -742,6 +821,7 @@ impl WorldEncounterDirector {
             };
             let mag_capacity = default_mag_capacity_for_enemy(sp.archetype, subtype);
 
+            let badass_modifier = sp.blueprint.as_ref().and_then(|bp| bp.infer_badass_modifier());
             let inst = WorldEnemyInstance {
                 entity_id,
                 spawn_id: sp.id.clone(),
@@ -816,6 +896,12 @@ impl WorldEncounterDirector {
                 reload_remaining_sec: 0.0,
                 flank_switch_count: 0,
                 death_bark_emitted: false,
+                shield_expose_remaining_sec: 0.0,
+                shield_stagger_accum_frac: 0.0,
+                psycho_frenzy_active: false,
+                suicide_fuse: (subtype == FirstHourEnemySubtype::SuicidePsycho)
+                    .then(SuicidePsychoFuseState::default),
+                badass_modifier,
             };
             self.enemies.insert(entity_id, inst);
             spawned.push(entity_id);
@@ -869,6 +955,11 @@ impl WorldEncounterDirector {
         enemy.boom_turret_mounted = subtype == FirstHourEnemySubtype::BoomTurret;
         if subtype == FirstHourEnemySubtype::BadMaw {
             enemy.is_boss = true;
+        }
+        if subtype == FirstHourEnemySubtype::SuicidePsycho && enemy.suicide_fuse.is_none() {
+            enemy.suicide_fuse = Some(SuicidePsychoFuseState::default());
+        } else if subtype != FirstHourEnemySubtype::SuicidePsycho {
+            enemy.suicide_fuse = None;
         }
         enemy.mag_capacity = default_mag_capacity_for_enemy(enemy.archetype, subtype);
         enemy.mag_rounds_remaining = enemy.mag_capacity;
@@ -1154,19 +1245,50 @@ impl WorldEncounterDirector {
         incoming_origin_uu: [f64; 3],
         is_splash: bool,
     ) -> Option<WorldEnemyDamageOutcome> {
+        self.apply_damage_from_origin_with_zone(
+            entity_id,
+            raw_damage,
+            element,
+            impact,
+            incoming_origin_uu,
+            is_splash,
+            EnemyShieldHitZone::Body,
+        )
+    }
+
+    /// Zone-aware variant of [`Self::apply_damage_from_origin`]: frontal physical shields on
+    /// `BadMaw` and `NomadShieldBearer` deflect non-splash [`EnemyShieldHitZone::Body`] bullets,
+    /// while [`EnemyShieldHitZone::Head`], [`EnemyShieldHitZone::Feet`], flanks, explosive splash,
+    /// and stagger-expose windows bypass cleanly (`UNVERIFIED` host stand-in).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_damage_from_origin_with_zone(
+        &mut self,
+        entity_id: u64,
+        raw_damage: f32,
+        element: Option<ElementalDotKind>,
+        impact: EnemyHitImpactKind,
+        incoming_origin_uu: [f64; 3],
+        is_splash: bool,
+        hit_zone: EnemyShieldHitZone,
+    ) -> Option<WorldEnemyDamageOutcome> {
         if !raw_damage.is_finite() || raw_damage <= 0.0 {
             return None;
         }
-        let blocked_dot = {
+        let (blocked_dot, cue_tag) = {
             let enemy = self.enemies.get_mut(&entity_id)?;
             if !enemy.is_alive() {
                 return None;
             }
-            let dot = bad_maw_riot_shield_blocks_hit(enemy, incoming_origin_uu, is_splash);
+            let dot = frontal_shield_blocks_hit(enemy, incoming_origin_uu, is_splash, hit_zone);
             if dot.is_some() {
                 enemy.provoked = true;
             }
-            dot
+            let tag = if enemy.subtype == FirstHourEnemySubtype::BadMaw {
+                BAD_MAW_SHIELD_RICOCHET_SFX
+            } else {
+                NOMAD_SHIELD_RICOCHET_SFX
+            };
+            (dot, tag)
         };
         if let Some(facing_dot) = blocked_dot {
             if self.pending_shield_blocks.len() < MAX_PENDING_SHIELD_BLOCKS {
@@ -1175,7 +1297,7 @@ impl WorldEncounterDirector {
                     hit_origin_uu: incoming_origin_uu,
                     facing_dot,
                     blocked_raw_damage: raw_damage,
-                    cue_tag: BAD_MAW_SHIELD_RICOCHET_SFX,
+                    cue_tag,
                 });
             }
             if self.shield_ricochet_cooldown_sec <= 0.0
@@ -1183,7 +1305,7 @@ impl WorldEncounterDirector {
             {
                 self.shield_ricochet_cooldown_sec = BAD_MAW_SHIELD_RICOCHET_SFX_COOLDOWN_SEC;
                 self.pending_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
-                    event_name: BAD_MAW_SHIELD_RICOCHET_SFX,
+                    event_name: cue_tag,
                     position_uu: [
                         enemy.location[0] as f32,
                         enemy.location[1] as f32,
@@ -1266,7 +1388,11 @@ impl WorldEncounterDirector {
 
         enemy.provoked = true;
 
-        let mut remaining_raw = raw_damage * fire_resist * tech_vuln_mult;
+        let badass_resist = enemy
+            .badass_modifier
+            .map(|m| m.incoming_element_mult(element))
+            .unwrap_or(1.0);
+        let mut remaining_raw = raw_damage * fire_resist * badass_resist * tech_vuln_mult;
         if remaining_raw <= 0.0 {
             return Some(WorldEnemyDamageOutcome {
                 shield_damage: 0.0,
@@ -1334,6 +1460,25 @@ impl WorldEncounterDirector {
             enemy.reload_remaining_sec = 0.0;
             enemy.attack_cooldown_sec = 0.0;
             enemy.death_elapsed_sec = 0.0;
+            // Suicide Psycho live-grenade drop counterplay: if killed/headshotted while fuse is armed,
+            // drop the live grenade on the floor to keep ticking (`UNVERIFIED` host stand-in).
+            if enemy.subtype == FirstHourEnemySubtype::SuicidePsycho
+                && let Some(ref mut fuse) = enemy.suicide_fuse
+                && fuse.armed
+                && !fuse.dropped_on_kill
+                && fuse.remaining_fuse_sec > 0.0
+                && self.dropped_live_grenades.len() < MAX_DROPPED_LIVE_GRENADES
+            {
+                fuse.dropped_on_kill = true;
+                self.dropped_live_grenades.push(DroppedLiveGrenade {
+                    source_entity_id: entity_id,
+                    origin_uu: enemy.location,
+                    remaining_fuse_sec: fuse.remaining_fuse_sec.clamp(0.10, SUICIDE_PSYCHO_FUSE_SEC),
+                    blast_radius_uu: fuse.blast_radius_uu,
+                    damage: (enemy.attack_damage() * SUICIDE_PSYCHO_BLAST_DAMAGE_MULT).max(10.0),
+                    element: enemy.effective_attack_element(),
+                });
+            }
             if !enemy.death_bark_emitted {
                 enemy.death_bark_emitted = true;
                 let _ = self
@@ -1365,7 +1510,6 @@ impl WorldEncounterDirector {
                 let origin = [enemy.location[0] as f32, enemy.location[1] as f32, enemy.location[2] as f32];
                 let enemy_level = enemy.enemy_level;
                 let is_boss = enemy.is_boss;
-                let archetype = enemy.archetype;
                 let kill_index = self.total_kills.wrapping_add(1);
                 let seed = splitmix64(
                     self.world_seed
@@ -1374,7 +1518,7 @@ impl WorldEncounterDirector {
                 );
                 let base_xp = enemy.xp_reward();
                 let xp_awarded = base_xp.saturating_add(base_xp.saturating_mul(enemy_level.saturating_sub(1)) / 5);
-                let drop_count = archetype.loot_drop_count();
+                let drop_count = enemy.effective_loot_drop_count();
                 let cash_base = if is_boss { 250u32 } else { 25u32 };
                 let cash_var = ((seed >> 16) as u32) % (if is_boss { 200 } else { 35 });
                 let cash_amount = cash_base
@@ -1427,6 +1571,28 @@ impl WorldEncounterDirector {
                     .bark_coordinator
                     .try_emit(enemy, EnemyCombatBarkKind::BossPhaseShift, false);
             }
+            // Psycho & Suicide Psycho frenzy rush below 40% HP (`UNVERIFIED` host stand-in).
+            if matches!(
+                enemy.subtype,
+                FirstHourEnemySubtype::BanditPsycho | FirstHourEnemySubtype::SuicidePsycho
+            ) && !enemy.psycho_frenzy_active
+                && hp_frac_after < PSYCHO_FRENZY_HEALTH_FRAC
+            {
+                enemy.psycho_frenzy_active = true;
+                let _ = self
+                    .bark_coordinator
+                    .try_emit(enemy, EnemyCombatBarkKind::MeleeCharge, false);
+            }
+            // Nomad door-shield sustained-stagger expose window (`UNVERIFIED` host stand-in).
+            if enemy.subtype == FirstHourEnemySubtype::NomadShieldBearer && enemy.max_hp > 0.0 {
+                enemy.shield_stagger_accum_frac =
+                    (enemy.shield_stagger_accum_frac + total_damage / enemy.max_hp).min(2.0);
+                if enemy.shield_stagger_accum_frac >= NOMAD_SHIELD_STAGGER_ACCUM_THRESHOLD_FRAC {
+                    enemy.shield_stagger_accum_frac = 0.0;
+                    enemy.shield_expose_remaining_sec =
+                        enemy.shield_expose_remaining_sec.max(NOMAD_SHIELD_EXPOSE_WINDOW_SEC);
+                }
+            }
             // Cooked `BodyClass_PrimalBeast*.InjuredHealthPct = 0.20`: non-boss Bullymongs drop into
             // injured crawl at <= 20% HP; boss enemies (Knuckle Dragger) are strictly exempt.
             if !enemy.is_boss
@@ -1475,6 +1641,11 @@ impl WorldEncounterDirector {
                 )
             {
                 let _ = interrupt_enemy_for_stagger(enemy, dur, stagger_prof.immunity_cooldown_sec);
+                if enemy.has_frontal_shield() {
+                    enemy.shield_expose_remaining_sec =
+                        enemy.shield_expose_remaining_sec.max(NOMAD_SHIELD_EXPOSE_WINDOW_SEC);
+                    enemy.shield_stagger_accum_frac = 0.0;
+                }
             }
             if total_damage >= (enemy.max_hp * 0.05).max(5.0) || impact != EnemyHitImpactKind::BodyHit {
                 let _ = self
@@ -1509,6 +1680,11 @@ impl WorldEncounterDirector {
         }
         let imm = enemy.stagger_profile().immunity_cooldown_sec;
         let _ = interrupt_enemy_for_stagger(enemy, duration_sec, imm);
+        if enemy.has_frontal_shield() {
+            enemy.shield_expose_remaining_sec =
+                enemy.shield_expose_remaining_sec.max(NOMAD_SHIELD_EXPOSE_WINDOW_SEC);
+            enemy.shield_stagger_accum_frac = 0.0;
+        }
         true
     }
 
@@ -1609,6 +1785,7 @@ impl WorldEncounterDirector {
         if !enemy.is_alive()
             || enemy.is_phaselocked()
             || enemy.is_staggered()
+            || enemy.is_leaping()
             || enemy.airborne
             || enemy.injured_crawl
             || enemy.leap_cooldown_sec > 0.0
@@ -1940,6 +2117,34 @@ impl WorldEncounterDirector {
         if self.shield_ricochet_cooldown_sec > 0.0 {
             self.shield_ricochet_cooldown_sec = (self.shield_ricochet_cooldown_sec - dt_sec).max(0.0);
         }
+        // Tick dropped live grenades from killed/headshotted armed Suicide Psychos (`UNVERIFIED`).
+        let mut remaining_dropped = Vec::with_capacity(self.dropped_live_grenades.len());
+        for mut gren in self.dropped_live_grenades.drain(..) {
+            gren.remaining_fuse_sec -= dt_sec;
+            if gren.remaining_fuse_sec <= 0.0 {
+                let d_player = dist_3d(gren.origin_uu, player_location);
+                let player_hit = d_player.is_finite() && d_player <= f64::from(gren.blast_radius_uu);
+                if player_hit {
+                    report.player_melee_damage += gren.damage;
+                }
+                report.suicide_detonations.push(SuicideDetonationEvent {
+                    source_entity_id: gren.source_entity_id,
+                    origin_uu: [
+                        gren.origin_uu[0] as f32,
+                        gren.origin_uu[1] as f32,
+                        gren.origin_uu[2] as f32,
+                    ],
+                    blast_radius_uu: gren.blast_radius_uu,
+                    damage: gren.damage,
+                    player_hit,
+                    from_dropped_grenade: true,
+                    element: gren.element,
+                });
+            } else {
+                remaining_dropped.push(gren);
+            }
+        }
+        self.dropped_live_grenades = remaining_dropped;
         if !self.pending_sfx_events.is_empty() {
             report.world_sfx_events.extend(self.pending_sfx_events.drain(..));
         }
@@ -2284,7 +2489,65 @@ impl WorldEncounterDirector {
             next.boom_cannon_cooldown_sec = (next.boom_cannon_cooldown_sec - dt_sec * cd_rate).max(0.0);
             next.grenade_cooldown_sec = (next.grenade_cooldown_sec - dt_sec * cd_rate).max(0.0);
             next.stagger_immunity_sec = (next.stagger_immunity_sec - dt_sec).max(0.0);
+            next.shield_expose_remaining_sec = (next.shield_expose_remaining_sec - dt_sec).max(0.0);
             next.leash_reaggro_grace_sec = (next.leash_reaggro_grace_sec - dt_sec).max(0.0);
+            // Suicide Psycho live-grenade proximity fuse arming & detonation (`UNVERIFIED` host stand-in).
+            if next.subtype == FirstHourEnemySubtype::SuicidePsycho && !next.is_phaselocked() {
+                let d_player = dist_3d(next.location, player_location);
+                let mut just_armed = false;
+                let mut detonate_now: Option<(f32, f32, Option<ElementalDotKind>)> = None;
+                {
+                    let fuse = next.suicide_fuse.get_or_insert_with(SuicidePsychoFuseState::default);
+                    if !fuse.armed && d_player.is_finite() && d_player <= SUICIDE_PSYCHO_ARM_RANGE_UU {
+                        fuse.armed = true;
+                        fuse.remaining_fuse_sec = SUICIDE_PSYCHO_FUSE_SEC;
+                        just_armed = true;
+                    }
+                    if fuse.armed && !fuse.dropped_on_kill {
+                        fuse.remaining_fuse_sec -= dt_sec;
+                        if fuse.remaining_fuse_sec <= 0.0 {
+                            detonate_now = Some((
+                                fuse.blast_radius_uu,
+                                (next.attack_damage() * SUICIDE_PSYCHO_BLAST_DAMAGE_MULT).max(10.0),
+                                next.effective_attack_element(),
+                            ));
+                        }
+                    }
+                }
+                if just_armed {
+                    let _ = self
+                        .bark_coordinator
+                        .try_emit(&next, EnemyCombatBarkKind::ThrowingGrenade, false);
+                }
+                if let Some((blast_r, blast_dmg, blast_elem)) = detonate_now {
+                    let player_hit = d_player.is_finite() && d_player <= f64::from(blast_r);
+                    if player_hit {
+                        report.player_melee_damage += blast_dmg;
+                    }
+                    report.suicide_detonations.push(SuicideDetonationEvent {
+                        source_entity_id: next.entity_id,
+                        origin_uu: [
+                            next.location[0] as f32,
+                            next.location[1] as f32,
+                            next.location[2] as f32,
+                        ],
+                        blast_radius_uu: blast_r,
+                        damage: blast_dmg,
+                        player_hit,
+                        from_dropped_grenade: false,
+                        element: blast_elem,
+                    });
+                    next.hp = 0.0;
+                    next.state = WorldEnemyAiState::Dead;
+                    next.active_dots.clear();
+                    next.combat_action = EnemyCombatAction::CorpseSettled;
+                    next.death_elapsed_sec = 0.0;
+                    next.loot_emitted = true;
+                    self.bark_coordinator.clear_enemy(id);
+                    self.enemies.insert(id, next);
+                    continue;
+                }
+            }
             if let Some(ref mut ts) = next.technical_state {
                 ts.mg_burst_cooldown_sec = (ts.mg_burst_cooldown_sec - dt_sec * cd_rate).max(0.0);
                 ts.volley_cooldown_sec = (ts.volley_cooldown_sec - dt_sec * cd_rate).max(0.0);
@@ -2885,7 +3148,7 @@ impl WorldEncounterDirector {
                                         flight_time_sec: flight_t as f32,
                                         is_ballistic: true,
                                         damage: (next.attack_damage() * 0.85).max(4.0),
-                                        element: next.archetype.attack_element(),
+                                        element: next.effective_attack_element(),
                                         projectile_kind: EnemyProjectileKind::ThrownBoulder,
                                         blast_radius_uu: 110.0,
                                         knockback_speed_uu_s: 260.0,
@@ -3298,7 +3561,7 @@ impl WorldEncounterDirector {
                                 if remaining_sec <= 0.0 {
                                     if post_los && cur_dist <= attack_range * 1.15 {
                                         let dmg = next.attack_damage();
-                                        let elem = next.archetype.attack_element();
+                                        let elem = next.effective_attack_element();
                                         report.player_melee_damage += dmg;
                                         report.melee_hits.push(EnemyMeleeHit {
                                             attacker_id: next.entity_id,
@@ -3323,7 +3586,12 @@ impl WorldEncounterDirector {
                                                 max_distance_uu: 2_400.0,
                                             });
                                         }
-                                        next.attack_cooldown_sec = next.archetype.attack_cooldown_sec();
+                                        let base_cd = next.archetype.attack_cooldown_sec();
+                                        next.attack_cooldown_sec = if next.psycho_frenzy_active {
+                                            (base_cd * PSYCHO_FRENZY_COOLDOWN_MULT).max(0.25)
+                                        } else {
+                                            base_cd
+                                        };
                                         next.combat_action = EnemyCombatAction::MeleeRecovery {
                                             remaining_sec: (profile.melee_recovery_sec - total_sec).max(0.25),
                                         };
@@ -3502,7 +3770,7 @@ impl WorldEncounterDirector {
                                     if cur_dist < 1.0 {
                                         // Point-blank exact overlap executes an immediate close-quarters strike.
                                         let dmg = next.attack_damage();
-                                        let elem = next.archetype.attack_element();
+                                        let elem = next.effective_attack_element();
                                         report.player_melee_damage += dmg;
                                         report.melee_hits.push(EnemyMeleeHit {
                                             attacker_id: next.entity_id,
@@ -3527,7 +3795,12 @@ impl WorldEncounterDirector {
                                                 max_distance_uu: 2_400.0,
                                             });
                                         }
-                                        next.attack_cooldown_sec = next.archetype.attack_cooldown_sec();
+                                        let base_cd = next.archetype.attack_cooldown_sec();
+                                        next.attack_cooldown_sec = if next.psycho_frenzy_active {
+                                            (base_cd * PSYCHO_FRENZY_COOLDOWN_MULT).max(0.25)
+                                        } else {
+                                            base_cd
+                                        };
                                         next.combat_action = EnemyCombatAction::MeleeRecovery {
                                             remaining_sec: (profile.melee_recovery_sec - profile.melee_windup_sec)
                                                 .max(0.25),

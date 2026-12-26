@@ -67,6 +67,215 @@ pub enum FirstHourEnemySubtype {
     /// Three Horns (`Ice_P` / `Frost_P`) Nomad shield-bearer boss Bad Maw: heavy shotgun push, high poise,
     /// boss stagger immunity & `< 50%` HP enraged phase (`UNVERIFIED`).
     BadMaw,
+    /// Nomad carrying a heavy frontal door-shield: deflects non-explosive frontal body hits while head,
+    /// feet, flank, explosive splash, and sustained-stagger expose windows bypass (`UNVERIFIED` host stand-in).
+    NomadShieldBearer,
+    /// Suicide Psycho rushing with a live grenade: arms a proximity fuse (`1.8 s` -> `240 uu` blast) when
+    /// closing in, or drops the live grenade on headshot/kill before detonation (`UNVERIFIED` host stand-in).
+    SuicidePsycho,
+}
+
+/// Target anatomical zone evaluated against frontal physical door/riot shields (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum EnemyShieldHitZone {
+    /// Center-mass / torso covered by a frontal Nomad or Bad Maw physical shield (`UNVERIFIED`).
+    #[default]
+    Body,
+    /// Exposed head/top margin above the shield rim — bypasses frontal deflection (`UNVERIFIED`).
+    Head,
+    /// Exposed lower shins/feet below the shield rim — bypasses frontal deflection (`UNVERIFIED`).
+    Feet,
+}
+
+/// Minimum visual/physical scale factor for Badass tier enemies (`UNVERIFIED` host stand-in).
+pub const BADASS_SCALE_MIN: f32 = 1.25;
+/// Maximum visual/physical scale factor for Badass tier enemies (`UNVERIFIED` host stand-in).
+pub const BADASS_SCALE_MAX: f32 = 1.40;
+
+/// Host stand-in Nomad / Badass Nomad frontal door-shield deflection cone half-angle cosine (~50 deg; `UNVERIFIED`).
+pub const NOMAD_SHIELD_CONE_COS: f64 = 0.642_787_6;
+/// Host stand-in expose window (seconds) opened when a Nomad shield bearer absorbs sustained stagger (`UNVERIFIED`).
+pub const NOMAD_SHIELD_EXPOSE_WINDOW_SEC: f32 = 1.80;
+/// Cumulative damage fraction of `max_hp` triggering a Nomad door-shield stagger-expose window (`UNVERIFIED`).
+pub const NOMAD_SHIELD_STAGGER_ACCUM_THRESHOLD_FRAC: f32 = 0.18;
+/// Symbolic SFX cue tag emitted when a Nomad door-shield deflects a frontal body hit (`UNVERIFIED`).
+pub const NOMAD_SHIELD_RICOCHET_SFX: &str = "nomad_door_shield_ricochet";
+
+/// Psycho frenzy health fraction threshold (`< 40%` HP; `UNVERIFIED` host stand-in).
+pub const PSYCHO_FRENZY_HEALTH_FRAC: f32 = 0.40;
+/// Psycho frenzy movement speed multiplier below `40%` HP (`UNVERIFIED` host stand-in).
+pub const PSYCHO_FRENZY_SPEED_MULT: f32 = 1.38;
+/// Psycho frenzy melee damage multiplier below `40%` HP (`UNVERIFIED` host stand-in).
+pub const PSYCHO_FRENZY_MELEE_DAMAGE_MULT: f32 = 1.30;
+/// Psycho frenzy attack cooldown multiplier below `40%` HP (`UNVERIFIED` host stand-in).
+pub const PSYCHO_FRENZY_COOLDOWN_MULT: f32 = 0.72;
+
+/// Suicide Psycho proximity arm range, uu (`UNVERIFIED` host stand-in).
+pub const SUICIDE_PSYCHO_ARM_RANGE_UU: f64 = 480.0;
+/// Suicide Psycho live-grenade arm-to-detonation fuse duration, seconds (`UNVERIFIED` host stand-in).
+pub const SUICIDE_PSYCHO_FUSE_SEC: f32 = 1.80;
+/// Suicide Psycho grenade detonation blast radius, uu (`UNVERIFIED` host stand-in).
+pub const SUICIDE_PSYCHO_BLAST_RADIUS_UU: f32 = 240.0;
+/// Suicide Psycho grenade blast damage multiplier over base melee damage (`UNVERIFIED` host stand-in).
+pub const SUICIDE_PSYCHO_BLAST_DAMAGE_MULT: f32 = 2.50;
+/// Maximum simultaneous dropped live grenades tracked by [`WorldEncounterDirector`] (`UNVERIFIED`).
+pub const MAX_DROPPED_LIVE_GRENADES: usize = 16;
+
+/// Explicit readable telegraph window (seconds) before a Bullymong boulder release, interruptible by crit
+/// stagger (`UNVERIFIED` host stand-in; `BULLYMONG_THROW_DURATION_SEC` stays `1.36 s` for throw animation parity).
+pub const BULLYMONG_BOULDER_TELEGRAPH_SEC: f32 = 0.65;
+
+/// Badass tier & optional elemental aura modifier attached to an enemy instance (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BadassModifier {
+    /// Physical/visual scale multiplier clamped strictly to `1.25..=1.40` (`UNVERIFIED`).
+    pub scale_factor: f32,
+    /// Maximum health multiplier (`UNVERIFIED`).
+    pub hp_mult: f32,
+    /// Maximum shield multiplier (`UNVERIFIED`).
+    pub shield_mult: f32,
+    /// Outgoing attack damage multiplier (`UNVERIFIED`).
+    pub damage_mult: f32,
+    /// XP award multiplier (`UNVERIFIED`).
+    pub xp_mult: f32,
+    /// Bonus loot drop count added on death (`UNVERIFIED`).
+    pub loot_bonus_drops: usize,
+    /// Optional elemental aura infusing attacks and granting matching elemental resistance (`UNVERIFIED`).
+    pub elemental_aura: Option<ElementalDotKind>,
+    /// Incoming damage multiplier when struck by `elemental_aura` (`0.25` = 75% resistance; `UNVERIFIED`).
+    pub elemental_resistance_mult: f32,
+}
+
+impl Default for BadassModifier {
+    fn default() -> Self {
+        Self::standard()
+    }
+}
+
+impl BadassModifier {
+    /// Standard non-elemental Badass modifier (`UNVERIFIED` host stand-in).
+    pub const fn standard() -> Self {
+        Self {
+            scale_factor: 1.30,
+            hp_mult: 2.60,
+            shield_mult: 2.20,
+            damage_mult: 1.45,
+            xp_mult: 3.0,
+            loot_bonus_drops: 2,
+            elemental_aura: None,
+            elemental_resistance_mult: 1.0,
+        }
+    }
+
+    /// Elemental Badass modifier granting matching resistance and elemental-infused attacks (`UNVERIFIED`).
+    pub const fn elemental(element: ElementalDotKind) -> Self {
+        Self {
+            scale_factor: 1.35,
+            hp_mult: 2.85,
+            shield_mult: 2.40,
+            damage_mult: 1.55,
+            xp_mult: 3.5,
+            loot_bonus_drops: 3,
+            elemental_aura: Some(element),
+            elemental_resistance_mult: 0.25,
+        }
+    }
+
+    /// Overrides `scale_factor`, clamped strictly to `BADASS_SCALE_MIN..=BADASS_SCALE_MAX` (`UNVERIFIED`).
+    pub fn with_scale(mut self, scale_factor: f32) -> Self {
+        self.scale_factor = if scale_factor.is_finite() {
+            scale_factor.clamp(BADASS_SCALE_MIN, BADASS_SCALE_MAX)
+        } else {
+            BADASS_SCALE_MIN
+        };
+        self
+    }
+
+    /// Returns a NaN/Inf-safe sanitized copy with bounded multipliers (`UNVERIFIED`).
+    pub fn sanitized(self) -> Self {
+        let safe_pos = |v: f32, fallback: f32, max_v: f32| {
+            if v.is_finite() && v > 0.0 {
+                v.clamp(0.1, max_v)
+            } else {
+                fallback
+            }
+        };
+        Self {
+            scale_factor: if self.scale_factor.is_finite() {
+                self.scale_factor.clamp(BADASS_SCALE_MIN, BADASS_SCALE_MAX)
+            } else {
+                1.30
+            },
+            hp_mult: safe_pos(self.hp_mult, 2.60, 20.0),
+            shield_mult: safe_pos(self.shield_mult, 2.20, 20.0),
+            damage_mult: safe_pos(self.damage_mult, 1.45, 10.0),
+            xp_mult: safe_pos(self.xp_mult, 3.0, 20.0),
+            loot_bonus_drops: self.loot_bonus_drops.min(8),
+            elemental_aura: self.elemental_aura,
+            elemental_resistance_mult: if self.elemental_resistance_mult.is_finite() {
+                self.elemental_resistance_mult.clamp(0.0, 1.0)
+            } else {
+                0.25
+            },
+        }
+    }
+
+    /// Incoming elemental damage multiplier granted by this modifier's aura (`UNVERIFIED`).
+    pub fn incoming_element_mult(self, element: Option<ElementalDotKind>) -> f32 {
+        match (self.elemental_aura, element) {
+            (Some(aura), Some(hit)) if aura == hit => {
+                if self.elemental_resistance_mult.is_finite() {
+                    self.elemental_resistance_mult.clamp(0.0, 1.0)
+                } else {
+                    0.25
+                }
+            }
+            _ => 1.0,
+        }
+    }
+}
+
+/// Live-grenade proximity fuse state carried by a [`FirstHourEnemySubtype::SuicidePsycho`] (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SuicidePsychoFuseState {
+    pub armed: bool,
+    pub remaining_fuse_sec: f32,
+    pub blast_radius_uu: f32,
+    pub dropped_on_kill: bool,
+}
+
+impl Default for SuicidePsychoFuseState {
+    fn default() -> Self {
+        Self {
+            armed: false,
+            remaining_fuse_sec: SUICIDE_PSYCHO_FUSE_SEC,
+            blast_radius_uu: SUICIDE_PSYCHO_BLAST_RADIUS_UU,
+            dropped_on_kill: false,
+        }
+    }
+}
+
+/// Live grenade dropped when an armed Suicide Psycho is headshotted/killed before detonation (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DroppedLiveGrenade {
+    pub source_entity_id: u64,
+    pub origin_uu: [f64; 3],
+    pub remaining_fuse_sec: f32,
+    pub blast_radius_uu: f32,
+    pub damage: f32,
+    pub element: Option<ElementalDotKind>,
+}
+
+/// Detonation event emitted when a Suicide Psycho's live grenade explodes (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SuicideDetonationEvent {
+    pub source_entity_id: u64,
+    pub origin_uu: [f32; 3],
+    pub blast_radius_uu: f32,
+    pub damage: f32,
+    pub player_hit: bool,
+    pub from_dropped_grenade: bool,
+    pub element: Option<ElementalDotKind>,
 }
 
 /// Three Horns Divide (`Ice_P`) Bandit Technical vehicle-raider combat phase (`UNVERIFIED` host stand-in).
@@ -412,6 +621,17 @@ pub fn infer_first_hour_subtype(
     if has_token("bad_maw") || has_token("badmaw") {
         return FirstHourEnemySubtype::BadMaw;
     }
+    if has_token("suicide_psycho") || has_token("suicidepsycho") || has_token("suicide") {
+        return FirstHourEnemySubtype::SuicidePsycho;
+    }
+    if has_token("nomad_shield")
+        || has_token("nomadshield")
+        || has_token("shield_bearer")
+        || has_token("shieldbearer")
+        || has_token("door_shield")
+    {
+        return FirstHourEnemySubtype::NomadShieldBearer;
+    }
     if has_token("technical") || has_token("bandit_vehicle") || has_token("poppoint_130") {
         return FirstHourEnemySubtype::BanditTechnical;
     }
@@ -719,6 +939,16 @@ pub struct WorldEnemyInstance {
     pub flank_switch_count: u32,
     /// Ensures a killed enemy emits at most one `DeathCry` vocal bark on the fatal transition (`UNVERIFIED`).
     pub death_bark_emitted: bool,
+    /// Remaining frontal shield expose window (seconds) opened by sustained stagger (`UNVERIFIED`).
+    pub shield_expose_remaining_sec: f32,
+    /// Cumulative damage fraction of `max_hp` absorbed toward opening a Nomad door-shield expose window (`UNVERIFIED`).
+    pub shield_stagger_accum_frac: f32,
+    /// True once a Psycho / Suicide Psycho drops below [`PSYCHO_FRENZY_HEALTH_FRAC`] (`40%` HP; `UNVERIFIED`).
+    pub psycho_frenzy_active: bool,
+    /// Proximity fuse state for [`FirstHourEnemySubtype::SuicidePsycho`] (`UNVERIFIED`).
+    pub suicide_fuse: Option<SuicidePsychoFuseState>,
+    /// Optional Badass tier / elemental aura modifier (`UNVERIFIED`).
+    pub badass_modifier: Option<BadassModifier>,
 }
 
 /// Specification for spawning a scripted story enemy or boss directly into [`WorldEncounterDirector`]
@@ -785,8 +1015,56 @@ impl WorldEnemyInstance {
                 FirstHourEnemySubtype::BanditMarauder
                     | FirstHourEnemySubtype::BanditBruiser
                     | FirstHourEnemySubtype::BadMaw
+                    | FirstHourEnemySubtype::NomadShieldBearer
                     | FirstHourEnemySubtype::Standard
             )
+    }
+
+    /// True if this enemy carries a frontal physical door/riot shield (`BadMaw` or `NomadShieldBearer`; `UNVERIFIED`).
+    pub const fn has_frontal_shield(&self) -> bool {
+        matches!(
+            self.subtype,
+            FirstHourEnemySubtype::BadMaw | FirstHourEnemySubtype::NomadShieldBearer
+        )
+    }
+
+    /// True while a frontal physical shield is currently exposed by stagger, Phaselock, or a sustained-stagger
+    /// expose window (`UNVERIFIED` host stand-in).
+    pub fn is_shield_exposed(&self) -> bool {
+        self.shield_expose_remaining_sec > 0.0 || self.is_staggered() || self.is_phaselocked()
+    }
+
+    /// True while a Psycho or Suicide Psycho is enraged in low-HP frenzy (`< 40%` HP; `UNVERIFIED`).
+    pub fn is_psycho_frenzy_active(&self) -> bool {
+        self.is_alive() && self.psycho_frenzy_active
+    }
+
+    /// True while a Suicide Psycho has armed its live proximity grenade fuse (`UNVERIFIED`).
+    pub fn is_suicide_fuse_armed(&self) -> bool {
+        self.is_alive() && self.suicide_fuse.is_some_and(|f| f.armed && !f.dropped_on_kill)
+    }
+
+    /// Visual/physical scale factor from an attached [`BadassModifier`] (`1.25..=1.40`), else `1.0` (`UNVERIFIED`).
+    pub fn effective_scale_factor(&self) -> f32 {
+        self.badass_modifier
+            .map(|m| m.sanitized().scale_factor)
+            .unwrap_or(1.0)
+    }
+
+    /// Effective elemental affinity carried by this enemy's attacks (`BadassModifier.elemental_aura` overrides base; `UNVERIFIED`).
+    pub fn effective_attack_element(&self) -> Option<ElementalDotKind> {
+        self.badass_modifier
+            .and_then(|m| m.elemental_aura)
+            .or_else(|| self.archetype.attack_element())
+    }
+
+    /// Effective loot drop count including any Badass bonus drops (`UNVERIFIED`).
+    pub fn effective_loot_drop_count(&self) -> usize {
+        self.archetype.loot_drop_count().saturating_add(
+            self.badass_modifier
+                .map(|m| m.sanitized().loot_bonus_drops)
+                .unwrap_or(0),
+        )
     }
 
     /// True while this ranged enemy is actively pausing in cover to reload its magazine (`UNVERIFIED`).
@@ -882,6 +1160,7 @@ impl WorldEnemyInstance {
         match self.subtype {
             FirstHourEnemySubtype::BanditMidget => (22.0, 44.0),
             FirstHourEnemySubtype::BanditBruiser => (44.0, 92.0),
+            FirstHourEnemySubtype::NomadShieldBearer => (42.0, 90.0),
             FirstHourEnemySubtype::BadMaw => (46.0, 94.0),
             FirstHourEnemySubtype::BanditTechnical => (110.0, 72.0),
             _ => self.archetype.collision_cylinder_uu(),
@@ -921,20 +1200,35 @@ impl WorldEnemyInstance {
         )
     }
 
-    /// Effective base XP reward, preferring cooked `EnemyBlueprint::xp_reward` when present.
+    /// Effective base XP reward, preferring cooked `EnemyBlueprint::xp_reward` when present, scaled by
+    /// any attached [`BadassModifier`] (`UNVERIFIED`).
     pub fn xp_reward(&self) -> u32 {
-        self.blueprint
+        let base = self
+            .blueprint
             .as_ref()
             .and_then(|bp| bp.xp_reward)
-            .unwrap_or_else(|| self.archetype.xp_reward())
+            .unwrap_or_else(|| self.archetype.xp_reward());
+        match self.badass_modifier {
+            Some(m) => ((base as f32) * m.sanitized().xp_mult).round().max(1.0) as u32,
+            None => base,
+        }
     }
 
-    /// Effective per-attack damage, preferring cooked `Attribute_EnemyNonWeaponDamageMultiplier` when present.
+    /// Effective per-attack damage, preferring cooked `Attribute_EnemyNonWeaponDamageMultiplier` when present,
+    /// scaled by Psycho frenzy and any attached [`BadassModifier`] (`UNVERIFIED`).
     pub fn attack_damage(&self) -> f32 {
-        self.blueprint
+        let mut dmg = self
+            .blueprint
             .as_ref()
             .and_then(|bp| bp.compute_applied_melee_damage(self.enemy_level))
-            .unwrap_or_else(|| self.archetype.damage())
+            .unwrap_or_else(|| self.archetype.damage());
+        if self.psycho_frenzy_active {
+            dmg *= PSYCHO_FRENZY_MELEE_DAMAGE_MULT;
+        }
+        if let Some(m) = self.badass_modifier {
+            dmg *= m.sanitized().damage_mult;
+        }
+        dmg
     }
 
     /// Effective `(engagement_forget_sec, provoked_forget_sec)`, preferring cooked den definition timers.
@@ -1160,8 +1454,10 @@ impl WorldEnemyInstance {
             .map(|s| s.clamp(10.0, MAX_BLUEPRINT_MOVE_SPEED_UU))
             .unwrap_or_else(|| match self.subtype {
                 FirstHourEnemySubtype::BanditBruiser => 260.0,
+                FirstHourEnemySubtype::NomadShieldBearer => 255.0,
                 FirstHourEnemySubtype::BadMaw => 270.0,
                 FirstHourEnemySubtype::BanditMidget => 540.0,
+                FirstHourEnemySubtype::SuicidePsycho => 580.0,
                 FirstHourEnemySubtype::BewmGrenadier => 420.0,
                 FirstHourEnemySubtype::BoomOnFoot => 360.0,
                 FirstHourEnemySubtype::BanditTechnical => 620.0,
@@ -1170,6 +1466,9 @@ impl WorldEnemyInstance {
         let mut speed = f64::from(base_speed);
         if self.enraged {
             speed *= 1.30;
+        }
+        if self.psycho_frenzy_active {
+            speed *= f64::from(PSYCHO_FRENZY_SPEED_MULT);
         }
         if self.is_flynt_flame_cloak_active() {
             speed *= 1.45;
@@ -1251,6 +1550,8 @@ pub struct WorldEncounterStepReport {
     /// Throttled, cooldown-gated, per-archetype combat vocal bark intents emitted during this step
     /// (strictly bounded to [`MAX_PENDING_BARKS`]; `UNVERIFIED` host stand-in).
     pub combat_barks: Vec<EnemyCombatBarkEvent>,
+    /// Detonation events emitted by Suicide Psychos or their dropped live grenades during this step (`UNVERIFIED`).
+    pub suicide_detonations: Vec<SuicideDetonationEvent>,
     pub xp_awarded: u32,
 }
 

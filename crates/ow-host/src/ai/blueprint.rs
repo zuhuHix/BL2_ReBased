@@ -919,6 +919,48 @@ impl EnemyBlueprint {
         let applied = arrival * 0.65 * (1.0 + 0.02 * lvl);
         (applied.is_finite() && applied > 0.0).then_some(applied as f32)
     }
+
+    /// Infers an optional [`BadassModifier`] (with optional elemental aura) from `balance_path`,
+    /// `ai_class_path`, and `display_name` when labeled as a Badass variant (`UNVERIFIED` host stand-in).
+    pub fn infer_badass_modifier(&self) -> Option<BadassModifier> {
+        let bp_lower = self.balance_path.to_ascii_lowercase();
+        let dn_lower = self
+            .display_name
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let cls_lower = self
+            .ai_class_path
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let is_badass = bp_lower.contains("badass")
+            || dn_lower.contains("badass")
+            || cls_lower.contains("badass");
+        if !is_badass {
+            return None;
+        }
+        let has_any = |needles: &[&str]| {
+            needles.iter().any(|n| {
+                bp_lower.contains(n) || dn_lower.contains(n) || cls_lower.contains(n)
+            })
+        };
+        let element = if has_any(&["fire", "incendiary", "pyro", "burn"]) {
+            Some(ElementalDotKind::Fire)
+        } else if has_any(&["shock", "electric", "volt"]) {
+            Some(ElementalDotKind::Shock)
+        } else if has_any(&["corrosive", "acid", "caustic"]) {
+            Some(ElementalDotKind::Corrosive)
+        } else if has_any(&["slag"]) {
+            Some(ElementalDotKind::Slag)
+        } else {
+            None
+        };
+        Some(match element {
+            Some(el) => BadassModifier::elemental(el),
+            None => BadassModifier::standard(),
+        })
+    }
 }
 
 /// Deterministic cache of decoded cooked [`EnemyBlueprint`]s keyed by lowercase balance/class path.

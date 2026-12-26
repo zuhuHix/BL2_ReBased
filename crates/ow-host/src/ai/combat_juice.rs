@@ -159,9 +159,9 @@ impl EnemyBarkVoiceProfile {
     /// Classifies a live [`WorldEnemyInstance`] onto its per-archetype voice profile (`UNVERIFIED`).
     pub fn for_enemy(enemy: &WorldEnemyInstance) -> Self {
         match enemy.subtype {
-            FirstHourEnemySubtype::BanditPsycho => Self::BanditPsycho,
+            FirstHourEnemySubtype::BanditPsycho | FirstHourEnemySubtype::SuicidePsycho => Self::BanditPsycho,
             FirstHourEnemySubtype::BanditMarauder => Self::BanditMarauder,
-            FirstHourEnemySubtype::BanditBruiser => Self::BanditBruiser,
+            FirstHourEnemySubtype::BanditBruiser | FirstHourEnemySubtype::NomadShieldBearer => Self::BanditBruiser,
             FirstHourEnemySubtype::BanditMidget => Self::BanditMidget,
             FirstHourEnemySubtype::BoomTurret | FirstHourEnemySubtype::BoomOnFoot => Self::BossBoom,
             FirstHourEnemySubtype::BewmGrenadier => Self::BossBewm,
@@ -505,7 +505,7 @@ pub fn archetype_stagger_profile(
 ) -> ArchetypeStaggerProfile {
     match subtype {
         // Psychos charge through light body hits (20% HP poise), but stagger briefly on crits & shotgun blasts!
-        FirstHourEnemySubtype::BanditPsycho => ArchetypeStaggerProfile {
+        FirstHourEnemySubtype::BanditPsycho | FirstHourEnemySubtype::SuicidePsycho => ArchetypeStaggerProfile {
             body_threshold_frac: 0.20,
             crit_threshold_frac: 0.01,
             heavy_impact_threshold_frac: 0.10,
@@ -532,7 +532,7 @@ pub fn archetype_stagger_profile(
             immunity_cooldown_sec: 2.4,
             high_poise: false,
         },
-        FirstHourEnemySubtype::BanditBruiser => ArchetypeStaggerProfile {
+        FirstHourEnemySubtype::BanditBruiser | FirstHourEnemySubtype::NomadShieldBearer => ArchetypeStaggerProfile {
             body_threshold_frac: 0.45,
             crit_threshold_frac: 0.25,
             heavy_impact_threshold_frac: 0.32,
@@ -792,12 +792,15 @@ pub const fn default_mag_capacity_for_enemy(
 ) -> u32 {
     match subtype {
         FirstHourEnemySubtype::BanditMarauder => MARAUDER_MAG_CAPACITY,
-        FirstHourEnemySubtype::BanditBruiser | FirstHourEnemySubtype::BadMaw => BRUISER_MAG_CAPACITY,
+        FirstHourEnemySubtype::BanditBruiser
+        | FirstHourEnemySubtype::NomadShieldBearer
+        | FirstHourEnemySubtype::BadMaw => BRUISER_MAG_CAPACITY,
         FirstHourEnemySubtype::CaptainFlynt
         | FirstHourEnemySubtype::BewmGrenadier
         | FirstHourEnemySubtype::BoomOnFoot => BOSS_RANGED_MAG_CAPACITY,
         FirstHourEnemySubtype::BanditTechnical | FirstHourEnemySubtype::BoomTurret => 0,
         FirstHourEnemySubtype::BanditPsycho
+        | FirstHourEnemySubtype::SuicidePsycho
         | FirstHourEnemySubtype::BanditMidget
         | FirstHourEnemySubtype::BullymongMonglet
         | FirstHourEnemySubtype::BullymongBrute
@@ -817,7 +820,9 @@ pub const fn default_reload_duration_sec(
     subtype: FirstHourEnemySubtype,
 ) -> f32 {
     match subtype {
-        FirstHourEnemySubtype::BanditBruiser | FirstHourEnemySubtype::BadMaw => BRUISER_RELOAD_IN_COVER_SEC,
+        FirstHourEnemySubtype::BanditBruiser
+        | FirstHourEnemySubtype::NomadShieldBearer
+        | FirstHourEnemySubtype::BadMaw => BRUISER_RELOAD_IN_COVER_SEC,
         FirstHourEnemySubtype::BanditMarauder => MARAUDER_RELOAD_IN_COVER_SEC,
         FirstHourEnemySubtype::CaptainFlynt
         | FirstHourEnemySubtype::BewmGrenadier
