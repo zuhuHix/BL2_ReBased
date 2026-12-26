@@ -361,11 +361,12 @@ const BOOT_HIDDEN_CLIPS: &[&str] = &[
 ];
 
 /// Horizontal origin (`1280x720` stage px) of the native `$WillowBody` dialogue subtitle box
-/// (`x = 110..1170`, centered at `640`, matching live `ref_angel_live.png`'s `x = 138..1135`
-/// single-line subtitle span for a 92–95 character line; **UNVERIFIED** fitted host calibration).
-pub const SUBTITLE_BOX_X: f64 = 110.0;
-/// Width (`1280x720` stage px) of the native `$WillowBody` dialogue subtitle box (`x = 110..1170`).
-pub const SUBTITLE_BOX_W: f64 = 1060.0;
+/// (`x = 190..1090`, centered at `640.0`, 10 px clear of `Hud3dWarp` Region 4's `x1 = 180.0` and
+/// with 190 px margins on both sides so non-16:9 viewports never clip; **UNVERIFIED** fitted host
+/// calibration).
+pub const SUBTITLE_BOX_X: f64 = 190.0;
+/// Width (`1280x720` stage px) of the native `$WillowBody` dialogue subtitle box (`x = 190..1090`).
+pub const SUBTITLE_BOX_W: f64 = 900.0;
 /// Bottom-aligned anchor Y (`1280x720` stage px) for the native `$WillowBody` dialogue subtitle
 /// block, calibrated against `ref_angel_live.png` (`white y = 537..561`, `black y = 535..563`;
 /// `560.0 - 29.0 = 531.0` lands unbolded `$WillowBody` white glyphs at `y = 539..561`, well above
@@ -380,21 +381,22 @@ pub const SUBTITLE_SINGLE_LINE_HEIGHT_PX: f64 = 29.0;
 /// Default 1-line top Y (`1280x720` stage px; `SUBTITLE_BOTTOM_Y - SUBTITLE_SINGLE_LINE_HEIGHT_PX`
 /// = `531.0`, placing 1-line white glyphs at `y ~= 539..561` per `ref_angel_live.png`; **UNVERIFIED**).
 pub const SUBTITLE_BOX_TOP_Y: f64 = SUBTITLE_BOTTOM_Y - SUBTITLE_SINGLE_LINE_HEIGHT_PX;
-/// TextField height (`1280x720` stage px) providing headroom for up to 3 lines of unbolded
-/// `$WillowBody` glyphs without vertical clipping (**UNVERIFIED**).
-pub const SUBTITLE_BOX_H: f64 = 112.0;
+/// TextField height (`1280x720` stage px) providing headroom for up to 2 lines of unbolded
+/// `$WillowBody` glyphs (`512 + 84 = 596 < 618`, strictly clearing all 5 `Hud3dWarp` regions;
+/// **UNVERIFIED**).
+pub const SUBTITLE_BOX_H: f64 = 84.0;
 /// Subtitle font size in points (unbolded `$WillowBody`; calibrated against `ref_angel_live.png`'s
-/// `25 px` white glyph height and `998 px` 95-char single-line width; **UNVERIFIED**).
+/// `25 px` white glyph height; **UNVERIFIED**).
 pub const SUBTITLE_FONT_SIZE_PX: u32 = 22;
-/// Maximum visible lines per paginated subtitle segment (`<= 3` lines so captions stay strictly
-/// above `Hud3dWarp` `y0 = 618.0` and the XP bar at `y = 661.0`).
-pub const SUBTITLE_MAX_VISIBLE_LINES: usize = 3;
+/// Maximum visible lines per paginated subtitle segment (`<= 2` lines so captions stay compact
+/// and strictly clear of all 5 `Hud3dWarp` regions and the XP bar at `y = 661.0`; **UNVERIFIED**).
+pub const SUBTITLE_MAX_VISIBLE_LINES: usize = 2;
 /// Maximum Ruffle-measured `textHeight` (px) for a single subtitle page at `size="22"`
-/// (1 line `<= 32 px`, 3 lines `<= 92 px`; triggers re-pagination on line 4+; **UNVERIFIED**).
-pub const SUBTITLE_MAX_TEXT_HEIGHT_PX: f64 = 92.0;
-/// Conservative per-page character budget for up to 3 lines of unbolded `$WillowBody` inside
-/// `SUBTITLE_BOX_W` (`1060 px`; **UNVERIFIED**).
-pub const SUBTITLE_MAX_PAGE_CHARS: usize = 240;
+/// (1 line `<= 32 px`, 2 lines `<= 64 px`; triggers re-pagination on line 3+; **UNVERIFIED**).
+pub const SUBTITLE_MAX_TEXT_HEIGHT_PX: f64 = 64.0;
+/// Conservative per-page character budget for crisp 1–2 line unbolded `$WillowBody` chunks inside
+/// `SUBTITLE_BOX_W` (`900 px`, matching BL2's ~70–100 char subtitle cadence; **UNVERIFIED**).
+pub const SUBTITLE_MAX_PAGE_CHARS: usize = 104;
 /// Lower bound on character budget when live Ruffle font-metric tightening splits wide glyphs.
 const SUBTITLE_MIN_PAGE_CHARS: usize = 48;
 /// Bottom edge of `p1.init`'s horizontal cyan progress bar (`y = 497..508`; **UNVERIFIED**).
@@ -4221,6 +4223,10 @@ impl Bl2HudState {
             }
             if let Some(lvl) = h.exp_level {
                 st.level = u32::try_from(lvl.max(1)).unwrap_or(1);
+                // Live campaign snapshots carrying an authoritative `exp_level` (e.g. Level 1
+                // fresh `Glacial_P` with 0 XP) must start with an empty XP bar (`0.0`, frame 1)
+                // rather than inheriting the Level 8 fallback's 35% cyan fill (**UNVERIFIED**).
+                st.xp_fraction = 0.0;
             }
             if let Some(clip) = h.ammo_in_clip {
                 st.ammo_in_clip = clip.max(0);
@@ -4343,6 +4349,10 @@ impl Bl2HudState {
             }
             if let Some(lvl) = h.exp_level {
                 st.level = u32::try_from(lvl.max(1)).unwrap_or(1);
+                // Live campaign snapshots carrying an authoritative `exp_level` (e.g. Level 1
+                // fresh `Glacial_P` with 0 XP) must start with an empty XP bar (`0.0`, frame 1)
+                // rather than inheriting the Level 8 fallback's 35% cyan fill (**UNVERIFIED**).
+                st.xp_fraction = 0.0;
             }
             if let Some(clip) = h.ammo_in_clip {
                 st.ammo_in_clip = clip.max(0);

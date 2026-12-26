@@ -870,10 +870,10 @@ impl Hud3dWarp {
     /// - Region 4 — Bottom-left upper (`p1.character` Action Skill icon + `flaskBuff`):
     ///   `+25.0 deg`, origin `x = 120.0`, stage rect `[0.0, 560.0, 180.0, 618.0]` (identical
     ///   `+25 deg` plane to Region 0 -> zero horizontal seam at `y = 618`; clears subtitles
-    ///   `x >= 230` & `p1.init` `x >= 297.7`).
+    ///   `x >= 190` & `p1.init` `x >= 297.7`).
     ///
-    /// Keeps `BL_main` at index `0` (`stage_rect[1] == 618.0`) so expanded 2-3 line top-down BL2
-    /// subtitles (`x = 230..1050, y = 532..615`), `p1.init` (`y ~ 445..508`), center crosshair,
+    /// Keeps `BL_main` at index `0` (`stage_rect[1] == 618.0`) so compact 1-2 line BL2
+    /// subtitles (`x = 190..1090, y = 512..596`), `p1.init` (`y ~ 445..508`), center crosshair,
     /// `p1.xpbar` (`x = 419.3..858.4`), `p1.levelClassMod` (`x = 411.0..779.8`), `p1.ring`,
     /// `p1.bossModule`, `p1.WorldDiscovery`, and `p1.reload` composite 100% flat and un-sheared.
     pub fn default_bl2_gameplay() -> Self {
@@ -904,7 +904,7 @@ impl Hud3dWarp {
                 stage_rect: [720.0, 132.0, 1280.0, 396.0],
             },
             // 4: Bottom-left upper (p1.character Siren icon + flaskBuff): identical +25 deg plane to region 0 ->
-            //    ZERO horizontal seam at y=618; clears subtitles (x>=230) & p1.init (x>=297.7).
+            //    ZERO horizontal seam at y=618; clears subtitles (x>=190) & p1.init (x>=297.7).
             HudWarpRegion {
                 angle_deg: 25.0,
                 origin_x_stage: 120.0,
@@ -931,6 +931,28 @@ impl Hud3dWarp {
     /// Unturned-plane magnification (`F / D`) used by this warp.
     pub fn scale(&self) -> f64 {
         self.scale
+    }
+
+    /// Returns `true` when `rect` (`[x0, y0, x1, y1]` in `1280x720` stage pixels) is finite,
+    /// non-degenerate (`x1 > x0 && y1 > y0`), and has zero interior overlap with every compiled
+    /// warped region in this [`Hud3dWarp`].
+    ///
+    /// Touching edges (`x1 <= rx0`, `x0 >= rx1`, `y1 <= ry0`, `y0 >= ry1`) count as clear.
+    pub fn clears_stage_rect(&self, rect: [f64; 4]) -> bool {
+        if !rect.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let [x0, y0, x1, y1] = rect;
+        if x1 <= x0 || y1 <= y0 {
+            return false;
+        }
+        self.regions.iter().all(|compiled| {
+            let [rx0, ry0, rx1, ry1] = compiled.region.stage_rect;
+            x1 <= f64::from(rx0)
+                || x0 >= f64::from(rx1)
+                || y1 <= f64::from(ry0)
+                || y0 >= f64::from(ry1)
+        })
     }
 }
 

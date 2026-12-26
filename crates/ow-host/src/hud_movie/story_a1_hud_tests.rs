@@ -1958,6 +1958,16 @@
         );
         assert!((fg_w - SUBTITLE_BOX_W).abs() < 0.5, "SUB_W must be {SUBTITLE_BOX_W}, got {fg_w}");
         assert!((fg_h - SUBTITLE_BOX_H).abs() < 0.5, "SUB_H must be {SUBTITLE_BOX_H}, got {fg_h}");
+        assert_eq!(
+            player.get_variable(handle, "__ow_sub_fg.autoSize").unwrap(),
+            AsValue::String("none".to_string()),
+            "__ow_sub_fg.autoSize must be locked to \"none\""
+        );
+        assert_eq!(
+            player.get_variable(handle, "__ow_sub_shadow.autoSize").unwrap(),
+            AsValue::String("none".to_string()),
+            "__ow_sub_shadow.autoSize must be locked to \"none\""
+        );
         assert!((fg_y - SUBTITLE_BOX_TOP_Y).abs() < 0.5, "SUB_TOP_Y must be {SUBTITLE_BOX_TOP_Y}, got {fg_y}");
         assert!(
             (sh_y - (SUBTITLE_BOX_TOP_Y + SUBTITLE_STROKE_OFFSET_PX)).abs() < 0.5,
@@ -3120,8 +3130,14 @@
             "1-line subtitle ({glyph_y0}..{glyph_y1}) must sit inside y 530..570"
         );
 
-        // (c) Minimum top Y clears p1.init's cyan progress strip (<= 508.0), and 1-3 line rendered
-        // glyph bottom stays strictly above Hud3dWarp y0 (618.0) and XP bar (661.0).
+        // (c) Minimum top Y clears p1.init's cyan progress strip (<= 508.0), subtitle box clears
+        // all 5 Hud3dWarp regions (including Region 4 x1 = 180.0), and stays strictly above the XP bar.
+        assert!((SUBTITLE_BOX_X - 190.0).abs() < 1e-6);
+        assert!((SUBTITLE_BOX_W - 900.0).abs() < 1e-6);
+        assert!((SUBTITLE_BOX_H - 84.0).abs() < 1e-6);
+        assert_eq!(SUBTITLE_MAX_VISIBLE_LINES, 2);
+        assert!((SUBTITLE_MAX_TEXT_HEIGHT_PX - 64.0).abs() < 1e-6);
+        assert_eq!(SUBTITLE_MAX_PAGE_CHARS, 104);
         assert!(
             SUBTITLE_MIN_TOP_Y > P1_INIT_CYAN_BAR_BOTTOM_Y,
             "subtitle ceiling ({SUBTITLE_MIN_TOP_Y}) must clear p1.init cyan strip (<= {P1_INIT_CYAN_BAR_BOTTOM_Y})"
@@ -3129,10 +3145,20 @@
         let warp = crate::ui::Hud3dWarp::default_bl2_gameplay();
         let warp_bottom_y0 = f64::from(warp.regions()[0].region.stage_rect[1]);
         assert!((warp_bottom_y0 - 618.0).abs() < 0.5);
-        let three_line_ink_bottom_y = subtitle_box_y_for_text_height(87.0) + 87.0;
         assert!(
-            three_line_ink_bottom_y < warp_bottom_y0,
-            "3-line subtitle ink bottom ({three_line_ink_bottom_y}) must stay above Hud3dWarp y0 ({warp_bottom_y0})"
+            warp.clears_stage_rect([
+                SUBTITLE_BOX_X,
+                SUBTITLE_MIN_TOP_Y,
+                SUBTITLE_BOX_X + SUBTITLE_BOX_W,
+                SUBTITLE_MIN_TOP_Y + SUBTITLE_BOX_H,
+            ]),
+            "subtitle box must have zero overlap with every Hud3dWarp region"
+        );
+        let two_line_ink_bottom_y = subtitle_box_y_for_text_height(SUBTITLE_MAX_TEXT_HEIGHT_PX)
+            + SUBTITLE_MAX_TEXT_HEIGHT_PX;
+        assert!(
+            two_line_ink_bottom_y < warp_bottom_y0,
+            "2-line subtitle ink bottom ({two_line_ink_bottom_y}) must stay above Hud3dWarp y0 ({warp_bottom_y0})"
         );
         assert!(
             SUBTITLE_MIN_TOP_Y + SUBTITLE_BOX_H < HUD_XP_BAR_TOP_Y,
