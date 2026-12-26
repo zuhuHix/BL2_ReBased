@@ -152,6 +152,555 @@ fn sanitize_pan(pan: f32) -> f32 {
     if pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 }
 }
 
+/// Flushes non-finite (`NaN`/`Inf`) and subnormal/denormal values (`|x| < 1e-20`) to exact `0.0`
+/// so real-time feedback DSP loops never poison the audio stream or incur denormal CPU spikes.
+#[inline]
+fn flush_denormal(x: f32) -> f32 {
+    if !x.is_finite() || x.abs() < 1e-20 {
+        0.0
+    } else {
+        x
+    }
+}
+
+/// Time constant (seconds) for smooth per-sample doorway transitions of indoor reverb wet mix and
+/// low-pass filter cutoffs inside [`IndoorReverbProcessor`] (**UNVERIFIED** host DSP tuning).
+pub const INDOOR_REVERB_RAMP_TAU_SEC: f32 = 0.080;
+
+/// Acoustic environment preset mapped from cooked `WwiseSoundVolume::reverb_effect` names
+/// (**UNVERIFIED** host DSP mapping; BL2's Wwise `AkAuxBus` / RoomVerb RTPC presets are not
+/// modelled directly).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AudioReverbPreset {
+    /// Open outdoor / dry bypass (`wet = 0.0`, no reverb or outdoor muffling applied).
+    #[default]
+    OutdoorDry,
+    /// Small interior room, shack, cabin, shop, or Sanctuary room (`wet = 0.22`, warm damping).
+    SmallRoom,
+    /// Ice cave, cavern, tunnel, igloo, or mine interior (`wet = 0.34`, longer resonant tail).
+    CaveIce,
+    /// Metal ship hull, cargo hold, boiler, factory, or warehouse (`wet = 0.30`, brighter reflections).
+    MetalShip,
+    /// Large hall, chamber, arena, vault, or HQ interior (`wet = 0.36`, spacious decay).
+    LargeHall,
+}
+
+/// Real-time indoor reverb and low-pass muffling parameters consumed by [`IndoorReverbProcessor`]
+/// (**UNVERIFIED** host DSP tuning against running `Borderlands2.exe`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IndoorAcousticParams {
+    pub preset: AudioReverbPreset,
+    /// Wet reverb mix level in `0.0..=0.85` (`0.0` = dry bypass; **UNVERIFIED**).
+    pub wet: f32,
+    /// Schroeder comb filter feedback gain in `0.0..=0.92` (**UNVERIFIED**).
+    pub feedback: f32,
+    /// High-frequency comb damping factor in `0.0..=0.95` (**UNVERIFIED**).
+    pub damping: f32,
+    /// One-pole low-pass cutoff (Hz) applied to the indoor reverb tail (**UNVERIFIED**).
+    pub lpf_cutoff_hz: f32,
+    /// One-pole low-pass cutoff (Hz) applied to outdoor ambient wind beds while indoors (**UNVERIFIED**).
+    pub outdoor_ambient_muffle_hz: f32,
+}
+
+impl Default for IndoorAcousticParams {
+    fn default() -> Self {
+        AudioReverbPreset::OutdoorDry.acoustic_params()
+    }
+}
+
+impl AudioReverbPreset {
+    /// Classifies a cooked `WwiseSoundVolume` `reverb_effect` string (case-insensitive substring match)
+    /// into an [`AudioReverbPreset`]. Returns [`AudioReverbPreset::OutdoorDry`] for `None`, empty,
+    /// or outdoor-only effect names (**UNVERIFIED** host heuristic).
+    pub fn from_effect_name(effect_name: Option<&str>) -> Self {
+        let Some(raw) = effect_name.map(str::trim).filter(|s| !s.is_empty()) else {
+            return AudioReverbPreset::OutdoorDry;
+        };
+        let lower = raw.to_ascii_lowercase();
+
+        let has_cave_ice = lower.contains("cave")
+            || lower.contains("ice")
+            || lower.contains("cavern")
+            || lower.contains("tunnel")
+            || lower.contains("grotto")
+            || lower.contains("igloo")
+            || lower.contains("glacier")
+            || lower.contains("mine");
+        let has_metal_ship = lower.contains("metal")
+            || lower.contains("ship")
+            || lower.contains("hull")
+            || lower.contains("cargo")
+            || lower.contains("boiler")
+            || lower.contains("engine")
+            || lower.contains("steel")
+            || lower.contains("factory")
+            || lower.contains("warehouse")
+            || lower.contains("hangar")
+            || lower.contains("flynt");
+        let has_large_hall = lower.contains("hall")
+            || lower.contains("large")
+            || lower.contains("cathedral")
+            || lower.contains("arena")
+            || lower.contains("chamber")
+            || lower.contains("vault")
+            || lower.contains("hq")
+            || lower.contains("big");
+        let has_small_room = lower.contains("small")
+            || lower.contains("room")
+            || lower.contains("shack")
+            || lower.contains("interior")
+            || lower.contains("cabin")
+            || lower.contains("house")
+            || lower.contains("shop")
+            || lower.contains("bar")
+            || lower.contains("moxxi")
+            || lower.contains("marcus")
+            || lower.contains("scooter")
+            || lower.contains("clinic")
+            || lower.contains("office")
+            || lower.contains("indoor")
+            || lower.contains("shelter")
+            || lower.contains("building")
+            || lower.contains("med");
+
+        let is_explicit_outdoor = lower == "none"
+            || lower == "dry"
+            || lower == "off"
+            || lower.contains("outdoor")
+            || lower.contains("exterior")
+            || lower.contains("open_air")
+            || lower.contains("blizzard")
+            || lower.contains("ext_");
+
+        if is_explicit_outdoor && !(has_cave_ice || has_metal_ship || has_large_hall || has_small_room) {
+            return AudioReverbPreset::OutdoorDry;
+        }
+        if has_cave_ice {
+            AudioReverbPreset::CaveIce
+        } else if has_metal_ship {
+            AudioReverbPreset::MetalShip
+        } else if has_large_hall {
+            AudioReverbPreset::LargeHall
+        } else if has_small_room {
+            AudioReverbPreset::SmallRoom
+        } else if lower.contains("ext") {
+            AudioReverbPreset::OutdoorDry
+        } else {
+            AudioReverbPreset::SmallRoom
+        }
+    }
+
+    /// Returns the host-tuned [`IndoorAcousticParams`] for this preset (**UNVERIFIED** against running
+    /// `Borderlands2.exe`).
+    pub const fn acoustic_params(self) -> IndoorAcousticParams {
+        match self {
+            AudioReverbPreset::OutdoorDry => IndoorAcousticParams {
+                preset: AudioReverbPreset::OutdoorDry,
+                wet: 0.0,
+                feedback: 0.0,
+                damping: 0.0,
+                lpf_cutoff_hz: 20_000.0,
+                outdoor_ambient_muffle_hz: 20_000.0,
+            },
+            AudioReverbPreset::SmallRoom => IndoorAcousticParams {
+                preset: AudioReverbPreset::SmallRoom,
+                wet: 0.22,
+                feedback: 0.58,
+                damping: 0.42,
+                lpf_cutoff_hz: 6_800.0,
+                outdoor_ambient_muffle_hz: 1_350.0,
+            },
+            AudioReverbPreset::CaveIce => IndoorAcousticParams {
+                preset: AudioReverbPreset::CaveIce,
+                wet: 0.34,
+                feedback: 0.78,
+                damping: 0.25,
+                lpf_cutoff_hz: 7_500.0,
+                outdoor_ambient_muffle_hz: 950.0,
+            },
+            AudioReverbPreset::MetalShip => IndoorAcousticParams {
+                preset: AudioReverbPreset::MetalShip,
+                wet: 0.30,
+                feedback: 0.72,
+                damping: 0.18,
+                lpf_cutoff_hz: 9_000.0,
+                outdoor_ambient_muffle_hz: 1_100.0,
+            },
+            AudioReverbPreset::LargeHall => IndoorAcousticParams {
+                preset: AudioReverbPreset::LargeHall,
+                wet: 0.36,
+                feedback: 0.80,
+                damping: 0.30,
+                lpf_cutoff_hz: 8_500.0,
+                outdoor_ambient_muffle_hz: 1_200.0,
+            },
+        }
+    }
+
+    /// Concise diagnostic label for this preset.
+    pub const fn label(self) -> &'static str {
+        match self {
+            AudioReverbPreset::OutdoorDry => "outdoor_dry",
+            AudioReverbPreset::SmallRoom => "small_room",
+            AudioReverbPreset::CaveIce => "cave_ice",
+            AudioReverbPreset::MetalShip => "metal_ship",
+            AudioReverbPreset::LargeHall => "large_hall",
+        }
+    }
+}
+
+impl IndoorAcousticParams {
+    /// Clamps finite DSP parameters into stable operating bounds and resets non-finite values safely.
+    pub fn sanitized(self) -> Self {
+        let wet = if self.wet.is_finite() { self.wet.clamp(0.0, 0.85) } else { 0.0 };
+        let feedback = if self.feedback.is_finite() { self.feedback.clamp(0.0, 0.92) } else { 0.0 };
+        let damping = if self.damping.is_finite() { self.damping.clamp(0.0, 0.95) } else { 0.0 };
+        let lpf_cutoff_hz = if self.lpf_cutoff_hz.is_finite() {
+            self.lpf_cutoff_hz.clamp(400.0, 20_000.0)
+        } else {
+            20_000.0
+        };
+        let outdoor_ambient_muffle_hz = if self.outdoor_ambient_muffle_hz.is_finite() {
+            self.outdoor_ambient_muffle_hz.clamp(400.0, 20_000.0)
+        } else {
+            20_000.0
+        };
+        Self {
+            preset: self.preset,
+            wet,
+            feedback,
+            damping,
+            lpf_cutoff_hz,
+            outdoor_ambient_muffle_hz,
+        }
+    }
+
+    /// Resolves [`IndoorAcousticParams`] from an optional cooked `WwiseSoundVolume::reverb_effect` name.
+    /// Returns dry bypass (`wet = 0.0`) when `effect_name` is `None` or outdoor-only (**UNVERIFIED**).
+    pub fn from_effect_name(effect_name: Option<&str>) -> Self {
+        AudioReverbPreset::from_effect_name(effect_name).acoustic_params()
+    }
+}
+
+#[inline]
+fn one_pole_lpf_alpha(cutoff_hz: f32, sample_rate: u32) -> f32 {
+    if !cutoff_hz.is_finite() || cutoff_hz >= 19_500.0 || sample_rate == 0 {
+        return 1.0;
+    }
+    let c = f64::from(cutoff_hz.clamp(200.0, 19_500.0));
+    let dt = 1.0 / f64::from(sample_rate);
+    let rc = 1.0 / (std::f64::consts::TAU * c);
+    (dt / (rc + dt)).clamp(0.001, 1.0) as f32
+}
+
+#[inline]
+fn scaled_delay_len(base_48k: usize, sample_rate: u32, cap: usize) -> usize {
+    let scaled = ((base_48k as f64) * f64::from(sample_rate.max(1)) / 48_000.0).round() as usize;
+    scaled.clamp(1, cap)
+}
+
+#[derive(Debug)]
+struct FixedComb<const CAP: usize> {
+    buf: [f32; CAP],
+    len: usize,
+    pos: usize,
+    filter_store: f32,
+}
+
+impl<const CAP: usize> FixedComb<CAP> {
+    fn new(len: usize) -> Self {
+        Self {
+            buf: [0.0; CAP],
+            len: len.clamp(1, CAP),
+            pos: 0,
+            filter_store: 0.0,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32, feedback: f32, damping: f32) -> f32 {
+        let out = flush_denormal(self.buf[self.pos]);
+        self.filter_store = flush_denormal(out * (1.0 - damping) + self.filter_store * damping);
+        self.buf[self.pos] = flush_denormal(input + self.filter_store * feedback);
+        self.pos += 1;
+        if self.pos >= self.len {
+            self.pos = 0;
+        }
+        out
+    }
+
+    fn clear(&mut self) {
+        self.buf.fill(0.0);
+        self.pos = 0;
+        self.filter_store = 0.0;
+    }
+}
+
+#[derive(Debug)]
+struct FixedAllpass<const CAP: usize> {
+    buf: [f32; CAP],
+    len: usize,
+    pos: usize,
+}
+
+impl<const CAP: usize> FixedAllpass<CAP> {
+    fn new(len: usize) -> Self {
+        Self {
+            buf: [0.0; CAP],
+            len: len.clamp(1, CAP),
+            pos: 0,
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32) -> f32 {
+        const ALLPASS_FEEDBACK: f32 = 0.5;
+        let buf_out = flush_denormal(self.buf[self.pos]);
+        let out = flush_denormal(-input + buf_out);
+        self.buf[self.pos] = flush_denormal(input + buf_out * ALLPASS_FEEDBACK);
+        self.pos += 1;
+        if self.pos >= self.len {
+            self.pos = 0;
+        }
+        out
+    }
+
+    fn clear(&mut self) {
+        self.buf.fill(0.0);
+        self.pos = 0;
+    }
+}
+
+/// Fixed-capacity Schroeder 4-comb + 2-allpass single-channel reverb bank (zero heap allocation
+/// during audio processing; **UNVERIFIED** delay tap lengths).
+#[derive(Debug)]
+struct StereoReverbChannel {
+    comb0: FixedComb<2560>,
+    comb1: FixedComb<3072>,
+    comb2: FixedComb<3584>,
+    comb3: FixedComb<4096>,
+    ap0: FixedAllpass<640>,
+    ap1: FixedAllpass<1280>,
+}
+
+impl StereoReverbChannel {
+    fn new(sample_rate: u32, stereo_spread_48k: usize) -> Self {
+        Self {
+            comb0: FixedComb::new(scaled_delay_len(1217 + stereo_spread_48k, sample_rate, 2560)),
+            comb1: FixedComb::new(scaled_delay_len(1453 + stereo_spread_48k, sample_rate, 3072)),
+            comb2: FixedComb::new(scaled_delay_len(1699 + stereo_spread_48k, sample_rate, 3584)),
+            comb3: FixedComb::new(scaled_delay_len(1949 + stereo_spread_48k, sample_rate, 4096)),
+            ap0: FixedAllpass::new(scaled_delay_len(241 + stereo_spread_48k, sample_rate, 640)),
+            ap1: FixedAllpass::new(scaled_delay_len(521 + stereo_spread_48k, sample_rate, 1280)),
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, input: f32, feedback: f32, damping: f32) -> f32 {
+        let sum = self.comb0.process(input, feedback, damping)
+            + self.comb1.process(input, feedback, damping)
+            + self.comb2.process(input, feedback, damping)
+            + self.comb3.process(input, feedback, damping);
+        let diffused = self.ap0.process(sum * 0.25);
+        flush_denormal(self.ap1.process(diffused))
+    }
+
+    fn clear(&mut self) {
+        self.comb0.clear();
+        self.comb1.clear();
+        self.comb2.clear();
+        self.comb3.clear();
+        self.ap0.clear();
+        self.ap1.clear();
+    }
+}
+
+#[derive(Debug)]
+struct IndoorReverbDsp {
+    left: StereoReverbChannel,
+    right: StereoReverbChannel,
+}
+
+/// Pre-allocated, lock-free, zero-heap-allocation-in-callback stereo indoor reverb + one-pole
+/// low-pass muffling processor (**UNVERIFIED** host DSP tuning against running `Borderlands2.exe`).
+///
+/// Features:
+/// - 4 parallel damped Schroeder comb filters + 2 series allpass diffusers per stereo channel
+///   with a 23-sample stereo spread (`~0.48 ms` at 48 kHz);
+/// - Smooth per-sample ramping of wet mix, feedback, damping, indoor LPF cutoff, and outdoor
+///   ambient muffling cutoff so doorway transitions never click or pop;
+/// - Bit-exact dry bypass when `OutdoorDry` has settled (`wet <= 1e-5` and bypass LPF);
+/// - Strict [`flush_denormal`] guards on every state variable so `NaN`, `Inf`, and subnormals
+///   can never poison the audio output stream.
+#[derive(Debug)]
+pub struct IndoorReverbProcessor {
+    sample_rate: u32,
+    target: IndoorAcousticParams,
+    cur_wet: f32,
+    cur_feedback: f32,
+    cur_damping: f32,
+    cur_lpf_alpha: f32,
+    cur_outdoor_muffle_alpha: f32,
+    target_lpf_alpha: f32,
+    target_outdoor_muffle_alpha: f32,
+    ramp_alpha: f32,
+    lpf_state_l: f32,
+    lpf_state_r: f32,
+    ext_lpf_state_l: f32,
+    ext_lpf_state_r: f32,
+    dsp: Box<IndoorReverbDsp>,
+}
+
+impl IndoorReverbProcessor {
+    /// Pre-allocates all fixed-size stereo delay lines once for `sample_rate` Hz in dry bypass mode.
+    pub fn new(sample_rate: u32) -> Self {
+        let sr = sample_rate.max(1);
+        let dt = 1.0 / f64::from(sr);
+        let ramp_alpha = (dt / (f64::from(INDOOR_REVERB_RAMP_TAU_SEC) + dt)).clamp(1e-5, 1.0) as f32;
+        Self {
+            sample_rate: sr,
+            target: IndoorAcousticParams::default(),
+            cur_wet: 0.0,
+            cur_feedback: 0.0,
+            cur_damping: 0.0,
+            cur_lpf_alpha: 1.0,
+            cur_outdoor_muffle_alpha: 1.0,
+            target_lpf_alpha: 1.0,
+            target_outdoor_muffle_alpha: 1.0,
+            ramp_alpha,
+            lpf_state_l: 0.0,
+            lpf_state_r: 0.0,
+            ext_lpf_state_l: 0.0,
+            ext_lpf_state_r: 0.0,
+            dsp: Box::new(IndoorReverbDsp {
+                left: StereoReverbChannel::new(sr, 0),
+                right: StereoReverbChannel::new(sr, 23),
+            }),
+        }
+    }
+
+    /// Sets the target [`IndoorAcousticParams`] (zero heap allocation; smooth per-sample ramp).
+    pub fn set_params(&mut self, params: IndoorAcousticParams) {
+        let clean = params.sanitized();
+        self.target = clean;
+        self.target_lpf_alpha = one_pole_lpf_alpha(clean.lpf_cutoff_hz, self.sample_rate);
+        self.target_outdoor_muffle_alpha =
+            one_pole_lpf_alpha(clean.outdoor_ambient_muffle_hz, self.sample_rate);
+    }
+
+    /// Sets the target preset by enum variant (zero heap allocation).
+    pub fn set_preset(&mut self, preset: AudioReverbPreset) {
+        self.set_params(preset.acoustic_params());
+    }
+
+    /// Resolves and sets the target preset from an optional `WwiseSoundVolume::reverb_effect` name.
+    pub fn set_effect_name(&mut self, effect_name: Option<&str>) {
+        self.set_params(IndoorAcousticParams::from_effect_name(effect_name));
+    }
+
+    /// Returns the currently targeted [`IndoorAcousticParams`].
+    pub fn target_params(&self) -> IndoorAcousticParams {
+        self.target
+    }
+
+    /// Returns the currently targeted [`AudioReverbPreset`].
+    pub fn preset(&self) -> AudioReverbPreset {
+        self.target.preset
+    }
+
+    /// Returns the current smoothed wet mix level (`0.0..=0.85`).
+    pub fn current_wet(&self) -> f32 {
+        self.cur_wet
+    }
+
+    /// Returns `true` when the processor is fully settled in dry outdoor bypass mode.
+    #[inline]
+    pub fn is_bypassed(&self) -> bool {
+        self.target.wet <= 0.0
+            && self.cur_wet <= 1e-5
+            && self.target_lpf_alpha >= 0.9999
+            && self.cur_lpf_alpha >= 0.9999
+            && self.target_outdoor_muffle_alpha >= 0.9999
+            && self.cur_outdoor_muffle_alpha >= 0.9999
+    }
+
+    /// Clears all delay buffers and filter states immediately.
+    pub fn reset(&mut self) {
+        self.dsp.left.clear();
+        self.dsp.right.clear();
+        self.lpf_state_l = 0.0;
+        self.lpf_state_r = 0.0;
+        self.ext_lpf_state_l = 0.0;
+        self.ext_lpf_state_r = 0.0;
+    }
+
+    /// Processes a single stereo frame `(main_l, main_r)` plus outdoor ambient wind bed
+    /// `(ext_amb_l, ext_amb_r)`, applying zero-allocation smooth doorway ramping, outdoor ambient
+    /// low-pass muffling when indoors, and stereo Schroeder reverb.
+    #[inline]
+    pub fn process_frame(
+        &mut self,
+        main_l: f32,
+        main_r: f32,
+        ext_amb_l: f32,
+        ext_amb_r: f32,
+    ) -> (f32, f32) {
+        if self.is_bypassed() {
+            return (main_l + ext_amb_l, main_r + ext_amb_r);
+        }
+
+        let a = self.ramp_alpha;
+        self.cur_wet = ramp_toward(self.cur_wet, self.target.wet, a);
+        self.cur_feedback = ramp_toward(self.cur_feedback, self.target.feedback, a);
+        self.cur_damping = ramp_toward(self.cur_damping, self.target.damping, a);
+        self.cur_lpf_alpha = ramp_toward(self.cur_lpf_alpha, self.target_lpf_alpha, a);
+        self.cur_outdoor_muffle_alpha =
+            ramp_toward(self.cur_outdoor_muffle_alpha, self.target_outdoor_muffle_alpha, a);
+
+        let clean_ext_l = flush_denormal(ext_amb_l);
+        let clean_ext_r = flush_denormal(ext_amb_r);
+        let muf_a = self.cur_outdoor_muffle_alpha;
+        self.ext_lpf_state_l =
+            flush_denormal(self.ext_lpf_state_l + muf_a * (clean_ext_l - self.ext_lpf_state_l));
+        self.ext_lpf_state_r =
+            flush_denormal(self.ext_lpf_state_r + muf_a * (clean_ext_r - self.ext_lpf_state_r));
+
+        let dry_l = flush_denormal(flush_denormal(main_l) + self.ext_lpf_state_l);
+        let dry_r = flush_denormal(flush_denormal(main_r) + self.ext_lpf_state_r);
+
+        let wet_raw_l = self
+            .dsp
+            .left
+            .process(dry_l * 0.5, self.cur_feedback, self.cur_damping);
+        let wet_raw_r = self
+            .dsp
+            .right
+            .process(dry_r * 0.5, self.cur_feedback, self.cur_damping);
+
+        let lpf_a = self.cur_lpf_alpha;
+        self.lpf_state_l = flush_denormal(self.lpf_state_l + lpf_a * (wet_raw_l - self.lpf_state_l));
+        self.lpf_state_r = flush_denormal(self.lpf_state_r + lpf_a * (wet_raw_r - self.lpf_state_r));
+
+        let wet = self.cur_wet;
+        let dry_scale = 1.0 - wet * 0.35;
+        let out_l = flush_denormal(dry_l * dry_scale + self.lpf_state_l * wet);
+        let out_r = flush_denormal(dry_r * dry_scale + self.lpf_state_r * wet);
+        (out_l, out_r)
+    }
+}
+
+#[inline]
+fn ramp_toward(current: f32, target: f32, alpha: f32) -> f32 {
+    let next = current + (target - current) * alpha;
+    if !next.is_finite() {
+        target
+    } else if (next - target).abs() <= 1e-5 {
+        target
+    } else {
+        next
+    }
+}
+
 /// Fallback output sample rate used when running headless or without an audio output device.
 pub const DEFAULT_HEADLESS_SAMPLE_RATE: u32 = 48_000;
 
@@ -1357,19 +1906,22 @@ pub struct AudioMixer {
     oneshots: Vec<ActiveVoice>,
     loops: BTreeMap<String, ActiveVoice>,
     voice_over: VoiceOverBus,
+    indoor_reverb: IndoorReverbProcessor,
 }
 
 impl AudioMixer {
     /// Creates an empty stereo mixer running at `output_sample_rate` Hz with unity (`1.0`) bus gains.
     pub fn new(output_sample_rate: u32) -> Self {
+        let sr = output_sample_rate.max(1);
         Self {
-            output_sample_rate: output_sample_rate.max(1),
+            output_sample_rate: sr,
             master_gain: 1.0,
             sfx_gain: 1.0,
             music_gain: 1.0,
             oneshots: Vec::with_capacity(MAX_ONESHOT_VOICES),
             loops: BTreeMap::new(),
             voice_over: VoiceOverBus::new(),
+            indoor_reverb: IndoorReverbProcessor::new(sr),
         }
     }
 
@@ -1606,6 +2158,42 @@ impl AudioMixer {
         self.oneshots.clear();
         self.loops.clear();
         self.voice_over.stop();
+        self.indoor_reverb.reset();
+    }
+
+    /// Sets the target indoor reverb preset (`AudioReverbPreset::OutdoorDry` bypasses all reverb/LPF).
+    pub fn set_reverb_preset(&mut self, preset: AudioReverbPreset) {
+        self.indoor_reverb.set_preset(preset);
+    }
+
+    /// Sets the target indoor acoustic parameters directly (zero heap allocation).
+    pub fn set_indoor_acoustic_params(&mut self, params: IndoorAcousticParams) {
+        self.indoor_reverb.set_params(params);
+    }
+
+    /// Resolves and sets the target indoor reverb preset from a cooked `WwiseSoundVolume::reverb_effect` name.
+    pub fn set_indoor_reverb_effect(&mut self, effect_name: Option<&str>) {
+        self.indoor_reverb.set_effect_name(effect_name);
+    }
+
+    /// Returns the currently targeted [`AudioReverbPreset`].
+    pub fn reverb_preset(&self) -> AudioReverbPreset {
+        self.indoor_reverb.preset()
+    }
+
+    /// Returns the currently targeted [`IndoorAcousticParams`].
+    pub fn indoor_acoustic_params(&self) -> IndoorAcousticParams {
+        self.indoor_reverb.target_params()
+    }
+
+    /// Returns the current smoothed wet mix level (`0.0..=0.85`).
+    pub fn reverb_wet_level(&self) -> f32 {
+        self.indoor_reverb.current_wet()
+    }
+
+    /// Returns `true` when indoor reverb / muffling is fully settled in dry bypass mode.
+    pub fn is_reverb_bypassed(&self) -> bool {
+        self.indoor_reverb.is_bypassed()
     }
 
     /// Total number of currently active voices (one-shots + loops + active voice-over).
@@ -1652,6 +2240,8 @@ impl AudioMixer {
                 + f64::from(vo_r_s) * f64::from(vo_r_s);
             let mut left = vo_l;
             let mut right = vo_r;
+            let mut ext_amb_l = 0.0_f32;
+            let mut ext_amb_r = 0.0_f32;
 
             for voice in &mut self.oneshots {
                 let total = voice.clip.frame_count();
@@ -1692,14 +2282,20 @@ impl AudioMixer {
                         duck_gain
                     };
                     let (gl, gr) = pan_gains(voice.gain * bus_mult * duck, voice.pan);
-                    left += l * gl;
-                    right += r * gr;
+                    if is_outdoor_ambient_loop_tag(tag) {
+                        ext_amb_l += l * gl;
+                        ext_amb_r += r * gr;
+                    } else {
+                        left += l * gl;
+                        right += r * gr;
+                    }
                     voice.frame_cursor = (idx + 1) % total;
                 }
             }
 
-            let out_l = sanitize_sample(left * master).clamp(-1.0, 1.0);
-            let out_r = sanitize_sample(right * master).clamp(-1.0, 1.0);
+            let (proc_l, proc_r) = self.indoor_reverb.process_frame(left, right, ext_amb_l, ext_amb_r);
+            let out_l = sanitize_sample(proc_l * master).clamp(-1.0, 1.0);
+            let out_r = sanitize_sample(proc_r * master).clamp(-1.0, 1.0);
             let base = frame * channels;
             if channels == 1 {
                 out[base] = sanitize_sample((out_l + out_r) * 0.5).clamp(-1.0, 1.0);
@@ -2672,6 +3268,7 @@ pub struct AudioEngine {
     async_prewarmed_clips: usize,
     listener: SpatialAudioListener,
     music_state: DualSlotMusicState,
+    indoor_acoustic_params: IndoorAcousticParams,
 }
 
 impl AudioEngine {
@@ -2737,6 +3334,7 @@ impl AudioEngine {
             async_prewarmed_clips: 0,
             listener: SpatialAudioListener::default(),
             music_state: DualSlotMusicState::new(),
+            indoor_acoustic_params: IndoorAcousticParams::default(),
         }
     }
 
@@ -2804,6 +3402,7 @@ impl AudioEngine {
             async_prewarmed_clips: 0,
             listener: SpatialAudioListener::default(),
             music_state: DualSlotMusicState::new(),
+            indoor_acoustic_params: IndoorAcousticParams::default(),
         }
     }
 
@@ -3302,6 +3901,41 @@ impl AudioEngine {
     /// `voice_volume`, `0..=100%`) directly to all 4 independent [`AudioMixer`] volume buses (**UNVERIFIED**).
     pub fn apply_user_options(&mut self, options: &crate::pause_movie::HostUserOptions) {
         self.set_bus_volumes(AudioBusVolumes::from_host_options(options));
+    }
+
+    /// Updates the mixer's indoor reverb / muffling preset from a cooked `WwiseSoundVolume::reverb_effect`
+    /// string (`None` or outdoor-only -> [`AudioReverbPreset::OutdoorDry`] dry bypass; **UNVERIFIED**).
+    pub fn set_indoor_reverb_effect(&mut self, effect_name: Option<&str>) {
+        let params = IndoorAcousticParams::from_effect_name(effect_name);
+        self.set_indoor_acoustic_params(params);
+    }
+
+    /// Updates the mixer's indoor reverb preset directly (**UNVERIFIED**).
+    pub fn set_reverb_preset(&mut self, preset: AudioReverbPreset) {
+        self.set_indoor_acoustic_params(preset.acoustic_params());
+    }
+
+    /// Updates the mixer's indoor acoustic parameters, locking the mixer mutex only when the target
+    /// parameters actually change (**UNVERIFIED**).
+    pub fn set_indoor_acoustic_params(&mut self, params: IndoorAcousticParams) {
+        let clean = params.sanitized();
+        if self.indoor_acoustic_params == clean {
+            return;
+        }
+        self.indoor_acoustic_params = clean;
+        if let Ok(mut mixer) = self.mixer.lock() {
+            mixer.set_indoor_acoustic_params(clean);
+        }
+    }
+
+    /// Returns the currently targeted [`AudioReverbPreset`].
+    pub fn active_reverb_preset(&self) -> AudioReverbPreset {
+        self.indoor_acoustic_params.preset
+    }
+
+    /// Returns the currently targeted [`IndoorAcousticParams`].
+    pub fn indoor_acoustic_params(&self) -> IndoorAcousticParams {
+        self.indoor_acoustic_params
     }
 
     /// Returns the currently active dialogue / ECHO line (if any) so the HUD (`EchoCallerHudState`) can stay
@@ -5568,6 +6202,14 @@ fn is_ambience_loop_tag(tag: &str) -> bool {
         || tag.starts_with("ambient_3d:")
 }
 
+/// Identifies outdoor wind/weather ambient bed loop tags that should be softly low-pass muffled
+/// when the listener steps inside an indoor `WwiseSoundVolume` (**UNVERIFIED** host heuristic).
+fn is_outdoor_ambient_loop_tag(tag: &str) -> bool {
+    tag == cues::SANCTUARY_AMBIENCE_LOOP_TAG
+        || tag.starts_with("replicated_amb:")
+        || tag.starts_with("outdoor_amb:")
+}
+
 fn loop_layer_tag(base_tag: &str, layer_idx: usize) -> String {
     if layer_idx == 0 {
         base_tag.to_string()
@@ -6633,6 +7275,7 @@ impl SoundVolumeManager {
         }
         self.active_reverb_effect =
             best_reverb_idx.and_then(|i| self.volumes[i].reverb_effect.clone());
+        engine.set_indoor_reverb_effect(self.active_reverb_effect.as_deref());
 
         // 2. Update multi-layer `WillowReplicatedAmbientSound` beds and periodic `RanSeqCntr` gust layers.
         const MAX_SOUNDSCAPE_ACTION_LAYERS: usize = 4;
@@ -7065,6 +7708,7 @@ impl SoundVolumeManager {
         self.scheduled_volume_gusts.clear();
         self.active_reverb_effect = None;
         self.active_interior_zone = None;
+        engine.set_indoor_reverb_effect(None);
     }
 }
 
