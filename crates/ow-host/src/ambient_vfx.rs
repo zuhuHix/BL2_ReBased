@@ -61,6 +61,14 @@ pub const SCREEN_SNOW_SPLAT_EXPOSURE_THRESHOLD: f32 = 0.25;
 /// the `play::tests` stall-clamp contract so pause hitches never teleport weather pools or lens splats).
 pub const MAX_AMBIENT_STEP_DT_S: f32 = 0.25;
 
+/// Exponential smoothing time constant (seconds) for [`AmbientVfxState::update_shelter`]
+/// doorway transitions (**UNVERIFIED** host calibration).
+pub const SHELTER_SMOOTH_TAU_SEC: f32 = 0.22;
+
+/// Bounded count of subtle indoor floating dust motes / hearth embers enabled when sheltered
+/// indoors (`shelter_01 > 0.0` and `indoor_motes_enabled == true`; **UNVERIFIED** host calibration).
+pub const INDOOR_DUST_EMBER_COUNT: usize = 28;
+
 /// Fixed inline slot cap for `Part_Snow_Screen` camera-lens melting snow splats (**UNVERIFIED**).
 pub const MAX_SCREEN_SNOW_SPLATS: usize = 16;
 
@@ -1455,6 +1463,14 @@ pub struct AmbientVfxState {
     ash_ember_intensity: f32,
     /// Indoor/outdoor camera-local weather density scalar in `[0.0, 1.0]` (`1.0` = full outdoor exposure).
     outdoor_density: f32,
+    /// Smooth indoor shelter factor in `[0.0, 1.0]` (`0.0` = fully outdoors, `1.0` = fully sheltered
+    /// indoors inside Claptrap's Place, Liar's Berg interiors, or Sanctuary shops; **UNVERIFIED**).
+    shelter_01: f32,
+    /// When `true`, subtle indoor floating dust motes / hearth embers fade in proportionally to
+    /// `shelter_01` (defaults to `false` to preserve existing `outdoor_density(0.0)` contracts).
+    indoor_motes_enabled: bool,
+    /// Pre-allocated pool of subtle indoor floating dust motes / hearth embers.
+    indoor_motes_pool: Vec<DustMoteParticle>,
     /// Aim Down Sights blend in `[0.0, 1.0]` widening the near-camera crosshair clear-zone during ADS (**UNVERIFIED**).
     ads_blend: f32,
     /// Map-matched biome palette & wind tuning (**UNVERIFIED** host calibration informed by cooked UPK colors).
@@ -1763,6 +1779,9 @@ impl AmbientVfxState {
             snowfall_intensity: 0.0,
             ash_ember_intensity: 0.0,
             outdoor_density: 1.0,
+            shelter_01: 0.0,
+            indoor_motes_enabled: false,
+            indoor_motes_pool: Vec::new(),
             ads_blend: 0.0,
             biome_palette: AmbientBiomePalette::sanctuary_sunlit(),
             wind_state: BlizzardWindState::default(),
@@ -1866,6 +1885,9 @@ impl AmbientVfxState {
             snowfall_intensity,
             ash_ember_intensity: 0.0,
             outdoor_density: 1.0,
+            shelter_01: 0.0,
+            indoor_motes_enabled: false,
+            indoor_motes_pool: Vec::new(),
             ads_blend: 0.0,
             biome_palette,
             wind_state: BlizzardWindState::default(),
@@ -1996,6 +2018,9 @@ impl AmbientVfxState {
             snowfall_intensity,
             ash_ember_intensity,
             outdoor_density: 1.0,
+            shelter_01: 0.0,
+            indoor_motes_enabled: false,
+            indoor_motes_pool: Vec::new(),
             ads_blend: 0.0,
             biome_palette,
             wind_state: BlizzardWindState::default(),
@@ -2291,6 +2316,78 @@ impl AmbientVfxState {
         self.outdoor_density
     }
 
+    /// Current smoothed indoor shelter factor in `0.0..=1.0` (`0.0` = outdoors, `1.0` = indoors;
+    /// **UNVERIFIED**).
+    pub fn shelter_01(&self) -> f32 {
+        self.shelter_01
+    }
+
+    /// Builder setting [`Self::shelter_01`] directly (clamped to `0.0..=1.0`, ignoring non-finite).
+    pub fn with_shelter(mut self, shelter: f32) -> Self {
+        self.set_shelter(shelter);
+        self
+    }
+
+    /// Sets [`Self::shelter_01`] in-place (clamped to `0.0..=1.0`, ignoring non-finite).
+    pub fn set_shelter(&mut self, shelter: f32) {
+        if shelter.is_finite() {
+            self.shelter_01 = shelter.clamp(0.0, 1.0);
+        }
+    }
+
+    /// Exponentially smooths [`Self::shelter_01`] toward `target_shelter` (`0.0` = outdoors,
+    /// `1.0` = sheltered indoors) with NaN/Inf/dt-spike guards (**UNVERIFIED** host calibration).
+    pub fn update_shelter(&mut self, dt_sec: f32, target_shelter: f32) {
+        if !target_shelter.is_finite() {
+            return;
+        }
+        let target = target_shelter.clamp(0.0, 1.0);
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            self.shelter_01 = target;
+            return;
+        }
+        let dt = dt_sec.min(MAX_AMBIENT_STEP_DT_S);
+        let alpha = (dt / (SHELTER_SMOOTH_TAU_SEC + dt)).clamp(0.0, 1.0);
+        let next = self.shelter_01 + (target - self.shelter_01) * alpha;
+        self.shelter_01 = if !next.is_finite() || (next - target).abs() <= 1e-3 {
+            target
+        } else {
+            next.clamp(0.0, 1.0)
+        };
+    }
+
+    /// Combined effective outdoor weather exposure `outdoor_density * (1.0 - shelter_01)` in
+    /// `0.0..=1.0`, attenuating exterior blizzard particles and `Part_Snow_Screen` lens splats
+    /// as the player enters interiors (**UNVERIFIED**).
+    pub fn effective_outdoor_exposure(&self) -> f32 {
+        let d = if self.outdoor_density.is_finite() { self.outdoor_density.clamp(0.0, 1.0) } else { 1.0 };
+        let s = if self.shelter_01.is_finite() { self.shelter_01.clamp(0.0, 1.0) } else { 0.0 };
+        (d * (1.0 - s)).clamp(0.0, 1.0)
+    }
+
+    /// Builder enabling or disabling subtle indoor floating dust motes / hearth embers that fade
+    /// in proportionally to [`Self::shelter_01`] (**UNVERIFIED**).
+    pub fn with_indoor_motes(mut self, enabled: bool) -> Self {
+        self.set_indoor_motes(enabled);
+        self
+    }
+
+    /// Enables or disables subtle indoor floating dust motes / hearth embers, lazily populating
+    /// the fixed pool once so `step` remains allocation-free (**UNVERIFIED**).
+    pub fn set_indoor_motes(&mut self, enabled: bool) {
+        self.indoor_motes_enabled = enabled;
+        if enabled && self.indoor_motes_pool.is_empty() {
+            let mut pool = build_dust_pool();
+            pool.truncate(INDOOR_DUST_EMBER_COUNT);
+            self.indoor_motes_pool = pool;
+        }
+    }
+
+    /// Returns `true` when subtle indoor dust motes / hearth embers are enabled.
+    pub fn indoor_motes_enabled(&self) -> bool {
+        self.indoor_motes_enabled
+    }
+
     /// Sets Aim Down Sights blend in `[0.0, 1.0]` so view-filtered ambient collection widens and deepens
     /// the near-camera crosshair clear-zone during ADS (**UNVERIFIED** host comfort calibration).
     pub fn with_ads_blend(mut self, ads_blend: f32) -> Self {
@@ -2337,7 +2434,8 @@ impl AmbientVfxState {
     /// Collects active `Part_Snow_Screen` camera-lens melting snow splats into `out` with zero heap
     /// allocations once `out` has capacity [`MAX_SCREEN_SNOW_SPLATS`].
     pub fn collect_screen_snow_splats_into(&self, out: &mut Vec<ScreenSnowSplat>) {
-        self.screen_splats.collect_into(self.outdoor_density, out);
+        self.screen_splats
+            .collect_into(self.effective_outdoor_exposure(), out);
     }
 
     /// Returns active `Part_Snow_Screen` camera-lens melting snow splats.
@@ -2530,8 +2628,24 @@ impl AmbientVfxState {
         let dt_f64 = f64::from(clamped_dt);
 
         self.transient_ring.step(clamped_dt);
-        self.screen_splats
-            .step(clamped_dt, self.snowfall_intensity, self.outdoor_density);
+        self.screen_splats.step(
+            clamped_dt,
+            self.snowfall_intensity,
+            self.effective_outdoor_exposure(),
+        );
+        if self.indoor_motes_enabled && !self.indoor_motes_pool.is_empty() {
+            let drift_xy = 0.45 * dt_f64;
+            let drift_z = 0.35 * dt_f64;
+            let rise_z = 4.5 * dt_f64;
+            for p in &mut self.indoor_motes_pool {
+                let nx = p.offset[0] + p.base_vel[0] * drift_xy;
+                let ny = p.offset[1] + p.base_vel[1] * drift_xy;
+                let nz = p.offset[2] + p.base_vel[2] * drift_z + rise_z;
+                p.offset[0] = if nx.is_finite() { nx.rem_euclid(DUST_BOX_XY) } else { 0.0 };
+                p.offset[1] = if ny.is_finite() { ny.rem_euclid(DUST_BOX_XY) } else { 0.0 };
+                p.offset[2] = if nz.is_finite() { nz.rem_euclid(DUST_BOX_Z) } else { 0.0 };
+            }
+        }
 
         if self.snowfall_intensity > 0.0 && !self.blizzard_pool.is_empty() {
             self.wind_state = evaluate_blizzard_wind(
@@ -2686,6 +2800,7 @@ impl AmbientVfxState {
             f64::from(camera_pos[2]),
         ];
 
+        let effective_exposure = self.effective_outdoor_exposure();
         // 1. Biome-aware camera-local weather (strictly obeying crosshair clear-zone + view frustum
         //    when `view` is supplied so snow never white-outs hip or ADS sights).
         if self.snowfall_intensity > 0.0 {
@@ -2699,7 +2814,7 @@ impl AmbientVfxState {
                 view,
                 self.elapsed,
                 self.snowfall_intensity,
-                self.outdoor_density,
+                effective_exposure,
                 rem,
                 alpha_quads,
             );
@@ -2712,7 +2827,7 @@ impl AmbientVfxState {
                 view,
                 self.elapsed,
                 self.ash_ember_intensity,
-                self.outdoor_density,
+                effective_exposure,
                 rem,
                 alpha_quads,
                 additive_quads,
@@ -2724,7 +2839,23 @@ impl AmbientVfxState {
                 cam,
                 view,
                 self.elapsed,
-                self.outdoor_density,
+                effective_exposure,
+                additive_quads,
+            );
+        }
+
+        // 1b. Subtle indoor floating dust motes / hearth embers faded in by `shelter_01`
+        //     (only when explicitly enabled via `with_indoor_motes(true)`).
+        if self.indoor_motes_enabled && self.shelter_01 > 0.01 && !self.indoor_motes_pool.is_empty()
+        {
+            let warm_palette = AmbientBiomePalette::sanctuary_sunlit();
+            emit_sunlit_dust_motes(
+                &self.indoor_motes_pool,
+                &warm_palette,
+                cam,
+                view,
+                self.elapsed,
+                (self.shelter_01 * 0.72).clamp(0.0, 1.0),
                 additive_quads,
             );
         }

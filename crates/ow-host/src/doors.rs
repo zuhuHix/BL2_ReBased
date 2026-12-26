@@ -65,6 +65,77 @@ pub const MAX_DOOR_STEP_DT_SEC: f32 = 0.25;
 /// Normalized progress threshold above which a door's collision source is disabled (**UNVERIFIED** host stand-in).
 pub const COLLISION_OPEN_THRESHOLD: f32 = 0.35;
 
+/// Duration (seconds) of the damped rattle/jiggle feedback impulse when a player tries a locked
+/// door or energized barrier (**UNVERIFIED** host tuning).
+pub const LOCKED_BOUNCE_DURATION_SEC: f32 = 0.28;
+
+/// Linear rattle amplitude (uu) along a sliding door's travel axis when locked (**UNVERIFIED** host tuning).
+pub const LOCKED_BOUNCE_AMPLITUDE_UU: f32 = 3.5;
+
+/// Angular rattle amplitude (radians, ~1.8 deg) for a hinged door when locked (**UNVERIFIED** host tuning).
+pub const LOCKED_BOUNCE_ANGLE_RAD: f32 = 0.032;
+
+/// Number of damped sinusoidal rattle cycles per [`LockedBounce`] impulse (**UNVERIFIED** host tuning).
+pub const LOCKED_BOUNCE_CYCLES: f32 = 3.0;
+
+/// Transient damped rattle/jiggle feedback impulse triggered when a player tries to open a
+/// mission-locked door (such as Claptrap's exit gate or Sanctuary's gate; **UNVERIFIED** host tuning).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct LockedBounce {
+    pub elapsed: f32,
+    pub duration: f32,
+    pub amplitude_scale: f32,
+}
+
+impl LockedBounce {
+    /// Starts a fresh locked-door rattle impulse.
+    pub fn trigger() -> Self {
+        Self {
+            elapsed: 0.0,
+            duration: LOCKED_BOUNCE_DURATION_SEC,
+            amplitude_scale: 1.0,
+        }
+    }
+
+    /// True while this rattle impulse is still animating.
+    pub fn is_active(&self) -> bool {
+        self.duration.is_finite()
+            && self.duration > 0.0
+            && self.elapsed.is_finite()
+            && self.elapsed >= 0.0
+            && self.elapsed < self.duration
+            && self.amplitude_scale.is_finite()
+            && self.amplitude_scale > 0.0
+    }
+
+    /// Advances the impulse by `dt` seconds (clamped and finite-guarded). Returns `true` when the
+    /// bounce state changed this tick (either animating or just settling to rest).
+    pub fn step(&mut self, dt: f32) -> bool {
+        if !self.is_active() || !dt.is_finite() || dt <= 0.0 {
+            return false;
+        }
+        let next = self.elapsed + dt.min(MAX_DOOR_STEP_DT_SEC);
+        if !next.is_finite() || next >= self.duration {
+            *self = Self::default();
+        } else {
+            self.elapsed = next;
+        }
+        true
+    }
+
+    /// Evaluates the signed damped sinusoidal rattle factor in `-1.0..=1.0` (`0.0` when inactive).
+    pub fn sample_factor(&self) -> f32 {
+        if !self.is_active() {
+            return 0.0;
+        }
+        let u = (self.elapsed / self.duration).clamp(0.0, 1.0);
+        let env = (1.0 - u) * (1.0 - u);
+        let phase = f64::from(u) * f64::from(LOCKED_BOUNCE_CYCLES) * std::f64::consts::TAU;
+        let out = (sin_f64(phase) as f32) * env * self.amplitude_scale.clamp(0.0, 1.0);
+        if out.is_finite() { out.clamp(-1.0, 1.0) } else { 0.0 }
+    }
+}
+
 /// Default hinged swing angle (90 degrees in radians; **UNVERIFIED** host stand-in).
 pub const DEFAULT_HINGE_OPEN_RAD: f32 = std::f32::consts::FRAC_PI_2;
 
@@ -422,6 +493,59 @@ impl Door {
     /// Current column-major 4x4 engine world matrix using smoothstep easing of [`Self::progress`].
     pub fn current_world_matrix(&self) -> [[f32; 4]; 4] {
         self.world_matrix_at(smoothstep(self.progress))
+    }
+
+    /// Returns smooth S-curve (`smoothstep`) eased door progress in `0.0..=1.0` (**UNVERIFIED**).
+    pub fn eased_progress(&self) -> f32 {
+        smoothstep(self.progress)
+    }
+
+    /// True once the door has traveled far enough that its collision volume is passable
+    /// (`progress >= COLLISION_OPEN_THRESHOLD`; **UNVERIFIED** host threshold so players neither
+    /// snag on nearly-open doors nor clip through closed ones).
+    pub fn is_collision_open(&self) -> bool {
+        self.progress.is_finite() && self.progress >= COLLISION_OPEN_THRESHOLD
+    }
+
+    /// Evaluates the door's world affine transform with an optional signed [`LockedBounce`] rattle
+    /// factor in `-1.0..=1.0` applied on top of `eased` progress (**UNVERIFIED** host tuning).
+    pub fn affine_at_with_bounce(&self, eased: f32, bounce_factor: f32) -> Affine {
+        let b = if bounce_factor.is_finite() {
+            f64::from(bounce_factor.clamp(-1.0, 1.0))
+        } else {
+            0.0
+        };
+        if b.abs() <= 1e-6 {
+            return self.affine_at(eased);
+        }
+        let t = f64::from(eased.clamp(0.0, 1.0));
+        let local_motion = match self.motion {
+            DoorMotion::Hinged {
+                pivot_local,
+                axis_local,
+                open_angle_rad,
+            } => {
+                let angle = f64::from(open_angle_rad) * t + f64::from(LOCKED_BOUNCE_ANGLE_RAD) * b;
+                rotation_around_pivot(pivot_local, axis_local, angle)
+            }
+            DoorMotion::Slide { delta_local } => {
+                let dx = f64::from(delta_local[0]);
+                let dy = f64::from(delta_local[1]);
+                let dz = f64::from(delta_local[2]);
+                let len = sqrt_f64(dx * dx + dy * dy + dz * dz);
+                let (nx, ny, nz) = if len.is_finite() && len > 1e-6 {
+                    (dx / len, dy / len, dz / len)
+                } else {
+                    (1.0, 0.0, 0.0)
+                };
+                let offset = f64::from(LOCKED_BOUNCE_AMPLITUDE_UU) * b;
+                Affine {
+                    rows: Affine::IDENTITY.rows,
+                    translation: [dx * t + nx * offset, dy * t + ny * offset, dz * t + nz * offset],
+                }
+            }
+        };
+        local_motion.then(&self.rest_affine)
     }
 
     /// Evaluates the world-space rigid/affine delta transform (`rest_affine^-1 * affine_at(eased)`)
@@ -1407,6 +1531,7 @@ fn apply_cooked_kismet_door_ownership(
 pub struct DoorsState {
     doors: Vec<Door>,
     interactivity: Vec<DoorInteractionPolicy>,
+    locked_bounces: Vec<LockedBounce>,
     aimed: Option<usize>,
     active_prompt: Option<String>,
     pending_edge_audio: Vec<(ExportKey, DoorEdgeAudioEvent)>,
@@ -1433,9 +1558,11 @@ impl DoorsState {
         let mut interactivity: Vec<DoorInteractionPolicy> =
             doors.iter().map(default_policy_for_door).collect();
         apply_cooked_kismet_door_ownership(scene, collision, &mut doors, &mut interactivity);
+        let locked_bounces = vec![LockedBounce::default(); doors.len()];
         Self {
             doors,
             interactivity,
+            locked_bounces,
             aimed: None,
             active_prompt: None,
             pending_edge_audio: Vec::new(),
@@ -1445,9 +1572,11 @@ impl DoorsState {
     /// Constructs a controller from a caller-provided list of doors (for unit tests).
     pub fn from_doors(doors: Vec<Door>) -> Self {
         let interactivity = doors.iter().map(default_policy_for_door).collect();
+        let locked_bounces = vec![LockedBounce::default(); doors.len()];
         Self {
             doors,
             interactivity,
+            locked_bounces,
             aimed: None,
             active_prompt: None,
             pending_edge_audio: Vec::new(),
@@ -1702,6 +1831,83 @@ impl DoorsState {
         self.active_prompt.as_deref()
     }
 
+    /// Triggers a damped [`LockedBounce`] rattle feedback impulse on door `idx` if it is currently
+    /// locked (**UNVERIFIED** host feedback). Returns `true` when triggered.
+    pub fn trigger_locked_bounce(&mut self, idx: usize) -> bool {
+        let Some(door) = self.doors.get(idx) else {
+            return false;
+        };
+        if !door.is_locked() {
+            return false;
+        }
+        if self.locked_bounces.len() < self.doors.len() {
+            self.locked_bounces.resize(self.doors.len(), LockedBounce::default());
+        }
+        if let Some(bounce) = self.locked_bounces.get_mut(idx) {
+            *bounce = LockedBounce::trigger();
+        }
+        let key = door.key;
+        self.push_edge_audio(key, DoorEdgeAudioEvent::LockedRattle);
+        true
+    }
+
+    /// Triggers a damped [`LockedBounce`] rattle impulse on every locked door matching `tag`
+    /// (ASCII case-insensitive; **UNVERIFIED**). Returns how many doors rattled.
+    pub fn trigger_locked_bounce_by_tag(&mut self, tag: &str) -> usize {
+        if tag.trim().is_empty() {
+            return 0;
+        }
+        if self.locked_bounces.len() < self.doors.len() {
+            self.locked_bounces.resize(self.doors.len(), LockedBounce::default());
+        }
+        let mut count = 0usize;
+        for idx in 0..self.doors.len() {
+            let matched = self.doors[idx]
+                .story_tag
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case(tag));
+            if matched && self.doors[idx].is_locked() {
+                self.locked_bounces[idx] = LockedBounce::trigger();
+                let key = self.doors[idx].key;
+                self.push_edge_audio(key, DoorEdgeAudioEvent::LockedRattle);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Current signed rattle factor in `-1.0..=1.0` for door `idx` (`0.0` when idle or out of bounds).
+    pub fn locked_bounce_factor(&self, idx: usize) -> f32 {
+        self.locked_bounces
+            .get(idx)
+            .map_or(0.0, LockedBounce::sample_factor)
+    }
+
+    /// True if any door is currently playing a [`LockedBounce`] rattle feedback impulse.
+    pub fn has_active_locked_bounce(&self) -> bool {
+        self.locked_bounces.iter().any(LockedBounce::is_active)
+    }
+
+    /// Returns whether door `idx`'s collision volume is currently passable. Elevators always
+    /// remain solid so standing players never fall through the deck (**UNVERIFIED**).
+    pub fn is_door_collision_open(&self, idx: usize) -> bool {
+        let Some(door) = self.doors.get(idx) else {
+            return false;
+        };
+        if self.policy_at(idx).class == DoorInteractivityClass::Elevator {
+            return false;
+        }
+        door.is_collision_open()
+    }
+
+    /// Evaluates door `idx`'s current column-major 4x4 engine world matrix combining smoothstep
+    /// open/close easing and any active [`LockedBounce`] rattle feedback (**UNVERIFIED**).
+    pub fn door_matrix_with_feedback(&self, idx: usize) -> Option<[[f32; 4]; 4]> {
+        let door = self.doors.get(idx)?;
+        let bounce = self.locked_bounce_factor(idx);
+        Some(door.affine_at_with_bounce(door.eased_progress(), bounce).to_engine().cols)
+    }
+
     /// Updates which door the player is aiming at from `eye` along `rotation` within [`DOOR_INTERACT_DISTANCE`],
     /// rejecting doors occluded by solid walls in `world`. Returns the active prompt string (if any).
     pub fn update_aim(&mut self, world: &CollisionWorld, eye: V3, rotation: Rotator) -> Option<String> {
@@ -1814,6 +2020,9 @@ impl DoorsState {
         if door.is_locked() {
             if self.aimed == Some(idx) {
                 self.active_prompt = Some(door.prompt_text());
+            }
+            if let Some(bounce) = self.locked_bounces.get_mut(idx) {
+                *bounce = LockedBounce::trigger();
             }
             self.push_edge_audio(key, DoorEdgeAudioEvent::LockedRattle);
             return Some(DoorToggleOutcome::Locked);
@@ -2201,8 +2410,23 @@ impl DoorsState {
                 door.collision_enabled = want_collision;
             }
 
-            if moved || collision_changed {
-                let affine = door.affine_at(smoothstep(door.progress));
+            let bounce_changed = if let Some(bounce) = self.locked_bounces.get_mut(idx) {
+                if !door.is_locked() && bounce.is_active() {
+                    *bounce = LockedBounce::default();
+                    true
+                } else {
+                    bounce.step(dt)
+                }
+            } else {
+                false
+            };
+            let bounce_factor = self
+                .locked_bounces
+                .get(idx)
+                .map_or(0.0, LockedBounce::sample_factor);
+
+            if moved || collision_changed || bounce_changed {
+                let affine = door.affine_at_with_bounce(smoothstep(door.progress), bounce_factor);
                 if moved {
                     door.refresh_world_bounds(&affine);
                     if is_elevator && carried_door_index.is_none() {
@@ -2267,6 +2491,16 @@ pub fn smoothstep(t: f32) -> f32 {
     }
     let x = t.clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
+}
+
+/// C2-continuous smootherstep ease-in-out `t^3 * (t * (6t - 15) + 10)` clamped to `0..=1`
+/// (non-finite inputs map to `0.0`; **UNVERIFIED** door animation curve helper).
+pub fn smootherstep(t: f32) -> f32 {
+    if !t.is_finite() {
+        return 0.0;
+    }
+    let x = t.clamp(0.0, 1.0);
+    x * x * x * (x * (x * 6.0 - 15.0) + 10.0)
 }
 
 /// Heuristic check: is `placement` an interactive door `Engine.InterpActor` or
