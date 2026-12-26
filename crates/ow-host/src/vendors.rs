@@ -2193,7 +2193,11 @@ impl VendorsState {
             VendorSellSource::Backpack(bp_idx) => {
                 let inv = ctx.inventory.as_mut()?;
                 let removed = inv.remove_backpack_at(bp_idx)?;
-                let payout = sell_price(removed.monetary_value().max(1), removed.level() as i32).unwrap_or(1);
+                let payout = sell_price(
+                    removed.monetary_value().max(1),
+                    i32::try_from(removed.level()).unwrap_or(i32::MAX).clamp(1, 80),
+                )
+                .unwrap_or(1);
                 let cur_money_i32 = (*ctx.player_money).min(i32::MAX as u32) as i32;
                 let new_money = capped_currency_amount(0, cur_money_i32.saturating_add(payout));
                 *ctx.player_money = u32::try_from(new_money.max(0)).unwrap_or(*ctx.player_money);
@@ -2252,7 +2256,11 @@ impl VendorsState {
                 } else if loadout.active >= loadout.slots.len() {
                     loadout.active = loadout.slots.len().saturating_sub(1);
                 }
-                let payout = sell_price(removed.monetary_value.max(1), removed.level as i32).unwrap_or(1);
+                let payout = sell_price(
+                    removed.monetary_value.max(1),
+                    i32::try_from(removed.level).unwrap_or(i32::MAX).clamp(1, 80),
+                )
+                .unwrap_or(1);
                 let cur_money_i32 = (*ctx.player_money).min(i32::MAX as u32) as i32;
                 let new_money = capped_currency_amount(0, cur_money_i32.saturating_add(payout));
                 *ctx.player_money = u32::try_from(new_money.max(0)).unwrap_or(*ctx.player_money);
@@ -2323,6 +2331,18 @@ impl VendorsState {
             });
         }
         let order = self.sorted_buy_back_indices();
+        if order.is_empty() {
+            let msg = "NO ITEMS TO BUY BACK".to_string();
+            self.set_toast(&msg, true);
+            return Some(VendorConfirmOutcome {
+                audio_cue: WorldAudioCue::VendorDenied,
+                toast: msg,
+                succeeded: false,
+                loadout_changed: false,
+                ammo_family_refilled: None,
+                health_changed: false,
+            });
+        }
         let display_idx = self.selected_index.min(order.len() - 1);
         let idx = order[display_idx];
         let price_u32 = u32::try_from(self.buy_back[idx].monetary_value.max(0)).unwrap_or(u32::MAX);
@@ -3382,9 +3402,12 @@ impl VendorsState {
             if item.mark() != ItemMark::Junk {
                 continue;
             }
-            let payout = sell_price(item.monetary_value().max(1), item.level() as i32)
-                .unwrap_or(1)
-                .max(1);
+            let payout = sell_price(
+                item.monetary_value().max(1),
+                i32::try_from(item.level()).unwrap_or(i32::MAX).clamp(1, 80),
+            )
+            .unwrap_or(1)
+            .max(1);
             count += 1;
             payout_total = payout_total.saturating_add(u32::try_from(payout).unwrap_or(0));
         }
@@ -3416,9 +3439,12 @@ impl VendorsState {
             let Some(removed) = inventory.remove_backpack_at(idx) else {
                 break;
             };
-            let payout = sell_price(removed.monetary_value().max(1), removed.level() as i32)
-                .unwrap_or(1)
-                .max(1);
+            let payout = sell_price(
+                removed.monetary_value().max(1),
+                i32::try_from(removed.level()).unwrap_or(i32::MAX).clamp(1, 80),
+            )
+            .unwrap_or(1)
+            .max(1);
             let before = *player_money;
             let cur_money_i32 = (*player_money).min(i32::MAX as u32) as i32;
             let next_money = capped_currency_amount(0, cur_money_i32.saturating_add(payout));
@@ -5351,7 +5377,11 @@ pub fn roll_stock_for_kind(
                     }
                     let mv = slot.monetary_value.max(1);
                     let price = bl2_sanctuary_buy_price(mv, w_lvl);
-                    let dmg = slot.stats.damage.round() as i32;
+                    let dmg = if slot.stats.damage.is_finite() {
+                        slot.stats.damage.round().max(0.0) as i32
+                    } else {
+                        0
+                    };
                     let clip = slot.stats.clip_size.unwrap_or(0);
                     stock.push(VendorStockItem {
                         title: slot.formatted_title(),
