@@ -272,7 +272,7 @@ impl AudioReverbPreset {
             || lower.contains("blizzard")
             || lower.contains("ext_");
 
-        if is_explicit_outdoor && !(has_cave_ice || has_metal_ship || has_large_hall || has_small_room) {
+        if is_explicit_outdoor {
             return AudioReverbPreset::OutdoorDry;
         }
         if has_cave_ice {
@@ -454,10 +454,13 @@ impl<const CAP: usize> FixedAllpass<CAP> {
 
     #[inline]
     fn process(&mut self, input: f32) -> f32 {
+        // Canonical Direct Form II unit-magnitude Schroeder allpass (**UNVERIFIED** host DSP):
+        // H(z) = (-g + z^-N) / (1 - g * z^-N), |H(e^{jw})| == 1.0 at all frequencies including Nyquist.
         const ALLPASS_FEEDBACK: f32 = 0.5;
         let buf_out = flush_denormal(self.buf[self.pos]);
-        let out = flush_denormal(-input + buf_out);
-        self.buf[self.pos] = flush_denormal(input + buf_out * ALLPASS_FEEDBACK);
+        let v = flush_denormal(input + buf_out * ALLPASS_FEEDBACK);
+        let out = flush_denormal(buf_out - v * ALLPASS_FEEDBACK);
+        self.buf[self.pos] = v;
         self.pos += 1;
         if self.pos >= self.len {
             self.pos = 0;
@@ -548,6 +551,7 @@ pub struct IndoorReverbProcessor {
     lpf_state_r: f32,
     ext_lpf_state_l: f32,
     ext_lpf_state_r: f32,
+    was_bypassed: bool,
     dsp: Box<IndoorReverbDsp>,
 }
 
@@ -572,6 +576,7 @@ impl IndoorReverbProcessor {
             lpf_state_r: 0.0,
             ext_lpf_state_l: 0.0,
             ext_lpf_state_r: 0.0,
+            was_bypassed: true,
             dsp: Box::new(IndoorReverbDsp {
                 left: StereoReverbChannel::new(sr, 0),
                 right: StereoReverbChannel::new(sr, 23),
@@ -646,8 +651,13 @@ impl IndoorReverbProcessor {
         ext_amb_r: f32,
     ) -> (f32, f32) {
         if self.is_bypassed() {
+            if !self.was_bypassed {
+                self.reset();
+                self.was_bypassed = true;
+            }
             return (main_l + ext_amb_l, main_r + ext_amb_r);
         }
+        self.was_bypassed = false;
 
         let a = self.ramp_alpha;
         self.cur_wet = ramp_toward(self.cur_wet, self.target.wet, a);
@@ -691,10 +701,8 @@ impl IndoorReverbProcessor {
 
 #[inline]
 fn ramp_toward(current: f32, target: f32, alpha: f32) -> f32 {
-    let next = current + (target - current) * alpha;
-    if !next.is_finite() {
-        target
-    } else if (next - target).abs() <= 1e-5 {
+    let next = (f64::from(current) + (f64::from(target) - f64::from(current)) * f64::from(alpha)) as f32;
+    if !next.is_finite() || (next - target).abs() <= 1e-5 || next == current {
         target
     } else {
         next
@@ -9576,6 +9584,57 @@ mod p5_13_audio_tests {
             engine.mixer().lock().unwrap().loop_voice_count(),
             0,
             "silenced voice must be stopped in AudioMixer"
+        );
+    }
+
+    #[test]
+    fn fixed_allpass_is_unit_magnitude_across_impulse_dc_and_nyquist() {
+        // 1. Unit impulse: peak <= 1.0 and Parseval energy == 1.0 (true unit-magnitude Schroeder allpass).
+        let mut ap = FixedAllpass::<16>::new(5);
+        let mut energy = 0.0_f64;
+        let mut max_abs = 0.0_f32;
+        for i in 0..256 {
+            let x = if i == 0 { 1.0 } else { 0.0 };
+            let y = ap.process(x);
+            assert!(y.is_finite());
+            max_abs = max_abs.max(y.abs());
+            energy += f64::from(y) * f64::from(y);
+        }
+        assert!(
+            max_abs <= 1.0,
+            "Schroeder allpass impulse peak must stay <= 1.0, got {max_abs}"
+        );
+        assert!(
+            (energy - 1.0).abs() < 1e-4,
+            "Schroeder allpass impulse Parseval energy must equal 1.0, got {energy}"
+        );
+
+        // 2. Steady-state Nyquist alternating wave [+1, -1, +1, -1, ...] with odd delay length:
+        //    must settle to exact unit magnitude (1.0), never Freeverb's 1.67x peak.
+        let mut ap_nyq = FixedAllpass::<16>::new(5);
+        let mut steady_max = 0.0_f32;
+        for i in 0..512 {
+            let x = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let y = ap_nyq.process(x);
+            assert!(y.is_finite());
+            if i >= 256 {
+                steady_max = steady_max.max(y.abs());
+            }
+        }
+        assert!(
+            (steady_max - 1.0).abs() < 1e-3,
+            "Schroeder allpass steady-state Nyquist magnitude must equal 1.0, got {steady_max}"
+        );
+
+        // 3. Steady-state DC [+1, +1, ...] must also settle to exact unit magnitude (1.0).
+        let mut ap_dc = FixedAllpass::<16>::new(5);
+        let mut last_dc = 0.0_f32;
+        for _ in 0..512 {
+            last_dc = ap_dc.process(1.0);
+        }
+        assert!(
+            (last_dc - 1.0).abs() < 1e-3,
+            "Schroeder allpass steady-state DC magnitude must equal 1.0, got {last_dc}"
         );
     }
 }
