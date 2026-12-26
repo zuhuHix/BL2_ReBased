@@ -773,6 +773,19 @@ impl ArmsActionMap {
     }
 }
 
+/// Outcome of [`Arms::trigger_action_or_fallback`] / [`ArmsLayer::trigger_action_or_fallback`]:
+/// either the requested native/AnimTree clip started cleanly, or an optional clip/slot was absent
+/// and the arms gracefully degraded to an idle/generic timed pose with an explicit diagnostic
+/// rather than aborting reload/equip/melee/Phaselock in `--play` (**UNVERIFIED** host fallback).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArmsActionFallbackOutcome {
+    pub active: ActiveArmsAction,
+    /// `true` when the requested clip or slot was absent and a graceful idle/generic fallback was used.
+    pub degraded_to_fallback: bool,
+    /// Explicit diagnostic explaining why fallback was used (`None` when the requested clip played).
+    pub diagnostic: Option<String>,
+}
+
 /// Snapshot of the currently active first-person arms action.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1127,9 +1140,14 @@ fn clip_duration_secs(clip: &BoundClip) -> f64 {
 }
 
 fn blend_local(a: Local, b: Local, w: f64) -> Local {
-    let w = w.clamp(0.0, 1.0);
+    let w = if w.is_finite() { w.clamp(0.0, 1.0) } else { 0.0 };
     let rotation = nlerp(a.rotation, b.rotation, w).unwrap_or(a.rotation);
-    let translation = [0, 1, 2].map(|k| a.translation[k] * (1.0 - w) + b.translation[k] * w);
+    let translation = [0, 1, 2].map(|k| {
+        let ak = if a.translation[k].is_finite() { a.translation[k] } else { 0.0 };
+        let bk = if b.translation[k].is_finite() { b.translation[k] } else { ak };
+        let out = ak * (1.0 - w) + bk * w;
+        if out.is_finite() { out } else { ak }
+    });
     Local {
         rotation,
         translation,
@@ -1137,7 +1155,7 @@ fn blend_local(a: Local, b: Local, w: f64) -> Local {
 }
 
 fn apply_additive_locals(skeleton: &Skeleton, base: &[Local], delta: &[Local], w: f64) -> Vec<Local> {
-    let w = w.clamp(0.0, 1.0);
+    let w = if w.is_finite() { w.clamp(0.0, 1.0) } else { 0.0 };
     base.iter()
         .zip(delta)
         .enumerate()
@@ -1154,7 +1172,12 @@ fn apply_additive_locals(skeleton: &Skeleton, base: &[Local], delta: &[Local], w
                 quat_mul(b.rotation, dw)
             };
             let rotation = quat_norm(rotation).unwrap_or(b.rotation);
-            let translation = [0, 1, 2].map(|k| b.translation[k] + w * d.translation[k]);
+            let translation = [0, 1, 2].map(|k| {
+                let bk = if b.translation[k].is_finite() { b.translation[k] } else { 0.0 };
+                let dk = if d.translation[k].is_finite() { d.translation[k] } else { 0.0 };
+                let out = bk + w * dk;
+                if out.is_finite() { out } else { bk }
+            });
             Local {
                 rotation,
                 translation,
@@ -1180,18 +1203,28 @@ fn sample_additive_locals(skeleton: &Skeleton, clip: &BoundClip, time: f64) -> R
 }
 
 fn oneshot_envelope(elapsed: f64, duration: f64, blend_in: f64, blend_out: f64) -> f64 {
-    if duration <= 0.0 {
+    if !elapsed.is_finite()
+        || !duration.is_finite()
+        || duration <= 0.0
+        || elapsed < 0.0
+        || elapsed >= duration
+    {
         return 0.0;
     }
+    let bi = if blend_in.is_finite() { blend_in.max(0.0) } else { 0.0 };
+    let bo = if blend_out.is_finite() { blend_out.max(0.0) } else { 0.0 };
+    if duration < bi + bo {
+        return 1.0;
+    }
     let t = elapsed.clamp(0.0, duration);
-    let in_w = if blend_in > 1e-6 {
-        (t / blend_in).clamp(0.0, 1.0)
+    let in_w = if bi > 1e-6 {
+        (t / bi).clamp(0.0, 1.0)
     } else {
         1.0
     };
     let rem = (duration - t).max(0.0);
-    let out_w = if blend_out > 1e-6 {
-        (rem / blend_out).clamp(0.0, 1.0)
+    let out_w = if bo > 1e-6 {
+        (rem / bo).clamp(0.0, 1.0)
     } else {
         1.0
     };
@@ -1815,12 +1848,15 @@ impl Arms {
         if self.active_action != ArmsAction::Reload {
             return None;
         }
-        if self.native_clips.is_some() && self.native_action_duration > 0.0 {
-            Some((self.native_action_elapsed / self.native_action_duration).clamp(0.0, 1.0) as f32)
-        } else if self.procedural && self.proc_action_duration > 0.0 {
-            Some((self.proc_action_elapsed / self.proc_action_duration).clamp(0.0, 1.0) as f32)
-        } else if self.tree_action_duration > 0.0 {
-            Some((self.tree_action_elapsed / self.tree_action_duration).clamp(0.0, 1.0) as f32)
+        let (elapsed, duration) = if self.native_clips.is_some() {
+            (self.native_action_elapsed, self.native_action_duration)
+        } else if self.procedural {
+            (self.proc_action_elapsed, self.proc_action_duration)
+        } else {
+            (self.tree_action_elapsed, self.tree_action_duration)
+        };
+        if elapsed.is_finite() && duration.is_finite() && duration > 0.0 {
+            Some((elapsed / duration).clamp(0.0, 1.0) as f32)
         } else {
             None
         }
@@ -2744,6 +2780,72 @@ impl Arms {
         Ok(self.active_action())
     }
 
+    /// Graceful fallback wrapper around [`Arms::trigger_action`] for `--play` callers:
+    /// - When the requested clip/slot is present, starts it identically to [`Arms::trigger_action`]
+    ///   and returns `degraded_to_fallback: false`.
+    /// - When an optional weapon/arms clip is absent (`ArmsActionError::MissingClip`), degrades
+    ///   cleanly to a timed idle/generic action state (so reload cadence, Phaselock hand-FX timing,
+    ///   and weapon bone fallback keep running without aborting gameplay) with an explicit
+    ///   diagnostic string (**UNVERIFIED** host fallback).
+    /// - When an AnimTree slot or binding fails, preserves the current valid pose and reports
+    ///   `degraded_to_fallback: true` with the diagnostic string.
+    pub fn trigger_action_or_fallback(&mut self, action: ArmsAction) -> ArmsActionFallbackOutcome {
+        match self.trigger_action(action) {
+            Ok(active) => ArmsActionFallbackOutcome {
+                active,
+                degraded_to_fallback: false,
+                diagnostic: None,
+            },
+            Err(err) => {
+                let diag = err.to_string();
+                if self.native_clips.is_some()
+                    && matches!(err, ArmsActionError::MissingClip { .. })
+                    && action != ArmsAction::Idle
+                    && !(self.unarmed && matches!(action, ArmsAction::Fire | ArmsAction::Reload))
+                {
+                    let fallback_dur = match action {
+                        ArmsAction::Idle => 0.0,
+                        ArmsAction::Fire => 0.14,
+                        ArmsAction::Reload => self.reload_duration_secs.unwrap_or(1.25),
+                        ArmsAction::Equip => 0.35,
+                        ArmsAction::Melee => 0.55,
+                        ArmsAction::PhaselockCast => PHASELOCK_CAST_CLIP_DURATION_SECS,
+                        ArmsAction::PhaselockMiss => PHASELOCK_MISS_CLIP_DURATION_SECS,
+                    };
+                    if fallback_dur.is_finite() && fallback_dur > 0.0 {
+                        self.active_action = action;
+                        self.active_slot = Some("fallback_generic".to_string());
+                        self.active_clip = Some(format!("fallback_{}", action.label()));
+                        self.native_action_elapsed = 0.0;
+                        self.native_action_duration = fallback_dur;
+                        self.native_action_rate = 1.0;
+                        self.active_reload_manufacturer = self.weapon_manufacturer.clone();
+                        self.active_reload_use_fast = false;
+                        self.native_blend_in = 0.06_f64.min(fallback_dur * 0.2);
+                        self.native_blend_out = 0.08_f64.min(fallback_dur * 0.2);
+                    }
+                }
+                ArmsActionFallbackOutcome {
+                    active: self.active_action(),
+                    degraded_to_fallback: true,
+                    diagnostic: Some(diag),
+                }
+            }
+        }
+    }
+
+    /// Graceful fallback wrapper around [`Arms::trigger_reload_with_duration`] that never aborts
+    /// reload playback when a weapon family lacks a cooked reload clip (**UNVERIFIED** host fallback).
+    pub fn trigger_reload_or_fallback(&mut self, duration_secs: f32) -> ArmsActionFallbackOutcome {
+        let prev = self.reload_duration_secs;
+        if duration_secs.is_finite() && duration_secs > 0.0 {
+            self.reload_duration_secs = Some(f64::from(duration_secs));
+        }
+        let outcome = self.trigger_action_or_fallback(ArmsAction::Reload);
+        self.reload_duration_secs = prev;
+        outcome
+    }
+
     /// Advances the arms animation smoothly by a continuous frame delta `dt_sec` (clamped to
     /// [`MAX_CONTINUOUS_FRAME_DT_SECS`] on huge hitches), eliminating 60 Hz step-quantization
     /// viewmodel judder on 144/240/360+ Hz displays while respecting [`Self::sync_unarmed_intro_time`]
@@ -3545,13 +3647,18 @@ impl ArmsLayer {
             [0.0; 3]
         };
         let reload_lift = self.active_reload_framing_lift();
+        let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
         (
             [
-                origin_offset[0] + reload_lift[0] + self.feel_offset.0[0],
-                origin_offset[1] + reload_lift[1] + self.feel_offset.0[1],
-                origin_offset[2] + reload_lift[2] + self.feel_offset.0[2],
+                origin_offset[0] + reload_lift[0] + clean(self.feel_offset.0[0]),
+                origin_offset[1] + reload_lift[1] + clean(self.feel_offset.0[1]),
+                origin_offset[2] + reload_lift[2] + clean(self.feel_offset.0[2]),
             ],
-            self.feel_offset.1,
+            [
+                clean(self.feel_offset.1[0]),
+                clean(self.feel_offset.1[1]),
+                clean(self.feel_offset.1[2]),
+            ],
         )
     }
 
@@ -3567,9 +3674,13 @@ impl ArmsLayer {
     }
 
     /// Sets the active camera-space feel offset `(pos_uu, [pitch, yaw, roll]_rad)` applied to both the arms and the
-    /// attached weapon bone (**UNVERIFIED** host approximation).
+    /// attached weapon bone (non-finite components are sanitized to `0.0`; **UNVERIFIED** host approximation).
     pub fn set_feel_offset(&mut self, offset: ([f32; 3], [f32; 3])) {
-        self.feel_offset = offset;
+        let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
+        self.feel_offset = (
+            [clean(offset.0[0]), clean(offset.0[1]), clean(offset.0[2])],
+            [clean(offset.1[0]), clean(offset.1[1]), clean(offset.1[2])],
+        );
     }
 
     /// Attaches extended per-family native clips (`Sight_Idle`, `Sight_Walk_F`, and per-manufacturer
@@ -3961,6 +4072,18 @@ impl ArmsLayer {
         action: ArmsAction,
     ) -> Result<ActiveArmsAction, ArmsActionError> {
         self.arms.trigger_action(action)
+    }
+
+    /// Graceful fallback wrapper around [`ArmsLayer::trigger_action`] for `--play` callers: missing optional
+    /// clips degrade cleanly to a timed idle/generic state with an explicit diagnostic instead of aborting
+    /// (**UNVERIFIED** host fallback).
+    pub fn trigger_action_or_fallback(&mut self, action: ArmsAction) -> ArmsActionFallbackOutcome {
+        self.arms.trigger_action_or_fallback(action)
+    }
+
+    /// Graceful fallback wrapper around [`ArmsLayer::trigger_reload_with_duration`] (**UNVERIFIED** host fallback).
+    pub fn trigger_reload_or_fallback(&mut self, duration_secs: f32) -> ArmsActionFallbackOutcome {
+        self.arms.trigger_reload_or_fallback(duration_secs)
     }
 
     pub fn attach(

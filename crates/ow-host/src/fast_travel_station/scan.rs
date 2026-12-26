@@ -1540,120 +1540,35 @@ pub(super) fn dist_point_to_segment(px: f64, py: f64, x1: f64, y1: f64, x2: f64,
 }
 
 pub(super) fn try_blank_rgba_texture_template() -> Option<&'static TextureAsset> {
-    static TEMPLATE: OnceLock<Option<TextureAsset>> = OnceLock::new();
-    TEMPLATE
-        .get_or_init(|| {
-        // Build a minimal valid 832/46 1-export 1x1 PF_A8R8G8B8 Texture2D package in memory so
-        // procedural RGBA TextureAssets can be cloned cleanly without exposing internal constructors.
-        let names = [
-            "None",
-            "Core",
-            "Class",
-            "Texture2D",
-            "Format",
-            "ByteProperty",
-            "EPixelFormat",
-            "PF_A8R8G8B8",
-            "ProceduralTex",
-        ];
-        let mut table = Vec::new();
-        for name in names {
-            let len = (name.len() + 1) as i32;
-            table.extend_from_slice(&len.to_le_bytes());
-            table.extend_from_slice(name.as_bytes());
-            table.push(0);
-            table.extend_from_slice(&[0u8; 8]);
-        }
-        let header_size: usize = 48;
-        let imports_at = header_size + table.len();
-        // One import: Core.Class -> Texture2D (index -1).
-        for word in [1i32, 0, 2, 0, 0, 3, 0] {
-            table.extend_from_slice(&word.to_le_bytes());
-        }
-        let exports_at = header_size + table.len();
-        let payload_at = exports_at + 68;
-
-        // Export payload: 4-byte NetIndex + Format ByteProperty + None + 16 zero bytes + 1x1 BGRA mip.
-        let mut payload = Vec::new();
-        payload.extend_from_slice(&0u32.to_le_bytes());
-        // Tag: Format (4), ByteProperty (5), size=8, idx=0, detail=EPixelFormat (6), value=PF_A8R8G8B8 (7).
-        for word in [4i32, 0, 5, 0, 8, 0, 6, 0, 7, 0] {
-            payload.extend_from_slice(&word.to_le_bytes());
-        }
-        // None terminator (name 0, number 0).
-        payload.extend_from_slice(&0i32.to_le_bytes());
-        payload.extend_from_slice(&0i32.to_le_bytes());
-        // 16-byte pre-mip header + mip count (1) + flags (0) + decoded (4) + stored (4) + offset (0) + 4 px + w (1) + h (1).
-        payload.extend_from_slice(&[0u8; 16]);
-        for word in [1u32, 0, 4, 4, 0] {
-            payload.extend_from_slice(&word.to_le_bytes());
-        }
-        payload.extend_from_slice(&[0u8; 4]);
-        payload.extend_from_slice(&1u32.to_le_bytes());
-        payload.extend_from_slice(&1u32.to_le_bytes());
-
-        // Export row (68 bytes): class=-1, super=0, outer=0, name=8, number=0, archetype=0, flags=0.
-        for word in [-1i32, 0, 0, 8, 0, 0] {
-            table.extend_from_slice(&word.to_le_bytes());
-        }
-        table.extend_from_slice(&0u64.to_le_bytes());
-        for word in [payload.len() as i32, payload_at as i32, 0, 0] {
-            table.extend_from_slice(&word.to_le_bytes());
-        }
-        table.extend_from_slice(&[0u8; 20]);
-        table.extend_from_slice(&payload);
-
-        let version_word: u32 = 832 | (46 << 16);
-        let summary_words: [u32; 12] = [
-            0x9e2a_83c1,
-            version_word,
-            header_size as u32,
-            0,
-            0,
-            names.len() as u32,
-            header_size as u32,
-            1,
-            exports_at as u32,
-            1,
-            imports_at as u32,
-            0,
-        ];
-        let mut data = Vec::with_capacity(header_size + table.len());
-        for w in summary_words {
-            data.extend_from_slice(&w.to_le_bytes());
-        }
-        data.extend_from_slice(&table);
-
-        let pkg = Package::from_decoded(PathBuf::new(), "procedural_fast_travel".to_string(), data)
-            .ok()?;
-        read_texture(&pkg, 1, 4, &NoArrayTypes, Path::new(".")).ok()
-    })
-    .as_ref()
+    static TEMPLATE: OnceLock<TextureAsset> = OnceLock::new();
+    Some(TEMPLATE.get_or_init(|| TextureAsset::blank_rgba(1, 1)))
 }
 
 pub(super) fn rgba_texture_asset(path: &str, width: u32, height: u32, rgba: Vec<u8>) -> TextureAsset {
-    // `ow_assets::texture::TextureAsset` is `#[non_exhaustive]` with no infallible constructor,
-    // so `rasterize_holo_banner_texture` relies on the static minimal 1x1 package template;
-    // cache decoding uses `try_blank_rgba_texture_template()` directly with zero panic path.
-    let template = try_blank_rgba_texture_template()
-        .expect("minimal 1x1 procedural Texture2D template must decode");
-    let mut tex = template.clone();
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4));
+    let mut tex = if expected == Some(rgba.len()) {
+        match TextureAsset::from_rgba(width, height, rgba) {
+            Ok(tex) => tex,
+            Err(_) => TextureAsset::blank_rgba(1, 1),
+        }
+    } else {
+        let mut tex = TextureAsset::blank_rgba(1, 1);
+        if let Some(mip) = tex.mips.first_mut() {
+            let byte_len = u32::try_from(rgba.len()).unwrap_or(u32::MAX);
+            mip.index = 0;
+            mip.flags = 0;
+            mip.decoded_bytes = byte_len;
+            mip.stored_bytes = byte_len;
+            mip.offset = 0;
+            mip.width = width;
+            mip.height = height;
+            mip.rgba = rgba;
+        }
+        tex
+    };
     tex.path = path.to_string();
-    tex.format = PixelFormat::A8R8G8B8;
-    tex.cache_name.clear();
-    tex.serialized_mip_count = 1;
-    tex.mips.truncate(1);
-    if let Some(mip) = tex.mips.first_mut() {
-        let byte_len = u32::try_from(rgba.len()).unwrap_or(u32::MAX);
-        mip.index = 0;
-        mip.flags = 0;
-        mip.decoded_bytes = byte_len;
-        mip.stored_bytes = byte_len;
-        mip.offset = 0;
-        mip.width = width;
-        mip.height = height;
-        mip.rgba = rgba;
-    }
     tex
 }
 

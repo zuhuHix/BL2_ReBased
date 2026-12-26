@@ -2651,10 +2651,14 @@ impl SceneRenderer {
             .terrain
             .as_ref()
             .is_some_and(|t| t.shadow_caster_mesh_count() > 0);
+        let has_bsp_shadow_casters = self
+            .bsp
+            .as_ref()
+            .is_some_and(|b| b.shadow_caster_batch_count() > 0);
         let shadow_vp_opt = if shadow_strength > 0.0
             && sun_peak.is_finite()
             && sun_peak > 1e-4
-            && (self.instances.is_some() || has_terrain_shadow_casters)
+            && (self.instances.is_some() || has_terrain_shadow_casters || has_bsp_shadow_casters)
             && size.0 > 0
             && size.1 > 0
         {
@@ -3738,6 +3742,18 @@ impl SceneRenderer {
         active > 0.5
     }
 
+    /// Whether Pass 0 (`directional_shadow_pass`) rendered attached [`BspRenderer`] batches into
+    /// the directional sun shadow map on the most recent frame (`UNVERIFIED` host diagnostic).
+    ///
+    /// Returns `false` before the first frame, when no shadow-casting BSP batches are attached,
+    /// when directional shadows are disabled (`shadow_strength <= 0.0`,
+    /// `DebugPassMode::NoDShadowNoFogNoPost`, or zero sun), or on zero-sized targets.
+    pub fn last_bsp_shadow_pass_drawn(&self) -> bool {
+        self.bsp
+            .as_ref()
+            .is_some_and(|b| b.shadow_caster_batch_count() > 0 && b.last_shadow_pass_drawn())
+    }
+
     /// Number of opaque, masked, and sky instanced batches actually submitted in the most recent frame
     /// after frustum culling.
     pub fn last_visible_draws(&self) -> usize {
@@ -3956,6 +3972,9 @@ impl SceneRenderer {
         mut hooks: ScenePassHooks<'_>,
     ) {
         self.flush_dirty_actor_visibility(queue);
+        if let Some(bsp) = &self.bsp {
+            bsp.set_last_shadow_pass_drawn(false);
+        }
         let sky_tod = self.sky_time_of_day();
         let (mut eff_lighting, raw_shadow_strength, shadow_bias, sky_tint_rgb) =
             self.effective_frame_lighting();
@@ -3993,7 +4012,12 @@ impl SceneRenderer {
             .terrain
             .as_ref()
             .is_some_and(|t| t.shadow_caster_mesh_count() > 0);
-        let has_shadow_casters = hooks.shadow_casters.is_some() || has_terrain_shadow_casters;
+        let has_bsp_shadow_casters = self
+            .bsp
+            .as_ref()
+            .is_some_and(|b| b.shadow_caster_batch_count() > 0);
+        let has_shadow_casters =
+            hooks.shadow_casters.is_some() || has_terrain_shadow_casters || has_bsp_shadow_casters;
         let shadow_vp_opt = if shadow_strength > 0.0
             && sun_peak.is_finite()
             && sun_peak > 1e-4
@@ -4199,9 +4223,19 @@ impl SceneRenderer {
                 self.last_uploaded_terrain_sm3_frame = Some(*sm3_frame);
             }
         }
-        if let Some(bsp) = &self.bsp
+        if let Some(bsp) = &mut self.bsp
             && bsp.batch_count() > 0
         {
+            if !bsp.has_directional_shadow_map() {
+                bsp.set_directional_shadow_map(
+                    device,
+                    &self.shadow_depth_view,
+                    &self.shared_resources.shadow_sampler,
+                );
+            }
+            // Synchronize both Pass-2 BSP directional shadow receiver uniforms and Pass-0 BSP
+            // shadow-caster `light_view_proj` in lockstep (`UNVERIFIED` host shadow tuning).
+            bsp.update_directional_shadow(queue, &shadow_vp, shadow_params);
             let cam = BspCameraUniform::new(*view_proj, eye);
             let light = unfogged_lighting.to_bsp_uniform();
             let _ = bsp.write_uniforms(&cam, &light);
@@ -4322,13 +4356,15 @@ impl SceneRenderer {
         // inside the texel-snapped orthographic shadow frustum; skips sky & blended geometry).
         // Uses pre-sorted `shadow_opaque_batches` (by mesh) and `shadow_masked_batches` (by
         // material, mesh) to minimize redundant GPU buffer/bind-group switches, then invokes any
-        // caller-supplied `shadow_casters` callback (e.g. real-time skinned character shadows) and
-        // any attached `TerrainRenderer` shadow-caster meshes in the same depth pass with zero
-        // extra render-pass clear/load overhead (`UNVERIFIED` host shadow bias/cull tuning).
+        // caller-supplied `shadow_casters` callback (e.g. real-time skinned character shadows),
+        // any attached `TerrainRenderer` shadow-caster meshes, and any attached `BspRenderer`
+        // shadow-caster batches in the same depth pass with zero extra render-pass clear/load
+        // overhead (`UNVERIFIED` host shadow bias/cull tuning).
         if shadow_active
             && (self.instances.is_some()
                 || hooks.shadow_casters.is_some()
-                || has_terrain_shadow_casters)
+                || has_terrain_shadow_casters
+                || has_bsp_shadow_casters)
         {
             let shadow_frustum = Frustum::from_view_proj(&shadow_vp);
             self.shadow_opaque_scratch.clear();
@@ -4430,6 +4466,11 @@ impl SceneRenderer {
                 && terrain.shadow_caster_mesh_count() > 0
             {
                 terrain.draw_shadow_pass(&mut spass);
+            }
+            if let Some(bsp) = &self.bsp
+                && bsp.shadow_caster_batch_count() > 0
+            {
+                let _ = bsp.draw_shadow_pass_with_frustum(&mut spass, Some(&shadow_frustum));
             }
         }
 

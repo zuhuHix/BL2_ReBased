@@ -29,6 +29,7 @@ use ow_ui::movie::{
 use ow_vm::api::{NativePack, Vm};
 use ow_vm::error::VmError;
 
+use crate::char_select_movie::QuickChangeTab;
 use crate::challenges_movie::{
     Bl2ChallengesDriver, CHALLENGES_PREWARM_FRAMES, ChallengesHitTarget,
 };
@@ -59,11 +60,11 @@ use crate::map_movie::{Bl2MapDriver, MAP_PREWARM_FRAMES, MapHitTarget, MapMovieM
 use crate::missions_movie::{
     Bl2MissionsDriver, MISSION_DESC_SCROLL_STEP, MISSIONS_PREWARM_FRAMES, MissionsHitTarget,
 };
-use crate::overlay::{Bl2ScopeMovieDriver, ScopeOverlayState};
+use crate::overlay::{Bl2ScopeMovieDriver, Rect, ScopeOverlayState};
 use crate::pause_movie::{
     Bl2OptionsMovieDriver, Bl2PauseMovieDriver, DEFAULT_HEADER_SPLIT_Y_RATIO, FrontEndMenuAction,
     FrontEndMenuState, FrontEndPage, OptionsMenuAction, OptionsMenuState, PAUSE_STAGE_HEIGHT,
-    PAUSE_STAGE_WIDTH, PauseMenuState, prepare_options_swf_bundle,
+    PAUSE_STAGE_WIDTH, PauseMenuState, VaultHunterClass, prepare_options_swf_bundle,
 };
 use crate::sim::{HudSnapshot, LoadoutHudView, MovieStatus, Snapshot, UiSnapshot};
 use crate::skills_movie::{
@@ -5535,6 +5536,111 @@ impl WindowedUiLayer {
         added
     }
 
+    /// Synchronizes the live clean-room Quick-Change Station overlay (`Wave 32`) into `overlay`
+    /// for `viewport`, invalidating the HUD composite cache while open (`UNVERIFIED`).
+    ///
+    /// Returns the number of overlay rects pushed (`0` when closed or zero-sized viewport).
+    pub fn sync_quick_change_overlay(
+        &mut self,
+        overlay: &mut crate::overlay::OverlayRenderer,
+        viewport: (u32, u32),
+        view: Option<&QuickChangeMenuView>,
+    ) -> usize {
+        let Some(qc_view) = view.filter(|v| v.open) else {
+            return 0;
+        };
+        let added = push_quick_change_overlay_rects(overlay, viewport, qc_view);
+        if added > 0 {
+            self.hud_cache.invalidate();
+        }
+        added
+    }
+
+    /// Revision-guarded sync pushing a live 14-stat [`BadassRankTabView`] into `status_tabs`
+    /// without forcing idle Ruffle churn when unchanged (`Wave 35`; `UNVERIFIED`).
+    pub fn sync_badass_rank_tab_view(&mut self, view: BadassRankTabView) -> bool {
+        self.status_tabs_mut().set_badass_rank(view)
+    }
+
+    /// Formats a `#1486` shield/grenade archetype badge HTML snippet for a live HUD ground-loot
+    /// card (`Wave 35`; `UNVERIFIED`).
+    pub fn hud_ground_loot_archetype_badge_html(card: &HudGroundLootCardView) -> Option<String> {
+        crate::hud_movie::hud_ground_loot_archetype_tag(card)
+            .as_ref()
+            .map(crate::hud_movie::format_hud_gear_archetype_badge_html)
+    }
+
+    /// Synchronizes the live `#1486` Badass Challenge tier-up progress banner into `overlay`,
+    /// suppressing cleanly when `modal_suppressed` (e.g. Pause menu or Quick-Change open) and
+    /// staying mathematically non-overlapping with Quick-Change & HUD vitals across
+    /// `1280x720..3840x2160` (`Wave 35`; `UNVERIFIED`).
+    pub fn sync_challenge_progress_banner_overlay(
+        &mut self,
+        overlay: &mut crate::overlay::OverlayRenderer,
+        viewport: (u32, u32),
+        banner: Option<&crate::overlay::ChallengeBannerOverlayView>,
+        modal_suppressed: bool,
+    ) -> usize {
+        if modal_suppressed {
+            return 0;
+        }
+        let Some(view) = banner else {
+            return 0;
+        };
+        let added = push_challenge_progress_banner_overlay_rects(overlay, viewport, view);
+        if added > 0 {
+            self.hud_cache.invalidate();
+        }
+        added
+    }
+
+    /// Synchronizes the live 14-stat Badass Token breakdown panel into `overlay`, suppressing
+    /// cleanly when `modal_suppressed` (Pause menu open) and staying strictly clear of
+    /// Quick-Change, top-right minimap, and bottom HUD vitals across `1280x720..3840x2160`
+    /// (`Wave 35`; `UNVERIFIED`).
+    pub fn sync_badass_stat_breakdown_overlay(
+        &mut self,
+        overlay: &mut crate::overlay::OverlayRenderer,
+        viewport: (u32, u32),
+        view: Option<&BadassRankTabView>,
+        modal_suppressed: bool,
+    ) -> usize {
+        if modal_suppressed {
+            return 0;
+        }
+        let Some(bar_view) = view else {
+            return 0;
+        };
+        let added = push_badass_stat_breakdown_overlay_rects(overlay, viewport, bar_view);
+        if added > 0 {
+            self.hud_cache.invalidate();
+        }
+        added
+    }
+
+    /// Synchronizes `#1486` 4-map First-Hour Fast Travel summary cards into `overlay` while the
+    /// Fast Travel menu is open (suppressed while Pause is open; `Wave 35`; `UNVERIFIED`).
+    pub fn sync_fast_travel_summary_cards_overlay(
+        &mut self,
+        overlay: &mut crate::overlay::OverlayRenderer,
+        viewport: (u32, u32),
+        menu_open: bool,
+        snapshot: Option<&super::menus::FirstHourFastTravelCardsSnapshot>,
+        pause_open: bool,
+    ) -> usize {
+        if !menu_open || pause_open {
+            return 0;
+        }
+        let Some(snap) = snapshot else {
+            return 0;
+        };
+        let added = push_fast_travel_summary_cards_overlay_rects(overlay, viewport, snap);
+        if added > 0 {
+            self.hud_cache.invalidate();
+        }
+        added
+    }
+
     /// Loads `pending_bl2_inventory` into `self.player` (rewriting its stage rect to `1280x720`)
     /// and initializes [`Bl2InventoryDriver`] without stepping any boot ticks. Shared by both
     /// incremental [`Self::prewarm_inventory_step`] and on-open [`Self::ensure_inventory_loaded`]
@@ -8094,6 +8200,1027 @@ impl WindowedUiLayer {
 
 /// Alias for [`WindowedUiLayer`] used by callers referencing `PlayUiLayer`.
 pub type PlayUiLayer = WindowedUiLayer;
+
+// ------------------------------------------------------------------------------------------------
+// Wave 32: Clean-Room In-Game Quick-Change Station UI Contract & Overlay Renderer (`UNVERIFIED`)
+//
+// AI-assisted (Antigravity / Gemini Helium).
+//
+// All layout proportions, colors, and level-scaled respec prompts are clean-room host stand-ins
+// (`UNVERIFIED` in the running `Borderlands2.exe`).
+// ------------------------------------------------------------------------------------------------
+
+/// Resolves a human-readable Quick-Change station name for `map_name` when no explicit station
+/// override is provided (`UNVERIFIED` clean-room host labels).
+pub fn resolve_quick_change_station_name(map_name: &str, station_hint: Option<&str>) -> String {
+    if let Some(hint) = station_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        return hint.to_string();
+    }
+    let lower = map_name.trim().to_ascii_lowercase();
+    let leaf = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    let stem = leaf.strip_suffix(".upk").unwrap_or(leaf);
+    match stem {
+        "southernshelf_p" | "southernshelf" => "Liar's Berg Quick-Change".to_string(),
+        "sanctuary_p" | "sanctuary" | "sanctuaryair_p" => "Sanctuary Quick-Change".to_string(),
+        "glacial_p" | "glacialintro_p" => "Windshear Waste Quick-Change".to_string(),
+        "ice_p" => "Three Horns Quick-Change".to_string(),
+        _ => "Quick-Change Station".to_string(),
+    }
+}
+
+/// Reason a Quick-Change Skill Tree Respec request or confirmation was safely denied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickChangeRespecDenyReason {
+    /// Player has zero invested skill points to refund.
+    ZeroSpentPoints,
+    /// Player cannot afford the level-scaled respec fee.
+    InsufficientCash,
+}
+
+/// User or script command dispatched into the live Quick-Change Station menu (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuickChangeMenuAction {
+    SetTab(QuickChangeTab),
+    CycleTab(i32),
+    CycleHead(i32),
+    SelectHead(usize),
+    CycleSkin(i32),
+    SelectSkin(usize),
+    SetName(String),
+    PushNameChar(char),
+    BackspaceName,
+    RequestRespec,
+    ConfirmRespec,
+    CancelRespec,
+    RevertPreview,
+    Apply,
+    Cancel,
+    Escape,
+}
+
+/// Outcome returned after executing a [`QuickChangeMenuAction`] on `PlayWorld`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuickChangeMenuOutcome {
+    Ignored,
+    Updated,
+    RespecConfirmRequested {
+        cost: u32,
+        spent_points: u32,
+    },
+    RespecDenied {
+        reason: QuickChangeRespecDenyReason,
+        cost: u32,
+        player_cash: u32,
+    },
+    RespecApplied(crate::char_select_movie::SkillRespecOutcome),
+    RespecConfirmCancelled,
+    Applied(crate::char_select_movie::QuickChangeApplyResult),
+    Cancelled,
+}
+
+/// Immutable display entry for a single Head or Skin row inside [`QuickChangeMenuView`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickChangeOptionView {
+    pub index: usize,
+    pub display_name: String,
+    pub is_default: bool,
+    pub unlocked: bool,
+    pub selected: bool,
+}
+
+/// Immutable snapshot of the open in-game Quick-Change Station menu consumed by overlay rendering,
+/// input hit-testing, and E2E tests (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickChangeMenuView {
+    pub open: bool,
+    pub station_name: String,
+    pub class: VaultHunterClass,
+    pub active_tab: QuickChangeTab,
+    pub preview_head_index: usize,
+    pub committed_head_index: usize,
+    pub preview_head_name: String,
+    pub preview_skin_index: usize,
+    pub committed_skin_index: usize,
+    pub preview_skin_name: String,
+    pub heads: Vec<QuickChangeOptionView>,
+    pub skins: Vec<QuickChangeOptionView>,
+    pub draft_name: String,
+    pub committed_name: String,
+    pub player_level: u32,
+    pub cash: u32,
+    pub spent_skill_points: u32,
+    pub available_skill_points: u32,
+    pub respec_cost: u32,
+    pub can_respec: bool,
+    pub respec_confirm_pending: bool,
+    pub total_respecs_performed: u32,
+    pub has_pending_changes: bool,
+    pub status_note: Option<String>,
+    pub status_is_error: bool,
+    pub modal_locked: bool,
+    pub wants_mouse_cursor: bool,
+}
+
+/// Non-overlapping viewport-pixel layout for the clean-room Quick-Change Station overlay
+/// (`UNVERIFIED` host layout proportions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuickChangePanelLayout {
+    pub panel: UiLayoutRect,
+    pub header: UiLayoutRect,
+    pub tabs: [UiLayoutRect; 4],
+    pub content: UiLayoutRect,
+    pub prev_button: UiLayoutRect,
+    pub next_button: UiLayoutRect,
+    pub option_rows: [UiLayoutRect; 6],
+    pub respec_bar: UiLayoutRect,
+    pub respec_button: UiLayoutRect,
+    pub status_strip: UiLayoutRect,
+    pub apply_button: UiLayoutRect,
+    pub cancel_button: UiLayoutRect,
+    pub confirm_modal: UiLayoutRect,
+    pub confirm_yes_button: UiLayoutRect,
+    pub confirm_no_button: UiLayoutRect,
+}
+
+/// Hit-test target returned by [`quick_change_hit_test`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickChangeHitTarget {
+    Tab(QuickChangeTab),
+    PrevOption,
+    NextOption,
+    OptionRow(usize),
+    RespecButton,
+    ApplyButton,
+    CancelButton,
+    ConfirmRespecYes,
+    ConfirmRespecNo,
+}
+
+impl UiLayoutRect {
+    /// Returns `true` when integer pixel coordinates `(x, y)` fall inside `[x, right) x [y, bottom)`.
+    #[inline]
+    pub const fn contains_point(self, x: u32, y: u32) -> bool {
+        x >= self.x && x < self.right() && y >= self.y && y < self.bottom()
+    }
+}
+
+/// Computes non-overlapping, in-bounds Quick-Change panel regions for `viewport`
+/// (`UNVERIFIED` host layout proportions).
+pub fn quick_change_panel_layout(viewport: (u32, u32)) -> QuickChangePanelLayout {
+    let (w, h) = viewport;
+    if w == 0 || h == 0 {
+        return QuickChangePanelLayout {
+            panel: UiLayoutRect::ZERO,
+            header: UiLayoutRect::ZERO,
+            tabs: [UiLayoutRect::ZERO; 4],
+            content: UiLayoutRect::ZERO,
+            prev_button: UiLayoutRect::ZERO,
+            next_button: UiLayoutRect::ZERO,
+            option_rows: [UiLayoutRect::ZERO; 6],
+            respec_bar: UiLayoutRect::ZERO,
+            respec_button: UiLayoutRect::ZERO,
+            status_strip: UiLayoutRect::ZERO,
+            apply_button: UiLayoutRect::ZERO,
+            cancel_button: UiLayoutRect::ZERO,
+            confirm_modal: UiLayoutRect::ZERO,
+            confirm_yes_button: UiLayoutRect::ZERO,
+            confirm_no_button: UiLayoutRect::ZERO,
+        };
+    }
+
+    // Left-anchored holographic panel leaving room on the right for live character inspection.
+    let margin_x = ((w as f32) * 0.04).round() as u32;
+    let panel_w = ((w as f32) * 0.44).round().clamp(320.0, w as f32) as u32;
+    let panel_w = panel_w.min(w.saturating_sub(margin_x));
+    let panel_h = ((h as f32) * 0.78).round().clamp(260.0, h as f32) as u32;
+    let panel_h = panel_h.min(h);
+    let px = margin_x.min(w.saturating_sub(panel_w));
+    let py = (h.saturating_sub(panel_h)) / 2;
+    let pad = (((w.min(h)) as f32) * 0.015).round().max(4.0) as u32;
+    let gap = (((h) as f32) * 0.01).round().max(3.0) as u32;
+
+    let inner_x = px.saturating_add(pad);
+    let inner_w = panel_w.saturating_sub(pad.saturating_mul(2));
+
+    let header_h = (((panel_h as f32) * 0.11).round() as u32).max(20);
+    let tabs_h = (((panel_h as f32) * 0.08).round() as u32).max(18);
+    let respec_h = (((panel_h as f32) * 0.11).round() as u32).max(22);
+    let status_h = (((panel_h as f32) * 0.08).round() as u32).max(16);
+    let footer_h = (((panel_h as f32) * 0.10).round() as u32).max(22);
+
+    let header_y = py.saturating_add(pad);
+    let tabs_y = header_y.saturating_add(header_h).saturating_add(gap);
+    let fixed_used = pad
+        .saturating_mul(2)
+        .saturating_add(header_h)
+        .saturating_add(tabs_h)
+        .saturating_add(respec_h)
+        .saturating_add(status_h)
+        .saturating_add(footer_h)
+        .saturating_add(gap.saturating_mul(5));
+    let content_h = panel_h.saturating_sub(fixed_used);
+    let content_y = tabs_y.saturating_add(tabs_h).saturating_add(gap);
+    let respec_y = content_y.saturating_add(content_h).saturating_add(gap);
+    let status_y = respec_y.saturating_add(respec_h).saturating_add(gap);
+    let footer_y = status_y.saturating_add(status_h).saturating_add(gap);
+
+    // 4 equal tab rects separated by `gap`.
+    let tab_gaps = gap.saturating_mul(3);
+    let tab_w = inner_w.saturating_sub(tab_gaps) / 4;
+    let mut tabs = [UiLayoutRect::ZERO; 4];
+    let mut tx = inner_x;
+    for (i, slot) in tabs.iter_mut().enumerate() {
+        let this_w = if i == 3 {
+            inner_x.saturating_add(inner_w).saturating_sub(tx)
+        } else {
+            tab_w
+        };
+        *slot = UiLayoutRect {
+            x: tx,
+            y: tabs_y,
+            width: this_w,
+            height: tabs_h,
+        };
+        tx = tx.saturating_add(this_w).saturating_add(gap);
+    }
+
+    // Content prev/next arrows along top band, 6 option rows below.
+    let arrow_h = (((content_h as f32) * 0.16).round() as u32)
+        .max(16)
+        .min(content_h);
+    let arrow_w = (inner_w.saturating_sub(gap) / 2).max(1);
+    let prev_button = UiLayoutRect {
+        x: inner_x,
+        y: content_y,
+        width: arrow_w,
+        height: arrow_h,
+    };
+    let next_button = UiLayoutRect {
+        x: inner_x.saturating_add(arrow_w).saturating_add(gap),
+        y: content_y,
+        width: inner_w.saturating_sub(arrow_w.saturating_add(gap)),
+        height: arrow_h,
+    };
+
+    let rows_y0 = content_y.saturating_add(arrow_h).saturating_add(gap);
+    let rows_avail_h = content_y
+        .saturating_add(content_h)
+        .saturating_sub(rows_y0);
+    let row_gaps = gap.saturating_mul(5);
+    let row_h = rows_avail_h.saturating_sub(row_gaps) / 6;
+    let mut option_rows = [UiLayoutRect::ZERO; 6];
+    let mut ry = rows_y0;
+    for row in &mut option_rows {
+        *row = UiLayoutRect {
+            x: inner_x,
+            y: ry,
+            width: inner_w,
+            height: row_h,
+        };
+        ry = ry.saturating_add(row_h).saturating_add(gap);
+    }
+
+    let respec_btn_w = ((inner_w as f32) * 0.36).round().max(64.0) as u32;
+    let respec_btn_w = respec_btn_w.min(inner_w);
+    let respec_button = UiLayoutRect {
+        x: inner_x.saturating_add(inner_w.saturating_sub(respec_btn_w)),
+        y: respec_y,
+        width: respec_btn_w,
+        height: respec_h,
+    };
+
+    let footer_btn_w = inner_w.saturating_sub(gap) / 2;
+    let apply_button = UiLayoutRect {
+        x: inner_x,
+        y: footer_y,
+        width: footer_btn_w,
+        height: footer_h,
+    };
+    let cancel_button = UiLayoutRect {
+        x: inner_x.saturating_add(footer_btn_w).saturating_add(gap),
+        y: footer_y,
+        width: inner_w.saturating_sub(footer_btn_w.saturating_add(gap)),
+        height: footer_h,
+    };
+
+    // Centered confirmation modal for 2-step Skill Respec confirmation.
+    let cm_w = ((w as f32) * 0.34).round().clamp(260.0, w as f32) as u32;
+    let cm_h = ((h as f32) * 0.24).round().clamp(120.0, h as f32) as u32;
+    let cm_x = (w.saturating_sub(cm_w)) / 2;
+    let cm_y = (h.saturating_sub(cm_h)) / 2;
+    let cm_pad = pad.min(cm_w / 4).min(cm_h / 4);
+    let cm_btn_h = (((cm_h as f32) * 0.28).round() as u32).max(20).min(cm_h);
+    let cm_btn_y = cm_y
+        .saturating_add(cm_h)
+        .saturating_sub(cm_pad.saturating_add(cm_btn_h));
+    let cm_inner_w = cm_w.saturating_sub(cm_pad.saturating_mul(2));
+    let cm_btn_w = cm_inner_w.saturating_sub(gap) / 2;
+    let confirm_yes_button = UiLayoutRect {
+        x: cm_x.saturating_add(cm_pad),
+        y: cm_btn_y,
+        width: cm_btn_w,
+        height: cm_btn_h,
+    };
+    let confirm_no_button = UiLayoutRect {
+        x: cm_x
+            .saturating_add(cm_pad)
+            .saturating_add(cm_btn_w)
+            .saturating_add(gap),
+        y: cm_btn_y,
+        width: cm_inner_w.saturating_sub(cm_btn_w.saturating_add(gap)),
+        height: cm_btn_h,
+    };
+
+    QuickChangePanelLayout {
+        panel: UiLayoutRect {
+            x: px,
+            y: py,
+            width: panel_w,
+            height: panel_h,
+        },
+        header: UiLayoutRect {
+            x: inner_x,
+            y: header_y,
+            width: inner_w,
+            height: header_h,
+        },
+        tabs,
+        content: UiLayoutRect {
+            x: inner_x,
+            y: content_y,
+            width: inner_w,
+            height: content_h,
+        },
+        prev_button,
+        next_button,
+        option_rows,
+        respec_bar: UiLayoutRect {
+            x: inner_x,
+            y: respec_y,
+            width: inner_w,
+            height: respec_h,
+        },
+        respec_button,
+        status_strip: UiLayoutRect {
+            x: inner_x,
+            y: status_y,
+            width: inner_w,
+            height: status_h,
+        },
+        apply_button,
+        cancel_button,
+        confirm_modal: UiLayoutRect {
+            x: cm_x,
+            y: cm_y,
+            width: cm_w,
+            height: cm_h,
+        },
+        confirm_yes_button,
+        confirm_no_button,
+    }
+}
+
+/// Routes a pixel click `(x, y)` inside `layout` to a [`QuickChangeHitTarget`].
+///
+/// When `respec_confirm_pending` is `true`, only the confirmation modal buttons accept clicks so
+/// background controls stay safely locked.
+pub fn quick_change_hit_test(
+    layout: &QuickChangePanelLayout,
+    respec_confirm_pending: bool,
+    x: u32,
+    y: u32,
+) -> Option<QuickChangeHitTarget> {
+    if layout.panel.is_empty() {
+        return None;
+    }
+    if respec_confirm_pending {
+        if layout.confirm_yes_button.contains_point(x, y) {
+            return Some(QuickChangeHitTarget::ConfirmRespecYes);
+        }
+        if layout.confirm_no_button.contains_point(x, y) {
+            return Some(QuickChangeHitTarget::ConfirmRespecNo);
+        }
+        return None;
+    }
+    for (idx, tab_rect) in layout.tabs.iter().enumerate() {
+        if tab_rect.contains_point(x, y) {
+            return Some(QuickChangeHitTarget::Tab(QuickChangeTab::from_index(idx)));
+        }
+    }
+    if layout.respec_button.contains_point(x, y) {
+        return Some(QuickChangeHitTarget::RespecButton);
+    }
+    if layout.apply_button.contains_point(x, y) {
+        return Some(QuickChangeHitTarget::ApplyButton);
+    }
+    if layout.cancel_button.contains_point(x, y) {
+        return Some(QuickChangeHitTarget::CancelButton);
+    }
+    if layout.prev_button.contains_point(x, y) {
+        return Some(QuickChangeHitTarget::PrevOption);
+    }
+    if layout.next_button.contains_point(x, y) {
+        return Some(QuickChangeHitTarget::NextOption);
+    }
+    for (idx, row_rect) in layout.option_rows.iter().enumerate() {
+        if row_rect.contains_point(x, y) {
+            return Some(QuickChangeHitTarget::OptionRow(idx));
+        }
+    }
+    None
+}
+
+fn push_ui_rect_filled(overlay: &mut crate::overlay::OverlayRenderer, r: UiLayoutRect, color: [u8; 4]) {
+    if r.is_empty() {
+        return;
+    }
+    overlay.push_rect(Rect::new(
+        r.x as f32,
+        r.y as f32,
+        r.right() as f32,
+        r.bottom() as f32,
+        color,
+    ));
+}
+
+fn push_ui_rect_border(
+    overlay: &mut crate::overlay::OverlayRenderer,
+    r: UiLayoutRect,
+    thickness: f32,
+    color: [u8; 4],
+) {
+    if r.is_empty() || thickness <= 0.0 {
+        return;
+    }
+    let x0 = r.x as f32;
+    let y0 = r.y as f32;
+    let x1 = r.right() as f32;
+    let y1 = r.bottom() as f32;
+    let t = thickness.min((x1 - x0) * 0.5).min((y1 - y0) * 0.5);
+    overlay.push_rect(Rect::new(x0, y0, x1, y0 + t, color));
+    overlay.push_rect(Rect::new(x0, y1 - t, x1, y1, color));
+    overlay.push_rect(Rect::new(x0, y0 + t, x0 + t, y1 - t, color));
+    overlay.push_rect(Rect::new(x1 - t, y0 + t, x1, y1 - t, color));
+}
+
+/// Emits clean-room Quick-Change Station overlay rectangles onto `overlay` for `viewport`
+/// (`UNVERIFIED` host holographic cyan/magenta styling). Returns the number of rects added.
+pub fn push_quick_change_overlay_rects(
+    overlay: &mut crate::overlay::OverlayRenderer,
+    viewport: (u32, u32),
+    view: &QuickChangeMenuView,
+) -> usize {
+    if !view.open || viewport.0 == 0 || viewport.1 == 0 {
+        return 0;
+    }
+    let before = overlay.rects().len();
+    let layout = quick_change_panel_layout(viewport);
+    if layout.panel.is_empty() {
+        return 0;
+    }
+
+    // Palette (`UNVERIFIED` host stand-in: cyan/magenta Quick-Change hologram theme).
+    const SCRIM: [u8; 4] = [6, 10, 18, 128];
+    const PANEL_BG: [u8; 4] = [12, 20, 32, 232];
+    const PANEL_BORDER: [u8; 4] = [74, 224, 244, 240];
+    const HEADER_BG: [u8; 4] = [20, 36, 56, 245];
+    const TAB_IDLE: [u8; 4] = [24, 34, 48, 225];
+    const TAB_ACTIVE: [u8; 4] = [208, 68, 214, 245];
+    const TAB_BORDER: [u8; 4] = [88, 230, 248, 220];
+    const ROW_IDLE: [u8; 4] = [20, 28, 42, 210];
+    const ROW_SELECTED: [u8; 4] = [44, 156, 184, 240];
+    const ROW_LOCKED: [u8; 4] = [34, 28, 36, 180];
+    const ACCENT_CYAN: [u8; 4] = [82, 234, 250, 255];
+    const ACCENT_MAGENTA: [u8; 4] = [232, 96, 238, 255];
+    const ACCENT_LOCKED: [u8; 4] = [110, 114, 128, 210];
+    const BTN_APPLY: [u8; 4] = [46, 188, 134, 242];
+    const BTN_APPLY_PENDING: [u8; 4] = [74, 224, 156, 252];
+    const BTN_CANCEL: [u8; 4] = [164, 62, 68, 238];
+    const BTN_RESPEC_OK: [u8; 4] = [236, 168, 44, 242];
+    const BTN_RESPEC_DENY: [u8; 4] = [90, 56, 60, 220];
+    const STATUS_OK: [u8; 4] = [22, 48, 56, 224];
+    const STATUS_ERR: [u8; 4] = [128, 30, 36, 236];
+    const MODAL_SCRIM: [u8; 4] = [4, 6, 12, 168];
+    const MODAL_BG: [u8; 4] = [18, 26, 40, 250];
+
+    // Dimmed full-screen scrim behind the station card.
+    overlay.push_rect(Rect::new(0.0, 0.0, viewport.0 as f32, viewport.1 as f32, SCRIM));
+
+    // Main panel shell + top holographic header accent bar.
+    push_ui_rect_filled(overlay, layout.panel, PANEL_BG);
+    push_ui_rect_border(overlay, layout.panel, 2.0, PANEL_BORDER);
+    push_ui_rect_filled(overlay, layout.header, HEADER_BG);
+    let accent_h = (layout.header.height / 7).max(2);
+    push_ui_rect_filled(
+        overlay,
+        UiLayoutRect {
+            x: layout.header.x,
+            y: layout.header.bottom().saturating_sub(accent_h),
+            width: layout.header.width,
+            height: accent_h,
+        },
+        ACCENT_CYAN,
+    );
+
+    // 4 tab chips (`HEAD`, `SKIN`, `RENAME`, `RESPEC SKILLS`).
+    for (idx, rect) in layout.tabs.iter().enumerate() {
+        let is_active = view.active_tab.index() == idx;
+        push_ui_rect_filled(overlay, *rect, if is_active { TAB_ACTIVE } else { TAB_IDLE });
+        if is_active {
+            push_ui_rect_border(overlay, *rect, 2.0, TAB_BORDER);
+        }
+    }
+
+    // Prev / Next cycle buttons.
+    push_ui_rect_filled(overlay, layout.prev_button, TAB_IDLE);
+    push_ui_rect_border(overlay, layout.prev_button, 1.0, ACCENT_CYAN);
+    push_ui_rect_filled(overlay, layout.next_button, TAB_IDLE);
+    push_ui_rect_border(overlay, layout.next_button, 1.0, ACCENT_CYAN);
+
+    // Option rows scoped to active tab.
+    let active_options = match view.active_tab {
+        QuickChangeTab::Head => view.heads.as_slice(),
+        QuickChangeTab::Skin => view.skins.as_slice(),
+        QuickChangeTab::Rename | QuickChangeTab::RespecSkills => &[],
+    };
+    for (i, row_rect) in layout.option_rows.iter().enumerate() {
+        if let Some(opt) = active_options.get(i) {
+            let bg = if opt.selected {
+                ROW_SELECTED
+            } else if opt.unlocked {
+                ROW_IDLE
+            } else {
+                ROW_LOCKED
+            };
+            push_ui_rect_filled(overlay, *row_rect, bg);
+            let swatch_w = (row_rect.width / 16).max(6).min(row_rect.width);
+            let swatch_color = if !opt.unlocked {
+                ACCENT_LOCKED
+            } else if view.active_tab == QuickChangeTab::Skin {
+                ACCENT_MAGENTA
+            } else {
+                ACCENT_CYAN
+            };
+            push_ui_rect_filled(
+                overlay,
+                UiLayoutRect {
+                    x: row_rect.x,
+                    y: row_rect.y,
+                    width: swatch_w,
+                    height: row_rect.height,
+                },
+                swatch_color,
+            );
+            if opt.selected {
+                push_ui_rect_border(overlay, *row_rect, 2.0, ACCENT_CYAN);
+            }
+        } else if i == 0 && view.active_tab == QuickChangeTab::Rename {
+            // Active editable name bar indicator.
+            push_ui_rect_filled(overlay, *row_rect, ROW_SELECTED);
+            push_ui_rect_border(overlay, *row_rect, 2.0, ACCENT_MAGENTA);
+        } else if i == 0 && view.active_tab == QuickChangeTab::RespecSkills {
+            // Skill points & level-scaled cost bar.
+            push_ui_rect_filled(
+                overlay,
+                *row_rect,
+                if view.can_respec {
+                    ROW_SELECTED
+                } else {
+                    ROW_LOCKED
+                },
+            );
+            let total_pts = view
+                .spent_skill_points
+                .saturating_add(view.available_skill_points);
+            if total_pts > 0 {
+                let frac = (view.spent_skill_points as f32 / total_pts as f32).clamp(0.0, 1.0);
+                let fill_w = ((row_rect.width as f32) * frac).round() as u32;
+                push_ui_rect_filled(
+                    overlay,
+                    UiLayoutRect {
+                        x: row_rect.x,
+                        y: row_rect.y,
+                        width: fill_w,
+                        height: row_rect.height,
+                    },
+                    if view.can_respec {
+                        BTN_RESPEC_OK
+                    } else {
+                        ACCENT_LOCKED
+                    },
+                );
+            }
+        } else {
+            push_ui_rect_filled(overlay, *row_rect, [16, 22, 32, 120]);
+        }
+    }
+
+    // Respec summary strip + CTA button.
+    push_ui_rect_filled(overlay, layout.respec_bar, HEADER_BG);
+    push_ui_rect_filled(
+        overlay,
+        layout.respec_button,
+        if view.can_respec {
+            BTN_RESPEC_OK
+        } else {
+            BTN_RESPEC_DENY
+        },
+    );
+    push_ui_rect_border(
+        overlay,
+        layout.respec_button,
+        1.5,
+        if view.can_respec {
+            ACCENT_CYAN
+        } else {
+            ACCENT_LOCKED
+        },
+    );
+
+    // Status / toast feedback strip.
+    push_ui_rect_filled(
+        overlay,
+        layout.status_strip,
+        if view.status_is_error {
+            STATUS_ERR
+        } else {
+            STATUS_OK
+        },
+    );
+
+    // Footer Apply / Cancel buttons.
+    push_ui_rect_filled(
+        overlay,
+        layout.apply_button,
+        if view.has_pending_changes {
+            BTN_APPLY_PENDING
+        } else {
+            BTN_APPLY
+        },
+    );
+    push_ui_rect_filled(overlay, layout.cancel_button, BTN_CANCEL);
+
+    // Two-step Skill Respec confirmation modal when pending.
+    if view.respec_confirm_pending {
+        overlay.push_rect(Rect::new(
+            0.0,
+            0.0,
+            viewport.0 as f32,
+            viewport.1 as f32,
+            MODAL_SCRIM,
+        ));
+        push_ui_rect_filled(overlay, layout.confirm_modal, MODAL_BG);
+        push_ui_rect_border(overlay, layout.confirm_modal, 2.5, BTN_RESPEC_OK);
+        push_ui_rect_filled(overlay, layout.confirm_yes_button, BTN_RESPEC_OK);
+        push_ui_rect_filled(overlay, layout.confirm_no_button, BTN_CANCEL);
+    }
+
+    overlay.rects().len().saturating_sub(before)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Wave 35: Non-overlapping layouts & overlay renderers for #1486 BAR banner, 14-stat panel & 4-map FT cards
+// ------------------------------------------------------------------------------------------------
+
+pub use super::menus::{
+    FirstHourFastTravelCardView, FirstHourFastTravelCardsSnapshot, VendorArchetypeCompareSummary,
+    build_badass_stat_bonuses_from_profile, build_first_hour_fast_travel_cards_for_menu,
+};
+pub use super::vendor_cards::{
+    format_vendor_compare_archetype_line, format_vendor_row_with_archetype_badge,
+    gear_grenade_delivery_from_kind, gear_shield_archetype_from_stats, infer_gear_archetype_badge,
+};
+
+/// Computes the top-center bounding rectangle for the live `#1486` Badass Challenge tier progress
+/// banner, strictly above [`quick_change_panel_layout`]'s panel top, strictly left of the
+/// top-right minimap region, and strictly above bottom HUD vitals across `1280x720..3840x2160`
+/// (`UNVERIFIED` host layout proportions).
+pub fn badass_challenge_banner_layout(viewport: (u32, u32)) -> UiLayoutRect {
+    let (w, h) = viewport;
+    if w < 160 || h < 90 {
+        return UiLayoutRect::ZERO;
+    }
+    let qc = quick_change_panel_layout(viewport);
+    let banner_w = ((w as f32) * 0.44).round().clamp(148.0_f32.min(w as f32), 460.0_f32.min(w as f32)) as u32;
+    let raw_h: u32 = 64;
+    let top_pad = (((h as f32) * 0.011).round() as u32).clamp(4, 18);
+    let avail_above_qc = qc.panel.y.saturating_sub(top_pad.saturating_add(4));
+    let banner_h = if avail_above_qc >= 44 {
+        raw_h.min(avail_above_qc)
+    } else {
+        raw_h.min(h.saturating_sub(top_pad))
+    };
+    let x = (w.saturating_sub(banner_w)) / 2;
+    let y = top_pad.min(h.saturating_sub(banner_h));
+    UiLayoutRect {
+        x,
+        y,
+        width: banner_w,
+        height: banner_h,
+    }
+}
+
+/// Computes the right-middle bounding rectangle for the 14-stat Badass Token breakdown panel,
+/// strictly right of [`quick_change_panel_layout`], strictly below top-right minimap / banner,
+/// and strictly above bottom-right weapon/ammo HUD vitals across `1280x720..3840x2160`
+/// (`UNVERIFIED` host layout proportions).
+pub fn badass_stat_breakdown_layout(viewport: (u32, u32)) -> UiLayoutRect {
+    let (w, h) = viewport;
+    if w < 320 || h < 240 {
+        return UiLayoutRect::ZERO;
+    }
+    let qc = quick_change_panel_layout(viewport);
+    let margin_r = (((w as f32) * 0.02).round() as u32).clamp(8, 48);
+    let min_x = qc.panel.right().saturating_add(16);
+    let max_panel_w = w.saturating_sub(min_x.saturating_add(margin_r));
+    if max_panel_w < 80 {
+        return UiLayoutRect::ZERO;
+    }
+    let target_w = ((w as f32) * 0.24).round().clamp(240.0, 520.0) as u32;
+    let panel_w = target_w.min(max_panel_w);
+    let y0 = (((h as f32) * 0.30).round() as u32).min(h);
+    let y1 = (((h as f32) * 0.72).round() as u32).min(h);
+    let panel_h = y1.saturating_sub(y0);
+    if panel_h < 60 {
+        return UiLayoutRect::ZERO;
+    }
+    let x = w.saturating_sub(margin_r.saturating_add(panel_w));
+    UiLayoutRect {
+        x,
+        y: y0,
+        width: panel_w,
+        height: panel_h,
+    }
+}
+
+/// Computes 4 stacked, mutually non-overlapping First-Hour Fast Travel summary card rectangles
+/// (`Glacial_P`, `SouthernShelf_P`, `Ice_P`, `Sanctuary_P`) positioned strictly in the right
+/// safe column clear of [`quick_change_panel_layout`] and HUD vitals across `1280x720..3840x2160`
+/// (`UNVERIFIED` host layout proportions).
+pub fn fast_travel_summary_cards_layout(viewport: (u32, u32)) -> [UiLayoutRect; 4] {
+    let container = badass_stat_breakdown_layout(viewport);
+    if container.is_empty() {
+        return [UiLayoutRect::ZERO; 4];
+    }
+    let gap = (((container.height as f32) * 0.025).round() as u32).clamp(4, 14);
+    let total_gaps = gap.saturating_mul(3);
+    let card_h = container.height.saturating_sub(total_gaps) / 4;
+    if card_h < 12 {
+        return [UiLayoutRect::ZERO; 4];
+    }
+    let mut cards = [UiLayoutRect::ZERO; 4];
+    let mut cy = container.y;
+    for slot in &mut cards {
+        *slot = UiLayoutRect {
+            x: container.x,
+            y: cy,
+            width: container.width,
+            height: card_h,
+        };
+        cy = cy.saturating_add(card_h).saturating_add(gap);
+    }
+    cards
+}
+
+/// Renders `#1486`'s [`crate::overlay::rects_challenge_progress_banner`] aligned strictly into
+/// [`badass_challenge_banner_layout`] so it never overlaps Quick-Change or HUD vitals across
+/// `1280x720..3840x2160` (`UNVERIFIED`).
+pub fn push_challenge_progress_banner_overlay_rects(
+    overlay: &mut crate::overlay::OverlayRenderer,
+    viewport: (u32, u32),
+    view: &crate::overlay::ChallengeBannerOverlayView,
+) -> usize {
+    let target = badass_challenge_banner_layout(viewport);
+    if target.is_empty() {
+        return 0;
+    }
+    let mut rects = crate::overlay::rects_challenge_progress_banner(viewport.0, viewport.1, view);
+    if rects.is_empty() {
+        return 0;
+    }
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for r in &rects {
+        if r.y0.is_finite() {
+            min_y = min_y.min(r.y0);
+        }
+        if r.y1.is_finite() {
+            max_y = max_y.max(r.y1);
+        }
+    }
+    if !min_y.is_finite() || !max_y.is_finite() {
+        return 0;
+    }
+    let target_y0 = target.y as f32;
+    let target_y1 = target.bottom() as f32;
+    let raw_h = (max_y - min_y).max(1.0);
+    let target_h = (target_y1 - target_y0).max(1.0);
+    let scale_y = if raw_h > target_h {
+        target_h / raw_h
+    } else {
+        1.0
+    };
+    let vw = viewport.0 as f32;
+    let vh = viewport.1 as f32;
+    let before = overlay.rects().len();
+    for r in rects.drain(..) {
+        if !r.x0.is_finite() || !r.y0.is_finite() || !r.x1.is_finite() || !r.y1.is_finite() {
+            continue;
+        }
+        let ny0 = (target_y0 + (r.y0 - min_y) * scale_y).clamp(0.0, vh);
+        let ny1 = (target_y0 + (r.y1 - min_y) * scale_y).clamp(ny0, vh);
+        let nx0 = r.x0.clamp(0.0, vw);
+        let nx1 = r.x1.clamp(nx0, vw);
+        if nx1 > nx0 && ny1 > ny0 {
+            overlay.push_rect(Rect::new(nx0, ny0, nx1, ny1, r.srgb));
+        }
+    }
+    overlay.rects().len().saturating_sub(before)
+}
+
+/// Renders a clean-room 14-stat Badass Token breakdown card inside
+/// [`badass_stat_breakdown_layout`] (`UNVERIFIED` host stand-in styling).
+pub fn push_badass_stat_breakdown_overlay_rects(
+    overlay: &mut crate::overlay::OverlayRenderer,
+    viewport: (u32, u32),
+    view: &BadassRankTabView,
+) -> usize {
+    let layout = badass_stat_breakdown_layout(viewport);
+    if layout.is_empty() {
+        return 0;
+    }
+    const PANEL_BG: [u8; 4] = [12, 20, 32, 224];
+    const BORDER_ACTIVE: [u8; 4] = [84, 212, 240, 232];
+    const BORDER_DISABLED: [u8; 4] = [122, 130, 142, 210];
+    const HEADER_BG: [u8; 4] = [20, 36, 56, 240];
+    const TOKEN_GOLD: [u8; 4] = [255, 209, 0, 255];
+    const ROW_BG: [u8; 4] = [20, 30, 44, 185];
+    const BAR_ACTIVE: [u8; 4] = [102, 255, 119, 235];
+    const BAR_EMPTY: [u8; 4] = [44, 56, 72, 190];
+    const BAR_DISABLED: [u8; 4] = [110, 116, 126, 180];
+
+    let before = overlay.rects().len();
+    let border_col = if view.bonus_stats_enabled {
+        BORDER_ACTIVE
+    } else {
+        BORDER_DISABLED
+    };
+    push_ui_rect_filled(overlay, layout, PANEL_BG);
+    push_ui_rect_border(overlay, layout, 2.0, border_col);
+
+    let pad = 6u32.min(layout.width / 8).min(layout.height / 8);
+    let inner_x = layout.x.saturating_add(pad);
+    let inner_w = layout.width.saturating_sub(pad.saturating_mul(2));
+    let header_h = (((layout.height as f32) * 0.12).round() as u32).clamp(18, 38);
+    let header = UiLayoutRect {
+        x: inner_x,
+        y: layout.y.saturating_add(pad),
+        width: inner_w,
+        height: header_h,
+    };
+    push_ui_rect_filled(overlay, header, HEADER_BG);
+    if view.badass_tokens > 0 {
+        let chip_w = (inner_w / 4).max(16).min(inner_w);
+        push_ui_rect_filled(
+            overlay,
+            UiLayoutRect {
+                x: header.right().saturating_sub(chip_w),
+                y: header.y,
+                width: chip_w,
+                height: header.height,
+            },
+            TOKEN_GOLD,
+        );
+    }
+
+    let rows_y0 = header.bottom().saturating_add(4);
+    let rows_avail = layout.bottom().saturating_sub(pad).saturating_sub(rows_y0);
+    let stat_count = crate::challenges_movie::DEFAULT_BADASS_BONUS_STAT_NAMES.len() as u32;
+    let gap = 2u32;
+    let total_gaps = gap.saturating_mul(stat_count.saturating_sub(1));
+    let row_h = rows_avail.saturating_sub(total_gaps) / stat_count.max(1);
+    if row_h >= 2 {
+        let max_tenths = crate::challenges_movie::MAX_BADASS_STAT_BONUS_TENTHS.max(1) as f32;
+        for (idx, stat_name) in crate::challenges_movie::DEFAULT_BADASS_BONUS_STAT_NAMES
+            .iter()
+            .enumerate()
+        {
+            let ry = rows_y0.saturating_add((idx as u32).saturating_mul(row_h.saturating_add(gap)));
+            if ry.saturating_add(row_h) > layout.bottom() {
+                break;
+            }
+            let row_rect = UiLayoutRect {
+                x: inner_x,
+                y: ry,
+                width: inner_w,
+                height: row_h,
+            };
+            push_ui_rect_filled(overlay, row_rect, ROW_BG);
+            let tenths = view
+                .stat_bonuses
+                .iter()
+                .find(|b| b.stat_name.eq_ignore_ascii_case(stat_name))
+                .map_or(0, |b| b.bonus_percent_tenths.max(0));
+            let frac = if tenths > 0 {
+                // Visual scale saturates at 25.0% (250 tenths) so early +1%..+10% upgrades read clearly.
+                ((tenths as f32) / 250.0_f32.min(max_tenths)).clamp(0.08, 1.0)
+            } else {
+                0.0
+            };
+            let bar_col = if tenths == 0 {
+                BAR_EMPTY
+            } else if view.bonus_stats_enabled {
+                BAR_ACTIVE
+            } else {
+                BAR_DISABLED
+            };
+            let bar_w = if tenths > 0 {
+                ((inner_w as f32) * frac).round().max(3.0).min(inner_w as f32) as u32
+            } else {
+                inner_w.min(4)
+            };
+            push_ui_rect_filled(
+                overlay,
+                UiLayoutRect {
+                    x: inner_x,
+                    y: ry,
+                    width: bar_w,
+                    height: row_h,
+                },
+                bar_col,
+            );
+        }
+    }
+
+    overlay.rects().len().saturating_sub(before)
+}
+
+/// Renders `#1486` 4-map First-Hour Fast Travel station summary cards inside
+/// [`fast_travel_summary_cards_layout`] with status accents for Current, Discovered, Locked,
+/// and active Story destination highlights (`UNVERIFIED` host stand-in styling).
+pub fn push_fast_travel_summary_cards_overlay_rects(
+    overlay: &mut crate::overlay::OverlayRenderer,
+    viewport: (u32, u32),
+    snapshot: &super::menus::FirstHourFastTravelCardsSnapshot,
+) -> usize {
+    let slots = fast_travel_summary_cards_layout(viewport);
+    if slots[0].is_empty() {
+        return 0;
+    }
+    const CARD_BG_OPEN: [u8; 4] = [14, 24, 38, 228];
+    const CARD_BG_CURRENT: [u8; 4] = [18, 44, 62, 238];
+    const CARD_BG_LOCKED: [u8; 4] = [24, 24, 30, 198];
+    const ACCENT_CURRENT: [u8; 4] = [84, 224, 250, 255];
+    const ACCENT_READY: [u8; 4] = [102, 255, 119, 255];
+    const ACCENT_LOCKED: [u8; 4] = [120, 126, 138, 220];
+    const STORY_GOLD: [u8; 4] = [255, 209, 0, 255];
+
+    let before = overlay.rects().len();
+    for (slot_rect, card) in slots.iter().zip(snapshot.cards.iter()) {
+        if slot_rect.is_empty() {
+            continue;
+        }
+        let (bg, accent) = match card.status {
+            crate::fast_travel_movie::FastTravelDestinationStatus::CurrentLocation => {
+                (CARD_BG_CURRENT, ACCENT_CURRENT)
+            }
+            crate::fast_travel_movie::FastTravelDestinationStatus::Discovered => {
+                (CARD_BG_OPEN, ACCENT_READY)
+            }
+            crate::fast_travel_movie::FastTravelDestinationStatus::Locked => {
+                (CARD_BG_LOCKED, ACCENT_LOCKED)
+            }
+        };
+        push_ui_rect_filled(overlay, *slot_rect, bg);
+        push_ui_rect_border(
+            overlay,
+            *slot_rect,
+            if card.is_story_destination && !card.is_self_travel_blocked {
+                2.5
+            } else {
+                1.5
+            },
+            if card.is_story_destination && card.is_discovered {
+                STORY_GOLD
+            } else {
+                accent
+            },
+        );
+        let stripe_w = 5u32.min(slot_rect.width);
+        push_ui_rect_filled(
+            overlay,
+            UiLayoutRect {
+                x: slot_rect.x,
+                y: slot_rect.y,
+                width: stripe_w,
+                height: slot_rect.height,
+            },
+            accent,
+        );
+    }
+
+    overlay.rects().len().saturating_sub(before)
+}
 
 #[cfg(test)]
 mod tests {

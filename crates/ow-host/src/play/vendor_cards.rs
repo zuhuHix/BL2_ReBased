@@ -216,8 +216,165 @@ pub(super) fn build_vendor_weapon_card_detail(
     }
 }
 
+/// Strips `<...>` Flash HTML tags on UTF-8 boundaries so markup attributes never cause false
+/// keyword matches during archetype inference (`UNVERIFIED` host helper).
+fn strip_flash_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => {
+                in_tag = false;
+                out.push(' ');
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Maps a combat [`crate::stats::ShieldArchetype`] onto its vendor/HUD display badge
+/// [`crate::vendor_movie::GearShieldArchetype`] (`None` for `Standard`; `UNVERIFIED` host mapping).
+pub fn gear_shield_archetype_from_stats(
+    arch: crate::stats::ShieldArchetype,
+) -> Option<crate::vendor_movie::GearShieldArchetype> {
+    use crate::stats::ShieldArchetype;
+    use crate::vendor_movie::GearShieldArchetype;
+    match arch {
+        ShieldArchetype::Standard => None,
+        ShieldArchetype::Amp { .. } => Some(GearShieldArchetype::Amp),
+        ShieldArchetype::Nova { .. } => Some(GearShieldArchetype::Nova),
+        ShieldArchetype::Spike { .. } => Some(GearShieldArchetype::Spike),
+        ShieldArchetype::Turtle { .. } => Some(GearShieldArchetype::Turtle),
+        ShieldArchetype::Booster { .. } => Some(GearShieldArchetype::Booster),
+        ShieldArchetype::TedioreFastRecharge => Some(GearShieldArchetype::FastRecharge),
+    }
+}
+
+/// Maps a combat [`crate::projectiles::GrenadeDeliveryKind`] onto its vendor/HUD display badge
+/// [`crate::vendor_movie::GearGrenadeDelivery`] (`UNVERIFIED` host mapping).
+pub fn gear_grenade_delivery_from_kind(
+    kind: crate::projectiles::GrenadeDeliveryKind,
+) -> crate::vendor_movie::GearGrenadeDelivery {
+    use crate::projectiles::GrenadeDeliveryKind;
+    use crate::vendor_movie::GearGrenadeDelivery;
+    match kind {
+        GrenadeDeliveryKind::Lobbed => GearGrenadeDelivery::Lobbed,
+        GrenadeDeliveryKind::Longbow => GearGrenadeDelivery::Longbow,
+        GrenadeDeliveryKind::Rubberized => GearGrenadeDelivery::Rubberized,
+        GrenadeDeliveryKind::Homing => GearGrenadeDelivery::Homing,
+        GrenadeDeliveryKind::Mirv { .. } => GearGrenadeDelivery::Mirv,
+    }
+}
+
+fn infer_shield_archetype_from_text(text: &str) -> Option<crate::vendor_movie::GearShieldArchetype> {
+    use crate::vendor_movie::GearShieldArchetype;
+    if let Some(hit) = GearShieldArchetype::from_keywords(text) {
+        return Some(hit);
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("tediorefastrecharge") || lower.contains("fastrecharge") {
+        Some(GearShieldArchetype::FastRecharge)
+    } else {
+        None
+    }
+}
+
+/// Infers a `#1486` [`crate::vendor_movie::GearArchetypeBadge`] for a shield or grenade mod
+/// [`crate::inventory::GearItem`], inspecting title, flavor, stat labels/keys, tag-stripped
+/// markup, and Tediore fast-recharge shield fallback (`UNVERIFIED` host heuristic).
+pub fn infer_gear_archetype_badge(
+    gear: &crate::inventory::GearItem,
+) -> Option<crate::vendor_movie::GearArchetypeBadge> {
+    use crate::inventory::GearSlotKind;
+    use crate::vendor_movie::{GearArchetypeBadge, GearGrenadeDelivery};
+    match gear.slot {
+        GearSlotKind::Shield => {
+            if let Some(hit) = infer_shield_archetype_from_text(&gear.title) {
+                return Some(GearArchetypeBadge::Shield(hit));
+            }
+            if let Some(flavor) = gear.flavor.as_deref()
+                && let Some(hit) = infer_shield_archetype_from_text(flavor)
+            {
+                return Some(GearArchetypeBadge::Shield(hit));
+            }
+            for st in &gear.stats {
+                if let Some(hit) = infer_shield_archetype_from_text(&st.label)
+                    .or_else(|| infer_shield_archetype_from_text(&st.key))
+                {
+                    return Some(GearArchetypeBadge::Shield(hit));
+                }
+            }
+            if let Some(markup) = gear.fun_stats_markup.as_deref() {
+                let plain = strip_flash_html_tags(markup);
+                if let Some(hit) = infer_shield_archetype_from_text(&plain) {
+                    return Some(GearArchetypeBadge::Shield(hit));
+                }
+            }
+            if gear.manufacturer.trim().eq_ignore_ascii_case("tediore") {
+                return Some(GearArchetypeBadge::Shield(
+                    crate::vendor_movie::GearShieldArchetype::FastRecharge,
+                ));
+            }
+            None
+        }
+        GearSlotKind::GrenadeMod => {
+            if let Some(hit) = GearGrenadeDelivery::from_keywords(&gear.title) {
+                return Some(GearArchetypeBadge::Grenade(hit));
+            }
+            if let Some(flavor) = gear.flavor.as_deref()
+                && let Some(hit) = GearGrenadeDelivery::from_keywords(flavor)
+            {
+                return Some(GearArchetypeBadge::Grenade(hit));
+            }
+            for st in &gear.stats {
+                if let Some(hit) = GearGrenadeDelivery::from_keywords(&st.label)
+                    .or_else(|| GearGrenadeDelivery::from_keywords(&st.key))
+                {
+                    return Some(GearArchetypeBadge::Grenade(hit));
+                }
+            }
+            if let Some(markup) = gear.fun_stats_markup.as_deref() {
+                let plain = strip_flash_html_tags(markup);
+                if let Some(hit) = GearGrenadeDelivery::from_keywords(&plain) {
+                    return Some(GearArchetypeBadge::Grenade(hit));
+                }
+            }
+            None
+        }
+        GearSlotKind::ClassMod | GearSlotKind::Relic => None,
+    }
+}
+
+/// Formats a vendor list row HTML snippet with an appended `#1486` shield/grenade archetype badge
+/// when one applies (`UNVERIFIED` host markup).
+pub fn format_vendor_row_with_archetype_badge(
+    row: &crate::vendors::VendorRowView,
+    detail: Option<&VendorCardDetail>,
+    selected: bool,
+) -> String {
+    crate::vendor_movie::format_vendor_row_html_with_archetype(row, detail, selected)
+}
+
+/// Formats a concise compare-panel archetype readout comparing candidate vs equipped gear badges
+/// (e.g. `"[NOVA] vs [AMP]"` or `"[LONGBOW]"`; `UNVERIFIED` host wording).
+pub fn format_vendor_compare_archetype_line(
+    candidate: Option<crate::vendor_movie::GearArchetypeBadge>,
+    equipped: Option<crate::vendor_movie::GearArchetypeBadge>,
+) -> Option<String> {
+    match (candidate, equipped) {
+        (Some(cand), Some(eq)) => Some(format!("{} vs {}", cand.short_tag(), eq.short_tag())),
+        (Some(cand), None) => Some(cand.short_tag().to_string()),
+        (None, Some(eq)) => Some(format!("vs {}", eq.short_tag())),
+        (None, None) => None,
+    }
+}
+
 /// Builds a rich BL2 [`VendorCardDetail`] for a non-weapon [`crate::inventory::GearItem`], including
-/// stat compare arrows against Maya's currently equipped gear in the same slot (PP4; **UNVERIFIED**).
+/// stat compare arrows against Maya's currently equipped gear in the same slot (PP4; **UNVERIFIED**)
+/// and `#1486` shield/grenade archetype badge lines (Wave 35; **UNVERIFIED**).
 pub(super) fn build_vendor_gear_card_detail(
     gear: &crate::inventory::GearItem,
     equipped_compare: Option<&crate::inventory::GearItem>,
@@ -248,13 +405,36 @@ pub(super) fn build_vendor_gear_card_detail(
             VendorCardStat::new(st.label.clone(), st.display.clone(), icon).with_compare(arrow)
         })
         .collect();
-    let fun_stats = gear
+    let archetype_badge = infer_gear_archetype_badge(gear);
+    let mut fun_stats = Vec::with_capacity(2);
+    if let Some(badge) = archetype_badge {
+        fun_stats.push(VendorFunStatLine {
+            text: format!("{} {}", badge.short_tag(), badge.summary_hint()),
+            color_hex: Some(badge.color_hex() & 0x00FF_FFFF),
+            bulleted: false,
+        });
+    }
+    if let Some(flavor) = gear
         .flavor
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| vec![VendorFunStatLine::bullet(s)])
-        .unwrap_or_default();
+    {
+        fun_stats.push(VendorFunStatLine::bullet(flavor));
+    }
+    let fun_stats_markup = match (archetype_badge, gear.fun_stats_markup.as_deref()) {
+        (Some(badge), Some(markup)) if !markup.trim().is_empty() => {
+            if markup.contains(badge.short_tag()) {
+                Some(markup.to_string())
+            } else {
+                Some(format!(
+                    "{}\n{markup}",
+                    crate::vendor_movie::format_gear_archetype_card_line_html(&badge)
+                ))
+            }
+        }
+        (_, markup) => markup.map(str::to_string),
+    };
     VendorCardDetail {
         manufacturer: gear.manufacturer.trim().to_ascii_lowercase(),
         type_icon: Some(gear.slot.movie_type_icon().to_string()),
@@ -263,7 +443,7 @@ pub(super) fn build_vendor_gear_card_detail(
         stats,
         consumable_subtitle: None,
         fun_stats,
-        fun_stats_markup: gear.fun_stats_markup.clone(),
+        fun_stats_markup,
         thumbnail_url: None,
         has_external_thumbnail,
     }

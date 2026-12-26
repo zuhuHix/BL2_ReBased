@@ -546,9 +546,17 @@ pub struct RespecSummary {
 impl RespecSummary {
     /// Computes the respec summary for `skills` against the player's current `player_cash`.
     pub fn for_tree(skills: &MayaSkillTreeState, player_cash: u32) -> Self {
-        let invested_points = skills.total_points_spent();
-        let (refunded_points, cash_cost) =
-            compute_respec_refund(invested_points, skills.player_level());
+        Self::from_invested(
+            skills.total_points_spent(),
+            skills.player_level(),
+            player_cash,
+        )
+    }
+
+    /// Single-call pure builder from raw `(invested_points, player_level, player_cash)` counts
+    /// for Quick-Change Respec UI panels (`UNVERIFIED`).
+    pub const fn from_invested(invested_points: u32, player_level: u32, player_cash: u32) -> Self {
+        let (refunded_points, cash_cost) = compute_respec_refund(invested_points, player_level);
         let can_afford = player_cash >= cash_cost;
         Self {
             invested_points,
@@ -562,6 +570,22 @@ impl RespecSummary {
     /// True when at least one point is invested and the player can afford the respec fee.
     pub const fn can_respec(&self) -> bool {
         self.refunded_points > 0 && self.can_afford
+    }
+
+    /// Concise Flash-escaped `$WillowBody` HTML status line for Quick-Change Respec panels
+    /// (`UNVERIFIED` host markup).
+    pub fn format_panel_html(&self) -> String {
+        let color = if self.refunded_points == 0 {
+            SKILL_COLOR_LOCKED
+        } else if !self.can_afford {
+            SKILL_COLOR_TIER_LOCK_HINT
+        } else {
+            SKILL_COLOR_CURRENT
+        };
+        format!(
+            "<font face=\"$WillowBody\" size=\"14\" color=\"{color}\">{}</font>",
+            escape_flash_html(&self.prompt_text())
+        )
     }
 
     /// Concise prompt or refusal string suitable for the Skills footer bar (`UNVERIFIED`).
@@ -658,13 +682,12 @@ impl RespecConfirmState {
     }
 }
 
-/// Formats a live skill rank badge (`"N/5"`, `"N/1"`, or boosted Class Mod `"M/5"`) and reports
-/// whether the cyan `overclocked` Class Mod highlight applies (only when `rank > 0 && bonus > 0`).
+/// Formats a live skill rank badge (`"N/5"`, `"N/1"`, or boosted Class Mod `"M/5"` clamped to
+/// `MAX_BOOSTED_SKILL_RANK = 11`) and reports whether the cyan `overclocked` Class Mod highlight
+/// applies (only when `rank >= 1 && effective_rank > rank`).
 pub fn format_rank_badge(rank: u8, bonus: u8, max_rank: u8) -> (String, bool) {
-    let active_bonus = if rank > 0 { bonus } else { 0 };
-    let effective = u16::from(rank) + u16::from(active_bonus);
-    let max_display = max_rank.max(1);
-    (format!("{effective}/{max_display}"), active_bonus > 0)
+    let badge = evaluate_rank_badge(rank, bonus, max_rank);
+    (badge.text, badge.is_boosted)
 }
 
 /// Structured live effective-rank display for a skill cell, including crisp cyan/blue Class Mod
@@ -807,60 +830,7 @@ fn format_tenths_sec(value: f32) -> String {
 /// Builds a live [`PhaselockSummaryCard`] from `skills`, collecting effective duration, cooldown,
 /// active augments, plain summary, and Flash HTML (`UNVERIFIED`).
 pub fn build_phaselock_summary_card(skills: &MayaSkillTreeState) -> PhaselockSummaryCard {
-    let summary = compute_phaselock_preview_summary(skills);
-    let duration_sec = if summary.effective_duration_sec.is_finite() {
-        summary.effective_duration_sec.clamp(0.0, 999.9)
-    } else {
-        0.0
-    };
-    let cooldown_sec = if summary.effective_cooldown_sec.is_finite() {
-        summary.effective_cooldown_sec.clamp(0.0, 999.9)
-    } else {
-        0.0
-    };
-    let mut active_augments = Vec::new();
-    if summary.converge_active {
-        active_augments.push("Converge");
-    }
-    if summary.helios_rank > 0 {
-        active_augments.push("Helios");
-    }
-    if summary.ruin_active {
-        active_augments.push("Ruin");
-    }
-    if summary.sweet_release_rank > 0 {
-        active_augments.push("Sweet Release");
-    }
-    if summary.sub_sequence_rank > 0 {
-        active_augments.push("Sub-Sequence");
-    }
-    if summary.cloud_kill_active {
-        active_augments.push("Cloud Kill");
-    }
-    let dur_str = format_tenths_sec(duration_sec);
-    let cd_str = format_tenths_sec(cooldown_sec);
-    let plain_summary = if active_augments.is_empty() {
-        format!("{}: {} duration | {} cooldown", summary.label, dur_str, cd_str)
-    } else {
-        format!(
-            "{}: {} duration | {} cooldown [{}]",
-            summary.label,
-            dur_str,
-            cd_str,
-            active_augments.join(", ")
-        )
-    };
-    PhaselockSummaryCard {
-        title: summary.label,
-        duration_sec,
-        base_duration_sec: summary.base_duration_sec,
-        cooldown_sec,
-        base_cooldown_sec: summary.base_cooldown_sec,
-        thoughtlock_active: summary.thoughtlock_active,
-        active_augments,
-        plain_summary,
-        flash_html: format_phaselock_preview_html(skills),
-    }
+    compute_phaselock_preview_summary(skills).build_card()
 }
 
 /// Live Maya Phaselock cooldown/duration and active-augment preview summary computed directly from
@@ -879,6 +849,126 @@ pub struct PhaselockPreviewSummary {
     pub sweet_release_rank: u8,
     pub sub_sequence_rank: u8,
     pub cloud_kill_active: bool,
+}
+
+impl PhaselockPreviewSummary {
+    /// Single-call builder computing Maya's live Phaselock preview summary from `skills`
+    /// (`UNVERIFIED`).
+    pub fn for_tree(skills: &MayaSkillTreeState) -> Self {
+        compute_phaselock_preview_summary(skills)
+    }
+
+    /// Ordered labels for active Phaselock augment skills (`UNVERIFIED`).
+    pub fn active_augment_labels(&self) -> Vec<&'static str> {
+        let mut augments = Vec::new();
+        if self.converge_active {
+            augments.push("Converge");
+        }
+        if self.helios_rank > 0 {
+            augments.push("Helios");
+        }
+        if self.ruin_active {
+            augments.push("Ruin");
+        }
+        if self.sweet_release_rank > 0 {
+            augments.push("Sweet Release");
+        }
+        if self.sub_sequence_rank > 0 {
+            augments.push("Sub-Sequence");
+        }
+        if self.cloud_kill_active {
+            augments.push("Cloud Kill");
+        }
+        augments
+    }
+
+    /// Formats a concise Flash HTML preview line from this summary (`UNVERIFIED`).
+    pub fn format_html(&self) -> String {
+        let dur_changed = self.effective_duration_sec.is_finite()
+            && self.base_duration_sec.is_finite()
+            && (self.effective_duration_sec - self.base_duration_sec).abs() > 0.05;
+        let cd_changed = self.effective_cooldown_sec.is_finite()
+            && self.base_cooldown_sec.is_finite()
+            && (self.effective_cooldown_sec - self.base_cooldown_sec).abs() > 0.05;
+        let dur_color = if dur_changed {
+            SKILL_COLOR_CLASS_MOD
+        } else {
+            SKILL_COLOR_MAXED
+        };
+        let cd_color = if cd_changed {
+            SKILL_COLOR_CLASS_MOD
+        } else {
+            SKILL_COLOR_MAXED
+        };
+        let dur_str = format_tenths_sec(self.effective_duration_sec);
+        let cd_str = format_tenths_sec(self.effective_cooldown_sec);
+        let mut line = format!(
+            "{}: <font color='{dur_color}'>{dur_str}</font> duration | <font color='{cd_color}'>{cd_str}</font> cooldown",
+            self.label
+        );
+        let augments = self.active_augment_labels();
+        if !augments.is_empty() {
+            line.push_str(&format!(
+                "\n<font color='{SKILL_COLOR_CLASS_MOD}'>Active: {}</font>",
+                augments.join(", ")
+            ));
+        }
+        line
+    }
+
+    /// Builds a complete [`PhaselockSummaryCard`] from this summary without recomputing modifiers
+    /// (`UNVERIFIED`).
+    pub fn build_card(&self) -> PhaselockSummaryCard {
+        let duration_sec = if self.effective_duration_sec.is_finite() {
+            self.effective_duration_sec.clamp(0.0, 999.9)
+        } else {
+            0.0
+        };
+        let cooldown_sec = if self.effective_cooldown_sec.is_finite() {
+            self.effective_cooldown_sec.clamp(0.0, 999.9)
+        } else {
+            0.0
+        };
+        let active_augments = self.active_augment_labels();
+        let dur_str = format_tenths_sec(duration_sec);
+        let cd_str = format_tenths_sec(cooldown_sec);
+        let plain_summary = if active_augments.is_empty() {
+            format!("{}: {} duration | {} cooldown", self.label, dur_str, cd_str)
+        } else {
+            format!(
+                "{}: {} duration | {} cooldown [{}]",
+                self.label,
+                dur_str,
+                cd_str,
+                active_augments.join(", ")
+            )
+        };
+        PhaselockSummaryCard {
+            title: self.label,
+            duration_sec,
+            base_duration_sec: self.base_duration_sec,
+            cooldown_sec,
+            base_cooldown_sec: self.base_cooldown_sec,
+            thoughtlock_active: self.thoughtlock_active,
+            active_augments,
+            plain_summary,
+            flash_html: self.format_html(),
+        }
+    }
+
+    /// True when any augment, Thoughtlock, duration, or cooldown modification is active.
+    pub fn is_modified(&self) -> bool {
+        let dur_changed = self.effective_duration_sec.is_finite()
+            && self.base_duration_sec.is_finite()
+            && (self.effective_duration_sec - self.base_duration_sec).abs() > 0.05;
+        let cd_changed = self.effective_cooldown_sec.is_finite()
+            && self.base_cooldown_sec.is_finite()
+            && (self.effective_cooldown_sec - self.base_cooldown_sec).abs() > 0.05;
+        self.thoughtlock_active
+            || dur_changed
+            || cd_changed
+            || !self.active_augment_labels().is_empty()
+    }
 }
 
 /// Computes Maya's live Phaselock duration, cooldown, and active augment preview directly from
@@ -913,63 +1003,7 @@ pub fn compute_phaselock_preview_summary(skills: &MayaSkillTreeState) -> Phaselo
 /// Formats a concise Flash HTML preview of Maya's live Phaselock duration & cooldown (highlighting
 /// modified values in crisp cyan/green) plus active capstone/gamechanger tags (`UNVERIFIED`).
 pub fn format_phaselock_preview_html(skills: &MayaSkillTreeState) -> String {
-    let summary = compute_phaselock_preview_summary(skills);
-    let dur_color = if (summary.effective_duration_sec - summary.base_duration_sec).abs() > 0.05 {
-        SKILL_COLOR_CLASS_MOD
-    } else {
-        SKILL_COLOR_MAXED
-    };
-    let cd_color = if (summary.effective_cooldown_sec - summary.base_cooldown_sec).abs() > 0.05 {
-        SKILL_COLOR_CLASS_MOD
-    } else {
-        SKILL_COLOR_MAXED
-    };
-    let mut augments: Vec<&'static str> = Vec::new();
-    if summary.converge_active {
-        augments.push("Converge");
-    }
-    if summary.helios_rank > 0 {
-        augments.push("Helios");
-    }
-    if summary.ruin_active {
-        augments.push("Ruin");
-    }
-    if summary.sweet_release_rank > 0 {
-        augments.push("Sweet Release");
-    }
-    if summary.sub_sequence_rank > 0 {
-        augments.push("Sub-Sequence");
-    }
-    if summary.cloud_kill_active {
-        augments.push("Cloud Kill");
-    }
-    let safe_dur = if summary.effective_duration_sec.is_finite() {
-        summary.effective_duration_sec.clamp(0.0, 999.9)
-    } else {
-        0.0
-    };
-    let safe_cd = if summary.effective_cooldown_sec.is_finite() {
-        summary.effective_cooldown_sec.clamp(0.0, 999.9)
-    } else {
-        0.0
-    };
-    let dur_tenths = (safe_dur * 10.0 + 0.5) as u32;
-    let cd_tenths = (safe_cd * 10.0 + 0.5) as u32;
-    let mut line = format!(
-        "{}: <font color='{dur_color}'>{}.{}s</font> duration | <font color='{cd_color}'>{}.{}s</font> cooldown",
-        summary.label,
-        dur_tenths / 10,
-        dur_tenths % 10,
-        cd_tenths / 10,
-        cd_tenths % 10
-    );
-    if !augments.is_empty() {
-        line.push_str(&format!(
-            "\n<font color='{SKILL_COLOR_CLASS_MOD}'>Active: {}</font>",
-            augments.join(", ")
-        ));
-    }
-    line
+    compute_phaselock_preview_summary(skills).format_html()
 }
 
 /// Returns `true` when the player currently has at least one unspent skill point (`UNVERIFIED`).
@@ -1967,15 +2001,15 @@ fn format_tooltip_with_key(raw: &str, fallback_key: &str, default_label: &str) -
     let mut out = String::with_capacity(trimmed.len() + fallback_key.len());
     let mut rest = trimmed;
     let mut replaced_any = false;
-    while let Some(start) = rest.find("<StringAliasMap:") {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + "<StringAliasMap:".len()..];
-        if let Some(end) = after.find('>') {
+    while let Some((before, after)) = rest.split_once("<StringAliasMap:") {
+        out.push_str(before);
+        if let Some((_, tail)) = after.split_once('>') {
             out.push_str(fallback_key);
-            rest = &after[end + 1..];
+            rest = tail;
             replaced_any = true;
         } else {
-            out.push_str(&rest[start..]);
+            out.push_str("<StringAliasMap:");
+            out.push_str(after);
             rest = "";
             break;
         }

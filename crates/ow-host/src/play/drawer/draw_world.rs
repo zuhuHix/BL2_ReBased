@@ -718,6 +718,31 @@ fn encode_viewmodel_pass<'a>(
     Ok(vm_depth)
 }
 
+/// Extracts NaN-sanitized [`crate::render::AuroraSkyParams`] from the active frame [`Lighting`],
+/// guaranteeing strict `0.0` emission during daytime or when `aurora_intensity <= 1e-4`
+/// (zero `ORACLE-LIVE-3` daytime regression; Wave 32, **UNVERIFIED** host sky-dome wiring).
+pub fn resolve_aurora_sky_params(lighting: &crate::render::Lighting) -> crate::render::AuroraSkyParams {
+    let fog = lighting.fog.sanitized();
+    let explicitly_disabled = fog
+        .enable_aurora_override
+        .is_some_and(|v| !v.is_finite() || v <= 1e-4);
+    let intensity = if explicitly_disabled
+        || !fog.aurora_intensity.is_finite()
+        || fog.aurora_intensity <= 1e-4
+    {
+        0.0
+    } else {
+        fog.aurora_intensity
+    };
+    crate::render::AuroraSkyParams {
+        primary_rgb: fog.aurora_primary_rgb,
+        secondary_rgb: fog.aurora_secondary_rgb,
+        ribbon_phase: fog.aurora_ribbon_phase,
+        intensity,
+    }
+    .sanitized()
+}
+
 /// The scene with pawns and glowing 3D VFX drawn inside its reverse-Z pass, followed by Maya's first-person arms and
 /// attached 3D Gestalt weapon sharing Maya's cleared first-person reverse-Z depth buffer (lanes H6-SKIN, H-PAWNS, G4).
 /// When `hide_viewmodel` is true (e.g. Inventory open, Front-End menu, or magnifying scope zoom), first-person arms
@@ -768,6 +793,9 @@ pub(in crate::play) fn draw_world(
     cooked: Option<&Path>,
 ) -> Result<(), String> {
     renderer.set_world_time_sec(world_elapsed_secs);
+    // Wave 32: feed live NaN-sanitized night-sky aurora borealis parameters into `SceneRenderer`
+    // on every world frame (strict `0.0` during daytime -> bit-identical daytime sky; UNVERIFIED).
+    renderer.set_aurora_sky(resolve_aurora_sky_params(lighting));
     // Wave 9C (#1338): forward live world sun direction into PostProcessPass so radial crepuscular
     // light shafts track active sun azimuth/elevation (and turn off cleanly at night / zero sun).
     {

@@ -11,12 +11,19 @@ use ow_save::model::{
     SaveWeaponDetail, SaveWeaponRecord, SavedChallengeProgress,
 };
 
+use crate::char_select_movie::{
+    CharacterSelectEntry, CharacterSelectState, CustomizationOption, QuickChangeApplyResult,
+    QuickChangeSession, SkillRespecOutcome,
+};
 use crate::challenges_movie::{ChallengeTracker, TrackedChallenge};
 use crate::inventory::{BackpackItem, BankVault, ItemMark, SecretStash};
 use crate::loadout::GestaltParts;
 use crate::play::ui_layer::{
     BackgroundMenuExtractConfig, BackgroundMenuKind, BackgroundMenuPollReport,
+    QuickChangeMenuAction, QuickChangeMenuOutcome, QuickChangeMenuView, QuickChangeOptionView,
+    QuickChangeRespecDenyReason, resolve_quick_change_station_name,
 };
+use crate::skills_movie::compute_respec_refund;
 use crate::vendor_movie::BlackMarketSduRow;
 use crate::weapon_firing_data::SplashSpec;
 
@@ -2083,6 +2090,7 @@ impl PlayWorld {
         if self.vendors.is_open() {
             let _ = self.vendors.close();
         }
+        let _ = self.force_close_quick_change_for_transition_or_death();
         self.pause_menu.open = false;
 
         let mut sanctuary_missions = Vec::new();
@@ -2222,6 +2230,7 @@ impl PlayWorld {
                 if self.inventory.is_open() {
                     let _ = self.inventory.close();
                 }
+                let _ = self.force_close_quick_change_for_transition_or_death();
                 // Trigger cobalt-blue New-U hyperspace wormhole tunnel -> either cross-map handoff
                 // via `FastTravelWarpState` (WG1) or 3rd-person `ReMaterializing` arrival at this
                 // map's Fast Travel station with zero death fee (UNVERIFIED).
@@ -2626,6 +2635,7 @@ impl PlayWorld {
                 }
             }
             PauseMenuAction::ReturnToSanctuary => {
+                let _ = self.force_close_quick_change_for_transition_or_death();
                 self.mover.params = self.standing_params;
                 self.mover.location = self.spawn_location;
                 self.mover.velocity = ZERO;
@@ -2643,6 +2653,7 @@ impl PlayWorld {
                 self.set_status_toast("Returned to Sanctuary Spawn");
             }
             PauseMenuAction::QuitToDesktop => {
+                let _ = self.force_close_quick_change_for_transition_or_death();
                 self.pause_menu.open = false;
                 self.pause_menu.status_note = None;
                 if !is_front_end_menu_map(&self.map_label) {
@@ -3146,7 +3157,13 @@ impl PlayWorld {
     /// cross-character `profile.owpf` store (`UNVERIFIED` host stand-in).
     pub fn apply_and_persist_quick_change(
         &mut self,
-    ) -> Option<crate::char_select_movie::QuickChangeApplyResult> {
+    ) -> Option<QuickChangeApplyResult> {
+        if self.is_live_quick_change_modal_open() {
+            return match self.execute_quick_change_action(QuickChangeMenuAction::Apply) {
+                QuickChangeMenuOutcome::Applied(res) => Some(res),
+                _ => None,
+            };
+        }
         let result = self.quick_change_apply()?;
         let default_name = self.front_end_menu.selected_class.display_name();
         let custom_name = (!result.player_name.trim().is_empty()
@@ -3166,6 +3183,883 @@ impl PlayWorld {
         }
         self.attach_player_profile(profile);
         Some(result)
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Wave 32: Live Quick-Change Station Menu & Level-Scaled Respec Controller (`UNVERIFIED`)
+    //
+    // AI-assisted (Antigravity / Gemini Helium).
+    //
+    // Keyed by `Rc::as_ptr(&self.mission_turn_in) as usize` with `Weak` owner pruning so
+    // `PlayWorld` stays move-safe and requires zero field changes to `play/mod.rs`.
+    // -----------------------------------------------------------------------------------------
+
+    #[inline]
+    fn quick_change_ui_key(&self) -> usize {
+        Rc::as_ptr(&self.mission_turn_in) as usize
+    }
+
+    fn is_live_quick_change_modal_open(&self) -> bool {
+        let key = self.quick_change_ui_key();
+        QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+            let guard = map.borrow();
+            guard
+                .get(&key)
+                .is_some_and(|e| e.is_live_for(&self.mission_turn_in) && e.session.is_some())
+        })
+    }
+
+    fn build_quick_change_character_entry(
+        class: VaultHunterClass,
+        applied_head: &str,
+        applied_skin: &str,
+    ) -> (CharacterSelectEntry, usize, usize) {
+        let state = CharacterSelectState::synthetic_default();
+        let mut entry = state
+            .characters
+            .iter()
+            .find(|e| e.class == class)
+            .cloned()
+            .unwrap_or_else(|| CharacterSelectEntry {
+                class,
+                character_name: class.display_name().to_string(),
+                class_name: class.display_name().to_string(),
+                action_skill_description: "Action Skill".to_string(),
+                combat_style_description: "Vault Hunter".to_string(),
+                portrait_swf_url: class.player_list_class_icon_url().to_string(),
+                heads: vec![CustomizationOption {
+                    display_name: "Default Head".to_string(),
+                    package_path: None,
+                    is_default: true,
+                }],
+                skins: vec![CustomizationOption {
+                    display_name: "Default Skin".to_string(),
+                    package_path: None,
+                    is_default: true,
+                }],
+            });
+        entry.character_name = class.display_name().to_string();
+
+        let match_or_append = |opts: &mut Vec<CustomizationOption>, saved: &str| -> usize {
+            let trimmed = saved.trim();
+            if trimmed.is_empty() {
+                return 0;
+            }
+            if let Some(pos) = opts.iter().position(|o| {
+                o.display_name.eq_ignore_ascii_case(trimmed)
+                    || o.package_path
+                        .as_deref()
+                        .and_then(|p| p.file_stem())
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|stem| stem.eq_ignore_ascii_case(trimmed))
+            }) {
+                return pos;
+            }
+            let idx = opts.len();
+            opts.push(CustomizationOption {
+                display_name: trimmed.to_string(),
+                package_path: None,
+                is_default: false,
+            });
+            idx
+        };
+
+        let head_idx = match_or_append(&mut entry.heads, applied_head);
+        let skin_idx = match_or_append(&mut entry.skins, applied_skin);
+        (entry, head_idx, skin_idx)
+    }
+
+    fn sync_quick_change_modal_bridge_on_close(&self) {
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            let other_modal_open = self.pause_menu.open
+                || self.fast_travel_menu.open
+                || self.vendors.is_open()
+                || self.inventory.is_open()
+                || self.front_end_menu.open;
+            if !other_modal_open {
+                bridge.set_modal_open(false);
+            }
+        }
+    }
+
+    fn request_quick_change_grab_restore_if_playable(&self) {
+        self.sync_quick_change_modal_bridge_on_close();
+        if self.host_down.phase() == DownPhase::Alive
+            && !self.is_in_respawn_cinematic()
+            && !self.pause_menu.open
+            && !self.fast_travel_menu.open
+            && !self.vendors.is_open()
+            && !self.inventory.is_open()
+            && !self.front_end_menu.open
+            && let Some(bridge) = self.action_bridge.as_ref()
+        {
+            bridge.request_grab_restore();
+        }
+    }
+
+    /// Number of live per-world Wave 32 Quick-Change side-table entries after pruning dead `Weak`
+    /// owners (`UNVERIFIED` diagnostic helper).
+    pub fn live_quick_change_ui_state_entries() -> usize {
+        QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, entry| entry.owner.strong_count() > 0);
+            guard.len()
+        })
+    }
+
+    /// Opens the live Quick-Change Station modal for `station_name` (Liar's Berg, Sanctuary, etc.).
+    ///
+    /// Returns `false` if the player is currently downed/dead/respawning or inside the front-end
+    /// title shell. Otherwise closes mutually exclusive menus (`Inventory`, `Vendor`, `FastTravel`,
+    /// `Pause`), seeds Head/Skin/Name from active customization state, filters cosmetics against
+    /// `profile.owpf`, emits `PlayAudioCue::QuickChangeChime`, and shows a status toast
+    /// (`UNVERIFIED` host stand-in).
+    pub fn open_quick_change_menu(&mut self, station_name: &str) -> bool {
+        if self.host_down.phase() != DownPhase::Alive
+            || self.is_in_respawn_cinematic()
+            || self.front_end_menu.open
+        {
+            return false;
+        }
+
+        if self.inventory.is_open() {
+            let _ = self.inventory.close();
+        }
+        if self.vendors.is_open() {
+            let _ = self.vendors.close();
+        }
+        self.fast_travel_menu.open = false;
+        self.fast_travel_menu.status_note = None;
+        self.pause_menu.open = false;
+        self.pause_menu.status_note = None;
+        // Ensure any parallel wave17 session stays cleanly superseded.
+        let _ = self.quick_change_cancel();
+
+        let resolved_station = resolve_quick_change_station_name(&self.map_label, Some(station_name));
+        let class = self.front_end_menu.selected_class;
+        let applied = self.applied_quick_change_customization();
+        let (entry, head_idx, skin_idx) =
+            Self::build_quick_change_character_entry(class, &applied.head_id, &applied.skin_id);
+        let initial_name = applied
+            .custom_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| class.display_name());
+        let spent_points: u32 = self
+            .saved_skill_allocations
+            .iter()
+            .map(|a| u32::from(a.grade))
+            .sum();
+
+        let mut session = QuickChangeSession::from_entry(
+            resolved_station.clone(),
+            entry,
+            initial_name,
+            head_idx,
+            skin_idx,
+            self.player_money,
+            spent_points,
+            self.saved_skill_points_unspent,
+        );
+
+        let profile = self.player_profile_snapshot();
+        if !profile.unlocked_cosmetics.is_empty() {
+            let mut unlocked: std::collections::BTreeSet<String> =
+                profile.unlocked_cosmetics.iter().cloned().collect();
+            if !applied.head_id.trim().is_empty() {
+                unlocked.insert(applied.head_id.clone());
+            }
+            if !applied.skin_id.trim().is_empty() {
+                unlocked.insert(applied.skin_id.clone());
+            }
+            session.set_unlocked_cosmetics(Some(unlocked.clone()), Some(unlocked));
+        }
+
+        let key = self.quick_change_ui_key();
+        let handle = self.mission_turn_in.clone();
+        QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, e| e.owner.strong_count() > 0);
+            guard.insert(
+                key,
+                QuickChangeUiEntry {
+                    owner: Rc::downgrade(&handle),
+                    session: Some(session),
+                    respec_confirm_pending: false,
+                    status_note: Some(format!("QUICK-CHANGE: {resolved_station}")),
+                    status_is_error: false,
+                },
+            );
+        });
+
+        self.push_audio_cue(PlayAudioCue::QuickChangeChime);
+        self.set_status_toast(format!("QUICK-CHANGE: {resolved_station}"));
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            bridge.set_modal_open(true);
+        }
+        true
+    }
+
+    /// Opens the live Quick-Change Station modal using the canonical station label for the
+    /// current map (`SouthernShelf_P` -> Liar's Berg, `Sanctuary_P` -> Sanctuary, etc.).
+    pub fn open_quick_change_for_map(&mut self, station_hint: Option<&str>) -> bool {
+        let name = resolve_quick_change_station_name(&self.map_label, station_hint);
+        self.open_quick_change_menu(&name)
+    }
+
+    /// Interaction entry point for a world Quick-Change Station interactable (`[E] Customize`).
+    pub fn try_interact_quick_change_station(&mut self, station_name: &str) -> bool {
+        self.open_quick_change_menu(station_name)
+    }
+
+    /// Returns `true` when either the Wave 32 live Quick-Change modal or the legacy `wave17`
+    /// Quick-Change session is open.
+    pub fn is_quick_change_menu_open(&self) -> bool {
+        self.is_live_quick_change_modal_open() || self.is_quick_change_open()
+    }
+
+    /// Returns `true` while Quick-Change holds modal input lock (parity with Pause/Vendor/Fast Travel).
+    pub fn quick_change_modal_locked(&self) -> bool {
+        self.is_quick_change_menu_open() && self.fly.is_none()
+    }
+
+    /// Returns `true` while Quick-Change requests a free unlocked mouse cursor for UI clicks.
+    pub fn quick_change_wants_mouse_cursor(&self) -> bool {
+        self.quick_change_modal_locked()
+    }
+
+    /// Returns an immutable [`QuickChangeMenuView`] snapshot for overlay rendering and tests.
+    pub fn quick_change_menu_view(&self) -> Option<QuickChangeMenuView> {
+        let key = self.quick_change_ui_key();
+        let spent_live: u32 = self
+            .saved_skill_allocations
+            .iter()
+            .map(|a| u32::from(a.grade))
+            .sum();
+        let player_level = self.player_level.clamp(MIN_LEVEL, MAX_LEVEL);
+        let (_, respec_cost) = compute_respec_refund(spent_live, player_level);
+        let can_respec = spent_live > 0 && self.player_money >= respec_cost;
+        let modal_locked = self.fly.is_none();
+
+        QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+            let guard = map.borrow();
+            let entry = guard
+                .get(&key)
+                .filter(|e| e.is_live_for(&self.mission_turn_in))?;
+            let qc = entry.session.as_ref()?;
+            let heads = qc
+                .entry
+                .heads
+                .iter()
+                .enumerate()
+                .map(|(index, opt)| QuickChangeOptionView {
+                    index,
+                    display_name: opt.display_name.clone(),
+                    is_default: opt.is_default,
+                    unlocked: qc.is_head_unlocked(index),
+                    selected: index == qc.preview_head_index,
+                })
+                .collect();
+            let skins = qc
+                .entry
+                .skins
+                .iter()
+                .enumerate()
+                .map(|(index, opt)| QuickChangeOptionView {
+                    index,
+                    display_name: opt.display_name.clone(),
+                    is_default: opt.is_default,
+                    unlocked: qc.is_skin_unlocked(index),
+                    selected: index == qc.preview_skin_index,
+                })
+                .collect();
+            let preview_head_name = qc
+                .preview_head()
+                .map_or_else(|| "Default".to_string(), |o| o.display_name.clone());
+            let preview_skin_name = qc
+                .preview_skin()
+                .map_or_else(|| "Default".to_string(), |o| o.display_name.clone());
+            Some(QuickChangeMenuView {
+                open: true,
+                station_name: qc.station_name.clone(),
+                class: qc.entry.class,
+                active_tab: qc.active_tab,
+                preview_head_index: qc.preview_head_index,
+                committed_head_index: qc.committed_head_index,
+                preview_head_name,
+                preview_skin_index: qc.preview_skin_index,
+                committed_skin_index: qc.committed_skin_index,
+                preview_skin_name,
+                heads,
+                skins,
+                draft_name: qc.draft_name.clone(),
+                committed_name: qc.committed_name.clone(),
+                player_level,
+                cash: self.player_money,
+                spent_skill_points: spent_live,
+                available_skill_points: self.saved_skill_points_unspent,
+                respec_cost,
+                can_respec,
+                respec_confirm_pending: entry.respec_confirm_pending,
+                total_respecs_performed: qc.total_respecs_performed,
+                has_pending_changes: qc.has_pending_changes(),
+                status_note: entry.status_note.clone(),
+                status_is_error: entry.status_is_error,
+                modal_locked,
+                wants_mouse_cursor: modal_locked,
+            })
+        })
+    }
+
+    /// Executes a [`QuickChangeMenuAction`] against the live Quick-Change modal, enforcing
+    /// unlocked-cosmetic checks, level-scaled Skill Respec guards (zero spent points and
+    /// insufficient cash), immediate customization commit + `profile.owpf` unlock, and clean
+    /// mouse-grab restore (`UNVERIFIED` host stand-in).
+    pub fn execute_quick_change_action(
+        &mut self,
+        action: QuickChangeMenuAction,
+    ) -> QuickChangeMenuOutcome {
+        if !self.is_live_quick_change_modal_open() {
+            return QuickChangeMenuOutcome::Ignored;
+        }
+        // Never allow interaction while dead/downed/respawning.
+        if self.tick_quick_change_death_guard() {
+            return QuickChangeMenuOutcome::Cancelled;
+        }
+
+        let key = self.quick_change_ui_key();
+        match action {
+            QuickChangeMenuAction::Escape => {
+                let confirm_pending = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    map.borrow()
+                        .get(&key)
+                        .is_some_and(|e| e.is_live_for(&self.mission_turn_in) && e.respec_confirm_pending)
+                });
+                if confirm_pending {
+                    self.execute_quick_change_action(QuickChangeMenuAction::CancelRespec)
+                } else {
+                    self.execute_quick_change_action(QuickChangeMenuAction::Cancel)
+                }
+            }
+            QuickChangeMenuAction::SetTab(tab) => {
+                let changed = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    let Some(entry) = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                    else {
+                        return false;
+                    };
+                    if let Some(qc) = entry.session.as_mut() {
+                        qc.set_tab(tab);
+                        entry.respec_confirm_pending = false;
+                        return true;
+                    }
+                    false
+                });
+                if changed {
+                    QuickChangeMenuOutcome::Updated
+                } else {
+                    QuickChangeMenuOutcome::Ignored
+                }
+            }
+            QuickChangeMenuAction::CycleTab(delta) => {
+                let changed = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    let Some(entry) = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                    else {
+                        return false;
+                    };
+                    if let Some(qc) = entry.session.as_mut() {
+                        qc.cycle_tab(delta);
+                        entry.respec_confirm_pending = false;
+                        return true;
+                    }
+                    false
+                });
+                if changed {
+                    QuickChangeMenuOutcome::Updated
+                } else {
+                    QuickChangeMenuOutcome::Ignored
+                }
+            }
+            QuickChangeMenuAction::CycleHead(delta) => {
+                let changed = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    let Some(entry) = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                    else {
+                        return false;
+                    };
+                    let Some(qc) = entry.session.as_mut() else {
+                        return false;
+                    };
+                    let ok = qc.cycle_head(delta);
+                    if ok && let Some(opt) = qc.preview_head() {
+                        entry.status_note = Some(format!("HEAD: {}", opt.display_name));
+                        entry.status_is_error = false;
+                    }
+                    ok
+                });
+                if changed {
+                    QuickChangeMenuOutcome::Updated
+                } else {
+                    QuickChangeMenuOutcome::Ignored
+                }
+            }
+            QuickChangeMenuAction::SelectHead(idx) => {
+                let changed = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    let Some(entry) = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                    else {
+                        return false;
+                    };
+                    let Some(qc) = entry.session.as_mut() else {
+                        return false;
+                    };
+                    let ok = qc.select_head(idx);
+                    if ok && let Some(opt) = qc.preview_head() {
+                        entry.status_note = Some(format!("HEAD: {}", opt.display_name));
+                        entry.status_is_error = false;
+                    } else if idx < qc.entry.heads.len() && !qc.is_head_unlocked(idx) {
+                        entry.status_note = Some("HEAD LOCKED".to_string());
+                        entry.status_is_error = true;
+                    }
+                    ok
+                });
+                if changed {
+                    QuickChangeMenuOutcome::Updated
+                } else {
+                    QuickChangeMenuOutcome::Ignored
+                }
+            }
+            QuickChangeMenuAction::CycleSkin(delta) => {
+                let changed = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    let Some(entry) = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                    else {
+                        return false;
+                    };
+                    let Some(qc) = entry.session.as_mut() else {
+                        return false;
+                    };
+                    let ok = qc.cycle_skin(delta);
+                    if ok && let Some(opt) = qc.preview_skin() {
+                        entry.status_note = Some(format!("SKIN: {}", opt.display_name));
+                        entry.status_is_error = false;
+                    }
+                    ok
+                });
+                if changed {
+                    QuickChangeMenuOutcome::Updated
+                } else {
+                    QuickChangeMenuOutcome::Ignored
+                }
+            }
+            QuickChangeMenuAction::SelectSkin(idx) => {
+                let changed = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    let Some(entry) = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                    else {
+                        return false;
+                    };
+                    let Some(qc) = entry.session.as_mut() else {
+                        return false;
+                    };
+                    let ok = qc.select_skin(idx);
+                    if ok && let Some(opt) = qc.preview_skin() {
+                        entry.status_note = Some(format!("SKIN: {}", opt.display_name));
+                        entry.status_is_error = false;
+                    } else if idx < qc.entry.skins.len() && !qc.is_skin_unlocked(idx) {
+                        entry.status_note = Some("SKIN LOCKED".to_string());
+                        entry.status_is_error = true;
+                    }
+                    ok
+                });
+                if changed {
+                    QuickChangeMenuOutcome::Updated
+                } else {
+                    QuickChangeMenuOutcome::Ignored
+                }
+            }
+            QuickChangeMenuAction::SetName(raw) => {
+                let ok = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    let Some(entry) = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                    else {
+                        return false;
+                    };
+                    if let Some(qc) = entry.session.as_mut() {
+                        qc.set_draft_name(&raw);
+                        entry.status_is_error = false;
+                        return true;
+                    }
+                    false
+                });
+                if ok {
+                    QuickChangeMenuOutcome::Updated
+                } else {
+                    QuickChangeMenuOutcome::Ignored
+                }
+            }
+            QuickChangeMenuAction::PushNameChar(ch) => {
+                let ok = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                        .and_then(|e| e.session.as_mut())
+                        .is_some_and(|qc| qc.push_name_char(ch))
+                });
+                if ok {
+                    QuickChangeMenuOutcome::Updated
+                } else {
+                    QuickChangeMenuOutcome::Ignored
+                }
+            }
+            QuickChangeMenuAction::BackspaceName => {
+                let ok = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                        .and_then(|e| e.session.as_mut())
+                        .is_some_and(QuickChangeSession::backspace_name)
+                });
+                if ok {
+                    QuickChangeMenuOutcome::Updated
+                } else {
+                    QuickChangeMenuOutcome::Ignored
+                }
+            }
+            QuickChangeMenuAction::RevertPreview => {
+                QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    if let Some(entry) = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                    {
+                        if let Some(qc) = entry.session.as_mut() {
+                            qc.revert_preview();
+                        }
+                        entry.respec_confirm_pending = false;
+                        entry.status_note = Some("Preview reverted".to_string());
+                        entry.status_is_error = false;
+                    }
+                });
+                QuickChangeMenuOutcome::Updated
+            }
+            QuickChangeMenuAction::RequestRespec => {
+                let spent_points: u32 = self
+                    .saved_skill_allocations
+                    .iter()
+                    .map(|a| u32::from(a.grade))
+                    .sum();
+                let level = self.player_level.clamp(MIN_LEVEL, MAX_LEVEL);
+                let (refunded, cost) = compute_respec_refund(spent_points, level);
+                if refunded == 0 {
+                    let msg = "No skill points invested to respec".to_string();
+                    QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                        let mut guard = map.borrow_mut();
+                        if let Some(entry) = guard
+                            .get_mut(&key)
+                            .filter(|e| e.is_live_for(&self.mission_turn_in))
+                        {
+                            entry.respec_confirm_pending = false;
+                            entry.status_note = Some(msg.clone());
+                            entry.status_is_error = true;
+                        }
+                    });
+                    self.push_audio_cue(PlayAudioCue::VendorDenied);
+                    self.set_status_toast(msg);
+                    return QuickChangeMenuOutcome::RespecDenied {
+                        reason: QuickChangeRespecDenyReason::ZeroSpentPoints,
+                        cost: 0,
+                        player_cash: self.player_money,
+                    };
+                }
+                if self.player_money < cost {
+                    let msg = format!("Need ${cost} to respec (have ${})", self.player_money);
+                    QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                        let mut guard = map.borrow_mut();
+                        if let Some(entry) = guard
+                            .get_mut(&key)
+                            .filter(|e| e.is_live_for(&self.mission_turn_in))
+                        {
+                            entry.respec_confirm_pending = false;
+                            entry.status_note = Some(msg.clone());
+                            entry.status_is_error = true;
+                        }
+                    });
+                    self.push_audio_cue(PlayAudioCue::VendorDenied);
+                    self.set_status_toast(msg);
+                    return QuickChangeMenuOutcome::RespecDenied {
+                        reason: QuickChangeRespecDenyReason::InsufficientCash,
+                        cost,
+                        player_cash: self.player_money,
+                    };
+                }
+                let unit = if refunded == 1 { "point" } else { "points" };
+                let msg = format!("Respec {refunded} {unit} for ${cost}? [Enter] Confirm / [Esc] Cancel");
+                QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    if let Some(entry) = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                    {
+                        entry.respec_confirm_pending = true;
+                        entry.status_note = Some(msg.clone());
+                        entry.status_is_error = false;
+                    }
+                });
+                self.set_status_toast(msg);
+                QuickChangeMenuOutcome::RespecConfirmRequested {
+                    cost,
+                    spent_points: refunded,
+                }
+            }
+            QuickChangeMenuAction::CancelRespec => {
+                QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    if let Some(entry) = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                    {
+                        entry.respec_confirm_pending = false;
+                        entry.status_note = Some("Respec cancelled".to_string());
+                        entry.status_is_error = false;
+                    }
+                });
+                QuickChangeMenuOutcome::RespecConfirmCancelled
+            }
+            QuickChangeMenuAction::ConfirmRespec => {
+                let spent_points: u32 = self
+                    .saved_skill_allocations
+                    .iter()
+                    .map(|a| u32::from(a.grade))
+                    .sum();
+                let level = self.player_level.clamp(MIN_LEVEL, MAX_LEVEL);
+                let (refunded, cost) = compute_respec_refund(spent_points, level);
+                if refunded == 0 {
+                    let msg = "No skill points invested to respec".to_string();
+                    QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                        let mut guard = map.borrow_mut();
+                        if let Some(entry) = guard
+                            .get_mut(&key)
+                            .filter(|e| e.is_live_for(&self.mission_turn_in))
+                        {
+                            entry.respec_confirm_pending = false;
+                            entry.status_note = Some(msg.clone());
+                            entry.status_is_error = true;
+                        }
+                    });
+                    self.push_audio_cue(PlayAudioCue::VendorDenied);
+                    self.set_status_toast(msg);
+                    return QuickChangeMenuOutcome::RespecDenied {
+                        reason: QuickChangeRespecDenyReason::ZeroSpentPoints,
+                        cost: 0,
+                        player_cash: self.player_money,
+                    };
+                }
+                if self.player_money < cost {
+                    let msg = format!("Need ${cost} to respec (have ${})", self.player_money);
+                    QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                        let mut guard = map.borrow_mut();
+                        if let Some(entry) = guard
+                            .get_mut(&key)
+                            .filter(|e| e.is_live_for(&self.mission_turn_in))
+                        {
+                            entry.respec_confirm_pending = false;
+                            entry.status_note = Some(msg.clone());
+                            entry.status_is_error = true;
+                        }
+                    });
+                    self.push_audio_cue(PlayAudioCue::VendorDenied);
+                    self.set_status_toast(msg);
+                    return QuickChangeMenuOutcome::RespecDenied {
+                        reason: QuickChangeRespecDenyReason::InsufficientCash,
+                        cost,
+                        player_cash: self.player_money,
+                    };
+                }
+
+                // Deduct level-scaled cash fee safely, clear invested ranks, refund all spent points,
+                // and recompute live Maya skill modifiers + action-skill runtime profile.
+                self.player_money = self.player_money.saturating_sub(cost);
+                self.saved_skill_allocations.clear();
+                self.saved_skill_points_unspent =
+                    self.saved_skill_points_unspent.saturating_add(refunded);
+                let _ = self.sync_skill_modifiers_from_allocations();
+                if let Some(bridge) = self.action_bridge.as_ref() {
+                    bridge.set_skill_allocations_to_ui(self.player_level, Vec::new());
+                }
+
+                let outcome = SkillRespecOutcome {
+                    applied: true,
+                    cost,
+                    new_cash: self.player_money,
+                    refunded_points: refunded,
+                    new_available_points: self.saved_skill_points_unspent,
+                };
+                let msg = format!("SKILLS RESPEC'D (+{refunded} pts, -${cost})");
+                QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    if let Some(entry) = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                    {
+                        entry.respec_confirm_pending = false;
+                        entry.status_note = Some(msg.clone());
+                        entry.status_is_error = false;
+                        if let Some(qc) = entry.session.as_mut() {
+                            qc.cash = self.player_money;
+                            qc.spent_skill_points = 0;
+                            qc.available_skill_points = self.saved_skill_points_unspent;
+                            qc.total_respecs_performed =
+                                qc.total_respecs_performed.saturating_add(1);
+                        }
+                    }
+                });
+                self.push_audio_cue(PlayAudioCue::SkillRespecWhoosh);
+                self.set_status_toast(msg);
+                QuickChangeMenuOutcome::RespecApplied(outcome)
+            }
+            QuickChangeMenuAction::Apply => {
+                let Some(result) = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    let entry = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))?;
+                    entry.respec_confirm_pending = false;
+                    let mut qc = entry.session.take()?;
+                    Some(qc.apply())
+                }) else {
+                    return QuickChangeMenuOutcome::Ignored;
+                };
+
+                let default_name = self.front_end_menu.selected_class.display_name();
+                let custom_name = (!result.player_name.trim().is_empty()
+                    && !result.player_name.eq_ignore_ascii_case(default_name))
+                .then(|| result.player_name.clone());
+                self.set_applied_quick_change_customization(
+                    custom_name,
+                    result.head_name.clone(),
+                    result.skin_name.clone(),
+                );
+                let mut profile = self.player_profile_snapshot();
+                if !result.head_name.trim().is_empty() {
+                    let _ = profile.unlock_cosmetic(&result.head_name);
+                }
+                if !result.skin_name.trim().is_empty() {
+                    let _ = profile.unlock_cosmetic(&result.skin_name);
+                }
+                self.attach_player_profile(profile);
+
+                self.push_audio_cue(PlayAudioCue::QuickChangeChime);
+                self.set_status_toast(format!("QUICK-CHANGE APPLIED: {}", result.player_name));
+                self.request_quick_change_grab_restore_if_playable();
+                QuickChangeMenuOutcome::Applied(result)
+            }
+            QuickChangeMenuAction::Cancel => {
+                let closed = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    let Some(entry) = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                    else {
+                        return false;
+                    };
+                    entry.respec_confirm_pending = false;
+                    if let Some(mut qc) = entry.session.take() {
+                        qc.cancel();
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if closed {
+                    self.request_quick_change_grab_restore_if_playable();
+                    QuickChangeMenuOutcome::Cancelled
+                } else {
+                    QuickChangeMenuOutcome::Ignored
+                }
+            }
+        }
+    }
+
+    /// Applies pending Quick-Change customizations immediately, unlocks cosmetics in `profile.owpf`,
+    /// closes the station, restores mouse grab, and exports an updated [`PlayerSaveGame`].
+    pub fn apply_quick_change_and_save(
+        &mut self,
+        slot_id: u32,
+    ) -> Option<(QuickChangeApplyResult, PlayerSaveGame)> {
+        let result = match self.execute_quick_change_action(QuickChangeMenuAction::Apply) {
+            QuickChangeMenuOutcome::Applied(res) => res,
+            _ => return None,
+        };
+        let save = self.export_host_save(slot_id, &self.map_label);
+        Some((result, save))
+    }
+
+    /// Handles `[Esc]` while Quick-Change is open: dismisses a pending Respec confirm modal first,
+    /// otherwise reverts unapplied previews, closes Quick-Change, and restores mouse grab.
+    pub fn handle_quick_change_escape(&mut self) -> bool {
+        if !self.is_live_quick_change_modal_open() {
+            return self.quick_change_cancel();
+        }
+        !matches!(
+            self.execute_quick_change_action(QuickChangeMenuAction::Escape),
+            QuickChangeMenuOutcome::Ignored
+        )
+    }
+
+    /// Force-closes any open Quick-Change session during travel, death, or mutually-exclusive menu
+    /// transitions, reverting unapplied previews and never leaving modal lock stuck open.
+    pub fn force_close_quick_change_for_transition_or_death(&mut self) -> bool {
+        let key = self.quick_change_ui_key();
+        let closed_modal = QUICK_CHANGE_UI_STATE_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            let Some(entry) = guard
+                .get_mut(&key)
+                .filter(|e| e.is_live_for(&self.mission_turn_in))
+            else {
+                return false;
+            };
+            entry.respec_confirm_pending = false;
+            if let Some(mut qc) = entry.session.take() {
+                qc.cancel();
+                true
+            } else {
+                false
+            }
+        });
+        let closed_legacy = self.quick_change_cancel();
+        if closed_modal || closed_legacy {
+            self.sync_quick_change_modal_bridge_on_close();
+        }
+        closed_modal || closed_legacy
+    }
+
+    /// Closes Quick-Change immediately if the player entered FFYL, died, or started respawning.
+    pub fn tick_quick_change_death_guard(&mut self) -> bool {
+        if !self.is_quick_change_menu_open() {
+            return false;
+        }
+        if self.host_down.phase() != DownPhase::Alive || self.is_in_respawn_cinematic() {
+            return self.force_close_quick_change_for_transition_or_death();
+        }
+        false
     }
 
     /// Handles the `[Delete]` Sell All Trash action while a non-Black-Market vending machine is
@@ -3217,6 +4111,7 @@ impl PlayWorld {
             }
             self.pause_menu.open = false;
             self.fast_travel_menu.open = false;
+            let _ = self.force_close_quick_change_for_transition_or_death();
             if let Some(cue) = self.vendors.open_index(idx) {
                 self.black_market_selected_index = 0;
                 self.black_market_toast = None;
@@ -3264,6 +4159,7 @@ impl PlayWorld {
             }
             self.pause_menu.open = false;
             self.fast_travel_menu.open = false;
+            let _ = self.force_close_quick_change_for_transition_or_death();
             if let Some(cue) = self.vendors.open_index(idx) {
                 self.black_market_selected_index = 0;
                 self.black_market_toast = None;
@@ -3272,6 +4168,25 @@ impl PlayWorld {
         }
     }
 
+}
+
+struct QuickChangeUiEntry {
+    owner: std::rc::Weak<RefCell<crate::missions_movie::MissionTurnInState>>,
+    session: Option<QuickChangeSession>,
+    respec_confirm_pending: bool,
+    status_note: Option<String>,
+    status_is_error: bool,
+}
+
+impl QuickChangeUiEntry {
+    fn is_live_for(&self, handle: &MissionTurnInHandle) -> bool {
+        self.owner.strong_count() > 0 && std::ptr::eq(self.owner.as_ptr(), Rc::as_ptr(handle))
+    }
+}
+
+thread_local! {
+    static QUICK_CHANGE_UI_STATE_MAP: RefCell<BTreeMap<usize, QuickChangeUiEntry>> =
+        const { RefCell::new(BTreeMap::new()) };
 }
 
 /// Applies ordered [`StatusMenuAction`] commands emitted by [`PlayWorld`] onto [`WindowedUiLayer`]
@@ -3553,6 +4468,446 @@ impl PlayWorld {
     pub fn sanctuary_hub_status_line(&self) -> String {
         let summary = self.sanctuary_living_world_summary();
         format_sanctuary_hub_status_line(&summary)
+    }
+
+    // --------------------------------------------------------------------------------------------
+    // Wave 35: Live #1486 Vendor Archetype Badges, Badass Challenge Banner & 4-Map Fast Travel Cards
+    // --------------------------------------------------------------------------------------------
+
+    /// Projects `#1486` shield/grenade archetype badges across all visible vendor rows in
+    /// `vendor_view` using `details` (`UNVERIFIED` host display helper).
+    pub fn vendor_row_archetype_badges(
+        &self,
+        vendor_view: &VendorOverlayView,
+        details: &VendorMovieDetails,
+    ) -> Vec<Option<crate::vendor_movie::GearArchetypeBadge>> {
+        vendor_view
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(idx, row)| {
+                let detail = details.row_details.get(idx).and_then(Option::as_ref);
+                crate::vendor_movie::GearArchetypeBadge::infer_from_vendor_card(row, detail)
+            })
+            .collect()
+    }
+
+    /// Computes a side-by-side shield/grenade archetype compare summary for `selected_index`
+    /// (plus the featured Item-of-the-Day badge) in the open vending machine (`UNVERIFIED`).
+    pub fn vendor_archetype_compare_summary(
+        &self,
+        vendor_view: &VendorOverlayView,
+        details: &VendorMovieDetails,
+        selected_index: usize,
+    ) -> VendorArchetypeCompareSummary {
+        let featured_badge = vendor_view
+            .rows
+            .iter()
+            .enumerate()
+            .find(|(_, row)| row.featured)
+            .and_then(|(idx, row)| {
+                let detail = details
+                    .featured_detail
+                    .as_ref()
+                    .or_else(|| details.row_details.get(idx).and_then(Option::as_ref));
+                crate::vendor_movie::GearArchetypeBadge::infer_from_vendor_card(row, detail)
+            })
+            .or_else(|| {
+                details.featured_detail.as_ref().and_then(|d| {
+                    let type_icon = d.type_icon.as_deref();
+                    crate::vendor_movie::GearShieldArchetype::infer_from_card(
+                        type_icon,
+                        "",
+                        &d.fun_stats,
+                    )
+                    .map(crate::vendor_movie::GearArchetypeBadge::Shield)
+                    .or_else(|| {
+                        crate::vendor_movie::GearGrenadeDelivery::infer_from_card(
+                            type_icon,
+                            "",
+                            &d.fun_stats,
+                        )
+                        .map(crate::vendor_movie::GearArchetypeBadge::Grenade)
+                    })
+                })
+            });
+
+        let selected_badge = vendor_view.rows.get(selected_index).and_then(|row| {
+            let detail = details
+                .row_details
+                .get(selected_index)
+                .and_then(Option::as_ref);
+            crate::vendor_movie::GearArchetypeBadge::infer_from_vendor_card(row, detail)
+        });
+
+        let selected_slot = details
+            .row_details
+            .get(selected_index)
+            .and_then(Option::as_ref)
+            .and_then(|d| d.type_icon.as_deref())
+            .and_then(crate::inventory::GearSlotKind::from_category_hint)
+            .or_else(|| {
+                vendor_view
+                    .rows
+                    .get(selected_index)
+                    .and_then(|r| crate::inventory::GearSlotKind::from_category_hint(&r.subtitle))
+            });
+
+        let equipped_badge = selected_slot
+            .and_then(|slot| self.inventory.equipped_gear[slot.index()].as_ref())
+            .and_then(infer_gear_archetype_badge);
+
+        let compare_readout = format_vendor_compare_archetype_line(selected_badge, equipped_badge);
+
+        VendorArchetypeCompareSummary {
+            featured_badge,
+            selected_badge,
+            equipped_badge,
+            compare_readout,
+        }
+    }
+
+    /// Builds a full live [`BadassRankTabView`] populated with all 14 canonical Badass Rank stat
+    /// bonuses from `self.badass_rank` plus tracked challenges (`UNVERIFIED` host projection).
+    pub fn build_badass_rank_tab_view(&self) -> BadassRankTabView {
+        let mut view = self.challenge_tracker.to_tab_view();
+        let existing = self.badass_rank_view.as_ref();
+
+        view.badass_rank = self
+            .badass_rank
+            .rank
+            .max(view.badass_rank)
+            .max(existing.map_or(0, |v| v.badass_rank));
+        let earned_tokens = crate::challenges_movie::badass_tokens_earned_for_rank(view.badass_rank);
+        let tracker_tokens = view.badass_tokens;
+        let existing_tokens = existing.map_or(0, |v| v.badass_tokens);
+        view.badass_tokens = tracker_tokens.max(existing_tokens).min(earned_tokens.max(existing_tokens));
+        view.bonus_stats_enabled = self.badass_rank.enabled;
+
+        let mut bonuses = build_badass_stat_bonuses_from_profile(&self.badass_rank);
+        if let Some(ex) = existing {
+            for row in &mut bonuses {
+                if row.bonus_percent_tenths == 0
+                    && let Some(prev) = ex
+                        .stat_bonuses
+                        .iter()
+                        .find(|b| b.stat_name.eq_ignore_ascii_case(&row.stat_name))
+                {
+                    row.bonus_percent_tenths = prev
+                        .bonus_percent_tenths
+                        .clamp(0, crate::challenges_movie::MAX_BADASS_STAT_BONUS_TENTHS);
+                }
+            }
+            if !ex.challenges.is_empty() && view.challenges.len() < ex.challenges.len() {
+                view.challenges = ex.challenges.clone();
+                view.challenges_completed = ex.challenges_completed;
+                view.challenges_total = ex.challenges_total.max(ex.challenges.len() as u32);
+            }
+        }
+        view.stat_bonuses = bonuses;
+        view
+    }
+
+    /// Synchronizes the live 14-stat [`BadassRankTabView`] into `ui` (revision-guarded inside
+    /// `StatusMenuTabState::set_badass_rank` so unchanged state causes 0 re-render churn;
+    /// `UNVERIFIED`).
+    pub fn sync_badass_rank_to_ui(&self, ui: &mut WindowedUiLayer) -> bool {
+        let view = self.build_badass_rank_tab_view();
+        ui.sync_badass_rank_tab_view(view)
+    }
+
+    /// Returns the active `#1486` [`crate::challenges_movie::ChallengeProgressBannerView`] using
+    /// the canonical `+1/+5/+10/+25/+100` tier reward scale, selecting the furthest-progressed
+    /// incomplete challenge (or the most recently completed one when all are maxed; `UNVERIFIED`).
+    pub fn active_challenge_progress_banner(
+        &self,
+    ) -> Option<crate::challenges_movie::ChallengeProgressBannerView> {
+        let tab_view = self.build_badass_rank_tab_view();
+        let selected = tab_view
+            .challenges
+            .iter()
+            .filter(|c| !c.completed)
+            .max_by(|a, b| {
+                let ra = if a.goal == 0 {
+                    0.0
+                } else {
+                    f64::from(a.progress) / f64::from(a.goal)
+                };
+                let rb = if b.goal == 0 {
+                    0.0
+                } else {
+                    f64::from(b.progress) / f64::from(b.goal)
+                };
+                ra.total_cmp(&rb)
+                    .then_with(|| a.current_tier.cmp(&b.current_tier))
+            })
+            .or_else(|| tab_view.challenges.iter().rev().find(|c| c.completed))?;
+
+        Some(
+            crate::challenges_movie::build_challenge_progress_banner_with_scale(
+                selected,
+                tab_view.badass_rank,
+                tab_view.badass_tokens,
+                true,
+            ),
+        )
+    }
+
+    /// Converts [`Self::active_challenge_progress_banner`] into an
+    /// [`crate::overlay::ChallengeBannerOverlayView`] ready for `WindowedUiLayer` (`UNVERIFIED`).
+    pub fn active_challenge_banner_overlay_view(
+        &self,
+    ) -> Option<crate::overlay::ChallengeBannerOverlayView> {
+        let banner = self.active_challenge_progress_banner()?;
+        let progress_frac = if banner.ratio_01.is_finite() {
+            banner.ratio_01.clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let next_token_frac = if banner.next_token_ratio_01.is_finite() {
+            banner.next_token_ratio_01.clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let next_token_label = if banner.tokens_available > 0 {
+            format!(
+                "NEXT TOKEN {} / {} ({} READY)",
+                banner.badass_rank, banner.next_token_target_threshold, banner.tokens_available
+            )
+        } else {
+            format!(
+                "NEXT TOKEN {} / {} ({} PTS LEFT)",
+                banner.badass_rank, banner.next_token_target_threshold, banner.points_to_next_token
+            )
+        };
+        Some(crate::overlay::ChallengeBannerOverlayView {
+            title: banner.title,
+            tier_label: banner.tier_label,
+            progress_label: banner.progress_label,
+            reward_label: banner.bar_reward_label,
+            progress_frac,
+            next_token_frac,
+            next_token_label,
+            completed: banner.completed,
+        })
+    }
+
+    /// Builds `#1486` First-Hour 4-map Fast Travel station summary cards for the current
+    /// [`PlayWorld`] state (`Glacial_P` Windshear Waste, `SouthernShelf_P` Liar's Berg,
+    /// `Ice_P` Three Horns - Divide, `Sanctuary_P` Sanctuary; `UNVERIFIED`).
+    ///
+    /// Discovered stations are derived strictly from the live `fast_travel_menu.locations` list
+    /// (or `installed_travel_destinations` when the menu has not been opened yet) so undiscovered
+    /// stations stay honestly `Locked` with a `locked_hint`.
+    pub fn build_first_hour_fast_travel_cards(&self) -> FirstHourFastTravelCardsSnapshot {
+        let installed_stems: Vec<&str> = if self.fast_travel_menu.locations.is_empty() {
+            self.installed_travel_destinations
+                .iter()
+                .map(|d| d.map_package_name.as_str())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        build_first_hour_fast_travel_cards_for_menu(
+            &self.fast_travel_menu,
+            &self.map_label,
+            &installed_stems,
+        )
+    }
+}
+
+/// Side-by-side shield/grenade archetype compare summary for a live vendor selection (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VendorArchetypeCompareSummary {
+    pub featured_badge: Option<crate::vendor_movie::GearArchetypeBadge>,
+    pub selected_badge: Option<crate::vendor_movie::GearArchetypeBadge>,
+    pub equipped_badge: Option<crate::vendor_movie::GearArchetypeBadge>,
+    pub compare_readout: Option<String>,
+}
+
+/// Projects all 14 canonical Badass Rank bonus stat rows from [`crate::loadout::BadassRankProfile`]
+/// in `challenges_movie::DEFAULT_BADASS_BONUS_STAT_NAMES` order, clamped cleanly to
+/// `0..=MAX_BADASS_STAT_BONUS_TENTHS` (`UNVERIFIED` host projection).
+pub fn build_badass_stat_bonuses_from_profile(
+    profile: &crate::loadout::BadassRankProfile,
+) -> Vec<crate::inventory_movie::status_tabs::BadassStatBonusView> {
+    crate::challenges_movie::DEFAULT_BADASS_BONUS_STAT_NAMES
+        .iter()
+        .map(|name| {
+            let pct = BadassStat::ALL
+                .iter()
+                .find(|stat| stat.label().eq_ignore_ascii_case(name))
+                .map_or(0.0, |stat| profile.tokens_spent.get_pct(*stat));
+            let tenths = if pct.is_finite() && pct > 0.0 {
+                (f64::from(pct) * 10.0)
+                    .round()
+                    .clamp(0.0, f64::from(crate::challenges_movie::MAX_BADASS_STAT_BONUS_TENTHS))
+                    as i32
+            } else {
+                0
+            };
+            crate::inventory_movie::status_tabs::BadassStatBonusView {
+                stat_name: (*name).to_string(),
+                bonus_percent_tenths: tenths,
+            }
+        })
+        .collect()
+}
+
+/// Single `#1486` First-Hour Fast Travel station summary card (`UNVERIFIED` host display view).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstHourFastTravelCardView {
+    pub map_stem: String,
+    pub station_id: String,
+    pub display_name: String,
+    pub status: crate::fast_travel_movie::FastTravelDestinationStatus,
+    pub status_tag: &'static str,
+    pub row_badge_label: String,
+    pub difficulty_label: String,
+    pub biome_tag: &'static str,
+    pub min_level: u8,
+    pub max_level: u8,
+    pub is_current: bool,
+    pub is_discovered: bool,
+    pub is_send_only: bool,
+    pub is_self_travel_blocked: bool,
+    pub is_story_destination: bool,
+    pub travel_allowed: bool,
+    pub locked_hint: Option<String>,
+}
+
+/// Complete 4-map First-Hour Fast Travel network summary snapshot (`Glacial_P`, `SouthernShelf_P`,
+/// `Ice_P`, `Sanctuary_P`; `UNVERIFIED` host display view).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstHourFastTravelCardsSnapshot {
+    pub network_summary: crate::fast_travel_movie::FirstHourFastTravelNetworkSummary,
+    pub header_badge: String,
+    pub header_badge_html: String,
+    pub cards: Vec<FirstHourFastTravelCardView>,
+}
+
+fn canonical_first_hour_stem_for_text(text: &str) -> Option<&'static str> {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("glacial") || lower.contains("windshear") || lower.contains("claptrap") {
+        Some("Glacial_P")
+    } else if lower.contains("southernshelf") || lower.contains("southern shelf") || lower.contains("liar") {
+        Some("SouthernShelf_P")
+    } else if lower.contains("threehorns") || lower.contains("three horns") || lower == "ice_p" || lower.ends_with("/ice_p") || lower.ends_with("\\ice_p") || lower == "ice" {
+        Some("Ice_P")
+    } else if lower.contains("sanctuary") {
+        Some("Sanctuary_P")
+    } else {
+        None
+    }
+}
+
+/// Builds 4-map First-Hour Fast Travel summary cards (`Glacial_P`, `SouthernShelf_P`, `Ice_P`,
+/// `Sanctuary_P`) combining [`FastTravelMenuState`], `current_map`, and explicit discovered stems
+/// via `#1486` helpers (`summarize_first_hour_fast_travel`, `guard_station_travel`,
+/// `fast_travel_zone_badge_for_key`, `format_first_hour_station_row_badge`; `UNVERIFIED`).
+pub fn build_first_hour_fast_travel_cards_for_menu(
+    menu: &FastTravelMenuState,
+    current_map: &str,
+    discovered_stems: &[&str],
+) -> FirstHourFastTravelCardsSnapshot {
+    let current_canonical = canonical_first_hour_stem_for_text(current_map);
+    let mut metas = Vec::with_capacity(crate::fast_travel_movie::VERTICAL_SLICE_MAPS.len());
+    let mut cards = Vec::with_capacity(crate::fast_travel_movie::VERTICAL_SLICE_MAPS.len());
+
+    for (idx, (map_stem, station_id, display_name)) in
+        crate::fast_travel_movie::VERTICAL_SLICE_MAPS.iter().enumerate()
+    {
+        let matched = menu.locations.iter().find(|loc| {
+            canonical_first_hour_stem_for_text(&loc.outpost_name) == Some(*map_stem)
+                || canonical_first_hour_stem_for_text(&loc.id) == Some(*map_stem)
+                || canonical_first_hour_stem_for_text(&loc.display_name) == Some(*map_stem)
+        });
+
+        let is_current = current_canonical == Some(*map_stem)
+            || matched.is_some_and(|loc| loc.is_current);
+        let explicitly_discovered = discovered_stems
+            .iter()
+            .any(|s| canonical_first_hour_stem_for_text(s) == Some(*map_stem));
+        let is_discovered = matched.is_some() || explicitly_discovered || is_current;
+        let missions = matched.map(|l| l.missions.clone()).unwrap_or_default();
+        let is_story_destination = missions
+            .iter()
+            .any(|m| {
+                matches!(
+                    m.icon,
+                    FastTravelMissionIcon::New
+                        | FastTravelMissionIcon::InProgressPlot
+                        | FastTravelMissionIcon::TurnIn
+                )
+            })
+            || matched.is_some_and(|l| l.is_waypoint);
+
+        let entry = FastTravelLocationEntry {
+            id: (*station_id).to_string(),
+            display_name: (*display_name).to_string(),
+            outpost_name: (*map_stem).to_string(),
+            category: "Borderlands 2".to_string(),
+            is_current,
+            is_waypoint: is_story_destination,
+            missions,
+        };
+        let meta = crate::fast_travel_movie::FastTravelStationMeta::new(entry.clone())
+            .with_discovered(is_discovered)
+            .with_send_only(false)
+            .with_discovery_order(idx as u32);
+
+        let guard = crate::fast_travel_movie::guard_station_travel(&meta, current_canonical);
+        let zone_badge =
+            crate::fast_travel_movie::fast_travel_zone_badge_for_key(map_stem, &entry.missions);
+        let difficulty_label = if *map_stem == "Sanctuary_P" && zone_badge.min_level == 0 {
+            "Hub".to_string()
+        } else if zone_badge.min_level == zone_badge.max_level {
+            format!("Lv {}", zone_badge.min_level)
+        } else {
+            format!("Lv {}-{}", zone_badge.min_level, zone_badge.max_level)
+        };
+        let row_badge_label = crate::fast_travel_movie::format_first_hour_station_row_badge(
+            &entry,
+            guard.status,
+            is_story_destination,
+        );
+        let locked_hint = (!guard.allowed && guard.status == crate::fast_travel_movie::FastTravelDestinationStatus::Locked)
+            .then(|| crate::fast_travel_movie::format_locked_destination_hint(&meta));
+
+        cards.push(FirstHourFastTravelCardView {
+            map_stem: (*map_stem).to_string(),
+            station_id: (*station_id).to_string(),
+            display_name: (*display_name).to_string(),
+            status: guard.status,
+            status_tag: guard.status_tag,
+            row_badge_label,
+            difficulty_label,
+            biome_tag: zone_badge.biome_tag,
+            min_level: zone_badge.min_level,
+            max_level: zone_badge.max_level,
+            is_current,
+            is_discovered,
+            is_send_only: meta.send_only,
+            is_self_travel_blocked: is_current && !guard.allowed,
+            is_story_destination,
+            travel_allowed: guard.allowed,
+            locked_hint,
+        });
+        metas.push(meta);
+    }
+
+    let network_summary = crate::fast_travel_movie::summarize_first_hour_fast_travel(&metas);
+    let header_badge = network_summary.format_header_badge();
+    let header_badge_html = network_summary.format_header_badge_html();
+
+    FirstHourFastTravelCardsSnapshot {
+        network_summary,
+        header_badge,
+        header_badge_html,
+        cards,
     }
 }
 

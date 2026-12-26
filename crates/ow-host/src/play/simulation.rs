@@ -380,7 +380,18 @@ impl PlayWorld {
                 if self.vehicles.active_vehicle_idx == Some(veh_idx) {
                     self.vehicles.active_vehicle_idx = None;
                 }
-                let eject_pos = if det.safe_eject_pos.iter().all(|c| c.is_finite()) {
+                let collision_eject = if !self.world.brushes().is_empty()
+                    && let Some(veh) = self.vehicles.vehicles.get_mut(veh_idx)
+                {
+                    Some(veh.exit_driver_with_collision(Some(&self.world)).position)
+                } else {
+                    None
+                };
+                let eject_pos = if let Some(p) = collision_eject
+                    && p.iter().all(|c| c.is_finite())
+                {
+                    p
+                } else if det.safe_eject_pos.iter().all(|c| c.is_finite()) {
                     det.safe_eject_pos
                 } else {
                     [pos[0], pos[1], pos[2] + 64.0]
@@ -2426,19 +2437,35 @@ impl Simulation for PlayWorld {
                     - (if self.held.back { 1.0 } else { 0.0 });
                 let steer = (if self.held.right { 1.0 } else { 0.0 })
                     - (if self.held.left { 1.0 } else { 0.0 });
-                let turret_yaw_rad =
-                    (f64::from(self.mover.view.yaw) * std::f64::consts::TAU / 65536.0) as f32;
-                let turret_pitch_rad =
-                    (f64::from(self.mover.view.pitch) * std::f64::consts::TAU / 65536.0) as f32;
+                let desired_turret_yaw_rad =
+                    f64::from(self.mover.view.yaw) * std::f64::consts::TAU / 65536.0;
+                let desired_turret_pitch_rad =
+                    f64::from(self.mover.view.pitch) * std::f64::consts::TAU / 65536.0;
+                let (slewed_yaw_rad, slewed_pitch_rad) =
+                    if let Some(v) = self.vehicles.active_vehicle_mut() {
+                        let seat = v.active_seat().unwrap_or(VehicleSeatRole::Driver);
+                        v.slew_turret_aim_toward(
+                            seat,
+                            desired_turret_yaw_rad,
+                            desired_turret_pitch_rad,
+                            DEFAULT_STEP_SECONDS,
+                        )
+                    } else {
+                        (desired_turret_yaw_rad, desired_turret_pitch_rad)
+                    };
                 let veh_input = VehicleControlInput {
                     throttle,
                     steer,
                     handbrake: input.jump || self.held.jump,
                     boost: self.held.fast,
                     fire_turret: held,
-                    turret_yaw_rad,
-                    turret_pitch_rad,
+                    turret_yaw_rad: slewed_yaw_rad as f32,
+                    turret_pitch_rad: slewed_pitch_rad as f32,
                 };
+                let pre_step_veh_air = self
+                    .vehicles
+                    .active_vehicle()
+                    .map(|v| (v.grounded, v.velocity[2]));
                 // Query live collision ground Z & normal beneath the active vehicle (UNVERIFIED).
                 let (ground_z, ground_normal) = if let Some(v) = self.vehicles.active_vehicle()
                     && !self.world.brushes().is_empty()
@@ -2463,6 +2490,21 @@ impl Simulation for PlayWorld {
                     Some(&self.world),
                 );
                 self.step_wave21_vehicle_feel(veh_input, ground_normal, DEFAULT_STEP_SECONDS);
+                if let (Some((was_grounded, pre_vz)), Some(v)) =
+                    (pre_step_veh_air, self.vehicles.active_vehicle())
+                    && !was_grounded
+                    && v.grounded
+                    && pre_vz.is_finite()
+                    && pre_vz <= -120.0
+                {
+                    let already_shocked = self
+                        .active_vehicle_suspension_telemetry()
+                        .is_some_and(|t| t.landing_shock_01 > 1e-4);
+                    if !already_shocked {
+                        let _ = self.apply_active_vehicle_landing_shock(-pre_vz);
+                    }
+                    let _ = self.trigger_landing_camera_dip(pre_vz * 0.5);
+                }
                 if let Some(v) = self.vehicles.active_vehicle() {
                     self.mover.location = v.position;
                     self.mover.velocity = v.velocity;
@@ -2609,6 +2651,7 @@ impl Simulation for PlayWorld {
                 occupied_veh_idx_before_step,
                 &mut frame_projectile_visuals,
             );
+            let _ = self.vehicles.reclaim_expired_wrecks();
             let _ = self.step_and_collect_shield_boosters(DEFAULT_STEP_SECONDS);
             let _ = self.camera_impulses.tick(DEFAULT_STEP_SECONDS);
             let _ = self.tick_wave14_camera_trauma(DEFAULT_STEP_SECONDS);
@@ -3388,6 +3431,7 @@ impl Simulation for PlayWorld {
                     occupied_veh_idx_before_enc,
                     &mut frame_projectile_visuals,
                 );
+                let _ = self.vehicles.reclaim_expired_wrecks();
                 self.sync_world_encounters_snapshots_and_registry();
             }
 
@@ -3750,6 +3794,7 @@ impl Simulation for PlayWorld {
                             || ft_aim
                             || wd2_container_aim.is_some()
                             || ec_accum.interact_prompt.is_some()
+                            || self.sanctuary_living_world_interact_prompt().is_some()
                             || self.campaign_npc_interact_prompt().is_some()
                             || (!self.doors.is_empty()
                                 && self.doors.update_aim(&self.world, eye, rot).is_some());
@@ -3808,23 +3853,9 @@ impl Simulation for PlayWorld {
                     }
 
                     if actions.interact && !interact_consumed {
-                        // Priority #2b: Catch-A-Ride vehicle collision-safe exit / enter / station deploy (lane PHASE-BC-LIVE-WIRE / P5-18 / P5-19; UNVERIFIED).
+                        // Priority #2b: Catch-A-Ride vehicle collision-safe exit / enter / station deploy (lane PHASE-BC-LIVE-WIRE / P5-18 / P5-19 / #1494; UNVERIFIED).
                         if self.vehicles.is_driving() {
-                            if let Some(VehicleSeatTransition::Exited(dismount)) =
-                                self.vehicles.toggle_enter_exit_with_collision(
-                                    self.mover.location,
-                                    Some(&self.world),
-                                )
-                            {
-                                self.mover.location = dismount;
-                                self.mover.velocity = ZERO;
-                                let _ = self.mover.lift_out_of_solid(&self.world);
-                                self.prev_location = self.mover.location;
-                                self.prev_eye = self.mover.eye();
-                                if let Some(bridge) = self.action_bridge.as_ref() {
-                                    bridge.clear_crouch_toggle();
-                                }
-                                self.set_status_toast("Exited Vehicle");
+                            if self.exit_active_vehicle_with_collision().is_some() {
                                 let mut stats = self.stats.borrow_mut();
                                 stats.interact_uses = stats.interact_uses.saturating_add(1);
                                 interact_consumed = true;

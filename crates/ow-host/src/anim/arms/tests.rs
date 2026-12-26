@@ -622,3 +622,125 @@ fn rapid_fire_retrigger_on_native_additive_clip_avoids_zero_step_idle_pop() {
     assert_eq!(arms.action(), ArmsAction::Idle);
     assert!((after.model[1].translation[0] - 20.0).abs() < 1e-6);
 }
+
+#[test]
+fn wave32_blend_helpers_and_oneshot_envelope_guard_non_finite_inputs() {
+    let a = Local {
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        translation: [1.0, 2.0, 3.0],
+    };
+    let b = Local {
+        rotation: [0.0, 0.0, 0.0, 1.0],
+        translation: [f64::NAN, f64::INFINITY, 6.0],
+    };
+    let blended_nan_w = blend_local(a, b, f64::NAN);
+    assert!(blended_nan_w.translation.iter().all(|c| c.is_finite()));
+    assert!(blended_nan_w.rotation.iter().all(|c| c.is_finite()));
+
+    let blended_half = blend_local(a, b, 0.5);
+    assert!(blended_half.translation.iter().all(|c| c.is_finite()));
+    assert!((blended_half.translation[2] - 4.5).abs() < 1e-6);
+
+    assert_eq!(oneshot_envelope(f64::NAN, 1.0, 0.1, 0.1), 0.0);
+    assert_eq!(oneshot_envelope(0.5, f64::NAN, 0.1, 0.1), 0.0);
+    assert_eq!(oneshot_envelope(0.5, 1.0, f64::NAN, f64::INFINITY), 1.0);
+    assert_eq!(oneshot_envelope(0.05, 0.1, 0.2, 0.2), 1.0);
+}
+
+#[test]
+fn wave32_missing_clip_fallback_degrades_gracefully_across_all_seven_action_sites() {
+    use ow_assets::animation::BoundClip;
+    use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkinSection, SkinVertex};
+
+    let bones = vec![
+        Bone::new("Camera", None, BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0])),
+        Bone::new("R_Hand", Some(0), BoneTransform::new([0.0, 0.0, 0.0, 1.0], [20.0, 5.0, -5.0])),
+    ];
+    let mesh = SkeletalMesh::new(
+        bones,
+        vec![
+            SkinVertex::new([0.0, 0.0, 0.0], [0.0, 0.0], 0, vec![Influence::new(0, 1.0)]),
+            SkinVertex::new([1.0, 0.0, 0.0], [1.0, 0.0], 1, vec![Influence::new(0, 1.0)]),
+            SkinVertex::new([0.0, 1.0, 0.0], [0.0, 1.0], 2, vec![Influence::new(0, 1.0)]),
+        ],
+        vec![0, 1, 2],
+        vec![SkinSection::new(0, 0, 1)],
+        vec!["Mat".into()],
+    );
+    let skeleton = Skeleton::new(&mesh).unwrap();
+    let id = [0.0, 0.0, 0.0, 1.0];
+    let idle_clip = BoundClip::new(
+        "Idle",
+        30.0,
+        4,
+        vec![
+            Some(vec![BoneTransform::new(id, [0.0, 0.0, 0.0]); 4]),
+            Some(vec![BoneTransform::new(id, [20.0, 5.0, -5.0]); 4]),
+        ],
+    );
+    let mut native = NativeHandsClips::default();
+    native.by_family.insert(
+        WeaponFamily::Pistol,
+        NativeWeaponClips {
+            idle: Some(idle_clip.clone()),
+            fire: None,
+            reload: None,
+            equip: None,
+        },
+    );
+    native.unarmed_idle = Some(idle_clip);
+    let arms = Arms::from_native_clips(
+        mesh,
+        skeleton,
+        TreeDef::empty("SynthTree"),
+        ClipLibrary::new(),
+        vec![[0.0, 0.0, 1.0]; 3],
+        0,
+        native,
+    )
+    .unwrap();
+    let mut layer = ArmsLayer::new(arms);
+
+    // Non-finite feel_offset must sanitize cleanly.
+    layer.set_feel_offset(([f32::NAN, f32::INFINITY, 1.0], [f32::NAN, 0.0, f32::NEG_INFINITY]));
+    let (pos, rot) = layer.combined_camera_offset();
+    assert!(pos.iter().all(|c| c.is_finite()) && rot.iter().all(|c| c.is_finite()));
+
+    // All 6 armed missing-clip actions + unarmed Equip must still return Err(MissingClip) on strict
+    // trigger_action, while trigger_action_or_fallback degrades cleanly with an explicit diagnostic.
+    for action in [
+        ArmsAction::Fire,
+        ArmsAction::Reload,
+        ArmsAction::Equip,
+        ArmsAction::Melee,
+        ArmsAction::PhaselockCast,
+        ArmsAction::PhaselockMiss,
+    ] {
+        assert!(
+            matches!(layer.trigger_action(action), Err(ArmsActionError::MissingClip { .. })),
+            "strict trigger_action must preserve MissingClip error for {action:?}"
+        );
+        let outcome = layer.trigger_action_or_fallback(action);
+        assert!(outcome.degraded_to_fallback, "expected fallback for {action:?}");
+        assert!(outcome.diagnostic.is_some(), "expected explicit diagnostic for {action:?}");
+        assert_eq!(outcome.active.action, action);
+        // Advancing pose stays finite and eventually returns cleanly to Idle.
+        let pose = layer.arms_mut().advance_dt(0.05).expect("advance during fallback");
+        assert!(pose.model.iter().all(Affine::is_finite));
+        for _ in 0..30 {
+            let _ = layer.arms_mut().advance_dt(0.05).expect("advance to settle");
+        }
+        assert_eq!(layer.action(), ArmsAction::Idle);
+    }
+
+    // 7th site: unarmed Equip with no unarmed_intro clip.
+    layer.set_unarmed(true);
+    assert!(matches!(
+        layer.trigger_action(ArmsAction::Equip),
+        Err(ArmsActionError::MissingClip { .. })
+    ));
+    let unarmed_outcome = layer.trigger_action_or_fallback(ArmsAction::Equip);
+    assert!(unarmed_outcome.degraded_to_fallback);
+    assert!(unarmed_outcome.diagnostic.is_some());
+    assert_eq!(unarmed_outcome.active.action, ArmsAction::Equip);
+}

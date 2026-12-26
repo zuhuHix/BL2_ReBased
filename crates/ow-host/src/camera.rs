@@ -341,6 +341,19 @@ impl CameraImpulseSample {
             .clamp(-roll_limit, roll_limit);
         Rotator::new(pitch, yaw, roll)
     }
+
+    /// Applies finite, bounded eye-height Z and angular offsets onto `(eye, rotation)` without
+    /// mutating or blocking manual player aim (**UNVERIFIED** host helper).
+    pub fn apply_to_eye_and_rotator(&self, eye: Vec3, rotation: Rotator) -> (Vec3, Rotator) {
+        let dz = sanitize_finite(self.eye_height_offset_uu, 0.0)
+            .clamp(-LANDING_DIP_MAX_UU, LANDING_DIP_MAX_UU);
+        let safe_eye = [
+            sanitize_finite(eye[0], 0.0),
+            sanitize_finite(eye[1], 0.0),
+            sanitize_finite(eye[2], 0.0) + dz,
+        ];
+        (safe_eye, self.apply_to_rotator(rotation))
+    }
 }
 
 /// Stateful additive combat-camera feel controller providing Maya's Phaselock cast FOV kick
@@ -652,6 +665,27 @@ impl BossCameraPose {
             fov_deg,
         }
         .sanitized()
+    }
+
+    /// Constructs a sanitized [`BossCameraPose`] from a world eye position, UE3 [`Rotator`], and
+    /// FOV in degrees (**UNVERIFIED** host helper).
+    pub fn from_eye_rotator_fov(eye: Vec3, rotation: Rotator, fov_deg: f32) -> Self {
+        let norm = frame::normalize(rotation);
+        Self {
+            position: eye,
+            pitch: norm.pitch as f32,
+            yaw: norm.yaw as f32,
+            roll: norm.roll as f32,
+            fov_deg,
+        }
+        .sanitized()
+    }
+
+    /// Extracts sanitized `(eye, rotation, fov_deg)` suitable for live [`crate::play::PlayDrawer`]
+    /// camera evaluation (**UNVERIFIED** host helper).
+    pub fn to_eye_rotator_fov(&self) -> (Vec3, Rotator, f32) {
+        let s = self.sanitized();
+        (s.position, s.rotation(), s.fov_deg)
     }
 
     /// Returns a guaranteed-finite, pitch-clamped copy of this pose so downstream view and

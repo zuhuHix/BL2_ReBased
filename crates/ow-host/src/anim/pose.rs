@@ -246,6 +246,9 @@ pub fn keys_at(f: f64, n: usize, wrap: Wrap) -> Option<(usize, usize, f64)> {
 /// `floor(g)` as a key index, for `0 <= g <= n`. `rem_euclid` can round up to exactly `n` for a tiny negative
 /// input; that is key 0 one period on, and `n - 1` with the caller's weight `g - k0` of 1.0 gives that same pose.
 fn frame_floor(g: f64, n: usize) -> Option<usize> {
+    if n == 0 {
+        return None;
+    }
     let floor = g.floor();
     // Checked range: 0 <= floor <= n, so the float-to-int `as` (which saturates) is exact here (N5).
     if !(0.0..=n as f64).contains(&floor) {

@@ -833,55 +833,47 @@ impl Drawer for PlayDrawer {
         }
         self.last_bridged_matinee_ak_events = bridged_matinee_ak_events.clone();
         self.title_card_fov_deg = None;
+        let wave32_cam_dt = snapshot
+            .sim_time
+            .saturating_sub(self.vfx_sim_time)
+            .as_secs_f32();
         if let Some(mut view) = snapshot.view {
-            if !view.fly {
-                if let Some(director_cam) = self.matinee_director_camera.as_ref()
-                    && let Some((matinee_view, matinee_fov)) =
-                        view_from_director_camera(view, director_cam)
-                {
-                    self.title_card_fov_deg = matinee_fov;
-                    view = matinee_view;
-                } else if let Some(elapsed) = wake {
-                    let (intro_delta_6dof, clip_duration) =
-                        self.arms.as_ref().map_or((None, None), |arms| {
-                            (
-                                arms.active_intro_camera_delta_6dof(),
-                                arms.unarmed_intro_duration_secs(),
-                            )
-                        });
-                    let (pos_off, rot_off) = resolve_wake_camera_offset(
-                        elapsed,
-                        clip_duration,
-                        intro_delta_6dof,
-                        view.rotation.yaw,
-                        snapshot.down_camera.eye_height_uu as f32,
-                    );
-                    view.eye[0] += pos_off[0];
-                    view.eye[1] += pos_off[1];
-                    view.eye[2] += pos_off[2];
-                    view.rotation.pitch = view.rotation.pitch.wrapping_add(rot_off.pitch);
-                    view.rotation.yaw = view.rotation.yaw.wrapping_add(rot_off.yaw);
-                    view.rotation.roll = view.rotation.roll.wrapping_add(rot_off.roll);
-                } else if let Some(card) = snapshot.boss_intro_card.as_ref()
-                    && let Some(actor) = snapshot
-                        .story_actors
-                        .iter()
-                        .find(|a| {
-                            a.visible
-                                && a.anim_role == StoryAnimRole::TitleCard
-                                && a.archetype.is_boss()
-                        })
-                        .or_else(|| {
-                            snapshot
-                                .story_actors
-                                .iter()
-                                .find(|a| a.visible && a.anim_role == StoryAnimRole::TitleCard)
-                        })
-                {
-                    let fov = title_card_fov_deg(card.progress);
-                    self.title_card_fov_deg = Some(fov);
-                    view = title_view(view, actor, fov);
-                }
+            if view.fly {
+                self.cancel_wave32_boss_card_blend();
+            } else if let Some(director_cam) = self.matinee_director_camera.as_ref()
+                && let Some((matinee_view, matinee_fov)) =
+                    view_from_director_camera(view, director_cam)
+            {
+                self.cancel_wave32_boss_card_blend();
+                self.title_card_fov_deg = matinee_fov;
+                view = matinee_view;
+            } else if let Some(elapsed) = wake {
+                self.cancel_wave32_boss_card_blend();
+                let (intro_delta_6dof, clip_duration) =
+                    self.arms.as_ref().map_or((None, None), |arms| {
+                        (
+                            arms.active_intro_camera_delta_6dof(),
+                            arms.unarmed_intro_duration_secs(),
+                        )
+                    });
+                let (pos_off, rot_off) = resolve_wake_camera_offset(
+                    elapsed,
+                    clip_duration,
+                    intro_delta_6dof,
+                    view.rotation.yaw,
+                    snapshot.down_camera.eye_height_uu as f32,
+                );
+                view.eye[0] += pos_off[0];
+                view.eye[1] += pos_off[1];
+                view.eye[2] += pos_off[2];
+                view.rotation.pitch = view.rotation.pitch.wrapping_add(rot_off.pitch);
+                view.rotation.yaw = view.rotation.yaw.wrapping_add(rot_off.yaw);
+                view.rotation.roll = view.rotation.roll.wrapping_add(rot_off.roll);
+            } else {
+                let (eval_view, boss_fov) =
+                    self.evaluate_wave32_live_camera(view, snapshot, wave32_cam_dt);
+                self.title_card_fov_deg = boss_fov;
+                view = eval_view;
             }
             self.view = Some(view);
         }
@@ -2582,10 +2574,16 @@ impl Drawer for PlayDrawer {
             .filter(|f| f.is_finite())
             .map(|f| f.clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG))
             .unwrap_or_else(|| {
-                interp_effective_fov
+                let base = interp_effective_fov
                     .or(self.effective_fov_deg)
                     .filter(|f| f.is_finite())
-                    .map_or(self.fov_deg, |f| f64::from(f).clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG))
+                    .map_or(self.fov_deg, |f| f64::from(f).clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG));
+                let feel_delta = f64::from(self.active_camera_feel_fov_offset_deg());
+                if feel_delta.is_finite() && feel_delta.abs() > 1e-4 {
+                    (base + feel_delta).clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG)
+                } else {
+                    base
+                }
             });
         let vp = view_projection_fov_render(&view, size.0, size.1, NEAR, active_fov_deg)
             .ok_or("the view's matrices are not finite")?;

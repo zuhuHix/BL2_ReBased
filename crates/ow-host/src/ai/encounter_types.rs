@@ -98,6 +98,11 @@ pub const NOMAD_SHIELD_CONE_COS: f64 = 0.642_787_6;
 pub const NOMAD_SHIELD_EXPOSE_WINDOW_SEC: f32 = 1.80;
 /// Cumulative damage fraction of `max_hp` triggering a Nomad door-shield stagger-expose window (`UNVERIFIED`).
 pub const NOMAD_SHIELD_STAGGER_ACCUM_THRESHOLD_FRAC: f32 = 0.18;
+/// Host stand-in expose window (seconds) opened when Bad Maw's boss riot shield breaks under sustained
+/// stagger or heavy explosive impact (`UNVERIFIED`).
+pub const BAD_MAW_SHIELD_EXPOSE_WINDOW_SEC: f32 = 1.60;
+/// Cumulative damage fraction of `max_hp` triggering a Bad Maw riot-shield stagger-expose window (`UNVERIFIED`).
+pub const BAD_MAW_SHIELD_STAGGER_ACCUM_THRESHOLD_FRAC: f32 = 0.25;
 /// Symbolic SFX cue tag emitted when a Nomad door-shield deflects a frontal body hit (`UNVERIFIED`).
 pub const NOMAD_SHIELD_RICOCHET_SFX: &str = "nomad_door_shield_ricochet";
 
@@ -584,6 +589,52 @@ pub fn flynt_ship_multi_wave_spec(anchor: [f64; 3], enemy_level: u32) -> MultiWa
     }
 }
 
+/// Builds a synthetic host stand-in encounter spec for the Three Horns Divide (`Ice_P`) Bloodshot Ramparts
+/// Gatekeeper **Bad Maw** flanked by his **Merry Midgets** escort (`UNVERIFIED` clean-room stand-in).
+pub fn bad_maw_gatekeeper_encounter_spec(anchor: [f64; 3], enemy_level: u32) -> MultiWaveEncounterSpec {
+    let safe_anchor = if anchor.iter().all(|c| c.is_finite()) {
+        anchor
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+    let lvl = enemy_level.max(1);
+    let mk = |id: &str, dx: f64, dy: f64, archetype: WorldEnemyKind, name: &str, boss_id: Option<&str>| {
+        ScriptedEnemySpawn {
+            scripted_id: id.to_string(),
+            level_name: "Ice_P".to_string(),
+            location: [safe_anchor[0] + dx, safe_anchor[1] + dy, safe_anchor[2]],
+            yaw_deg: 180.0,
+            archetype,
+            level: lvl,
+            max_hp_override: None,
+            max_shield_override: None,
+            display_name_override: Some(name.to_string()),
+            boss_id: boss_id.map(str::to_string),
+            encounter_tag: Some("bad_maw_gatekeeper".to_string()),
+            blueprint: None,
+        }
+    };
+    MultiWaveEncounterSpec {
+        encounter_tag: "bad_maw_gatekeeper".to_string(),
+        initial_wave: vec![
+            mk("bad_maw", 0.0, 0.0, WorldEnemyKind::MarauderRanged, "Bad Maw", Some("bad_maw")),
+            mk("merry_midget_0", 120.0, -140.0, WorldEnemyKind::PsychoMelee, "Merry Midget", None),
+            mk("merry_midget_1", 120.0, 140.0, WorldEnemyKind::PsychoMelee, "Merry Midget", None),
+            mk("merry_midget_2", -90.0, 180.0, WorldEnemyKind::PsychoMelee, "Merry Midget", None),
+        ],
+        reinforcement_waves: vec![WaveReinforcementStage {
+            wave_index: 2,
+            trigger_alive_threshold: 2,
+            min_delay_after_prev_sec: 0.50,
+            spawns: vec![
+                mk("merry_midget_3", 260.0, -190.0, WorldEnemyKind::PsychoMelee, "Merry Midget", None),
+                mk("merry_midget_4", 260.0, 190.0, WorldEnemyKind::PsychoMelee, "Merry Midget", None),
+            ],
+        }],
+        leash_range_uu: Some(2_800.0),
+    }
+}
+
 /// Infers [`FirstHourEnemySubtype`] from `archetype`, `scripted_id`, `spawn_id`, and `display_name` (`UNVERIFIED`).
 pub fn infer_first_hour_subtype(
     archetype: WorldEnemyKind,
@@ -618,7 +669,7 @@ pub fn infer_first_hour_subtype(
     if archetype == WorldEnemyKind::BossKnuckleDragger {
         return FirstHourEnemySubtype::KnuckleDragger;
     }
-    if has_token("bad_maw") || has_token("badmaw") {
+    if has_token("bad_maw") || has_token("badmaw") || has_token("bad maw") {
         return FirstHourEnemySubtype::BadMaw;
     }
     if has_token("suicide_psycho") || has_token("suicidepsycho") || has_token("suicide") {
@@ -626,9 +677,12 @@ pub fn infer_first_hour_subtype(
     }
     if has_token("nomad_shield")
         || has_token("nomadshield")
+        || has_token("nomad shield")
         || has_token("shield_bearer")
         || has_token("shieldbearer")
+        || has_token("shield bearer")
         || has_token("door_shield")
+        || has_token("door shield")
     {
         return FirstHourEnemySubtype::NomadShieldBearer;
     }
@@ -1228,7 +1282,7 @@ impl WorldEnemyInstance {
         if let Some(m) = self.badass_modifier {
             dmg *= m.sanitized().damage_mult;
         }
-        dmg
+        if dmg.is_finite() && dmg >= 0.0 { dmg } else { 0.0 }
     }
 
     /// Effective `(engagement_forget_sec, provoked_forget_sec)`, preferring cooked den definition timers.
@@ -1251,7 +1305,8 @@ impl WorldEnemyInstance {
     /// instance's collision cylinder (raised above shoulder height, never out of the feet; HOST STAND-IN, UNVERIFIED).
     pub fn hand_throw_origin(&self) -> [f64; 3] {
         let (radius, half_h) = self.collision_cylinder_uu();
-        let yaw_rad = f64::from(self.yaw_deg) * (std::f64::consts::PI / 180.0);
+        let safe_yaw = if self.yaw_deg.is_finite() { self.yaw_deg } else { 0.0 };
+        let yaw_rad = f64::from(safe_yaw) * (std::f64::consts::PI / 180.0);
         let fwd_x = cos_f64(yaw_rad);
         let fwd_y = sin_f64(yaw_rad);
         // Right-hand lateral offset perpendicular to forward yaw direction.
@@ -1481,10 +1536,14 @@ impl WorldEnemyInstance {
             speed *= f64::from(profile.injured_speed_scale);
         }
         if self.is_cryo_slowed() {
-            let slow = f64::from(self.cryo_slow_factor).clamp(0.0, 0.75);
+            let slow = if self.cryo_slow_factor.is_finite() {
+                f64::from(self.cryo_slow_factor).clamp(0.0, 0.75)
+            } else {
+                0.0
+            };
             speed *= 1.0 - slow;
         }
-        speed.max(1.0)
+        if speed.is_finite() { speed.max(1.0) } else { 1.0 }
     }
 
     /// World-space eye position used for LOS traces and projectile launch origins (HOST STAND-IN, UNVERIFIED).

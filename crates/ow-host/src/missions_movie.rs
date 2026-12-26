@@ -1075,6 +1075,53 @@ impl MissionDifficultyTier {
             Self::Impossible => 0xFF3838,
         }
     }
+
+    /// Formats a Flash `$WillowBody` level + difficulty badge (`UNVERIFIED` host markup).
+    pub fn badge_html(self, mission_level: u32) -> String {
+        let lvl = mission_level.max(1);
+        format!(
+            "<font face=\"$WillowBody\" size=\"12\" color=\"{}\">[LV {lvl} - {}]</font>",
+            self.color_hex(),
+            self.label().to_ascii_uppercase()
+        )
+    }
+}
+
+/// Formats a mission level + difficulty color badge relative to `player_level`, appending a bright
+/// green `[TURN-IN]` indicator when `status == MissionStatus::TurnIn` (`UNVERIFIED`).
+pub fn format_mission_level_difficulty_badge_html(
+    mission_level: u32,
+    player_level: u32,
+    status: MissionStatus,
+    thresholds: &MissionDifficultyThresholds,
+) -> String {
+    let tier = MissionDifficultyTier::for_levels(mission_level, player_level, thresholds);
+    let base = tier.badge_html(mission_level);
+    if status == MissionStatus::TurnIn {
+        format!("{base} <font face=\"$WillowBody\" size=\"12\" color=\"#66FF00\">[TURN-IN]</font>")
+    } else {
+        base
+    }
+}
+
+/// Separates visible missions into `(main_plot_quests, optional_side_quests)` while preserving
+/// input ordering and excluding `NotStarted` entries (`UNVERIFIED` host helper).
+pub fn partition_main_and_optional_quests(
+    missions: &[MissionRecord],
+) -> (Vec<&MissionRecord>, Vec<&MissionRecord>) {
+    let mut main = Vec::new();
+    let mut optional = Vec::new();
+    for m in missions {
+        if m.status == MissionStatus::NotStarted {
+            continue;
+        }
+        if m.plot {
+            main.push(m);
+        } else {
+            optional.push(m);
+        }
+    }
+    (main, optional)
 }
 
 /// Formats a single [`MissionObjectiveRecord`] as plain text with completion marker and optional
@@ -2862,8 +2909,9 @@ fn parse_hint_format(html: &str) -> (String, u32) {
         .find("COLOR=\"#")
         .and_then(|pos| {
             let start = pos + "COLOR=\"".len();
-            let slice = html.get(start..start + 7)?;
-            if slice.starts_with('#') && slice[1..].bytes().all(|b| b.is_ascii_hexdigit()) {
+            let slice = html.get(start..start.saturating_add(7))?;
+            let hex = slice.strip_prefix('#')?;
+            if hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                 Some(slice.to_string())
             } else {
                 None
@@ -2876,7 +2924,10 @@ fn parse_hint_format(html: &str) -> (String, u32) {
             let start = pos + "SIZE=\"".len();
             let rest = html.get(start..)?;
             let end = rest.find('"')?;
-            rest[..end].parse::<u32>().ok().filter(|&n| (6..=48).contains(&n))
+            rest.get(..end)?
+                .parse::<u32>()
+                .ok()
+                .filter(|&n| (6..=48).contains(&n))
         })
         .unwrap_or(DEFAULT_HINT_SIZE);
     (color, size)
@@ -3942,8 +3993,8 @@ impl Bl2MissionsDriver {
         };
         self.invoke_raw(player, "SetRewardsXP", &[AsValue::String(xp_str)])?;
 
-        let player_level = view.player_level.max(1) as i32;
-        let mission_level = mission.level as i32;
+        let player_level = i32::try_from(view.player_level.max(1)).unwrap_or(i32::MAX);
+        let mission_level = i32::try_from(mission.level.max(1)).unwrap_or(i32::MAX);
         let lvl_str = self
             .bundle
             .strings
