@@ -2676,6 +2676,16 @@ pub fn format_vendor_feedback_trigger(
     }
 }
 
+/// Formats the status toast shown after a live one-button **Sell All Trash** transaction
+/// (`UNVERIFIED` host-tuned toast copy).
+pub fn format_sell_trash_toast(sold_count: usize, total_cash_gained: u32) -> String {
+    match sold_count {
+        0 => "No Trash Items to Sell".to_string(),
+        1 => format!("Sold 1 Trash Item for ${total_cash_gained}"),
+        n => format!("Sold {n} Trash Items for ${total_cash_gained}"),
+    }
+}
+
 /// Formats one scrollable vendor row's HTML label with rarity tint, selection highlight, and
 /// affordability / sold-out styling (`UNVERIFIED` host layout).
 pub fn format_vendor_row_html(row: &VendorRowView, selected: bool) -> String {
@@ -7376,6 +7386,34 @@ mod tests {
         assert_eq!(
             format_vendor_feedback_trigger("NO TRASH TO SELL", true, VendorMovieTab::Buy),
             ("bad", "NO TRASH")
+        );
+        assert_eq!(
+            format_sell_trash_toast(0, 0),
+            "No Trash Items to Sell"
+        );
+        assert_eq!(
+            format_sell_trash_toast(1, 75),
+            "Sold 1 Trash Item for $75"
+        );
+        assert_eq!(
+            format_sell_trash_toast(3, 240),
+            "Sold 3 Trash Items for $240"
+        );
+        assert_eq!(
+            format_vendor_feedback_trigger(
+                &format_sell_trash_toast(0, 0),
+                true,
+                VendorMovieTab::Buy
+            ),
+            ("bad", "NO TRASH")
+        );
+        assert_eq!(
+            format_vendor_feedback_trigger(
+                &format_sell_trash_toast(3, 240),
+                false,
+                VendorMovieTab::Buy
+            ),
+            ("sold", "SOLD")
         );
         assert_eq!(
             format_vendor_feedback_trigger("NOTHING TO COMPARE", true, VendorMovieTab::Buy),
