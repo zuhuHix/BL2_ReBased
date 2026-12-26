@@ -1770,6 +1770,20 @@ pub struct Sun {
     pub light_guid: Option<[i32; 4]>,
 }
 
+impl Default for Sun {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            level: String::new(),
+            rotation: Rotator::default(),
+            color: [1.0, 1.0, 1.0],
+            brightness: 1.0,
+            tags_at: 0,
+            light_guid: None,
+        }
+    }
+}
+
 impl Sun {
     /// The unit direction toward the light: the actor's backward axis.
     pub fn toward(&self) -> Vec3 {
@@ -2026,6 +2040,19 @@ pub struct SkyLight {
     pub brightness: f32,
     pub lower_color: [f32; 3],
     pub lower_brightness: f32,
+}
+
+impl Default for SkyLight {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            level: String::new(),
+            color: [1.0, 1.0, 1.0],
+            brightness: 1.0,
+            lower_color: [0.2, 0.2, 0.2],
+            lower_brightness: 0.2,
+        }
+    }
 }
 
 /// Lightmap and shadow-map exports, counted over the scene's levels.
@@ -3013,8 +3040,10 @@ fn apply_celestial_fog_modulation(
                 .iter()
                 .position(|hf| !hf.kismet_activated)
         });
-        if let Some(idx) = target_idx {
-            apply_one(&mut lights.height_fogs[idx]);
+        if let Some(idx) = target_idx
+            && let Some(hf) = lights.height_fogs.get_mut(idx)
+        {
+            apply_one(hf);
         }
         lights.height_fog = lights.height_fogs.first().cloned();
     } else if let Some(hf) = lights.height_fog.as_mut()
@@ -4408,7 +4437,10 @@ fn read_light_collection(
                 let base = tail_start + slot * LIGHT_COLLECTION_TAIL_ENTRY;
                 let mut f = [0f32; 16];
                 for (k, val) in f.iter_mut().enumerate() {
-                    let b = &pkg.data[base + k * 4..base + k * 4 + 4];
+                    let Some(b) = pkg.data.get(base + k * 4..base + k * 4 + 4) else {
+                        f[0] = f32::NAN;
+                        break;
+                    };
                     *val = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
                 }
                 if f.iter().all(|v| v.is_finite()) {
@@ -5957,6 +5989,177 @@ fn resolve_lut_object(
         }
     }
     (path, None)
+}
+
+/// Pure-CPU multi-map diagnostic summary of extracted [`SceneLights`] invariants
+/// (**UNVERIFIED** host-side parity audit helper).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LightingAuditSummary {
+    pub has_sun: bool,
+    pub sun_unit_dir_ok: bool,
+    pub sun_finite_nonneg_ok: bool,
+    pub has_sky: bool,
+    pub sky_finite_nonneg_ok: bool,
+    pub dynamic_light_count: usize,
+    pub valid_dynamic_light_count: usize,
+    pub invalid_dynamic_light_count: usize,
+    pub point_light_count: usize,
+    pub spot_light_count: usize,
+    pub static_baked_count: usize,
+    pub height_fog_count: usize,
+    pub active_height_fog_count: usize,
+    pub exponential_fog_count: usize,
+    pub kismet_fog_count: usize,
+    pub fogs_finite_and_bounded: bool,
+    pub has_world_info_pp: bool,
+    pub unbound_pp_count: usize,
+    pub bounded_pp_count: usize,
+    pub effective_tonemapper_scale: f32,
+    pub effective_bloom_scale: f32,
+    pub pp_finite_and_bounded: bool,
+    pub has_light_shafts: bool,
+    pub light_shafts_active: bool,
+    pub error_count: usize,
+    pub all_invariants_ok: bool,
+}
+
+impl SceneLights {
+    /// Computes a compact pure-CPU invariant audit summary for `self` (**UNVERIFIED** host-side
+    /// parity audit helper).
+    pub fn audit_summary(&self) -> LightingAuditSummary {
+        let (has_sun, sun_unit_dir_ok, sun_finite_nonneg_ok) = match self.sun.as_ref() {
+            Some(sun) => {
+                let d = sun.toward();
+                let len_sq =
+                    f64::from(d[0]) * f64::from(d[0]) + f64::from(d[1]) * f64::from(d[1]) + f64::from(d[2]) * f64::from(d[2]);
+                let len = sqrt_f64(len_sq);
+                let unit_ok = d.iter().all(|c| c.is_finite()) && len.is_finite() && (len - 1.0).abs() <= 1e-3;
+                let vals_ok = sun.color.iter().all(|c| c.is_finite() && *c >= 0.0)
+                    && sun.brightness.is_finite()
+                    && sun.brightness >= 0.0;
+                (true, unit_ok, vals_ok)
+            }
+            None => (false, true, true),
+        };
+
+        let (has_sky, sky_finite_nonneg_ok) = match self.sky.as_ref() {
+            Some(sky) => {
+                let ok = sky.color.iter().all(|c| c.is_finite() && *c >= 0.0)
+                    && sky.lower_color.iter().all(|c| c.is_finite() && *c >= 0.0)
+                    && sky.brightness.is_finite()
+                    && sky.brightness >= 0.0
+                    && sky.lower_brightness.is_finite()
+                    && sky.lower_brightness >= 0.0;
+                (true, ok)
+            }
+            None => (false, true),
+        };
+
+        let mut valid_dynamic_light_count = 0usize;
+        let mut invalid_dynamic_light_count = 0usize;
+        let mut point_light_count = 0usize;
+        let mut spot_light_count = 0usize;
+        let mut static_baked_count = 0usize;
+        for l in &self.dynamic_lights {
+            if l.is_valid() {
+                valid_dynamic_light_count += 1;
+            } else {
+                invalid_dynamic_light_count += 1;
+            }
+            match l.kind {
+                DynamicLightKind::Point => point_light_count += 1,
+                DynamicLightKind::Spot => spot_light_count += 1,
+            }
+            if l.is_static_baked {
+                static_baked_count += 1;
+            }
+        }
+
+        let mut active_height_fog_count = 0usize;
+        let mut exponential_fog_count = 0usize;
+        let mut kismet_fog_count = 0usize;
+        let mut fogs_finite_and_bounded = true;
+        for hf in &self.height_fogs {
+            if !hf.kismet_activated {
+                active_height_fog_count += 1;
+            } else {
+                kismet_fog_count += 1;
+            }
+            if hf.is_exponential {
+                exponential_fog_count += 1;
+            }
+            let ok = hf.height.is_finite()
+                && hf.color.iter().all(|c| c.is_finite() && *c >= 0.0)
+                && hf.brightness.is_finite()
+                && hf.brightness >= 0.0
+                && hf.density.is_finite()
+                && hf.density > 0.0
+                && hf.start_distance.is_finite()
+                && hf.start_distance >= 0.0
+                && hf.extinction_distance.is_finite()
+                && hf.extinction_distance >= hf.start_distance
+                && hf.height_falloff.is_none_or(|f| f.is_finite() && f >= 0.0)
+                && hf.max_opacity.is_none_or(|o| o.is_finite() && (0.0..=1.0).contains(&o));
+            fogs_finite_and_bounded &= ok;
+        }
+
+        let pp = self.post_process_for_camera([0.0, 0.0, 0.0]);
+        let effective_tonemapper_scale = if pp.tonemapper_scale > 1e-4 {
+            pp.tonemapper_scale
+        } else {
+            crate::postprocess::BL2_TONEMAPPER_DEFAULT_SCALE
+        };
+        let effective_bloom_scale = pp.bloom_scale;
+        let pp_finite_and_bounded = effective_tonemapper_scale.is_finite()
+            && (0.0..=4.0).contains(&effective_tonemapper_scale)
+            && effective_bloom_scale.is_finite()
+            && (0.0..=4.0).contains(&effective_bloom_scale)
+            && pp.shadows.iter().all(|c| c.is_finite())
+            && pp.mid_tones.iter().all(|c| c.is_finite())
+            && pp.high_lights.iter().all(|c| c.is_finite())
+            && pp.colorize.iter().all(|c| c.is_finite());
+
+        let has_light_shafts = self.light_shafts.is_some();
+        let light_shafts_active = self
+            .light_shafts
+            .as_ref()
+            .is_some_and(LightShaftSettings::is_active);
+        let error_count = self.errors.len();
+        let all_invariants_ok = sun_unit_dir_ok
+            && sun_finite_nonneg_ok
+            && sky_finite_nonneg_ok
+            && fogs_finite_and_bounded
+            && pp_finite_and_bounded;
+
+        LightingAuditSummary {
+            has_sun,
+            sun_unit_dir_ok,
+            sun_finite_nonneg_ok,
+            has_sky,
+            sky_finite_nonneg_ok,
+            dynamic_light_count: self.dynamic_lights.len(),
+            valid_dynamic_light_count,
+            invalid_dynamic_light_count,
+            point_light_count,
+            spot_light_count,
+            static_baked_count,
+            height_fog_count: self.height_fogs.len(),
+            active_height_fog_count,
+            exponential_fog_count,
+            kismet_fog_count,
+            fogs_finite_and_bounded,
+            has_world_info_pp: self.world_info_post_process.is_some(),
+            unbound_pp_count: self.post_process_volumes.len(),
+            bounded_pp_count: self.bounded_post_process_volumes.len(),
+            effective_tonemapper_scale,
+            effective_bloom_scale,
+            pp_finite_and_bounded,
+            has_light_shafts,
+            light_shafts_active,
+            error_count,
+            all_invariants_ok,
+        }
+    }
 }
 
 #[cfg(test)]
