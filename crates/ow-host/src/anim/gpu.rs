@@ -830,7 +830,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let shadow_strength = clamp(globals.shadow_params.x, 0.0, 1.0);
         if (shadow_strength > 0.0 && globals.shadow_params.w > 0.5) {
             let rt_shadow = sample_directional_shadow(in.world_pos, unit, sun_u);
-            sun_shadow_vis = mix(1.0, rt_shadow * rt_shadow, shadow_strength);
+            // Linear shadow penumbra matching UE3 `LightAttenuationTexture` & Wave 8B terrain/CSM fix (UNVERIFIED).
+            sun_shadow_vis = mix(1.0, rt_shadow, shadow_strength);
         }
         sun = sun_rgb * (max(dot(shaded_n, sun_u), 0.0) * sun_shadow_vis);
     }

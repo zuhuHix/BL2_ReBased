@@ -4923,6 +4923,105 @@ impl WeaponVisualSlot {
         ];
         pos.iter().all(|c| c.is_finite()).then_some(pos)
     }
+
+    /// Finds the active weapon's cooked shell ejection port socket (`"Shell"`, `"Eject"`,
+    /// `"ShellEject"`, `"EjectionPort"`, case-insensitive exact or suffix/substring match on
+    /// `"shell"`, `"eject"`, `"casing"`, excluding `"muzzle"`).
+    pub fn find_eject_socket(&self) -> Option<&ow_assets::gestalt_mesh::ResolvedGestaltSocket> {
+        const EXACT_KEYS: [&str; 4] = ["Shell", "Eject", "ShellEject", "EjectionPort"];
+        for key in EXACT_KEYS {
+            if let Some(s) = self.assembled.socket(key) {
+                return Some(s);
+            }
+        }
+        let is_exact_ci = |text: &str| {
+            let l = text.to_ascii_lowercase();
+            matches!(
+                l.as_str(),
+                "shell" | "eject" | "shelleject" | "ejection" | "ejectionport" | "casing"
+            )
+        };
+        if let Some(s) = self.assembled.sockets.iter().find_map(|(alias, s)| {
+            (is_exact_ci(alias) || is_exact_ci(&s.socket.socket_name)).then_some(s)
+        }) {
+            return Some(s);
+        }
+        let matches_suffix = |text: &str| {
+            let l = text.to_ascii_lowercase();
+            !l.contains("muzzle")
+                && (l.ends_with("shell") || l.ends_with("eject") || l.ends_with("casing"))
+        };
+        if let Some(s) = self.assembled.sockets.iter().find_map(|(alias, s)| {
+            (matches_suffix(alias) || matches_suffix(&s.socket.socket_name)).then_some(s)
+        }) {
+            return Some(s);
+        }
+        let matches_contains = |text: &str| {
+            let l = text.to_ascii_lowercase();
+            !l.contains("muzzle")
+                && (l.contains("shell") || l.contains("eject") || l.contains("casing"))
+        };
+        self.assembled.sockets.iter().find_map(|(alias, s)| {
+            (matches_contains(alias) || matches_contains(&s.socket.socket_name)).then_some(s)
+        })
+    }
+
+    /// Computes this weapon's world-space shell ejection port position via [`socket_world_affine`]
+    /// on its cooked `Shell`/`Eject` socket when present, falling back cleanly to a per-family
+    /// breech/port local offset ([`eject_fallback_local_offset`]) transformed by `weapon_world`
+    /// (**UNVERIFIED** host approximation). Returns `None` if `weapon_world` is non-finite.
+    pub fn eject_socket_world_position(&self, weapon_world: &Affine) -> Option<[f32; 3]> {
+        if !weapon_world.is_finite() {
+            return None;
+        }
+        if let Some(eject) = self.find_eject_socket() {
+            let relative = Placement::new(
+                eject.socket.relative_location,
+                eject.socket.relative_rotation,
+                1.0,
+                eject.socket.relative_scale,
+            );
+            let pose = self.anim_pose.as_ref().unwrap_or(&self.bind_pose);
+            if let Some(world) = socket_world_affine(
+                &self.skeleton,
+                pose,
+                weapon_world,
+                &eject.socket.bone_name,
+                &relative,
+            ) {
+                let pos = [
+                    world.translation[0] as f32,
+                    world.translation[1] as f32,
+                    world.translation[2] as f32,
+                ];
+                if pos.iter().all(|c| c.is_finite()) {
+                    return Some(pos);
+                }
+            }
+        }
+        let local = eject_fallback_local_offset(self.family);
+        let pt = weapon_world.point([
+            f64::from(local[0]),
+            f64::from(local[1]),
+            f64::from(local[2]),
+        ]);
+        let pos = [pt[0] as f32, pt[1] as f32, pt[2] as f32];
+        pos.iter().all(|c| c.is_finite()).then_some(pos)
+    }
+}
+
+/// Clean weapon-local (`-Y` barrel forward, `+X` right, `+Z` up) fallback shell ejection / vent
+/// port offset in uu for all 6 Borderlands 2 weapon families when no cooked `Shell`/`Eject` socket
+/// is present on the assembled Gestalt mesh (**UNVERIFIED** host approximation).
+pub const fn eject_fallback_local_offset(family: WeaponFamily) -> [f32; 3] {
+    match family {
+        WeaponFamily::Pistol => [3.5, -6.0, 4.5],
+        WeaponFamily::Smg => [4.2, -9.0, 4.0],
+        WeaponFamily::Shotgun => [5.0, -12.0, 4.5],
+        WeaponFamily::AssaultRifle => [4.8, -14.0, 4.8],
+        WeaponFamily::SniperRifle => [4.5, -16.0, 5.0],
+        WeaponFamily::Launcher => [6.0, 10.0, 4.0],
+    }
 }
 
 /// ADS blend threshold at which the magnifying scope overlay begins fading in (matching
@@ -5589,6 +5688,40 @@ impl LoadoutVisuals {
             view.eye[1] + (fwd[1] * 48.0 + right[1] * right_off + up[1] * up_off) as f32,
             view.eye[2] + (fwd[2] * 48.0 + right[2] * right_off + up[2] * up_off) as f32,
         ]
+    }
+
+    /// Computes the active weapon's world-space shell ejection port position, resolving cooked
+    /// `Shell`/`Eject` sockets via [`WeaponVisualSlot::eject_socket_world_position`] when mounted
+    /// and falling back cleanly to a per-family camera-space breech offset when no weapon placement
+    /// is cached yet (**UNVERIFIED** host approximation).
+    pub fn eject_socket_world_position(&self, view: &ViewPose) -> Option<[f32; 3]> {
+        if !view.eye.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        let [fwd, right, up] = rotator_axes(view.rotation);
+        if let (Some(slot), Some(world)) = (self.active_slot(), self.last_weapon_world.as_ref())
+            && let Some(pos) = slot.eject_socket_world_position(world)
+        {
+            return Some(pos);
+        }
+        let family = self.active_family();
+        let ads = f64::from(self.combat_pose.sanitized().ads_blend);
+        let (fwd_off, right_base, up_base) = match family {
+            WeaponFamily::Pistol => (30.0_f64, 13.5_f64, -7.5_f64),
+            WeaponFamily::Smg => (30.0_f64, 14.0_f64, -8.5_f64),
+            WeaponFamily::Shotgun => (32.0_f64, 14.8_f64, -8.0_f64),
+            WeaponFamily::AssaultRifle => (33.0_f64, 14.6_f64, -8.0_f64),
+            WeaponFamily::SniperRifle => (34.0_f64, 14.5_f64, -7.8_f64),
+            WeaponFamily::Launcher => (18.0_f64, 15.0_f64, -8.5_f64),
+        };
+        let right_off = right_base * (1.0 - 0.65 * ads) + 3.5 * ads;
+        let up_off = up_base + 4.0 * ads;
+        let pos = [
+            view.eye[0] + (fwd[0] * fwd_off + right[0] * right_off + up[0] * up_off) as f32,
+            view.eye[1] + (fwd[1] * fwd_off + right[1] * right_off + up[1] * up_off) as f32,
+            view.eye[2] + (fwd[2] * fwd_off + right[2] * right_off + up[2] * up_off) as f32,
+        ];
+        pos.iter().all(|c| c.is_finite()).then_some(pos)
     }
 }
 

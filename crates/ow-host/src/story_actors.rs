@@ -54,6 +54,7 @@ use crate::early_campaign::{
 };
 use crate::frame::{Affine, Mat4, Placement, ToEngine};
 use crate::render::Lighting;
+pub use crate::vfx::EyeSpotlightConeVisual;
 
 /// Maximum active story actors prepared and drawn in a single frame (sized to carry Sanctuary's
 /// full named NPC cast + Firing Range Target Dummy + street citizens + Resistance patrols while
@@ -132,6 +133,18 @@ const CLAPTRAP_EYE_FLARE_COLOR_RGB: [f32; 3] = [0.0, 2.35, 3.15];
 /// Additive opacity for Claptrap's central eye iris optical flare (**UNVERIFIED** host
 /// calibration).
 const CLAPTRAP_EYE_FLARE_ALPHA: f32 = 0.68;
+
+/// Forward volumetric spotlight cone length (uu) projected from Claptrap's live `Bone_Lens`
+/// (**UNVERIFIED** host visual presentation).
+pub const CLAPTRAP_EYE_SPOTLIGHT_LENGTH_UU: f32 = 165.0;
+
+/// Volumetric spotlight cone flare half-angle (radians, ~13.75 deg) projected from Claptrap's eye
+/// (**UNVERIFIED** host visual presentation).
+pub const CLAPTRAP_EYE_SPOTLIGHT_HALF_ANGLE_RAD: f32 = 0.24;
+
+/// Subtle additive cyan-white linear HDR RGBA tint for Claptrap's forward optic spotlight cone
+/// (**UNVERIFIED** host visual presentation).
+pub const CLAPTRAP_EYE_SPOTLIGHT_COLOR_RGBA: [f32; 4] = [0.18, 0.88, 1.25, 0.24];
 
 /// Synthetic material name appended when Claptrap's cooked mesh has an antenna bone without a
 /// dedicated antenna-beacon material slot (**UNVERIFIED** host presentation).
@@ -3554,6 +3567,69 @@ fn transform_skinned_point(world_mat: &Mat4, palette: &[Mat4], bone: usize, p: [
     }
 }
 
+/// Transforms a bind-space direction vector `d` by the linear 3x3 part of `world_mat * skin_palette[bone]`
+/// and normalizes it in world space (returns `None` on degenerate or non-finite input).
+fn transform_skinned_direction(
+    world_mat: &Mat4,
+    palette: &[Mat4],
+    bone: usize,
+    d: [f32; 3],
+) -> Option<[f32; 3]> {
+    let skin = palette.get(bone)?;
+    let combined = world_mat.mul(skin);
+    let m = combined.cols;
+    let x = f64::from(d[0]);
+    let y = f64::from(d[1]);
+    let z = f64::from(d[2]);
+    let vx = f64::from(m[0][0]) * x + f64::from(m[1][0]) * y + f64::from(m[2][0]) * z;
+    let vy = f64::from(m[0][1]) * x + f64::from(m[1][1]) * y + f64::from(m[2][1]) * z;
+    let vz = f64::from(m[0][2]) * x + f64::from(m[1][2]) * y + f64::from(m[2][2]) * z;
+    let len_sq = vx * vx + vy * vy + vz * vz;
+    if !len_sq.is_finite() || len_sq <= 1e-10 {
+        return None;
+    }
+    let inv = 1.0 / sqrt_f64(len_sq);
+    let out = [(vx * inv) as f32, (vy * inv) as f32, (vz * inv) as f32];
+    out.iter().all(|c| c.is_finite()).then_some(out)
+}
+
+/// Computes Claptrap's forward optic spotlight cone descriptor oriented along his live `Bone_Lens`
+/// (and active `SkelControlLookAt` aim) when unblinded (**UNVERIFIED** host visual presentation).
+fn build_claptrap_eye_spotlight_cone(
+    template: &StoryActorTemplate,
+    world_mat: &Mat4,
+    palette: &[Mat4],
+    effective_scale: f32,
+) -> Option<EyeSpotlightConeVisual> {
+    if !effective_scale.is_finite() || effective_scale <= 0.0 {
+        return None;
+    }
+    let (origin_bone, origin_local) = if let Some(anchor) = template.claptrap_eye_anchor {
+        anchor
+    } else if let Some(lens_bone) = template.claptrap_lens_bone {
+        let p = template.skeleton.bind_pose().bone_position(lens_bone)?;
+        if !p.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        (lens_bone, [p[0] as f32, p[1] as f32, p[2] as f32])
+    } else {
+        return None;
+    };
+    let dir_bone = template.claptrap_lens_bone.unwrap_or(origin_bone);
+    let origin = transform_skinned_point(world_mat, palette, origin_bone, origin_local)?;
+    // Bind-space model forward is +X (`infer_bone_forward_and_up_axes` aligns `Bone_Lens` +X to
+    // look-at targets), so `world_mat * palette[dir_bone] * [1, 0, 0]` tracks live `SkelControlLookAt`.
+    let forward = transform_skinned_direction(world_mat, palette, dir_bone, [1.0, 0.0, 0.0])?;
+    let cone = EyeSpotlightConeVisual {
+        origin,
+        forward,
+        length_uu: (CLAPTRAP_EYE_SPOTLIGHT_LENGTH_UU * effective_scale).clamp(24.0, 480.0),
+        half_angle_rad: CLAPTRAP_EYE_SPOTLIGHT_HALF_ANGLE_RAD,
+        color_rgba: CLAPTRAP_EYE_SPOTLIGHT_COLOR_RGBA,
+    };
+    cone.is_valid().then_some(cone)
+}
+
 fn convert_rgba_slots_to_gpu(
     prefix: &str,
     suffix: &str,
@@ -4916,6 +4992,7 @@ pub struct StoryActorLayer {
     active_prop_draws: Vec<(StoryActorArchetype, StoryHeldPropKind, usize)>,
     active_glow_flares: Vec<crate::vfx::GlowFlareVisual>,
     active_ground_shadows: Vec<crate::vfx::GroundShadowVisual>,
+    active_eye_spotlight_cones: Vec<EyeSpotlightConeVisual>,
     /// Per-instance cross-fade, Claptrap wheel spin, and grounded floor-Z tracking keyed by
     /// logical `StoryActorDrawInstance::id` (**UNVERIFIED** host runtime state).
     actor_states: DetMap<String, StoryActorRuntimeState>,
@@ -4965,6 +5042,7 @@ impl StoryActorLayer {
             active_prop_draws: Vec::new(),
             active_glow_flares: Vec::new(),
             active_ground_shadows: Vec::new(),
+            active_eye_spotlight_cones: Vec::new(),
             actor_states: DetMap::new(),
             ground_z_overrides: DetMap::new(),
             held_prop_overrides: DetMap::new(),
@@ -5151,6 +5229,7 @@ impl StoryActorLayer {
         self.active_prop_draws.clear();
         self.active_glow_flares.clear();
         self.active_ground_shadows.clear();
+        self.active_eye_spotlight_cones.clear();
         self.actor_states.clear();
         self.status_visuals.clear();
         self.ground_z_overrides.clear();
@@ -5202,6 +5281,7 @@ impl StoryActorLayer {
         dt_sec: Option<f32>,
     ) -> Vec<(String, Mat4, Vec<Affine>)> {
         self.active_ground_shadows.clear();
+        self.active_eye_spotlight_cones.clear();
         self.frame_counter = self.frame_counter.saturating_add(1);
         let selected_indices = select_prioritized_story_actor_indices_with_filter(
             instances,
@@ -5238,6 +5318,17 @@ impl StoryActorLayer {
             ) else {
                 continue;
             };
+            if inst.archetype == StoryActorArchetype::Claptrap
+                && !self.is_claptrap_eye_hidden(inst, pose_override.as_ref())
+                && let Some(cone) = build_claptrap_eye_spotlight_cone(
+                    template,
+                    &eval.world_mat,
+                    &eval.palette,
+                    eval.effective_scale,
+                )
+            {
+                self.active_eye_spotlight_cones.push(cone);
+            }
             if let Some(sh) = eval.ground_shadow {
                 self.active_ground_shadows.push(sh);
             }
@@ -5329,6 +5420,7 @@ impl StoryActorLayer {
         dt_sec: Option<f32>,
     ) -> Vec<(String, Vec<Mat4>)> {
         self.active_ground_shadows.clear();
+        self.active_eye_spotlight_cones.clear();
         self.frame_counter = self.frame_counter.saturating_add(1);
         let selected_indices = select_prioritized_story_actor_indices_with_filter(
             instances,
@@ -5365,6 +5457,17 @@ impl StoryActorLayer {
             ) else {
                 continue;
             };
+            if inst.archetype == StoryActorArchetype::Claptrap
+                && !self.is_claptrap_eye_hidden(inst, pose_override.as_ref())
+                && let Some(cone) = build_claptrap_eye_spotlight_cone(
+                    template,
+                    &eval.world_mat,
+                    &eval.palette,
+                    eval.effective_scale,
+                )
+            {
+                self.active_eye_spotlight_cones.push(cone);
+            }
             if let Some(sh) = eval.ground_shadow {
                 self.active_ground_shadows.push(sh);
             }
@@ -5405,9 +5508,28 @@ impl StoryActorLayer {
     }
 
     /// Updates whether Claptrap is currently blinded (`BLINDSIDED` beat), suppressing his cyan iris
-    /// optical flare and dimming his eye lens emissive until his eye is returned (**UNVERIFIED**).
+    /// optical flare, forward volumetric eye spotlight cone, and dimming his eye lens emissive
+    /// until his eye is returned (**UNVERIFIED**).
     pub fn set_claptrap_blinded(&mut self, blinded: bool) {
         self.claptrap_blinded = blinded;
+    }
+
+    fn is_claptrap_eye_hidden(
+        &self,
+        inst: &StoryActorDrawInstance,
+        pose_override: Option<&StoryActorPoseOverride>,
+    ) -> bool {
+        inst.archetype == StoryActorArchetype::Claptrap
+            && (self.claptrap_blinded
+                || matches!(
+                    inst.anim_role,
+                    StoryAnimRole::BlindIdle | StoryAnimRole::BlindMove
+                )
+                || (inst.anim_role == StoryAnimRole::EyeRipVictim
+                    && pose_override
+                        .and_then(|o| o.anim_time_override)
+                        .unwrap_or(inst.anim_time_sec)
+                        >= KD_EYE_RIP_HOLD_START_SEC))
     }
 
     /// Records an explicit grounded floor Z (uu) for `actor_id` so Matinee / leaping contact
@@ -5830,6 +5952,7 @@ impl StoryActorLayer {
         self.active_prop_draws.clear();
         self.active_glow_flares.clear();
         self.active_ground_shadows.clear();
+        self.active_eye_spotlight_cones.clear();
         self.poll_background_load();
         self.frame_counter = self.frame_counter.saturating_add(1);
 
@@ -5933,17 +6056,7 @@ impl StoryActorLayer {
             let effective_scale = eval.effective_scale;
             let palette: &[Mat4] = &eval.palette;
 
-            let claptrap_eye_hidden = inst.archetype == StoryActorArchetype::Claptrap
-                && (self.claptrap_blinded
-                    || matches!(
-                        inst.anim_role,
-                        StoryAnimRole::BlindIdle | StoryAnimRole::BlindMove
-                    )
-                    || (inst.anim_role == StoryAnimRole::EyeRipVictim
-                        && pose_override
-                            .and_then(|o| o.anim_time_override)
-                            .unwrap_or(inst.anim_time_sec)
-                            >= KD_EYE_RIP_HOLD_START_SEC));
+            let claptrap_eye_hidden = self.is_claptrap_eye_hidden(inst, pose_override.as_ref());
 
             // Pre-warm BOTH normal and eye-damaged Claptrap GPU pools on first upload so the
             // `8.20 s` Eye-Rip `ToggleEyeOff` beat swaps pools in O(1) with ZERO GPU rebuild hitch!
@@ -6056,6 +6169,16 @@ impl StoryActorLayer {
                         alpha: CLAPTRAP_EYE_FLARE_ALPHA,
                     });
                 }
+                if !claptrap_eye_hidden
+                    && let Some(cone) = build_claptrap_eye_spotlight_cone(
+                        template,
+                        &world_mat,
+                        palette,
+                        effective_scale,
+                    )
+                {
+                    self.active_eye_spotlight_cones.push(cone);
+                }
             }
             if let Some(shadow) = eval.ground_shadow {
                 self.active_ground_shadows.push(shadow);
@@ -6146,6 +6269,13 @@ impl StoryActorLayer {
     /// Directional grounded contact shadow ellipses collected during the most recent [`Self::prepare`].
     pub fn active_ground_shadows(&self) -> &[crate::vfx::GroundShadowVisual] {
         &self.active_ground_shadows
+    }
+
+    /// Additive volumetric forward optic spotlight cones collected from visible unblinded Claptrap
+    /// actors during the most recent [`Self::prepare`] or CPU frame evaluation (`0` when
+    /// `claptrap_blinded == true`; **UNVERIFIED** host visual presentation).
+    pub fn active_eye_spotlight_cones(&self) -> &[EyeSpotlightConeVisual] {
+        &self.active_eye_spotlight_cones
     }
 
     /// Draws every story actor (and its bone-attached 3D held props) prepared during the most
