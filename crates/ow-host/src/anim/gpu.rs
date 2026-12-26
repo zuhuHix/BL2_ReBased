@@ -79,6 +79,12 @@ pub const DEFAULT_SKINNED_RIM_COLOR: [f32; 4] = [0.55, 0.72, 0.96, 1.0];
 /// viewmodels (arms and held weapons) stay crisp and fog-free while world actors and loot containers
 /// blend into scene fog (`UNVERIFIED` host heuristic).
 pub const SKINNED_HEIGHT_FOG_MIN_DIST_UU: f32 = 140.0;
+/// Exact BL2 classic `HeightFogComponent` inscattering scale `1.0 / ln(2.0)` matching
+/// `crate::render::HEIGHT_FOG_INV_LN2` (`basepass_fog_sky_spec.md` §4.1).
+pub const SKINNED_HEIGHT_FOG_INV_LN2: f32 = 1.442_695_04;
+/// Bottom Z bound (uu) for classic UE3 horizontal `HeightFogComponent` slabs matching
+/// `crate::render::shaders::HEIGHT_FOG_SHADER`.
+pub const SKINNED_HEIGHT_FOG_SLAB_BOTTOM_Z: f32 = -262_144.0;
 /// BasePass (`SkyLight + baked ambient`) linear HDR safety cap on skinned meshes (`UNVERIFIED` host ceiling).
 pub const SKINNED_BASEPASS_HDR_CAP: f32 = 4.0;
 /// Additive linear HDR headroom safety ceiling on skinned meshes (`>= TonemapperRange = 14.0`, `UNVERIFIED`
@@ -205,8 +211,9 @@ struct Globals {
     fog2_params: vec4<f32>,
     // x = fog2_is_slab (0/1), y = fog2_extinction_distance (uu), z = is_story_actor (0/1), w = skip_inline_fog (0/1)
     fog2_extra: vec4<f32>,
-    // Reserved uniform slot (unused: RE-Shader-1 confirmed zero compiled BL2 shaders bind RimShader_Color).
-    rim_color: vec4<f32>,
+    // x = raw_ue3_exp (1.0 when cooked BL2 scene fog uses raw UE3 exponential units, 0.0 otherwise), yzw = reserved.
+    // (Reuses the former RimShader_Color slot; RE-Shader-1 confirmed zero compiled BL2 shaders bind RimShader_Color.)
+    fog_parity_extra: vec4<f32>,
     // World -> directional shadow clip matrix (identity when unbound; UNVERIFIED).
     shadow_view_proj: mat4x4<f32>,
     // x = shadow_strength (0..1), y = depth bias, z = 1.0 / shadow_map_size, w = shadow_active (0/1; UNVERIFIED).
@@ -443,122 +450,136 @@ fn clamp_hdr_rgb(c: vec3<f32>, ceiling: f32) -> vec3<f32> {
     return clean;
 }
 
-// Clean-room multi-layer UE3 Height Fog matching `crate::render` (`UNVERIFIED` host approximation).
-const SLAB_TAPER_RATE: f32 = 1.0 / 900.0;
+// Exact BL2 HeightFogComponent (disjoint horizontal slabs, sharp ceiling at Height,
+// ExtinctionDistance forcing T = 0.0, and 1/ln(2) inscattering) + ExponentialHeightFogComponent
+// (`raw_ue3_units` `density * 0.001`, `height_falloff * 0.001`, `exp2`) + directional sun
+// inscattering phase matching `crate::render::shaders::HEIGHT_FOG_SHADER` (`basepass_fog_sky_spec.md` §4.1-4.2).
+const INV_LN2: f32 = 1.44269504;
+const SLAB_BOTTOM_Z: f32 = -262144.0;
 
-fn eval_height_fog_factor(
-    eye_z: f32,
-    frag_z: f32,
-    dist: f32,
-    fog_start: f32,
-    fog_end: f32,
-    fog_max: f32,
-    fog_height: f32,
-    fog_falloff: f32,
-    fog_density: f32,
-    is_slab: f32,
-    extinction_dist: f32,
-) -> f32 {
-    if (!(fog_max > 0.0) || !(dist > fog_start)) {
-        return 0.0;
-    }
-    let eff_dist = select(dist, min(dist, extinction_dist), extinction_dist > fog_start);
-    let d_eff = max(eff_dist - fog_start, 0.0);
-    if (d_eff <= 0.0) {
-        return 0.0;
-    }
-    if (fog_density <= 0.0) {
-        if (fog_end <= fog_start) {
-            return 0.0;
-        }
-        return clamp(d_eff / (fog_end - fog_start), 0.0, 1.0) * fog_max;
-    }
-    let ray_z = (frag_z - eye_z) / max(dist, 1e-4);
-    let start_z = eye_z + ray_z * fog_start;
-    let end_z = eye_z + ray_z * eff_dist;
-    if (is_slab > 0.5) {
-        let z_min = min(start_z, end_z);
-        let z_max = max(start_z, end_z);
-        let dz_abs = z_max - z_min;
-        var avg_weight = 1.0;
-        if (z_max <= fog_height) {
-            avg_weight = 1.0;
-        } else if (z_min >= fog_height) {
-            let base_atten = exp(-clamp(SLAB_TAPER_RATE * (z_min - fog_height), 0.0, 20.0));
-            let x = clamp(SLAB_TAPER_RATE * dz_abs, 0.0, 20.0);
-            var seg = 1.0;
-            if (x < 1e-4) {
-                seg = 1.0 - 0.5 * x + (x * x) / 6.0;
-            } else {
-                seg = (1.0 - exp(-x)) / x;
-            }
-            avg_weight = base_atten * seg;
-        } else if (dz_abs < 1e-4) {
-            avg_weight = 1.0;
-        } else {
-            let w_below = (fog_height - z_min) / dz_abs;
-            let w_above = (z_max - fog_height) / dz_abs;
-            let x = clamp(SLAB_TAPER_RATE * (z_max - fog_height), 0.0, 20.0);
-            var seg = 1.0;
-            if (x < 1e-4) {
-                seg = 1.0 - 0.5 * x + (x * x) / 6.0;
-            } else {
-                seg = (1.0 - exp(-x)) / x;
-            }
-            avg_weight = w_below + w_above * seg;
-        }
-        let optical_depth = max(fog_density * d_eff * avg_weight, 0.0);
-        let factor = 1.0 - exp(-min(optical_depth, 40.0));
-        return clamp(factor, 0.0, fog_max);
-    }
-    let dz = end_z - start_z;
-    let falloff = max(fog_falloff, 0.0);
-    let start_exp = clamp(falloff * (start_z - fog_height), -2.0, 20.0);
-    let start_density = fog_density * exp(-start_exp);
-    let x = clamp(falloff * dz, -20.0, 20.0);
-    var line_integral = 1.0;
-    if (abs(x) < 1e-4) {
-        line_integral = 1.0 - 0.5 * x + (x * x) / 6.0;
-    } else {
-        line_integral = (1.0 - exp(-x)) / x;
-    }
-    let optical_depth = max(start_density * d_eff * line_integral, 0.0);
-    let factor = 1.0 - exp(-min(optical_depth, 40.0));
-    return clamp(factor, 0.0, fog_max);
+fn safe_fog_normalize3(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let len = length(v);
+    let ok = len > 1e-6 && len <= 3.0e38;
+    return select(fallback, v / max(len, 1e-6), ok);
 }
 
-fn eval_fog_inscatter_color(
-    fog_color: vec3<f32>,
-    ray_dir: vec3<f32>,
-    sun_dir_raw: vec3<f32>,
-    sun_rgb: vec3<f32>,
-    exposure: f32,
-    inscatter_strength: f32,
+fn sanitize_fog_hdr_rgb(c: vec3<f32>) -> vec3<f32> {
+    let r = select(0.0, min(c.r, SKINNED_HDR_CEILING), c.r >= 0.0 && c.r <= 3.0e38);
+    let g = select(0.0, min(c.g, SKINNED_HDR_CEILING), c.g >= 0.0 && c.g <= 3.0e38);
+    let b = select(0.0, min(c.b, SKINNED_HDR_CEILING), c.b >= 0.0 && c.b <= 3.0e38);
+    return vec3<f32>(r, g, b);
+}
+
+// Clean-room directional sun inscattering phase matching `render/shaders.rs::apply_fog_sun_inscatter`:
+// blends warm sunlit horizon haze in the sunward hemisphere when `length(sun_info.xyz) > 0.001`
+// and `sun_info.w > 0.0`, and stays an exact zero-op when disabled (`UNVERIFIED` live).
+fn apply_fog_sun_inscatter(
+    inscatter: vec3<f32>,
+    t_total: f32,
+    view_dir: vec3<f32>,
+    sun_info: vec4<f32>,
 ) -> vec3<f32> {
-    if (inscatter_strength <= 0.0) {
-        return fog_color;
+    let base_insc = sanitize_fog_hdr_rgb(inscatter);
+    let sun_strength_raw = sun_info.w;
+    let sun_len = length(sun_info.xyz);
+    if (!(sun_strength_raw > 0.0 && sun_strength_raw <= 3.0e38)
+        || !(sun_len > 0.001 && sun_len <= 3.0e38))
+    {
+        return base_insc;
     }
-    let sun_len = length(sun_dir_raw);
-    if (sun_len <= 1e-6) {
-        return fog_color;
+    let sun_dir = sun_info.xyz / max(sun_len, 1e-6);
+    let unit_view = safe_fog_normalize3(view_dir, vec3<f32>(1.0, 0.0, 0.0));
+    let cos_theta = clamp(dot(unit_view, sun_dir), -1.0, 1.0);
+    let fwd = max(cos_theta, 0.0);
+    if (fwd <= 1e-6) {
+        return base_insc;
     }
-    let sun_dir = sun_dir_raw / sun_len;
-    let cos_angle = max(dot(ray_dir, sun_dir), 0.0);
-    let cos_sq = cos_angle * cos_angle;
-    let scatter = (cos_sq * cos_sq * cos_sq) * clamp(inscatter_strength, 0.0, 1.0);
-    let sun_lit = clamp(sun_rgb * exposure * vec3<f32>(1.15, 0.98, 0.78), vec3<f32>(0.0), vec3<f32>(1.2));
-    let inscatter_target = max(fog_color, sun_lit);
-    return mix(fog_color, inscatter_target, scatter);
+    // Exact fwd^2.5 and fwd^10.0 without pow() (zero pow-zero hazard, matches render/shaders.rs).
+    let fwd2 = fwd * fwd;
+    let broad = fwd2 * sqrt(fwd);
+    let fwd4 = fwd2 * fwd2;
+    let tight = fwd4 * fwd4 * fwd2;
+    let phase = clamp(broad * 0.65 + tight * 0.85, 0.0, 1.5);
+    let horizon_bias = 0.55 + 0.45 * (1.0 - clamp(abs(unit_view.z), 0.0, 1.0));
+    let fog_opacity = clamp(1.0 - clamp(t_total, 0.0, 1.0), 0.0, 1.0);
+    let strength = clamp(sun_strength_raw, 0.0, 2.0);
+    let base_luma = dot(base_insc, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let warm_tint = vec3<f32>(1.18, 0.96, 0.72);
+    let scatter_amp = max(base_luma, fog_opacity * 0.12) * strength * phase * horizon_bias;
+    return sanitize_fog_hdr_rgb(base_insc + warm_tint * scatter_amp);
+}
+
+fn eval_classic_slab_transmittance(
+    eye_z: f32,
+    dz: f32,
+    z_view: f32,
+    h_min: f32,
+    h_max: f32,
+    start_dist: f32,
+    density: f32,
+    ext_dist: f32,
+) -> f32 {
+    if (density <= 0.0 || h_max <= h_min) {
+        return 1.0;
+    }
+    let safe_dz = select(dz, 0.001, abs(dz) < 0.001);
+    let inv_dz = select(1.0 / safe_dz, 1000.0, abs(dz) < 0.001);
+    let t_min = clamp((h_min - eye_z) * inv_dz, 0.0, 1.0);
+    let t_max = clamp((h_max - eye_z) * inv_dz, 0.0, 1.0);
+    let path = abs(t_max - t_min) * max(z_view - start_dist, 0.0);
+    if (path <= 0.0) {
+        return 1.0;
+    }
+    if (ext_dist > 0.0 && path >= ext_dist) {
+        return 0.0;
+    }
+    let k = log2(max(1.0 - min(density, 0.999999), 1e-6));
+    return clamp(exp2(max(path * k, -60.0)), 0.0, 1.0);
+}
+
+fn eval_exp_fog_transmittance(
+    eye_z: f32,
+    dz: f32,
+    euclid_dist: f32,
+    start_dist: f32,
+    density: f32,
+    height: f32,
+    height_falloff: f32,
+    max_opacity: f32,
+    raw_ue3_units: bool,
+) -> f32 {
+    if (density <= 0.0 || max_opacity <= 0.0 || euclid_dist <= start_dist) {
+        return 1.0;
+    }
+    if (raw_ue3_units) {
+        let d0 = density * 0.001;
+        let hf = max(height_falloff, 0.0) * 0.001;
+        let d_cam = d0 * exp2(-clamp(hf * (eye_z - height), -20.0, 20.0));
+        let vz_safe = select(dz, 0.01, abs(dz) < 0.01);
+        let x = clamp(vz_safe * hf, -20.0, 20.0);
+        let x_safe = select(x, 1.0, abs(x) < 1e-4);
+        let i_line = select((1.0 - exp2(-x_safe)) / x_safe, 0.69314718, abs(x) < 1e-4);
+        let tau = max(euclid_dist - start_dist, 0.0) * d_cam * i_line;
+        return max(clamp(exp2(-min(max(tau, 0.0), 40.0)), 0.0, 1.0), 1.0 - clamp(max_opacity, 0.0, 1.0));
+    }
+    let d_eff = max(euclid_dist - start_dist, 0.0);
+    let hf = max(height_falloff, 0.0);
+    let d_cam = density * exp(-clamp(hf * (eye_z - height), -20.0, 20.0));
+    let x = clamp(dz * hf, -20.0, 20.0);
+    let x_safe = select(x, 1.0, abs(x) < 1e-4);
+    let i_line = select((1.0 - exp(-x_safe)) / x_safe, 1.0, abs(x) < 1e-4);
+    let tau = d_eff * d_cam * i_line;
+    return max(clamp(exp(-min(max(tau, 0.0), 40.0)), 0.0, 1.0), 1.0 - clamp(max_opacity, 0.0, 1.0));
 }
 
 struct CombinedFog {
-    factor: f32,
-    color: vec3<f32>,
+    transmittance: f32,
+    inscatter: vec3<f32>,
 };
 
 fn eval_combined_height_fog(eye_z: f32, frag_z: f32, dist: f32, ray_dir: vec3<f32>) -> CombinedFog {
     if (globals.fog2_extra.w > 0.5) {
-        return CombinedFog(0.0, globals.fog_color.rgb);
+        return CombinedFog(1.0, vec3<f32>(0.0));
     }
     let fog_start = globals.sun_dir.w;
     let fog_end = globals.sun.w;
@@ -567,63 +588,109 @@ fn eval_combined_height_fog(eye_z: f32, frag_z: f32, dist: f32, ray_dir: vec3<f3
     let fog_density = globals.params.y;
     let fog_falloff = globals.params.z;
     let fog_inscatter = globals.params.w;
-    let fog_is_slab = globals.fog_flags.x;
+    let fog_is_slab = globals.fog_flags.x > 0.5;
     let fog_extinction = globals.fog_color.w;
+    let sun_info = vec4<f32>(globals.sun_dir.xyz, fog_inscatter);
 
     let fog2_max = clamp(globals.fog2_color_max.w, 0.0, 1.0);
-    if (fog_max <= 0.0 && fog2_max <= 0.0) {
-        return CombinedFog(0.0, globals.fog_color.rgb);
+    let fog2_active = fog2_max > 0.0 && globals.fog2_params.y > 0.0;
+    if (fog_max <= 0.0 && !fog2_active) {
+        return CombinedFog(1.0, vec3<f32>(0.0));
     }
 
-    let f1 = eval_height_fog_factor(
-        eye_z,
-        frag_z,
-        dist,
-        fog_start,
-        fog_end,
-        fog_max,
-        fog_height,
-        fog_falloff,
-        fog_density,
-        fog_is_slab,
-        fog_extinction,
-    );
-    var f2 = 0.0;
-    if (fog2_max > 0.0) {
-        f2 = eval_height_fog_factor(
-            eye_z,
-            frag_z,
-            dist,
-            globals.fog2_params.x,
-            globals.fog2_params.x + 25000.0,
-            fog2_max,
-            globals.fog2_params.z,
-            globals.fog2_params.w,
-            globals.fog2_params.y,
-            globals.fog2_extra.x,
-            globals.fog2_extra.y,
-        );
+    let dz = frag_z - eye_z;
+    if (fog_density <= 0.0 && !fog2_active) {
+        if (fog_end <= fog_start || dist <= fog_start) {
+            return CombinedFog(1.0, vec3<f32>(0.0));
+        }
+        let f = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0) * fog_max;
+        if (f <= 1e-5) {
+            return CombinedFog(1.0, vec3<f32>(0.0));
+        }
+        let lin_insc = apply_fog_sun_inscatter(globals.fog_color.rgb * f, 1.0 - f, ray_dir, sun_info);
+        return CombinedFog(1.0 - f, lin_insc);
     }
-    let combined_cap = select(
-        fog_max,
-        clamp(1.0 - (1.0 - fog_max) * (1.0 - fog2_max), 0.0, 0.98),
-        fog2_max > 0.0,
-    );
-    let factor = clamp(1.0 - (1.0 - f1) * (1.0 - f2), 0.0, combined_cap);
-    if (factor <= 0.0) {
-        return CombinedFog(0.0, globals.fog_color.rgb);
+
+    let fog2_is_slab = fog2_active && globals.fog2_extra.x > 0.5;
+    if (fog_is_slab && fog2_is_slab) {
+        // Exact BL2 disjoint horizontal slabs: top = [H_low, H_high], bottom = [-262144, H_low].
+        let swap_order = globals.fog2_params.z > fog_height;
+        let h_top = select(fog_height, globals.fog2_params.z, swap_order);
+        let h_bot = select(globals.fog2_params.z, fog_height, swap_order);
+        let top_start = select(fog_start, globals.fog2_params.x, swap_order);
+        let top_dens  = select(fog_density, globals.fog2_params.y, swap_order);
+        let top_ext   = select(fog_extinction, globals.fog2_extra.y, swap_order);
+        let top_col   = select(globals.fog_color.rgb, globals.fog2_color_max.rgb, swap_order);
+        let bot_start = select(globals.fog2_params.x, fog_start, swap_order);
+        let bot_dens  = select(globals.fog2_params.y, fog_density, swap_order);
+        let bot_ext   = select(globals.fog2_extra.y, fog_extinction, swap_order);
+        let bot_col   = select(globals.fog2_color_max.rgb, globals.fog_color.rgb, swap_order);
+
+        let t_top = eval_classic_slab_transmittance(eye_z, dz, dist, h_bot, h_top, top_start, top_dens, top_ext);
+        let t_bot = eval_classic_slab_transmittance(eye_z, dz, dist, SLAB_BOTTOM_Z, h_bot, bot_start, bot_dens, bot_ext);
+        let t_total = t_top * t_bot;
+        var insc = vec3<f32>(0.0);
+        if (eye_z >= h_bot) {
+            insc = INV_LN2 * ((1.0 - t_top) * top_col + t_top * (1.0 - t_bot) * bot_col);
+        } else {
+            insc = INV_LN2 * ((1.0 - t_bot) * bot_col + t_bot * (1.0 - t_top) * top_col);
+        }
+        let out_insc = apply_fog_sun_inscatter(insc, t_total, ray_dir, sun_info);
+        return CombinedFog(t_total, out_insc);
     }
-    let w_sum = max(f1 + f2, 1e-5);
-    let base_color = (globals.fog_color.rgb * f1 + globals.fog2_color_max.rgb * f2) / w_sum;
-    let fog_rgb = eval_fog_inscatter_color(
-        base_color,
-        ray_dir,
-        globals.sun_dir.xyz,
-        globals.sun.rgb,
-        globals.params.x,
-        fog_inscatter,
-    );
-    return CombinedFog(factor, fog_rgb);
+
+    let raw_ue3_exp = globals.fog_parity_extra.x > 0.5;
+    var t_total = 1.0;
+    var inscatter = vec3<f32>(0.0);
+    if (fog_max > 0.0 && fog_density > 0.0) {
+        if (fog_is_slab) {
+            let t0 = eval_classic_slab_transmittance(
+                eye_z, dz, dist, SLAB_BOTTOM_Z, fog_height, fog_start, fog_density, fog_extinction,
+            );
+            t_total = t0;
+            inscatter = INV_LN2 * (1.0 - t0) * globals.fog_color.rgb;
+        } else {
+            let t0 = eval_exp_fog_transmittance(
+                eye_z, dz, dist, fog_start, fog_density, fog_height, fog_falloff, fog_max, raw_ue3_exp,
+            );
+            t_total = t0;
+            inscatter = (1.0 - t0) * globals.fog_color.rgb;
+        }
+    }
+    if (fog2_active) {
+        var t1 = 1.0;
+        var insc1 = vec3<f32>(0.0);
+        if (fog2_is_slab) {
+            t1 = eval_classic_slab_transmittance(
+                eye_z,
+                dz,
+                dist,
+                SLAB_BOTTOM_Z,
+                globals.fog2_params.z,
+                globals.fog2_params.x,
+                globals.fog2_params.y,
+                globals.fog2_extra.y,
+            );
+            insc1 = INV_LN2 * (1.0 - t1) * globals.fog2_color_max.rgb;
+        } else {
+            t1 = eval_exp_fog_transmittance(
+                eye_z,
+                dz,
+                dist,
+                globals.fog2_params.x,
+                globals.fog2_params.y,
+                globals.fog2_params.z,
+                globals.fog2_params.w,
+                fog2_max,
+                raw_ue3_exp,
+            );
+            insc1 = (1.0 - t1) * globals.fog2_color_max.rgb;
+        }
+        inscatter = inscatter + t_total * insc1;
+        t_total = t_total * t1;
+    }
+    let out_insc = apply_fog_sun_inscatter(inscatter, t_total, ray_dir, sun_info);
+    return CombinedFog(t_total, out_insc);
 }
 
 // 3x3 PCF directional sun shadow map lookup matching `crate::render::sample_directional_shadow`
@@ -1331,7 +1398,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
 
     // World height fog gated on `eye_dist > 140.0` so first-person arms/weapons NEVER fog while
-    // world actors and loot containers blend naturally into the active map's mist (UNVERIFIED).
+    // world actors and loot containers blend with exact BL2 HeightFog & directional sun scattering
+    // matching `render/shaders.rs` (`basepass_fog_sky_spec.md` §4.1-4.2; UNVERIFIED live).
     // Skipped cleanly when `globals.fog2_extra.w > 0.5` (`skip_inline_fog`, active when fullscreen
     // `HeightFog` pass handles world fog) to prevent double-fogging on skinned characters.
     let skip_inline_fog = globals.fog2_extra.w > 0.5;
@@ -1339,51 +1407,466 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let fog2_max = clamp(globals.fog2_color_max.w, 0.0, 1.0);
     if (!skip_inline_fog && has_eye && (fog_max > 0.0 || fog2_max > 0.0) && eye_dist > 140.0) {
         let fog = eval_combined_height_fog(globals.camera_pos.z, in.world_pos.z, eye_dist, -v_dir);
-        if (fog.factor > 0.0) {
-            // `globals.fog_color` carries un-exposed HDR horizon mist boosted for luminous arctic
-            // snowfields (`fog.color.b ~ 2.65`). Decouple synthetic HDR blue-overshoot clamping from
-            // the foreground optical-depth ramp so combat/boss-intro creatures at `600..1500 uu`
-            // (`fog.factor ~ 0.20..0.40`, e.g. Knuckle Dragger at `960 uu`) keep crisp cooked
-            // `Master_Creature` albedo instead of turning into solid cobalt/indigo silhouettes, while
-            // widening near-range character mist attenuation across combat range (`UNVERIFIED` host
-            // calibration; 100% bit-invariant on non-HDR daylight maps).
-            let hdr_blue_fog = smoothstep(0.60, 1.40, fog.color.b - max(fog.color.r, fog.color.g));
-            let is_story_fog = globals.fog2_extra.z > 0.5;
-            let fog_guard = max(twilight, hdr_blue_fog);
-            let near_weight = fog_guard * (1.0 - smoothstep(0.08, 0.58, fog.factor));
-            let blue_excess = max(fog.color.b - max(fog.color.r, fog.color.g) * 1.15 - 0.55, 0.0);
-            let clamped_fog_rgb = vec3<f32>(
-                fog.color.r * 0.85,
-                fog.color.g * 0.85,
-                (fog.color.b - blue_excess) * 0.92,
-            );
-            let fog_rgb = mix(fog.color, clamped_fog_rgb, fog_guard);
-            // Keep shared non-story views receiving full scene fog (shared view isolation), while
-            // tempering HDR blizzard blue overshoot on world story actors (`is_story_fog`) so
-            // Master_Creature / Master_Character color-mask albedo (Bullymong fur, Knuckle Dragger
-            // amber, Claptrap yellow paint, Maya jacket) never washes out under blizzard mist
-            // (`UNVERIFIED` host calibration; 100% bit-invariant on non-HDR daylight maps).
-            var final_fog_rgb = select(fog.color, fog_rgb, is_story_fog);
-            if (is_story_fog && fog_guard > 0.0) {
-                let story_rg = max(final_fog_rgb.r, final_fog_rgb.g);
-                let story_b_cap = story_rg * 1.45 + 0.14;
-                let balanced_b = min(final_fog_rgb.b, story_b_cap);
-                final_fog_rgb.b = mix(final_fog_rgb.b, balanced_b, fog_guard * near_weight);
-                let fog_peak = max(final_fog_rgb.r, max(final_fog_rgb.g, final_fog_rgb.b));
-                if (fog_peak > 0.65) {
-                    let soft_peak = 0.65 + (fog_peak - 0.65) / (1.0 + (fog_peak - 0.65) * 1.8);
-                    let compressed = final_fog_rgb * (soft_peak / fog_peak);
-                    final_fog_rgb = mix(final_fog_rgb, compressed, fog_guard);
-                }
-            }
-            let story_factor = select(fog.factor, fog.factor * mix(1.0, 0.24, near_weight), is_story_fog);
-            out_rgb = mix(out_rgb, final_fog_rgb, story_factor);
-        }
+        out_rgb = out_rgb * fog.transmittance + fog.inscatter;
     }
     out_rgb = clamp_hdr_rgb(out_rgb, SKINNED_HDR_CEILING);
     return vec4<f32>(out_rgb, 1.0);
 }
 "#;
+
+/// Result of evaluating BL2 skinned-mesh height fog + directional sun inscattering on CPU
+/// (mirrors WGSL `CombinedFog` + `apply_fog_sun_inscatter` in `anim/gpu.rs` and `render/shaders.rs`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SkinnedHeightFogEval {
+    /// Combined transmittance `T_total` in `0.0..=1.0` (`1.0` = no fog attenuation).
+    pub transmittance: f32,
+    /// Linear HDR inscattered fog radiance (sanitized and capped at [`SKINNED_HDR_CEILING`]).
+    pub inscatter: [f32; 3],
+}
+
+impl SkinnedHeightFogEval {
+    /// Identity fog evaluation (no attenuation, zero inscattering).
+    pub const IDENTITY: Self = Self {
+        transmittance: 1.0,
+        inscatter: [0.0; 3],
+    };
+}
+
+fn sanitize_skinned_fog_hdr_rgb(c: [f32; 3]) -> [f32; 3] {
+    [
+        if c[0].is_finite() && c[0] >= 0.0 {
+            c[0].min(SKINNED_HDR_CEILING)
+        } else {
+            0.0
+        },
+        if c[1].is_finite() && c[1] >= 0.0 {
+            c[1].min(SKINNED_HDR_CEILING)
+        } else {
+            0.0
+        },
+        if c[2].is_finite() && c[2] >= 0.0 {
+            c[2].min(SKINNED_HDR_CEILING)
+        } else {
+            0.0
+        },
+    ]
+}
+
+fn safe_skinned_fog_normalize3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    if !v.iter().all(|c| c.is_finite()) {
+        return fallback;
+    }
+    let len_sq = f64::from(v[0]) * f64::from(v[0])
+        + f64::from(v[1]) * f64::from(v[1])
+        + f64::from(v[2]) * f64::from(v[2]);
+    let len = ow_core::num::sqrt_f64(len_sq);
+    if len.is_finite() && len > 1e-6 && len <= 3.0e38 {
+        [(f64::from(v[0]) / len) as f32, (f64::from(v[1]) / len) as f32, (f64::from(v[2]) / len) as f32]
+    } else {
+        fallback
+    }
+}
+
+/// Evaluates exact BL2 classic `HeightFogComponent` sharp-ceiling slab transmittance on CPU
+/// (`basepass_fog_sky_spec.md` §4.1; mirrors WGSL `eval_classic_slab_transmittance`).
+#[allow(clippy::too_many_arguments)]
+pub fn eval_skinned_classic_slab_transmittance(
+    eye_z: f32,
+    frag_z: f32,
+    dist: f32,
+    h_min: f32,
+    h_max: f32,
+    start_dist: f32,
+    density: f32,
+    extinction_dist: f32,
+) -> f32 {
+    if !eye_z.is_finite()
+        || !frag_z.is_finite()
+        || !dist.is_finite()
+        || !h_min.is_finite()
+        || !h_max.is_finite()
+        || !start_dist.is_finite()
+        || !density.is_finite()
+        || dist <= start_dist
+        || density <= 0.0
+        || h_max <= h_min
+    {
+        return 1.0;
+    }
+    let dz = f64::from(frag_z) - f64::from(eye_z);
+    let inv_dz = if dz.abs() < 0.001 { 1000.0 } else { 1.0 / dz };
+    let t_min = ((f64::from(h_min) - f64::from(eye_z)) * inv_dz).clamp(0.0, 1.0);
+    let t_max = ((f64::from(h_max) - f64::from(eye_z)) * inv_dz).clamp(0.0, 1.0);
+    let path = (t_max - t_min).abs() * (f64::from(dist) - f64::from(start_dist)).max(0.0);
+    if path <= 0.0 {
+        return 1.0;
+    }
+    if extinction_dist.is_finite()
+        && extinction_dist > 0.0
+        && path >= f64::from(extinction_dist)
+    {
+        return 0.0;
+    }
+    let base = (1.0 - f64::from(density).min(0.999_999)).max(1e-6);
+    let log_t = (path * ow_core::num::ln_f64(base)).max(-60.0 * std::f64::consts::LN_2);
+    let t = ow_core::num::exp_f64(log_t);
+    if t.is_finite() { (t as f32).clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// Evaluates exact BL2 `ExponentialHeightFogComponent` transmittance on CPU
+/// (`basepass_fog_sky_spec.md` §4.2; mirrors WGSL `eval_exp_fog_transmittance`).
+#[allow(clippy::too_many_arguments)]
+pub fn eval_skinned_exp_fog_transmittance(
+    eye_z: f32,
+    frag_z: f32,
+    euclid_dist: f32,
+    start_dist: f32,
+    density: f32,
+    height: f32,
+    height_falloff: f32,
+    max_opacity: f32,
+    raw_ue3_units: bool,
+) -> f32 {
+    if !eye_z.is_finite()
+        || !frag_z.is_finite()
+        || !euclid_dist.is_finite()
+        || !start_dist.is_finite()
+        || !density.is_finite()
+        || !height.is_finite()
+        || !height_falloff.is_finite()
+        || !max_opacity.is_finite()
+        || density <= 0.0
+        || max_opacity <= 0.0
+        || euclid_dist <= start_dist
+    {
+        return 1.0;
+    }
+    if raw_ue3_units {
+        let d0 = f64::from(density) * 0.001;
+        let hf = f64::from(height_falloff.max(0.0)) * 0.001;
+        let ln2 = std::f64::consts::LN_2;
+        let d_cam = d0 * ow_core::num::exp_f64(-(hf * (f64::from(eye_z) - f64::from(height))).clamp(-20.0, 20.0) * ln2);
+        let dz = f64::from(frag_z) - f64::from(eye_z);
+        let vz_safe = if dz.abs() < 0.01 { 0.01 } else { dz };
+        let x = (vz_safe * hf).clamp(-20.0, 20.0);
+        let i_line = if x.abs() < 1e-4 {
+            ln2
+        } else {
+            (1.0 - ow_core::num::exp_f64(-x * ln2)) / x
+        };
+        let tau = (f64::from(euclid_dist) - f64::from(start_dist)).max(0.0) * d_cam * i_line;
+        let t = ow_core::num::exp_f64(-tau.clamp(0.0, 40.0) * ln2).clamp(0.0, 1.0);
+        return (t.max(1.0 - f64::from(max_opacity.clamp(0.0, 1.0))) as f32).clamp(0.0, 1.0);
+    }
+    let d_eff = (f64::from(euclid_dist) - f64::from(start_dist)).max(0.0);
+    let hf = f64::from(height_falloff.max(0.0));
+    let d_cam = f64::from(density) * ow_core::num::exp_f64(-(hf * (f64::from(eye_z) - f64::from(height))).clamp(-20.0, 20.0));
+    let x = ((f64::from(frag_z) - f64::from(eye_z)) * hf).clamp(-20.0, 20.0);
+    let i_line = if x.abs() < 1e-4 {
+        1.0
+    } else {
+        (1.0 - ow_core::num::exp_f64(-x)) / x
+    };
+    let tau = d_eff * d_cam * i_line;
+    let t = ow_core::num::exp_f64(-tau.clamp(0.0, 40.0)).clamp(0.0, 1.0);
+    (t.max(1.0 - f64::from(max_opacity.clamp(0.0, 1.0))) as f32).clamp(0.0, 1.0)
+}
+
+/// Clean-room directional sun inscattering phase matching `render/shaders.rs::apply_fog_sun_inscatter`
+/// and WGSL `apply_fog_sun_inscatter` (`UNVERIFIED` live).
+pub fn apply_skinned_fog_sun_inscatter(
+    inscatter: [f32; 3],
+    t_total: f32,
+    view_dir: [f32; 3],
+    sun_dir: [f32; 3],
+    sun_inscatter_strength: f32,
+) -> [f32; 3] {
+    let base_insc = sanitize_skinned_fog_hdr_rgb(inscatter);
+    if !sun_inscatter_strength.is_finite() || !(sun_inscatter_strength > 0.0 && sun_inscatter_strength <= 3.0e38) {
+        return base_insc;
+    }
+    if !sun_dir.iter().all(|c| c.is_finite()) {
+        return base_insc;
+    }
+    let sun_len_sq = f64::from(sun_dir[0]) * f64::from(sun_dir[0])
+        + f64::from(sun_dir[1]) * f64::from(sun_dir[1])
+        + f64::from(sun_dir[2]) * f64::from(sun_dir[2]);
+    let sun_len = ow_core::num::sqrt_f64(sun_len_sq);
+    if !sun_len.is_finite() || !(sun_len > 0.001 && sun_len <= 3.0e38) {
+        return base_insc;
+    }
+    let unit_sun = [
+        (f64::from(sun_dir[0]) / sun_len) as f32,
+        (f64::from(sun_dir[1]) / sun_len) as f32,
+        (f64::from(sun_dir[2]) / sun_len) as f32,
+    ];
+    let unit_view = safe_skinned_fog_normalize3(view_dir, [1.0, 0.0, 0.0]);
+    let cos_theta = (unit_view[0] * unit_sun[0] + unit_view[1] * unit_sun[1] + unit_view[2] * unit_sun[2]).clamp(-1.0, 1.0);
+    let fwd = cos_theta.max(0.0);
+    if fwd <= 1e-6 {
+        return base_insc;
+    }
+    let fwd_d = f64::from(fwd);
+    let fwd2 = fwd_d * fwd_d;
+    let broad = fwd2 * ow_core::num::sqrt_f64(fwd_d);
+    let fwd4 = fwd2 * fwd2;
+    let tight = fwd4 * fwd4 * fwd2;
+    let phase = (broad * 0.65 + tight * 0.85).clamp(0.0, 1.5) as f32;
+    let horizon_bias = 0.55 + 0.45 * (1.0 - unit_view[2].abs().clamp(0.0, 1.0));
+    let safe_t = if t_total.is_finite() { t_total.clamp(0.0, 1.0) } else { 1.0 };
+    let fog_opacity = (1.0 - safe_t).clamp(0.0, 1.0);
+    let strength = sun_inscatter_strength.clamp(0.0, 2.0);
+    let base_luma = base_insc[0] * 0.2126 + base_insc[1] * 0.7152 + base_insc[2] * 0.0722;
+    let warm_tint = [1.18_f32, 0.96_f32, 0.72_f32];
+    let scatter_amp = base_luma.max(fog_opacity * 0.12) * strength * phase * horizon_bias;
+    sanitize_skinned_fog_hdr_rgb([
+        base_insc[0] + warm_tint[0] * scatter_amp,
+        base_insc[1] + warm_tint[1] * scatter_amp,
+        base_insc[2] + warm_tint[2] * scatter_amp,
+    ])
+}
+
+/// Evaluates the full skinned-character BL2 height fog + directional sun inscattering on CPU,
+/// enforcing `skip_inline_fog` and the `SKINNED_HEIGHT_FOG_MIN_DIST_UU` (`140.0 uu`) viewmodel guard.
+pub fn eval_skinned_height_fog(
+    fog: &crate::render::FogParams,
+    eye_pos: [f32; 3],
+    frag_pos: [f32; 3],
+    sun_dir: [f32; 3],
+    skip_inline_fog: bool,
+) -> SkinnedHeightFogEval {
+    if skip_inline_fog
+        || !eye_pos.iter().all(|c| c.is_finite())
+        || !frag_pos.iter().all(|c| c.is_finite())
+    {
+        return SkinnedHeightFogEval::IDENTITY;
+    }
+    let dx = f64::from(frag_pos[0]) - f64::from(eye_pos[0]);
+    let dy = f64::from(frag_pos[1]) - f64::from(eye_pos[1]);
+    let dz = f64::from(frag_pos[2]) - f64::from(eye_pos[2]);
+    let dist_f64 = ow_core::num::sqrt_f64(dx * dx + dy * dy + dz * dz);
+    if !dist_f64.is_finite() || dist_f64 <= f64::from(SKINNED_HEIGHT_FOG_MIN_DIST_UU) {
+        return SkinnedHeightFogEval::IDENTITY;
+    }
+    let dist = dist_f64 as f32;
+    let ray_dir = [(dx / dist_f64) as f32, (dy / dist_f64) as f32, (dz / dist_f64) as f32];
+    let clean_fog = fog.sanitized();
+    let raw_ue3_exp = clean_fog.has_scene_fog;
+    let (p_col, p_start, p_end, p_max, p_dens, p_height, p_falloff, p_ext, p_slab, sec_layer) =
+        if clean_fog.has_scene_fog {
+            match clean_fog.bl2_active_fog {
+                Some(l1) => (
+                    l1.color,
+                    l1.start,
+                    l1.start + 25_000.0,
+                    l1.max_opacity,
+                    l1.density,
+                    l1.height,
+                    l1.height_falloff,
+                    l1.extinction_distance,
+                    l1.is_slab,
+                    clean_fog.bl2_active_fog2.map(crate::render::FogLayerParams::sanitized),
+                ),
+                None => return SkinnedHeightFogEval::IDENTITY,
+            }
+        } else {
+            (
+                clean_fog.color,
+                clean_fog.start,
+                clean_fog.end,
+                clean_fog.max_opacity,
+                clean_fog.density,
+                clean_fog.height,
+                clean_fog.height_falloff,
+                clean_fog.extinction_distance,
+                clean_fog.is_slab,
+                clean_fog.secondary.map(crate::render::FogLayerParams::sanitized),
+            )
+        };
+
+    let f2_active = sec_layer.is_some_and(|l2| l2.max_opacity > 0.0 && l2.density > 0.0);
+    if p_max <= 0.0 && !f2_active {
+        return SkinnedHeightFogEval::IDENTITY;
+    }
+
+    let eye_z = eye_pos[2];
+    let frag_z = frag_pos[2];
+    if p_dens <= 0.0 && !f2_active {
+        if p_end <= p_start || dist <= p_start {
+            return SkinnedHeightFogEval::IDENTITY;
+        }
+        let f = (((dist - p_start) / (p_end - p_start)).clamp(0.0, 1.0) * p_max).clamp(0.0, 1.0);
+        if f <= 1e-5 {
+            return SkinnedHeightFogEval::IDENTITY;
+        }
+        let t = (1.0 - f).clamp(0.0, 1.0);
+        let insc = apply_skinned_fog_sun_inscatter(
+            [p_col[0] * f, p_col[1] * f, p_col[2] * f],
+            t,
+            ray_dir,
+            sun_dir,
+            clean_fog.inscatter_strength,
+        );
+        return SkinnedHeightFogEval {
+            transmittance: t,
+            inscatter: insc,
+        };
+    }
+
+    if let Some(l2) = sec_layer
+        && f2_active
+        && p_slab
+        && l2.is_slab
+    {
+        let p_layer = crate::render::FogLayerParams {
+            color: p_col,
+            start: p_start,
+            max_opacity: p_max,
+            height: p_height,
+            height_falloff: p_falloff,
+            density: p_dens,
+            extinction_distance: p_ext,
+            is_slab: true,
+        };
+        let (top, bot) = if l2.height > p_height { (l2, p_layer) } else { (p_layer, l2) };
+        let t_top = eval_skinned_classic_slab_transmittance(
+            eye_z, frag_z, dist, bot.height, top.height, top.start, top.density, top.extinction_distance,
+        );
+        let t_bot = eval_skinned_classic_slab_transmittance(
+            eye_z,
+            frag_z,
+            dist,
+            SKINNED_HEIGHT_FOG_SLAB_BOTTOM_Z,
+            bot.height,
+            bot.start,
+            bot.density,
+            bot.extinction_distance,
+        );
+        let t_total = (t_top * t_bot).clamp(0.0, 1.0);
+        let insc = if eye_z >= bot.height {
+            [0, 1, 2].map(|k| {
+                SKINNED_HEIGHT_FOG_INV_LN2 * ((1.0 - t_top) * top.color[k] + t_top * (1.0 - t_bot) * bot.color[k])
+            })
+        } else {
+            [0, 1, 2].map(|k| {
+                SKINNED_HEIGHT_FOG_INV_LN2 * ((1.0 - t_bot) * bot.color[k] + t_bot * (1.0 - t_top) * top.color[k])
+            })
+        };
+        let out_insc = apply_skinned_fog_sun_inscatter(
+            insc,
+            t_total,
+            ray_dir,
+            sun_dir,
+            clean_fog.inscatter_strength,
+        );
+        return SkinnedHeightFogEval {
+            transmittance: t_total,
+            inscatter: out_insc,
+        };
+    }
+
+    let mut t_total = 1.0_f32;
+    let mut inscatter = [0.0_f32; 3];
+    if p_max > 0.0 && p_dens > 0.0 {
+        if p_slab {
+            let t0 = eval_skinned_classic_slab_transmittance(
+                eye_z,
+                frag_z,
+                dist,
+                SKINNED_HEIGHT_FOG_SLAB_BOTTOM_Z,
+                p_height,
+                p_start,
+                p_dens,
+                p_ext,
+            );
+            t_total = t0;
+            inscatter = [0, 1, 2].map(|k| SKINNED_HEIGHT_FOG_INV_LN2 * (1.0 - t0) * p_col[k]);
+        } else {
+            let t0 = eval_skinned_exp_fog_transmittance(
+                eye_z, frag_z, dist, p_start, p_dens, p_height, p_falloff, p_max, raw_ue3_exp,
+            );
+            t_total = t0;
+            inscatter = [0, 1, 2].map(|k| (1.0 - t0) * p_col[k]);
+        }
+    }
+    if let Some(l2) = sec_layer
+        && f2_active
+    {
+        let (t1, scale1) = if l2.is_slab {
+            (
+                eval_skinned_classic_slab_transmittance(
+                    eye_z,
+                    frag_z,
+                    dist,
+                    SKINNED_HEIGHT_FOG_SLAB_BOTTOM_Z,
+                    l2.height,
+                    l2.start,
+                    l2.density,
+                    l2.extinction_distance,
+                ),
+                SKINNED_HEIGHT_FOG_INV_LN2,
+            )
+        } else {
+            (
+                eval_skinned_exp_fog_transmittance(
+                    eye_z,
+                    frag_z,
+                    dist,
+                    l2.start,
+                    l2.density,
+                    l2.height,
+                    l2.height_falloff,
+                    l2.max_opacity,
+                    raw_ue3_exp,
+                ),
+                1.0,
+            )
+        };
+        for k in 0..3 {
+            inscatter[k] += t_total * scale1 * (1.0 - t1) * l2.color[k];
+        }
+        t_total = (t_total * t1).clamp(0.0, 1.0);
+    }
+    let out_insc = apply_skinned_fog_sun_inscatter(
+        inscatter,
+        t_total,
+        ray_dir,
+        sun_dir,
+        clean_fog.inscatter_strength,
+    );
+    SkinnedHeightFogEval {
+        transmittance: t_total,
+        inscatter: out_insc,
+    }
+}
+
+/// Composites linear HDR skinned fragment colour with [`SkinnedHeightFogEval`] and enforces
+/// hue-preserving [`SKINNED_HDR_CEILING`] (`16.0`), mirroring `fs_main`.
+pub fn apply_skinned_height_fog_hdr(scene_rgb: [f32; 3], fog_eval: SkinnedHeightFogEval) -> [f32; 3] {
+    let t = if fog_eval.transmittance.is_finite() {
+        fog_eval.transmittance.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let clean_scene = [
+        if scene_rgb[0].is_finite() && scene_rgb[0] >= 0.0 { scene_rgb[0] } else { 0.0 },
+        if scene_rgb[1].is_finite() && scene_rgb[1] >= 0.0 { scene_rgb[1] } else { 0.0 },
+        if scene_rgb[2].is_finite() && scene_rgb[2] >= 0.0 { scene_rgb[2] } else { 0.0 },
+    ];
+    let clean_insc = sanitize_skinned_fog_hdr_rgb(fog_eval.inscatter);
+    let raw = [
+        clean_scene[0] * t + clean_insc[0],
+        clean_scene[1] * t + clean_insc[1],
+        clean_scene[2] * t + clean_insc[2],
+    ];
+    let peak = raw[0].max(raw[1]).max(raw[2]);
+    if peak > SKINNED_HDR_CEILING {
+        let s = SKINNED_HDR_CEILING / peak;
+        [raw[0] * s, raw[1] * s, raw[2] * s]
+    } else {
+        raw
+    }
+}
 
 /// Per-section material inputs for textured, normal-mapped, emissive [`SkinnedMesh`] draws.
 ///
@@ -4619,9 +5102,41 @@ impl SkinnedMesh {
         is_story_actor: bool,
     ) {
         let fog = self.height_fog.unwrap_or(lighting.fog).sanitized();
-        let fog2 = fog.secondary.map(crate::render::FogLayerParams::sanitized);
-        // Zeroed: `RE-Shader-1` confirmed zero compiled BL2 shaders bind `RimShader_Color`.
-        let rim_color = [0.0f32; 4];
+        let raw_ue3_exp = if fog.has_scene_fog { 1.0_f32 } else { 0.0_f32 };
+        let (p_col, p_start, p_end, p_max, p_dens, p_height, p_falloff, p_ext, p_slab, fog2) =
+            if fog.has_scene_fog {
+                match fog.bl2_active_fog {
+                    Some(l1) => (
+                        l1.color,
+                        l1.start,
+                        l1.start + 25_000.0,
+                        l1.max_opacity,
+                        l1.density,
+                        l1.height,
+                        l1.height_falloff,
+                        l1.extinction_distance,
+                        l1.is_slab,
+                        fog.bl2_active_fog2.map(crate::render::FogLayerParams::sanitized),
+                    ),
+                    None => ([0.0; 3], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100_000_000.0, false, None),
+                }
+            } else {
+                (
+                    fog.color,
+                    fog.start,
+                    fog.end,
+                    fog.max_opacity,
+                    fog.density,
+                    fog.height,
+                    fog.height_falloff,
+                    fog.extinction_distance,
+                    fog.is_slab,
+                    fog.secondary.map(crate::render::FogLayerParams::sanitized),
+                )
+            };
+        // Reuses the former `RimShader_Color` slot for `raw_ue3_exp` (`RE-Shader-1` confirmed zero
+        // compiled BL2 shaders bind `RimShader_Color`).
+        let fog_parity_extra = [raw_ue3_exp, 0.0f32, 0.0f32, 0.0f32];
         let (eye, has_eye) = match camera_eye_from_view_proj(view_proj) {
             Some(e) => (e, 1.0f32),
             None => ([0.0; 3], 0.0f32),
@@ -4644,22 +5159,22 @@ impl SkinnedMesh {
             clean_finite(lighting.sun_direction[0]),
             clean_finite(lighting.sun_direction[1]),
             clean_finite(lighting.sun_direction[2]),
-            fog.start,
+            p_start,
             clean_nonneg(lighting.sun[0]),
             clean_nonneg(lighting.sun[1]),
             clean_nonneg(lighting.sun[2]),
-            fog.end,
+            p_end,
             clean_nonneg(lighting.sky_upper[0]),
             clean_nonneg(lighting.sky_upper[1]),
             clean_nonneg(lighting.sky_upper[2]),
-            fog.max_opacity,
+            p_max,
             clean_nonneg(lighting.sky_lower[0]),
             clean_nonneg(lighting.sky_lower[1]),
             clean_nonneg(lighting.sky_lower[2]),
-            fog.height,
+            p_height,
             clean_nonneg(lighting.exposure),
-            fog.density,
-            fog.height_falloff,
+            p_dens,
+            p_falloff,
             fog.inscatter_strength,
             clean_nonneg(self.color[0]),
             clean_nonneg(self.color[1]),
@@ -4669,11 +5184,11 @@ impl SkinnedMesh {
             eye[1],
             eye[2],
             has_eye,
-            fog.color[0],
-            fog.color[1],
-            fog.color[2],
-            fog.extinction_distance,
-            if fog.is_slab { 1.0 } else { 0.0 },
+            p_col[0],
+            p_col[1],
+            p_col[2],
+            p_ext,
+            if p_slab { 1.0 } else { 0.0 },
             foot_z,
             foot_en,
             clean_twilight,
@@ -4689,10 +5204,10 @@ impl SkinnedMesh {
             fog2.map_or(0.0, |l| l.extinction_distance),
             if is_story_actor { 1.0 } else { 0.0 },
             if self.skip_inline_fog { 1.0 } else { 0.0 },
-            rim_color[0],
-            rim_color[1],
-            rim_color[2],
-            rim_color[3],
+            fog_parity_extra[0],
+            fog_parity_extra[1],
+            fog_parity_extra[2],
+            fog_parity_extra[3],
         ]));
         globals.extend(palette_bytes(std::slice::from_ref(&self.shadow_view_proj)));
         globals.extend(floats(&self.shadow_params));
@@ -5883,12 +6398,17 @@ pub(crate) mod sky_balance_tests {
             !SHADER.contains("globals.rim_color"),
             "skinned fragment shader must never read host-invented RimShader_Color"
         );
-        // Decoupled HDR-blue fog clamping + widened combat-range character fog attenuation (`0.08..0.58`).
+        // Exact BL2 HeightFog (`INV_LN2` sharp-ceiling classic slab + `raw_ue3_units` `exp2` +
+        // directional sun inscattering) with ad-hoc `blue_excess` / `SLAB_TAPER_RATE` hacks retired.
         assert!(
-            SHADER.contains("let near_weight = fog_guard * (1.0 - smoothstep(0.08, 0.58, fog.factor));")
-                && SHADER.contains("let fog_rgb = mix(fog.color, clamped_fog_rgb, fog_guard);")
-                && SHADER.contains("max(fog.color.r, fog.color.g) * 1.15 - 0.55"),
-            "skinned fragment shader must decouple HDR-blue fog clamping and attenuate combat-range character fog"
+            SHADER.contains("const INV_LN2: f32 = 1.44269504;")
+                && SHADER.contains("fn eval_classic_slab_transmittance(")
+                && SHADER.contains("fn eval_exp_fog_transmittance(")
+                && SHADER.contains("fn apply_fog_sun_inscatter(")
+                && SHADER.contains("out_rgb = out_rgb * fog.transmittance + fog.inscatter;")
+                && !SHADER.contains("SLAB_TAPER_RATE")
+                && !SHADER.contains("blue_excess"),
+            "skinned fragment shader must use exact BL2 INV_LN2 HeightFog + sun inscattering and retire SLAB_TAPER_RATE / blue_excess hacks"
         );
         assert_eq!(DEFAULT_SKINNED_RIM_STRENGTH, 0.0);
         assert_eq!(DEFAULT_WEAPON_RIM_STRENGTH, 0.0);
@@ -7646,40 +8166,19 @@ mod template_cull_lod_batch_tests {
             "direct specular on Master_Gun and standard skinned materials must clamp hue-preservingly at SKINNED_HDR_CEILING"
         );
 
-        // Blizzard HDR fog peak shoulder & blue balance keep Master_Creature / Master_Character legible
-        // while keeping shared views and non-HDR daylight maps (`fog_guard == 0.0`) clean.
+        // Exact BL2 HeightFog parity replaces legacy `SLAB_TAPER_RATE` and ad-hoc `blue_excess` /
+        // `near_weight` blizzard fog workarounds while preserving `skip_inline_fog`, `eye_dist > 140.0`,
+        // and `SKINNED_HDR_CEILING = 16.0`.
         assert!(
-            SHADER.contains("let soft_peak = 0.65 + (fog_peak - 0.65) / (1.0 + (fog_peak - 0.65) * 1.8);")
-                && SHADER.contains("let story_factor = select(fog.factor, fog.factor * mix(1.0, 0.24, near_weight), is_story_fog);"),
-            "blizzard HDR fog must apply chroma-preserving peak shoulder on story actors with fog_guard > 0.0"
+            SHADER.contains("const INV_LN2: f32 = 1.44269504;")
+                && SHADER.contains("let raw_ue3_exp = globals.fog_parity_extra.x > 0.5;")
+                && SHADER.contains("if (!skip_inline_fog && has_eye && (fog_max > 0.0 || fog2_max > 0.0) && eye_dist > 140.0)")
+                && SHADER.contains("out_rgb = out_rgb * fog.transmittance + fog.inscatter;")
+                && !SHADER.contains("SLAB_TAPER_RATE")
+                && !SHADER.contains("blue_excess")
+                && !SHADER.contains("near_weight"),
+            "skinned shader must use exact BL2 HeightFog + sun inscattering with skip_inline_fog and 140 uu viewmodel guard"
         );
-
-        // Numeric check: HDR blizzard fog peak compresses cleanly below 0.95 while neutral daytime fog
-        // (fog_guard == 0) passes through unchanged.
-        let compress_fog = |rgb: [f32; 3], fog_guard: f32| -> [f32; 3] {
-            if fog_guard <= 0.0 {
-                return rgb;
-            }
-            let peak = rgb[0].max(rgb[1]).max(rgb[2]);
-            if peak > 0.65 {
-                let soft = 0.65 + (peak - 0.65) / (1.0 + (peak - 0.65) * 1.8);
-                let s = soft / peak;
-                [
-                    rgb[0] + (rgb[0] * s - rgb[0]) * fog_guard,
-                    rgb[1] + (rgb[1] * s - rgb[1]) * fog_guard,
-                    rgb[2] + (rgb[2] * s - rgb[2]) * fog_guard,
-                ]
-            } else {
-                rgb
-            }
-        };
-        let blizzard = compress_fog([0.13, 0.47, 1.09], 1.0);
-        assert!(
-            blizzard[2] < 0.92 && blizzard[2] > 0.80 && (blizzard[1] / blizzard[2] - 0.47 / 1.09).abs() < 1e-4,
-            "blizzard fog peak must compress preserving hue, got {blizzard:?}"
-        );
-        let daylight = compress_fog([0.75, 0.78, 0.82], 0.0);
-        assert_eq!(daylight, [0.75, 0.78, 0.82]);
     }
 
     #[test]
