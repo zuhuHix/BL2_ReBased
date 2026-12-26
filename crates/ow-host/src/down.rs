@@ -6227,6 +6227,28 @@ impl ReviveProgressState {
     }
 }
 
+pub use crate::stats::ShieldArchetype;
+
+/// Evaluates [`ShieldArchetype`] damage-edge effects (currently one-shot Nova detonation on depletion;
+/// **UNVERIFIED** host stand-in).
+pub fn shield_archetype_on_damage(
+    archetype: &mut ShieldArchetype,
+    prev_shield: f32,
+    new_shield: f32,
+) -> Option<(crate::stats::StatElement, f32, f32)> {
+    archetype.try_trigger_nova(prev_shield, new_shield)
+}
+
+/// Notifies a [`ShieldArchetype`] after recharge so [`ShieldArchetype::Nova`] re-arms **only** upon full recharge
+/// (**UNVERIFIED** host stand-in).
+pub fn shield_archetype_on_recharge(
+    archetype: &mut ShieldArchetype,
+    current_shield: f32,
+    max_shield: f32,
+) -> bool {
+    archetype.notify_shield_recharged(current_shield, max_shield)
+}
+
 #[cfg(test)]
 mod health_gate_tests {
     use super::*;

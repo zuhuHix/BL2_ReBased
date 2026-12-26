@@ -6420,7 +6420,7 @@ pub fn roll_first_hour_boss_drops(
                 Some(StaticPickupFlavor::EridiumBar),
             ));
         }
-        _ => unreachable!(),
+        _ => {}
     }
 
     let total = raw.len();
