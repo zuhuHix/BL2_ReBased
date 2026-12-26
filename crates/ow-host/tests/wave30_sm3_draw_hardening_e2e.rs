@@ -644,7 +644,11 @@ fn static_audit_owned_production_sources_zero_panic_and_clean_room() {
         "unsafe {",
         "unsafe fn",
     ];
-    let forbidden_literals = [".ini", "my games", "willowgame/config"];
+    let forbidden_literals = [
+        concat!(".", "ini"),
+        concat!("my ", "games"),
+        concat!("willowgame/", "config"),
+    ];
 
     for path in &owned {
         let content = std::fs::read_to_string(path).expect("read owned source");
