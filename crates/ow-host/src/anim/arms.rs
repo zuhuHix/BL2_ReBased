@@ -63,7 +63,9 @@ use crate::loadout::WeaponFamily;
 use crate::render::Lighting;
 use crate::sim::ViewPose;
 use crate::viewmodel::{
-    ViewModelSway, WEAPON_ATTACH_BONES, evaluate_procedural_arms_pose_for_stance, feel_local_affine,
+    ReloadCadencePose, ViewModelSway, WEAPON_ATTACH_BONES, WeaponViewmodelClass,
+    evaluate_procedural_arms_pose_for_stance, evaluate_reload_cadence_pose, feel_local_affine,
+    weapon_draw_speed_profile,
 };
 
 const ACTION_RECORD: &str = "docs/decisions/2026-11/2026-11-16-56";
@@ -1340,6 +1342,9 @@ pub struct Arms {
     ads_blend: f32,
     /// Continuous grounded walk blend in `0.0..=1.0` driving `Sight_Idle` -> `Sight_Walk_F` while aiming.
     walk_blend: f32,
+    /// Frame-rate-independent weapon draw/raise blend in `0.0..=1.0` (`0.0 = stowed`, `1.0 = ready`;
+    /// **UNVERIFIED** host curve).
+    draw_raise_blend: f32,
     /// When `true`, renders Maya's hands in `1st_Person_Unarmed` (`native_clips.unarmed_idle` /
     /// `unarmed_sprint`) and suppresses weapon fire/reload clips (**UNVERIFIED** host mapping).
     unarmed: bool,
@@ -1435,6 +1440,7 @@ impl Arms {
             active_reload_use_fast: false,
             ads_blend: 0.0,
             walk_blend: 0.0,
+            draw_raise_blend: 1.0,
             unarmed: false,
             sprinting: false,
             unarmed_intro: None,
@@ -1504,6 +1510,7 @@ impl Arms {
             active_reload_use_fast: false,
             ads_blend: 0.0,
             walk_blend: 0.0,
+            draw_raise_blend: 1.0,
             unarmed: false,
             sprinting: false,
             unarmed_intro: None,
@@ -1572,6 +1579,7 @@ impl Arms {
             active_reload_use_fast: false,
             ads_blend: 0.0,
             walk_blend: 0.0,
+            draw_raise_blend: 1.0,
             unarmed: false,
             sprinting: false,
             unarmed_intro: None,
@@ -1851,6 +1859,60 @@ impl Arms {
     /// Current grounded walk blend in `0.0..=1.0`.
     pub fn walk_blend(&self) -> f32 {
         self.walk_blend
+    }
+
+    /// Current frame-rate-independent weapon draw/raise blend in `0.0..=1.0` (`0.0 = stowed`, `1.0 = ready`;
+    /// **UNVERIFIED** host feel).
+    pub fn draw_raise_blend(&self) -> f32 {
+        self.draw_raise_blend
+    }
+
+    /// Sets `draw_raise_blend` safely clamped to `0.0..=1.0` (non-finite inputs map to `1.0` ready).
+    pub fn set_draw_raise_blend(&mut self, blend: f32) {
+        self.draw_raise_blend = if blend.is_finite() {
+            blend.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+    }
+
+    /// Starts a fresh draw/raise from stowed (`draw_raise_blend = 0.0`; **UNVERIFIED**).
+    pub fn begin_draw_raise(&mut self) {
+        self.draw_raise_blend = 0.0;
+    }
+
+    /// Advances `draw_raise_blend` frame-rate-independently toward `1.0` using the active weapon family's
+    /// [`weapon_draw_speed_profile`] (`UNVERIFIED`). NaN/Inf/zero/negative `dt_sec` is safely ignored.
+    pub fn step_draw_raise(&mut self, dt_sec: f64) -> f32 {
+        if !self.draw_raise_blend.is_finite() {
+            self.draw_raise_blend = 1.0;
+            return 1.0;
+        }
+        self.draw_raise_blend = self.draw_raise_blend.clamp(0.0, 1.0);
+        if self.draw_raise_blend >= 1.0 || !(dt_sec.is_finite() && dt_sec > 0.0) {
+            return self.draw_raise_blend;
+        }
+        let clamped_dt = dt_sec.min(MAX_CONTINUOUS_FRAME_DT_SECS);
+        let profile = weapon_draw_speed_profile(WeaponViewmodelClass::from_family(self.weapon_family));
+        let rate = f64::from(profile.raise_rate_per_s.max(0.5));
+        let rem = (1.0 - f64::from(self.draw_raise_blend)).max(0.0)
+            * ow_core::num::exp_f64(-rate * clamped_dt);
+        self.draw_raise_blend = if !rem.is_finite() || rem <= 0.005 {
+            1.0
+        } else {
+            ((1.0 - rem) as f32).clamp(0.0, 1.0)
+        };
+        self.draw_raise_blend
+    }
+
+    /// Evaluates the four-beat procedural [`ReloadCadencePose`] (`dip -> mag-out/pump -> seat -> return`)
+    /// when a reload action is active, or `None` when not reloading (`UNVERIFIED` host fallback).
+    pub fn reload_cadence_pose(&self) -> Option<ReloadCadencePose> {
+        let progress = self.active_reload_progress()?;
+        Some(evaluate_reload_cadence_pose(
+            WeaponViewmodelClass::from_family(self.weapon_family),
+            progress,
+        ))
     }
 
     /// Whether a native `Sight_Idle` clip is bound for the active weapon family while armed.
@@ -2691,6 +2753,9 @@ impl Arms {
             return Err(EvalError::BadStep.to_string());
         }
         let clamped_dt = dt_sec.min(MAX_CONTINUOUS_FRAME_DT_SECS);
+        if self.draw_raise_blend < 1.0 {
+            self.step_draw_raise(clamped_dt);
+        }
         if self.native_clips.is_some() || self.procedural {
             return self.advance_steps_inner(1, clamped_dt);
         }
@@ -3557,6 +3622,31 @@ impl ArmsLayer {
     /// Current grounded walk blend in `0.0..=1.0`.
     pub fn walk_blend(&self) -> f32 {
         self.arms.walk_blend()
+    }
+
+    /// Current weapon draw/raise blend in `0.0..=1.0` (`0.0 = stowed`, `1.0 = ready`; `UNVERIFIED`).
+    pub fn draw_raise_blend(&self) -> f32 {
+        self.arms.draw_raise_blend()
+    }
+
+    /// Sets `draw_raise_blend` clamped to `0.0..=1.0` (non-finite maps to `1.0`).
+    pub fn set_draw_raise_blend(&mut self, blend: f32) {
+        self.arms.set_draw_raise_blend(blend);
+    }
+
+    /// Starts a fresh draw/raise from stowed (`draw_raise_blend = 0.0`).
+    pub fn begin_draw_raise(&mut self) {
+        self.arms.begin_draw_raise();
+    }
+
+    /// Steps `draw_raise_blend` frame-rate-independently toward `1.0` (`UNVERIFIED`).
+    pub fn step_draw_raise(&mut self, dt_sec: f64) -> f32 {
+        self.arms.step_draw_raise(dt_sec)
+    }
+
+    /// Evaluates the active four-beat procedural [`ReloadCadencePose`], or `None` when not reloading (`UNVERIFIED`).
+    pub fn reload_cadence_pose(&self) -> Option<ReloadCadencePose> {
+        self.arms.reload_cadence_pose()
     }
 
     /// Whether a native `Sight_Idle` clip is bound for the active weapon family while armed.
