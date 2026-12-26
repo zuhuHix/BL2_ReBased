@@ -3001,6 +3001,9 @@ pub struct ActionSkillRuntime {
     shield_was_full: bool,
     phaselock_charmed: bool,
     pending_maya_events: Vec<MayaCombatEvent>,
+    /// Queued `Blight Phoenix` AoE damage pulses awaiting consumption by `play/combat.rs`
+    /// without interfering with `pending_maya_events` VFX consumers (**UNVERIFIED** host wiring).
+    pending_blight_phoenix_damage: Vec<([f32; 3], BlightPhoenixPulse)>,
     cached_maya_mods: LiveMayaSkillModifiers,
     /// Active Borderlands 2 playthrough scaling mode used by elemental/Slag DoT evaluators
     /// (`Normal` default; `UNVERIFIED` host stand-in).
@@ -3046,6 +3049,7 @@ impl ActionSkillRuntime {
             shield_was_full: true,
             phaselock_charmed: false,
             pending_maya_events: Vec::new(),
+            pending_blight_phoenix_damage: Vec::new(),
             cached_maya_mods: LiveMayaSkillModifiers::default(),
             playthrough_mode: Bl2PlaythroughMode::Normal,
             dot_fx_throttler: ElementalDotFxThrottler::new(),
@@ -3096,6 +3100,7 @@ impl ActionSkillRuntime {
             self.scorn_cooldown_remaining_sec = 0.0;
             self.phaselock_charmed = false;
             self.pending_maya_events.clear();
+            self.pending_blight_phoenix_damage.clear();
         }
     }
 
@@ -3271,13 +3276,20 @@ impl ActionSkillRuntime {
         true
     }
 
-    /// Immediately clears Maya's kill-skill timer (e.g. on skill tree respec / `ForceKillSkillsOff`).
+    /// Clears Maya's kill-skill timer immediately (e.g. on skill tree respec / `ForceKillSkillsOff`).
     pub fn clear_kill_skills(&mut self) {
         if self.kill_skill_remaining_sec > 0.0 {
             self.kill_skill_remaining_sec = 0.0;
             self.blight_phoenix_tick_accum_sec = 0.0;
+            self.pending_blight_phoenix_damage.clear();
             self.pending_maya_events.push(MayaCombatEvent::KillSkillsExpired);
         }
+    }
+
+    /// Drains queued `Blight Phoenix` Fire + Corrosive AoE damage pulses emitted during kill-skill
+    /// ticks so `play/combat.rs` applies real enemy damage independently of VFX draining (`UNVERIFIED`).
+    pub fn drain_blight_phoenix_damage_pulses(&mut self) -> Vec<([f32; 3], BlightPhoenixPulse)> {
+        std::mem::take(&mut self.pending_blight_phoenix_damage)
     }
 
     /// Casts Maya's `Scorn` melee-override slag orb when trained and off its `18.0 s` cooldown
@@ -3907,7 +3919,28 @@ impl ActionSkillRuntime {
 
         let pos = sanitize_pos(player_pos);
         let mods = self.cached_maya_mods;
-        let full_cooldown = mods.phaselock_cooldown(self.profile.base_action_cooldown_sec);
+        // Avoid double-folding Suspension/Thoughtlock/Quicken when `self.profile` was built via
+        // `VaultHunterCombatProfile::for_class(Siren).with_maya_skill_modifiers(&mods)`.
+        let raw_base = VaultHunterCombatProfile::for_class(self.profile.class);
+        let base_duration_in = if (self.profile.base_action_duration_sec
+            - mods.phaselock_duration(raw_base.base_action_duration_sec))
+        .abs()
+            < 1e-4
+        {
+            raw_base.base_action_duration_sec
+        } else {
+            self.profile.base_action_duration_sec
+        };
+        let base_cooldown_in = if (self.profile.base_action_cooldown_sec
+            - mods.phaselock_cooldown(raw_base.base_action_cooldown_sec))
+        .abs()
+            < 1e-4
+        {
+            raw_base.base_action_cooldown_sec
+        } else {
+            self.profile.base_action_cooldown_sec
+        };
+        let full_cooldown = mods.phaselock_cooldown(base_cooldown_in);
 
         let mut best: Option<(PhaselockEnemySample, f32)> = None;
         for &enemy in enemies {
@@ -3932,7 +3965,7 @@ impl ActionSkillRuntime {
         let Some((target, _)) = best else {
             let whiff_cd = PHASELOCK_WHIFF_COOLDOWN_SEC.min(full_cooldown);
             self.phase = ActionSkillPhase::Cooldown;
-            self.active_duration_sec = mods.phaselock_duration(self.profile.base_action_duration_sec);
+            self.active_duration_sec = mods.phaselock_duration(base_duration_in);
             self.active_remaining_sec = 0.0;
             self.cooldown_duration_sec = full_cooldown;
             self.cooldown_remaining_sec = whiff_cd;
@@ -3946,8 +3979,8 @@ impl ActionSkillRuntime {
             &mods,
             target,
             self.player_level,
-            self.profile.base_action_duration_sec,
-            self.profile.base_action_cooldown_sec,
+            base_duration_in,
+            base_cooldown_in,
             enemies,
         );
 
@@ -3970,7 +4003,7 @@ impl ActionSkillRuntime {
         } else {
             // Unliftable boss fallback: instant burst + immediate Converge/Helios/Ruin + shorter cooldown (UNVERIFIED).
             self.phase = ActionSkillPhase::Cooldown;
-            self.active_duration_sec = mods.phaselock_duration(self.profile.base_action_duration_sec);
+            self.active_duration_sec = mods.phaselock_duration(base_duration_in);
             self.active_remaining_sec = 0.0;
             self.cooldown_duration_sec = full_cooldown;
             self.cooldown_remaining_sec = plan.cooldown_sec;
@@ -4214,6 +4247,10 @@ impl ActionSkillRuntime {
                                 origin: pos,
                                 payload: pulse,
                             });
+                        if self.pending_blight_phoenix_damage.len() >= 16 {
+                            self.pending_blight_phoenix_damage.remove(0);
+                        }
+                        self.pending_blight_phoenix_damage.push((pos, pulse));
                     }
                 }
             }

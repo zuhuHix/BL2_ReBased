@@ -834,6 +834,20 @@ impl PlayWorld {
             spec
         });
         let target_info = self.target_registry.alive_target_info(target);
+        // Cataclysm `Reaper`: +8%/rank gun damage strictly against targets above 50% health (`UNVERIFIED`).
+        let reaper_mult = if self.front_end_menu.selected_class == VaultHunterClass::Siren {
+            target_info.as_ref().map_or(1.0, |(_, cur_hp, max_hp)| {
+                let frac = if max_hp.is_finite() && *max_hp > 0.0 {
+                    (cur_hp / max_hp) as f32
+                } else {
+                    0.0
+                };
+                1.0 + f64::from(self.live_skill_mods.active_reaper_gun_damage_bonus(frac))
+            })
+        } else {
+            1.0
+        };
+        let final_dmg = final_dmg * reaper_mult;
         if let Some((name, _, _)) = target_info.as_ref()
             && let Some(entity_id) = parse_world_enemy_target_id(name)
             && self.world_encounters.is_some()
@@ -848,7 +862,7 @@ impl PlayWorld {
                 };
                 (spec.dps as f32, dur)
             });
-            let raw_scaled = (hit.damage * crit_mult) as f32;
+            let raw_scaled = (hit.damage * crit_mult * reaper_mult) as f32;
             if let Some(outcome) = self.damage_world_enemy(
                 entity_id,
                 raw_scaled,
@@ -864,13 +878,33 @@ impl PlayWorld {
                 self.push_damage_event(ProjectileDamageEvent {
                     step,
                     target,
-                    target_name: name,
+                    target_name: name.clone(),
                     kind: ProjectileDamageKind::Direct,
                     element: hit.element,
                     damage: f64::from(outcome.total_damage),
                     is_crit: hit.is_crit,
                     killed: outcome.killed,
                 });
+                // Cataclysm `Immolate`: bonus Fire damage on shots fired while Maya is in FFYL (`UNVERIFIED`).
+                if !outcome.killed {
+                    self.maybe_apply_maya_immolate_world_enemy(
+                        step,
+                        entity_id,
+                        target,
+                        &name,
+                        raw_scaled,
+                        hit.point,
+                    );
+                }
+                // Cataclysm `Chain Reaction`: 1-hop ricochet while Phaselock is active (`UNVERIFIED`).
+                self.maybe_trigger_maya_chain_reaction(
+                    step,
+                    entity_id,
+                    hit.point,
+                    raw_scaled,
+                    hit.element,
+                    frame_impacts,
+                );
             }
             return;
         }
@@ -883,6 +917,7 @@ impl PlayWorld {
             let base_dmg = hit.damage
                 * slag_mult
                 * surf_mult
+                * reaper_mult
                 * if hit.is_crit && crit_skill_mult.is_finite() && crit_skill_mult > 0.0 {
                     crit_skill_mult
                 } else {
@@ -930,9 +965,9 @@ impl PlayWorld {
             };
             // Scale critical bonus by Maya's live skill crit multiplier (`apply_elemental_damage` applies base 2.0x).
             let raw_scaled = if is_crit && crit_skill_mult.is_finite() && crit_skill_mult > 0.0 {
-                hit.damage * crit_skill_mult
+                hit.damage * crit_skill_mult * reaper_mult
             } else {
-                hit.damage
+                hit.damage * reaper_mult
             };
             if let Some(dmg_ev) = self.sanctuary_range.apply_elemental_damage(
                 &name,
@@ -2106,6 +2141,321 @@ impl PlayWorld {
         }
     }
 
+    /// Deterministic `[0.0, 1.0]` roll from `loadout_rng` for Maya skill chance checks (`UNVERIFIED`).
+    fn next_maya_skill_roll_01(&mut self) -> f32 {
+        ow_core::rand::frand_f32(self.loadout_rng.engine_seeded()).clamp(0.0, 1.0)
+    }
+
+    /// Returns `true` when `entity_id` is currently Maya's `Thoughtlock`-charmed ally/distraction
+    /// (`UNVERIFIED` host stand-in).
+    pub(super) fn is_thoughtlocked_world_enemy(&self, entity_id: u64) -> bool {
+        if self.front_end_menu.selected_class != VaultHunterClass::Siren
+            || !self.skill_runtime.is_phaselock_charmed()
+        {
+            return false;
+        }
+        let masked_id = (entity_id as u32) & !SKILL_RANGE_TARGET_ID_BIT;
+        self.skill_runtime.phaselock_target_id() == Some(masked_id)
+    }
+
+    /// Harmony `Sustenance`: passive missing-health regeneration (`0.4%/rank` of missing HP/s)
+    /// while Maya is alive outside FFYL (`UNVERIFIED` host stand-in).
+    pub(super) fn tick_maya_sustenance_regen(&mut self, dt_sec: f32) {
+        if self.front_end_menu.selected_class != VaultHunterClass::Siren
+            || !dt_sec.is_finite()
+            || dt_sec <= 0.0
+            || self.host_down.phase() != DownPhase::Alive
+            || self.is_player_downed_by_vm()
+            || !self.host_health.is_finite()
+            || !self.host_max_health.is_finite()
+            || self.host_health <= 0.0
+            || self.host_health >= self.host_max_health
+        {
+            return;
+        }
+        let regen_ps = self
+            .live_skill_mods
+            .active_sustenance_regen_per_sec(self.host_health, self.host_max_health);
+        if regen_ps.is_finite() && regen_ps > 0.0 {
+            self.heal_host_player(regen_ps * dt_sec);
+        }
+    }
+
+    /// Cataclysm `Blight Phoenix`: drains throttled Fire + Corrosive aura pulses queued by
+    /// `ActionSkillRuntime::tick` and damages nearby living `world_encounters` enemies within
+    /// `pulse.radius_uu` (`UNVERIFIED` host stand-in).
+    pub(super) fn tick_maya_blight_phoenix_damage(&mut self) {
+        if self.front_end_menu.selected_class != VaultHunterClass::Siren {
+            return;
+        }
+        let pulses = self.skill_runtime.drain_blight_phoenix_damage_pulses();
+        if pulses.is_empty() {
+            return;
+        }
+        for (origin, pulse) in pulses {
+            if !origin.iter().all(|c| c.is_finite())
+                || !pulse.radius_uu.is_finite()
+                || pulse.radius_uu <= 0.0
+            {
+                continue;
+            }
+            let r2 = f64::from(pulse.radius_uu) * f64::from(pulse.radius_uu);
+            let targets: Vec<(u64, [f64; 3])> = self
+                .world_encounters
+                .as_ref()
+                .map(|director| {
+                    director
+                        .enemies()
+                        .iter()
+                        .filter(|(_, e)| {
+                            e.is_alive() && e.location.iter().all(|c| c.is_finite())
+                        })
+                        .filter_map(|(&id, e)| {
+                            let dx = e.location[0] - f64::from(origin[0]);
+                            let dy = e.location[1] - f64::from(origin[1]);
+                            let dz = e.location[2] - f64::from(origin[2]);
+                            let d2 = dx * dx + dy * dy + dz * dz;
+                            (d2.is_finite() && d2 <= r2).then_some((id, e.location))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if targets.is_empty() {
+                continue;
+            }
+            self.pending_elemental_bursts.push((
+                origin,
+                VfxElement::Fire,
+                pulse.radius_uu.clamp(64.0, 260.0),
+            ));
+            self.pending_elemental_bursts.push((
+                origin,
+                VfxElement::Corrosive,
+                pulse.radius_uu.clamp(64.0, 260.0),
+            ));
+            for (eid, loc) in targets {
+                if pulse.incendiary_damage > 0.0 {
+                    let _ = self.damage_world_enemy(
+                        eid,
+                        pulse.incendiary_damage,
+                        Some(crate::ai::ElementalDotKind::Fire),
+                        false,
+                        pulse.status_damage,
+                        3.0,
+                        Some(loc),
+                    );
+                }
+                if pulse.corrosive_damage > 0.0 {
+                    let _ = self.damage_world_enemy(
+                        eid,
+                        pulse.corrosive_damage,
+                        Some(crate::ai::ElementalDotKind::Corrosive),
+                        false,
+                        pulse.status_damage,
+                        3.0,
+                        Some(loc),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Cataclysm `Immolate`: applies bonus Incendiary damage on bullet hits fired while Maya is
+    /// in Fight For Your Life (`UNVERIFIED` host stand-in).
+    fn maybe_apply_maya_immolate_world_enemy(
+        &mut self,
+        step: u64,
+        entity_id: u64,
+        target: ObjRef,
+        target_name: &str,
+        base_hit_damage: f32,
+        hit_point: [f64; 3],
+    ) {
+        if self.front_end_menu.selected_class != VaultHunterClass::Siren {
+            return;
+        }
+        let in_ffyl = self.host_down.phase() == DownPhase::Downed || self.is_player_downed_by_vm();
+        let level_u8 = self.player_level.clamp(1, 80) as u8;
+        let Some(imm) = self
+            .live_skill_mods
+            .active_immolate_bonus_damage(in_ffyl, base_hit_damage, level_u8)
+        else {
+            return;
+        };
+        if let Some(imm_out) = self.damage_world_enemy(
+            entity_id,
+            imm.bonus_fire_damage,
+            Some(crate::ai::ElementalDotKind::Fire),
+            false,
+            imm.status_damage,
+            3.0,
+            Some(hit_point),
+        ) {
+            if imm_out.killed {
+                self.status_tracker.clear_target(target);
+            }
+            self.push_damage_event(ProjectileDamageEvent {
+                step,
+                target,
+                target_name: target_name.to_string(),
+                kind: ProjectileDamageKind::Direct,
+                element: DamageElement::Fire,
+                damage: f64::from(imm_out.total_damage),
+                is_crit: false,
+                killed: imm_out.killed,
+            });
+        }
+    }
+
+    /// Cataclysm `Chain Reaction`: while Phaselock is active, bullet hits have `+8%/rank` chance
+    /// to ricochet onto one nearby living enemy within `BULLET_REFLECTION_RADIUS_UU`, strictly
+    /// capped at **1 hop** (calls `damage_world_enemy` directly — never recurses; `UNVERIFIED`).
+    fn maybe_trigger_maya_chain_reaction(
+        &mut self,
+        step: u64,
+        excluded_entity_id: u64,
+        impact_point: [f64; 3],
+        base_damage: f32,
+        element: DamageElement,
+        frame_impacts: &mut Vec<([f32; 3], [f32; 3], DamageElement)>,
+    ) {
+        if self.front_end_menu.selected_class != VaultHunterClass::Siren
+            || !base_damage.is_finite()
+            || base_damage <= 0.0
+            || !impact_point.iter().all(|c| c.is_finite())
+        {
+            return;
+        }
+        let phaselock_active = self.phaselock_play.is_active()
+            || self.skill_runtime.phase() == SkillEffectsActionSkillPhase::Active;
+        let chance = self
+            .live_skill_mods
+            .chain_reaction_ricochet_chance(phaselock_active);
+        if chance <= 0.0 {
+            return;
+        }
+        let roll = self.next_maya_skill_roll_01();
+        if roll > chance {
+            return;
+        }
+        let max_r2 = f64::from(crate::skill_effects::BULLET_REFLECTION_RADIUS_UU)
+            * f64::from(crate::skill_effects::BULLET_REFLECTION_RADIUS_UU);
+        let nearest = self.world_encounters.as_ref().and_then(|director| {
+            let mut best: Option<(f64, u64, [f64; 3])> = None;
+            for (&id, enemy) in director.enemies() {
+                if id == excluded_entity_id
+                    || !enemy.is_alive()
+                    || !enemy.location.iter().all(|c| c.is_finite())
+                {
+                    continue;
+                }
+                let dx = enemy.location[0] - impact_point[0];
+                let dy = enemy.location[1] - impact_point[1];
+                let dz = enemy.location[2] - impact_point[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2.is_finite()
+                    && d2 <= max_r2
+                    && best.is_none_or(|(bd, bid, _)| d2 < bd || (d2 == bd && id < bid))
+                {
+                    best = Some((d2, id, enemy.location));
+                }
+            }
+            best.map(|(_, id, loc)| (id, loc))
+        });
+        let Some((ricochet_id, ricochet_loc)) = nearest else {
+            return;
+        };
+        let ric_pt_f32 = [
+            ricochet_loc[0] as f32,
+            ricochet_loc[1] as f32,
+            ricochet_loc[2] as f32,
+        ];
+        frame_impacts.push((ric_pt_f32, [0.0, 0.0, 1.0], element));
+        if let Some(outcome) = self.damage_world_enemy(
+            ricochet_id,
+            base_damage,
+            weapon_element_to_world_dot(element),
+            false,
+            0.0,
+            0.0,
+            Some(ricochet_loc),
+        ) {
+            let target_name = world_enemy_target_name(ricochet_id);
+            let target_obj = self
+                .target_registry
+                .find_by_name(&target_name)
+                .unwrap_or(self.target_registry.player_obj);
+            if outcome.killed {
+                self.status_tracker.clear_target(target_obj);
+            }
+            self.push_damage_event(ProjectileDamageEvent {
+                step,
+                target: target_obj,
+                target_name,
+                kind: ProjectileDamageKind::Direct,
+                element,
+                damage: f64::from(outcome.total_damage),
+                is_crit: false,
+                killed: outcome.killed,
+            });
+        }
+    }
+
+    /// Public entry point for deterministic host/E2E combat verification routing straight through
+    /// `apply_direct_hit` on a `world_encounters` target (zero duplicate logic; `UNVERIFIED`).
+    pub fn apply_maya_direct_hit_to_world_enemy(
+        &mut self,
+        entity_id: u64,
+        base_damage: f64,
+        element: DamageElement,
+        is_crit: bool,
+    ) -> bool {
+        let target_name = world_enemy_target_name(entity_id);
+        let Some((target, point)) = self
+            .target_registry
+            .targets
+            .iter()
+            .find(|t| t.alive && t.name == target_name)
+            .map(|t| (t.obj, t.location))
+        else {
+            return false;
+        };
+        let hit = DirectHitEvent {
+            projectile_id: 0,
+            kind: ProjectileKind::LightBullet,
+            target: Some(target),
+            point,
+            normal: [0.0, 0.0, 1.0],
+            direction: [1.0, 0.0, 0.0],
+            damage: base_damage,
+            element,
+            is_crit,
+            bone_name: None,
+            status: None,
+            owner_pawn: None,
+        };
+        let mut impacts = Vec::new();
+        self.apply_direct_hit(0, &hit, None, &mut impacts);
+        true
+    }
+
+    /// Public entry point for deterministic host/E2E verification of incoming AI damage routing
+    /// straight through `apply_incoming_ai_enemy_damage` (`UNVERIFIED`).
+    pub fn apply_incoming_enemy_hit_for_test(
+        &mut self,
+        raw_damage: f32,
+        attacker_pos: [f64; 3],
+        attacker_id: &str,
+        subsystem: &str,
+    ) {
+        self.apply_incoming_ai_enemy_damage(raw_damage, attacker_pos, attacker_id, subsystem, false);
+    }
+
+    /// Public helper refreshing Maya's kill-skill window for deterministic host/E2E tests (`UNVERIFIED`).
+    pub fn trigger_maya_enemy_kill_for_test(&mut self) -> bool {
+        self.skill_runtime.on_enemy_killed(1)
+    }
+
     /// Routes direct, splash, melee, turret, companion, or vehicle damage into a live
     /// [`crate::ai::WorldEncounterDirector`] enemy, syncing `target_registry`, spawning loot & XP on kill,
     /// and advancing [`CampaignMissionRunner`] kill objectives (lane PHASE-BC-LIVE-WIRE, AI-assisted
@@ -2430,6 +2780,18 @@ impl PlayWorld {
             let mut stats = self.stats.borrow_mut();
             stats.combat_hits = stats.combat_hits.saturating_add(1);
         }
+        // Harmony `Life Tap`: kill-skill lifesteal converting damage dealt into Maya HP (`UNVERIFIED`).
+        if outcome.total_damage > 0.0
+            && self.front_end_menu.selected_class == VaultHunterClass::Siren
+            && self.host_down.phase() == DownPhase::Alive
+        {
+            let heal = self
+                .live_skill_mods
+                .active_life_tap_heal(self.skill_runtime.is_kill_skill_active(), outcome.total_damage);
+            if heal.is_finite() && heal > 0.0 {
+                self.heal_host_player(heal);
+            }
+        }
         if !pre_multiplied_dot {
             if is_crit {
                 self.push_audio_cue(PlayAudioCue::CritHit);
@@ -2482,6 +2844,10 @@ impl PlayWorld {
         self.push_audio_cue(PlayAudioCue::EnemyDeath);
         self.notify_phaselock_target_killed(&target_name);
         self.maybe_trigger_sweet_release_heal(&target_name);
+
+        if self.front_end_menu.selected_class == VaultHunterClass::Siren {
+            let _ = self.skill_runtime.on_enemy_killed(1);
+        }
 
         let masked_world_id = (entity_id as u32) & !SKILL_RANGE_TARGET_ID_BIT;
         let siren_owned_by_phaselock_play =
@@ -2722,7 +3088,73 @@ impl PlayWorld {
         if !player_vulnerable {
             return;
         }
-        let reduced_damage = (raw_damage * self.active_damage_reduction_mult()).max(0.0);
+        // Motion `Thoughtlock`: charmed enemy acts as an ally/distraction and does not harm Maya (`UNVERIFIED`).
+        if self.front_end_menu.selected_class == VaultHunterClass::Siren
+            && self.skill_runtime.is_phaselock_charmed()
+            && let Some(eid) = attacker_id
+                .strip_prefix("world_enemy_")
+                .and_then(|s| s.parse::<u64>().ok())
+            && self.is_thoughtlocked_world_enemy(eid)
+        {
+            return;
+        }
+        // Motion `Kinetic Reflection`: kill-skill bullet DR + partial deflection back toward attacker (`UNVERIFIED`).
+        let mut kr_mult = 1.0_f32;
+        if self.front_end_menu.selected_class == VaultHunterClass::Siren
+            && subsystem == "world_encounter_projectile"
+        {
+            let kr = self.live_skill_mods.active_kinetic_reflection(
+                self.skill_runtime.is_kill_skill_active(),
+                !self.vehicles.is_driving(),
+            );
+            if kr.active {
+                kr_mult = kr.incoming_damage_scale;
+                let deflected = raw_damage * kr.reflected_damage_scale;
+                if deflected.is_finite() && deflected > 0.0 {
+                    let target_eid = attacker_id
+                        .strip_prefix("world_enemy_")
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .filter(|&eid| {
+                            self.world_encounters
+                                .as_ref()
+                                .and_then(|d| d.enemy(eid))
+                                .is_some_and(crate::ai::WorldEnemyInstance::is_alive)
+                        })
+                        .or_else(|| {
+                            let ref_pt = if attacker_pos.iter().all(|c| c.is_finite()) {
+                                attacker_pos
+                            } else {
+                                self.mover.location
+                            };
+                            let max_r2 = f64::from(kr.reflect_radius_uu)
+                                * f64::from(kr.reflect_radius_uu);
+                            self.world_encounters.as_ref().and_then(|director| {
+                                let mut best: Option<(f64, u64)> = None;
+                                for (&id, e) in director.enemies() {
+                                    if !e.is_alive() || !e.location.iter().all(|c| c.is_finite()) {
+                                        continue;
+                                    }
+                                    let dx = e.location[0] - ref_pt[0];
+                                    let dy = e.location[1] - ref_pt[1];
+                                    let dz = e.location[2] - ref_pt[2];
+                                    let d2 = dx * dx + dy * dy + dz * dz;
+                                    if d2.is_finite()
+                                        && d2 <= max_r2
+                                        && best.is_none_or(|(bd, bid)| d2 < bd || (d2 == bd && id < bid))
+                                    {
+                                        best = Some((d2, id));
+                                    }
+                                }
+                                best.map(|(_, id)| id)
+                            })
+                        });
+                    if let Some(eid) = target_eid {
+                        let _ = self.damage_world_enemy(eid, deflected, None, false, 0.0, 0.0, None);
+                    }
+                }
+            }
+        }
+        let reduced_damage = (raw_damage * self.active_damage_reduction_mult() * kr_mult).max(0.0);
         if reduced_damage <= 0.0 {
             return;
         }
@@ -2793,6 +3225,31 @@ impl PlayWorld {
         }
         if self.host_health < hp_before {
             self.host_down_health_override = true;
+            // Harmony `Recompense`: non-recursive reflection of health damage taken onto the attacker (`UNVERIFIED`).
+            let health_damage_taken = (hp_before - self.host_health).max(0.0);
+            if self.front_end_menu.selected_class == VaultHunterClass::Siren
+                && health_damage_taken > 0.0
+                && !ev.entered_ffyl
+                && self.host_down.phase() == DownPhase::Alive
+                && !self.vehicles.is_driving()
+                && let Some(eid) = attacker_id
+                    .strip_prefix("world_enemy_")
+                    .and_then(|s| s.parse::<u64>().ok())
+            {
+                let roll = self.next_maya_skill_roll_01();
+                if let Some(crate::skill_effects::MayaCombatEvent::RecompenseReflected {
+                    damage,
+                    ..
+                }) = self.skill_runtime.on_health_damage_taken(
+                    eid as u32,
+                    health_damage_taken,
+                    false,
+                    true,
+                    roll,
+                ) {
+                    let _ = self.damage_world_enemy(eid, damage, None, false, 0.0, 0.0, None);
+                }
+            }
         }
         if let Some(hud) = self.last_hud.as_mut() {
             hud.health = Some(self.host_health);
@@ -2819,6 +3276,7 @@ impl PlayWorld {
         if self.is_boss_intro_freeze_active() {
             return;
         }
+        self.tick_maya_sustenance_regen(dt_sec);
         let player_loc = self.mover.location;
         let Some(report) = self
             .world_encounters
@@ -2827,6 +3285,7 @@ impl PlayWorld {
         else {
             return;
         };
+        self.tick_maya_blight_phoenix_damage();
 
         // Process 3D spatial combat audio events emitted during `director.step_with_collision`.
         if !report.world_sfx_events.is_empty() {
@@ -5277,27 +5736,39 @@ impl PlayWorld {
                     .find(|s| s.id == plan.target_id)
                     .map(|s| s.position)
                     .unwrap_or(player_pos);
-                let motion =
-                    evaluate_phaselock_orb_position(target_pos, 0.0, plan.hold_duration_sec);
-                self.phaselock_lift_anchor = Some((
-                    plan.target_id,
-                    target_pos,
-                    0.0,
-                    plan.hold_duration_sec.max(0.5),
-                ));
-                self.last_phaselock_orb_motion = Some(motion);
-                self.pending_maya_vfx.push(MayaVfxEvent::PhaselockCast {
-                    center: motion.position_uu,
-                    radius_uu: 38.0,
-                });
-                if (plan.target_id & SKILL_RANGE_TARGET_ID_BIT) == 0
-                    && let Some(director) = self.world_encounters.as_mut()
-                {
-                    let _ = director.apply_phaselock(
-                        u64::from(plan.target_id),
-                        plan.hold_duration_sec,
-                        f64::from(crate::skill_effects::PHASELOCK_LIFT_HEIGHT_UU),
-                    );
+                if plan.charms_target {
+                    // Motion `Thoughtlock`: charm target in place (no Z lift / immobile suspension)
+                    // so it acts as a friendly distraction (`UNVERIFIED` host stand-in).
+                    self.phaselock_lift_anchor = None;
+                    self.last_phaselock_orb_motion = None;
+                    self.pending_maya_vfx.push(MayaVfxEvent::PhaselockCast {
+                        center: target_pos,
+                        radius_uu: 44.0,
+                    });
+                    self.set_status_toast("Thoughtlock!");
+                } else {
+                    let motion =
+                        evaluate_phaselock_orb_position(target_pos, 0.0, plan.hold_duration_sec);
+                    self.phaselock_lift_anchor = Some((
+                        plan.target_id,
+                        target_pos,
+                        0.0,
+                        plan.hold_duration_sec.max(0.5),
+                    ));
+                    self.last_phaselock_orb_motion = Some(motion);
+                    self.pending_maya_vfx.push(MayaVfxEvent::PhaselockCast {
+                        center: motion.position_uu,
+                        radius_uu: 38.0,
+                    });
+                    if (plan.target_id & SKILL_RANGE_TARGET_ID_BIT) == 0
+                        && let Some(director) = self.world_encounters.as_mut()
+                    {
+                        let _ = director.apply_phaselock(
+                            u64::from(plan.target_id),
+                            plan.hold_duration_sec,
+                            f64::from(crate::skill_effects::PHASELOCK_LIFT_HEIGHT_UU),
+                        );
+                    }
                 }
                 let mut stats = self.stats.borrow_mut();
                 stats.phaselock_casts = stats.phaselock_casts.saturating_add(1);
