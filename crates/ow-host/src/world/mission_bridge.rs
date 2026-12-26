@@ -10,7 +10,7 @@
 //! map-hardcoded campaign state machines.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -44,6 +44,26 @@ pub const MAX_BEHAVIOR_PROVIDERS: usize = 256;
 /// Upper bound on `MissionDefinition` assets returned by a single package/world discovery pass (`UNVERIFIED` cap).
 pub const MAX_DISCOVERED_MISSIONS: usize = 256;
 
+/// Upper bound on individual `(mission_full_path, reason)` sample strings retained in
+/// [`MissionDiscoveryReport::skipped`]; exact per-reason totals are always recorded in
+/// [`MissionDiscoveryReport::skipped_by_reason`] without truncation (`UNVERIFIED` cap).
+pub const MAX_SKIPPED_SAMPLES: usize = 64;
+
+/// Structured reason why a discovered `MissionDefinition` asset was skipped during
+/// [`WorldMissionBridge::register_from_loaded_packages`] (`UNVERIFIED` host diagnostic taxonomy).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MissionBridgeSkipReason {
+    /// Bridge already reached [`MAX_REGISTERED_MISSIONS`].
+    RegistryCapReached,
+    /// Owning package name failed [`PackageName::parse`].
+    InvalidPackageName,
+    /// Package or export could not be found/loaded when instantiating `MissionSystem`.
+    PackageOrExportMissing,
+    /// `MissionSystem` failed decoding or initializing the mission asset.
+    DecodeOrInitFailed,
+}
+
 /// One cooked `WillowGame.MissionDefinition` asset discovered in a loaded level package (either an export
 /// inside the package itself, such as `Startup.upk`, or an imported mission reference inside a map sublevel
 /// such as `Glacial_Dynamic.upk`).
@@ -63,14 +83,67 @@ pub struct DiscoveredMissionAsset {
     pub is_import: bool,
 }
 
+impl DiscoveredMissionAsset {
+    /// Constructs a [`DiscoveredMissionAsset`] descriptor.
+    pub fn new(
+        package: impl Into<String>,
+        export_path: impl Into<String>,
+        full_path: impl Into<String>,
+        export_index: i32,
+        is_import: bool,
+    ) -> Self {
+        Self {
+            package: package.into(),
+            export_path: export_path.into(),
+            full_path: full_path.into(),
+            export_index,
+            is_import,
+        }
+    }
+}
+
 /// Result of scanning [`LoadedLevelPackages`] and registering discovered `MissionDefinition` assets.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MissionDiscoveryReport {
     pub discovered: Vec<DiscoveredMissionAsset>,
     pub registered: usize,
-    /// `(mission_full_path, reason)` for missions that could not be registered cleanly (bounded).
+    /// Bounded sample of `(mission_full_path, reason)` pairs for missions that could not be registered cleanly
+    /// (capped at [`MAX_SKIPPED_SAMPLES`]; see [`Self::skipped_by_reason`] for exact untruncated totals).
     pub skipped: Vec<(String, String)>,
+    /// Exact per-reason skip counts across all skipped missions in this discovery pass (fixed enum key space,
+    /// bounded memory, never silently truncated).
+    pub skipped_by_reason: BTreeMap<MissionBridgeSkipReason, usize>,
+}
+
+impl MissionDiscoveryReport {
+    /// Records one skipped mission under `reason`, updating exact per-reason totals while keeping
+    /// [`Self::skipped`] sample diagnostics bounded by [`MAX_SKIPPED_SAMPLES`].
+    pub fn record_skip(&mut self, reason: MissionBridgeSkipReason, full_path: String, detail: String) {
+        let count = self.skipped_by_reason.entry(reason).or_insert(0);
+        *count = count.saturating_add(1);
+        if self.skipped.len() < MAX_SKIPPED_SAMPLES {
+            self.skipped.push((full_path, detail));
+        }
+    }
+
+    /// Exact total number of skipped missions across every [`MissionBridgeSkipReason`].
+    pub fn total_skipped(&self) -> usize {
+        self.skipped_by_reason
+            .values()
+            .fold(0usize, |acc, &n| acc.saturating_add(n))
+    }
+
+    /// Exact skip count recorded for `reason`.
+    pub fn skipped_count(&self, reason: MissionBridgeSkipReason) -> usize {
+        self.skipped_by_reason.get(&reason).copied().unwrap_or(0)
+    }
+
+    /// Number of skipped missions whose detailed `(path, reason)` strings were omitted because
+    /// [`Self::skipped`] reached [`MAX_SKIPPED_SAMPLES`] (their counts remain exact in [`Self::skipped_by_reason`]).
+    pub fn skipped_samples_omitted(&self) -> usize {
+        self.total_skipped().saturating_sub(self.skipped.len())
+    }
 }
 
 /// Snapshot of one objective in an active mission's current set (`Send` across threads for HUD/play consumers).
@@ -251,6 +324,24 @@ fn canonical_mission_dedup_key(asset: &DiscoveredMissionAsset) -> String {
 /// Canonical ASCII-lowercase lookup key for cached interactive actor [`Provider`]s.
 fn canonical_actor_key(actor_key: &str) -> String {
     actor_key.trim().to_ascii_lowercase()
+}
+
+/// Classifies a `register_mission` error string into a bounded [`MissionBridgeSkipReason`] bucket.
+fn classify_register_error(reason: &str) -> MissionBridgeSkipReason {
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("registry cap") {
+        MissionBridgeSkipReason::RegistryCapReached
+    } else if lower.contains("not found")
+        || lower.contains("no such")
+        || lower.contains("missing")
+        || lower.contains("not loaded")
+        || lower.contains("unknown package")
+        || lower.contains("cannot find")
+    {
+        MissionBridgeSkipReason::PackageOrExportMissing
+    } else {
+        MissionBridgeSkipReason::DecodeOrInitFailed
+    }
 }
 
 impl WorldMissionBridge {
@@ -443,12 +534,24 @@ impl WorldMissionBridge {
         packages: &LoadedLevelPackages,
     ) -> MissionDiscoveryReport {
         let discovered = Self::discover_mission_definitions(packages);
+        self.register_discovered_assets(vm, &discovered)
+    }
+
+    /// Registers a slice of [`DiscoveredMissionAsset`]s onto this bridge, aggregating every skipped asset
+    /// into exact per-reason counts in [`MissionDiscoveryReport::skipped_by_reason`] while bounding the
+    /// detailed [`MissionDiscoveryReport::skipped`] sample list by [`MAX_SKIPPED_SAMPLES`].
+    pub fn register_discovered_assets(
+        &mut self,
+        vm: &mut Vm,
+        discovered: &[DiscoveredMissionAsset],
+    ) -> MissionDiscoveryReport {
         let mut report = MissionDiscoveryReport {
-            discovered: discovered.clone(),
+            discovered: discovered.to_vec(),
             registered: 0,
             skipped: Vec::new(),
+            skipped_by_reason: BTreeMap::new(),
         };
-        for asset in &discovered {
+        for asset in discovered {
             let owner_pkg_str = if asset.is_import {
                 "Startup"
             } else {
@@ -466,20 +569,19 @@ impl WorldMissionBridge {
                 continue;
             }
             if self.missions.len() >= MAX_REGISTERED_MISSIONS {
-                if report.skipped.len() < MAX_DISCOVERED_MISSIONS {
-                    report.skipped.push((
-                        asset.full_path.clone(),
-                        format!("mission registry cap ({MAX_REGISTERED_MISSIONS}) reached"),
-                    ));
-                }
+                report.record_skip(
+                    MissionBridgeSkipReason::RegistryCapReached,
+                    asset.full_path.clone(),
+                    format!("mission registry cap ({MAX_REGISTERED_MISSIONS}) reached"),
+                );
                 continue;
             }
             let Ok(pkg_name) = PackageName::parse(owner_pkg_str) else {
-                if report.skipped.len() < MAX_DISCOVERED_MISSIONS {
-                    report
-                        .skipped
-                        .push((asset.full_path.clone(), format!("invalid package name {owner_pkg_str}")));
-                }
+                report.record_skip(
+                    MissionBridgeSkipReason::InvalidPackageName,
+                    asset.full_path.clone(),
+                    format!("invalid package name {owner_pkg_str}"),
+                );
                 continue;
             };
             let before = self.missions.len();
@@ -490,9 +592,8 @@ impl WorldMissionBridge {
                     }
                 }
                 Err(reason) => {
-                    if report.skipped.len() < MAX_DISCOVERED_MISSIONS {
-                        report.skipped.push((asset.full_path.clone(), reason));
-                    }
+                    let kind = classify_register_error(&reason);
+                    report.record_skip(kind, asset.full_path.clone(), reason);
                 }
             }
         }

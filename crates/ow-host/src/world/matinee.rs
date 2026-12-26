@@ -67,8 +67,9 @@
 
 use std::rc::Rc;
 
-use ow_core::{DetMap, DetSet, NotYet, ParityMode};
+use ow_core::num::{atan2_f64, round_half_even, sqrt_f64, trunc_i64_wrap_i32};
 use ow_core::units::Rotator;
+use ow_core::{DetMap, DetSet, NotYet, ParityMode};
 use ow_object::heap::ObjectSpace;
 use ow_object::ids::{ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
@@ -572,10 +573,112 @@ pub struct MatineePresentationFrame {
     pub material_scalars: Vec<MaterialScalarCommand>,
 }
 
+/// Structured categorization of Matinee features/tracks skipped or degraded during live-play
+/// `ParityMode::Off` (`UNVERIFIED` in game). Fixed-variant enum key space guarantees exact per-reason
+/// totals with bounded memory and zero silent truncation.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MatineeSkipReason {
+    /// Unrelated Kismet graph incompleteness degraded during live-play startup.
+    GraphIncomplete,
+    /// `SeqAct_Interp` activation arrived with an unknown `InputLinkIdx`.
+    UnknownInputLinkIdx,
+    /// `SeqAct_Interp.bIsSkipped` was set.
+    OpMarkedSkipped,
+    /// `SeqAct_Interp.bInterpForPathBuilding` was set.
+    OpForPathBuilding,
+    /// `SeqAct_Interp.PlayRate < 0.0`.
+    NegativePlayRate,
+    /// Linked `SeqVar_*` class is unread/unsupported.
+    UnreadVariableClass,
+    /// `InterpTrackMove` carries non-empty `SubTracks` (evaluated via legacy `PosTrack`/`EulerTrack`).
+    MoveSubTracks,
+    /// `InterpTrackMove` carries non-empty `LookupTrack` group keys.
+    MoveLookupTrack,
+    /// `InterpTrackMove` has an unsupported `MoveFrame` enum value.
+    MoveUnsupportedFrame,
+    /// `InterpTrackMove` has an unsupported `RotMode` enum value.
+    MoveUnsupportedRotMode,
+    /// `InterpTrackMove` with `IMR_LookAtGroup` had an unset `LookAtGroupName` or missing/destroyed target actor.
+    LookAtGroupMissingTarget,
+    /// `InterpTrackMove` with `IMR_LookAtGroup` had a zero-length or non-finite delta to its target actor.
+    LookAtGroupDegenerateDelta,
+    /// `InterpTrackMove` could not read its bound actor's transform or base transform.
+    MoveUnreadableTransform,
+    /// `InterpTrackMove` attached-actor propagation preflight or update was skipped.
+    MoveAttachedUpdateSkipped,
+    /// `InterpTrackAnimControl` had `bEnableRootMotion = true`.
+    AnimRootMotion,
+    /// An `InterpTrack` class is unsupported or failed decoding.
+    UnsupportedTrackClass,
+}
+
+/// Paired live-play skip sink updating both legacy capped string keys (`skipped_diagnostics`) and
+/// exact untruncated [`MatineeSkipReason`] counters (`skip_reason_counts`).
+struct LiveSkipSink<'a> {
+    strings: &'a mut DetMap<String, usize>,
+    reasons: &'a mut DetMap<MatineeSkipReason, usize>,
+}
+
+impl LiveSkipSink<'_> {
+    fn record(&mut self, reason: MatineeSkipReason, key: String, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        super::insert_capped_diag(self.strings, key, delta);
+        let slot = self.reasons.entry(reason).or_insert(0);
+        *slot = slot.saturating_add(delta);
+    }
+
+    fn reborrow(&mut self) -> LiveSkipSink<'_> {
+        LiveSkipSink {
+            strings: self.strings,
+            reasons: self.reasons,
+        }
+    }
+}
+
+/// Evaluates a UE3 look-at orientation (`Rotator`, roll `0`) aiming from `origin` toward `target` in the
+/// X-forward / Y-right / Z-up engine frame (`crate::frame::rotator_axes`; `UNVERIFIED` in game).
+///
+/// Returns `None` when any coordinate is non-finite or when `target - origin` is zero-length / degenerate
+/// (`len_sq <= 1e-12`).
+pub fn eval_look_at_rotator(origin: [f32; 3], target: [f32; 3]) -> Option<Rotator> {
+    if !origin.iter().all(|v| v.is_finite()) || !target.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let dx = f64::from(target[0]) - f64::from(origin[0]);
+    let dy = f64::from(target[1]) - f64::from(origin[1]);
+    let dz = f64::from(target[2]) - f64::from(origin[2]);
+    let len_sq = dx * dx + dy * dy + dz * dz;
+    if !(len_sq.is_finite() && len_sq > 1e-12) {
+        return None;
+    }
+    let horiz = sqrt_f64(dx * dx + dy * dy);
+    if !horiz.is_finite() {
+        return None;
+    }
+    let yaw_rad = if horiz > 1e-9 { atan2_f64(dy, dx) } else { 0.0 };
+    let pitch_rad = atan2_f64(dz, horiz);
+    if !(yaw_rad.is_finite() && pitch_rad.is_finite()) {
+        return None;
+    }
+    let scale = crate::frame::HALF_TURN / std::f64::consts::PI;
+    let yaw = crate::frame::normalize_axis(trunc_i64_wrap_i32(round_half_even(yaw_rad * scale)));
+    let pitch = crate::frame::normalize_axis(trunc_i64_wrap_i32(round_half_even(pitch_rad * scale)));
+    Some(Rotator::new(pitch, yaw, 0))
+}
+
 /// One instantiated track inside a [`GroupInst`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum TrackInst {
     Move(track::MoveTrackInst),
+    /// `InterpTrackMove` with `RotMode == IMR_LookAtGroup` (live-play `ParityMode::Off`; `UNVERIFIED` in game):
+    /// moves the actor via `inst` and overrides its rotation to aim at the actor bound to `look_at_group`.
+    MoveLookAt {
+        inst: track::MoveTrackInst,
+        look_at_group: Option<String>,
+    },
     Event(track::EventTrackInst),
     Visibility(track::VisibilityTrackInst),
     Toggle(track::ToggleTrackInst),
@@ -712,6 +815,8 @@ pub struct MatineeRuntime {
     activations: usize,
     /// Structured counts of skipped/deferred Matinee features in live-play `ParityMode::Off`.
     skipped_diagnostics: DetMap<String, usize>,
+    /// Exact structured breakdown of skipped/deferred Matinee features keyed by [`MatineeSkipReason`].
+    skip_reason_counts: DetMap<MatineeSkipReason, usize>,
     /// When true, `KismetRuntime` owns `SeqAct_Interp` activation (no auto-start of `Start::AtLoad` ops in
     /// `tick_inner`, auto-registers ops activated by Kismet, and preserves frame presentation across
     /// `activate()` + `tick()` within the same frame; UNVERIFIED).
@@ -767,6 +872,7 @@ impl MatineeRuntime {
             live_play_diagnostics: false,
             activations: 0,
             skipped_diagnostics: DetMap::new(),
+            skip_reason_counts: DetMap::new(),
             kismet_driven: false,
         }
     }
@@ -839,14 +945,19 @@ impl MatineeRuntime {
     }
 
     /// Enables or disables live-play `ParityMode::Off` diagnostic fallbacks for unsupported Matinee tracks,
-    /// `bIsSkipped` / `bInterpForPathBuilding`, `SubTracks` / `IMR_LookAtGroup`, and unrelated graph incompleteness
-    /// (UNVERIFIED). Has no effect in `ParityMode::Reference`, which always refuses strictly.
+    /// `bIsSkipped` / `bInterpForPathBuilding`, `SubTracks`, and unrelated graph incompleteness
+    /// (while evaluating `IMR_LookAtGroup` look-at overrides cleanly; UNVERIFIED). Has no effect in
+    /// `ParityMode::Reference`, which always refuses strictly.
     pub fn with_live_play_diagnostics(mut self, enabled: bool) -> Self {
         self.live_play_diagnostics = enabled;
         if enabled {
+            let mut sink = LiveSkipSink {
+                strings: &mut self.skipped_diagnostics,
+                reasons: &mut self.skip_reason_counts,
+            };
             for (why, &n) in &self.graph_incomplete {
-                super::insert_capped_diag(
-                    &mut self.skipped_diagnostics,
+                sink.record(
+                    MatineeSkipReason::GraphIncomplete,
                     format!("KismetGraph.incomplete:{why}"),
                     n,
                 );
@@ -868,6 +979,24 @@ impl MatineeRuntime {
     /// Structured counts of Matinee tracks/flags/variables skipped or degraded during live-play `ParityMode::Off`.
     pub fn skipped_diagnostics(&self) -> &DetMap<String, usize> {
         &self.skipped_diagnostics
+    }
+
+    /// Exact structured breakdown of skipped/deferred Matinee features by [`MatineeSkipReason`]
+    /// (bounded fixed-variant enum map; never loses counts to key-cap overflow).
+    pub fn skip_reason_counts(&self) -> &DetMap<MatineeSkipReason, usize> {
+        &self.skip_reason_counts
+    }
+
+    /// Exact count recorded for a single [`MatineeSkipReason`].
+    pub fn skip_reason_count(&self, reason: MatineeSkipReason) -> usize {
+        self.skip_reason_counts.get(&reason).copied().unwrap_or(0)
+    }
+
+    /// Exact total count of all recorded Matinee skips across every [`MatineeSkipReason`].
+    pub fn total_skips(&self) -> usize {
+        self.skip_reason_counts
+            .values()
+            .fold(0usize, |acc, &n| acc.saturating_add(n))
     }
 
     /// Registers a single `SeqAct_Interp` op directly (useful for synthetic unit tests).
@@ -989,7 +1118,10 @@ impl MatineeRuntime {
             input,
             &mut self.last_presentation,
             &mut self.last_visibility_overrides,
-            live_off.then_some(&mut self.skipped_diagnostics),
+            live_off.then_some(LiveSkipSink {
+                strings: &mut self.skipped_diagnostics,
+                reasons: &mut self.skip_reason_counts,
+            }),
         );
         match result {
             Ok(activated) => {
@@ -1040,12 +1172,18 @@ impl MatineeRuntime {
                     let input = match Input::from_index(raw_idx) {
                         Some(i) => i,
                         None if self.live_play_diagnostics => {
-                            super::insert_capped_diag(
-                                &mut self.skipped_diagnostics,
+                            let mut sink = LiveSkipSink {
+                                strings: &mut self.skipped_diagnostics,
+                                reasons: &mut self.skip_reason_counts,
+                            };
+                            sink.record(
+                                MatineeSkipReason::UnknownInputLinkIdx,
                                 format!("SeqAct_Interp.UnknownInputLinkIdx({raw_idx})"),
                                 1,
                             );
-                            self.ops.get_mut(&op).unwrap().pending_at_load = false;
+                            if let Some(entry) = self.ops.get_mut(&op) {
+                                entry.pending_at_load = false;
+                            }
                             continue;
                         }
                         None => {
@@ -1075,7 +1213,10 @@ impl MatineeRuntime {
                 dt,
                 &mut self.last_presentation,
                 &mut self.last_visibility_overrides,
-                live_off.then_some(&mut self.skipped_diagnostics),
+                live_off.then_some(LiveSkipSink {
+                    strings: &mut self.skipped_diagnostics,
+                    reasons: &mut self.skip_reason_counts,
+                }),
             )?;
         }
         if let Some(cam) = &mut self.last_presentation.director_camera {
@@ -1109,19 +1250,23 @@ fn read_op_snapshot(
     space: &ObjectSpace,
     op: ObjRef,
     fallback_position: f32,
-    mut skipped: Option<&mut DetMap<String, usize>>,
+    mut skipped: Option<LiveSkipSink<'_>>,
 ) -> Result<Option<OpSnapshot>, VmError> {
     let bad = |e: String| NotYet::not_read(format!("SeqAct_Interp property validation failed: {e}"), KISMET_RECORD);
     if opt_scalar_bool(space, op, "bIsSkipped", false).map_err(&bad)? {
-        if let Some(diag) = skipped.as_deref_mut() {
-            super::insert_capped_diag(diag, "SeqAct_Interp.bIsSkipped".to_string(), 1);
+        if let Some(sink) = skipped.as_mut() {
+            sink.record(MatineeSkipReason::OpMarkedSkipped, "SeqAct_Interp.bIsSkipped".to_string(), 1);
             return Ok(None);
         }
         return Err(NotYet::not_read("SeqAct_Interp with bIsSkipped set", KISMET_RECORD).into());
     }
     if opt_scalar_bool(space, op, "bInterpForPathBuilding", false).map_err(&bad)? {
-        if let Some(diag) = skipped.as_deref_mut() {
-            super::insert_capped_diag(diag, "SeqAct_Interp.bInterpForPathBuilding".to_string(), 1);
+        if let Some(sink) = skipped.as_mut() {
+            sink.record(
+                MatineeSkipReason::OpForPathBuilding,
+                "SeqAct_Interp.bInterpForPathBuilding".to_string(),
+                1,
+            );
             return Ok(None);
         }
         return Err(NotYet::not_read("SeqAct_Interp with bInterpForPathBuilding set", KISMET_RECORD).into());
@@ -1129,8 +1274,8 @@ fn read_op_snapshot(
     let position = opt_scalar_float(space, op, "Position", fallback_position).map_err(&bad)?;
     let play_rate = opt_scalar_float(space, op, "PlayRate", 1.0).map_err(&bad)?;
     if play_rate < 0.0 {
-        if let Some(diag) = skipped.as_deref_mut() {
-            super::insert_capped_diag(diag, "SeqAct_Interp.NegativePlayRate".to_string(), 1);
+        if let Some(sink) = skipped.as_mut() {
+            sink.record(MatineeSkipReason::NegativePlayRate, "SeqAct_Interp.NegativePlayRate".to_string(), 1);
             return Ok(None);
         }
         return Err(NotYet::not_read("SeqAct_Interp with negative PlayRate", KISMET_RECORD).into());
@@ -1162,7 +1307,7 @@ fn build_group_instances(
     vm: &mut Vm,
     op: ObjRef,
     start_position: f32,
-    mut skipped: Option<&mut DetMap<String, usize>>,
+    mut skipped: Option<LiveSkipSink<'_>>,
 ) -> Result<(Option<ObjRef>, f32, Vec<GroupInst>, Vec<String>), VmError> {
     let links = match scalar_prop_opt(&vm.space, op, "VariableLinks")
         .map_err(|e| NotYet::not_read(format!("SeqAct_Interp.VariableLinks: {e}"), KISMET_RECORD))?
@@ -1250,8 +1395,12 @@ fn build_group_instances(
                     }
                 }
             } else if !super::NO_ACTOR_VARIABLES.contains(&class.as_str()) {
-                if let Some(diag) = skipped.as_deref_mut() {
-                    super::insert_capped_diag(diag, format!("SeqAct_Interp.UnreadVar:{class}"), 1);
+                if let Some(sink) = skipped.as_mut() {
+                    sink.record(
+                        MatineeSkipReason::UnreadVariableClass,
+                        format!("SeqAct_Interp.UnreadVar:{class}"),
+                        1,
+                    );
                 } else {
                     return Err(NotYet::not_read(
                         format!("SeqAct_Interp linked variable of unread class {class}"),
@@ -1399,7 +1548,7 @@ fn build_group_instances(
                     actor,
                     start_position,
                     &mut presentation_tracks,
-                    skipped.as_deref_mut(),
+                    skipped.as_mut().map(LiveSkipSink::reborrow),
                 )?;
                 tracks.push(bound);
             }
@@ -1764,22 +1913,49 @@ fn instantiate_track(
     actor: Option<ObjRef>,
     start_position: f32,
     presentation_tracks: &mut Vec<String>,
-    mut skipped: Option<&mut DetMap<String, usize>>,
+    mut skipped: Option<LiveSkipSink<'_>>,
 ) -> Result<BoundTrack, VmError> {
     let t_class_id = vm.space.heap.get(t)?.class;
     let t_class_path = ow_attr::eval::class_path(&vm.space, t);
     let leaf = t_class_path.rsplit('.').next().unwrap_or_default();
 
     if is_class_or_child(&vm.space, t_class_id, &t_class_path, MOVE_TRACK_CLASS) {
-        let parsed = match skipped.as_deref_mut() {
-            Some(diag) => match track::read_move_live_play(&vm.space, t, diag) {
-                Ok(p) => p,
-                Err(_) => {
-                    super::insert_capped_diag(diag, format!("InterpTrack.ReadError:{t_class_path}"), 1);
-                    presentation_tracks.push(t_class_path.clone());
-                    return Ok(BoundTrack { gate, inst: TrackInst::PresentationNoOp(t_class_path) });
+        let mut is_look_at_group = false;
+        let parsed = match skipped.as_mut() {
+            Some(sink) => {
+                let mut local_diag: DetMap<String, usize> = DetMap::new();
+                let res = track::read_move_live_play(&vm.space, t, &mut local_diag);
+                for (k, v) in local_diag {
+                    if k == "InterpTrackMove.RotMode(IMR_LookAtGroup)" {
+                        is_look_at_group = true;
+                        continue;
+                    }
+                    let reason = if k == "InterpTrackMove.SubTracks" {
+                        MatineeSkipReason::MoveSubTracks
+                    } else if k == "InterpTrackMove.LookupTrack" {
+                        MatineeSkipReason::MoveLookupTrack
+                    } else if k.starts_with("InterpTrackMove.MoveFrame") {
+                        MatineeSkipReason::MoveUnsupportedFrame
+                    } else if k.starts_with("InterpTrackMove.RotMode") {
+                        MatineeSkipReason::MoveUnsupportedRotMode
+                    } else {
+                        MatineeSkipReason::UnsupportedTrackClass
+                    };
+                    sink.record(reason, k, v);
                 }
-            },
+                match res {
+                    Ok(p) => p,
+                    Err(_) => {
+                        sink.record(
+                            MatineeSkipReason::UnsupportedTrackClass,
+                            format!("InterpTrack.ReadError:{t_class_path}"),
+                            1,
+                        );
+                        presentation_tracks.push(t_class_path.clone());
+                        return Ok(BoundTrack { gate, inst: TrackInst::PresentationNoOp(t_class_path) });
+                    }
+                }
+            }
             None => track::read_move(&vm.space, t)?,
         };
         let inst = match actor {
@@ -1787,8 +1963,12 @@ fn instantiate_track(
                 let (loc, rot) = match transform(&vm.space, a) {
                     Ok(pose) => pose,
                     Err(why) => {
-                        if let Some(diag) = skipped.as_deref_mut() {
-                            super::insert_capped_diag(diag, format!("InterpTrackMove.UnreadableActorTransform:{why}"), 1);
+                        if let Some(sink) = skipped.as_mut() {
+                            sink.record(
+                                MatineeSkipReason::MoveUnreadableTransform,
+                                format!("InterpTrackMove.UnreadableActorTransform:{why}"),
+                                1,
+                            );
                             return Ok(BoundTrack { gate, inst: TrackInst::PresentationNoOp(t_class_path) });
                         }
                         return Err(NotYet::not_read(
@@ -1799,8 +1979,12 @@ fn instantiate_track(
                     }
                 };
                 if let Err(err) = plan_attached_updates(vm, a, loc, rot) {
-                    if let Some(diag) = skipped.as_deref_mut() {
-                        super::insert_capped_diag(diag, "InterpTrackMove.AttachedPreflightSkipped".to_string(), 1);
+                    if let Some(sink) = skipped.as_mut() {
+                        sink.record(
+                            MatineeSkipReason::MoveAttachedUpdateSkipped,
+                            "InterpTrackMove.AttachedPreflightSkipped".to_string(),
+                            1,
+                        );
                     } else {
                         return Err(err);
                     }
@@ -1808,8 +1992,12 @@ fn instantiate_track(
                 let base = match read_base_transform(&vm.space, a) {
                     Ok(b) => b,
                     Err(err) => {
-                        if let Some(diag) = skipped.as_deref_mut() {
-                            super::insert_capped_diag(diag, "InterpTrackMove.BaseTransformSkipped".to_string(), 1);
+                        if let Some(sink) = skipped.as_mut() {
+                            sink.record(
+                                MatineeSkipReason::MoveUnreadableTransform,
+                                "InterpTrackMove.BaseTransformSkipped".to_string(),
+                                1,
+                            );
                             None
                         } else {
                             return Err(err);
@@ -1820,6 +2008,15 @@ fn instantiate_track(
             }
             _ => track::MoveTrackInst { track: parsed, initial: track::RigidTransform::IDENTITY },
         };
+        if is_look_at_group {
+            let look_at_group = scalar_prop_opt(&vm.space, t, "LookAtGroupName")
+                .ok()
+                .flatten()
+                .and_then(|(v, _)| text_of(vm, v))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("None"));
+            return Ok(BoundTrack { gate, inst: TrackInst::MoveLookAt { inst, look_at_group } });
+        }
         return Ok(BoundTrack { gate, inst: TrackInst::Move(inst) });
     }
     if is_class_or_child(&vm.space, t_class_id, &t_class_path, EVENT_TRACK_CLASS) {
@@ -1898,8 +2095,12 @@ fn instantiate_track(
     if is_class_or_child(&vm.space, t_class_id, &t_class_path, ANIM_CONTROL_TRACK_CLASS) {
         let parsed = track::read_anim_control(&vm.space, t)?;
         if parsed.enable_root_motion && actor.is_some() {
-            if let Some(diag) = skipped.as_deref_mut() {
-                super::insert_capped_diag(diag, "InterpTrackAnimControl.bEnableRootMotion".to_string(), 1);
+            if let Some(sink) = skipped.as_mut() {
+                sink.record(
+                    MatineeSkipReason::AnimRootMotion,
+                    "InterpTrackAnimControl.bEnableRootMotion".to_string(),
+                    1,
+                );
             } else {
                 return Err(NotYet::layer_absent(
                     "InterpTrackAnimControl with bEnableRootMotion set",
@@ -1913,8 +2114,12 @@ fn instantiate_track(
         return Ok(BoundTrack { gate, inst: TrackInst::AnimControl(parsed) });
     }
 
-    if let Some(diag) = skipped.as_deref_mut() {
-        super::insert_capped_diag(diag, format!("InterpTrack.Unsupported:{t_class_path}"), 1);
+    if let Some(sink) = skipped.as_mut() {
+        sink.record(
+            MatineeSkipReason::UnsupportedTrackClass,
+            format!("InterpTrack.Unsupported:{t_class_path}"),
+            1,
+        );
         presentation_tracks.push(t_class_path.clone());
         return Ok(BoundTrack { gate, inst: TrackInst::PresentationNoOp(t_class_path) });
     }
@@ -2064,9 +2269,9 @@ fn activate_inactive(
     input: Input,
     presentation: &mut MatineePresentationFrame,
     visibility_overrides: &mut Vec<(String, bool)>,
-    mut skipped: Option<&mut DetMap<String, usize>>,
+    mut skipped: Option<LiveSkipSink<'_>>,
 ) -> Result<bool, VmError> {
-    let Some(snap) = read_op_snapshot(&vm.space, state.op, state.position, skipped.as_deref_mut())? else {
+    let Some(snap) = read_op_snapshot(&vm.space, state.op, state.position, skipped.as_mut().map(LiveSkipSink::reborrow))? else {
         return Ok(false);
     };
     // Rewind Position to 0 BEFORE building group instances when Play arrives with bRewindOnPlay
@@ -2077,7 +2282,7 @@ fn activate_inactive(
         snap.position
     };
     let (interp_data, interp_length, groups, presentation_tracks) =
-        build_group_instances(vm, state.op, start_pos, skipped.as_deref_mut())?;
+        build_group_instances(vm, state.op, start_pos, skipped.as_mut().map(LiveSkipSink::reborrow))?;
 
     // Commit validated snapshot & group instances.
     state.position = start_pos;
@@ -2114,7 +2319,7 @@ fn activate_inactive(
 
     match input {
         Input::Play => {
-            run_play_action(vm, state, presentation, visibility_overrides, skipped.as_deref_mut())?;
+            run_play_action(vm, state, presentation, visibility_overrides, skipped.as_mut().map(LiveSkipSink::reborrow))?;
         }
         Input::Reverse => {
             state.playing = true;
@@ -2137,7 +2342,7 @@ fn activate_inactive(
                 true,
                 presentation,
                 visibility_overrides,
-                skipped.as_deref_mut(),
+                skipped.as_mut().map(LiveSkipSink::reborrow),
             )?;
             state.playing = false;
             state.paused = false;
@@ -2155,7 +2360,7 @@ fn run_play_action(
     state: &mut OpRuntime,
     presentation: &mut MatineePresentationFrame,
     visibility_overrides: &mut Vec<(String, bool)>,
-    mut skipped: Option<&mut DetMap<String, usize>>,
+    mut skipped: Option<LiveSkipSink<'_>>,
 ) -> Result<(), VmError> {
     if state.force_start_pos && !state.playing {
         update_interp(
@@ -2166,7 +2371,7 @@ fn run_play_action(
             false,
             presentation,
             visibility_overrides,
-            skipped.as_deref_mut(),
+            skipped.as_mut().map(LiveSkipSink::reborrow),
         )?;
     } else if state.rewind_on_play && (!state.playing || state.rewind_if_already_playing) {
         if state.no_reset_on_rewind {
@@ -2180,8 +2385,11 @@ fn run_play_action(
                 })?;
                 let base = read_base_transform(&vm.space, actor)?;
                 for t in &mut g.tracks {
-                    if let TrackInst::Move(m) = &mut t.inst {
-                        m.rebaseline(loc, rot, base)?;
+                    match &mut t.inst {
+                        TrackInst::Move(m) | TrackInst::MoveLookAt { inst: m, .. } => {
+                            m.rebaseline(loc, rot, base)?;
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -2194,7 +2402,7 @@ fn run_play_action(
             false,
             presentation,
             visibility_overrides,
-            skipped.as_deref_mut(),
+            skipped.as_mut().map(LiveSkipSink::reborrow),
         )?;
     }
     state.playing = true;
@@ -2210,7 +2418,7 @@ fn update_op(
     dt: f32,
     presentation: &mut MatineePresentationFrame,
     visibility_overrides: &mut Vec<(String, bool)>,
-    mut skipped: Option<&mut DetMap<String, usize>>,
+    mut skipped: Option<LiveSkipSink<'_>>,
 ) -> Result<(), VmError> {
     if state.skip_next_update {
         state.skip_next_update = false;
@@ -2221,7 +2429,7 @@ fn update_op(
     if state.playing && inputs[Input::Pause.index()] {
         state.paused = !state.paused;
     } else if inputs[Input::Play.index()] {
-        run_play_action(vm, state, presentation, visibility_overrides, skipped.as_deref_mut())?;
+        run_play_action(vm, state, presentation, visibility_overrides, skipped.as_mut().map(LiveSkipSink::reborrow))?;
     } else if inputs[Input::Reverse.index()] {
         state.playing = true;
         state.reverse = true;
@@ -2241,7 +2449,7 @@ fn update_op(
     for slot in &mut state.pending_inputs[0..5] {
         *slot = false;
     }
-    step_interp(vm, state, dt, presentation, visibility_overrides, skipped.as_deref_mut())?;
+    step_interp(vm, state, dt, presentation, visibility_overrides, skipped.as_mut().map(LiveSkipSink::reborrow))?;
     sync_op_to_heap(vm, state)?;
     Ok(())
 }
@@ -2270,7 +2478,7 @@ fn step_interp(
     dt: f32,
     presentation: &mut MatineePresentationFrame,
     visibility_overrides: &mut Vec<(String, bool)>,
-    mut skipped: Option<&mut DetMap<String, usize>>,
+    mut skipped: Option<LiveSkipSink<'_>>,
 ) -> Result<(), VmError> {
     if !state.playing || state.paused || state.interp_data.is_none() {
         return Ok(());
@@ -2287,35 +2495,35 @@ fn step_interp(
     if !state.reverse {
         let new_pos = state.position + delta;
         if new_pos <= length {
-            update_interp(vm, state, new_pos, false, false, presentation, visibility_overrides, skipped.as_deref_mut())?;
+            update_interp(vm, state, new_pos, false, false, presentation, visibility_overrides, skipped.as_mut().map(LiveSkipSink::reborrow))?;
         } else if !state.looping {
-            update_interp(vm, state, length, false, false, presentation, visibility_overrides, skipped.as_deref_mut())?;
+            update_interp(vm, state, length, false, false, presentation, visibility_overrides, skipped.as_mut().map(LiveSkipSink::reborrow))?;
             state.playing = false;
             state.paused = false;
         } else {
-            update_interp(vm, state, length, false, false, presentation, visibility_overrides, skipped.as_deref_mut())?;
-            update_interp(vm, state, 0.0, true, false, presentation, visibility_overrides, skipped.as_deref_mut())?;
+            update_interp(vm, state, length, false, false, presentation, visibility_overrides, skipped.as_mut().map(LiveSkipSink::reborrow))?;
+            update_interp(vm, state, 0.0, true, false, presentation, visibility_overrides, skipped.as_mut().map(LiveSkipSink::reborrow))?;
             if length > 0.0 {
                 let rem = new_pos.rem_euclid(length);
                 let wrapped = if rem.is_finite() { rem.clamp(0.0, length) } else { 0.0 };
-                update_interp(vm, state, wrapped, false, false, presentation, visibility_overrides, skipped.as_deref_mut())?;
+                update_interp(vm, state, wrapped, false, false, presentation, visibility_overrides, skipped.as_mut().map(LiveSkipSink::reborrow))?;
             }
         }
     } else {
         let new_pos = state.position - delta;
         if new_pos >= 0.0 {
-            update_interp(vm, state, new_pos, false, false, presentation, visibility_overrides, skipped.as_deref_mut())?;
+            update_interp(vm, state, new_pos, false, false, presentation, visibility_overrides, skipped.as_mut().map(LiveSkipSink::reborrow))?;
         } else if !state.looping {
-            update_interp(vm, state, 0.0, false, false, presentation, visibility_overrides, skipped.as_deref_mut())?;
+            update_interp(vm, state, 0.0, false, false, presentation, visibility_overrides, skipped.as_mut().map(LiveSkipSink::reborrow))?;
             state.playing = false;
             state.paused = false;
         } else {
-            update_interp(vm, state, 0.0, false, false, presentation, visibility_overrides, skipped.as_deref_mut())?;
-            update_interp(vm, state, length, true, false, presentation, visibility_overrides, skipped.as_deref_mut())?;
+            update_interp(vm, state, 0.0, false, false, presentation, visibility_overrides, skipped.as_mut().map(LiveSkipSink::reborrow))?;
+            update_interp(vm, state, length, true, false, presentation, visibility_overrides, skipped.as_mut().map(LiveSkipSink::reborrow))?;
             if length > 0.0 {
                 let rem = new_pos.rem_euclid(length);
                 let wrapped = if rem.is_finite() { rem.clamp(0.0, length) } else { 0.0 };
-                update_interp(vm, state, wrapped, false, false, presentation, visibility_overrides, skipped.as_deref_mut())?;
+                update_interp(vm, state, wrapped, false, false, presentation, visibility_overrides, skipped.as_mut().map(LiveSkipSink::reborrow))?;
             }
         }
     }
@@ -2332,7 +2540,7 @@ fn update_interp(
     last_frame_only: bool,
     presentation: &mut MatineePresentationFrame,
     visibility_overrides: &mut Vec<(String, bool)>,
-    mut skipped: Option<&mut DetMap<String, usize>>,
+    mut skipped: Option<LiveSkipSink<'_>>,
 ) -> Result<(), VmError> {
     let length = state.interp_length;
     let clamped = new_pos.clamp(0.0, length);
@@ -2348,12 +2556,14 @@ fn update_interp(
 
     // Collect enabled output link descriptions on `state.op` for InterpTrackEvent firing.
     let enabled_outputs = enabled_output_descs(vm, state.op);
-    // Snapshot group names -> actors for InterpTrackDirector cut resolution (§5.7).
+    // Snapshot group names -> actors for InterpTrackDirector cut resolution (§5.7) and IMR_LookAtGroup targets.
     let group_actors_snapshot: Vec<(String, Option<ObjRef>)> =
         state.groups.iter().map(|g| (g.group_name.clone(), g.actor)).collect();
     // Active director cut resolved during this update; its ViewTarget pose and FOVAngle are
-    // sampled AFTER all camera groups finish evaluating Move / FloatProp tracks at `clamped`.
+    // sampled AFTER all camera groups finish evaluating Move / LookAt / FloatProp tracks at `clamped`.
     let mut active_director_cut: Option<(ObjRef, String, f32)> = None;
+    // Deferred `IMR_LookAtGroup` orientation overrides resolved after all groups finish moving.
+    let mut pending_look_ats: Vec<(ObjRef, [f32; 3], Rotator, Option<String>)> = Vec::new();
 
     for idx in order {
         let g = &mut state.groups[idx];
@@ -2377,8 +2587,12 @@ fn update_interp(
                     let base = match read_base_transform(&vm.space, actor) {
                         Ok(b) => b,
                         Err(err) => {
-                            if let Some(diag) = skipped.as_deref_mut() {
-                                super::insert_capped_diag(diag, "InterpTrackMove.BaseTransformSkipped".to_string(), 1);
+                            if let Some(sink) = skipped.as_mut() {
+                                sink.record(
+                                    MatineeSkipReason::MoveUnreadableTransform,
+                                    "InterpTrackMove.BaseTransformSkipped".to_string(),
+                                    1,
+                                );
                                 None
                             } else {
                                 return Err(err);
@@ -2394,8 +2608,12 @@ fn update_interp(
                     let attached_updates = match plan_attached_updates(vm, actor, new_loc, effective_rot) {
                         Ok(u) => u,
                         Err(err) => {
-                            if let Some(diag) = skipped.as_deref_mut() {
-                                super::insert_capped_diag(diag, "InterpTrackMove.AttachedUpdateSkipped".to_string(), 1);
+                            if let Some(sink) = skipped.as_mut() {
+                                sink.record(
+                                    MatineeSkipReason::MoveAttachedUpdateSkipped,
+                                    "InterpTrackMove.AttachedUpdateSkipped".to_string(),
+                                    1,
+                                );
                                 Vec::new()
                             } else {
                                 return Err(err);
@@ -2404,6 +2622,31 @@ fn update_interp(
                     };
                     write_actor_pose(&mut vm.space, actor, new_loc, new_rot, move_inst.track.rot_mode)?;
                     apply_attached_updates(&mut vm.space, &attached_updates)?;
+                }
+                TrackInst::MoveLookAt { inst: move_inst, look_at_group } => {
+                    let Some(actor) = actor else { continue };
+                    let (_, current_rot) = transform(&vm.space, actor).map_err(|why| {
+                        NotYet::not_read(format!("Matinee actor transform unreadable: {why}"), KISMET_RECORD)
+                    })?;
+                    let base = match read_base_transform(&vm.space, actor) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            if let Some(sink) = skipped.as_mut() {
+                                sink.record(
+                                    MatineeSkipReason::MoveUnreadableTransform,
+                                    "InterpTrackMove.BaseTransformSkipped".to_string(),
+                                    1,
+                                );
+                                None
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    };
+                    // Move actor to evaluated position first (preserving current_rot until all groups move).
+                    let (new_loc, _) = move_inst.eval_pose(clamped, current_rot, base)?;
+                    write_actor_pose(&mut vm.space, actor, new_loc, current_rot, track::RotMode::Ignore)?;
+                    pending_look_ats.push((actor, new_loc, current_rot, look_at_group.clone()));
                 }
                 TrackInst::Event(event_inst) => {
                     let fired = event_inst.eval_step(clamped, length, state.reverse, state.playing, jump);
@@ -2633,6 +2876,93 @@ fn update_interp(
                 TrackInst::PresentationNoOp(_) => {}
             }
         }
+    }
+    // Resolve deferred `IMR_LookAtGroup` camera/actor look-at overrides after all groups have moved to
+    // their new locations at `clamped` (and before `DirectorCameraState` samples `view_target`; UNVERIFIED).
+    for (actor, actor_loc, current_rot, look_at_group) in pending_look_ats {
+        if !vm.space.heap.get(actor).is_ok_and(|o| !o.destroyed) {
+            continue;
+        }
+        let target_actor = look_at_group.as_deref().and_then(|target_name| {
+            group_actors_snapshot
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(target_name))
+                .and_then(|(_, a)| *a)
+                .filter(|&a| vm.space.heap.get(a).is_ok_and(|o| !o.destroyed))
+        });
+        let Some(target_actor) = target_actor else {
+            if let Some(sink) = skipped.as_mut() {
+                let label = look_at_group.as_deref().unwrap_or("<unset>");
+                sink.record(
+                    MatineeSkipReason::LookAtGroupMissingTarget,
+                    format!("InterpTrackMove.LookAtGroupMissingTarget({label})"),
+                    1,
+                );
+            }
+            let attached_updates = match plan_attached_updates(vm, actor, actor_loc, current_rot) {
+                Ok(u) => u,
+                Err(err) => {
+                    if let Some(sink) = skipped.as_mut() {
+                        sink.record(
+                            MatineeSkipReason::MoveAttachedUpdateSkipped,
+                            "InterpTrackMove.AttachedUpdateSkipped".to_string(),
+                            1,
+                        );
+                        Vec::new()
+                    } else {
+                        return Err(err);
+                    }
+                }
+            };
+            apply_attached_updates(&mut vm.space, &attached_updates)?;
+            continue;
+        };
+        let target_loc = match transform(&vm.space, target_actor) {
+            Ok((loc, _)) => loc,
+            Err(_) => {
+                if let Some(sink) = skipped.as_mut() {
+                    let label = look_at_group.as_deref().unwrap_or("<unset>");
+                    sink.record(
+                        MatineeSkipReason::LookAtGroupMissingTarget,
+                        format!("InterpTrackMove.LookAtGroupUnreadableTarget({label})"),
+                        1,
+                    );
+                }
+                continue;
+            }
+        };
+        let effective_rot = match eval_look_at_rotator(actor_loc, target_loc) {
+            Some(look_rot) => {
+                write_actor_pose(&mut vm.space, actor, actor_loc, look_rot, track::RotMode::Keyframed)?;
+                look_rot
+            }
+            None => {
+                if let Some(sink) = skipped.as_mut() {
+                    sink.record(
+                        MatineeSkipReason::LookAtGroupDegenerateDelta,
+                        "InterpTrackMove.LookAtGroupDegenerateDelta".to_string(),
+                        1,
+                    );
+                }
+                current_rot
+            }
+        };
+        let attached_updates = match plan_attached_updates(vm, actor, actor_loc, effective_rot) {
+            Ok(u) => u,
+            Err(err) => {
+                if let Some(sink) = skipped.as_mut() {
+                    sink.record(
+                        MatineeSkipReason::MoveAttachedUpdateSkipped,
+                        "InterpTrackMove.AttachedUpdateSkipped".to_string(),
+                        1,
+                    );
+                    Vec::new()
+                } else {
+                    return Err(err);
+                }
+            }
+        };
+        apply_attached_updates(&mut vm.space, &attached_updates)?;
     }
     if let Some((view_target, camera_group, transition_time)) = active_director_cut
         && vm.space.heap.get(view_target).is_ok_and(|o| !o.destroyed)
