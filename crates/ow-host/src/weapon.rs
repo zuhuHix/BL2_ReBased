@@ -97,8 +97,9 @@ use crate::movement::collide::{CollisionWorld, Shape};
 use crate::movement::geom::{V3, add, dot, is_finite, normalize, scale, sub};
 use crate::projectiles::sweep_segment_world_and_pawns;
 use crate::weapon_firing_data::{
-    DamageElement, MALIWAN_ELEMENTAL_PROC_BONUS_SCALE, SplashSpec, SpinUpSpec, StatusEffectSpec, TedioreThrowSpec,
-    WeaponFireKind, WeaponFiringProfile,
+    DEFAULT_DAHL_ADS_BURST_COUNT, DEFAULT_DAHL_SMG_ADS_BURST_COUNT, DamageElement,
+    MALIWAN_ELEMENTAL_PROC_BONUS_SCALE, MALIWAN_ELEMENTAL_SPLASH_BONUS_SCALE, SplashSpec, SpinUpSpec,
+    StatusEffectSpec, TedioreThrowSpec, TorgueGyrojetDescriptor, WeaponFireKind, WeaponFiringProfile,
 };
 
 /// The record a `NotYet` of H4-WEAPON names.
@@ -1441,6 +1442,12 @@ impl TedioreThrowRequest {
         };
         self.live_total_damage() * frac
     }
+
+    /// Strict remaining-magazine bonus damage (`remaining_rounds * card_damage`, `0.0` on empty magazine,
+    /// overflow-safe; `WEAPON_PROJECTILES.md:73`).
+    pub fn remaining_mag_bonus_damage(&self) -> f64 {
+        tediore_live_throw_damage(self.card_damage, self.rounds_left)
+    }
 }
 
 /// Computes live-confirmed Tediore reload-throw total damage: `card_damage * remaining_rounds.max(0)`.
@@ -1744,7 +1751,10 @@ pub const fn manufacturer_gun_feel_profile(
                 zoom_multiplier: 1.15,
             },
             per_shot_accuracy_impulse_deg: COOKED_DAHL_PISTOL_IMPULSE_DEG,
-            ads_burst_count: 3,
+            ads_burst_count: match family {
+                WeaponFamily::Smg => DEFAULT_DAHL_SMG_ADS_BURST_COUNT,
+                _ => DEFAULT_DAHL_ADS_BURST_COUNT,
+            },
             burst_shot_accuracy_impulse_scale: cooked_dahl_burst_impulse_scale(family),
             reload_time_scale: 0.95,
             mag_size_scale: 1.0,
@@ -1939,6 +1949,24 @@ pub const fn cooked_dahl_burst_impulse_scale(family: WeaponFamily) -> f64 {
 /// `AutomaticBurstCount = 1` ignores `BurstInterval` in `WillowWeapon.HandleFinishedFiring`; UNVERIFIED live).
 pub const COOKED_JAKOBS_SEMI_FIRE_INTERVAL_S: f64 = 0.06;
 pub const COOKED_JAKOBS_SNIPER_FIRE_INTERVAL_S: f64 = 0.30;
+
+/// Host stand-in Jakobs innate critical hit damage multiplier bonus (`1.25x`; `UNVERIFIED` host tuning).
+pub const JAKOBS_INNATE_CRIT_BONUS_MULT: f64 = 1.25;
+
+/// Computes Jakobs critical hit damage with its innate crit bonus (`base_damage * base_crit_mult * 1.25`),
+/// returning `0.0` on non-finite, negative, or overflowing inputs (`UNVERIFIED` host tuning).
+pub fn jakobs_crit_damage(base_damage: f64, base_crit_mult: f64) -> f64 {
+    if !(base_damage.is_finite() && base_damage >= 0.0) {
+        return 0.0;
+    }
+    let crit = if base_crit_mult.is_finite() && base_crit_mult > 0.0 {
+        base_crit_mult
+    } else {
+        2.0
+    };
+    let out = base_damage * crit * JAKOBS_INNATE_CRIT_BONUS_MULT;
+    if out.is_finite() && out >= 0.0 { out } else { 0.0 }
+}
 
 /// Cooked `Startup.upk` Hyperion negative `PerShotAccuracyImpulse` values in degrees (script-read, UNVERIFIED live).
 pub const COOKED_HYPERION_PISTOL_IMPULSE_DEG: f64 = -2.0;
@@ -2163,6 +2191,8 @@ pub const DAHL_DEFAULT_INTER_BURST_PAUSE_MULT: f64 = 2.8;
 pub const DAHL_MIN_INTER_BURST_PAUSE_S: f64 = 0.22;
 /// Host stand-in Maliwan manufacturer elemental status proc chance bonus multiplier (`1.30x`; `UNVERIFIED`).
 pub const MALIWAN_STATUS_PROC_BONUS_SCALE: f64 = MALIWAN_ELEMENTAL_PROC_BONUS_SCALE;
+/// Host stand-in Maliwan manufacturer innate elemental splash damage bonus multiplier (`1.20x`; `UNVERIFIED`).
+pub const MALIWAN_ELEMENTAL_SPLASH_BONUS: f64 = MALIWAN_ELEMENTAL_SPLASH_BONUS_SCALE;
 /// Maximum finite crosshair spread angle reported by [`ReticleFeedbackState`], degrees (`UNVERIFIED` host guard).
 pub const MAX_RETICLE_SPREAD_DEG: f64 = 45.0;
 /// Maximum finite recoil kick angle reported by [`ReticleFeedbackState`], degrees (`UNVERIFIED` host guard).
@@ -2623,6 +2653,61 @@ impl Gun {
             WeaponManufacturerFeel::Maliwan => MALIWAN_STATUS_PROC_BONUS_SCALE,
             _ => 1.0,
         }
+    }
+
+    /// Manufacturer innate critical hit damage multiplier bonus (`1.25` for Jakobs, `1.0` otherwise;
+    /// `UNVERIFIED` host tuning).
+    pub const fn manufacturer_crit_bonus_mult(&self) -> f64 {
+        match self.manufacturer_feel {
+            WeaponManufacturerFeel::Jakobs => JAKOBS_INNATE_CRIT_BONUS_MULT,
+            _ => 1.0,
+        }
+    }
+
+    /// Effective critical hit multiplier combining `base_crit_mult`, manufacturer innate crit bonus (Jakobs),
+    /// and [`WeaponSkillModifiers::crit_damage_mult`] (NaN/Inf/negative-safe; `UNVERIFIED` host tuning).
+    pub fn effective_crit_multiplier(&self, base_crit_mult: f64) -> f64 {
+        let base = if base_crit_mult.is_finite() && base_crit_mult > 0.0 {
+            base_crit_mult
+        } else {
+            2.0
+        };
+        let skill = f64::from(self.skill_modifiers.crit_damage_mult);
+        let out = base * self.manufacturer_crit_bonus_mult() * if skill.is_finite() && skill > 0.0 { skill } else { 1.0 };
+        if out.is_finite() && out >= 0.0 { out } else { 0.0 }
+    }
+
+    /// Manufacturer innate elemental splash damage bonus multiplier (`1.20` for Maliwan, `1.0` otherwise;
+    /// `UNVERIFIED` host tuning).
+    pub const fn manufacturer_elemental_splash_bonus_scale(&self) -> f64 {
+        match self.manufacturer_feel {
+            WeaponManufacturerFeel::Maliwan => MALIWAN_ELEMENTAL_SPLASH_BONUS,
+            _ => 1.0,
+        }
+    }
+
+    /// Computes effective elemental splash damage for `base_damage` using this weapon's sanitized `impact_splash`
+    /// and [`Self::manufacturer_elemental_splash_bonus_scale`] (returns `0.0` when non-elemental splash is absent
+    /// or `base_damage` is non-finite/negative; `UNVERIFIED` host rule).
+    pub fn effective_maliwan_splash_damage(&self, base_damage: f64) -> f64 {
+        if !(base_damage.is_finite() && base_damage >= 0.0) {
+            return 0.0;
+        }
+        let profile = self.effective_firing_profile();
+        let Some(splash) = profile.impact_splash.and_then(SplashSpec::sanitized) else {
+            return 0.0;
+        };
+        if !splash.element.has_status_effect() {
+            return 0.0;
+        }
+        let out = base_damage * splash.damage_scale * self.manufacturer_elemental_splash_bonus_scale();
+        if out.is_finite() && out >= 0.0 { out } else { 0.0 }
+    }
+
+    /// Returns a [`TorgueGyrojetDescriptor`] when this weapon's effective firing profile is an accelerating
+    /// explosive gyrojet/rocket (`UNVERIFIED` host descriptor).
+    pub fn torgue_gyrojet_descriptor(&self) -> Option<TorgueGyrojetDescriptor> {
+        self.effective_firing_profile().torgue_gyrojet_descriptor()
     }
 
     /// Effective elemental status proc chance in `[0.0, 1.0]` combining the weapon's [`StatusEffectSpec`],
