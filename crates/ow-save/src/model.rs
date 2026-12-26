@@ -2080,7 +2080,7 @@ pub fn read_host_session_file(path: &Path) -> Result<PlayerSaveGame, SaveError> 
     decode_host_session(&bytes)
 }
 
-fn sibling_temp_path(target: &Path) -> PathBuf {
+pub(crate) fn sibling_temp_path(target: &Path) -> PathBuf {
     let pid = std::process::id();
     let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let file_name = target
@@ -2094,7 +2094,7 @@ fn sibling_temp_path(target: &Path) -> PathBuf {
     }
 }
 
-fn check_str_len_max(field: &'static str, value: &str, max: usize) -> Result<(), SaveError> {
+pub(crate) fn check_str_len_max(field: &'static str, value: &str, max: usize) -> Result<(), SaveError> {
     if value.len() > max {
         return Err(SaveError::StringTooLong {
             field,
@@ -2109,7 +2109,7 @@ fn check_str_len(field: &'static str, value: &str) -> Result<(), SaveError> {
     check_str_len_max(field, value, MAX_STR_LEN)
 }
 
-fn check_collection_len(field: &'static str, count: usize, max: usize) -> Result<(), SaveError> {
+pub(crate) fn check_collection_len(field: &'static str, count: usize, max: usize) -> Result<(), SaveError> {
     if count > max {
         return Err(SaveError::CollectionTooLarge { field, count, max });
     }
@@ -2774,7 +2774,7 @@ fn read_gear_detail_body(cur: &mut DecoderCursor<'_>) -> Result<SaveGearDetail, 
     })
 }
 
-fn validate_stored_item(field: &'static str, item: &HostStoredItem) -> Result<(), SaveError> {
+pub(crate) fn validate_stored_item(field: &'static str, item: &HostStoredItem) -> Result<(), SaveError> {
     match item {
         HostStoredItem::Weapon(weapon) => {
             check_str_len(field, &weapon.balance_path)?;
@@ -2822,7 +2822,7 @@ fn validate_stored_item(field: &'static str, item: &HostStoredItem) -> Result<()
     Ok(())
 }
 
-fn canonicalize_stored_item(item: &mut HostStoredItem) {
+pub(crate) fn canonicalize_stored_item(item: &mut HostStoredItem) {
     match item {
         HostStoredItem::Weapon(weapon) => {
             weapon.level = weapon.level.clamp(MIN_LEVEL, MAX_LEVEL);
@@ -2841,7 +2841,7 @@ fn canonicalize_stored_item(item: &mut HostStoredItem) {
     }
 }
 
-fn write_stored_item(out: &mut Vec<u8>, item: &HostStoredItem) -> Result<(), SaveError> {
+pub(crate) fn write_stored_item(out: &mut Vec<u8>, item: &HostStoredItem) -> Result<(), SaveError> {
     out.push(item.tag());
     match item {
         HostStoredItem::Weapon(weapon) => {
@@ -2892,7 +2892,7 @@ fn write_stored_item(out: &mut Vec<u8>, item: &HostStoredItem) -> Result<(), Sav
     Ok(())
 }
 
-fn read_stored_item(
+pub(crate) fn read_stored_item(
     cur: &mut DecoderCursor<'_>,
     field: &'static str,
 ) -> Result<HostStoredItem, SaveError> {
@@ -3066,7 +3066,7 @@ fn decode_challenge_section(raw: &[u8]) -> Result<Vec<SavedChallengeProgress>, S
     Ok(out)
 }
 
-fn write_str_capped(
+pub(crate) fn write_str_capped(
     out: &mut Vec<u8>,
     value: &str,
     max: usize,
@@ -3078,7 +3078,7 @@ fn write_str_capped(
     Ok(())
 }
 
-fn write_u32(out: &mut Vec<u8>, value: u32) {
+pub(crate) fn write_u32(out: &mut Vec<u8>, value: u32) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
@@ -3086,7 +3086,7 @@ fn write_i32(out: &mut Vec<u8>, value: i32) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-fn write_u64(out: &mut Vec<u8>, value: u64) {
+pub(crate) fn write_u64(out: &mut Vec<u8>, value: u64) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
@@ -3094,7 +3094,7 @@ fn write_i64(out: &mut Vec<u8>, value: i64) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-fn write_len(out: &mut Vec<u8>, len: usize) -> Result<(), SaveError> {
+pub(crate) fn write_len(out: &mut Vec<u8>, len: usize) -> Result<(), SaveError> {
     let len_u32 = u32::try_from(len).map_err(|_| SaveError::PayloadTooLarge {
         size: len,
         max: MAX_SESSION_BYTES,
@@ -3109,17 +3109,17 @@ fn write_str(out: &mut Vec<u8>, s: &str) -> Result<(), SaveError> {
     Ok(())
 }
 
-struct DecoderCursor<'a> {
+pub(crate) struct DecoderCursor<'a> {
     buf: &'a [u8],
     pos: usize,
 }
 
 impl<'a> DecoderCursor<'a> {
-    fn new(buf: &'a [u8]) -> Self {
+    pub(crate) fn new(buf: &'a [u8]) -> Self {
         Self { buf, pos: 0 }
     }
 
-    fn remaining(&self) -> usize {
+    pub(crate) fn remaining(&self) -> usize {
         self.buf.len().saturating_sub(self.pos)
     }
 
@@ -3140,12 +3140,12 @@ impl<'a> DecoderCursor<'a> {
         Ok(slice)
     }
 
-    fn read_u8(&mut self, context: &'static str) -> Result<u8, SaveError> {
+    pub(crate) fn read_u8(&mut self, context: &'static str) -> Result<u8, SaveError> {
         let bytes = self.read_exact(1, context)?;
         Ok(bytes[0])
     }
 
-    fn read_bool(&mut self, field: &'static str) -> Result<bool, SaveError> {
+    pub(crate) fn read_bool(&mut self, field: &'static str) -> Result<bool, SaveError> {
         match self.read_u8(field)? {
             0 => Ok(false),
             1 => Ok(true),
@@ -3153,7 +3153,7 @@ impl<'a> DecoderCursor<'a> {
         }
     }
 
-    fn read_u32(&mut self, context: &'static str) -> Result<u32, SaveError> {
+    pub(crate) fn read_u32(&mut self, context: &'static str) -> Result<u32, SaveError> {
         let bytes = self.read_exact(4, context)?;
         Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
@@ -3163,7 +3163,7 @@ impl<'a> DecoderCursor<'a> {
         Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
-    fn read_u64(&mut self, context: &'static str) -> Result<u64, SaveError> {
+    pub(crate) fn read_u64(&mut self, context: &'static str) -> Result<u64, SaveError> {
         let bytes = self.read_exact(8, context)?;
         Ok(u64::from_le_bytes([
             bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
@@ -3225,7 +3225,7 @@ impl<'a> DecoderCursor<'a> {
         }
     }
 
-    fn read_string_capped(&mut self, field: &'static str, max: usize) -> Result<String, SaveError> {
+    pub(crate) fn read_string_capped(&mut self, field: &'static str, max: usize) -> Result<String, SaveError> {
         let len_u32 = self.read_u32(field)?;
         let len = usize::try_from(len_u32).map_err(|_| SaveError::StringTooLong {
             field,
@@ -3260,7 +3260,7 @@ impl<'a> DecoderCursor<'a> {
         }
     }
 
-    fn read_bounded_count(
+    pub(crate) fn read_bounded_count(
         &mut self,
         field: &'static str,
         max: usize,
