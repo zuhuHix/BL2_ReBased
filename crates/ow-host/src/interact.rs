@@ -6325,6 +6325,854 @@ impl InteractFocusCache {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Wave 17 #2: Elemental barrels (chain-reactions) & destructible Bullymong / Ice / Skag piles
+// ---------------------------------------------------------------------------------------------------------------
+//
+// AI-assisted (Antigravity / remote zuhuPC worker).
+// All host physics, damage, fuse, blast-radius, chain-delay, and loot-pop tunings below are **UNVERIFIED**
+// host stand-in values pending live bl-sdk confirmation.
+
+/// Hard cap on tracked elemental barrels inside a [`BarrelFieldState`] (**UNVERIFIED** host bound).
+pub const MAX_BARREL_FIELD_COUNT: usize = 256;
+
+/// Default leak-and-hiss fuse duration (seconds) after grazing an intact barrel (**UNVERIFIED** host tuning).
+pub const BARREL_DEFAULT_LEAK_FUSE_S: f32 = 2.0;
+
+/// Minimum staggered chain-reaction ignition delay (seconds) for an adjacent barrel at zero distance
+/// (**UNVERIFIED** host tuning).
+pub const BARREL_CHAIN_DELAY_MIN_S: f32 = 0.18;
+
+/// Maximum staggered chain-reaction ignition delay (seconds) for an adjacent barrel at the blast edge
+/// (**UNVERIFIED** host tuning).
+pub const BARREL_CHAIN_DELAY_MAX_S: f32 = 0.30;
+
+/// Maximum chain-reaction propagation depth (**UNVERIFIED** host safety bound preventing unbounded cascades).
+pub const BARREL_MAX_CHAIN_DEPTH: u8 = 8;
+
+/// Fraction of `max_hp` dealt in a single hit that immediately detonates a barrel instead of leaking
+/// (**UNVERIFIED** host tuning).
+pub const BARREL_HEAVY_HIT_HP_FRACTION: f32 = 0.65;
+
+/// Maximum `dt` accepted by [`BarrelFieldState::tick`] before clamping (**UNVERIFIED** hitch guard).
+pub const MAX_BARREL_TICK_DT_S: f32 = 10.0;
+
+/// Hard cap on tracked destructible piles inside a [`DestructiblePileState`] (**UNVERIFIED** host bound).
+pub const MAX_DESTRUCTIBLE_PILES: usize = 512;
+
+/// Minimum horizontal pop speed (uu/s) for loot ejected from a smashed pile (**UNVERIFIED** host tuning).
+pub const PILE_LOOT_POP_SPEED_MIN_UU_S: f32 = 95.0;
+
+/// Maximum horizontal pop speed (uu/s) for loot ejected from a smashed pile (**UNVERIFIED** host tuning).
+pub const PILE_LOOT_POP_SPEED_MAX_UU_S: f32 = 185.0;
+
+/// Upward pop speed (uu/s) for loot ejected from a smashed pile (**UNVERIFIED** host tuning).
+pub const PILE_LOOT_POP_VZ_BASE_UU_S: f32 = 220.0;
+
+/// Elemental barrel archetypes in Borderlands 2 (**UNVERIFIED** host stand-in tunings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ElementalBarrelKind {
+    Incendiary,
+    Shock,
+    Corrosive,
+    Slag,
+    Explosive,
+}
+
+impl ElementalBarrelKind {
+    /// All five elemental barrel archetypes in canonical order.
+    pub const ALL: [Self; 5] = [
+        Self::Incendiary,
+        Self::Shock,
+        Self::Corrosive,
+        Self::Slag,
+        Self::Explosive,
+    ];
+
+    /// Human-readable canonical label for HUD and diagnostics.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Incendiary => "Incendiary Barrel",
+            Self::Shock => "Shock Barrel",
+            Self::Corrosive => "Corrosive Barrel",
+            Self::Slag => "Slag Barrel",
+            Self::Explosive => "Explosive Barrel",
+        }
+    }
+
+    /// Corresponding [`crate::weapon_firing_data::DamageElement`].
+    pub const fn damage_element(self) -> crate::weapon_firing_data::DamageElement {
+        use crate::weapon_firing_data::DamageElement;
+        match self {
+            Self::Incendiary => DamageElement::Fire,
+            Self::Shock => DamageElement::Shock,
+            Self::Corrosive => DamageElement::Corrosive,
+            Self::Slag => DamageElement::Slag,
+            Self::Explosive => DamageElement::Explosive,
+        }
+    }
+
+    /// Corresponding [`crate::vfx::VfxElement`].
+    pub const fn vfx_element(self) -> crate::vfx::VfxElement {
+        use crate::vfx::VfxElement;
+        match self {
+            Self::Incendiary => VfxElement::Fire,
+            Self::Shock => VfxElement::Shock,
+            Self::Corrosive => VfxElement::Corrosive,
+            Self::Slag => VfxElement::Slag,
+            Self::Explosive => VfxElement::Explosive,
+        }
+    }
+
+    /// Whether detonating this barrel spawns a lingering residual elemental hazard pool
+    /// (**UNVERIFIED** host tuning).
+    pub const fn spawns_hazard_pool(self) -> bool {
+        !matches!(self, Self::Explosive)
+    }
+
+    /// Default blast radius (uu) (**UNVERIFIED** host tuning).
+    pub const fn default_blast_radius_uu(self) -> f32 {
+        match self {
+            Self::Incendiary => 320.0,
+            Self::Shock => 340.0,
+            Self::Corrosive => 300.0,
+            Self::Slag => 330.0,
+            Self::Explosive => 380.0,
+        }
+    }
+
+    /// Default blast base damage (**UNVERIFIED** host tuning).
+    pub const fn default_base_damage(self) -> f32 {
+        match self {
+            Self::Incendiary => 140.0,
+            Self::Shock => 135.0,
+            Self::Corrosive => 130.0,
+            Self::Slag => 95.0,
+            Self::Explosive => 185.0,
+        }
+    }
+
+    /// Default status-effect / DOT chance in `0.0..=1.0` (**UNVERIFIED** host tuning).
+    pub const fn default_dot_chance(self) -> f32 {
+        match self {
+            Self::Incendiary => 0.75,
+            Self::Shock => 0.70,
+            Self::Corrosive => 0.75,
+            Self::Slag => 0.85,
+            Self::Explosive => 0.0,
+        }
+    }
+
+    /// Default radial knockback speed impulse (uu/s) (**UNVERIFIED** host tuning).
+    pub const fn default_knockback_uu_s(self) -> f32 {
+        match self {
+            Self::Incendiary => 360.0,
+            Self::Shock => 340.0,
+            Self::Corrosive => 320.0,
+            Self::Slag => 300.0,
+            Self::Explosive => 520.0,
+        }
+    }
+
+    /// Default barrel hit points before destruction (**UNVERIFIED** host tuning).
+    pub const fn default_max_hp(self) -> f32 {
+        match self {
+            Self::Explosive => 55.0,
+            _ => 45.0,
+        }
+    }
+
+    /// Builds a default [`BarrelBlastDescriptor`] template at `pos` (**UNVERIFIED** host tuning).
+    pub const fn default_blast(self, barrel_id: u64, pos: [f32; 3]) -> BarrelBlastDescriptor {
+        BarrelBlastDescriptor {
+            barrel_id,
+            kind: self,
+            pos,
+            radius_uu: self.default_blast_radius_uu(),
+            element: self.damage_element(),
+            base_damage: self.default_base_damage(),
+            dot_chance: self.default_dot_chance(),
+            knockback_uu_s: self.default_knockback_uu_s(),
+            chain_depth: 0,
+            spawns_hazard_pool: self.spawns_hazard_pool(),
+        }
+    }
+
+    /// Lossy classifier mapping an interactive object path or mesh hint to an [`ElementalBarrelKind`].
+    pub fn from_object_hint(raw: &str) -> Option<Self> {
+        let lower = raw.trim().to_ascii_lowercase();
+        if !lower.contains("barrel") {
+            return None;
+        }
+        if lower.contains("shock") || lower.contains("electric") {
+            Some(Self::Shock)
+        } else if lower.contains("corrosive") || lower.contains("acid") {
+            Some(Self::Corrosive)
+        } else if lower.contains("slag") {
+            Some(Self::Slag)
+        } else if lower.contains("explosive") || lower.contains("boom") || lower.contains("fuel") {
+            Some(Self::Explosive)
+        } else if lower.contains("fire") || lower.contains("incendiary") || lower.contains("incindiary") {
+            Some(Self::Incendiary)
+        } else {
+            None
+        }
+    }
+}
+
+/// Finite-safe distance helper for `[f32; 3]` coordinates.
+#[inline]
+fn f3_distance(a: [f32; 3], b: [f32; 3]) -> Option<f32> {
+    if !(a.iter().all(|v| v.is_finite()) && b.iter().all(|v| v.is_finite())) {
+        return None;
+    }
+    let dx = f64::from(a[0]) - f64::from(b[0]);
+    let dy = f64::from(a[1]) - f64::from(b[1]);
+    let dz = f64::from(a[2]) - f64::from(b[2]);
+    let d = sqrt_f64(dx * dx + dy * dy + dz * dz) as f32;
+    if d.is_finite() { Some(d) } else { None }
+}
+
+/// Blast payload emitted when an [`ElementalBarrel`] detonates (**UNVERIFIED** host tuning).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BarrelBlastDescriptor {
+    pub barrel_id: u64,
+    pub kind: ElementalBarrelKind,
+    pub pos: [f32; 3],
+    pub radius_uu: f32,
+    pub element: crate::weapon_firing_data::DamageElement,
+    pub base_damage: f32,
+    pub dot_chance: f32,
+    pub knockback_uu_s: f32,
+    pub chain_depth: u8,
+    pub spawns_hazard_pool: bool,
+}
+
+impl BarrelBlastDescriptor {
+    /// Computes distance-attenuated blast damage at `distance_uu` (full inside 30% core, linear falloff to 35% at
+    /// blast edge, `0.0` outside radius or on NaN/Inf; **UNVERIFIED** host tuning).
+    pub fn damage_at_distance(&self, distance_uu: f32) -> f32 {
+        if !(distance_uu.is_finite()
+            && distance_uu >= 0.0
+            && self.radius_uu.is_finite()
+            && self.radius_uu > 0.0
+            && self.base_damage.is_finite()
+            && self.base_damage > 0.0)
+        {
+            return 0.0;
+        }
+        if distance_uu > self.radius_uu {
+            return 0.0;
+        }
+        let core = self.radius_uu * 0.30;
+        let scale = if distance_uu <= core {
+            1.0
+        } else {
+            let t = ((distance_uu - core) / (self.radius_uu - core)).clamp(0.0, 1.0);
+            1.0 - 0.65 * t
+        };
+        let out = self.base_damage * scale;
+        if out.is_finite() && out > 0.0 { out } else { 0.0 }
+    }
+
+    /// Computes radial knockback velocity `[vx, vy, vz]` (uu/s) imparted to a target at `target_pos`
+    /// (**UNVERIFIED** host tuning). Returns `[0.0; 3]` outside radius or on non-finite input.
+    pub fn knockback_velocity_to(&self, target_pos: [f32; 3]) -> [f32; 3] {
+        if !(self.radius_uu.is_finite()
+            && self.radius_uu > 0.0
+            && self.knockback_uu_s.is_finite()
+            && self.knockback_uu_s > 0.0)
+        {
+            return [0.0; 3];
+        }
+        let Some(dist) = f3_distance(self.pos, target_pos) else {
+            return [0.0; 3];
+        };
+        if dist > self.radius_uu {
+            return [0.0; 3];
+        }
+        let falloff = (1.0 - (dist / self.radius_uu).clamp(0.0, 1.0)).max(0.2);
+        let speed = self.knockback_uu_s * falloff;
+        if dist < 1e-4 {
+            return [0.0, 0.0, speed];
+        }
+        let inv = 1.0 / dist;
+        let vx = (target_pos[0] - self.pos[0]) * inv * speed;
+        let vy = (target_pos[1] - self.pos[1]) * inv * speed;
+        let vz = ((target_pos[2] - self.pos[2]) * inv * 0.5 + 0.5) * speed;
+        if vx.is_finite() && vy.is_finite() && vz.is_finite() {
+            [vx, vy, vz]
+        } else {
+            [0.0; 3]
+        }
+    }
+}
+
+/// Lifecycle state of an [`ElementalBarrel`]: strictly monotonic `Intact -> Leaking -> Detonated`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BarrelLifecycleState {
+    Intact,
+    Leaking { fuse_remaining_s: f32 },
+    Detonated,
+}
+
+impl BarrelLifecycleState {
+    pub const fn is_intact(self) -> bool {
+        matches!(self, Self::Intact)
+    }
+
+    pub const fn is_leaking(self) -> bool {
+        matches!(self, Self::Leaking { .. })
+    }
+
+    pub const fn is_detonated(self) -> bool {
+        matches!(self, Self::Detonated)
+    }
+}
+
+/// One placed elemental barrel simulated by [`BarrelFieldState`] (**UNVERIFIED** host tuning).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElementalBarrel {
+    pub id: u64,
+    pub kind: ElementalBarrelKind,
+    pub pos: [f32; 3],
+    pub max_hp: f32,
+    pub hp: f32,
+    pub state: BarrelLifecycleState,
+    pub blast_radius_uu: f32,
+    pub base_damage: f32,
+    pub dot_chance: f32,
+    pub knockback_uu_s: f32,
+    pub leak_fuse_s: f32,
+    pub chain_depth: u8,
+    pub ignited_by: Option<u64>,
+}
+
+impl ElementalBarrel {
+    /// Constructs an intact barrel with default **UNVERIFIED** host parameters for `kind`.
+    pub const fn new(id: u64, kind: ElementalBarrelKind, pos: [f32; 3]) -> Self {
+        let max_hp = kind.default_max_hp();
+        Self {
+            id,
+            kind,
+            pos,
+            max_hp,
+            hp: max_hp,
+            state: BarrelLifecycleState::Intact,
+            blast_radius_uu: kind.default_blast_radius_uu(),
+            base_damage: kind.default_base_damage(),
+            dot_chance: kind.default_dot_chance(),
+            knockback_uu_s: kind.default_knockback_uu_s(),
+            leak_fuse_s: BARREL_DEFAULT_LEAK_FUSE_S,
+            chain_depth: 0,
+            ignited_by: None,
+        }
+    }
+
+    /// Builds the [`BarrelBlastDescriptor`] for this barrel.
+    pub const fn to_blast_descriptor(&self) -> BarrelBlastDescriptor {
+        BarrelBlastDescriptor {
+            barrel_id: self.id,
+            kind: self.kind,
+            pos: self.pos,
+            radius_uu: self.blast_radius_uu,
+            element: self.kind.damage_element(),
+            base_damage: self.base_damage,
+            dot_chance: self.dot_chance,
+            knockback_uu_s: self.knockback_uu_s,
+            chain_depth: self.chain_depth,
+            spawns_hazard_pool: self.kind.spawns_hazard_pool(),
+        }
+    }
+}
+
+/// Computes the staggered chain-reaction ignition delay in `[0.18, 0.30]` seconds based on normalized distance
+/// `distance_uu / radius_uu` (**UNVERIFIED** host tuning).
+#[inline]
+pub fn barrel_chain_delay_s(distance_uu: f32, radius_uu: f32) -> f32 {
+    if !(distance_uu.is_finite() && radius_uu.is_finite() && radius_uu > 0.0) {
+        return BARREL_CHAIN_DELAY_MAX_S;
+    }
+    let t = (distance_uu / radius_uu).clamp(0.0, 1.0);
+    BARREL_CHAIN_DELAY_MIN_S + t * (BARREL_CHAIN_DELAY_MAX_S - BARREL_CHAIN_DELAY_MIN_S)
+}
+
+/// Bounded, `Send + Sync`, cycle-safe container managing elemental barrel states and staggered chain reactions
+/// (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BarrelFieldState {
+    barrels: Vec<ElementalBarrel>,
+    next_id: u64,
+}
+
+impl Default for BarrelFieldState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BarrelFieldState {
+    pub const fn new() -> Self {
+        Self {
+            barrels: Vec::new(),
+            next_id: 1,
+        }
+    }
+
+    pub fn barrels(&self) -> &[ElementalBarrel] {
+        &self.barrels
+    }
+
+    pub fn get(&self, barrel_id: u64) -> Option<&ElementalBarrel> {
+        self.barrels.iter().find(|b| b.id == barrel_id)
+    }
+
+    pub fn intact_count(&self) -> usize {
+        self.barrels.iter().filter(|b| b.state.is_intact()).count()
+    }
+
+    pub fn leaking_count(&self) -> usize {
+        self.barrels.iter().filter(|b| b.state.is_leaking()).count()
+    }
+
+    pub fn detonated_count(&self) -> usize {
+        self.barrels.iter().filter(|b| b.state.is_detonated()).count()
+    }
+
+    pub fn clear(&mut self) {
+        self.barrels.clear();
+    }
+
+    /// Spawns an intact barrel at `pos` if below [`MAX_BARREL_FIELD_COUNT`] and `pos` is finite.
+    /// Returns the assigned barrel ID or `None`.
+    pub fn spawn_barrel(&mut self, kind: ElementalBarrelKind, pos: [f32; 3]) -> Option<u64> {
+        if self.barrels.len() >= MAX_BARREL_FIELD_COUNT || !pos.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.barrels.push(ElementalBarrel::new(id, kind, pos));
+        Some(id)
+    }
+
+    /// Inserts a pre-configured barrel if below [`MAX_BARREL_FIELD_COUNT`], `pos` is finite, and `id` is unused.
+    pub fn insert_barrel(&mut self, mut barrel: ElementalBarrel) -> bool {
+        if self.barrels.len() >= MAX_BARREL_FIELD_COUNT
+            || !barrel.pos.iter().all(|v| v.is_finite())
+            || !(barrel.max_hp.is_finite() && barrel.max_hp > 0.0)
+            || !(barrel.blast_radius_uu.is_finite() && barrel.blast_radius_uu > 0.0)
+            || !(barrel.base_damage.is_finite() && barrel.base_damage >= 0.0)
+            || !(barrel.leak_fuse_s.is_finite() && barrel.leak_fuse_s > 0.0)
+            || self.barrels.iter().any(|b| b.id == barrel.id)
+        {
+            return false;
+        }
+        barrel.hp = if barrel.hp.is_finite() {
+            barrel.hp.clamp(0.0, barrel.max_hp)
+        } else {
+            barrel.max_hp
+        };
+        if barrel.id >= self.next_id {
+            self.next_id = barrel.id.saturating_add(1);
+        }
+        self.barrels.push(barrel);
+        true
+    }
+
+    /// Applies weapon/melee/splash damage to `barrel_id`.
+    ///
+    /// - Non-finite or non-positive damage is safely ignored.
+    /// - `Detonated` barrels never re-trigger (one-shot idempotency).
+    /// - Grazing damage transitions `Intact -> Leaking { fuse_remaining_s }`.
+    /// - Heavy hits (`is_crit`, lethal damage, or `>= max_hp * BARREL_HEAVY_HIT_HP_FRACTION`) detonate immediately
+    ///   and propagate staggered `[0.18, 0.30] s` chain-ignition fuses to nearby intact barrels (strictly bounded
+    ///   and cycle-safe; zero recursion).
+    pub fn apply_hit(&mut self, barrel_id: u64, damage: f32, is_crit: bool) -> Vec<BarrelBlastDescriptor> {
+        if !(damage.is_finite() && damage > 0.0) {
+            return Vec::new();
+        }
+        let Some(idx) = self.barrels.iter().position(|b| b.id == barrel_id) else {
+            return Vec::new();
+        };
+        if self.barrels[idx].state.is_detonated() {
+            return Vec::new();
+        }
+
+        let heavy_threshold = self.barrels[idx].max_hp * BARREL_HEAVY_HIT_HP_FRACTION;
+        let is_heavy = is_crit || damage >= self.barrels[idx].hp || damage >= heavy_threshold;
+        self.barrels[idx].hp = (self.barrels[idx].hp - damage).max(0.0);
+
+        if is_heavy {
+            let blast = self.detonate_index(idx);
+            self.propagate_chain_ignition(&blast);
+            vec![blast]
+        } else {
+            match self.barrels[idx].state {
+                BarrelLifecycleState::Intact => {
+                    let fuse = self.barrels[idx].leak_fuse_s;
+                    self.barrels[idx].state = BarrelLifecycleState::Leaking {
+                        fuse_remaining_s: if fuse.is_finite() && fuse > 0.0 {
+                            fuse
+                        } else {
+                            BARREL_DEFAULT_LEAK_FUSE_S
+                        },
+                    };
+                }
+                BarrelLifecycleState::Leaking { fuse_remaining_s } => {
+                    // Repeated graze nudges the fuse closer without skipping the leak state entirely.
+                    let shortened = (fuse_remaining_s * 0.75).max(BARREL_CHAIN_DELAY_MIN_S * 0.5);
+                    self.barrels[idx].state = BarrelLifecycleState::Leaking {
+                        fuse_remaining_s: shortened,
+                    };
+                }
+                BarrelLifecycleState::Detonated => {}
+            }
+            Vec::new()
+        }
+    }
+
+    /// Advances leaking barrel fuses by `dt_s` seconds (NaN/Inf/`<= 0.0` are safe no-ops).
+    ///
+    /// Barrels whose fuse expires on this tick detonate in ascending ID order and ignite nearby intact barrels
+    /// with a staggered `[0.18, 0.30] s` fuse so chain reactions play out across subsequent ticks (zero recursion,
+    /// zero infinite loops).
+    pub fn tick(&mut self, dt_s: f32) -> Vec<BarrelBlastDescriptor> {
+        if !(dt_s.is_finite() && dt_s > 0.0) {
+            return Vec::new();
+        }
+        let step = dt_s.min(MAX_BARREL_TICK_DT_S);
+        let mut ready_indices = Vec::new();
+        for (idx, barrel) in self.barrels.iter_mut().enumerate() {
+            if let BarrelLifecycleState::Leaking { fuse_remaining_s } = &mut barrel.state {
+                if !fuse_remaining_s.is_finite() {
+                    *fuse_remaining_s = 0.0;
+                } else {
+                    *fuse_remaining_s -= step;
+                }
+                if *fuse_remaining_s <= 0.0 {
+                    ready_indices.push(idx);
+                }
+            }
+        }
+        if ready_indices.is_empty() {
+            return Vec::new();
+        }
+        ready_indices.sort_by_key(|&idx| self.barrels[idx].id);
+
+        let mut blasts = Vec::with_capacity(ready_indices.len());
+        for idx in ready_indices {
+            if !self.barrels[idx].state.is_detonated() {
+                let blast = self.detonate_index(idx);
+                blasts.push(blast);
+            }
+        }
+        for blast in &blasts {
+            self.propagate_chain_ignition(blast);
+        }
+        blasts
+    }
+
+    fn detonate_index(&mut self, idx: usize) -> BarrelBlastDescriptor {
+        let barrel = &mut self.barrels[idx];
+        barrel.state = BarrelLifecycleState::Detonated;
+        barrel.hp = 0.0;
+        barrel.to_blast_descriptor()
+    }
+
+    /// Ignites nearby `Intact` (or accelerates slower `Leaking`) barrels within `blast.radius_uu`.
+    /// Because `Detonated` barrels are always skipped and `chain_depth` strictly increases up to
+    /// [`BARREL_MAX_CHAIN_DEPTH`], cycles and infinite cascades are impossible.
+    fn propagate_chain_ignition(&mut self, blast: &BarrelBlastDescriptor) {
+        if blast.chain_depth >= BARREL_MAX_CHAIN_DEPTH {
+            return;
+        }
+        let next_depth = blast.chain_depth.saturating_add(1);
+        for barrel in &mut self.barrels {
+            if barrel.id == blast.barrel_id || barrel.state.is_detonated() {
+                continue;
+            }
+            let Some(dist) = f3_distance(blast.pos, barrel.pos) else {
+                continue;
+            };
+            if dist > blast.radius_uu {
+                continue;
+            }
+            let delay = barrel_chain_delay_s(dist, blast.radius_uu);
+            match barrel.state {
+                BarrelLifecycleState::Intact => {
+                    barrel.state = BarrelLifecycleState::Leaking {
+                        fuse_remaining_s: delay,
+                    };
+                    barrel.chain_depth = next_depth;
+                    barrel.ignited_by = Some(blast.barrel_id);
+                }
+                BarrelLifecycleState::Leaking { fuse_remaining_s } => {
+                    if delay < fuse_remaining_s {
+                        barrel.state = BarrelLifecycleState::Leaking {
+                            fuse_remaining_s: delay,
+                        };
+                        barrel.chain_depth = next_depth;
+                        barrel.ignited_by = Some(blast.barrel_id);
+                    }
+                }
+                BarrelLifecycleState::Detonated => {}
+            }
+        }
+    }
+}
+
+/// Smashable environmental loot pile archetypes (**UNVERIFIED** host stand-in tunings).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DestructiblePileKind {
+    BullymongPile,
+    IcePile,
+    SkagPile,
+}
+
+impl DestructiblePileKind {
+    pub const ALL: [Self; 3] = [Self::BullymongPile, Self::IcePile, Self::SkagPile];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::BullymongPile => "Bullymong Pile",
+            Self::IcePile => "Ice Pile",
+            Self::SkagPile => "Skag Pile",
+        }
+    }
+
+    /// Default hit points before a weapon shot smashes the pile (**UNVERIFIED** host tuning).
+    pub const fn default_hp(self) -> f32 {
+        match self {
+            Self::BullymongPile => 18.0,
+            Self::IcePile => 24.0,
+            Self::SkagPile => 16.0,
+        }
+    }
+
+    /// Stand-in audio cue name for smashing this pile (**UNVERIFIED**).
+    pub const fn audio_event(self) -> &'static str {
+        match self {
+            Self::BullymongPile => "Ak_Play_Obj_BullyMong_Pile_Open",
+            Self::IcePile => "Ak_Play_Obj_Ice_Pile_Break",
+            Self::SkagPile => "Ak_Play_Obj_Skag_Pile_Open",
+        }
+    }
+}
+
+/// Action source passed to [`DestructiblePileState::smash`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PileSmashSource {
+    /// Player `[E]` interact key — always smashes intact piles immediately.
+    Interact,
+    /// Player melee strike — always smashes intact piles immediately.
+    Melee,
+    /// Weapon or explosion hit — subtracts finite positive damage until `hp <= 0.0`.
+    WeaponHit { damage: f32 },
+}
+
+/// Loot pickup categories ejected when smashing a [`DestructiblePile`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PileLootDropKind {
+    AmmoPack { family: WeaponFamily, amount: u16 },
+    CashStack { amount: u32 },
+    HealthVial { amount: f32 },
+    EridiumShard { amount: u16 },
+}
+
+/// Bounded loot-pop descriptor emitted once when a [`DestructiblePile`] is smashed (**UNVERIFIED** host tuning).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PileLootPopDescriptor {
+    pub pile_id: u64,
+    pub kind: PileLootDropKind,
+    pub origin: [f32; 3],
+    pub velocity: [f32; 3],
+    pub is_eridium_bonus: bool,
+}
+
+/// One placed smashable pile tracked by [`DestructiblePileState`] (**UNVERIFIED** host tuning).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DestructiblePile {
+    pub id: u64,
+    pub kind: DestructiblePileKind,
+    pub pos: [f32; 3],
+    pub max_hp: f32,
+    pub hp: f32,
+    pub smashed: bool,
+    pub seed: u64,
+    pub smash_source: Option<PileSmashSource>,
+}
+
+impl DestructiblePile {
+    pub const fn new(id: u64, kind: DestructiblePileKind, pos: [f32; 3], seed: u64) -> Self {
+        let max_hp = kind.default_hp();
+        Self {
+            id,
+            kind,
+            pos,
+            max_hp,
+            hp: max_hp,
+            smashed: false,
+            seed,
+            smash_source: None,
+        }
+    }
+}
+
+/// Deterministic SplitMix64 step for pile loot-pop synthesis (pure Rust, zero external RNG state).
+#[inline]
+fn pile_splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
+#[inline]
+fn pile_rand_unit(state: &mut u64) -> f32 {
+    let raw = (pile_splitmix64(state) >> 40) as f32;
+    (raw / ((1u32 << 24) as f32)).clamp(0.0, 0.999_999)
+}
+
+/// Bounded, `Send + Sync`, one-shot-idempotent manager for smashable Bullymong / Ice / Skag piles
+/// (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DestructiblePileState {
+    piles: Vec<DestructiblePile>,
+    next_id: u64,
+}
+
+impl Default for DestructiblePileState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DestructiblePileState {
+    pub const fn new() -> Self {
+        Self {
+            piles: Vec::new(),
+            next_id: 1,
+        }
+    }
+
+    pub fn piles(&self) -> &[DestructiblePile] {
+        &self.piles
+    }
+
+    pub fn get(&self, pile_id: u64) -> Option<&DestructiblePile> {
+        self.piles.iter().find(|p| p.id == pile_id)
+    }
+
+    pub fn intact_count(&self) -> usize {
+        self.piles.iter().filter(|p| !p.smashed).count()
+    }
+
+    pub fn smashed_count(&self) -> usize {
+        self.piles.iter().filter(|p| p.smashed).count()
+    }
+
+    pub fn clear(&mut self) {
+        self.piles.clear();
+    }
+
+    /// Spawns an intact smashable pile at `pos` if below [`MAX_DESTRUCTIBLE_PILES`] and `pos` is finite.
+    pub fn spawn_pile(&mut self, kind: DestructiblePileKind, pos: [f32; 3], seed: u64) -> Option<u64> {
+        if self.piles.len() >= MAX_DESTRUCTIBLE_PILES || !pos.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.piles.push(DestructiblePile::new(id, kind, pos, seed));
+        Some(id)
+    }
+
+    /// Smashes or damages `pile_id`.
+    ///
+    /// Strictly idempotent: once `smashed == true`, subsequent calls return an empty `Vec` and never double-drop.
+    pub fn smash(&mut self, pile_id: u64, source: PileSmashSource) -> Vec<PileLootPopDescriptor> {
+        let Some(idx) = self.piles.iter().position(|p| p.id == pile_id) else {
+            return Vec::new();
+        };
+        if self.piles[idx].smashed {
+            return Vec::new();
+        }
+        match source {
+            PileSmashSource::Interact | PileSmashSource::Melee => {
+                self.piles[idx].hp = 0.0;
+                self.piles[idx].smashed = true;
+                self.piles[idx].smash_source = Some(source);
+            }
+            PileSmashSource::WeaponHit { damage } => {
+                if !(damage.is_finite() && damage > 0.0) {
+                    return Vec::new();
+                }
+                self.piles[idx].hp = (self.piles[idx].hp - damage).max(0.0);
+                if self.piles[idx].hp > 0.0 {
+                    return Vec::new();
+                }
+                self.piles[idx].smashed = true;
+                self.piles[idx].smash_source = Some(source);
+            }
+        }
+        let pile = self.piles[idx];
+        Self::roll_loot_pops(&pile)
+    }
+
+    /// Generates `1..=3` deterministic, bounded loot-pop descriptors with upward parabolic ejection velocity
+    /// (**UNVERIFIED** host tuning).
+    fn roll_loot_pops(pile: &DestructiblePile) -> Vec<PileLootPopDescriptor> {
+        let mut rng = pile.seed ^ pile.id.wrapping_mul(0xD1B5_4A32_D192_ED03);
+        let count = 1 + ((pile_splitmix64(&mut rng) % 3) as usize);
+        let mut out = Vec::with_capacity(count);
+        let base_angle = f64::from(pile_rand_unit(&mut rng)) * core::f64::consts::TAU;
+        let eridium_chance = match pile.kind {
+            DestructiblePileKind::BullymongPile => 0.14,
+            DestructiblePileKind::IcePile => 0.18,
+            DestructiblePileKind::SkagPile => 0.12,
+        };
+
+        for i in 0..count {
+            let roll = pile_rand_unit(&mut rng);
+            let (kind, is_eridium_bonus) = if i == count - 1 && pile_rand_unit(&mut rng) < eridium_chance {
+                (PileLootDropKind::EridiumShard { amount: 1 }, true)
+            } else if roll < 0.40 {
+                let family_idx = (pile_splitmix64(&mut rng) as usize) % WeaponFamily::ALL.len();
+                let family = WeaponFamily::ALL[family_idx];
+                let amount = match family {
+                    WeaponFamily::Launcher => 2,
+                    WeaponFamily::SniperRifle => 10,
+                    WeaponFamily::Shotgun => 8,
+                    WeaponFamily::AssaultRifle => 24,
+                    WeaponFamily::Smg => 28,
+                    WeaponFamily::Pistol => 18,
+                };
+                (PileLootDropKind::AmmoPack { family, amount }, false)
+            } else if roll < 0.78 {
+                let amount = 5 + ((pile_splitmix64(&mut rng) % 21) as u32);
+                (PileLootDropKind::CashStack { amount }, false)
+            } else {
+                (PileLootDropKind::HealthVial { amount: 25.0 }, false)
+            };
+
+            let angle = base_angle + (i as f64) * (core::f64::consts::TAU / (count as f64));
+            let speed = PILE_LOOT_POP_SPEED_MIN_UU_S
+                + pile_rand_unit(&mut rng) * (PILE_LOOT_POP_SPEED_MAX_UU_S - PILE_LOOT_POP_SPEED_MIN_UU_S);
+            let vz = PILE_LOOT_POP_VZ_BASE_UU_S + pile_rand_unit(&mut rng) * 65.0;
+            let vx = (cos_f64(angle) as f32) * speed;
+            let vy = (sin_f64(angle) as f32) * speed;
+            out.push(PileLootPopDescriptor {
+                pile_id: pile.id,
+                kind,
+                origin: [pile.pos[0], pile.pos[1], pile.pos[2] + 18.0],
+                velocity: [vx, vy, vz],
+                is_eridium_bonus,
+            });
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod loot_container_tests {
     use std::path::{Path, PathBuf};
