@@ -78,6 +78,8 @@ pub struct RollWorld<'a> {
     pub inner: &'a mut dyn AttrWorld,
     pub rng: &'a mut CrtRand,
     pub inner_runs_script: bool,
+    suppress_script_notifications: bool,
+    suppressed_notifications: u64,
 }
 
 impl<'a> RollWorld<'a> {
@@ -90,7 +92,25 @@ impl<'a> RollWorld<'a> {
             inner,
             rng,
             inner_runs_script,
+            suppress_script_notifications: false,
+            suppressed_notifications: 0,
         }
+    }
+
+    /// Opt-in `ParityMode::Off` guard: suppresses `attribute_changed` notifications while rolling over a script
+    /// world instead of returning `NotYet { NotPorted }`, preserving the single-RNG guarantee without touching the
+    /// inner world's generators (UNVERIFIED in the running game). Ignored in `ParityMode::Reference`.
+    pub fn with_suppressed_script_notifications_off(mut self, mode: ParityMode) -> Self {
+        if mode == ParityMode::Off {
+            self.suppress_script_notifications = true;
+        }
+        self
+    }
+
+    /// Number of `attribute_changed` notifications suppressed under
+    /// [`RollWorld::with_suppressed_script_notifications_off`].
+    pub const fn suppressed_notifications(&self) -> u64 {
+        self.suppressed_notifications
     }
 }
 
@@ -136,6 +156,10 @@ impl AttrWorld for RollWorld<'_> {
         forms: NumForms,
     ) -> Result<(), AttrError> {
         if self.inner_runs_script {
+            if self.suppress_script_notifications {
+                self.suppressed_notifications = self.suppressed_notifications.saturating_add(1);
+                return Ok(());
+            }
             return Err(NotYet::not_ported(
                 "a change notification during a roll over a world that runs script (it would draw from that world's \
                  generators, not the roll's one)",
@@ -385,12 +409,20 @@ impl<'a> RollCx<'a> {
     }
 
     /// Off mode's name expressions: `EvaluateExpressions` (And) with the item as the source.
-    fn off_holds(&mut self, expressions: &Pv) -> Result<bool, ItemError> {
+    fn off_holds(
+        &mut self,
+        expressions: &Pv,
+        name_cx: &NameContext<'_>,
+        allow_offline_fallback: bool,
+    ) -> Result<bool, ItemError> {
         let rows = expressions.items();
         if rows.is_empty() {
             return Ok(true);
         }
         let Some(item) = self.item else {
+            if allow_offline_fallback && matches!(self.mode, ParityMode::Off) {
+                return Ok(tool_expressions_hold(self.data, expressions, name_cx));
+            }
             return Err(NotYet::not_ported(
                 "name expressions offline: they evaluate with the item's instance as the source, which W4-STATS's \
                  instantiate_stats makes",
@@ -454,6 +486,27 @@ pub fn roll(
     balance: &ObjectPath,
     cx: &mut RollCx,
 ) -> Result<RollResult, ItemError> {
+    roll_inner(reg, balance, cx, false)
+}
+
+/// Variant of [`roll`] opting into evaluating offline name expressions (when `cx.item` is `None`) via
+/// [`names::tool_expressions_hold`] in `ParityMode::Off` ONLY (UNVERIFIED in the running game).
+///
+/// In `ParityMode::Reference`, behaves identically to [`roll`].
+pub fn roll_with_offline_names_off(
+    reg: &Registry,
+    balance: &ObjectPath,
+    cx: &mut RollCx,
+) -> Result<RollResult, ItemError> {
+    roll_inner(reg, balance, cx, true)
+}
+
+fn roll_inner(
+    reg: &Registry,
+    balance: &ObjectPath,
+    cx: &mut RollCx,
+    allow_offline_names_off: bool,
+) -> Result<RollResult, ItemError> {
     let path = balance.as_str();
     let Some(record) = reg.balance(path) else {
         return not_rollable("unknown_balance", path);
@@ -466,7 +519,7 @@ pub fn roll(
     match cx.mode {
         ParityMode::Reference if kind == "weapon" => reference_weapon(path, record, cx),
         ParityMode::Reference => reference_item(reg, path, record, &kind, cx),
-        _ => off_roll(reg, path, record, &kind, None, cx),
+        _ => off_roll(reg, path, record, &kind, None, cx, allow_offline_names_off),
     }
 }
 
@@ -476,6 +529,29 @@ pub fn roll_candidate(
     balance: &ObjectPath,
     candidate: &PoolCandidate,
     cx: &mut RollCx,
+) -> Result<RollResult, ItemError> {
+    roll_candidate_inner(reg, balance, candidate, cx, false)
+}
+
+/// Variant of [`roll_candidate`] opting into evaluating offline name expressions (when `cx.item` is `None`) via
+/// [`names::tool_expressions_hold`] in `ParityMode::Off` ONLY (UNVERIFIED in the running game).
+///
+/// Refuses `ParityMode::Reference` identically to [`roll_candidate`].
+pub fn roll_candidate_with_offline_names_off(
+    reg: &Registry,
+    balance: &ObjectPath,
+    candidate: &PoolCandidate,
+    cx: &mut RollCx,
+) -> Result<RollResult, ItemError> {
+    roll_candidate_inner(reg, balance, candidate, cx, true)
+}
+
+fn roll_candidate_inner(
+    reg: &Registry,
+    balance: &ObjectPath,
+    candidate: &PoolCandidate,
+    cx: &mut RollCx,
+    allow_offline_names_off: bool,
 ) -> Result<RollResult, ItemError> {
     // Off mode only: the mode is refused before anything else is read (Reference rolls go through `roll`).
     if cx.mode == ParityMode::Reference {
@@ -489,7 +565,15 @@ pub fn roll_candidate(
         return not_rollable("unknown_balance", path);
     };
     let kind = record.at("kind").as_str().unwrap_or("").to_string();
-    off_roll(reg, path, record, &kind, Some(candidate), cx)
+    off_roll(
+        reg,
+        path,
+        record,
+        &kind,
+        Some(candidate),
+        cx,
+        allow_offline_names_off,
+    )
 }
 
 /// The first variant of the record whose definition is `definition`.
@@ -840,6 +924,7 @@ fn off_roll(
     kind: &str,
     chosen: Option<&PoolCandidate>,
     cx: &mut RollCx,
+    allow_offline_names_off: bool,
 ) -> Result<RollResult, ItemError> {
     if kind == "class_mod" {
         return Err(NotYet::needs_real_game(
@@ -938,8 +1023,9 @@ fn off_roll(
         for s in &slots {
             lists.push(raw_list(data, &s.part, key));
         }
-        let mut holds =
-            |e: &Pv, _: &NameContext<'_>| -> Result<bool, ItemError> { cx.off_holds(e) };
+        let mut holds = |e: &Pv, ctx: &NameContext<'_>| -> Result<bool, ItemError> {
+            cx.off_holds(e, ctx, allow_offline_names_off)
+        };
         prefix_title[i] = names::choose(data, &lists, &name_cx, &mut holds)?;
     }
     let [prefix, title] = prefix_title;
@@ -2878,5 +2964,127 @@ pub(crate) mod tests {
         std::fs::write(dir.join("rust_items.jsonl"), items).unwrap();
         std::fs::write(dir.join("rust_weapons.jsonl"), weapons).unwrap();
         std::mem::forget(install);
+    }
+
+    #[test]
+    fn wave25_roll_world_suppresses_script_notifications_only_in_off_opt_in() {
+        let mut inner = TestWorld::new();
+        let prop = inner
+            .space
+            .prop(inner.attribute, "ValueResolverChain")
+            .unwrap();
+        let mut rng = CrtRand::new(11);
+        let globals = inner.globals;
+
+        // Reference ignores opt-in and stays strict.
+        {
+            let mut w = RollWorld::new(&mut inner, &mut rng, true)
+                .with_suppressed_script_notifications_off(ParityMode::Reference);
+            assert!(matches!(
+                w.attribute_changed(globals, prop, NumForms::default()),
+                Err(AttrError::NotYet(n)) if n.missing == Missing::NotPorted
+            ));
+            assert_eq!(w.suppressed_notifications(), 0);
+        }
+
+        // Default Off stays strict.
+        {
+            let mut w = RollWorld::new(&mut inner, &mut rng, true);
+            assert!(matches!(
+                w.attribute_changed(globals, prop, NumForms::default()),
+                Err(AttrError::NotYet(n)) if n.missing == Missing::NotPorted
+            ));
+            assert_eq!(w.suppressed_notifications(), 0);
+        }
+
+        // Opt-in Off suppresses notifications without drawing RNG or failing.
+        let mut expected = CrtRand::new(11);
+        {
+            let mut w = RollWorld::new(&mut inner, &mut rng, true)
+                .with_suppressed_script_notifications_off(ParityMode::Off);
+            assert!(w.attribute_changed(globals, prop, NumForms::default()).is_ok());
+            assert!(w.attribute_changed(globals, prop, NumForms::default()).is_ok());
+            assert_eq!(w.suppressed_notifications(), 2);
+            assert_eq!(w.rng(CrtStream::ItemRoll).unwrap().rand15(), expected.rand15());
+        }
+    }
+
+    #[test]
+    fn wave25_offline_name_expressions_honor_opt_in_off_only() {
+        let fx = Fx::new("w25-names");
+        let snap = snapshot(10);
+        let mut world = TestWorld::new();
+        let mut rng = CrtRand::new(5);
+        let mut rw = RollWorld::new(&mut world, &mut rng, false);
+
+        // Synthetic name expression comparing ItemLevel == 10.
+        let exprs = Pv::List(vec![Pv::Map(
+            [
+                (
+                    "AttributeOperand1".to_string(),
+                    Pv::Str("GD_RollTest.Attr.Level".to_string()),
+                ),
+                (
+                    "ComparisonOperator".to_string(),
+                    Pv::Str("OPERATOR_EqualTo".to_string()),
+                ),
+                ("ConstantOperand2".to_string(), Pv::Float(10.0)),
+            ]
+            .into_iter()
+            .collect(),
+        )]);
+        let name_cx = NameContext::new(Some(10), Some("GD_RollTest.Makers.M1"), None);
+
+        // Reference ignores allow_offline_fallback and stays strict NotPorted.
+        {
+            let eval = EvalCx::new(&mut rw);
+            let mut cx = RollCx::new(&snap, eval, &fx.sys, &fx.data, ParityMode::Reference);
+            assert!(matches!(
+                cx.off_holds(&exprs, &name_cx, true),
+                Err(ItemError::NotYet(n)) if n.missing == Missing::NotPorted
+            ));
+        }
+
+        // Default Off stays strict NotPorted when item is None.
+        {
+            let eval = EvalCx::new(&mut rw);
+            let mut cx = RollCx::new(&snap, eval, &fx.sys, &fx.data, ParityMode::Off);
+            assert!(matches!(
+                cx.off_holds(&exprs, &name_cx, false),
+                Err(ItemError::NotYet(n)) if n.missing == Missing::NotPorted
+            ));
+        }
+
+        // Opt-in Off evaluates cleanly via tool_expressions_hold.
+        {
+            let eval = EvalCx::new(&mut rw);
+            let mut cx = RollCx::new(&snap, eval, &fx.sys, &fx.data, ParityMode::Off);
+            let expected = tool_expressions_hold(&fx.data, &exprs, &name_cx);
+            assert_eq!(cx.off_holds(&exprs, &name_cx, true).unwrap(), expected);
+        }
+
+        // roll_candidate_with_offline_names_off refuses Reference mode cleanly.
+        {
+            let eval = EvalCx::new(&mut rw);
+            let mut cx = RollCx::new(&snap, eval, &fx.sys, &fx.data, ParityMode::Reference);
+            let bal = ObjectPath::parse(SHIELD).unwrap();
+            let cand = PoolCandidate {
+                step: SHIELD.to_string(),
+                manufacturer: "GD_RollTest.Makers.M1".to_string(),
+                grade: 0,
+                definition: "GD_RollTest.Shield.Def".to_string(),
+                grade_or_level: 10,
+                stage: 10,
+                level: 10,
+                weight: 1.0,
+            };
+            assert!(matches!(
+                roll_candidate_with_offline_names_off(&fx.reg, &bal, &cand, &mut cx),
+                Err(ItemError::WrongMode {
+                    call: "roll_candidate",
+                    mode: ParityMode::Reference
+                })
+            ));
+        }
     }
 }

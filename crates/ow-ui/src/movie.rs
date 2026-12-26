@@ -14,7 +14,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use ow_core::num::trunc_i32_f64;
-use ow_core::{NotYet, OrderedMap, ParityMode};
+use ow_core::{DetMap, Missing, NotYet, OrderedMap, ParityMode};
 use ow_object::heap::ObjectSpace;
 use ow_object::ids::StructId;
 use ow_object::layout::PropKind;
@@ -824,6 +824,22 @@ pub trait MoviePlayer {
     }
 }
 
+/// Maximum synthetic ActionScript objects retained by [`MovieBridge`]'s opt-in `ParityMode::Off` fallback store.
+pub const MAX_OFF_OBJECTS: usize = 4096;
+
+/// Maximum members stored per synthetic ActionScript object in [`MovieBridge`]'s opt-in `ParityMode::Off` fallback.
+pub const MAX_OFF_MEMBERS_PER_OBJECT: usize = 256;
+
+/// Starting synthetic handle ID for [`MovieBridge`]'s opt-in `ParityMode::Off` object fallback (high range avoids
+/// colliding with low backend-assigned handles).
+const OFF_OBJECT_ID_BASE: u64 = 0x4000_0000_0000_0001;
+
+#[derive(Debug, Clone)]
+struct OffAsObject {
+    kind: AsObjectKind,
+    members: DetMap<String, AsValue>,
+}
+
 /// Stateful, validated GFx movie bridge wrapping any [`MoviePlayer`] (`NATIVE_GFX_BRIDGE.md`, UNVERIFIED).
 ///
 /// Enforces:
@@ -834,6 +850,11 @@ pub trait MoviePlayer {
 /// - **Wrapper lifecycle:** tracks registered [`AsObjectHandle`] wrappers and clears them on unloading
 ///   `close(true)` so wrappers become inert.
 /// - **Explicit `ParityMode` value:** never reads `OW_PARITY` (architecture rule R3).
+/// - **Opt-in `ParityMode::Off` object fallback (UNVERIFIED):** disabled by default; when explicitly enabled via
+///   [`MovieBridge::enable_object_fallback_off`] in `ParityMode::Off`, `NotYet { NotPorted }` responses from the
+///   underlying [`MoviePlayer`]'s 6 object-level methods (`get_member`, `set_member`, `invoke_on`, `create_object`,
+///   `create_array`, `object_kind`) fall back to a bounded in-memory object store. `ParityMode::Reference` and
+///   default `ParityMode::Off` remain strictly unchanged.
 pub struct MovieBridge<P: MoviePlayer> {
     player: P,
     mode: ParityMode,
@@ -841,6 +862,10 @@ pub struct MovieBridge<P: MoviePlayer> {
     paused: bool,
     wrappers: BTreeSet<AsObjectHandle>,
     post_widget_init_pending: bool,
+    object_fallback_off: bool,
+    off_objects: DetMap<AsObjectHandle, OffAsObject>,
+    next_off_object_id: u64,
+    off_fallback_hits: u64,
 }
 
 impl<P: MoviePlayer> MovieBridge<P> {
@@ -852,6 +877,115 @@ impl<P: MoviePlayer> MovieBridge<P> {
             paused: false,
             wrappers: BTreeSet::new(),
             post_widget_init_pending: false,
+            object_fallback_off: false,
+            off_objects: DetMap::new(),
+            next_off_object_id: OFF_OBJECT_ID_BASE,
+            off_fallback_hits: 0,
+        }
+    }
+
+    /// Enables the bounded in-memory fallback for unported [`MoviePlayer`] object-level methods in
+    /// `ParityMode::Off` (UNVERIFIED in the running game). Returns `false` and does nothing in
+    /// `ParityMode::Reference`.
+    pub fn enable_object_fallback_off(&mut self) -> bool {
+        if self.mode != ParityMode::Off {
+            return false;
+        }
+        self.object_fallback_off = true;
+        true
+    }
+
+    pub const fn is_object_fallback_enabled(&self) -> bool {
+        matches!(self.mode, ParityMode::Off) && self.object_fallback_off
+    }
+
+    pub fn off_objects_count(&self) -> usize {
+        self.off_objects.len()
+    }
+
+    pub const fn off_fallback_hits(&self) -> u64 {
+        self.off_fallback_hits
+    }
+
+    fn alloc_off_object(&mut self, kind: AsObjectKind) -> Option<AsObjectHandle> {
+        if self.off_objects.len() >= MAX_OFF_OBJECTS {
+            return None;
+        }
+        let id = self.next_off_object_id;
+        self.next_off_object_id = id.checked_add(1)?;
+        let handle = AsObjectHandle::new(id);
+        self.off_objects.insert(
+            handle,
+            OffAsObject {
+                kind,
+                members: DetMap::new(),
+            },
+        );
+        self.wrappers.insert(handle);
+        self.off_fallback_hits = self.off_fallback_hits.saturating_add(1);
+        Some(handle)
+    }
+
+    fn set_member_inner(
+        &mut self,
+        handle: MovieHandle,
+        object: AsObjectHandle,
+        member: &str,
+        value: AsValue,
+    ) -> Result<(), MovieError> {
+        match self.player.set_member(handle, object, member, value.clone()) {
+            Ok(()) => Ok(()),
+            Err(MovieError::NotYet(ny))
+                if self.is_object_fallback_enabled() && ny.missing == Missing::NotPorted =>
+            {
+                if let Some(entry) = self.off_objects.get_mut(&object) {
+                    if !entry.members.contains_key(member)
+                        && entry.members.len() >= MAX_OFF_MEMBERS_PER_OBJECT
+                    {
+                        return Err(MovieError::Backend(
+                            "off-mode AS object member cap exceeded".to_string(),
+                        ));
+                    }
+                    entry.members.insert(member.to_string(), value);
+                } else {
+                    if self.off_objects.len() >= MAX_OFF_OBJECTS {
+                        return Err(MovieError::Backend(
+                            "off-mode AS object cap exceeded".to_string(),
+                        ));
+                    }
+                    let mut members = DetMap::new();
+                    members.insert(member.to_string(), value);
+                    self.off_objects.insert(
+                        object,
+                        OffAsObject {
+                            kind: AsObjectKind::Object,
+                            members,
+                        },
+                    );
+                }
+                self.off_fallback_hits = self.off_fallback_hits.saturating_add(1);
+                Ok(())
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    fn invoke_on_inner(
+        &mut self,
+        handle: MovieHandle,
+        object: AsObjectHandle,
+        method: &str,
+        args: &[AsValue],
+    ) -> Result<AsValue, MovieError> {
+        match self.player.invoke_on(handle, object, method, args) {
+            Ok(v) => Ok(v),
+            Err(MovieError::NotYet(ny))
+                if self.is_object_fallback_enabled() && ny.missing == Missing::NotPorted =>
+            {
+                self.off_fallback_hits = self.off_fallback_hits.saturating_add(1);
+                Ok(AsValue::Undefined)
+            }
+            Err(other) => Err(other),
         }
     }
 
@@ -912,6 +1046,7 @@ impl<P: MoviePlayer> MovieBridge<P> {
             self.active = None;
             self.paused = false;
             self.wrappers.clear();
+            self.off_objects.clear();
             self.post_widget_init_pending = false;
         } else {
             self.paused = true;
@@ -1052,7 +1187,21 @@ impl<P: MoviePlayer> MovieBridge<P> {
         if !self.wrappers.contains(&object) {
             return Ok(AsValue::Undefined);
         }
-        self.player.get_member(handle, object, member)
+        match self.player.get_member(handle, object, member) {
+            Ok(v) => Ok(v),
+            Err(MovieError::NotYet(ny))
+                if self.is_object_fallback_enabled() && ny.missing == Missing::NotPorted =>
+            {
+                self.off_fallback_hits = self.off_fallback_hits.saturating_add(1);
+                Ok(self
+                    .off_objects
+                    .get(&object)
+                    .and_then(|o| o.members.get(member))
+                    .cloned()
+                    .unwrap_or(AsValue::Undefined))
+            }
+            Err(other) => Err(other),
+        }
     }
 
     /// Reads member `member` on a live ActionScript object wrapper converted to [`AsScriptValue`]
@@ -1082,7 +1231,7 @@ impl<P: MoviePlayer> MovieBridge<P> {
         if !self.wrappers.contains(&object) {
             return Ok(());
         }
-        self.player.set_member(handle, object, member, value)
+        self.set_member_inner(handle, object, member, value)
     }
 
     /// Writes member `member` on a live ActionScript object wrapper from [`AsScriptValue`] (UNVERIFIED).
@@ -1100,7 +1249,7 @@ impl<P: MoviePlayer> MovieBridge<P> {
         if !self.wrappers.contains(&object) {
             return Ok(());
         }
-        self.player.set_member(handle, object, member, converted)
+        self.set_member_inner(handle, object, member, converted)
     }
 
     /// Invokes `method` on a live ActionScript object wrapper (`GFxObject.Invoke`, UNVERIFIED).
@@ -1122,7 +1271,7 @@ impl<P: MoviePlayer> MovieBridge<P> {
         if !self.wrappers.contains(&object) {
             return Ok(AsValue::Undefined);
         }
-        self.player.invoke_on(handle, object, method, args)
+        self.invoke_on_inner(handle, object, method, args)
     }
 
     /// Invokes `method` on a live ActionScript object wrapper using [`AsScriptValue`] arguments and
@@ -1144,7 +1293,7 @@ impl<P: MoviePlayer> MovieBridge<P> {
         if !self.wrappers.contains(&object) {
             return Ok(AsScriptValue::undefined());
         }
-        let result = self.player.invoke_on(handle, object, method, &converted)?;
+        let result = self.invoke_on_inner(handle, object, method, &converted)?;
         Ok(result.to_script_value())
     }
 
@@ -1158,11 +1307,20 @@ impl<P: MoviePlayer> MovieBridge<P> {
         let Some(handle) = self.active_movie() else {
             return Ok(None);
         };
-        let created = self.player.create_object(handle, as_class)?;
-        if let Some(obj) = created {
-            self.wrappers.insert(obj);
+        match self.player.create_object(handle, as_class) {
+            Ok(created) => {
+                if let Some(obj) = created {
+                    self.wrappers.insert(obj);
+                }
+                Ok(created)
+            }
+            Err(MovieError::NotYet(ny))
+                if self.is_object_fallback_enabled() && ny.missing == Missing::NotPorted =>
+            {
+                Ok(self.alloc_off_object(AsObjectKind::Object))
+            }
+            Err(other) => Err(other),
         }
-        Ok(created)
     }
 
     /// Instantiates an empty ActionScript array (`GFxMoviePlayer.CreateArray`, UNVERIFIED) and registers
@@ -1171,11 +1329,20 @@ impl<P: MoviePlayer> MovieBridge<P> {
         let Some(handle) = self.active_movie() else {
             return Ok(None);
         };
-        let created = self.player.create_array(handle)?;
-        if let Some(obj) = created {
-            self.wrappers.insert(obj);
+        match self.player.create_array(handle) {
+            Ok(created) => {
+                if let Some(obj) = created {
+                    self.wrappers.insert(obj);
+                }
+                Ok(created)
+            }
+            Err(MovieError::NotYet(ny))
+                if self.is_object_fallback_enabled() && ny.missing == Missing::NotPorted =>
+            {
+                Ok(self.alloc_off_object(AsObjectKind::Array))
+            }
+            Err(other) => Err(other),
         }
-        Ok(created)
     }
 
     /// Reports whether live wrapper `object` is a plain object, array, or display object
@@ -1188,7 +1355,15 @@ impl<P: MoviePlayer> MovieBridge<P> {
         if !self.wrappers.contains(&object) {
             return Ok(None);
         }
-        self.player.object_kind(handle, object)
+        match self.player.object_kind(handle, object) {
+            Ok(kind) => Ok(kind),
+            Err(MovieError::NotYet(ny))
+                if self.is_object_fallback_enabled() && ny.missing == Missing::NotPorted =>
+            {
+                Ok(self.off_objects.get(&object).map(|o| o.kind))
+            }
+            Err(other) => Err(other),
+        }
     }
 }
 
@@ -1361,3 +1536,231 @@ impl NativePack for Pack {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wave25_tests {
+    use super::*;
+
+    struct MinimalMoviePlayer {
+        next: u64,
+        loaded: BTreeSet<MovieHandle>,
+    }
+
+    impl MinimalMoviePlayer {
+        fn new() -> Self {
+            Self {
+                next: 1,
+                loaded: BTreeSet::new(),
+            }
+        }
+    }
+
+    impl MoviePlayer for MinimalMoviePlayer {
+        fn load(&mut self, _descriptor: &MovieDescriptor) -> Result<MovieHandle, MovieError> {
+            let h = MovieHandle::new(self.next);
+            self.next = self.next.saturating_add(1);
+            self.loaded.insert(h);
+            Ok(h)
+        }
+
+        fn close(&mut self, movie: MovieHandle, unload: bool) -> Result<(), MovieError> {
+            if !self.loaded.contains(&movie) {
+                return Err(MovieError::InvalidMovie(movie));
+            }
+            if unload {
+                self.loaded.remove(&movie);
+            }
+            Ok(())
+        }
+
+        fn set_paused(&mut self, movie: MovieHandle, _paused: bool) -> Result<(), MovieError> {
+            if !self.loaded.contains(&movie) {
+                return Err(MovieError::InvalidMovie(movie));
+            }
+            Ok(())
+        }
+
+        fn is_loaded(&self, movie: MovieHandle) -> bool {
+            self.loaded.contains(&movie)
+        }
+
+        fn get_variable(&mut self, movie: MovieHandle, _path: &str) -> Result<AsValue, MovieError> {
+            if !self.loaded.contains(&movie) {
+                return Err(MovieError::InvalidMovie(movie));
+            }
+            Ok(AsValue::Undefined)
+        }
+
+        fn set_variable(
+            &mut self,
+            movie: MovieHandle,
+            _path: &str,
+            _value: AsValue,
+        ) -> Result<(), MovieError> {
+            if !self.loaded.contains(&movie) {
+                return Err(MovieError::InvalidMovie(movie));
+            }
+            Ok(())
+        }
+
+        fn invoke(
+            &mut self,
+            movie: MovieHandle,
+            _method: &str,
+            _args: &[AsValue],
+        ) -> Result<AsValue, MovieError> {
+            if !self.loaded.contains(&movie) {
+                return Err(MovieError::InvalidMovie(movie));
+            }
+            Ok(AsValue::Undefined)
+        }
+
+        fn advance(
+            &mut self,
+            movie: MovieHandle,
+            _delta_seconds: f32,
+        ) -> Result<AdvanceReport, MovieError> {
+            if !self.loaded.contains(&movie) {
+                return Err(MovieError::InvalidMovie(movie));
+            }
+            Ok(AdvanceReport::default())
+        }
+    }
+
+    fn desc() -> MovieDescriptor {
+        MovieDescriptor {
+            path: "Synth.HudMovie".to_string(),
+            bytes: vec![b'F', b'W', b'S', 9],
+            start_paused: false,
+        }
+    }
+
+    #[test]
+    fn wave25_reference_and_default_off_keep_strict_not_ported() {
+        for mode in [ParityMode::Reference, ParityMode::Off] {
+            let mut bridge = MovieBridge::new(MinimalMoviePlayer::new(), mode);
+            if mode == ParityMode::Reference {
+                assert!(!bridge.enable_object_fallback_off());
+                assert!(!bridge.is_object_fallback_enabled());
+            }
+            let start_res = bridge.start(&desc());
+            assert!(start_res.is_ok());
+            let ext = AsObjectHandle::new(7);
+            assert!(bridge.register_wrapper(ext));
+            for res in [
+                bridge.create_object("Object").map(|_| ()),
+                bridge.create_array().map(|_| ()),
+                bridge.object_kind(ext).map(|_| ()),
+                bridge.get_member(ext, "hp").map(|_| ()),
+                bridge.set_member(ext, "hp", AsValue::Number(100.0)),
+                bridge.invoke_on(ext, "tick", &[]).map(|_| ()),
+            ] {
+                assert!(matches!(
+                    res,
+                    Err(MovieError::NotYet(ny)) if ny.missing == Missing::NotPorted
+                ));
+            }
+            assert_eq!(bridge.off_objects_count(), 0);
+            assert_eq!(bridge.off_fallback_hits(), 0);
+        }
+    }
+
+    #[test]
+    fn wave25_off_object_fallback_handles_all_six_methods_bounds_and_unload() {
+        let mut bridge = MovieBridge::new(MinimalMoviePlayer::new(), ParityMode::Off);
+        assert!(bridge.enable_object_fallback_off());
+        assert!(bridge.is_object_fallback_enabled());
+        assert!(bridge.start(&desc()).is_ok());
+
+        let obj = match bridge.create_object("Object") {
+            Ok(Some(h)) => h,
+            other => {
+                assert!(false, "expected synthetic object, got {other:?}");
+                return;
+            }
+        };
+        let arr = match bridge.create_array() {
+            Ok(Some(h)) => h,
+            other => {
+                assert!(false, "expected synthetic array, got {other:?}");
+                return;
+            }
+        };
+        assert_eq!(bridge.object_kind(obj), Ok(Some(AsObjectKind::Object)));
+        assert_eq!(bridge.object_kind(arr), Ok(Some(AsObjectKind::Array)));
+        assert_eq!(bridge.get_member(obj, "missing"), Ok(AsValue::Undefined));
+        assert!(bridge.set_member(obj, "shield", AsValue::Number(55.0)).is_ok());
+        assert_eq!(bridge.get_member(obj, "shield"), Ok(AsValue::Number(55.0)));
+
+        // Script wrappers also use fallback cleanly.
+        assert!(
+            bridge
+                .set_member_script(obj, "label", &AsScriptValue::string("Maya"))
+                .is_ok()
+        );
+        assert_eq!(
+            bridge.get_member_script(obj, "label"),
+            Ok(AsScriptValue::string("Maya"))
+        );
+        assert_eq!(bridge.invoke_on(obj, "refresh", &[]), Ok(AsValue::Undefined));
+        assert_eq!(
+            bridge.invoke_on_script(obj, "refresh", &[]),
+            Ok(AsScriptValue::undefined())
+        );
+
+        // Preflight still rejects empty names and non-finite numbers write-free.
+        assert!(matches!(
+            bridge.set_member(obj, "   ", AsValue::Number(1.0)),
+            Err(MovieError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            bridge.set_member(obj, "bad", AsValue::Number(f64::NAN)),
+            Err(MovieError::InvalidArgument { .. })
+        ));
+        assert!(matches!(
+            bridge.create_object(""),
+            Err(MovieError::InvalidArgument { .. })
+        ));
+
+        // Member cap enforced cleanly without dropping existing keys.
+        let mut cap_bridge = MovieBridge::new(MinimalMoviePlayer::new(), ParityMode::Off);
+        assert!(cap_bridge.enable_object_fallback_off());
+        assert!(cap_bridge.start(&desc()).is_ok());
+        let capped = match cap_bridge.create_object("Object") {
+            Ok(Some(h)) => h,
+            other => {
+                assert!(false, "expected synthetic object, got {other:?}");
+                return;
+            }
+        };
+        for i in 0..MAX_OFF_MEMBERS_PER_OBJECT {
+            assert!(
+                cap_bridge
+                    .set_member(capped, &format!("k{i}"), AsValue::Number(i as f64))
+                    .is_ok()
+            );
+        }
+        assert!(matches!(
+            cap_bridge.set_member(capped, "overflow", AsValue::Bool(true)),
+            Err(MovieError::Backend(_))
+        ));
+        // Updating an existing member stays allowed.
+        assert!(
+            cap_bridge
+                .set_member(capped, "k0", AsValue::Number(999.0))
+                .is_ok()
+        );
+        assert_eq!(
+            cap_bridge.get_member(capped, "k0"),
+            Ok(AsValue::Number(999.0))
+        );
+
+        // Unloading close clears fallback objects and wrappers.
+        assert_eq!(bridge.off_objects_count(), 2);
+        assert!(bridge.off_fallback_hits() >= 6);
+        assert!(bridge.close(true).is_ok());
+        assert_eq!(bridge.off_objects_count(), 0);
+        assert!(!bridge.is_wrapper_live(obj));
+        assert!(!bridge.is_wrapper_live(arr));
+    }
+}
