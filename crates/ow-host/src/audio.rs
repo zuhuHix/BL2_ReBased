@@ -40,7 +40,7 @@ pub use ow_assets::sound_volumes::{
     DEFAULT_DIFFERENT_ROOM_OCCLUSION, DEFAULT_INDOOR_OUTDOOR_OCCLUSION,
     compute_sound_volume_occlusion,
 };
-use ow_core::num::{cos_f64, exp_f64, sin_f64, sqrt_f64};
+use ow_core::num::{cos_f64, exp_f64, ln_f64, sin_f64, sqrt_f64};
 use ww2ogg::{CodebookLibrary, ForcePacketFormat, WwiseRiffVorbis};
 
 /// Maximum number of concurrent one-shot voices in [`AudioMixer`].
@@ -246,6 +246,224 @@ fn flush_denormal(x: f32) -> f32 {
 /// Time constant (seconds) for smooth per-sample doorway transitions of indoor reverb wet mix and
 /// low-pass filter cutoffs inside [`IndoorReverbProcessor`] (**UNVERIFIED** host DSP tuning).
 pub const INDOOR_REVERB_RAMP_TAU_SEC: f32 = 0.080;
+
+/// Default exponential smoothing time constant (seconds) for [`apply_acoustic_zone_transition`]
+/// across indoor/outdoor zone boundaries (**UNVERIFIED** host DSP tuning).
+pub const DEFAULT_ACOUSTIC_ZONE_TRANSITION_TAU_SEC: f32 = 0.25;
+
+/// Maximum per-step `dt` (seconds) accepted by [`apply_acoustic_zone_transition`] so frame hitches
+/// or non-finite spikes never produce discontinuous acoustic jumps or NaN feedback (**UNVERIFIED**).
+pub const MAX_ACOUSTIC_TRANSITION_DT_SEC: f32 = 0.1;
+
+/// First-Hour acoustic environment zone presets mapping Windshear Waste, Southern Shelf, and
+/// Sanctuary outdoor/interior spaces to bounded [`IndoorAcousticParams`] (**UNVERIFIED** host DSP
+/// tuning against running `Borderlands2.exe`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FirstHourAcousticZone {
+    /// Open outdoor snowstorm / exterior wasteland (`wet = 0.0`, full-bandwidth bypass).
+    #[default]
+    OutdoorBlizzard,
+    /// Claptrap's Place — ice cave & corrugated metal shelter (resonant cave/metal tail, strong wind muffle).
+    IndoorCaveMetal,
+    /// Liar's Berg shacks & Captain Flynt's ironclad ship (tight wood/metal reflections, warm wind muffle).
+    IndoorShackShip,
+    /// Sanctuary interiors — Moxxi's, Marcus Munitions, Scooter's, Raiders HQ (intimate room reverb, muffled street).
+    IndoorSanctuaryInterior,
+}
+
+impl FirstHourAcousticZone {
+    /// Returns the host-tuned [`IndoorAcousticParams`] for this First-Hour zone (**UNVERIFIED**).
+    pub const fn acoustic_params(self) -> IndoorAcousticParams {
+        match self {
+            FirstHourAcousticZone::OutdoorBlizzard => IndoorAcousticParams {
+                preset: AudioReverbPreset::OutdoorDry,
+                wet: 0.0,
+                feedback: 0.0,
+                damping: 0.0,
+                lpf_cutoff_hz: 20_000.0,
+                outdoor_ambient_muffle_hz: 20_000.0,
+            },
+            FirstHourAcousticZone::IndoorCaveMetal => IndoorAcousticParams {
+                preset: AudioReverbPreset::CaveIce,
+                wet: 0.34,
+                feedback: 0.76,
+                damping: 0.22,
+                lpf_cutoff_hz: 8_200.0,
+                outdoor_ambient_muffle_hz: 950.0,
+            },
+            FirstHourAcousticZone::IndoorShackShip => IndoorAcousticParams {
+                preset: AudioReverbPreset::MetalShip,
+                wet: 0.28,
+                feedback: 0.68,
+                damping: 0.26,
+                lpf_cutoff_hz: 8_600.0,
+                outdoor_ambient_muffle_hz: 1_150.0,
+            },
+            FirstHourAcousticZone::IndoorSanctuaryInterior => IndoorAcousticParams {
+                preset: AudioReverbPreset::SmallRoom,
+                wet: 0.22,
+                feedback: 0.58,
+                damping: 0.42,
+                lpf_cutoff_hz: 6_800.0,
+                outdoor_ambient_muffle_hz: 1_350.0,
+            },
+        }
+    }
+
+    /// Underlying [`AudioReverbPreset`] category for this zone.
+    pub const fn reverb_preset(self) -> AudioReverbPreset {
+        self.acoustic_params().preset
+    }
+
+    /// Concise diagnostic label for this First-Hour acoustic zone.
+    pub const fn label(self) -> &'static str {
+        match self {
+            FirstHourAcousticZone::OutdoorBlizzard => "outdoor_blizzard",
+            FirstHourAcousticZone::IndoorCaveMetal => "indoor_cave_metal",
+            FirstHourAcousticZone::IndoorShackShip => "indoor_shack_ship",
+            FirstHourAcousticZone::IndoorSanctuaryInterior => "indoor_sanctuary_interior",
+        }
+    }
+
+    /// Classifies a zone or map/volume hint string into a [`FirstHourAcousticZone`] (**UNVERIFIED**).
+    pub fn from_zone_hint(zone_hint: Option<&str>) -> Self {
+        let Some(raw) = zone_hint.map(str::trim).filter(|s| !s.is_empty()) else {
+            return FirstHourAcousticZone::OutdoorBlizzard;
+        };
+        let lower = raw.to_ascii_lowercase();
+        if lower == "none"
+            || lower == "dry"
+            || lower == "off"
+            || lower.contains("outdoor")
+            || lower.contains("exterior")
+            || lower.contains("blizzard")
+            || lower.contains("open_air")
+            || lower.contains("ext_")
+        {
+            return FirstHourAcousticZone::OutdoorBlizzard;
+        }
+        if lower.contains("claptrap")
+            || lower.contains("cave")
+            || lower.contains("ice")
+            || lower.contains("glacier")
+            || lower.contains("igloo")
+            || lower.contains("cavern")
+            || lower.contains("tunnel")
+        {
+            return FirstHourAcousticZone::IndoorCaveMetal;
+        }
+        if lower.contains("flynt")
+            || lower.contains("ship")
+            || lower.contains("liar")
+            || lower.contains("berg")
+            || lower.contains("shack")
+            || lower.contains("hull")
+            || lower.contains("metal")
+            || lower.contains("cabin")
+            || lower.contains("boiler")
+        {
+            return FirstHourAcousticZone::IndoorShackShip;
+        }
+        if lower.contains("sanctuary")
+            || lower.contains("moxxi")
+            || lower.contains("marcus")
+            || lower.contains("raider")
+            || lower.contains("hq")
+            || lower.contains("scooter")
+            || lower.contains("tannis")
+            || lower.contains("clinic")
+            || lower.contains("shop")
+            || lower.contains("bar")
+            || lower.contains("room")
+            || lower.contains("interior")
+            || lower.contains("indoor")
+        {
+            return FirstHourAcousticZone::IndoorSanctuaryInterior;
+        }
+        FirstHourAcousticZone::OutdoorBlizzard
+    }
+}
+
+#[inline]
+fn log_lerp_hz(current_hz: f32, target_hz: f32, alpha: f32) -> f32 {
+    let cur = f64::from(current_hz.clamp(400.0, 20_000.0));
+    let tgt = f64::from(target_hz.clamp(400.0, 20_000.0));
+    let a = f64::from(alpha.clamp(0.0, 1.0));
+    let interpolated = exp_f64(ln_f64(cur) + (ln_f64(tgt) - ln_f64(cur)) * a);
+    if interpolated.is_finite() {
+        (interpolated as f32).clamp(400.0, 20_000.0)
+    } else {
+        target_hz.clamp(400.0, 20_000.0)
+    }
+}
+
+/// Smoothly advances `current` [`IndoorAcousticParams`] toward `target_zone`'s acoustic preset
+/// using a `dt`-clamped exponential smoothing step (`dt_sec` sanitized & clamped to
+/// `0.0..=MAX_ACOUSTIC_TRANSITION_DT_SEC`, `tau_sec` sanitized & clamped to `>= 1e-4` s;
+/// **UNVERIFIED** host DSP tuning).
+///
+/// Low-pass filter cutoffs (`lpf_cutoff_hz`, `outdoor_ambient_muffle_hz`) interpolate in log-Hz
+/// space for perceptually even octave sweeps without clicks or snaps. Non-finite inputs never
+/// panic and always yield strictly bounded, finite [`IndoorAcousticParams`].
+pub fn apply_acoustic_zone_transition(
+    current: IndoorAcousticParams,
+    target_zone: FirstHourAcousticZone,
+    dt_sec: f32,
+    tau_sec: f32,
+) -> IndoorAcousticParams {
+    let cur = current.sanitized();
+    let tgt = target_zone.acoustic_params().sanitized();
+    if !dt_sec.is_finite() || dt_sec <= 0.0 {
+        return cur;
+    }
+    let dt = dt_sec.clamp(0.0, MAX_ACOUSTIC_TRANSITION_DT_SEC);
+    let tau = if tau_sec.is_finite() && tau_sec > 0.0 {
+        tau_sec.clamp(1e-4, 60.0)
+    } else {
+        DEFAULT_ACOUSTIC_ZONE_TRANSITION_TAU_SEC
+    };
+    let alpha = (1.0 - exp_f64(-f64::from(dt) / f64::from(tau))).clamp(0.0, 1.0) as f32;
+
+    let wet = ramp_toward(cur.wet, tgt.wet, alpha);
+    let feedback = ramp_toward(cur.feedback, tgt.feedback, alpha);
+    let damping = ramp_toward(cur.damping, tgt.damping, alpha);
+    let lpf_cutoff_hz = {
+        let next = log_lerp_hz(cur.lpf_cutoff_hz, tgt.lpf_cutoff_hz, alpha);
+        if (next - tgt.lpf_cutoff_hz).abs() <= 0.5 {
+            tgt.lpf_cutoff_hz
+        } else {
+            next
+        }
+    };
+    let outdoor_ambient_muffle_hz = {
+        let next = log_lerp_hz(
+            cur.outdoor_ambient_muffle_hz,
+            tgt.outdoor_ambient_muffle_hz,
+            alpha,
+        );
+        if (next - tgt.outdoor_ambient_muffle_hz).abs() <= 0.5 {
+            tgt.outdoor_ambient_muffle_hz
+        } else {
+            next
+        }
+    };
+
+    let preset = if wet <= 1e-4 && tgt.preset == AudioReverbPreset::OutdoorDry {
+        AudioReverbPreset::OutdoorDry
+    } else {
+        tgt.preset
+    };
+
+    IndoorAcousticParams {
+        preset,
+        wet,
+        feedback,
+        damping,
+        lpf_cutoff_hz,
+        outdoor_ambient_muffle_hz,
+    }
+    .sanitized()
+}
 
 /// Acoustic environment preset mapped from cooked `WwiseSoundVolume::reverb_effect` names
 /// (**UNVERIFIED** host DSP mapping; BL2's Wwise `AkAuxBus` / RoomVerb RTPC presets are not
@@ -501,7 +719,7 @@ impl<const CAP: usize> FixedComb<CAP> {
     fn process(&mut self, input: f32, feedback: f32, damping: f32) -> f32 {
         let out = flush_denormal(self.buf[self.pos]);
         self.filter_store = flush_denormal(out * (1.0 - damping) + self.filter_store * damping);
-        self.buf[self.pos] = flush_denormal(input + self.filter_store * feedback);
+        self.buf[self.pos] = flush_denormal(input + self.filter_store * feedback).clamp(-4.0, 4.0);
         self.pos += 1;
         if self.pos >= self.len {
             self.pos = 0;
@@ -538,8 +756,8 @@ impl<const CAP: usize> FixedAllpass<CAP> {
         // H(z) = (-g + z^-N) / (1 - g * z^-N), |H(e^{jw})| == 1.0 at all frequencies including Nyquist.
         const ALLPASS_FEEDBACK: f32 = 0.5;
         let buf_out = flush_denormal(self.buf[self.pos]);
-        let v = flush_denormal(input + buf_out * ALLPASS_FEEDBACK);
-        let out = flush_denormal(buf_out - v * ALLPASS_FEEDBACK);
+        let v = flush_denormal(flush_denormal(input) + buf_out * ALLPASS_FEEDBACK).clamp(-4.0, 4.0);
+        let out = flush_denormal(buf_out - v * ALLPASS_FEEDBACK).clamp(-4.0, 4.0);
         self.buf[self.pos] = v;
         self.pos += 1;
         if self.pos >= self.len {
@@ -730,12 +948,20 @@ impl IndoorReverbProcessor {
         ext_amb_l: f32,
         ext_amb_r: f32,
     ) -> (f32, f32) {
+        let clean_main_l = flush_denormal(main_l).clamp(-4.0, 4.0);
+        let clean_main_r = flush_denormal(main_r).clamp(-4.0, 4.0);
+        let clean_ext_l = flush_denormal(ext_amb_l).clamp(-4.0, 4.0);
+        let clean_ext_r = flush_denormal(ext_amb_r).clamp(-4.0, 4.0);
+
         if self.is_bypassed() {
             if !self.was_bypassed {
                 self.reset();
                 self.was_bypassed = true;
             }
-            return (main_l + ext_amb_l, main_r + ext_amb_r);
+            return (
+                flush_denormal(clean_main_l + clean_ext_l).clamp(-1.0, 1.0),
+                flush_denormal(clean_main_r + clean_ext_r).clamp(-1.0, 1.0),
+            );
         }
         self.was_bypassed = false;
 
@@ -747,16 +973,14 @@ impl IndoorReverbProcessor {
         self.cur_outdoor_muffle_alpha =
             ramp_toward(self.cur_outdoor_muffle_alpha, self.target_outdoor_muffle_alpha, a);
 
-        let clean_ext_l = flush_denormal(ext_amb_l);
-        let clean_ext_r = flush_denormal(ext_amb_r);
         let muf_a = self.cur_outdoor_muffle_alpha;
         self.ext_lpf_state_l =
             flush_denormal(self.ext_lpf_state_l + muf_a * (clean_ext_l - self.ext_lpf_state_l));
         self.ext_lpf_state_r =
             flush_denormal(self.ext_lpf_state_r + muf_a * (clean_ext_r - self.ext_lpf_state_r));
 
-        let dry_l = flush_denormal(flush_denormal(main_l) + self.ext_lpf_state_l);
-        let dry_r = flush_denormal(flush_denormal(main_r) + self.ext_lpf_state_r);
+        let dry_l = flush_denormal(clean_main_l + self.ext_lpf_state_l).clamp(-4.0, 4.0);
+        let dry_r = flush_denormal(clean_main_r + self.ext_lpf_state_r).clamp(-4.0, 4.0);
 
         let wet_raw_l = self
             .dsp
@@ -773,8 +997,8 @@ impl IndoorReverbProcessor {
 
         let wet = self.cur_wet;
         let dry_scale = 1.0 - wet * 0.35;
-        let out_l = flush_denormal(dry_l * dry_scale + self.lpf_state_l * wet);
-        let out_r = flush_denormal(dry_r * dry_scale + self.lpf_state_r * wet);
+        let out_l = flush_denormal(dry_l * dry_scale + self.lpf_state_l * wet).clamp(-1.0, 1.0);
+        let out_r = flush_denormal(dry_r * dry_scale + self.lpf_state_r * wet).clamp(-1.0, 1.0);
         (out_l, out_r)
     }
 }
@@ -2571,6 +2795,29 @@ impl AudioMixer {
     /// Resolves and sets the target indoor reverb preset from a cooked `WwiseSoundVolume::reverb_effect` name.
     pub fn set_indoor_reverb_effect(&mut self, effect_name: Option<&str>) {
         self.indoor_reverb.set_effect_name(effect_name);
+    }
+
+    /// Sets the target indoor acoustic parameters from a [`FirstHourAcousticZone`] preset (**UNVERIFIED**).
+    pub fn set_first_hour_acoustic_zone(&mut self, zone: FirstHourAcousticZone) {
+        self.indoor_reverb.set_params(zone.acoustic_params());
+    }
+
+    /// Smoothly transitions the mixer's indoor acoustic parameters toward `target_zone` using
+    /// [`apply_acoustic_zone_transition`] (`dt`-clamped, NaN-safe, zero-panic; **UNVERIFIED**).
+    pub fn apply_acoustic_zone_transition(
+        &mut self,
+        target_zone: FirstHourAcousticZone,
+        dt_sec: f32,
+        tau_sec: f32,
+    ) -> IndoorAcousticParams {
+        let next = apply_acoustic_zone_transition(
+            self.indoor_reverb.target_params(),
+            target_zone,
+            dt_sec,
+            tau_sec,
+        );
+        self.indoor_reverb.set_params(next);
+        next
     }
 
     /// Returns the currently targeted [`AudioReverbPreset`].
@@ -4590,6 +4837,29 @@ impl AudioEngine {
     /// Updates the mixer's indoor reverb preset directly (**UNVERIFIED**).
     pub fn set_reverb_preset(&mut self, preset: AudioReverbPreset) {
         self.set_indoor_acoustic_params(preset.acoustic_params());
+    }
+
+    /// Updates the mixer's indoor acoustic parameters from a [`FirstHourAcousticZone`] preset (**UNVERIFIED**).
+    pub fn set_first_hour_acoustic_zone(&mut self, zone: FirstHourAcousticZone) {
+        self.set_indoor_acoustic_params(zone.acoustic_params());
+    }
+
+    /// Smoothly transitions the engine's indoor acoustic parameters toward `target_zone` using
+    /// [`apply_acoustic_zone_transition`] (`dt`-clamped, NaN-safe, zero-panic; **UNVERIFIED**).
+    pub fn apply_acoustic_zone_transition(
+        &mut self,
+        target_zone: FirstHourAcousticZone,
+        dt_sec: f32,
+        tau_sec: f32,
+    ) -> IndoorAcousticParams {
+        let next = apply_acoustic_zone_transition(
+            self.indoor_acoustic_params,
+            target_zone,
+            dt_sec,
+            tau_sec,
+        );
+        self.set_indoor_acoustic_params(next);
+        next
     }
 
     /// Updates the mixer's indoor acoustic parameters, locking the mixer mutex only when the target
