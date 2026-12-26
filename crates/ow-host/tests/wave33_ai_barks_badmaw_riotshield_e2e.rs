@@ -119,8 +119,8 @@ fn bad_maw_gatekeeper_encounter_spawns_boss_merry_midgets_and_reinforcements() {
     let bm = dir.enemy(bad_maw_id).expect("bm");
     let yaw_rad = f64::from(bm.yaw_deg) * (std::f64::consts::PI / 180.0);
     let rear_origin = [
-        bm.location[0] - yaw_rad.cos() * 400.0,
-        bm.location[1] - yaw_rad.sin() * 400.0,
+        bm.location[0] - ow_core::num::cos_f64(yaw_rad) * 400.0,
+        bm.location[1] - ow_core::num::sin_f64(yaw_rad) * 400.0,
         bm.location[2],
     ];
     let dmg_past_half = bm.shield + bm.max_hp * 0.55;
