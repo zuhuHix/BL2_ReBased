@@ -6679,12 +6679,21 @@ impl EarlyCampaignController {
     /// Exports bounded 3D floating mission marker descriptors for Chapter 1 (`Glacial_P`)
     /// matching Wave 14's [`crate::overlay::WorldMissionMarker`] contract (**UNVERIFIED** host
     /// HUD anchors; zero verbatim Gearbox dialogue).
+    ///
+    /// Suppressed completely while the ECHO HUD is not booted (`!FLAG_HUD_BOOTED`), while the
+    /// `p1.init` bootup sequence is playing (`hud_bootup_remaining_sec > 0.0`), or while the
+    /// opening cinematic is still active (`opening_phase != Complete`). Once active, emits ONLY
+    /// the current active objective's marker (zero future spoiler markers).
     pub fn chapter1_world_mission_markers(
         &self,
         player_pos_uu: [f32; 3],
         bob_phase_sec: f32,
     ) -> Vec<crate::overlay::WorldMissionMarker> {
-        if self.mode != MapMode::Chapter1Glacial {
+        if self.mode != MapMode::Chapter1Glacial
+            || !self.save.has_story_flag(FLAG_HUD_BOOTED)
+            || self.hud_bootup_remaining_sec > 0.0
+            || !matches!(self.opening_phase, OpeningCinematicPhase::Complete)
+        {
             return Vec::new();
         }
         let origin = if is_finite_vec3(player_pos_uu) {
@@ -6731,9 +6740,14 @@ impl EarlyCampaignController {
             || eye_returned;
         let gate_flipped = self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
 
-        // Claptrap giver / turn-in / escort anchor.
-        if let Some(ct) = self.actors.iter().find(|a| a.id == "claptrap") {
-            let (kind, label) = if eye_picked_up && !eye_returned {
+        // Claptrap giver / turn-in / escort anchor: ONLY when Claptrap is the active target.
+        let claptrap_is_active_target = (!got_gun && !self.pistol_cabinet_unlocked)
+            || self.is_ready_to_return_claptrap_eye()
+            || self.save.mission_status(MISSION_MY_FIRST_GUN) == MissionSaveStatus::NotStarted;
+        if claptrap_is_active_target
+            && let Some(ct) = self.actors.iter().find(|a| a.id == "claptrap")
+        {
+            let (kind, label) = if self.is_ready_to_return_claptrap_eye() {
                 (
                     crate::overlay::WorldMissionMarkerKind::ReadyTurnIn,
                     "Claptrap (Return Eye)",
@@ -6754,8 +6768,9 @@ impl EarlyCampaignController {
             push_marker(ct.feet_pos_uu, kind, label);
         }
 
-        // Pistol cabinet objective anchor.
+        // Pistol cabinet objective anchor: ONLY once unlocked after Eye-Rip and before looting.
         if !got_gun
+            && self.pistol_cabinet_unlocked
             && let Some(cab) = self
                 .interactables
                 .get_by_id(INTERACTABLE_PISTOL_CABINET)
@@ -6768,7 +6783,7 @@ impl EarlyCampaignController {
             );
         }
 
-        // Power switch breaker anchor.
+        // Power switch breaker anchor: ONLY after looting pistol and before unlocking gate.
         if got_gun
             && !gate_flipped
             && let Some(sw) = self
@@ -6783,19 +6798,19 @@ impl EarlyCampaignController {
             );
         }
 
-        // Knuckle Dragger boss objective anchor.
-        if !kd_defeated
+        // Knuckle Dragger boss objective anchor: ONLY after gate flipped and while alive.
+        if gate_flipped
+            && !kd_defeated
             && let Some(kd) = self.actors.iter().find(|a| a.id == "knuckle_dragger" && a.alive)
         {
-            let kind = if gate_flipped {
-                crate::overlay::WorldMissionMarkerKind::ActiveObjective
-            } else {
-                crate::overlay::WorldMissionMarkerKind::OptionalObjective
-            };
-            push_marker(kd.feet_pos_uu, kind, "Knuckle Dragger");
+            push_marker(
+                kd.feet_pos_uu,
+                crate::overlay::WorldMissionMarkerKind::ActiveObjective,
+                "Knuckle Dragger",
+            );
         }
 
-        // Claptrap's Eye pickup objective anchor.
+        // Claptrap's Eye pickup objective anchor: ONLY after defeating Knuckle Dragger.
         if kd_defeated
             && !eye_picked_up
             && !eye_returned
@@ -6811,17 +6826,17 @@ impl EarlyCampaignController {
             );
         }
 
-        // Exit gate / barge portal to SouthernShelf_P.
-        if let Some(exit_pos) = self
-            .portal_position_for_destination("SouthernShelf_P")
-            .filter(|p| is_finite_vec3(*p))
+        // Exit gate / barge portal to SouthernShelf_P: ONLY once eye returned / exit unlocked.
+        if (eye_returned || self.save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED))
+            && let Some(exit_pos) = self
+                .portal_position_for_destination("SouthernShelf_P")
+                .filter(|p| is_finite_vec3(*p))
         {
-            let kind = if self.save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED) || eye_returned {
-                crate::overlay::WorldMissionMarkerKind::ActiveObjective
-            } else {
-                crate::overlay::WorldMissionMarkerKind::OptionalObjective
-            };
-            push_marker(exit_pos, kind, "Southern Shelf Exit");
+            push_marker(
+                exit_pos,
+                crate::overlay::WorldMissionMarkerKind::ActiveObjective,
+                "Southern Shelf Exit",
+            );
         }
 
         out

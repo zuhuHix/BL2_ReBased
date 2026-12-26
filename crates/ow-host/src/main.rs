@@ -2031,16 +2031,33 @@ fn resolve_imported_bl2_save_map(cooked: &Path, raw_map_hint: &str) -> Option<St
     None
 }
 
+/// Returns `true` when starting a fresh `Glacial_P` gameplay session (neither `--front-end` nor
+/// restoring a carryover save), so Player 1 aligns with `FastTravelStation_2`'s cooked arrival
+/// pose (`GD_FastTravelStations.Zone1.Glacial`) facing Claptrap & the planted shovel instead of
+/// settling on the off-center `WillowCoopPlayerStart_1` (`UNVERIFIED` host spawn selection).
+fn should_prefer_initial_spawn_exit(
+    map: &str,
+    front_end: bool,
+    has_carryover_save: bool,
+) -> bool {
+    !front_end
+        && !has_carryover_save
+        && (map.eq_ignore_ascii_case("Glacial_P") || map.eq_ignore_ascii_case("Glacial"))
+}
+
 /// Ensures non-Sanctuary, non-Menumap combat maps (such as `SouthernShelf_P`, `Glacial_P`, `Ice_P`)
-/// land on solid walkable ground: probes the default `PlayerStart` spawn and falls back cleanly to
-/// [`ow_host::fast_travel_station::FastTravelStationsState::initial_spawn_exit_point`] whenever bare
-/// `PlayerStart` does not settle onto `Physics::Walking` (lane PHASE-BC-LIVE-WIRE, AI-assisted
-/// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+/// land on solid walkable ground: when `prefer_initial_exit` is `true` (fresh `Glacial_P` New
+/// Game), tries [`ow_host::fast_travel_station::FastTravelStationsState::initial_spawn_exit_point`]
+/// first when walkable so Player 1 matches the cooked arrival pose; otherwise probes the default
+/// `PlayerStart` spawn and falls back cleanly to `initial_spawn_exit_point` whenever bare
+/// `PlayerStart` does not settle onto `Physics::Walking` (lane PHASE-BC-LIVE-WIRE / Wave 44,
+/// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
 fn ensure_combat_map_walkable_spawn(
     mover: &mut ow_host::movement::mover::Mover,
     collision: &ow_host::movement::collide::CollisionWorld,
     fast_travel_stations: &ow_host::fast_travel_station::FastTravelStationsState,
     map: &str,
+    prefer_initial_exit: bool,
 ) {
     use ow_host::movement::mover::{MoveInput, Physics};
     let settle_on_walkable = |candidate: &ow_host::movement::mover::Mover|
@@ -2068,14 +2085,14 @@ fn ensure_combat_map_walkable_spawn(
             None
         }
     };
-    if let Some(settled) = settle_on_walkable(mover) {
-        *mover = settled;
-        return;
-    }
-    if let Some((exit_loc, yaw_deg)) = fast_travel_stations.initial_spawn_exit_point() {
+    let build_initial_exit_mover = |exit_loc: [f32; 3], yaw_deg: f32|
+        -> Option<ow_host::movement::mover::Mover> {
+        if !exit_loc.iter().all(|c| c.is_finite()) || !yaw_deg.is_finite() {
+            return None;
+        }
         let yaw_ru = (f64::from(yaw_deg) * 65536.0 / 360.0).round() as i32;
         let rot = ow_core::units::Rotator::new(0, ow_host::frame::normalize_axis(yaw_ru), 0);
-        let mut fallback = ow_host::movement::mover::Mover::spawn(
+        let mut candidate = ow_host::movement::mover::Mover::spawn(
             mover.params,
             [
                 f64::from(exit_loc[0]),
@@ -2084,7 +2101,32 @@ fn ensure_combat_map_walkable_spawn(
             ],
             rot,
         );
-        let _ = fallback.lift_out_of_solid(collision);
+        let _ = candidate.lift_out_of_solid(collision);
+        Some(candidate)
+    };
+    if prefer_initial_exit
+        && let Some((exit_loc, yaw_deg)) = fast_travel_stations.initial_spawn_exit_point()
+        && let Some(candidate) = build_initial_exit_mover(exit_loc, yaw_deg)
+        && let Some(settled) = settle_on_walkable(&candidate)
+    {
+        println!(
+            "spawn: aligned fresh {map} P1 to FastTravelStationsState::initial_spawn_exit_point at ({}, {}, {}) yaw {} deg (physics {:?})",
+            ow_core::fmt::fmt_f(settled.location[0], 1),
+            ow_core::fmt::fmt_f(settled.location[1], 1),
+            ow_core::fmt::fmt_f(settled.location[2], 1),
+            ow_core::fmt::fmt_f(f64::from(yaw_deg), 1),
+            settled.physics,
+        );
+        *mover = settled;
+        return;
+    }
+    if let Some(settled) = settle_on_walkable(mover) {
+        *mover = settled;
+        return;
+    }
+    if let Some((exit_loc, yaw_deg)) = fast_travel_stations.initial_spawn_exit_point()
+        && let Some(mut fallback) = build_initial_exit_mover(exit_loc, yaw_deg)
+    {
         let dt = ow_host::play::step_seconds();
         for _ in 0..45 {
             fallback.tick(collision, &MoveInput::default(), dt);
@@ -2092,7 +2134,7 @@ fn ensure_combat_map_walkable_spawn(
                 break;
             }
         }
-        if fallback.location.iter().all(|c| c.is_finite()) && yaw_deg.is_finite() {
+        if fallback.location.iter().all(|c| c.is_finite()) {
             fallback.velocity = [0.0, 0.0, 0.0];
             fallback.landing_impact_speed_uu_s = 0.0;
             println!(
@@ -4149,7 +4191,13 @@ fn play_single_map_headless(
             && !map.eq_ignore_ascii_case("Sanctuary_P")
             && !map.eq_ignore_ascii_case("Sanctuary")
         {
-            ensure_combat_map_walkable_spawn(&mut mover, &collision.world, &ft, map);
+            ensure_combat_map_walkable_spawn(
+                &mut mover,
+                &collision.world,
+                &ft,
+                map,
+                should_prefer_initial_spawn_exit(map, front_end, false),
+            );
         }
     }
 
@@ -4794,7 +4842,13 @@ fn prepare_windowed_play_map(
     // Opening combat map walkable spawn fallback + data-driven world enemy encounter extraction
     // (lane PHASE-BC-LIVE-WIRE / W3-INTEGRATION-HOST, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED host stand-in).
     if !is_menu_map && !is_sanctuary_hub {
-        ensure_combat_map_walkable_spawn(&mut mover, &collision.world, &fast_travel_stations, &map);
+        ensure_combat_map_walkable_spawn(
+            &mut mover,
+            &collision.world,
+            &fast_travel_stations,
+            &map,
+            should_prefer_initial_spawn_exit(&map, front_end, carryover_save.is_some()),
+        );
     }
     let world_encounters = if !is_menu_map && !is_sanctuary_hub {
         let mut spawns =
@@ -7377,5 +7431,101 @@ mod tests {
         assert_eq!(loading_screen_subtitle(true, true, 0), "");
         assert_eq!(loading_screen_subtitle(false, false, 1), "");
         assert_eq!(loading_screen_subtitle(false, false, 0), "");
+    }
+
+    #[test]
+    fn glacial_fresh_spawn_prefers_walkable_initial_fast_travel_exit() {
+        use ow_core::units::Rotator;
+        use ow_host::fast_travel_station::{
+            FastTravelStationsState, PlacedTravelStation, StationExitPoint, TravelStationKind,
+        };
+        use ow_host::movement::collide::{Brush, CollisionWorld};
+        use ow_host::movement::mover::{MovementParams, Mover, Physics};
+
+        assert!(should_prefer_initial_spawn_exit("Glacial_P", false, false));
+        assert!(should_prefer_initial_spawn_exit("glacial_p", false, false));
+        assert!(should_prefer_initial_spawn_exit("Glacial", false, false));
+        assert!(!should_prefer_initial_spawn_exit("Glacial_P", true, false));
+        assert!(!should_prefer_initial_spawn_exit("Glacial_P", false, true));
+        assert!(!should_prefer_initial_spawn_exit("SouthernShelf_P", false, false));
+        assert!(!should_prefer_initial_spawn_exit("Sanctuary_P", false, false));
+
+        // Flat synthetic ground slab spanning X: [-2000..2000], Y: [-2000..2000], Z: [-100..0].
+        let floor_pts = [
+            [-2000.0, -2000.0, -100.0],
+            [2000.0, -2000.0, -100.0],
+            [2000.0, 2000.0, -100.0],
+            [-2000.0, 2000.0, -100.0],
+            [-2000.0, -2000.0, 0.0],
+            [2000.0, -2000.0, 0.0],
+            [2000.0, 2000.0, 0.0],
+            [-2000.0, 2000.0, 0.0],
+        ];
+        let floor = Brush::from_hull(&floor_pts, &[], 0).expect("synthetic floor brush");
+        let collision = CollisionWorld::new(vec![floor]);
+
+        let exit_yaw_ru = 16384; // 90 deg
+        let mut st = PlacedTravelStation::synthetic(
+            "TheWorld.PersistentLevel.FastTravelStation_2",
+            TravelStationKind::FastTravel,
+            [300.0, 400.0, 90.0],
+            Rotator::default(),
+            vec![StationExitPoint::new(
+                "TheWorld.PersistentLevel.StationTeleporterExitPoint_0",
+                [300.0, 400.0, 95.0],
+                Rotator::new(0, exit_yaw_ru, 0),
+            )],
+        )
+        .expect("synthetic glacial station");
+        st.level = "Glacial_P".to_string();
+        st.travel_definition = Some("GD_FastTravelStations.Zone1.Glacial".to_string());
+        let ft = FastTravelStationsState::from_stations(vec![st]);
+
+        // 1. Fresh Glacial_P (`prefer_initial_exit = true`): moves from off-center PlayerStart
+        //    to FastTravelStation_2's walkable arrival pose and aligns yaw.
+        let mut mover =
+            Mover::spawn(MovementParams::maya(), [-180.0, -220.0, 95.0], Rotator::default());
+        ensure_combat_map_walkable_spawn(&mut mover, &collision, &ft, "Glacial_P", true);
+        assert_eq!(mover.physics, Physics::Walking);
+        assert!((mover.location[0] - 300.0).abs() < 1.0);
+        assert!((mover.location[1] - 400.0).abs() < 1.0);
+        assert_eq!(mover.view.yaw, exit_yaw_ru);
+
+        // 2. Carryover / non-preferred (`prefer_initial_exit = false`): preserves walkable PlayerStart.
+        let mut carryover_mover =
+            Mover::spawn(MovementParams::maya(), [-180.0, -220.0, 95.0], Rotator::default());
+        ensure_combat_map_walkable_spawn(&mut carryover_mover, &collision, &ft, "Glacial_P", false);
+        assert_eq!(carryover_mover.physics, Physics::Walking);
+        assert!((carryover_mover.location[0] - (-180.0)).abs() < 1.0);
+        assert!((carryover_mover.location[1] - (-220.0)).abs() < 1.0);
+
+        // 3. If initial exit is off the walkable slab (void), falls back safely to walkable PlayerStart.
+        let mut void_st = PlacedTravelStation::synthetic(
+            "TheWorld.PersistentLevel.FastTravelStation_2",
+            TravelStationKind::FastTravel,
+            [9000.0, 9000.0, 90.0],
+            Rotator::default(),
+            vec![StationExitPoint::new(
+                "TheWorld.PersistentLevel.StationTeleporterExitPoint_0",
+                [9000.0, 9000.0, 95.0],
+                Rotator::new(0, exit_yaw_ru, 0),
+            )],
+        )
+        .expect("synthetic void station");
+        void_st.level = "Glacial_P".to_string();
+        void_st.travel_definition = Some("GD_FastTravelStations.Zone1.Glacial".to_string());
+        let void_ft = FastTravelStationsState::from_stations(vec![void_st]);
+        let mut fallback_mover =
+            Mover::spawn(MovementParams::maya(), [-180.0, -220.0, 95.0], Rotator::default());
+        ensure_combat_map_walkable_spawn(
+            &mut fallback_mover,
+            &collision,
+            &void_ft,
+            "Glacial_P",
+            true,
+        );
+        assert_eq!(fallback_mover.physics, Physics::Walking);
+        assert!((fallback_mover.location[0] - (-180.0)).abs() < 1.0);
+        assert!((fallback_mover.location[1] - (-220.0)).abs() < 1.0);
     }
 }

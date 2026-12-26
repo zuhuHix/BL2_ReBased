@@ -2178,6 +2178,15 @@ impl EarlyCampaignController {
         event_name: Option<&str>,
         doors: &mut DoorsState,
     ) -> bool {
+        // UNVERIFIED host guard: read-only Kismet mission condition checks (`SeqCond_Mission*`,
+        // `MissionCondition`, `*Status*`) must never mutate campaign mission or cutscene state.
+        let action_lower = action.trim().to_ascii_lowercase();
+        if action_lower.contains("cond")
+            || action_lower.contains("condition")
+            || action_lower.contains("status")
+        {
+            return false;
+        }
         let joined = format!(
             "{} {} {} {}",
             action,
@@ -2188,6 +2197,16 @@ impl EarlyCampaignController {
         .to_ascii_lowercase();
         if joined.contains("ep1_clap_killyou") || joined.contains("clap_killyou") {
             if self.mode == MapMode::Chapter1Glacial {
+                // UNVERIFIED host story-state guard: never allow premature `Ep1_Clap_KillYou`
+                // while the Chapter 1 opening cinematic (`Act1SnowWake` / `Act2WelcomeEcho`) is
+                // still active or before reaching Claptrap's Place (`ShelterStage`) when cooked
+                // rendezvous gates are present.
+                if !matches!(self.opening_phase, OpeningCinematicPhase::Complete)
+                    || (self.cooked_ch1_anchors.has_rendezvous_gates()
+                        && self.glacial_escort_stage < GlacialEscortStage::ShelterStage)
+                {
+                    return false;
+                }
                 self.save.mark_story_flag(FLAG_HUD_BOOTED);
                 if self.save.mission_status(MISSION_MY_FIRST_GUN) == MissionSaveStatus::NotStarted {
                     self.save.start_mission(MISSION_MY_FIRST_GUN, true);
@@ -2205,6 +2224,13 @@ impl EarlyCampaignController {
         }
         if joined.contains("m_ep1_champion") || joined.contains("my_first_gun") {
             if joined.contains("complete") {
+                // UNVERIFIED host story-state guard: do not let a spurious opening-act Kismet
+                // command complete `MY FIRST GUN` during `Act1SnowWake` / `Act2WelcomeEcho`.
+                if self.mode == MapMode::Chapter1Glacial
+                    && !matches!(self.opening_phase, OpeningCinematicPhase::Complete)
+                {
+                    return false;
+                }
                 self.save.complete_mission(MISSION_MY_FIRST_GUN);
                 if self.save.mission_status(MISSION_BLINDSIDED) == MissionSaveStatus::NotStarted {
                     self.save.start_mission(MISSION_BLINDSIDED, true);
@@ -2216,6 +2242,14 @@ impl EarlyCampaignController {
         }
         if joined.contains("m_ep2_henchman") || joined.contains("blindsided") {
             if joined.contains("complete") {
+                // UNVERIFIED host story-state guard: do not let a spurious opening-act Kismet
+                // command complete `BLINDSIDED` or unlock `windshear_exit_gate` during
+                // `Act1SnowWake` / `Act2WelcomeEcho`.
+                if self.mode == MapMode::Chapter1Glacial
+                    && !matches!(self.opening_phase, OpeningCinematicPhase::Complete)
+                {
+                    return false;
+                }
                 self.save.complete_mission(MISSION_BLINDSIDED);
                 self.save.mark_story_flag(FLAG_EYE_RIP_COMPLETED);
                 self.save.mark_story_flag(FLAG_CLAPTRAP_EYE_PICKED_UP);
