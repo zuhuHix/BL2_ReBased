@@ -498,6 +498,8 @@ pub fn is_skill_active(
 
 /// `Skill.CalculateModifierValue(EffectData, Grade, ContextSource)`: the grade rule with the two initialization
 /// values evaluated by the one evaluator with `source` as the context source (NATIVE_SKILLS.md 4.3).
+/// In `ParityMode::Off`, non-finite init terms or results are rejected with `VmError::Script` (matching
+/// `effects_lifecycle::evaluate_effect_value_load_free`, UNVERIFIED); `ParityMode::Reference` is unchanged.
 pub fn calculate_modifier_value(
     vm: &mut Vm,
     effect: &Value,
@@ -505,11 +507,27 @@ pub fn calculate_modifier_value(
     source: Option<ObjRef>,
 ) -> Result<f32, VmError> {
     let e = read_effect(&vm.space, effect)?;
+    let off = vm.parity == ow_core::ParityMode::Off;
     let sys = vm.attrs.clone();
     let mut cx = EvalCx::new(vm);
     let base = sys.evaluate_init(&e.base, source, None, &mut cx)?;
     let per = sys.evaluate_init(&e.per_grade, source, None, &mut cx)?;
-    Ok(modifier_value(&e, grade, base, per))
+    let val = modifier_value(&e, grade, base, per);
+    if off {
+        if !base.is_finite() || !per.is_finite() {
+            return Err(script_error(
+                "CalculateModifierValue",
+                format!("non-finite init term (base={base}, per={per})"),
+            ));
+        }
+        if !val.is_finite() {
+            return Err(script_error(
+                "CalculateModifierValue",
+                format!("non-finite modifier value ({val})"),
+            ));
+        }
+    }
+    Ok(val)
 }
 
 /// The function paths this module binds.
@@ -1172,7 +1190,11 @@ pub struct Drained {
 
 fn pool_float(vm: &mut Vm, pool: ObjRef, name: &str) -> Result<f32, VmError> {
     let v = need(vm, pool, name)?;
-    Ok(number(name, &v)?)
+    let x = number(name, &v)?;
+    if vm.parity == ow_core::ParityMode::Off && !x.is_finite() {
+        return Err(script_error("drain", format!("{name} must be finite (got {x})")));
+    }
+    Ok(x)
 }
 
 /// The base `ResourcePool` per-frame update for `dt` seconds (NATIVE_SKILLS.md 5.2): nothing while
@@ -1246,6 +1268,13 @@ pub fn drain(vm: &mut Vm, pool: ObjRef, dt: f32) -> Result<Drained, VmError> {
     }
     let remainder = pool_float(vm, pool, "RateRemainder")?;
     let target = before + rate * dt + remainder;
+    // In ParityMode::Off, refuse non-finite intermediate rate or target before any write (UNVERIFIED).
+    if vm.parity == ow_core::ParityMode::Off && (!rate.is_finite() || !target.is_finite()) {
+        return Err(script_error(
+            "drain",
+            format!("non-finite drain calculation (rate={rate}, target={target})"),
+        ));
+    }
     // The value SetCurrentValue would store (its truncation, then its clamp order), which both tests below use.
     let Some(stored) = ow_world::pools::stored_value(vm, pool, target)? else {
         // Not authoritative: SetCurrentValue stores nothing.

@@ -185,28 +185,59 @@ fn log2(x: f64) -> f64 {
 }
 
 /// The magnetism radius at `depth` before the target's own radius: `MaxSnapAngle x max(0, 1 + log2(Max) -
-/// log2(max(1, depth - DistanceOffset))) / log2(Max)`.
+/// log2(max(1, depth - DistanceOffset))) / log2(Max)`. Returns `0.0` for non-finite inputs or `Max <= 1.0`
+/// (guarding against `log2(Max) <= 0` division by zero; valid finite inputs unchanged, UNVERIFIED).
 pub fn magnetism(a: &AutoAim, depth: f64) -> f64 {
+    if !a.max_target_distance.is_finite()
+        || a.max_target_distance <= 1.0
+        || !a.max_snap_angle.is_finite()
+        || !a.distance_offset.is_finite()
+        || !depth.is_finite()
+    {
+        return 0.0;
+    }
     let top = log2(a.max_target_distance);
-    a.max_snap_angle * (1.0 + top - log2((depth - a.distance_offset).max(1.0))).max(0.0) / top
+    if !top.is_finite() || top <= 0.0 {
+        return 0.0;
+    }
+    let r = a.max_snap_angle * (1.0 + top - log2((depth - a.distance_offset).max(1.0))).max(0.0) / top;
+    if r.is_finite() { r } else { 0.0 }
 }
 
 /// The score of one candidate (steps 1-8): rejected (0) behind the view plane, outside the magnetism radius
 /// `rS = max(magnetism, rT)` with `rT = radius x RadiusMultiplier / (depth x tan(FOV / 2))`, outside the distance
 /// gate or without line of sight; otherwise `0.5 x ((2 - depth / Max) - s / rS)` with `s = sqrt(x^2 + y^2)`.
+/// Non-finite inputs or non-positive `depth` / `tan_half_fov` / `max_target_distance` / `rS` reject cleanly to `0.0`
+/// (valid finite inputs unchanged, UNVERIFIED).
 pub fn score(a: &AutoAim, c: &Candidate, tan_half_fov: f64) -> Scored {
     let none = Scored {
         score: 0.0,
         within_world_space_radius: false,
     };
-    if !c.in_front {
+    if !c.in_front
+        || !c.x.is_finite()
+        || !c.y.is_finite()
+        || !c.depth.is_finite()
+        || c.depth <= 0.0
+        || !c.radius.is_finite()
+        || !tan_half_fov.is_finite()
+        || tan_half_fov <= 0.0
+        || !a.max_target_distance.is_finite()
+        || a.max_target_distance <= 0.0
+        || !a.min_target_distance.is_finite()
+        || !a.radius_multiplier.is_finite()
+    {
         return none;
     }
     let r_t = c.radius * a.radius_multiplier / (c.depth * tan_half_fov);
     let r_s = magnetism(a, c.depth).max(r_t);
     let s = sqrt_f64(c.x * c.x + c.y * c.y);
+    if !r_t.is_finite() || !r_s.is_finite() || !s.is_finite() {
+        return none;
+    }
     let within = s <= r_t;
     if s > r_s
+        || r_s <= 0.0
         || c.depth < a.min_target_distance
         || c.depth > a.max_target_distance
         || !c.line_of_sight
@@ -216,8 +247,9 @@ pub fn score(a: &AutoAim, c: &Candidate, tan_half_fov: f64) -> Scored {
             within_world_space_radius: within,
         };
     }
+    let out = 0.5 * ((2.0 - c.depth / a.max_target_distance) - s / r_s);
     Scored {
-        score: 0.5 * ((2.0 - c.depth / a.max_target_distance) - s / r_s),
+        score: if out.is_finite() { out } else { 0.0 },
         within_world_space_radius: within,
     }
 }
