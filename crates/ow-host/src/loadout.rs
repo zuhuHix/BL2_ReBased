@@ -2320,13 +2320,16 @@ pub fn try_swap_gear_with_backpack(
         });
     }
     let slot_idx = slot.index();
-    if equipped_gear[slot_idx].is_some() {
-        let displaced = equipped_gear[slot_idx].take();
-        let incoming = std::mem::replace(&mut backpack[backpack_index], displaced.expect("checked is_some"));
-        equipped_gear[slot_idx] = Some(incoming);
+    if let (Some(eq), Some(bp)) = (
+        equipped_gear.get_mut(slot_idx).and_then(Option::as_mut),
+        backpack.get_mut(backpack_index),
+    ) {
+        std::mem::swap(eq, bp);
     } else {
         let incoming = backpack.remove(backpack_index);
-        equipped_gear[slot_idx] = Some(incoming);
+        if let Some(eq_slot) = equipped_gear.get_mut(slot_idx) {
+            *eq_slot = Some(incoming);
+        }
     }
     Ok(EquippedGearCombatStats::from_equipped_cards(equipped_gear))
 }
