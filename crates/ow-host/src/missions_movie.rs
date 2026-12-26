@@ -910,6 +910,131 @@ pub fn mission_difficulty_tag_for_levels(
     mission_difficulty_tag(thresholds.difficulty_frame(m_lvl, p_lvl))
 }
 
+/// Typed Mission Log difficulty classification relative to player level (`UNVERIFIED` host enum
+/// backing the five `difficultybar` tiers and distinct `#RRGGBB` color tokens).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MissionDifficultyTier {
+    Trivial,
+    Normal,
+    Tough,
+    Hard,
+    Impossible,
+}
+
+impl MissionDifficultyTier {
+    /// All five difficulty tiers in ascending danger order.
+    pub const ALL: [MissionDifficultyTier; 5] = [
+        Self::Trivial,
+        Self::Normal,
+        Self::Tough,
+        Self::Hard,
+        Self::Impossible,
+    ];
+
+    /// Maps a `difficultybar` frame label (`"trivial"`, `"normal"`, `"tough"`, `"hard"`,
+    /// `"impossible"`) to its [`MissionDifficultyTier`] (`UNVERIFIED`).
+    pub const fn from_frame(diff_frame: &str) -> Self {
+        match diff_frame.as_bytes() {
+            b"trivial" => Self::Trivial,
+            b"tough" => Self::Tough,
+            b"hard" => Self::Hard,
+            b"impossible" => Self::Impossible,
+            _ => Self::Normal,
+        }
+    }
+
+    /// Classifies `mission_level` relative to `player_level` using `thresholds` (`UNVERIFIED`).
+    pub fn for_levels(
+        mission_level: u32,
+        player_level: u32,
+        thresholds: &MissionDifficultyThresholds,
+    ) -> Self {
+        let m_lvl = i32::try_from(mission_level.max(1)).unwrap_or(i32::MAX);
+        let p_lvl = i32::try_from(player_level.max(1)).unwrap_or(i32::MAX);
+        Self::from_frame(thresholds.difficulty_frame(m_lvl, p_lvl))
+    }
+
+    /// Title-Case display label (`"Trivial"`, `"Normal"`, `"Tough"`, `"Hard"`, `"Impossible"`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Trivial => "Trivial",
+            Self::Normal => "Normal",
+            Self::Tough => "Tough",
+            Self::Hard => "Hard",
+            Self::Impossible => "Impossible",
+        }
+    }
+
+    /// Scaleform `difficultybar` frame token (`UNVERIFIED`).
+    pub const fn frame_label(self) -> &'static str {
+        match self {
+            Self::Trivial => "trivial",
+            Self::Normal => "normal",
+            Self::Tough => "tough",
+            Self::Hard => "hard",
+            Self::Impossible => "impossible",
+        }
+    }
+
+    /// Distinct `#RRGGBB` color token for this difficulty tier (`UNVERIFIED`).
+    pub const fn color_hex(self) -> &'static str {
+        mission_difficulty_color_hex(self.frame_label())
+    }
+
+    /// Packed 24-bit `0xRRGGBB` color token for this difficulty tier (`UNVERIFIED`).
+    pub const fn color_u32(self) -> u32 {
+        match self {
+            Self::Trivial => 0xB0B8C0,
+            Self::Normal => 0x28E040,
+            Self::Tough => 0xFFD100,
+            Self::Hard => 0xFF8C1A,
+            Self::Impossible => 0xFF3838,
+        }
+    }
+}
+
+/// Formats a single [`MissionObjectiveRecord`] as plain text with completion marker and optional
+/// objective badge (`[DONE]`, `[ ]`, `[OPTIONAL]`; `UNVERIFIED` host formatting).
+pub fn format_objective_badge_text(obj: &MissionObjectiveRecord) -> String {
+    let done_prefix = if obj.done { "[DONE]" } else { "[ ]" };
+    let opt_tag = if obj.optional { " [OPTIONAL]" } else { "" };
+    if obj.count > 1 {
+        let clamped_progress = obj.progress.min(obj.count);
+        format!(
+            "{done_prefix} {}{opt_tag}: {clamped_progress}/{}",
+            obj.text.trim(),
+            obj.count
+        )
+    } else {
+        format!("{done_prefix} {}{opt_tag}", obj.text.trim())
+    }
+}
+
+/// Formats a single [`MissionObjectiveRecord`] as escaped Flash HTML with strikethrough for
+/// completed objectives (`<s>...</s>`) and cyan `[OPTIONAL]` badge (`#A4E8F3`; `UNVERIFIED`).
+pub fn format_objective_badge_html(obj: &MissionObjectiveRecord) -> String {
+    let opt_html = if obj.optional {
+        " <font color=\"#A4E8F3\">[OPTIONAL]</font>"
+    } else {
+        ""
+    };
+    let count_suffix = if obj.count > 1 {
+        let clamped_progress = obj.progress.min(obj.count);
+        format!(": {clamped_progress}/{}", obj.count)
+    } else {
+        String::new()
+    };
+    let body = format!(
+        "{}{opt_html}{count_suffix}",
+        escape_flash_html(obj.text.trim())
+    );
+    if obj.done {
+        format!("<s>{body}</s>")
+    } else {
+        body
+    }
+}
+
 /// Structured preview snapshot for the currently selected Mission Log entry, combining checklist,
 /// difficulty tag, level, XP/Cash/Item reward preview, and active waypoint badge (`UNVERIFIED`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1634,6 +1759,11 @@ impl MissionSortMode {
             MissionSortMode::Difficulty => MissionSortMode::Region,
             MissionSortMode::Status => MissionSortMode::Difficulty,
         }
+    }
+
+    /// True when this mode orders missions by level descending (`Difficulty` mode; `UNVERIFIED`).
+    pub const fn is_level_sort(self) -> bool {
+        matches!(self, MissionSortMode::Difficulty)
     }
 }
 

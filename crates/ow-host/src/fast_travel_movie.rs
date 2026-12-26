@@ -323,6 +323,101 @@ impl FastTravelSliceSortMode {
     }
 }
 
+/// First-Hour campaign region grouping order `(map_stem, region_label)` (`UNVERIFIED` host list).
+pub const FIRST_HOUR_REGION_ORDER: [(&str, &str); 4] = [
+    ("Glacial_P", "Windshear Waste"),
+    ("SouthernShelf_P", "Southern Shelf"),
+    ("Ice_P", "Three Horns - Divide"),
+    ("Sanctuary_P", "Sanctuary"),
+];
+
+/// Grouped First-Hour Fast Travel region entry carrying discovery state and an optional locked
+/// destination hint (`UNVERIFIED` host projection).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstHourRegionGroup {
+    pub map_stem: String,
+    pub region_name: String,
+    pub discovered: bool,
+    pub is_current: bool,
+    pub locked_hint: Option<String>,
+    pub station_indices: Vec<usize>,
+}
+
+/// Formats a concise deterministic hint explaining why a Fast Travel station is locked or
+/// unavailable (`UNVERIFIED` host wording).
+pub fn format_locked_destination_hint(station: &FastTravelStationMeta) -> String {
+    if station.send_only {
+        format!(
+            "{} is a one-way outbound station and cannot receive Fast Travel.",
+            station.entry.display_name
+        )
+    } else if !station.discovered {
+        format!(
+            "Undiscovered — activate the Fast Travel station in {} to unlock.",
+            station.entry.display_name
+        )
+    } else if station.entry.is_current {
+        format!("Current location: {}.", station.entry.display_name)
+    } else {
+        format!("Ready to travel to {}.", station.entry.display_name)
+    }
+}
+
+/// Groups `stations` into the four First-Hour regions (`Windshear Waste`, `Southern Shelf`,
+/// `Three Horns - Divide`, `Sanctuary`), preserving the `Glacial_P` wake-up discovery guard
+/// (`discovered == false` and populated `locked_hint` until explicitly discovered; `UNVERIFIED`).
+pub fn group_first_hour_regions(stations: &[FastTravelStationMeta]) -> Vec<FirstHourRegionGroup> {
+    let mut groups = Vec::with_capacity(FIRST_HOUR_REGION_ORDER.len());
+    for (map_stem, region_name) in FIRST_HOUR_REGION_ORDER {
+        let stem_key = normalize_map_key(map_stem);
+        let mut station_indices = Vec::new();
+        let mut discovered = false;
+        let mut is_current = false;
+        let mut locked_hint = None;
+
+        for (idx, st) in stations.iter().enumerate() {
+            let outpost_key = normalize_map_key(&st.entry.outpost_name);
+            let id_key = normalize_map_key(&st.entry.id);
+            let matches_region = outpost_key == stem_key
+                || (map_stem == "Glacial_P" && id_key == "windshearwaste")
+                || (map_stem == "SouthernShelf_P" && id_key == "southernshelf")
+                || (map_stem == "Ice_P" && id_key == "threehornsdivide")
+                || (map_stem == "Sanctuary_P" && id_key == "sanctuary");
+            if matches_region {
+                station_indices.push(idx);
+                if st.discovered && !st.send_only {
+                    discovered = true;
+                }
+                if st.entry.is_current {
+                    is_current = true;
+                }
+                if locked_hint.is_none() && (!st.discovered || st.send_only) {
+                    locked_hint = Some(format_locked_destination_hint(st));
+                }
+            }
+        }
+
+        if !discovered && locked_hint.is_none() {
+            locked_hint = Some(format!(
+                "Undiscovered — activate the Fast Travel station in {region_name} to unlock."
+            ));
+        }
+        if discovered {
+            locked_hint = None;
+        }
+
+        groups.push(FirstHourRegionGroup {
+            map_stem: map_stem.to_string(),
+            region_name: region_name.to_string(),
+            discovered,
+            is_current,
+            locked_hint,
+            station_indices,
+        });
+    }
+    groups
+}
+
 /// Core vertical-slice maps `(map_stem, station_id, display_name)` covered seamlessly by the
 /// Fast Travel UI (`Glacial_P`, `SouthernShelf_P`, `Ice_P`, `Sanctuary_P`; **UNVERIFIED** host list).
 pub const VERTICAL_SLICE_MAPS: [(&str, &str, &str); 4] = [
