@@ -267,6 +267,14 @@ pub(super) fn clamp_leap_arc_to_physical_bounds(
     target: [f64; 3],
     arc: Bl2FixedSpeedArc,
 ) -> ([f64; 3], f64, f32) {
+    if !origin.iter().all(|c| c.is_finite())
+        || !target.iter().all(|c| c.is_finite())
+        || !arc.flight_time_sec.is_finite()
+        || !arc.gravity_uu_s2.is_finite()
+        || !arc.initial_velocity.iter().all(|c| c.is_finite())
+    {
+        return ([0.0, 0.0, 0.0], AI_GRAVITY_UU_S2, 0.18);
+    }
     let max_t_for_apex = sqrt_f64((8.0 * MAX_BULLYMONG_LEAP_APEX_UU) / AI_GRAVITY_UU_S2);
     let max_t = max_t_for_apex.min(f64::from(MAX_BULLYMONG_LEAP_AIRBORNE_SEC));
     let mut t = arc.flight_time_sec.clamp(0.18, max_t);
@@ -301,6 +309,9 @@ pub(super) fn clamp_leap_arc_to_physical_bounds(
         let scale = BL2_BULLYMONG_LEAP_SPEED_ADULT_UU_S / h_speed;
         vx *= scale;
         vy *= scale;
+    }
+    if !(vx.is_finite() && vy.is_finite() && vz.is_finite() && g.is_finite() && t.is_finite()) {
+        return ([0.0, 0.0, 0.0], AI_GRAVITY_UU_S2, 0.18);
     }
     ([vx, vy, vz], g, t as f32)
 }

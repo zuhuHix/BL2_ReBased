@@ -759,16 +759,18 @@ fn bsp_and_terrain_wgsl_compile_and_uniform_layouts_are_16_byte_aligned() {
         );
     }
 
-    // 2. Key WGSL parity invariants.
+    // 2. Key WGSL parity invariants (BasePass-only [0.0, 4.0] clamp + additive HDR safety ceiling 16.0).
     let bsp_wgsl = bsp_wgsl_source();
     assert!(bsp_wgsl.contains("let surface_sun_occluded = sun_occluded || surface_sm_occluded || surface_lm_zero_sun;"));
-    assert!(bsp_wgsl.contains("clamp(diffuse_lit + spec_out, vec3<f32>(0.0), vec3<f32>(4.0))"));
-    assert!(bsp_wgsl.contains("clamp(final_rgb, vec3<f32>(0.0), vec3<f32>(4.0))"));
+    assert!(bsp_wgsl.contains("let base_pass = clamp(albedo_rgb * base_pass_light, vec3<f32>(0.0), vec3<f32>(4.0));"));
+    assert!(bsp_wgsl.contains("let lit_rgb = clamp(base_pass + albedo_rgb * additive_light + spec_out, vec3<f32>(0.0), vec3<f32>(16.0));"));
+    assert!(bsp_wgsl.contains("clamp(final_rgb, vec3<f32>(0.0), vec3<f32>(16.0))"));
 
     let terrain_wgsl = terrain_wgsl_source();
     assert!(terrain_wgsl.contains("let eff_shadow_strength = clamp(shadow_u.shadow_params.x, 0.0, 1.0) * static_weight;"));
-    assert!(terrain_wgsl.contains("clamp(albedo * light, vec3<f32>(0.0), vec3<f32>(4.0))"));
-    assert!(terrain_wgsl.contains("clamp(diffuse_add, vec3<f32>(0.0), vec3<f32>(4.0))"));
+    assert!(terrain_wgsl.contains("let base_pass = clamp(safe_albedo * base_pass_light, vec3<f32>(0.0), vec3<f32>(4.0));"));
+    assert!(terrain_wgsl.contains("var lit = clamp(base_pass + safe_albedo * additive_light, vec3<f32>(0.0), vec3<f32>(16.0));"));
+    assert!(terrain_wgsl.contains("clamp(diffuse_add, vec3<f32>(0.0), vec3<f32>(16.0))"));
 
     let terrain_shadow_wgsl = terrain_shadow_wgsl_source();
     assert!(terrain_shadow_wgsl.contains("fn vs_shadow_terrain("));
@@ -1092,7 +1094,9 @@ fn bsp_gpu_derived_indoor_sun_occluded_mixed_atlas_and_hdr_clamp_bounds() {
         "mixed atlas must occlude direct sun on indoor half (left={px_left:?}) and pass sun on outdoor half (right={px_right:?})"
     );
 
-    // 4. Finite-guarded HDR radiance bounds (`clamp(..., 0.0, 4.0)`): overbright & negative lights.
+    // 4. Finite-guarded HDR radiance bounds: BasePass-only clamp `[0.0, 4.0]`, additive sun
+    // headroom capped at finite safety ceiling `16.0` (`>= TonemapperRange = 14.0`; UNVERIFIED),
+    // and negative lights clamped to `0.0`.
     let plain_bsp = BspRenderer::from_batches(&device, &queue, SCENE_HDR_FORMAT, &batches, |_| {
         BspMaterialInput::new(
             Some(solid_tex("W22ClampWall", [255, 255, 255, 255])),
@@ -1101,13 +1105,22 @@ fn bsp_gpu_derived_indoor_sun_occluded_mixed_atlas_and_hdr_clamp_bounds() {
         )
     })
     .unwrap();
+    let mut huge_sky = dark_bsp_lighting();
+    huge_sky.sky_upper = [20.0, 20.0, 20.0];
+    huge_sky.sky_lower = [20.0, 20.0, 20.0];
+    let sky_hdr = render_bsp_hdr(&device, &queue, &plain_bsp, &cam_u, &huge_sky, (48, 48));
+    let px_sky = sky_hdr[24 * 48 + 24];
+    for c in &px_sky[..3] {
+        assert!(c.is_finite() && *c >= 0.0 && *c <= 4.005, "BSP BasePass upper clamp violated: {px_sky:?}");
+        assert!((*c - 4.0).abs() < 0.05, "expected clamped 4.0 BasePass radiance, got {px_sky:?}");
+    }
     let mut huge_sun = dark_bsp_lighting();
-    huge_sun.sun_color = [20.0, 12.0, 8.0];
+    huge_sun.sun_color = [20.0, 20.0, 20.0];
     let huge_hdr = render_bsp_hdr(&device, &queue, &plain_bsp, &cam_u, &huge_sun, (48, 48));
     let px_huge = huge_hdr[24 * 48 + 24];
     for c in &px_huge[..3] {
-        assert!(c.is_finite() && *c >= 0.0 && *c <= 4.005, "HDR upper clamp violated: {px_huge:?}");
-        assert!((*c - 4.0).abs() < 0.05, "expected clamped 4.0 radiance, got {px_huge:?}");
+        assert!(c.is_finite() && *c >= 0.0 && *c <= 16.02, "BSP HDR safety ceiling violated: {px_huge:?}");
+        assert!((*c - 16.0).abs() < 0.1, "expected clamped 16.0 additive HDR ceiling, got {px_huge:?}");
     }
 
     let mut neg_light = dark_bsp_lighting();
@@ -1372,12 +1385,20 @@ fn terrain_gpu_lightmap_shadow_gating_unbound_fallback_and_bcast_parity() {
         hdr_runtime[16 * 32 + 16]
     );
 
-    // 3. Finite-guarded HDR bounds (`[0.0, 4.0]`) for overbright and negative terrain lighting.
+    // 3. Finite-guarded HDR bounds: BasePass-only `[0.0, 4.0]`, additive sun headroom capped at
+    // finite safety ceiling `16.0` (`>= TonemapperRange = 14.0`; UNVERIFIED), and negative `0.0`.
+    let mut huge_sky = dark_terrain_lighting();
+    huge_sky.sky_upper = [20.0, 20.0, 20.0];
+    huge_sky.sky_lower = [20.0, 20.0, 20.0];
+    let hdr_sky = render_terrain_hdr(&device, &queue, &unlit_renderer, &cam_u, &huge_sky, (32, 32));
+    for c in &hdr_sky[16 * 32 + 16][..3] {
+        assert!(c.is_finite() && (*c - 4.0).abs() < 0.05, "terrain BasePass upper clamp violated: {:?}", hdr_sky[16 * 32 + 16]);
+    }
     let mut huge_sun = dark_terrain_lighting();
-    huge_sun.sun_color = [15.0, 10.0, 8.0];
+    huge_sun.sun_color = [20.0, 20.0, 20.0];
     let hdr_huge = render_terrain_hdr(&device, &queue, &unlit_renderer, &cam_u, &huge_sun, (32, 32));
     for c in &hdr_huge[16 * 32 + 16][..3] {
-        assert!(c.is_finite() && (*c - 4.0).abs() < 0.05, "terrain HDR upper clamp violated: {:?}", hdr_huge[16 * 32 + 16]);
+        assert!(c.is_finite() && *c <= 16.02 && (*c - 16.0).abs() < 0.1, "terrain HDR safety ceiling violated: {:?}", hdr_huge[16 * 32 + 16]);
     }
     let mut neg_sun = dark_terrain_lighting();
     neg_sun.sun_color = [-4.0, -2.0, -1.0];

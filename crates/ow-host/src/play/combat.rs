@@ -432,6 +432,9 @@ pub(super) struct HostTargetRegistry {
     pub(super) dummy_cls: ClassId,
     pub(super) player_obj: ObjRef,
     pub(super) targets: Vec<HostCombatTarget>,
+    /// Live Wave 26 `Blight Phoenix` dual Fire + Corrosive kill-skill aura state (`0..=11`
+    /// Class Mod rank-safe; **UNVERIFIED** host live-glue).
+    pub(super) blight_phoenix_aura: crate::skill_effects::BlightPhoenixAuraState,
 }
 
 impl HostTargetRegistry {
@@ -444,7 +447,13 @@ impl HostTargetRegistry {
         let player_obj = space
             .alloc(dummy_cls, "HostPlayerTarget", None, Origin::Runtime)
             .expect("allocate HostPlayerTarget");
-        Self { space, dummy_cls, player_obj, targets: Vec::new() }
+        Self {
+            space,
+            dummy_cls,
+            player_obj,
+            targets: Vec::new(),
+            blight_phoenix_aura: crate::skill_effects::BlightPhoenixAuraState::default(),
+        }
     }
 
     pub(super) fn register(
@@ -912,20 +921,28 @@ impl PlayWorld {
             }
             spec
         });
-        // Cataclysm `Reaper`: +8%/rank gun damage strictly against targets above 50% health (`UNVERIFIED`).
-        let reaper_mult = if self.front_end_menu.selected_class == VaultHunterClass::Siren {
-            target_info.as_ref().map_or(1.0, |(_, cur_hp, max_hp)| {
-                let frac = if max_hp.is_finite() && *max_hp > 0.0 {
-                    (cur_hp / max_hp) as f32
+        // Cataclysm `Reaper` (Wave 26 `ReaperDamageBonus`, 0..=11 Class Mod safe): +8%/rank gun
+        // damage strictly against targets above 50% health (`UNVERIFIED` host live-glue).
+        let reaper_bonus = if self.front_end_menu.selected_class == VaultHunterClass::Siren {
+            let hp_ratio = target_info.as_ref().map_or(0.0_f32, |(name, cur_hp, max_hp)| {
+                if let Some(eid) = parse_world_enemy_target_id(name)
+                    && let Some(e) = self.world_encounters.as_ref().and_then(|d| d.enemy(eid))
+                    && e.max_hp.is_finite()
+                    && e.max_hp > 0.0
+                    && e.hp.is_finite()
+                {
+                    e.hp / e.max_hp
+                } else if max_hp.is_finite() && *max_hp > 0.0 && cur_hp.is_finite() {
+                    (*cur_hp / *max_hp) as f32
                 } else {
                     0.0
-                };
-                1.0 + f64::from(self.live_skill_mods.active_reaper_gun_damage_bonus(frac))
-            })
+                }
+            });
+            crate::skill_effects::ReaperDamageBonus::from_modifiers(&self.live_skill_mods, hp_ratio)
         } else {
-            1.0
+            crate::skill_effects::ReaperDamageBonus::evaluate(0, 0.0)
         };
-        let final_dmg = final_dmg * reaper_mult;
+        let final_dmg = reaper_bonus.apply_to_damage(final_dmg);
         if let Some((name, _, _)) = target_info.as_ref()
             && let Some(entity_id) = parse_world_enemy_target_id(name)
             && self.world_encounters.is_some()
@@ -940,7 +957,7 @@ impl PlayWorld {
                 };
                 (spec.dps as f32, dur)
             });
-            let raw_scaled = (hit.damage * crit_mult * reaper_mult) as f32;
+            let raw_scaled = reaper_bonus.apply_to_damage(hit.damage * crit_mult) as f32;
             let shooter_origin = self.mover.eye();
             if let Some(outcome) = self.damage_world_enemy_from_origin(
                 entity_id,
@@ -991,13 +1008,15 @@ impl PlayWorld {
                             hit.point,
                         );
                     }
-                    // Cataclysm `Chain Reaction`: 1-hop ricochet while Phaselock is active (`UNVERIFIED`).
+                    // Cataclysm `Chain Reaction`: Wave 26 single-hop ricochet while Phaselock is active (`UNVERIFIED`).
                     self.maybe_trigger_maya_chain_reaction(
                         step,
                         entity_id,
+                        target,
                         hit.point,
                         raw_scaled,
                         hit.element,
+                        0,
                         frame_impacts,
                     );
                 }
@@ -1010,15 +1029,15 @@ impl PlayWorld {
                 || parse_early_campaign_prop_target_id(name).is_some())
         {
             let name = name.clone();
-            let base_dmg = hit.damage
+            let pre_reaper_dmg = hit.damage
                 * slag_mult
                 * surf_mult
-                * reaper_mult
                 * if hit.is_crit && crit_skill_mult.is_finite() && crit_skill_mult > 0.0 {
                     crit_skill_mult
                 } else {
                     1.0
                 };
+            let base_dmg = reaper_bonus.apply_to_damage(pre_reaper_dmg);
             self.damage_early_campaign_target(
                 step,
                 target,
@@ -1060,11 +1079,13 @@ impl PlayWorld {
                 (card_dps, scaled_card_chance)
             };
             // Scale critical bonus by Maya's live skill crit multiplier (`apply_elemental_damage` applies base 2.0x).
-            let raw_scaled = if is_crit && crit_skill_mult.is_finite() && crit_skill_mult > 0.0 {
-                hit.damage * crit_skill_mult * reaper_mult
-            } else {
-                hit.damage * reaper_mult
-            };
+            let raw_scaled = reaper_bonus.apply_to_damage(
+                if is_crit && crit_skill_mult.is_finite() && crit_skill_mult > 0.0 {
+                    hit.damage * crit_skill_mult
+                } else {
+                    hit.damage
+                },
+            );
             if let Some(dmg_ev) = self.sanctuary_range.apply_elemental_damage(
                 &name,
                 raw_scaled,
@@ -1075,6 +1096,7 @@ impl PlayWorld {
                 Some(hit.point),
             ) {
                 self.record_damaged_range_enemy(&name, dmg_ev.killed);
+                let _ = self.apply_maya_life_tap_heal(dmg_ev.amount);
                 let hud_elem = match range_elem {
                     RangeDamageElement::Fire => crate::hud_movie::DamageNumberElement::Incendiary,
                     RangeDamageElement::Shock => crate::hud_movie::DamageNumberElement::Shock,
@@ -2053,12 +2075,14 @@ impl PlayWorld {
             let spread_deg = self.effective_shot_spread_degrees(accuracy_pool_bloom_deg);
             let pellet_count = combat_shot.pellets.len().max(1);
             let mut damage_val = combat_shot.damage.as_ref().copied().unwrap_or(0.0);
-            let _ = self.try_shoot_wave21_boulder_along_view(
+            if let Some(shattered) = self.try_shoot_wave21_boulder_along_view(
                 eye,
                 view,
                 profile.max_range_uu.max(8_192.0),
                 (damage_val as f32).max(1.0),
-            );
+            ) {
+                self.emit_boulder_shatter_feedback(&shattered, eye, Some(frame_visuals));
+            }
             // Apply equipped gear / Badass Rank gun damage bonus + Gunzerking / Decepti0n multipliers
             // and Amp Shield bonus on full-shield shots (lane WD-INT / WD5 / WD6; UNVERIFIED host stand-in).
             let gear_gun_mult = (1.0 + f64::from(self.equipped_gear_stats.gun_damage_bonus)).max(0.1);
@@ -2081,35 +2105,26 @@ impl PlayWorld {
                 1.0
             };
             damage_val *= gear_gun_mult * skill_gun_mult;
-            let (amp_dmg, amp_drain) = if let Ok(stats) = self.gun.stats() {
-                crate::loadout::eval_amp_shot_for_weapon(
-                    self.host_shield,
-                    self.host_max_shield,
-                    &self.equipped_gear_stats.shield,
-                    stats,
-                )
-            } else if pellet_count <= 1 {
-                eval_amp_shot(
-                    self.host_shield,
-                    self.host_max_shield,
-                    &self.equipped_gear_stats.shield,
-                )
-            } else {
-                let pellets = u32::try_from(pellet_count).unwrap_or(u32::MAX);
-                crate::loadout::eval_amp_shot_for_pellets(
-                    self.host_shield,
-                    self.host_max_shield,
-                    &self.equipped_gear_stats.shield,
-                    pellets,
-                )
-            };
-            if amp_dmg > 0.0 {
-                damage_val += f64::from(amp_dmg);
-                if amp_drain > 0.0 {
-                    let prev_sh = self.host_shield;
-                    self.host_shield = (self.host_shield - amp_drain).max(0.0);
-                    self.host_shield_delay_timer = self.host_shield_recharge_delay;
-                    self.on_player_shield_damaged(prev_sh);
+            // Evaluate `#1480` ShieldArchetype::Amp full-shield bonus + self-drain (preserving BL2
+            // multi-pellet shotgun Amp split cleanly with finite/NaN guards; UNVERIFIED host stand-in).
+            let active_shield_arch = self.active_shield_archetype();
+            let (raw_amp_dmg, next_amp_shield) =
+                active_shield_arch.try_fire_amp_shot(self.host_shield, self.host_max_shield);
+            if raw_amp_dmg.is_finite() && raw_amp_dmg > 0.0 {
+                let pellet_divisor = if let Ok(stats) = self.gun.stats() {
+                    stats.listed_pellet_count().max(1) as f32
+                } else {
+                    (u32::try_from(pellet_count).unwrap_or(u32::MAX)).max(1) as f32
+                };
+                let amp_dmg = (raw_amp_dmg / pellet_divisor).max(0.0);
+                if amp_dmg.is_finite() && amp_dmg > 0.0 {
+                    damage_val += f64::from(amp_dmg);
+                }
+                let prev_sh = self.host_shield;
+                if next_amp_shield.is_finite() && next_amp_shield < prev_sh {
+                    self.host_shield = next_amp_shield.clamp(0.0, self.host_max_shield.max(0.0));
+                    self.host_shield_delay_timer = self.effective_shield_recharge_delay();
+                    self.handle_wave33_shield_damaged(prev_sh);
                 }
             }
             let source_id = self.active_weapon_source_id();
@@ -2331,48 +2346,161 @@ impl PlayWorld {
         }
     }
 
-    /// Cataclysm `Blight Phoenix`: drains throttled Fire + Corrosive aura pulses queued by
-    /// `ActionSkillRuntime::tick` and damages nearby living `world_encounters` enemies within
-    /// `pulse.radius_uu` (`UNVERIFIED` host stand-in).
-    pub(super) fn tick_maya_blight_phoenix_damage(&mut self) {
+    /// Read-only snapshot of Maya's live Wave 26 [`crate::skill_effects::BlightPhoenixAuraState`]
+    /// (`UNVERIFIED` host live-glue).
+    pub fn maya_blight_phoenix_aura_state(&self) -> crate::skill_effects::BlightPhoenixAuraState {
+        self.target_registry.blight_phoenix_aura
+    }
+
+    /// Harmony `Life Tap` (Wave 26 [`crate::skill_effects::LifeTapHealCalc`], `0..=11` Class Mod
+    /// rank-safe): converts combat damage dealt while kill skills are active into finite Maya HP
+    /// clamped strictly to missing health (`UNVERIFIED` host live-glue).
+    pub(super) fn apply_maya_life_tap_heal(&mut self, dealt_damage: f32) -> f32 {
+        if !(dealt_damage.is_finite() && dealt_damage > 0.0)
+            || self.front_end_menu.selected_class != VaultHunterClass::Siren
+            || self.host_down.phase() != DownPhase::Alive
+        {
+            return 0.0;
+        }
+        let calc = crate::skill_effects::LifeTapHealCalc::from_modifiers(
+            &self.live_skill_mods,
+            self.skill_runtime.is_kill_skill_active(),
+            dealt_damage,
+        );
+        if calc.effective_rank == 0 || !calc.kill_skill_active {
+            return 0.0;
+        }
+        let missing_hp = if self.host_max_health.is_finite() && self.host_health.is_finite() {
+            (self.host_max_health - self.host_health).max(0.0)
+        } else {
+            0.0
+        };
+        let heal = crate::skill_effects::LifeTapHealCalc::compute_capped(
+            calc.effective_rank,
+            calc.kill_skill_active,
+            calc.dealt_damage,
+            missing_hp,
+        );
+        if heal.is_finite() && heal > 0.0 {
+            self.heal_host_player(heal);
+            heal
+        } else {
+            0.0
+        }
+    }
+
+    /// Cataclysm `Blight Phoenix` (Wave 26 [`crate::skill_effects::BlightPhoenixAuraState`],
+    /// `0..=11` Class Mod rank-safe): ticks periodic Fire + Corrosive aura pulses while Maya's
+    /// kill-skill window is active and damages nearby living `world_encounters` enemies within
+    /// `pulse.radius_uu` (respecting Captain Flynt Fire immunity & finite damage guards, zero
+    /// double-ticks against `skill_runtime`; `UNVERIFIED` host live-glue).
+    pub(super) fn tick_maya_blight_phoenix_damage(&mut self, dt_sec: f32) {
+        // Always drain legacy `skill_runtime` pulses so they never accumulate or double-tick.
+        let _ = self.skill_runtime.drain_blight_phoenix_damage_pulses();
+
         if self.front_end_menu.selected_class != VaultHunterClass::Siren {
+            self.target_registry.blight_phoenix_aura.clear();
             return;
         }
-        let pulses = self.skill_runtime.drain_blight_phoenix_damage_pulses();
-        if pulses.is_empty() {
+        let level_u8 = self.player_level.clamp(1, 80) as u8;
+        let rank = self
+            .live_skill_mods
+            .effective_rank(crate::skill_effects::MayaSkillId::BlightPhoenix)
+            .min(crate::skill_effects::MAX_BOOSTED_SKILL_RANK);
+        if rank == 0 {
+            self.target_registry.blight_phoenix_aura =
+                crate::skill_effects::BlightPhoenixAuraState::new(0, level_u8);
             return;
         }
-        for (origin, pulse) in pulses {
-            if !origin.iter().all(|c| c.is_finite())
-                || !pulse.radius_uu.is_finite()
-                || pulse.radius_uu <= 0.0
+        if self.target_registry.blight_phoenix_aura.effective_rank != rank
+            || self.target_registry.blight_phoenix_aura.player_level != level_u8
+        {
+            let prev = self.target_registry.blight_phoenix_aura;
+            let mut rebuilt = crate::skill_effects::BlightPhoenixAuraState::from_modifiers(
+                &self.live_skill_mods,
+                level_u8,
+            );
+            rebuilt.active = prev.active;
+            rebuilt.remaining_sec = prev.remaining_sec;
+            rebuilt.tick_accum_sec = prev.tick_accum_sec;
+            rebuilt.ticks_emitted = prev.ticks_emitted;
+            self.target_registry.blight_phoenix_aura = rebuilt;
+        }
+
+        let clean_dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec
+        } else {
+            0.0
+        };
+        let kill_rem = self.skill_runtime.kill_skill_remaining_sec();
+        if kill_rem > 0.0 {
+            let desired_rem = kill_rem + clean_dt;
+            if !self.target_registry.blight_phoenix_aura.active
+                || desired_rem > self.target_registry.blight_phoenix_aura.remaining_sec + 1e-3
             {
-                continue;
+                self.target_registry
+                    .blight_phoenix_aura
+                    .trigger_kill(desired_rem);
             }
-            let r2 = f64::from(pulse.radius_uu) * f64::from(pulse.radius_uu);
-            let targets: Vec<(u64, [f64; 3])> = self
-                .world_encounters
-                .as_ref()
-                .map(|director| {
-                    director
-                        .enemies()
-                        .iter()
-                        .filter(|(_, e)| {
-                            e.is_alive() && e.location.iter().all(|c| c.is_finite())
-                        })
-                        .filter_map(|(&id, e)| {
-                            let dx = e.location[0] - f64::from(origin[0]);
-                            let dy = e.location[1] - f64::from(origin[1]);
-                            let dz = e.location[2] - f64::from(origin[2]);
-                            let d2 = dx * dx + dy * dy + dz * dz;
-                            (d2.is_finite() && d2 <= r2).then_some((id, e.location))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            if targets.is_empty() {
-                continue;
+        } else if self.target_registry.blight_phoenix_aura.active {
+            if self.target_registry.blight_phoenix_aura.remaining_sec > clean_dt + 0.05 {
+                // Kill skills were explicitly cleared before natural expiry (e.g. respec).
+                self.target_registry.blight_phoenix_aura.clear();
+                return;
             }
+        } else {
+            return;
+        }
+
+        let Some(pulse) = self.target_registry.blight_phoenix_aura.current_pulse() else {
+            return;
+        };
+        let emitted = self.target_registry.blight_phoenix_aura.step(clean_dt);
+        if emitted == 0 {
+            return;
+        }
+
+        let origin = [
+            self.mover.location[0] as f32,
+            self.mover.location[1] as f32,
+            self.mover.location[2] as f32,
+        ];
+        if !origin.iter().all(|c| c.is_finite())
+            || !pulse.radius_uu.is_finite()
+            || pulse.radius_uu <= 0.0
+        {
+            return;
+        }
+        let r2 = f64::from(pulse.radius_uu) * f64::from(pulse.radius_uu);
+        let status_dmg = if pulse.status_damage.is_finite() && pulse.status_damage >= 0.0 {
+            pulse.status_damage
+        } else {
+            0.0
+        };
+        let targets: Vec<(u64, [f64; 3])> = self
+            .world_encounters
+            .as_ref()
+            .map(|director| {
+                director
+                    .enemies()
+                    .iter()
+                    .filter(|(_, e)| {
+                        e.is_alive() && e.location.iter().all(|c| c.is_finite())
+                    })
+                    .filter_map(|(&id, e)| {
+                        let dx = e.location[0] - f64::from(origin[0]);
+                        let dy = e.location[1] - f64::from(origin[1]);
+                        let dz = e.location[2] - f64::from(origin[2]);
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        (d2.is_finite() && d2 <= r2).then_some((id, e.location))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if targets.is_empty() {
+            return;
+        }
+        for _ in 0..emitted {
             self.pending_elemental_bursts.push((
                 origin,
                 VfxElement::Fire,
@@ -2383,25 +2511,25 @@ impl PlayWorld {
                 VfxElement::Corrosive,
                 pulse.radius_uu.clamp(64.0, 260.0),
             ));
-            for (eid, loc) in targets {
-                if pulse.incendiary_damage > 0.0 {
+            for &(eid, loc) in &targets {
+                if pulse.incendiary_damage.is_finite() && pulse.incendiary_damage > 0.0 {
                     let _ = self.damage_world_enemy(
                         eid,
                         pulse.incendiary_damage,
                         Some(crate::ai::ElementalDotKind::Fire),
                         false,
-                        pulse.status_damage,
+                        status_dmg,
                         3.0,
                         Some(loc),
                     );
                 }
-                if pulse.corrosive_damage > 0.0 {
+                if pulse.corrosive_damage.is_finite() && pulse.corrosive_damage > 0.0 {
                     let _ = self.damage_world_enemy(
                         eid,
                         pulse.corrosive_damage,
                         Some(crate::ai::ElementalDotKind::Corrosive),
                         false,
-                        pulse.status_damage,
+                        status_dmg,
                         3.0,
                         Some(loc),
                     );
@@ -2457,19 +2585,26 @@ impl PlayWorld {
         }
     }
 
-    /// Cataclysm `Chain Reaction`: while Phaselock is active, bullet hits have `+8%/rank` chance
-    /// to ricochet onto one nearby living enemy within `BULLET_REFLECTION_RADIUS_UU`, strictly
-    /// capped at **1 hop** (calls `damage_world_enemy` directly — never recurses; `UNVERIFIED`).
+    /// Cataclysm `Chain Reaction` (Wave 26 [`crate::skill_effects::ChainReactionRoll`] +
+    /// [`crate::projectiles::select_ricochet_redirect_excluding_victim`], `0..=11` Class Mod
+    /// rank-safe): while Phaselock is active, bullet hits roll single-hop ricochet (`<= 0.88` at
+    /// `11/5`) and redirect strictly once to a distinct nearby living hostile within
+    /// `BULLET_REFLECTION_RADIUS_UU` (never self-hitting victim, never infinite bounce chains;
+    /// `UNVERIFIED` host live-glue).
+    #[allow(clippy::too_many_arguments)]
     fn maybe_trigger_maya_chain_reaction(
         &mut self,
         step: u64,
         excluded_entity_id: u64,
+        victim_target: ObjRef,
         impact_point: [f64; 3],
         base_damage: f32,
         element: DamageElement,
+        hops_used: u8,
         frame_impacts: &mut Vec<([f32; 3], [f32; 3], DamageElement)>,
     ) {
         if self.front_end_menu.selected_class != VaultHunterClass::Siren
+            || hops_used >= crate::skill_effects::CHAIN_REACTION_MAX_HOPS
             || !base_damage.is_finite()
             || base_damage <= 0.0
             || !impact_point.iter().all(|c| c.is_finite())
@@ -2478,20 +2613,32 @@ impl PlayWorld {
         }
         let phaselock_active = self.phaselock_play.is_active()
             || self.skill_runtime.phase() == SkillEffectsActionSkillPhase::Active;
-        let chance = self
-            .live_skill_mods
-            .chain_reaction_ricochet_chance(phaselock_active);
-        if chance <= 0.0 {
+        if !phaselock_active
+            || self
+                .live_skill_mods
+                .effective_rank(crate::skill_effects::MayaSkillId::ChainReaction)
+                == 0
+        {
             return;
         }
-        let roll = self.next_maya_skill_roll_01();
-        if roll > chance {
+        let roll_u = self.next_maya_skill_roll_01().clamp(0.0, 0.999_999_94);
+        let chain_roll = crate::skill_effects::ChainReactionRoll::from_modifiers(
+            &self.live_skill_mods,
+            phaselock_active,
+            hops_used,
+            roll_u,
+        );
+        if !chain_roll.is_triggered() {
             return;
         }
-        let max_r2 = f64::from(crate::skill_effects::BULLET_REFLECTION_RADIUS_UU)
-            * f64::from(crate::skill_effects::BULLET_REFLECTION_RADIUS_UU);
-        let nearest = self.world_encounters.as_ref().and_then(|director| {
-            let mut best: Option<(f64, u64, [f64; 3])> = None;
+        let next_hops = chain_roll.next_hop_count();
+        if next_hops > crate::skill_effects::CHAIN_REACTION_MAX_HOPS {
+            return;
+        }
+
+        let mut candidates: Vec<(ObjRef, V3)> = Vec::new();
+        let mut cand_entity_map: Vec<(ObjRef, u64)> = Vec::new();
+        if let Some(director) = self.world_encounters.as_ref() {
             for (&id, enemy) in director.enemies() {
                 if id == excluded_entity_id
                     || !enemy.is_alive()
@@ -2499,28 +2646,53 @@ impl PlayWorld {
                 {
                     continue;
                 }
-                let dx = enemy.location[0] - impact_point[0];
-                let dy = enemy.location[1] - impact_point[1];
-                let dz = enemy.location[2] - impact_point[2];
-                let d2 = dx * dx + dy * dy + dz * dz;
-                if d2.is_finite()
-                    && d2 <= max_r2
-                    && best.is_none_or(|(bd, bid, _)| d2 < bd || (d2 == bd && id < bid))
-                {
-                    best = Some((d2, id, enemy.location));
+                let cand_name = world_enemy_target_name(id);
+                if let Some(cand_obj) = self.target_registry.find_by_name(&cand_name) {
+                    if cand_obj == victim_target {
+                        continue;
+                    }
+                    candidates.push((cand_obj, enemy.location));
+                    cand_entity_map.push((cand_obj, id));
                 }
             }
-            best.map(|(_, id, loc)| (id, loc))
-        });
-        let Some((ricochet_id, ricochet_loc)) = nearest else {
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let ricochet_speed = (12_000.0 * crate::projectiles::RICOCHET_REFLECTION_SPEED_SCALE)
+            .min(crate::projectiles::MAX_PROJECTILE_SPEED_UU_S);
+        let max_radius_uu = f64::from(crate::skill_effects::BULLET_REFLECTION_RADIUS_UU);
+        let Some((ricochet_obj, redirect)) =
+            crate::projectiles::select_ricochet_redirect_excluding_victim(
+                impact_point,
+                victim_target,
+                &candidates,
+                ricochet_speed,
+                max_radius_uu,
+                hops_used,
+            )
+        else {
             return;
         };
+        if redirect.hops_used > crate::projectiles::MAX_RICOCHET_HOPS {
+            return;
+        }
+        let Some(&(_, ricochet_id)) = cand_entity_map.iter().find(|&&(obj, _)| obj == ricochet_obj)
+        else {
+            return;
+        };
+        if ricochet_id == excluded_entity_id {
+            return;
+        }
+        let ricochet_loc = redirect.target_pos;
         let ric_pt_f32 = [
             ricochet_loc[0] as f32,
             ricochet_loc[1] as f32,
             ricochet_loc[2] as f32,
         ];
         frame_impacts.push((ric_pt_f32, [0.0, 0.0, 1.0], element));
+        // Calls `damage_world_enemy` directly — strictly single-hop, never recurses into
+        // `maybe_trigger_maya_chain_reaction` (`UNVERIFIED` host live-glue).
         if let Some(outcome) = self.damage_world_enemy(
             ricochet_id,
             base_damage,
@@ -2531,16 +2703,12 @@ impl PlayWorld {
             Some(ricochet_loc),
         ) {
             let target_name = world_enemy_target_name(ricochet_id);
-            let target_obj = self
-                .target_registry
-                .find_by_name(&target_name)
-                .unwrap_or(self.target_registry.player_obj);
             if outcome.killed {
-                self.status_tracker.clear_target(target_obj);
+                self.status_tracker.clear_target(ricochet_obj);
             }
             self.push_damage_event(ProjectileDamageEvent {
                 step,
-                target: target_obj,
+                target: ricochet_obj,
                 target_name,
                 kind: ProjectileDamageKind::Direct,
                 element,
@@ -2688,6 +2856,12 @@ impl PlayWorld {
             .is_some_and(|ec| ec.is_boss_fire_immune(crate::early_campaign::BOSS_ID_CAPTAIN_FLYNT));
         let host_phaselocked =
             self.is_locked_phaselock_target(&world_enemy_target_name(entity_id));
+        let skag_mouth_crit_mult = if is_crit && !pre_multiplied_dot {
+            let m = self.skag_mouth_crit_multiplier(entity_id);
+            if m.is_finite() && m > 1.0 { m } else { 1.0 }
+        } else {
+            1.0
+        };
         let (
             archetype,
             is_boss,
@@ -2776,7 +2950,8 @@ impl PlayWorld {
                 } else {
                     1.0
                 };
-                let scaled_damage = raw_damage * level_mult * crit_flynt_mult;
+                let scaled_damage =
+                    raw_damage * level_mult * crit_flynt_mult * skag_mouth_crit_mult;
                 if !scaled_damage.is_finite() || scaled_damage <= 0.0 {
                     return None;
                 }
@@ -3138,18 +3313,9 @@ impl PlayWorld {
             let mut stats = self.stats.borrow_mut();
             stats.combat_hits = stats.combat_hits.saturating_add(1);
         }
-        // Harmony `Life Tap`: kill-skill lifesteal converting damage dealt into Maya HP (`UNVERIFIED`).
-        if outcome.total_damage > 0.0
-            && self.front_end_menu.selected_class == VaultHunterClass::Siren
-            && self.host_down.phase() == DownPhase::Alive
-        {
-            let heal = self
-                .live_skill_mods
-                .active_life_tap_heal(self.skill_runtime.is_kill_skill_active(), outcome.total_damage);
-            if heal.is_finite() && heal > 0.0 {
-                self.heal_host_player(heal);
-            }
-        }
+        // Harmony `Life Tap` (Wave 26 `LifeTapHealCalc`, 0..=11 Class Mod safe): kill-skill
+        // lifesteal converting combat damage dealt into finite, max-health-clamped Maya HP (`UNVERIFIED`).
+        let _ = self.apply_maya_life_tap_heal(outcome.total_damage);
         if !pre_multiplied_dot {
             if is_crit {
                 self.push_audio_cue(PlayAudioCue::CritHit);
@@ -3602,18 +3768,34 @@ impl PlayWorld {
         {
             return;
         }
-        // Motion `Kinetic Reflection`: kill-skill bullet DR + partial deflection back toward attacker (`UNVERIFIED`).
-        let mut kr_mult = 1.0_f32;
+        // Motion `Kinetic Reflection` (Wave 26 `KineticReflectionState`, 0..=11 Class Mod safe):
+        // single-pass kill-skill incoming bullet DR (clamped strictly to 0.0..=1.0 so 10/5 and
+        // 11/5 negate 100% cleanly with zero double-DR) + deflected bullet return (`UNVERIFIED`).
+        let mut post_kr_damage = raw_damage;
         if self.front_end_menu.selected_class == VaultHunterClass::Siren
             && subsystem == "world_encounter_projectile"
         {
-            let kr = self.live_skill_mods.active_kinetic_reflection(
-                self.skill_runtime.is_kill_skill_active(),
-                !self.vehicles.is_driving(),
-            );
+            let kill_active = self.skill_runtime.is_kill_skill_active();
+            let on_foot = !self.vehicles.is_driving();
+            let kr = if self.live_skill_mods.kinetic_reflection_damage_reduction_pct > 0.0
+                || self.live_skill_mods.kinetic_reflection_reflect_damage_scale > 0.0
+            {
+                crate::skill_effects::KineticReflectionState::from_modifiers(
+                    &self.live_skill_mods,
+                    kill_active,
+                    on_foot,
+                )
+            } else {
+                crate::skill_effects::KineticReflectionState::evaluate(
+                    self.live_skill_mods
+                        .effective_rank(crate::skill_effects::MayaSkillId::KineticReflection),
+                    kill_active,
+                    on_foot,
+                )
+            };
             if kr.active {
-                kr_mult = kr.incoming_damage_scale;
-                let deflected = raw_damage * kr.reflected_damage_scale;
+                post_kr_damage = kr.mitigate_incoming_damage(raw_damage);
+                let deflected = kr.deflected_bullet_damage(raw_damage);
                 if deflected.is_finite() && deflected > 0.0 {
                     let target_eid = attacker_id
                         .strip_prefix("world_enemy_")
@@ -3658,7 +3840,7 @@ impl PlayWorld {
                 }
             }
         }
-        let reduced_damage = (raw_damage * self.active_damage_reduction_mult() * kr_mult).max(0.0);
+        let reduced_damage = (post_kr_damage * self.active_damage_reduction_mult()).max(0.0);
         if reduced_damage <= 0.0 {
             return;
         }
@@ -3714,15 +3896,17 @@ impl PlayWorld {
                 return;
             }
         }
-        // Spike Shield live check (Wave 13 #2 / Wave 13C): capture non-recursive melee return damage
-        // while `host_shield > 0` prior to incoming damage depletion (`UNVERIFIED`).
-        let spike_melee_return = (subsystem == "world_encounter_melee"
+        // Spike Shield live check (`#1480` ShieldArchetype::Spike): capture non-recursive elemental
+        // melee retaliation while `host_shield > 0` prior to incoming damage depletion (`UNVERIFIED`).
+        let is_melee_subsystem =
+            subsystem == "world_encounter_melee" || subsystem == "flynt_melee_slam";
+        let spike_melee_return = (is_melee_subsystem
             && self.host_shield.is_finite()
             && self.host_shield > 0.0)
             .then(|| {
-                self.try_spike_melee_return()
-                    .filter(|s| s.non_recursive && s.damage.is_finite() && s.damage > 0.0)
-                    .map(|s| (s.damage, s.element_name.to_string()))
+                self.active_shield_archetype()
+                    .spike_melee_reflection(self.host_shield)
+                    .map(|(elem, dmg)| (dmg, stat_element_to_world_dot(elem)))
             })
             .flatten();
         let prev_shield = self.host_shield;
@@ -3744,7 +3928,7 @@ impl PlayWorld {
             self.host_shield,
             ev.entered_ffyl,
         );
-        self.host_shield_delay_timer = self.host_shield_recharge_delay;
+        self.host_shield_delay_timer = self.effective_shield_recharge_delay();
         if prev_shield.is_finite() && prev_shield > 0.0 && self.host_shield < prev_shield {
             self.push_audio_cue(PlayAudioCue::ShieldHit);
             let player_pos = [
@@ -3768,14 +3952,14 @@ impl PlayWorld {
                     .shield_breaks
                     .push((player_pos, 96.0, Some(DamageElement::Shock)));
             } else {
-                // Booster Shield live check (Wave 13 #2 / Wave 13C): cooldown-throttled shield
-                // booster drop on shield damage (`UNVERIFIED`).
+                // Booster Shield live check (`#1480` ShieldArchetype::Booster): roll shield booster
+                // pickup on shield hit while charge remains `> 0.0` (`UNVERIFIED`).
                 let booster_roll = self.next_maya_skill_roll_01();
-                let _ = self.try_drop_booster_shield_live(booster_roll);
+                self.maybe_spawn_wave33_booster_pickup(booster_roll);
             }
         }
-        // Apply strictly non-recursive Spike Shield melee return damage to the attacking enemy.
-        if let Some((spike_dmg, spike_elem_name)) = spike_melee_return {
+        // Apply strictly non-recursive Spike Shield melee retaliation damage to the attacking enemy.
+        if let Some((spike_dmg, spike_elem)) = spike_melee_return {
             let target_eid = attacker_id
                 .strip_prefix("world_enemy_")
                 .and_then(|s| s.parse::<u64>().ok())
@@ -3793,18 +3977,6 @@ impl PlayWorld {
                     })
                 });
             if let Some(eid) = target_eid {
-                let lower = spike_elem_name.to_ascii_lowercase();
-                let spike_elem = if lower.contains("fire") || lower.contains("incendiary") {
-                    Some(crate::ai::ElementalDotKind::Fire)
-                } else if lower.contains("shock") || lower.contains("electric") {
-                    Some(crate::ai::ElementalDotKind::Shock)
-                } else if lower.contains("corros") || lower.contains("acid") {
-                    Some(crate::ai::ElementalDotKind::Corrosive)
-                } else if lower.contains("slag") {
-                    Some(crate::ai::ElementalDotKind::Slag)
-                } else {
-                    None
-                };
                 let _ = self.damage_world_enemy(
                     eid,
                     spike_dmg,
@@ -3824,7 +3996,7 @@ impl PlayWorld {
                 }
             }
         }
-        self.on_player_shield_damaged(prev_shield);
+        self.handle_wave33_shield_damaged(prev_shield);
         let _ = self.action_skill.on_player_damaged(reduced_damage);
         if attacker_pos.iter().all(|c| c.is_finite()) {
             let is_shield_hit = prev_shield > 0.0 && self.host_health >= hp_before;
@@ -3886,7 +4058,9 @@ impl PlayWorld {
             return;
         }
         self.tick_maya_sustenance_regen(dt_sec);
+        let _ = self.sync_shield_archetype_recharge();
         let player_loc = self.mover.location;
+        self.tick_wave33_squad_cover_assignments(dt_sec, player_loc);
         let Some(report) = self
             .world_encounters
             .as_mut()
@@ -3894,7 +4068,7 @@ impl PlayWorld {
         else {
             return;
         };
-        self.tick_maya_blight_phoenix_damage();
+        self.tick_maya_blight_phoenix_damage(dt_sec);
 
         // Process 3D spatial combat audio events emitted during `director.step_with_collision`.
         if !report.world_sfx_events.is_empty() {
@@ -4965,6 +5139,7 @@ impl PlayWorld {
 
             let killed = outcome.defeated_actor_ids.iter().any(|id| id == actor_id);
             let dealt = outcome.total_damage_dealt;
+            let _ = self.apply_maya_life_tap_heal(dealt);
             let mut story_shield_hit = false;
             let mut story_shield_broke = false;
             if let Some(pose) = self
@@ -6612,6 +6787,7 @@ impl PlayWorld {
     /// during reloads, and evaluates [`crate::viewmodel::evaluate_ads_viewmodel_lerp`] for ADS
     /// framing & FOV (**UNVERIFIED** host gun-feel presentation).
     pub(super) fn step_live_gun_feel_and_viewmodel(&mut self, dt_sec: f32) {
+        let _ = self.sync_shield_archetype_recharge();
         self.last_muzzle_kick_offset = self.muzzle_kick_spring.step(dt_sec);
         let family = self.active_weapon_family();
         let vm_class = crate::viewmodel::WeaponViewmodelClass::from_family(family);
@@ -6697,6 +6873,814 @@ impl PlayWorld {
             zoom_fov,
             aspect,
         ));
+    }
+}
+
+// =================================================================================================
+// Wave 33 Live Combat Wiring (`#1480` 6 Shield Archetypes, 5 Grenade Delivery Modes, Shootable
+// Bullymong Boulders, Skag Open-Mouth Crits & Squad Cover Assignment; UNVERIFIED host stand-in).
+// AI-assisted (Antigravity / Gemini 4 Neon).
+// =================================================================================================
+
+/// Keeps `play/mod.rs`'s legacy `eval_amp_shot` import referenced without editing `play/mod.rs`.
+const _LEGACY_AMP_SHOT_FN: fn(f32, f32, &crate::loadout::EquippedShieldStats) -> (f32, f32) =
+    eval_amp_shot;
+
+/// Maximum per-world entries retained in the thread-local Wave 33 combat side table (`UNVERIFIED`).
+const MAX_WAVE33_COMBAT_WORLDS: usize = 64;
+/// Cadence (s) between automatic squad cover re-assignments on live encounter ticks (`UNVERIFIED`).
+const WAVE33_SQUAD_COVER_INTERVAL_SEC: f32 = 0.25;
+
+#[derive(Debug, Clone)]
+struct Wave33CombatState {
+    stats_weak: std::rc::Weak<std::cell::RefCell<PlayStats>>,
+    shield_archetype_override: Option<crate::stats::ShieldArchetype>,
+    nova_armed: bool,
+    turtle_base_max_hp: Option<f32>,
+    booster_pickups_spawned: u32,
+    last_booster_restore: f32,
+    grenade_delivery_override: Option<crate::projectiles::GrenadeDeliveryKind>,
+    squad_cover_tick_acc_sec: f32,
+}
+
+impl Wave33CombatState {
+    fn new(stats_weak: std::rc::Weak<std::cell::RefCell<PlayStats>>) -> Self {
+        Self {
+            stats_weak,
+            shield_archetype_override: None,
+            nova_armed: true,
+            turtle_base_max_hp: None,
+            booster_pickups_spawned: 0,
+            last_booster_restore: 0.0,
+            grenade_delivery_override: None,
+            squad_cover_tick_acc_sec: WAVE33_SQUAD_COVER_INTERVAL_SEC,
+        }
+    }
+}
+
+thread_local! {
+    static WAVE33_COMBAT_STATE: std::cell::RefCell<std::collections::BTreeMap<usize, Wave33CombatState>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+const fn stat_element_to_vfx(elem: crate::stats::StatElement) -> VfxElement {
+    match elem {
+        crate::stats::StatElement::Kinetic => VfxElement::Kinetic,
+        crate::stats::StatElement::Fire => VfxElement::Fire,
+        crate::stats::StatElement::Shock => VfxElement::Shock,
+        crate::stats::StatElement::Corrosive => VfxElement::Corrosive,
+        crate::stats::StatElement::Slag => VfxElement::Slag,
+        crate::stats::StatElement::Explosive => VfxElement::Explosive,
+    }
+}
+
+const fn stat_element_to_damage_element(elem: crate::stats::StatElement) -> DamageElement {
+    match elem {
+        crate::stats::StatElement::Kinetic => DamageElement::Normal,
+        crate::stats::StatElement::Fire => DamageElement::Fire,
+        crate::stats::StatElement::Shock => DamageElement::Shock,
+        crate::stats::StatElement::Corrosive => DamageElement::Corrosive,
+        crate::stats::StatElement::Slag => DamageElement::Slag,
+        crate::stats::StatElement::Explosive => DamageElement::Explosive,
+    }
+}
+
+const fn stat_element_to_world_dot(
+    elem: crate::stats::StatElement,
+) -> Option<crate::ai::ElementalDotKind> {
+    match elem {
+        crate::stats::StatElement::Fire => Some(crate::ai::ElementalDotKind::Fire),
+        crate::stats::StatElement::Shock => Some(crate::ai::ElementalDotKind::Shock),
+        crate::stats::StatElement::Corrosive => Some(crate::ai::ElementalDotKind::Corrosive),
+        crate::stats::StatElement::Slag => Some(crate::ai::ElementalDotKind::Slag),
+        crate::stats::StatElement::Kinetic | crate::stats::StatElement::Explosive => None,
+    }
+}
+
+impl PlayWorld {
+    fn wave33_combat_key(&self) -> usize {
+        std::rc::Rc::as_ptr(&self.stats) as usize
+    }
+
+    fn with_wave33_combat_mut<R>(&self, f: impl FnOnce(&mut Wave33CombatState) -> R) -> R {
+        let key = self.wave33_combat_key();
+        let weak = std::rc::Rc::downgrade(&self.stats);
+        WAVE33_COMBAT_STATE.with(|cell| {
+            let mut map = cell.borrow_mut();
+            map.retain(|_, v| v.stats_weak.upgrade().is_some());
+            if !map.contains_key(&key) && map.len() >= MAX_WAVE33_COMBAT_WORLDS {
+                if let Some(first_key) = map.keys().next().copied() {
+                    map.remove(&first_key);
+                }
+            }
+            let entry = map
+                .entry(key)
+                .or_insert_with(|| Wave33CombatState::new(weak.clone()));
+            if !entry.stats_weak.ptr_eq(&weak) {
+                *entry = Wave33CombatState::new(weak);
+            }
+            f(entry)
+        })
+    }
+
+    fn with_wave33_combat_ref<R>(&self, f: impl FnOnce(Option<&Wave33CombatState>) -> R) -> R {
+        let key = self.wave33_combat_key();
+        let weak = std::rc::Rc::downgrade(&self.stats);
+        WAVE33_COMBAT_STATE.with(|cell| {
+            let map = cell.borrow();
+            let entry = map.get(&key).filter(|e| e.stats_weak.ptr_eq(&weak));
+            f(entry)
+        })
+    }
+
+    /// Equips a live `#1480` [`crate::stats::ShieldArchetype`] on this `PlayWorld` (`UNVERIFIED`
+    /// host live-glue). Sanitizes all fields, applies `Turtle` max-HP penalties without
+    /// double-subtracting (strictly clamped `>= 1.0`), and initializes `Nova` arm state cleanly.
+    pub fn set_live_shield_archetype(&mut self, archetype: crate::stats::ShieldArchetype) {
+        let clean = archetype.sanitized();
+        let current_max_hp = if self.host_max_health.is_finite() && self.host_max_health > 0.0 {
+            self.host_max_health
+        } else {
+            100.0
+        };
+        let next_max_hp = self.with_wave33_combat_mut(|st| {
+            let base_hp = st.turtle_base_max_hp.unwrap_or(current_max_hp);
+            let out_max_hp = match clean {
+                crate::stats::ShieldArchetype::Turtle { .. } => {
+                    st.turtle_base_max_hp = Some(base_hp);
+                    clean.apply_turtle_max_hp(base_hp)
+                }
+                _ => {
+                    if let Some(restored) = st.turtle_base_max_hp.take() {
+                        restored.max(1.0)
+                    } else {
+                        current_max_hp
+                    }
+                }
+            };
+            if let crate::stats::ShieldArchetype::Nova { armed, .. } = clean {
+                st.nova_armed = armed;
+            }
+            st.shield_archetype_override = Some(clean);
+            out_max_hp
+        });
+        self.host_max_health = next_max_hp.max(1.0);
+        if self.host_health.is_finite() {
+            self.host_health = self.host_health.min(self.host_max_health);
+        }
+        if let Some(hud) = self.last_hud.as_mut() {
+            hud.max_health = Some(self.host_max_health);
+            hud.health = Some(self.host_health);
+        }
+    }
+
+    /// Clears any explicit Wave 33 shield archetype override, falling back to
+    /// `equipped_gear_stats.shield.to_shield_archetype(...)` and restoring any Turtle base HP.
+    pub fn clear_live_shield_archetype(&mut self) {
+        let restored = self.with_wave33_combat_mut(|st| {
+            st.shield_archetype_override = None;
+            st.turtle_base_max_hp.take()
+        });
+        if let Some(base_hp) = restored
+            && base_hp.is_finite()
+            && base_hp >= 1.0
+        {
+            self.host_max_health = base_hp;
+            if self.host_health.is_finite() {
+                self.host_health = self.host_health.min(self.host_max_health);
+            }
+        }
+    }
+
+    /// Returns the live host max health (`self.host_max_health`; `UNVERIFIED`).
+    pub fn host_max_health_live(&self) -> f32 {
+        self.host_max_health
+    }
+
+    /// Returns the active `#1480` [`crate::stats::ShieldArchetype`] for this `PlayWorld`
+    /// (explicit override if set, otherwise projected from `equipped_gear_stats.shield` with
+    /// persisted Nova arm state; `UNVERIFIED`).
+    pub fn active_shield_archetype(&self) -> crate::stats::ShieldArchetype {
+        self.with_wave33_combat_ref(|st| {
+            if let Some(override_arch) = st.and_then(|s| s.shield_archetype_override) {
+                return override_arch.sanitized();
+            }
+            let armed = st.map_or(true, |s| s.nova_armed);
+            self.equipped_gear_stats
+                .shield
+                .to_shield_archetype(armed)
+                .sanitized()
+        })
+    }
+
+    /// Effective shield recharge delay (s) incorporating `#1480`'s `TedioreFastRecharge` multiplier
+    /// (`0.55x` for Tediore fast-recharge shields, `1.0x` otherwise; `UNVERIFIED`).
+    pub fn effective_shield_recharge_delay(&self) -> f32 {
+        let base = if self.host_shield_recharge_delay.is_finite()
+            && self.host_shield_recharge_delay > 0.0
+        {
+            self.host_shield_recharge_delay
+        } else {
+            0.0
+        };
+        let mult = self.active_shield_archetype().recharge_delay_multiplier();
+        let scaled = if mult.is_finite() && mult > 0.0 {
+            base * mult
+        } else {
+            base
+        };
+        if scaled.is_finite() {
+            scaled.max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Notifies the active `#1480` [`crate::stats::ShieldArchetype`] of current shield charge so a
+    /// disarmed `Nova` shield re-arms **only** upon full recharge (`UNVERIFIED`).
+    ///
+    /// Returns `true` when a disarmed Nova transitions back to `armed = true`.
+    pub fn sync_shield_archetype_recharge(&mut self) -> bool {
+        let mut arch = self.active_shield_archetype();
+        let rearmed = crate::down::shield_archetype_on_recharge(
+            &mut arch,
+            self.host_shield,
+            self.host_max_shield,
+        );
+        if rearmed {
+            self.with_wave33_combat_mut(|st| {
+                st.nova_armed = true;
+                if st.shield_archetype_override.is_some() {
+                    st.shield_archetype_override = Some(arch);
+                }
+            });
+        }
+        rearmed
+    }
+
+    /// Evaluates `#1480` `ShieldArchetype::Amp` on a single shot (`base_damage`), adding bonus Amp
+    /// damage and draining `host_shield` **only** when at full shield (`UNVERIFIED`).
+    pub fn apply_live_amp_shot_damage(&mut self, base_damage: f32) -> f32 {
+        if !base_damage.is_finite() || base_damage < 0.0 {
+            return 0.0;
+        }
+        let arch = self.active_shield_archetype();
+        let (bonus_dmg, next_shield) = arch.try_fire_amp_shot(self.host_shield, self.host_max_shield);
+        if bonus_dmg.is_finite() && bonus_dmg > 0.0 {
+            let prev_sh = self.host_shield;
+            if next_shield.is_finite() && next_shield < prev_sh {
+                self.host_shield = next_shield.clamp(0.0, self.host_max_shield.max(0.0));
+                self.host_shield_delay_timer = self.effective_shield_recharge_delay();
+                self.handle_wave33_shield_damaged(prev_sh);
+            }
+            let total = base_damage + bonus_dmg;
+            if total.is_finite() { total } else { base_damage }
+        } else {
+            base_damage
+        }
+    }
+
+    /// Number of Booster shield pickups triggered via `#1480` `ShieldArchetype::Booster` in this
+    /// session (`UNVERIFIED`).
+    pub fn wave33_booster_pickups_spawned(&self) -> u32 {
+        self.with_wave33_combat_ref(|st| st.map_or(0, |s| s.booster_pickups_spawned))
+    }
+
+    /// Most recent Booster shield restore amount rolled via `#1480` `ShieldArchetype::Booster`
+    /// (`UNVERIFIED`).
+    pub fn wave33_last_booster_restore(&self) -> f32 {
+        self.with_wave33_combat_ref(|st| st.map_or(0.0, |s| s.last_booster_restore))
+    }
+
+    /// Evaluates `#1480` `ShieldArchetype::Booster` on a non-breaking shield hit (`UNVERIFIED`).
+    fn maybe_spawn_wave33_booster_pickup(&mut self, roll_01: f32) {
+        let arch = self.active_shield_archetype();
+        let has_override =
+            self.with_wave33_combat_ref(|st| st.is_some_and(|s| s.shield_archetype_override.is_some()));
+        if has_override {
+            if let Some(restore_amt) =
+                arch.roll_booster_pickup(self.host_shield, self.host_max_shield, roll_01)
+            {
+                self.with_wave33_combat_mut(|st| {
+                    st.booster_pickups_spawned = st.booster_pickups_spawned.saturating_add(1);
+                    st.last_booster_restore = restore_amt;
+                });
+                self.push_audio_cue(PlayAudioCue::ShieldBoosterDrop);
+            }
+        } else if let Some(desc) = self.try_drop_booster_shield_live(roll_01) {
+            self.with_wave33_combat_mut(|st| {
+                st.booster_pickups_spawned = st.booster_pickups_spawned.saturating_add(1);
+                st.last_booster_restore = desc.restore_amount;
+            });
+        }
+    }
+
+    /// Wave 33 shield-break edge handler powered by `#1480`'s `shield_archetype_on_damage`
+    /// (`ShieldArchetype::try_trigger_nova`) with strict single-fire armed-after-recharge guard so
+    /// Nova bursts NEVER re-fire without a full shield refill (`UNVERIFIED`).
+    pub(super) fn handle_wave33_shield_damaged(&mut self, prev_shield: f32) {
+        if !(prev_shield.is_finite()
+            && prev_shield > 0.0
+            && self.host_shield.is_finite()
+            && self.host_shield <= 0.0)
+        {
+            return;
+        }
+        self.shield_breaking_pulse = true;
+        self.trigger_wave24_shield_break_alert();
+
+        let mut arch = self.active_shield_archetype();
+        let nova = crate::down::shield_archetype_on_damage(&mut arch, prev_shield, self.host_shield);
+        if let Some((stat_elem, nova_dmg, nova_rad)) = nova {
+            self.with_wave33_combat_mut(|st| {
+                st.nova_armed = false;
+                if st.shield_archetype_override.is_some() {
+                    st.shield_archetype_override = Some(arch);
+                }
+            });
+            let center = [
+                self.mover.location[0] as f32,
+                self.mover.location[1] as f32,
+                self.mover.location[2] as f32,
+            ];
+            let vfx_elem = stat_element_to_vfx(stat_elem);
+            let dmg_elem = stat_element_to_damage_element(stat_elem);
+            let range_elem = vfx_element_to_range(vfx_elem);
+            self.pending_elemental_bursts
+                .push((center, vfx_elem, nova_rad));
+            self.pending_wave5_vfx
+                .shield_breaks
+                .push((center, nova_rad, Some(dmg_elem)));
+            self.push_audio_cue(PlayAudioCue::GrenadeExplosion);
+
+            // Damage Sanctuary range targets within `nova_rad`.
+            let targets: Vec<(String, [f64; 3])> = self
+                .sanctuary_range
+                .combatants()
+                .iter()
+                .filter(|c| c.alive)
+                .map(|c| (c.id.clone(), c.location))
+                .collect();
+            let rad_sq = f64::from(nova_rad) * f64::from(nova_rad);
+            let mut hit_any = false;
+            let mut killed_any = false;
+            for (id, loc) in targets {
+                let dx = loc[0] - self.mover.location[0];
+                let dy = loc[1] - self.mover.location[1];
+                let dz = loc[2] - self.mover.location[2];
+                if dx * dx + dy * dy + dz * dz <= rad_sq
+                    && let Some(dmg_ev) = self.sanctuary_range.apply_elemental_damage(
+                        &id,
+                        f64::from(nova_dmg),
+                        range_elem,
+                        false,
+                        f64::from(nova_dmg) * 0.25,
+                        0.45,
+                        Some(loc),
+                    )
+                {
+                    self.record_damaged_range_enemy(&id, dmg_ev.killed);
+                    self.push_hud_floating_damage(
+                        loc,
+                        dmg_ev.amount,
+                        false,
+                        damage_element_to_hud_number(dmg_elem),
+                    );
+                    hit_any = true;
+                    killed_any |= dmg_ev.killed;
+                    let mut stats = self.stats.borrow_mut();
+                    stats.combat_hits = stats.combat_hits.saturating_add(1);
+                    if dmg_ev.killed {
+                        stats.combat_kills = stats.combat_kills.saturating_add(1);
+                    }
+                }
+            }
+            if hit_any {
+                let tbl = self.sanctuary_range.pawn_health_table();
+                self.target_registry.sync_range_health(&tbl);
+                self.trigger_hitmarker(false, killed_any, Some(range_elem.color_rgb()));
+                for kill_ev in self.sanctuary_range.drain_kill_events() {
+                    self.handle_range_kill_event(kill_ev);
+                }
+            }
+
+            // Damage live `WorldEncounterDirector` enemies within `nova_rad`.
+            self.damage_enemies_in_radius(
+                self.mover.location,
+                f64::from(nova_rad),
+                nova_dmg,
+                stat_element_to_world_dot(stat_elem),
+            );
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Wave 33 Live 5 Grenade Delivery Modes (`#1480` GrenadeDeliveryKind)
+    // ---------------------------------------------------------------------------------------------
+
+    /// Sets the active `#1480` [`crate::projectiles::GrenadeDeliveryKind`] on this `PlayWorld` and
+    /// synchronizes `equipped_gear_stats.grenade.delivery_tag` (`UNVERIFIED`).
+    pub fn set_live_grenade_delivery_kind(
+        &mut self,
+        delivery: crate::projectiles::GrenadeDeliveryKind,
+    ) {
+        let clean = delivery.sanitized();
+        self.with_wave33_combat_mut(|st| {
+            st.grenade_delivery_override = Some(clean);
+        });
+        self.equipped_gear_stats.grenade.delivery_tag = match clean {
+            crate::projectiles::GrenadeDeliveryKind::Lobbed => "Lobbed".to_string(),
+            crate::projectiles::GrenadeDeliveryKind::Longbow => "Longbow".to_string(),
+            crate::projectiles::GrenadeDeliveryKind::Rubberized => "Rubberized".to_string(),
+            crate::projectiles::GrenadeDeliveryKind::Homing => "Homing".to_string(),
+            crate::projectiles::GrenadeDeliveryKind::Mirv { .. } => "MIRV".to_string(),
+        };
+    }
+
+    /// Returns the active `#1480` [`crate::projectiles::GrenadeDeliveryKind`] for this `PlayWorld`
+    /// (`UNVERIFIED`).
+    pub fn active_grenade_delivery_kind(&self) -> crate::projectiles::GrenadeDeliveryKind {
+        self.with_wave33_combat_ref(|st| {
+            if let Some(d) = st.and_then(|s| s.grenade_delivery_override) {
+                return d.sanitized();
+            }
+            match grenade_delivery_from_tag(&self.equipped_gear_stats.grenade.delivery_tag) {
+                GrenadeDelivery::Lobbed | GrenadeDelivery::Standard => {
+                    crate::projectiles::GrenadeDeliveryKind::Lobbed
+                }
+                GrenadeDelivery::Longbow => crate::projectiles::GrenadeDeliveryKind::Longbow,
+                GrenadeDelivery::Rubberized => crate::projectiles::GrenadeDeliveryKind::Rubberized,
+                GrenadeDelivery::Homing => crate::projectiles::GrenadeDeliveryKind::Homing,
+                GrenadeDelivery::Mirv => crate::projectiles::GrenadeDeliveryKind::Mirv {
+                    child_count: 4,
+                    child_spread_uu: 120.0,
+                },
+            }
+        })
+    }
+
+    /// Throws a live grenade through `PlayWorld::grenade_pool` using `#1480`'s
+    /// [`crate::projectiles::GrenadeDeliveryKind`] (`Lobbed`, `Longbow`, `Rubberized`, `Homing`,
+    /// `Mirv`) with bounded MIRV child caps (`<= 10`) and finite damage/radius guards (`UNVERIFIED`).
+    pub fn throw_live_grenade_with_delivery(
+        &mut self,
+        delivery: crate::projectiles::GrenadeDeliveryKind,
+        damage: f32,
+        blast_radius_uu: f32,
+        fuse_time_s: f32,
+        element: VfxElement,
+    ) -> Option<u64> {
+        if self.grenade_count == 0
+            || !damage.is_finite()
+            || damage <= 0.0
+            || !blast_radius_uu.is_finite()
+            || blast_radius_uu <= 0.0
+            || !fuse_time_s.is_finite()
+            || fuse_time_s < 0.0
+        {
+            return None;
+        }
+        let clean_delivery = delivery.sanitized();
+        let eye = self.mover.eye();
+        let [fwd, _, _] = rotator_axes(self.mover.view);
+        if !eye.iter().all(|c| c.is_finite()) || !fwd.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        let origin = [eye[0] as f32, eye[1] as f32, eye[2] as f32];
+        let dir = [fwd[0] as f32, fwd[1] as f32, fwd[2] as f32];
+        let floor_z = (self.mover.location[2] - self.mover.params.shape.half_height()) as f32;
+        self.grenade_pool.set_floor_z(floor_z);
+
+        let mirv_children = match clean_delivery {
+            crate::projectiles::GrenadeDeliveryKind::Mirv { child_count, .. } => child_count,
+            _ => 0,
+        };
+        let spec = GrenadeSpec {
+            damage: damage.min(1e9),
+            blast_radius_uu: blast_radius_uu.min(crate::weapon_firing_data::MAX_SPLASH_RADIUS_UU as f32),
+            fuse_time_s: fuse_time_s.clamp(0.0, 15.0),
+            element,
+            delivery: clean_delivery.to_grenade_delivery(),
+            child_count: mirv_children,
+        }
+        .sanitized();
+
+        // Validate bounded MIRV child specifications through `#1480`'s `spawn_mirv_children_spec`.
+        if matches!(
+            clean_delivery,
+            crate::projectiles::GrenadeDeliveryKind::Mirv { .. }
+        ) {
+            let planned_children = clean_delivery.spawn_mirv_children_spec(spec);
+            let bounded_count =
+                u8::try_from(planned_children.len().min(usize::from(crate::projectiles::MAX_MIRV_CHILD_COUNT)))
+                    .unwrap_or(crate::projectiles::MAX_MIRV_CHILD_COUNT);
+            let mut bounded_spec = spec;
+            bounded_spec.child_count = bounded_count;
+            let payload = if bounded_count > 0 {
+                crate::projectiles::GrenadePayload::Mirv {
+                    child_count: bounded_count,
+                }
+            } else {
+                crate::projectiles::GrenadePayload::Standard
+            };
+            let archetype = crate::projectiles::GrenadeArchetypeSpec {
+                base: bounded_spec,
+                payload,
+                use_distance_falloff: false,
+                falloff_edge_scale: crate::projectiles::GRENADE_AOE_EDGE_FALLOFF,
+            };
+            let thrown = self
+                .grenade_pool
+                .throw_archetype_with_trace(origin, dir, archetype, |_, _| None)?;
+            self.grenade_count = self.grenade_count.saturating_sub(1);
+            self.grenade_throw_timer_s = GRENADE_THROW_ANIM_DURATION_S;
+            self.push_audio_cue(PlayAudioCue::GrenadeThrow);
+            return Some(thrown);
+        }
+
+        // For `Longbow`, compute exact instant-ray placement against both world geometry and live
+        // enemies using `#1480`'s `GrenadeDeliveryKind::longbow_place_instant`.
+        if matches!(
+            clean_delivery,
+            crate::projectiles::GrenadeDeliveryKind::Longbow
+        ) {
+            let max_range = crate::projectiles::MAX_LONGBOW_RANGE_UU;
+            let ray_end = [
+                eye[0] + fwd[0] * f64::from(max_range),
+                eye[1] + fwd[1] * f64::from(max_range),
+                eye[2] + fwd[2] * f64::from(max_range),
+            ];
+            const RAY_SHAPE: Shape = Shape::Cylinder {
+                radius: 4.0,
+                half_height: 4.0,
+            };
+            let tr = self.world.trace(&RAY_SHAPE, eye, ray_end);
+            let mut best_dist = f64::INFINITY;
+            let mut best_hit: Option<([f32; 3], [f32; 3])> = None;
+            if tr.blocked() && !tr.start_solid && tr.end.iter().all(|c| c.is_finite()) {
+                let dx = tr.end[0] - eye[0];
+                let dy = tr.end[1] - eye[1];
+                let dz = tr.end[2] - eye[2];
+                let d = sqrt_f64(dx * dx + dy * dy + dz * dz);
+                if d.is_finite() && d <= f64::from(max_range) {
+                    best_dist = d;
+                    best_hit = Some((
+                        [tr.end[0] as f32, tr.end[1] as f32, tr.end[2] as f32],
+                        [tr.normal[0] as f32, tr.normal[1] as f32, tr.normal[2] as f32],
+                    ));
+                }
+            }
+            if let Some(director) = self.world_encounters.as_ref() {
+                for enemy in director.enemies().values() {
+                    if !enemy.is_alive() || !enemy.location.iter().all(|c| c.is_finite()) {
+                        continue;
+                    }
+                    let rel = [
+                        enemy.location[0] - eye[0],
+                        enemy.location[1] - eye[1],
+                        enemy.location[2] - eye[2],
+                    ];
+                    let proj = rel[0] * fwd[0] + rel[1] * fwd[1] + rel[2] * fwd[2];
+                    if !proj.is_finite() || proj <= 0.0 || proj > f64::from(max_range) || proj >= best_dist {
+                        continue;
+                    }
+                    let perp_x = rel[0] - fwd[0] * proj;
+                    let perp_y = rel[1] - fwd[1] * proj;
+                    let ray_z = eye[2] + fwd[2] * proj;
+                    let horiz_sq = perp_x * perp_x + perp_y * perp_y;
+                    let dz_abs = (ray_z - enemy.location[2]).abs();
+                    if horiz_sq.is_finite()
+                        && dz_abs.is_finite()
+                        && horiz_sq <= 64.0 * 64.0
+                        && dz_abs <= 96.0
+                    {
+                        best_dist = proj;
+                        best_hit = Some((
+                            [
+                                enemy.location[0] as f32,
+                                enemy.location[1] as f32,
+                                enemy.location[2] as f32,
+                            ],
+                            [-dir[0], -dir[1], -dir[2]],
+                        ));
+                    }
+                }
+            }
+            let placed = crate::projectiles::GrenadeDeliveryKind::longbow_place_instant(
+                origin,
+                dir,
+                max_range,
+                best_hit,
+            )?;
+            let thrown = self
+                .grenade_pool
+                .throw_grenade_with_trace(origin, dir, spec, |_, _| {
+                    Some((placed, [-dir[0], -dir[1], -dir[2]]))
+                })?;
+            self.grenade_count = self.grenade_count.saturating_sub(1);
+            self.grenade_throw_timer_s = GRENADE_THROW_ANIM_DURATION_S;
+            self.push_audio_cue(PlayAudioCue::GrenadeThrow);
+            return Some(thrown);
+        }
+
+        const RAY_SHAPE: Shape = Shape::Cylinder {
+            radius: 4.0,
+            half_height: 4.0,
+        };
+        let world = &self.world;
+        let thrown = self
+            .grenade_pool
+            .throw_grenade_with_trace(origin, dir, spec, |from, to| {
+                let start = [f64::from(from[0]), f64::from(from[1]), f64::from(from[2])];
+                let end = [f64::from(to[0]), f64::from(to[1]), f64::from(to[2])];
+                let tr = world.trace(&RAY_SHAPE, start, end);
+                if tr.blocked() && !tr.start_solid {
+                    Some((
+                        [tr.end[0] as f32, tr.end[1] as f32, tr.end[2] as f32],
+                        [tr.normal[0] as f32, tr.normal[1] as f32, tr.normal[2] as f32],
+                    ))
+                } else {
+                    None
+                }
+            })?;
+        self.grenade_count = self.grenade_count.saturating_sub(1);
+        self.grenade_throw_timer_s = GRENADE_THROW_ANIM_DURATION_S;
+        self.push_audio_cue(PlayAudioCue::GrenadeThrow);
+        Some(thrown)
+    }
+
+    /// Evaluates `#1480` `GrenadeDeliveryKind::homing_steer_velocity` toward the nearest alive
+    /// world enemy (`UNVERIFIED`).
+    pub fn eval_live_homing_grenade_steer(
+        &self,
+        current_pos: [f32; 3],
+        current_vel: [f32; 3],
+        speed_uu_s: f32,
+        turn_rate_rad_s: f32,
+        dt_s: f32,
+    ) -> [f32; 3] {
+        let mut nearest: Option<(f64, [f32; 3])> = None;
+        if let Some(director) = self.world_encounters.as_ref() {
+            for e in director.enemies().values() {
+                if !e.is_alive() || !e.location.iter().all(|c| c.is_finite()) {
+                    continue;
+                }
+                let dx = e.location[0] - f64::from(current_pos[0]);
+                let dy = e.location[1] - f64::from(current_pos[1]);
+                let dz = e.location[2] - f64::from(current_pos[2]);
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2.is_finite() && nearest.is_none_or(|(best, _)| d2 < best) {
+                    nearest = Some((
+                        d2,
+                        [e.location[0] as f32, e.location[1] as f32, e.location[2] as f32],
+                    ));
+                }
+            }
+        }
+        if let Some((_, target_pos)) = nearest {
+            crate::projectiles::GrenadeDeliveryKind::homing_steer_velocity(
+                current_pos,
+                current_vel,
+                target_pos,
+                speed_uu_s,
+                turn_rate_rad_s,
+                dt_s,
+            )
+        } else {
+            current_vel
+        }
+    }
+
+    /// Evaluates `#1480` `GrenadeDeliveryKind::rubberized_bounce_velocity` with finite guards
+    /// (`UNVERIFIED`).
+    pub fn eval_live_rubberized_grenade_bounce(
+        vel: [f32; 3],
+        normal: [f32; 3],
+        damping: f32,
+    ) -> [f32; 3] {
+        crate::projectiles::GrenadeDeliveryKind::rubberized_bounce_velocity(vel, normal, damping)
+    }
+
+    // ---------------------------------------------------------------------------------------------
+    // Wave 33 Live Boulder Counterplay Feedback & Squad Cover Tick
+    // ---------------------------------------------------------------------------------------------
+
+    /// Emits VFX & audio feedback when a Bullymong/Knuckle Dragger boulder is shattered mid-air
+    /// (`#1428` / Wave 33; `UNVERIFIED`).
+    fn emit_boulder_shatter_feedback(
+        &mut self,
+        shattered: &crate::ai::BoulderShatterEvent,
+        eye: [f64; 3],
+        frame_visuals: Option<&mut ProjectileVisualFrame>,
+    ) {
+        if !shattered.shatter_pos.iter().all(|c| c.is_finite()) {
+            return;
+        }
+        let pos_f32 = [
+            shattered.shatter_pos[0] as f32,
+            shattered.shatter_pos[1] as f32,
+            shattered.shatter_pos[2] as f32,
+        ];
+        let dx = eye[0] - shattered.shatter_pos[0];
+        let dy = eye[1] - shattered.shatter_pos[1];
+        let dz = eye[2] - shattered.shatter_pos[2];
+        let len = sqrt_f64(dx * dx + dy * dy + dz * dz);
+        let norm_f32 = if len.is_finite() && len > 1e-4 {
+            [(dx / len) as f32, (dy / len) as f32, (dz / len) as f32]
+        } else {
+            [0.0, 0.0, 1.0]
+        };
+        self.push_audio_cue(PlayAudioCue::BulletImpactIce);
+        self.pending_world_sfx_events
+            .push(crate::early_campaign::StoryWorldSfxEvent {
+                event_name: "Ak_Play_Mon_BMong_Rock_Impact",
+                position_uu: pos_f32,
+                gain: 0.92,
+                max_distance_uu: 2_600.0,
+            });
+        self.pending_elemental_bursts
+            .push((pos_f32, VfxElement::Kinetic, 96.0));
+        if let Some(vis) = frame_visuals {
+            vis.impacts
+                .push((pos_f32, norm_f32, DamageElement::Normal));
+            vis.explosions.push(ExplosionVfxEvent {
+                origin: shattered.shatter_pos,
+                normal: [f64::from(norm_f32[0]), f64::from(norm_f32[1]), f64::from(norm_f32[2])],
+                radius: 96.0,
+                element: DamageElement::Normal,
+                kind: ProjectileKind::ThrownRock,
+            });
+        }
+    }
+
+    /// Performs a hitscan ray check against active thrown Bullymong boulders, shattering any
+    /// intercepted boulder mid-air with VFX, audio, hitmarker, and bonus XP (`UNVERIFIED`).
+    pub fn try_intercept_counterplay_boulder_ray(
+        &mut self,
+        ray_origin: [f64; 3],
+        ray_dir: [f64; 3],
+        max_range_uu: f64,
+        damage: f32,
+    ) -> Option<crate::ai::BoulderShatterEvent> {
+        let shattered = self.try_shoot_wave21_boulder_ray(ray_origin, ray_dir, max_range_uu, damage)?;
+        self.emit_boulder_shatter_feedback(&shattered, ray_origin, None);
+        Some(shattered)
+    }
+
+    /// Periodically assigns vertical-aware cover/flank slots (`assign_squad_cover_for_enemy`) for
+    /// live [`crate::ai::WorldEncounterDirector`] enemies during encounter ticks (`UNVERIFIED`).
+    fn tick_wave33_squad_cover_assignments(&mut self, dt_sec: f32, player_loc: [f64; 3]) {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 || self.world_encounters.is_none() {
+            return;
+        }
+        let should_run = self.with_wave33_combat_mut(|st| {
+            st.squad_cover_tick_acc_sec += dt_sec;
+            if st.squad_cover_tick_acc_sec >= WAVE33_SQUAD_COVER_INTERVAL_SEC {
+                st.squad_cover_tick_acc_sec = 0.0;
+                true
+            } else {
+                false
+            }
+        });
+        if !should_run {
+            return;
+        }
+        let agents: Vec<(u64, [f64; 3], crate::ai::SquadRole)> = self
+            .world_encounters
+            .as_ref()
+            .map(|director| {
+                director
+                    .enemies()
+                    .iter()
+                    .filter(|(_, e)| e.is_alive() && e.location.iter().all(|c| c.is_finite()))
+                    .map(|(&id, e)| {
+                        let role = match e.archetype {
+                            crate::ai::WorldEnemyKind::MarauderRanged
+                            | crate::ai::WorldEnemyKind::LoaderBot
+                            | crate::ai::WorldEnemyKind::BossBoomBewm
+                            | crate::ai::WorldEnemyKind::BossCaptainFlynt => {
+                                if e.location[2] > player_loc[2] + 96.0 {
+                                    crate::ai::SquadRole::CatwalkSniper
+                                } else {
+                                    crate::ai::SquadRole::MarauderRanged
+                                }
+                            }
+                            crate::ai::WorldEnemyKind::PsychoMelee
+                            | crate::ai::WorldEnemyKind::SkagPup
+                            | crate::ai::WorldEnemyKind::BullymongMonglet
+                            | crate::ai::WorldEnemyKind::BullymongAdult
+                            | crate::ai::WorldEnemyKind::BossKnuckleDragger => {
+                                crate::ai::SquadRole::PsychoFlanker
+                            }
+                        };
+                        (id, e.location, role)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (id, pos, role) in agents {
+            let _ = self.assign_squad_cover_for_enemy(id, pos, role);
+        }
     }
 }
 

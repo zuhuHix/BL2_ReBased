@@ -1003,3 +1003,96 @@ fn compose_skinned_material_spec_forwards_weapon_specular_metallic_and_satin_arm
     assert_eq!(spec_arms.metallic, 0.0);
     assert_eq!(spec_arms.rim_strength, DEFAULT_SKINNED_RIM_STRENGTH);
 }
+
+#[test]
+fn wave32_firing_glow_impulse_rejects_non_finite_delay_and_scale_hazards() {
+    let mut glow = FiringGlowImpulse::for_manufacturer(Some("Maliwan"), 1.0);
+    glow.on_shot();
+    assert!(glow.emissive_scale() > 1.0);
+    // Corrupt public fields with Inf/NaN to simulate hostile caller mutation.
+    glow.decay_delay_remaining_s = f32::INFINITY;
+    glow.final_glow_scale = f32::NAN;
+    assert!(glow.emissive_scale().is_finite());
+    let updated = glow.tick(0.05);
+    assert!(updated.is_some());
+    assert!(glow.decay_delay_remaining_s.is_finite());
+    assert!(glow.emissive_scale().is_finite());
+    // Must continue decaying cleanly to baseline 1.0 rather than freezing on Inf delay.
+    for _ in 0..40 {
+        let _ = glow.tick(0.05);
+    }
+    assert!((glow.emissive_scale() - 1.0).abs() < 1e-5);
+}
+
+#[test]
+fn wave32_muzzle_flash_and_elemental_barrel_glow_anchors_are_finite_and_oriented() {
+    let assembled = synthetic_weapon_assembled();
+    let slot = WeaponVisualSlot::from_assembled("Maliwan Pistol", WeaponFamily::Pistol, assembled, Vec::new())
+        .expect("slot");
+    let view = ViewPose {
+        eye: [100.0, 200.0, 64.0],
+        rotation: Rotator::default(),
+        fly: false,
+    };
+    let mut visuals = LoadoutVisuals::new(vec![Some(slot)]);
+    *visuals.glow_impulse_mut() = FiringGlowImpulse::for_manufacturer(Some("Maliwan"), 1.0);
+    let world = visuals
+        .compute_weapon_world(&view, None, ([0.0; 3], [0.0; 3]))
+        .expect("weapon world");
+    let slot_anchor = visuals
+        .active_slot()
+        .expect("active slot")
+        .muzzle_flash_anchor(&world)
+        .expect("muzzle flash anchor");
+    assert!(slot_anchor.from_cooked_socket);
+    assert_eq!(slot_anchor.socket_name.as_deref(), Some("Muzzle"));
+    assert!(slot_anchor.world_pos_uu.iter().all(|c| c.is_finite()));
+    let fwd = slot_anchor.barrel_forward_world;
+    let fwd_len = ow_core::num::sqrt_f64(
+        f64::from(fwd[0]) * f64::from(fwd[0])
+            + f64::from(fwd[1]) * f64::from(fwd[1])
+            + f64::from(fwd[2]) * f64::from(fwd[2]),
+    );
+    assert!((fwd_len - 1.0).abs() < 1e-4, "barrel forward must be unit length, got {fwd_len}");
+    assert!(
+        slot_anchor.barrel_forward_world[0] > 0.9,
+        "aligned barrel must point along +X forward, got {:?}",
+        slot_anchor.barrel_forward_world
+    );
+
+    visuals.on_weapon_fired();
+    let glow_anchor = visuals.active_elemental_barrel_glow_anchor(&view);
+    assert!(glow_anchor.world_pos_uu.iter().all(|c| c.is_finite()));
+    assert!(glow_anchor.emissive_scale > 1.0);
+    assert!(glow_anchor.glow_intensity_0_to_1 > 0.0 && glow_anchor.glow_intensity_0_to_1 <= 1.0);
+
+    // Non-finite view eye must degrade safely to finite fallback.
+    let bad_view = ViewPose {
+        eye: [f32::NAN, f32::INFINITY, 0.0],
+        rotation: Rotator::default(),
+        fly: false,
+    };
+    let bad_anchor = visuals.active_muzzle_flash_anchor(&bad_view);
+    assert!(bad_anchor.world_pos_uu.iter().all(|c| c.is_finite()));
+    assert!(bad_anchor.barrel_forward_world.iter().all(|c| c.is_finite()));
+}
+
+#[test]
+fn wave32_melee_swing_and_phaselock_cast_offset_curves_are_smooth_and_bounded() {
+    assert_eq!(evaluate_melee_swing_pose(0.0), ([0.0; 3], [0.0; 3]));
+    assert_eq!(evaluate_melee_swing_pose(1.0), ([0.0; 3], [0.0; 3]));
+    assert_eq!(evaluate_melee_swing_pose(f32::NAN), ([0.0; 3], [0.0; 3]));
+    let mid_melee = evaluate_melee_swing_pose(0.5);
+    assert!(mid_melee.0.iter().all(|c| c.is_finite()) && mid_melee.1.iter().all(|c| c.is_finite()));
+    assert!(mid_melee.0[0] > 0.0, "melee mid-swing lunges forward");
+
+    let dur = crate::anim::arms::PHASELOCK_CAST_CLIP_DURATION_SECS;
+    assert_eq!(evaluate_phaselock_cast_offset(0.0, dur, false), ([0.0; 3], [0.0; 3]));
+    assert_eq!(evaluate_phaselock_cast_offset(dur, dur, false), ([0.0; 3], [0.0; 3]));
+    assert_eq!(evaluate_phaselock_cast_offset(f64::NAN, dur, false), ([0.0; 3], [0.0; 3]));
+    let cast_mid = evaluate_phaselock_cast_offset(0.25, dur, false);
+    let miss_mid = evaluate_phaselock_cast_offset(0.05, crate::anim::arms::PHASELOCK_MISS_CLIP_DURATION_SECS, true);
+    assert!(cast_mid.0.iter().all(|c| c.is_finite()) && cast_mid.1.iter().all(|c| c.is_finite()));
+    assert!(miss_mid.0.iter().all(|c| c.is_finite()) && miss_mid.1.iter().all(|c| c.is_finite()));
+    assert!(cast_mid.0[1] > 0.0, "cast shifts held weapon slightly right while left hand casts");
+}

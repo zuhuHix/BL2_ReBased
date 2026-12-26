@@ -507,3 +507,31 @@ fn glacial_p_door_attachments_real_install() {
     }
     assert!(!state.is_empty());
 }
+
+#[test]
+fn toggle_by_tag_ignores_locks_and_affine_sanitizes_non_finite_eased() {
+    let locked_door = Door::synthetic_sliding(
+        ExportKey {
+            level: 0,
+            export: 77,
+        },
+        "Test.TheWorld:PersistentLevel.InterpActor_LockedLever",
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 292.0],
+        1.0,
+        DoorLockState::LockedByStory {
+            reason: "Lever override".to_string(),
+        },
+        Some("repeatable_lift".to_string()),
+        Some(77),
+    );
+    let mut state = DoorsState::from_doors(vec![locked_door]);
+    assert_eq!(state.toggle_by_tag("repeatable_lift"), vec![DoorAudioCue::Open]);
+    assert!(matches!(state.doors()[0].phase, DoorPhase::Opening(_)));
+    assert!(state.doors()[0].is_locked());
+    assert_eq!(state.toggle_by_tag("repeatable_lift"), vec![DoorAudioCue::Close]);
+    assert!(matches!(state.doors()[0].phase, DoorPhase::Closing(_)));
+    assert!(state.doors()[0].affine_at(f32::NAN).is_finite());
+    assert!(state.doors()[0].affine_at(f32::INFINITY).is_finite());
+    assert!(state.doors()[0].affine_at_with_bounce(f32::NAN, 0.5).is_finite());
+}

@@ -464,9 +464,14 @@ impl Door {
         self
     }
 
-    /// Evaluates the door's world affine transform at normalized eased progress `eased` in `0.0..=1.0`.
+    /// Evaluates the door's world affine transform at normalized eased progress `eased` in `0.0..=1.0`
+    /// (non-finite `eased` sanitizes to `0.0`).
     pub fn affine_at(&self, eased: f32) -> Affine {
-        let t = f64::from(eased.clamp(0.0, 1.0));
+        let t = if eased.is_finite() {
+            f64::from(eased.clamp(0.0, 1.0))
+        } else {
+            0.0
+        };
         let local_motion = match self.motion {
             DoorMotion::Hinged {
                 pivot_local,
@@ -518,7 +523,11 @@ impl Door {
         if b.abs() <= 1e-6 {
             return self.affine_at(eased);
         }
-        let t = f64::from(eased.clamp(0.0, 1.0));
+        let t = if eased.is_finite() {
+            f64::from(eased.clamp(0.0, 1.0))
+        } else {
+            0.0
+        };
         let local_motion = match self.motion {
             DoorMotion::Hinged {
                 pivot_local,
@@ -2215,7 +2224,44 @@ impl DoorsState {
                     .is_some_and(|t| t.eq_ignore_ascii_case(needle))
             })
             .is_some_and(|d| !d.phase.is_open_or_opening());
-        self.set_open_by_tag(needle, target_open)
+        let mut cues = Vec::new();
+        for idx in 0..self.doors.len() {
+            let is_elevator = self.policy_at(idx).class == DoorInteractivityClass::Elevator;
+            let door = &mut self.doors[idx];
+            if !door
+                .story_tag
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case(needle))
+            {
+                continue;
+            }
+            let key = door.key;
+            if target_open {
+                if matches!(door.phase, DoorPhase::Closed | DoorPhase::Closing(_)) {
+                    door.phase = DoorPhase::Opening(door.progress);
+                    cues.push(DoorAudioCue::Open);
+                    let edge = if is_elevator {
+                        DoorEdgeAudioEvent::ElevatorStart
+                    } else {
+                        DoorEdgeAudioEvent::DoorOpen
+                    };
+                    self.push_edge_audio(key, edge);
+                }
+            } else if matches!(door.phase, DoorPhase::Open | DoorPhase::Opening(_)) {
+                door.phase = DoorPhase::Closing(door.progress);
+                cues.push(DoorAudioCue::Close);
+                let edge = if is_elevator {
+                    DoorEdgeAudioEvent::ElevatorStart
+                } else {
+                    DoorEdgeAudioEvent::DoorClose
+                };
+                self.push_edge_audio(key, edge);
+            }
+        }
+        if !cues.is_empty() {
+            self.refresh_aimed_prompt();
+        }
+        cues
     }
 
     /// Binds `story_tag` and `lock_state` onto the nearest untagged discovered door whose rest

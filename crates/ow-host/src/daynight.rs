@@ -3449,7 +3449,12 @@ pub fn evaluate_glacial_aurora_ribbon(
         return [0.0, 0.0, 0.0];
     }
     let az = f64::from(azimuth_rad);
-    let phase = f64::from(state.aurora_ribbon_phase) * std::f64::consts::TAU;
+    let safe_phase = if state.aurora_ribbon_phase.is_finite() {
+        f64::from(state.aurora_ribbon_phase)
+    } else {
+        0.0
+    };
+    let phase = safe_phase * std::f64::consts::TAU;
 
     // Primary arching emerald-green/cyan curtain meandering across the upper arctic sky dome.
     let arch_el_1 = 0.44 + 0.14 * sin_f64(az * 1.85 + phase) + 0.06 * cos_f64(az * 3.6 - phase * 1.4);
@@ -3473,10 +3478,11 @@ pub fn evaluate_glacial_aurora_ribbon(
 
     let p = state.aurora_primary_rgb;
     let s = state.aurora_secondary_rgb;
+    let clean = |c: f32| if c.is_finite() && c > 0.0 { f64::from(c) } else { 0.0 };
     [
-        (f64::from(p[0].max(0.0)) * w1 + f64::from(s[0].max(0.0)) * w2) as f32,
-        (f64::from(p[1].max(0.0)) * w1 + f64::from(s[1].max(0.0)) * w2) as f32,
-        (f64::from(p[2].max(0.0)) * w1 + f64::from(s[2].max(0.0)) * w2) as f32,
+        (clean(p[0]) * w1 + clean(s[0]) * w2) as f32,
+        (clean(p[1]) * w1 + clean(s[1]) * w2) as f32,
+        (clean(p[2]) * w1 + clean(s[2]) * w2) as f32,
     ]
 }
 
@@ -3493,7 +3499,12 @@ pub fn evaluate_sky_star_density(elevation_rad: f32, state: &CelestialSkyState) 
     }
     let horizon_clear = smootherstep_f64(0.05, 0.36, el);
     // Keep stars subtly visible through thin arctic clouds while attenuating under heavy overcast.
-    let cloud_atten = 1.0 - 0.55 * f64::from(state.cloud_coverage.clamp(0.0, 1.0));
+    let cloud_cov = if state.cloud_coverage.is_finite() {
+        state.cloud_coverage.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let cloud_atten = 1.0 - 0.55 * f64::from(cloud_cov);
     (f64::from(state.star_visibility.clamp(0.0, 1.0)) * horizon_clear * cloud_atten).clamp(0.0, 1.0)
         as f32
 }
