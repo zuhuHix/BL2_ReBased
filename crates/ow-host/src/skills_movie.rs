@@ -710,10 +710,13 @@ pub struct SkillRankBadgeDisplay {
 /// effective rank to `MAX_BOOSTED_SKILL_RANK` = 11; `UNVERIFIED`).
 pub fn evaluate_rank_badge(rank: u8, bonus: u8, max_rank: u8) -> SkillRankBadgeDisplay {
     let max_display = max_rank.max(1);
-    let active_bonus = if rank >= 1 { bonus } else { 0 };
-    let effective_rank = rank
-        .saturating_add(active_bonus)
-        .min(crate::skill_effects::MAX_BOOSTED_SKILL_RANK);
+    let rank_cap = if max_display == 1 {
+        1
+    } else {
+        crate::skill_effects::MAX_BOOSTED_SKILL_RANK
+    };
+    let active_bonus = if rank >= 1 && max_display > 1 { bonus } else { 0 };
+    let effective_rank = rank.saturating_add(active_bonus).min(rank_cap);
     let is_boosted = rank >= 1 && effective_rank > rank;
     let hex_color = if is_boosted {
         SKILL_GRADE_BONUS_HEX
@@ -754,6 +757,9 @@ pub fn format_com_boosted_rank_plain(base_rank: u8, com_bonus: u8, max_rank: u8)
         }
         return format!("0/{max_display}");
     }
+    if max_display == 1 {
+        return "1/1".to_string();
+    }
     if com_bonus == 0 {
         return format!("{base_rank}/{max_display}");
     }
@@ -773,7 +779,7 @@ pub fn format_com_boosted_rank_plain(base_rank: u8, com_bonus: u8, max_rank: u8)
 pub fn format_com_boosted_rank_tooltip(base_rank: u8, com_bonus: u8, max_rank: u8) -> String {
     let max_display = max_rank.max(1);
     let plain = format_com_boosted_rank_plain(base_rank, com_bonus, max_display);
-    if base_rank >= 1 && com_bonus > 0 {
+    if base_rank >= 1 && max_display > 1 && com_bonus > 0 {
         let total = base_rank
             .saturating_add(com_bonus)
             .min(crate::skill_effects::MAX_BOOSTED_SKILL_RANK);
@@ -1775,8 +1781,13 @@ pub fn branch_progress_frame(skills: &MayaSkillTreeState, branch_idx: usize) -> 
                 return here;
             }
             let toward = PROGRESS_FRAMES[(k + 1).min(PROGRESS_FRAMES.len() - 1)];
-            let frac = f64::from(spent.saturating_sub(required))
+            let raw_frac = f64::from(spent.saturating_sub(required))
                 / f64::from(next.saturating_sub(required));
+            let frac = if raw_frac.is_finite() {
+                raw_frac.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             return (f64::from(here) + f64::from(toward.saturating_sub(here)) * frac).round() as u32;
         }
         required = next;
@@ -1812,7 +1823,12 @@ pub fn skill_info_html(
         } else {
             SKILL_COLOR_CURRENT
         };
-        let current = lines_for_grade(stats, usize::from(grade) + usize::from(bonus));
+        let eff_grade = if skill.max_rank <= 1 {
+            usize::from(grade.min(1))
+        } else {
+            usize::from(crate::skill_effects::effective_skill_rank_with_com(grade, bonus))
+        };
+        let current = lines_for_grade(stats, eff_grade);
         if !current.is_empty() {
             let formatted: Vec<String> = current
                 .iter()
@@ -1830,7 +1846,15 @@ pub fn skill_info_html(
     }
 
     if grade < skill.max_rank {
-        let next_grade = usize::from(grade) + 1 + if locked { 0 } else { usize::from(bonus) };
+        let next_cap = if skill.max_rank <= 1 {
+            1usize
+        } else {
+            usize::from(crate::skill_effects::MAX_BOOSTED_SKILL_RANK)
+        };
+        let next_grade = (usize::from(grade)
+            + 1
+            + if locked { 0 } else { usize::from(bonus) })
+        .min(next_cap);
         let next = lines_for_grade(stats, next_grade);
         if !next.is_empty() {
             let colour = if locked {
