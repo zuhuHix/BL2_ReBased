@@ -63,6 +63,18 @@ pub const BSP_CLUSTER_MIN_POLYGONS: usize = 8;
 /// Lower bound for unlightmapped geometric corner/overhang vertex AO so indoor rooms retain
 /// readable cel-shaded contrast without crushing to black (**UNVERIFIED** host approximation).
 pub const MIN_VERTEX_AO: f32 = 0.45;
+/// Default dielectric specular intensity scale on BSP surfaces when `MaterialUniform.flags.w == 0`
+/// (preserves bit-identical legacy shading across `Glacial_P` `ref_01..03`; **UNVERIFIED**).
+pub const DEFAULT_BSP_SPECULAR_SCALE: f32 = 0.12;
+/// Upper clamp on explicit per-batch BSP specular scale so bright sunlit plazas never blow out
+/// (**UNVERIFIED** host approximation).
+pub const MAX_BSP_SPECULAR_SCALE: f32 = 0.50;
+/// Default Blinn/Phong specular exponent on BSP surfaces (**UNVERIFIED** host approximation).
+pub const DEFAULT_BSP_SPECULAR_POWER: f32 = 24.0;
+/// Lower clamp on explicit per-batch BSP specular exponent (**UNVERIFIED** host approximation).
+pub const MIN_BSP_SPECULAR_POWER: f32 = 4.0;
+/// Upper clamp on explicit per-batch BSP specular exponent (**UNVERIFIED** host approximation).
+pub const MAX_BSP_SPECULAR_POWER: f32 = 128.0;
 /// Upper red-channel threshold (`0.0..=1.0`) below which a direct shadow-factor BSP shadowmap
 /// (`shadow_factor = true`) is classified as fully sun-occluded (**UNVERIFIED** host heuristic).
 pub const BSP_SHADOW_FACTOR_OCCLUDED_EPS: f32 = 0.02;
@@ -133,7 +145,8 @@ struct MaterialUniform {
     tint_and_strength: vec4<f32>,
     // x = sun_occluded (1.0 occludes direct sunlight on indoor BSP batches, 0.0 normal),
     // y = ao_strength (0.0 disables vertex AO, 1.0 full bounded vertex AO on unlightmapped BSP),
-    // z/w = reserved
+    // z = explicit specular scale override in [0.0, 0.5] when w > 0.0,
+    // w = explicit specular power override in [4.0, 128.0] (0.0 keeps default 0.12 / 24.0)
     flags: vec4<f32>,
 };
 
@@ -218,7 +231,7 @@ fn perturb_normal(
     if (max_sq <= 1e-8) {
         return unit_n;
     }
-    let inv_max = inverseSqrt(max_sq);
+    let inv_max = inverseSqrt(max(max_sq, 1e-8));
     let t = tangent * inv_max;
     let b = bitangent * inv_max;
 
@@ -324,20 +337,24 @@ fn eval_fog_inscatter_color(
     exposure: f32,
     inscatter_strength: f32,
 ) -> vec3<f32> {
-    if (inscatter_strength <= 0.0) {
-        return fog_color;
+    let safe_fog = max(fog_color, vec3<f32>(0.0));
+    let strength = clamp(inscatter_strength, 0.0, 1.0);
+    if (strength <= 0.0) {
+        return safe_fog;
     }
     let sun_len = length(sun_dir_raw);
     if (sun_len <= 1e-6) {
-        return fog_color;
+        return safe_fog;
     }
     let sun_dir = sun_dir_raw / sun_len;
-    let cos_angle = max(dot(ray_dir, sun_dir), 0.0);
+    let cos_angle = clamp(dot(ray_dir, sun_dir), 0.0, 1.0);
     let cos2 = cos_angle * cos_angle;
-    let scatter = (cos2 * cos2 * cos2) * clamp(inscatter_strength, 0.0, 1.0);
-    let sun_lit = clamp(sun_rgb * exposure * vec3<f32>(1.15, 0.98, 0.78), vec3<f32>(0.0), vec3<f32>(1.2));
-    let inscatter_target = max(fog_color, sun_lit);
-    return mix(fog_color, inscatter_target, scatter);
+    let scatter = (cos2 * cos2 * cos2) * strength;
+    let safe_sun = max(sun_rgb, vec3<f32>(0.0));
+    let safe_exp = max(exposure, 0.0);
+    let sun_lit = clamp(safe_sun * safe_exp * vec3<f32>(1.15, 0.98, 0.78), vec3<f32>(0.0), vec3<f32>(1.2));
+    let inscatter_target = clamp(max(safe_fog, sun_lit), vec3<f32>(0.0), vec3<f32>(4.0));
+    return mix(safe_fog, inscatter_target, scatter);
 }
 
 // 3x3 PCF directional sun shadow map lookup matching render/shaders.rs & terrain_draw.rs
@@ -397,7 +414,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     if (normal_strength > 0.0) {
         let map_xy = (normal_sample.xy * 2.0 - 1.0) * normal_strength;
         let map_z = max(normal_sample.z * 2.0 - 1.0, 0.001);
-        let n_ts = normalize(vec3<f32>(map_xy, map_z));
+        let raw_ts = vec3<f32>(map_xy, map_z);
+        let ts_len = length(raw_ts);
+        let n_ts = select(vec3<f32>(0.0, 0.0, 1.0), raw_ts / max(ts_len, 1e-6), ts_len > 1e-6 && ts_len < 1e12);
         n_tangent_z = clamp(n_ts.z, 0.0, 1.0);
         shaded_n = perturb_normal(unit_n, in.world_pos, in.uv, normal_sample, normal_strength);
     }
@@ -414,7 +433,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let one_minus_nv2 = one_minus_nv * one_minus_nv;
     let fresnel_schlick = 0.04 + 0.96 * (one_minus_nv2 * one_minus_nv2 * one_minus_nv);
     let reflect_dir = reflect(-view_dir, shaded_n);
-    let spec_power = 24.0;
+    let has_spec_override = material.flags.w > 0.0;
+    let spec_power = select(24.0, clamp(material.flags.w, 4.0, 128.0), has_spec_override);
+    let spec_scale = select(0.12, clamp(material.flags.z, 0.0, 0.5), has_spec_override);
     let spec_norm = (spec_power + 8.0) / 25.1327412;
 
     let has_lm = bsp_lightmap.scale0_mode.w > 0.5;
@@ -535,8 +556,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 if (norm_d_sq < 1.0) {
                     let n_dot_to_light = dot(shaded_n, to_light);
                     if (n_dot_to_light > 0.0) {
-                        let dist = sqrt(dist_sq);
-                        let inv_dist = 1.0 / dist;
+                        let inv_dist = inverseSqrt(max(dist_sq, 1e-8));
                         let l_dir = to_light * inv_dist;
                         let ndotl = n_dot_to_light * inv_dist;
                         var spot_atten = 1.0;
@@ -565,7 +585,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                                 atten = pow(max(base_atten, 1e-6), falloff) * spot_atten;
                             }
                             if (atten > 0.0) {
-                                let contrib = dl.color_kind.rgb * (ndotl * atten);
+                                let safe_dl_rgb = max(dl.color_kind.rgb, vec3<f32>(0.0));
+                                let contrib = safe_dl_rgb * (ndotl * atten);
                                 if (is_static_baked) {
                                     static_sum = static_sum + contrib;
                                 } else {
@@ -575,7 +596,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                                     let rdotl = max(dot(reflect_dir, l_dir), 0.0);
                                     if (rdotl > 0.0) {
                                         let spec_lobe = pow(max(rdotl, 1e-6), spec_power);
-                                        let spec_contrib = dl.color_kind.rgb * (spec_lobe * spec_norm * fresnel_schlick * atten);
+                                        let spec_contrib = safe_dl_rgb * (spec_lobe * spec_norm * fresnel_schlick * atten);
                                         if (is_static_baked) {
                                             static_spec = static_spec + spec_contrib;
                                         } else {
@@ -598,7 +619,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let static_soft = static_exposed / (vec3<f32>(1.0) + static_exposed * 0.75);
     let light = max(indirect + sun_term * sun_visible, vec3<f32>(0.0)) * exposure + dyn_soft + static_soft;
 
-    let raw_spec = vec3<f32>(0.12) * max(sun_spec + dynamic_spec + static_spec * 0.25, vec3<f32>(0.0)) * exposure;
+    let raw_spec = vec3<f32>(spec_scale) * max(sun_spec + dynamic_spec + static_spec * 0.25, vec3<f32>(0.0)) * exposure;
     let spec_out = raw_spec / (vec3<f32>(1.0) + raw_spec * 0.35);
 
     // Finite-guarded linear HDR BasePass output (clamped to [0.0, 4.0]; legacy 0.36 diffuse luma
@@ -654,14 +675,19 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 ray_dir = to_frag / dist;
             }
             let w_sum = max(f1 + f2, 1e-5);
-            let base_fog_color = (lighting.fog_color_density.rgb * f1 + lighting.fog2_color_max.rgb * f2) / w_sum;
+            let base_fog_color = max(
+                (lighting.fog_color_density.rgb * f1 + lighting.fog2_color_max.rgb * f2) / w_sum,
+                vec3<f32>(0.0),
+            );
+            // Gate outdoor directional sun fog inscatter off indoor sun_occluded BSP rooms (UNVERIFIED).
+            let eff_inscatter = select(lighting.fog_height_params.z, 0.0, surface_sun_occluded);
             var fog_rgb = eval_fog_inscatter_color(
                 base_fog_color,
                 ray_dir,
                 lighting.sun_dir.xyz,
                 lighting.sun_color.rgb,
                 exposure,
-                lighting.fog_height_params.z,
+                eff_inscatter,
             );
             // Near-range twilight HeightFog blue-excess guard matching render.rs:1109-1124
             // (bit-invariant when twilight == 0.0; attenuates near fog on indoor sun_occluded BSP; UNVERIFIED).
@@ -1223,6 +1249,9 @@ pub struct BspMaterialInput {
     /// Strength of bounded geometric corner/overhang vertex AO on unlightmapped batches in
     /// `0.0..=1.0` (default `1.0`; ignored when a baked lightmap is bound; **UNVERIFIED**).
     pub ambient_occlusion_strength: f32,
+    /// Optional explicit `(specular_scale, specular_power)` override clamped to
+    /// `([0.0, 0.5], [4.0, 128.0])` (`None` keeps bit-identical legacy `0.12 / 24.0`; **UNVERIFIED**).
+    pub specular_override: Option<(f32, f32)>,
 }
 
 impl Default for BspMaterialInput {
@@ -1246,6 +1275,7 @@ impl BspMaterialInput {
             shadowmap: None,
             lightmap_uvs: None,
             ambient_occlusion_strength: 1.0,
+            specular_override: None,
         }
     }
 
@@ -1268,6 +1298,7 @@ impl BspMaterialInput {
             shadowmap: None,
             lightmap_uvs: None,
             ambient_occlusion_strength: 1.0,
+            specular_override: None,
         }
     }
 
@@ -1291,6 +1322,7 @@ impl BspMaterialInput {
             shadowmap: None,
             lightmap_uvs: None,
             ambient_occlusion_strength: 1.0,
+            specular_override: None,
         }
     }
 
@@ -1321,6 +1353,20 @@ impl BspMaterialInput {
     /// Sets unlightmapped geometric vertex AO blend strength in `0.0..=1.0` (`0.0` disables vertex AO).
     pub fn with_ambient_occlusion_strength(mut self, strength: f32) -> Self {
         self.ambient_occlusion_strength = strength;
+        self
+    }
+
+    /// Sets explicit clamped `(specular_scale, specular_power)` override (**UNVERIFIED**).
+    pub fn with_specular(mut self, specular_scale: f32, specular_power: f32) -> Self {
+        self.specular_override = Some(sanitize_bsp_specular_params(specular_scale, specular_power));
+        self
+    }
+
+    /// Derives and sets a clamped `(specular_scale, specular_power)` override from a surface
+    /// roughness scalar in `[0.08, 1.0]` (matte asphalt/stone `>= 0.85` suppresses plaza specular
+    /// blowout; **UNVERIFIED**).
+    pub fn with_roughness(mut self, roughness: f32) -> Self {
+        self.specular_override = Some(bsp_specular_from_roughness(roughness));
         self
     }
 
@@ -1602,7 +1648,11 @@ pub fn resolve_bsp_material_input_gpu(
     } else {
         [1.0, 1.0, 1.0]
     };
-    BspMaterialInput::from_gpu_textures(diffuse, normal_map, tint)
+    let mut out = BspMaterialInput::from_gpu_textures(diffuse, normal_map, tint);
+    if let Some((spec_scale, spec_power)) = paths.specular_override {
+        out = out.with_specular(spec_scale, spec_power);
+    }
+    out
 }
 
 /// CPU-validated vertex and index byte buffers for one [`BspSurfaceBatch`] (or spatial cluster).
@@ -1959,13 +2009,67 @@ pub fn pack_material_uniform_with_flags(
     pack_material_uniform_full(tint, normal_strength, sun_occluded, 1.0)
 }
 
+/// Sanitizes explicit per-batch BSP specular parameters into finite GPU-safe bounds
+/// `(specular_scale in [0.0, MAX_BSP_SPECULAR_SCALE], specular_power in [MIN_BSP_SPECULAR_POWER, MAX_BSP_SPECULAR_POWER])`
+/// (**UNVERIFIED** host approximation).
+pub fn sanitize_bsp_specular_params(specular_scale: f32, specular_power: f32) -> (f32, f32) {
+    let scale = if specular_scale.is_finite() {
+        specular_scale.clamp(0.0, MAX_BSP_SPECULAR_SCALE)
+    } else {
+        DEFAULT_BSP_SPECULAR_SCALE
+    };
+    let power = if specular_power.is_finite() {
+        specular_power.clamp(MIN_BSP_SPECULAR_POWER, MAX_BSP_SPECULAR_POWER)
+    } else {
+        DEFAULT_BSP_SPECULAR_POWER
+    };
+    (scale, power)
+}
+
+/// Converts a surface roughness hint in `[0.08, 1.0]` into clamped BSP `(specular_scale, specular_power)`
+/// (**UNVERIFIED** host approximation: rough matte stone/asphalt `>= 0.85` attenuates specular to
+/// prevent bright plaza blowout while smoother surfaces clamp within `[4.0, 128.0]`).
+pub fn bsp_specular_from_roughness(roughness: f32) -> (f32, f32) {
+    let r = if roughness.is_finite() {
+        roughness.clamp(0.08, 1.0)
+    } else {
+        0.55
+    };
+    let gloss = 1.0 - r;
+    let scale = if r >= 0.85 {
+        // Steep matte rolloff for rough stone/asphalt/concrete (0.0 at roughness >= 0.95).
+        let t = ((0.95 - r) / 0.10).clamp(0.0, 1.0);
+        0.025 * t * t
+    } else {
+        (DEFAULT_BSP_SPECULAR_SCALE * (0.25 + 1.50 * gloss * gloss)).clamp(0.0, MAX_BSP_SPECULAR_SCALE)
+    };
+    let power = (MIN_BSP_SPECULAR_POWER + (MAX_BSP_SPECULAR_POWER - MIN_BSP_SPECULAR_POWER) * gloss * gloss)
+        .clamp(MIN_BSP_SPECULAR_POWER, MAX_BSP_SPECULAR_POWER);
+    (scale, power)
+}
+
 /// Validates and packs per-material linear tint, normal-map strength, `sun_occluded` flag, and
-/// geometric vertex AO strength (`0.0..=1.0`) into its 32-byte GPU layout.
+/// geometric vertex AO strength (`0.0..=1.0`) into its 32-byte GPU layout (leaving `flags.zw = 0.0`
+/// for legacy default specular `0.12 / 24.0`).
 pub fn pack_material_uniform_full(
     tint: [f32; 3],
     normal_strength: f32,
     sun_occluded: bool,
     ao_strength: f32,
+) -> Result<[u8; MATERIAL_UNIFORM_BYTES], BspDrawError> {
+    pack_material_uniform_with_specular(tint, normal_strength, sun_occluded, ao_strength, None)
+}
+
+/// Validates and packs per-material linear tint, normal-map strength, `sun_occluded` flag,
+/// geometric vertex AO strength (`0.0..=1.0`), and optional clamped `(specular_scale, specular_power)`
+/// override into its 32-byte GPU layout (`None` writes `flags.zw = 0.0` for bit-identical legacy
+/// `0.12 / 24.0` specular; **UNVERIFIED**).
+pub fn pack_material_uniform_with_specular(
+    tint: [f32; 3],
+    normal_strength: f32,
+    sun_occluded: bool,
+    ao_strength: f32,
+    specular_override: Option<(f32, f32)>,
 ) -> Result<[u8; MATERIAL_UNIFORM_BYTES], BspDrawError> {
     if !is_finite_3(tint) || tint.iter().any(|&c| c < 0.0) {
         return Err(BspDrawError::InvalidMaterial(
@@ -1982,6 +2086,17 @@ pub fn pack_material_uniform_full(
             "ambient_occlusion_strength must be finite and in 0.0..=1.0",
         ));
     }
+    let (spec_scale, spec_power) = match specular_override {
+        Some((scale, power)) => {
+            if !scale.is_finite() || scale < 0.0 || !power.is_finite() || power <= 0.0 {
+                return Err(BspDrawError::InvalidMaterial(
+                    "specular_override must be finite with scale >= 0 and power > 0",
+                ));
+            }
+            sanitize_bsp_specular_params(scale, power)
+        }
+        None => (0.0f32, 0.0f32),
+    };
     let mut out = [0u8; MATERIAL_UNIFORM_BYTES];
     out[0..4].copy_from_slice(&tint[0].to_le_bytes());
     out[4..8].copy_from_slice(&tint[1].to_le_bytes());
@@ -1990,6 +2105,8 @@ pub fn pack_material_uniform_full(
     let occ = if sun_occluded { 1.0f32 } else { 0.0f32 };
     out[16..20].copy_from_slice(&occ.to_le_bytes());
     out[20..24].copy_from_slice(&ao_strength.to_le_bytes());
+    out[24..28].copy_from_slice(&spec_scale.to_le_bytes());
+    out[28..32].copy_from_slice(&spec_power.to_le_bytes());
     Ok(out)
 }
 
@@ -2766,6 +2883,7 @@ struct GpuBspMaterialSlot {
     effective_normal_strength: f32,
     sun_occluded: bool,
     ao_strength: f32,
+    specular_override: Option<(f32, f32)>,
 }
 
 struct GpuBspBatch {
@@ -2903,11 +3021,12 @@ impl BspRenderer {
         for ((orig_i, batch), ao) in non_empty.into_iter().zip(vertex_aos.iter()) {
             let mut mat = resolve_material(batch.material_path.as_deref());
             // Validate material and optional lightmap/shadowmap parameters upfront.
-            let _ = pack_material_uniform_full(
+            let _ = pack_material_uniform_with_specular(
                 mat.tint,
                 mat.normal_strength,
                 mat.sun_occluded,
                 mat.ambient_occlusion_strength,
+                mat.specular_override,
             )?;
             if let Some(lm) = &mat.lightmap {
                 lm.validate()?;
@@ -3326,11 +3445,12 @@ impl BspRenderer {
                 None => (Arc::clone(&fallback_normal), 0.0),
             };
 
-            let mat_bytes = pack_material_uniform_full(
+            let mat_bytes = pack_material_uniform_with_specular(
                 mat.tint,
                 effective_normal_strength,
                 mat.sun_occluded,
                 mat.ambient_occlusion_strength,
+                mat.specular_override,
             )?;
             let mat_buffer = Arc::new(device.create_buffer_init(
                 &wgpu::util::BufferInitDescriptor {
@@ -3476,6 +3596,7 @@ impl BspRenderer {
                 effective_normal_strength,
                 sun_occluded: mat.sun_occluded,
                 ao_strength: mat.ambient_occlusion_strength,
+                specular_override: mat.specular_override,
             });
 
             stats.batches_uploaded += 1;
@@ -3710,11 +3831,12 @@ impl BspRenderer {
             return true;
         }
         slot.sun_occluded = sun_occluded;
-        if let Ok(bytes) = pack_material_uniform_full(
+        if let Ok(bytes) = pack_material_uniform_with_specular(
             slot.tint,
             slot.effective_normal_strength,
             slot.sun_occluded,
             slot.ao_strength,
+            slot.specular_override,
         ) {
             self.queue.write_buffer(&slot.material_buffer, 0, &bytes);
         }
