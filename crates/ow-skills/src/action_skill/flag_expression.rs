@@ -298,7 +298,7 @@ fn struct_field_mut<'a>(vm: &Vm, v: &'a mut Value, name: &str) -> Result<&'a mut
     let id = vm.space.names.find(name).ok_or_else(|| script(format!("no field {name}")))?;
     let layout = vm.space.classes.struct_layout(ty).ok_or_else(|| script(format!("{name}: an unknown struct")))?;
     let (entry, _) = layout.field(id).ok_or_else(|| script(format!("the struct declares no {name}")))?;
-    let s = v.struct_mut().expect("checked above");
+    let s = v.struct_mut().ok_or_else(|| script(format!("{name}: not in a struct value")))?;
     s.fields.get_mut(entry as usize).ok_or_else(|| script(format!("{name}: past the struct's fields")))
 }
 
@@ -378,13 +378,21 @@ impl StoreKind {
 /// scalar `Float` in minimal synthetic fixtures) against `context` (`ContextSource`).
 fn eval_time_seconds(vm: &mut Vm, val: Option<&Value>, context: Option<ObjRef>) -> Result<f32, VmError> {
     match val {
-        Some(Value::Struct(_)) => {
-            let v = val.expect("checked Some");
+        Some(v @ Value::Struct(_)) => {
             let data = ow_attr::eval::init_data(&vm.space, v).map_err(VmError::from)?;
             let attrs = vm.attrs.clone();
-            attrs.evaluate_init(&data, context, None, &mut EvalCx::new(vm)).map_err(VmError::from)
+            let t = attrs.evaluate_init(&data, context, None, &mut EvalCx::new(vm)).map_err(VmError::from)?;
+            if !t.is_finite() {
+                return Err(script(format!("TimeSeconds evaluated to non-finite float ({t})")));
+            }
+            Ok(t)
         }
-        Some(Value::Float(f)) => Ok(*f),
+        Some(Value::Float(f)) => {
+            if !f.is_finite() {
+                return Err(script(format!("TimeSeconds is not finite ({f})")));
+            }
+            Ok(*f)
+        }
         None => Err(script("FlagEvalConditional declares no TimeSeconds".to_string())),
         Some(other) => Err(script(format!(
             "TimeSeconds holds {}, not an AttributeInitializationData struct or float",
@@ -550,7 +558,9 @@ fn evaluate_body(vm: &mut Vm, me: Option<ObjRef>, context: Option<ObjRef>) -> Re
                     && !is_slotless_resource(vm, definition)
                     && takes_store_path(vm, definition, engine.flatten())?;
                 if on_store_path {
-                    let re = engine.flatten().expect("takes_store_path requires engine");
+                    let Some(re) = engine.flatten() else {
+                        return Err(script("rule engine missing on store path".to_string()));
+                    };
                     if !store_has_definition_ro(vm, re, definition)? {
                         false
                     } else {
@@ -570,7 +580,9 @@ fn evaluate_body(vm: &mut Vm, me: Option<ObjRef>, context: Option<ObjRef>) -> Re
                     }
                     load(vm, definition)?;
                     if takes_store_path(vm, definition, engine.flatten())? {
-                        let re = engine.flatten().expect("takes_store_path requires engine");
+                        let Some(re) = engine.flatten() else {
+                            return Err(script("rule engine missing on store path".to_string()));
+                        };
                         store_path_answer(vm, re, definition, test)?
                     } else {
                         definition_answer(vm, definition, context, test, 0)?
@@ -663,7 +675,9 @@ fn provider_first(
                     && !vm.defs.is_failed(&vm.space, definition)
                     && !is_slotless_resource(vm, definition);
                 if resident && takes_store_path(vm, definition, engine.flatten())? {
-                    let re = engine.flatten().expect("takes_store_path requires engine");
+                    let Some(re) = engine.flatten() else {
+                        return Err(script("rule engine missing on store path".to_string()));
+                    };
                     if !store_has_definition_ro(vm, re, definition)? {
                         // RuleEngine store miss: returns false with zero writes, no IFlagProvider needed.
                         false
@@ -1346,12 +1360,26 @@ fn set_flag(vm: &mut Vm, store: ObjRef, index: usize, value: bool, refresh: bool
 fn eval_flag_test_on_value(vm: &Vm, flag_val: &mut Value, test: FlagTest) -> Result<(bool, bool), VmError> {
     let mut value = byte_of(struct_field(vm, flag_val, "Value")?, "Flag.Value")? != 0;
     let duration = float_of(struct_field(vm, flag_val, "Duration")?, "Flag.Duration")?;
+    if !duration.is_finite() {
+        return Err(script(format!("Flag.Duration is not finite ({duration})")));
+    }
     let need_time = test.is_timed() || (value && duration > 0.0001);
-    let time = if need_time { Some(now(vm)?) } else { None };
+    let time = if need_time {
+        let t = now(vm)?;
+        if !t.is_finite() {
+            return Err(script(format!("WorldInfo.TimeSeconds is not finite ({t})")));
+        }
+        Some(t)
+    } else {
+        None
+    };
     let mut expired = false;
     if value && duration > 0.0001 {
-        let t = time.expect("need_time set");
+        let t = time.ok_or_else(|| script("missing world time for timed flag expiry".to_string()))?;
         let raised = float_of(struct_field(vm, flag_val, "RaisedTime")?, "Flag.RaisedTime")?;
+        if !raised.is_finite() {
+            return Err(script(format!("Flag.RaisedTime is not finite ({raised})")));
+        }
         if t < raised || t - raised > duration {
             apply_set_flag_value(vm, flag_val, false, false, t)?;
             value = false;
@@ -1362,9 +1390,15 @@ fn eval_flag_test_on_value(vm: &Vm, flag_val: &mut Value, test: FlagTest) -> Res
         FlagTest::IsTrue => value,
         FlagTest::IsFalse => !value,
         FlagTest::HeldTrue(threshold) => {
-            let t = time.expect("need_time set");
+            if !threshold.is_finite() {
+                return Err(script(format!("Flag hold threshold is not finite ({threshold})")));
+            }
+            let t = time.ok_or_else(|| script("missing world time for HeldTrue flag test".to_string()))?;
             let elapsed = if value {
                 let raised = float_of(struct_field(vm, flag_val, "RaisedTime")?, "Flag.RaisedTime")?;
+                if !raised.is_finite() {
+                    return Err(script(format!("Flag.RaisedTime is not finite ({raised})")));
+                }
                 if t > raised { t - raised } else { 0.0 }
             } else {
                 0.0
@@ -1372,11 +1406,17 @@ fn eval_flag_test_on_value(vm: &Vm, flag_val: &mut Value, test: FlagTest) -> Res
             threshold <= elapsed
         }
         FlagTest::HeldFalse(threshold) => {
-            let t = time.expect("need_time set");
+            if !threshold.is_finite() {
+                return Err(script(format!("Flag hold threshold is not finite ({threshold})")));
+            }
+            let t = time.ok_or_else(|| script("missing world time for HeldFalse flag test".to_string()))?;
             let elapsed = if value {
                 0.0
             } else {
                 let lowered = float_of(struct_field(vm, flag_val, "LoweredTime")?, "Flag.LoweredTime")?;
+                if !lowered.is_finite() {
+                    return Err(script(format!("Flag.LoweredTime is not finite ({lowered})")));
+                }
                 if t > lowered { t - lowered } else { 0.0 }
             };
             threshold <= elapsed
