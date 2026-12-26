@@ -283,7 +283,7 @@ fn pawn_declarations(vm: &Vm, class: ClassId) -> Result<[PropId; 3], VmError> {
     let (instance, kind) = declared(vm, class, "InstanceDataState")?;
     let data = struct_with(vm, &kind, "InstanceDataState", "Data", |k| matches!(k, PropKind::Array(_)))?;
     let PropKind::Array(entry) = data else {
-        unreachable!("checked as an array")
+        return Err(bad("InstanceDataState.Data is not an array".to_string()));
     };
     let component = struct_with(vm, &entry, "InstanceDataState.Data", "ComponentData", |k| {
         matches!(k, PropKind::Struct(_))
