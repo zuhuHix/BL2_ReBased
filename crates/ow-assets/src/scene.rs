@@ -218,9 +218,10 @@ pub const RECORD: &str = "docs/decisions/2026-11/2026-11-16-46-rust-host-scene-l
 /// Includes `WillowGame.WillowPopulationPoint` (e.g. `Prop_PrimalBeastDen.Mesh.PrimalBeastDenTop`
 /// Bullymong den holes in `Glacial_Dynamic.upk` and creature dens map-agnostically),
 /// `WillowGame.Perch` (e.g. `PrimalBeastSpike` perches), `Engine.KActor` (placed physics props
-/// such as `BrokenClaptrap_01`), and `WillowGame.WillowWaterSMActor` (water planes).
+/// such as `BrokenClaptrap_01`), `WillowGame.WillowWaterSMActor` (water planes),
+/// `Engine.InteractiveFoliageActor`, and `Engine.InstancedFoliageActor`.
 /// **UNVERIFIED** against live `Borderlands2.exe` draw-eligibility filters beyond `bHidden` / `HiddenGame`.
-pub const PLACED_OWNER_CLASSES: [&str; 8] = [
+pub const PLACED_OWNER_CLASSES: [&str; 10] = [
     "Engine.StaticMeshActor",
     "Engine.InterpActor",
     "GearboxFramework.WiringActor",
@@ -229,6 +230,8 @@ pub const PLACED_OWNER_CLASSES: [&str; 8] = [
     "WillowGame.Perch",
     "Engine.KActor",
     "WillowGame.WillowWaterSMActor",
+    INTERACTIVE_FOLIAGE_ACTOR,
+    INSTANCED_FOLIAGE_ACTOR,
 ];
 
 /// Owner classes whose component is the `PreviewMesh` of a mission item: an editor preview, not placed.
@@ -255,6 +258,303 @@ pub const DUPLICATE_FLAGS: [&str; 7] = [
 ];
 
 const STATIC_MESH_COMPONENT: &str = "Engine.StaticMeshComponent";
+/// UE3 `StaticMeshComponent` subclass for interactive foliage actors (schema confirmed in `Engine.upk`;
+/// 0 exports observed in the 5 First-Hour maps, **UNVERIFIED** against live `Borderlands2.exe`).
+pub const INTERACTIVE_FOLIAGE_COMPONENT: &str = "Engine.InteractiveFoliageComponent";
+/// UE3 `StaticMeshComponent` subclass for instanced static meshes (`PerInstanceSMData` schema confirmed
+/// in `Engine.upk`; 0 exports observed in the 5 First-Hour maps, **UNVERIFIED** against live `Borderlands2.exe`).
+pub const INSTANCED_STATIC_MESH_COMPONENT: &str = "Engine.InstancedStaticMeshComponent";
+pub const INTERACTIVE_FOLIAGE_ACTOR: &str = "Engine.InteractiveFoliageActor";
+pub const INSTANCED_FOLIAGE_ACTOR: &str = "Engine.InstancedFoliageActor";
+/// Hard per-component instance cap for `InstancedStaticMeshComponent.PerInstanceSMData` to prevent
+/// OOM on corrupt packages (**UNVERIFIED** host guard).
+pub const MAX_INSTANCED_FOLIAGE_PER_COMPONENT: usize = 4_096;
+/// Hard per-scene total instanced foliage placement cap (**UNVERIFIED** host guard).
+pub const MAX_INSTANCED_FOLIAGE_PER_SCENE: usize = 32_768;
+/// Raw packed byte stride of one `InstancedStaticMeshInstanceData` element matching `Engine.upk`'s
+/// declared fields (`Transform` `FMatrix` 64 B + `LightmapUVBias` `FVector2D` 8 B + `ShadowmapUVBias`
+/// `FVector2D` 8 B = 80 B; **UNVERIFIED** against live serialized BL2 instanced foliage exports).
+pub const INSTANCED_SM_DATA_STRIDE_BYTES: usize = 80;
+
+/// One decoded `InstancedStaticMeshComponent.PerInstanceSMData` entry (`Transform` 4x4 affine matrix
+/// plus lightmap/shadowmap UV bias pairs; **UNVERIFIED** against live `Borderlands2.exe`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InstancedFoliageInstance {
+    pub matrix: [f32; 16],
+    pub lightmap_uv_bias: [f32; 2],
+    pub shadowmap_uv_bias: [f32; 2],
+}
+
+fn read_le_f32(bytes: &[u8], offset: usize) -> Option<f32> {
+    let slice = bytes.get(offset..offset + 4)?;
+    let arr: [u8; 4] = slice.try_into().ok()?;
+    let v = f32::from_le_bytes(arr);
+    v.is_finite().then_some(v)
+}
+
+fn matrix_is_finite_and_affine(m: &[f32; 16]) -> bool {
+    m.iter().all(|v| v.is_finite())
+        && [3, 7, 11].iter().all(|&k| m[k].abs() <= AFFINE_TOLERANCE)
+        && (m[15] - 1.0).abs() <= AFFINE_TOLERANCE
+}
+
+fn extract_matrix_from_prop(value: &PropValue) -> Option<[f32; 16]> {
+    match value {
+        PropValue::Raw(bytes) if bytes.len() == 64 => {
+            let mut m = [0.0f32; 16];
+            for (i, slot) in m.iter_mut().enumerate() {
+                *slot = read_le_f32(bytes, i * 4)?;
+            }
+            matrix_is_finite_and_affine(&m).then_some(m)
+        }
+        PropValue::Struct { ty, fields, .. } if ty.eq_ignore_ascii_case("Matrix") => {
+            let plane_names = ["XPlane", "YPlane", "ZPlane", "WPlane"];
+            let mut m = [0.0f32; 16];
+            for (row_idx, plane_name) in plane_names.iter().enumerate() {
+                let plane = fields
+                    .iter()
+                    .find(|f| f.name.eq_ignore_ascii_case(plane_name))?;
+                let PropValue::Struct {
+                    fields: pfields, ..
+                } = &plane.value
+                else {
+                    return None;
+                };
+                m[row_idx * 4] = io_prop_float(pfields, "X")?;
+                m[row_idx * 4 + 1] = io_prop_float(pfields, "Y")?;
+                m[row_idx * 4 + 2] = io_prop_float(pfields, "Z")?;
+                m[row_idx * 4 + 3] = io_prop_float(pfields, "W")?;
+            }
+            matrix_is_finite_and_affine(&m).then_some(m)
+        }
+        _ => None,
+    }
+}
+
+fn extract_vec2_from_prop(value: &PropValue) -> Option<[f32; 2]> {
+    match value {
+        PropValue::Raw(bytes) if bytes.len() == 8 => {
+            Some([read_le_f32(bytes, 0)?, read_le_f32(bytes, 4)?])
+        }
+        PropValue::Struct { fields, .. } => {
+            Some([io_prop_float(fields, "X")?, io_prop_float(fields, "Y")?])
+        }
+        _ => None,
+    }
+}
+
+/// Decodes `InstancedStaticMeshComponent.PerInstanceSMData` from either a typed `PropValue::Array`
+/// of `InstancedStaticMeshInstanceData` structs or a raw `PropValue::Raw` (`u32` count + `count * 80`
+/// packed bytes), enforcing `max_instances` BEFORE allocating and validating every matrix is finite
+/// and affine (**UNVERIFIED** against live serialized BL2 instanced foliage exports).
+pub fn decode_per_instance_sm_data(
+    value: &PropValue,
+    max_instances: usize,
+) -> Result<Vec<InstancedFoliageInstance>, String> {
+    match value {
+        PropValue::Array(items) => {
+            if items.len() > max_instances {
+                return Err(format!(
+                    "PerInstanceSMData count {} exceeds cap {}",
+                    items.len(),
+                    max_instances
+                ));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                let PropValue::Struct { fields, .. } = item else {
+                    return Err(format!("PerInstanceSMData[{idx}] is not a struct"));
+                };
+                let transform_entry = fields
+                    .iter()
+                    .find(|f| f.name.eq_ignore_ascii_case("Transform"))
+                    .ok_or_else(|| format!("PerInstanceSMData[{idx}] missing Transform"))?;
+                let matrix = extract_matrix_from_prop(&transform_entry.value).ok_or_else(|| {
+                    format!("PerInstanceSMData[{idx}] has non-finite or non-affine Transform")
+                })?;
+                let lightmap_uv_bias = fields
+                    .iter()
+                    .find(|f| f.name.eq_ignore_ascii_case("LightmapUVBias"))
+                    .and_then(|f| extract_vec2_from_prop(&f.value))
+                    .unwrap_or([0.0, 0.0]);
+                let shadowmap_uv_bias = fields
+                    .iter()
+                    .find(|f| f.name.eq_ignore_ascii_case("ShadowmapUVBias"))
+                    .and_then(|f| extract_vec2_from_prop(&f.value))
+                    .unwrap_or([0.0, 0.0]);
+                out.push(InstancedFoliageInstance {
+                    matrix,
+                    lightmap_uv_bias,
+                    shadowmap_uv_bias,
+                });
+            }
+            Ok(out)
+        }
+        PropValue::Raw(bytes) => {
+            if bytes.len() < 4 {
+                return Err(format!(
+                    "PerInstanceSMData raw payload truncated ({} bytes)",
+                    bytes.len()
+                ));
+            }
+            let count_raw = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let count = usize::try_from(count_raw)
+                .map_err(|_| format!("PerInstanceSMData negative count {count_raw}"))?;
+            if count > max_instances {
+                return Err(format!(
+                    "PerInstanceSMData count {count} exceeds cap {max_instances}"
+                ));
+            }
+            let want_bytes = count
+                .checked_mul(INSTANCED_SM_DATA_STRIDE_BYTES)
+                .and_then(|n| n.checked_add(4))
+                .ok_or_else(|| "PerInstanceSMData byte length overflow".to_string())?;
+            if bytes.len() != want_bytes {
+                return Err(format!(
+                    "PerInstanceSMData byte size mismatch: got {} bytes for {} instances (expected {})",
+                    bytes.len(),
+                    count,
+                    want_bytes
+                ));
+            }
+            let mut out = Vec::with_capacity(count);
+            for idx in 0..count {
+                let base = 4 + idx * INSTANCED_SM_DATA_STRIDE_BYTES;
+                let mut matrix = [0.0f32; 16];
+                for (k, slot) in matrix.iter_mut().enumerate() {
+                    *slot = read_le_f32(bytes, base + k * 4).ok_or_else(|| {
+                        format!("PerInstanceSMData[{idx}] non-finite matrix element {k}")
+                    })?;
+                }
+                if !matrix_is_finite_and_affine(&matrix) {
+                    return Err(format!(
+                        "PerInstanceSMData[{idx}] matrix is non-affine"
+                    ));
+                }
+                let lightmap_uv_bias = [
+                    read_le_f32(bytes, base + 64).ok_or_else(|| {
+                        format!("PerInstanceSMData[{idx}] non-finite LightmapUVBias.X")
+                    })?,
+                    read_le_f32(bytes, base + 68).ok_or_else(|| {
+                        format!("PerInstanceSMData[{idx}] non-finite LightmapUVBias.Y")
+                    })?,
+                ];
+                let shadowmap_uv_bias = [
+                    read_le_f32(bytes, base + 72).ok_or_else(|| {
+                        format!("PerInstanceSMData[{idx}] non-finite ShadowmapUVBias.X")
+                    })?,
+                    read_le_f32(bytes, base + 76).ok_or_else(|| {
+                        format!("PerInstanceSMData[{idx}] non-finite ShadowmapUVBias.Y")
+                    })?,
+                ];
+                out.push(InstancedFoliageInstance {
+                    matrix,
+                    lightmap_uv_bias,
+                    shadowmap_uv_bias,
+                });
+            }
+            Ok(out)
+        }
+        _ => Err("PerInstanceSMData is neither an array nor raw bytes".to_string()),
+    }
+}
+
+fn ue3_rotator_matrix_f64(rot: Rotator) -> [[f64; 3]; 3] {
+    let factor = std::f64::consts::PI / 32768.0;
+    let p = f64::from(rot.pitch) * factor;
+    let y = f64::from(rot.yaw) * factor;
+    let r = f64::from(rot.roll) * factor;
+    let (sp, cp) = (sin_f64(p), cos_f64(p));
+    let (sy, cy) = (sin_f64(y), cos_f64(y));
+    let (sr, cr) = (sin_f64(r), cos_f64(r));
+    [
+        [cp * cy, cp * sy, sp],
+        [sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, -sr * cp],
+        [-(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp],
+    ]
+}
+
+fn pose_to_row_matrix_f64(
+    translation: [f32; 3],
+    rotation: Rotator,
+    scale: f32,
+    scale3d: [f32; 3],
+) -> Option<[f64; 16]> {
+    if !translation.iter().all(|v| v.is_finite())
+        || !scale.is_finite()
+        || !scale3d.iter().all(|v| v.is_finite())
+    {
+        return None;
+    }
+    let rot = ue3_rotator_matrix_f64(rotation);
+    let sx = f64::from(scale) * f64::from(scale3d[0]);
+    let sy = f64::from(scale) * f64::from(scale3d[1]);
+    let sz = f64::from(scale) * f64::from(scale3d[2]);
+    let m = [
+        rot[0][0] * sx, rot[0][1] * sx, rot[0][2] * sx, 0.0,
+        rot[1][0] * sy, rot[1][1] * sy, rot[1][2] * sy, 0.0,
+        rot[2][0] * sz, rot[2][1] * sz, rot[2][2] * sz, 0.0,
+        f64::from(translation[0]), f64::from(translation[1]), f64::from(translation[2]), 1.0,
+    ];
+    m.iter().all(|v| v.is_finite()).then_some(m)
+}
+
+fn mul_row_matrix_f64(a: &[f64; 16], b: &[f64; 16]) -> Option<[f64; 16]> {
+    let mut out = [0.0f64; 16];
+    for r in 0..4 {
+        for c in 0..4 {
+            let sum = a[r * 4] * b[c]
+                + a[r * 4 + 1] * b[4 + c]
+                + a[r * 4 + 2] * b[8 + c]
+                + a[r * 4 + 3] * b[12 + c];
+            if !sum.is_finite() {
+                return None;
+            }
+            out[r * 4 + c] = sum;
+        }
+    }
+    Some(out)
+}
+
+/// Composes one `PerInstanceSMData.Transform` row-major UE3 4x4 matrix with its owning component
+/// and actor poses, returning `None` if any value becomes non-finite or non-affine (**UNVERIFIED**).
+fn compose_instanced_matrix(
+    inst_matrix: [f32; 16],
+    actor: &ActorPose,
+    component: &ComponentPose,
+) -> Option<[f32; 16]> {
+    if !matrix_is_finite_and_affine(&inst_matrix) {
+        return None;
+    }
+    let actor_identity = actor.location == [0.0, 0.0, 0.0]
+        && actor.rotation == Rotator::new(0, 0, 0)
+        && actor.draw_scale == 1.0
+        && actor.draw_scale3d == [1.0, 1.0, 1.0];
+    let comp_identity = component.translation == [0.0, 0.0, 0.0]
+        && component.rotation == Rotator::new(0, 0, 0)
+        && component.scale == 1.0
+        && component.scale3d == [1.0, 1.0, 1.0];
+    if actor_identity && comp_identity {
+        return Some(inst_matrix);
+    }
+    let inst_f64 = inst_matrix.map(f64::from);
+    let comp_m = pose_to_row_matrix_f64(
+        component.translation,
+        component.rotation,
+        component.scale,
+        component.scale3d,
+    )?;
+    let actor_m = pose_to_row_matrix_f64(
+        actor.location,
+        actor.rotation,
+        actor.draw_scale,
+        actor.draw_scale3d,
+    )?;
+    let ic = mul_row_matrix_f64(&inst_f64, &comp_m)?;
+    let world = mul_row_matrix_f64(&ic, &actor_m)?;
+    let out = world.map(|v| v as f32);
+    matrix_is_finite_and_affine(&out).then_some(out)
+}
 const SOCKET_COMPONENT: &str = "Engine.SocketComponent";
 const MESH_COLLECTION: &str = "Engine.StaticMeshCollectionActor";
 const LIGHT_COLLECTION: &str = "Engine.StaticLightCollectionActor";
@@ -718,6 +1018,7 @@ struct PreScannedLevel {
 enum LevelExportKind {
     Ignore,
     StaticMeshComponent,
+    InstancedStaticMeshComponent,
     Light,
     PlayerStart,
     Terrain,
@@ -4606,6 +4907,10 @@ struct Loader<'a> {
     actor_cdo_defaults: DetMap<String, Option<ActorDefaults>>,
     /// Cached archetype defaults per `(package, archetype_ref, class_path)` for placed actors.
     actor_archetype_defaults: DetMap<(PackageId, i32, String), Option<ActorDefaults>>,
+    /// Running count of expanded `InstancedStaticMeshComponent` placements across the scene.
+    instanced_foliage_count: usize,
+    /// Next deterministic negative export key for expanded `InstancedStaticMeshComponent` instances.
+    next_instanced_export: i32,
 }
 
 impl<'a> Loader<'a> {
@@ -4642,6 +4947,8 @@ impl<'a> Loader<'a> {
             smc_archetype_defaults: DetMap::new(),
             actor_cdo_defaults: DetMap::new(),
             actor_archetype_defaults: DetMap::new(),
+            instanced_foliage_count: 0,
+            next_instanced_export: -1_000_000,
         }
     }
 
@@ -5228,7 +5535,8 @@ impl<'a> Loader<'a> {
                 }
 
                 // Pre-parse placed component / actor / preview tags in parallel on this worker thread.
-                let is_smc = class_str == STATIC_MESH_COMPONENT;
+                let is_smc = class_str == STATIC_MESH_COMPONENT
+                    || class_str == INTERACTIVE_FOLIAGE_COMPONENT;
                 let is_placed_owner = PLACED_OWNER_CLASSES.contains(&class_str);
                 let is_preview_owner = PREVIEW_OWNER_CLASSES.contains(&class_str);
                 let is_level_actor_candidate = is_placed_owner
@@ -5401,8 +5709,12 @@ impl<'a> Loader<'a> {
             let kind = match cached_kind {
                 Some(k) => k,
                 None => {
-                    let k = if class_str == STATIC_MESH_COMPONENT {
+                    let k = if class_str == STATIC_MESH_COMPONENT
+                        || class_str == INTERACTIVE_FOLIAGE_COMPONENT
+                    {
                         LevelExportKind::StaticMeshComponent
+                    } else if class_str == INSTANCED_STATIC_MESH_COMPONENT {
+                        LevelExportKind::InstancedStaticMeshComponent
                     } else if self.is_child_key(class_str, light)? {
                         LevelExportKind::Light
                     } else if self.is_child_key(class_str, player_start)? {
@@ -5439,6 +5751,9 @@ impl<'a> Loader<'a> {
                         &pre,
                         fast_pkg,
                     )?;
+                }
+                LevelExportKind::InstancedStaticMeshComponent => {
+                    self.instanced_component(level, key, &rec.path, &collections)?;
                 }
                 LevelExportKind::Light => {
                     let in_collection = if rec.outer > 0 {
@@ -5605,8 +5920,10 @@ impl<'a> Loader<'a> {
             if !path.starts_with(LEVEL_PREFIX) {
                 continue;
             }
-            if class == STATIC_MESH_COMPONENT {
+            if class == STATIC_MESH_COMPONENT || class == INTERACTIVE_FOLIAGE_COMPONENT {
                 self.component(level, key, &path, &collections)?;
+            } else if class == INSTANCED_STATIC_MESH_COMPONENT {
+                self.instanced_component(level, key, &path, &collections)?;
             } else if self.is_child_key(&class, light)? {
                 let outer = self.package(package).object(index)?.outer;
                 let in_collection = outer > 0 && self.class_of(package, outer)? == LIGHT_COLLECTION;
@@ -5963,6 +6280,249 @@ impl<'a> Loader<'a> {
             },
             materials,
         }))
+    }
+
+    /// `Engine.InstancedStaticMeshComponent`: decodes `PerInstanceSMData` (when present) with strict
+    /// per-component (`MAX_INSTANCED_FOLIAGE_PER_COMPONENT`) and per-scene
+    /// (`MAX_INSTANCED_FOLIAGE_PER_SCENE`) caps, falling back to single-instance [`Loader::component`]
+    /// when no `PerInstanceSMData` array is tagged (**UNVERIFIED** against live `Borderlands2.exe`).
+    fn instanced_component(
+        &mut self,
+        level: usize,
+        key: ExportKey,
+        path: &str,
+        collections: &Collections,
+    ) -> Result<(), SceneError> {
+        let package = self.scene.levels[level].package;
+        let tagged = match props::read_tagged(
+            self.package(package),
+            key.export,
+            PropertyPrefix::Component.bytes(),
+            &MaterialsOnlyTyper,
+        ) {
+            Ok(t) => t,
+            Err(err) => {
+                self.scene.excluded.insert(
+                    key,
+                    Excluded {
+                        path: path.to_string(),
+                        reason: Exclusion::LoadFailed(prop_text(&err)),
+                    },
+                );
+                return Ok(());
+            }
+        };
+        let per_instance_entry = tagged
+            .entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case("PerInstanceSMData"));
+        let Some(per_instance_entry) = per_instance_entry else {
+            return self.component(level, key, path, collections);
+        };
+        let instances = match decode_per_instance_sm_data(
+            &per_instance_entry.value,
+            MAX_INSTANCED_FOLIAGE_PER_COMPONENT,
+        ) {
+            Ok(list) => list,
+            Err(reason) => {
+                self.scene.excluded.insert(
+                    key,
+                    Excluded {
+                        path: path.to_string(),
+                        reason: Exclusion::LoadFailed(reason),
+                    },
+                );
+                return Ok(());
+            }
+        };
+        if instances.is_empty() {
+            return self.component(level, key, path, collections);
+        }
+        let mesh = match tagged.entries.iter().find_map(|e| match (e.name.as_str(), &e.value) {
+            ("StaticMesh", PropValue::Object(r)) => Some(*r),
+            _ => None,
+        }) {
+            Some(r) if r != 0 => r,
+            _ => {
+                self.scene.excluded.insert(
+                    key,
+                    Excluded {
+                        path: path.to_string(),
+                        reason: Exclusion::NoStaticMesh,
+                    },
+                );
+                return Ok(());
+            }
+        };
+        let outer = self.package(package).object(key.export)?.outer;
+        let owner_class = if outer > 0 {
+            self.class_of(package, outer)?
+        } else {
+            String::from("None")
+        };
+        if !PLACED_OWNER_CLASSES.contains(&owner_class.as_str()) {
+            self.scene.excluded.insert(
+                key,
+                Excluded {
+                    path: path.to_string(),
+                    reason: Exclusion::UnsupportedOwner(owner_class),
+                },
+            );
+            return Ok(());
+        }
+        let component_pose = ComponentPose {
+            translation: tagged
+                .entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case("Translation"))
+                .and_then(|e| parse_fixed_vec3(&e.value))
+                .unwrap_or([0.0, 0.0, 0.0]),
+            rotation: tagged
+                .entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case("Rotation"))
+                .and_then(|e| parse_fixed_rotator(&e.value))
+                .unwrap_or_else(|| Rotator::new(0, 0, 0)),
+            scale: tagged
+                .entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case("Scale"))
+                .and_then(|e| match e.value {
+                    PropValue::Float(f) if f.is_finite() => Some(f),
+                    _ => None,
+                })
+                .unwrap_or(1.0),
+            scale3d: tagged
+                .entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case("Scale3D"))
+                .and_then(|e| parse_fixed_vec3(&e.value))
+                .unwrap_or([1.0, 1.0, 1.0]),
+        };
+        let hidden_game = tagged
+            .entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case("HiddenGame"))
+            .and_then(|e| match e.value {
+                PropValue::Bool(b) => Some(b),
+                _ => None,
+            })
+            .unwrap_or(false);
+        let (actor_pose_val, owner_hidden) = match self
+            .defs
+            .load_export(self.space, package, outer, PropertyPrefix::PlacedActor)
+        {
+            Ok(owner) => {
+                let pose = match actor_pose(self.space, owner) {
+                    Ok(p) => p,
+                    Err(reason) => {
+                        self.scene.excluded.insert(
+                            key,
+                            Excluded {
+                                path: path.to_string(),
+                                reason: Exclusion::LoadFailed(reason),
+                            },
+                        );
+                        return Ok(());
+                    }
+                };
+                let hidden = read_bool(self.space, owner, "bHidden").unwrap_or(false);
+                (pose, hidden)
+            }
+            Err(_) => {
+                let parsed_actor = parse_actor_tags_fast(self.package(package), outer);
+                (
+                    ActorPose {
+                        location: parsed_actor.location.unwrap_or([0.0, 0.0, 0.0]),
+                        rotation: parsed_actor.rotation.unwrap_or_else(|| Rotator::new(0, 0, 0)),
+                        draw_scale: parsed_actor.draw_scale.unwrap_or(1.0),
+                        draw_scale3d: parsed_actor.draw_scale3d.unwrap_or([1.0, 1.0, 1.0]),
+                    },
+                    parsed_actor.b_hidden.unwrap_or(false),
+                )
+            }
+        };
+        let mesh_path = self.mesh(package, mesh)?;
+        let mut materials = Vec::new();
+        if let Some(PropValue::Array(items)) = tagged
+            .entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case("Materials"))
+            .map(|e| &e.value)
+        {
+            materials.reserve(items.len());
+            for item in items {
+                match item {
+                    PropValue::Object(r) if *r != 0 => {
+                        let o = match self.defs.handle_of_ref(self.space, package, *r) {
+                            Ok(h) => h,
+                            Err(err) => {
+                                self.scene.excluded.insert(
+                                    key,
+                                    Excluded {
+                                        path: path.to_string(),
+                                        reason: Exclusion::LoadFailed(err.to_string()),
+                                    },
+                                );
+                                return Ok(());
+                            }
+                        };
+                        materials.push(Some(self.material(o)?));
+                    }
+                    _ => materials.push(None),
+                }
+            }
+        }
+        for (idx, inst) in instances.iter().enumerate() {
+            if self.instanced_foliage_count >= MAX_INSTANCED_FOLIAGE_PER_SCENE {
+                break;
+            }
+            let Some(world_matrix) =
+                compose_instanced_matrix(inst.matrix, &actor_pose_val, &component_pose)
+            else {
+                continue;
+            };
+            let inst_key = if idx == 0 {
+                key
+            } else {
+                let mut candidate = ExportKey {
+                    level: key.level,
+                    export: self.next_instanced_export,
+                };
+                self.next_instanced_export = self.next_instanced_export.saturating_sub(1);
+                while self.scene.placements.contains_key(&candidate) {
+                    candidate.export = self.next_instanced_export;
+                    self.next_instanced_export = self.next_instanced_export.saturating_sub(1);
+                }
+                candidate
+            };
+            let inst_path = if idx == 0 {
+                path.to_string()
+            } else {
+                format!("{path}#inst{idx}")
+            };
+            self.scene.placements.insert(
+                inst_key,
+                Placement {
+                    path: inst_path,
+                    owner_class: owner_class.clone(),
+                    mesh: mesh_path.clone(),
+                    pose: Pose::Collection {
+                        matrix: world_matrix,
+                        scale3d: [1.0, 1.0, 1.0],
+                        scale: 1.0,
+                        scale_source: ScaleSource::CollectionTail,
+                    },
+                    hidden: HiddenFlags {
+                        hidden_game,
+                        owner_hidden,
+                    },
+                    materials: materials.clone(),
+                },
+            );
+            self.instanced_foliage_count += 1;
+        }
+        Ok(())
     }
 
     /// Component `key`: a placement, or an exclusion with its reason.
@@ -9754,6 +10314,10 @@ pub const SCENE_CACHE_SCHEMA_HASH: u64 = {
     h = mix_u64(h, COLLECTION_ENTRY as u64);
     h = mix_u64(h, AFFINE_TOLERANCE.to_bits() as u64);
     h = mix_u64(h, MAX_MATERIAL_CHAIN as u64);
+    h = mix_str_const(h, INTERACTIVE_FOLIAGE_COMPONENT);
+    h = mix_str_const(h, INSTANCED_STATIC_MESH_COMPONENT);
+    h = mix_u64(h, MAX_INSTANCED_FOLIAGE_PER_COMPONENT as u64);
+    h = mix_u64(h, MAX_INSTANCED_FOLIAGE_PER_SCENE as u64);
     let mut i = 0usize;
     while i < PLACED_OWNER_CLASSES.len() {
         h = mix_str_const(h, PLACED_OWNER_CLASSES[i]);
@@ -13761,5 +14325,77 @@ mod disk_cache_tests {
         assert_eq!(added, 0);
         assert!(scene.placements.is_empty());
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn wave33_instanced_foliage_per_instance_sm_data_and_compose() {
+        assert!(PLACED_OWNER_CLASSES.contains(&INTERACTIVE_FOLIAGE_ACTOR));
+        assert!(PLACED_OWNER_CLASSES.contains(&INSTANCED_FOLIAGE_ACTOR));
+
+        // Raw 80-byte PerInstanceSMData with 2 valid affine transforms.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&2i32.to_le_bytes());
+        for tx in [100.0f32, -250.0f32] {
+            let m: [f32; 16] = [
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                tx, 50.0, 10.0, 1.0,
+            ];
+            for f in m {
+                raw.extend_from_slice(&f.to_le_bytes());
+            }
+            for bias in [0.25f32, 0.5, 0.125, 0.75] {
+                raw.extend_from_slice(&bias.to_le_bytes());
+            }
+        }
+        let decoded = decode_per_instance_sm_data(
+            &PropValue::Raw(raw),
+            MAX_INSTANCED_FOLIAGE_PER_COMPONENT,
+        )
+        .expect("valid raw PerInstanceSMData");
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].matrix[12], 100.0);
+        assert_eq!(decoded[1].matrix[12], -250.0);
+        assert_eq!(decoded[0].lightmap_uv_bias, [0.25, 0.5]);
+        assert_eq!(decoded[0].shadowmap_uv_bias, [0.125, 0.75]);
+
+        // Huge / corrupt count rejected BEFORE allocation.
+        let huge = (MAX_INSTANCED_FOLIAGE_PER_COMPONENT as i32 + 1).to_le_bytes().to_vec();
+        assert!(
+            decode_per_instance_sm_data(
+                &PropValue::Raw(huge),
+                MAX_INSTANCED_FOLIAGE_PER_COMPONENT
+            )
+            .is_err()
+        );
+        let neg = (-5i32).to_le_bytes().to_vec();
+        assert!(
+            decode_per_instance_sm_data(
+                &PropValue::Raw(neg),
+                MAX_INSTANCED_FOLIAGE_PER_COMPONENT
+            )
+            .is_err()
+        );
+
+        // Compose with non-identity actor translation preserves affine invariant.
+        let actor = ActorPose {
+            location: [10.0, 20.0, 30.0],
+            rotation: Rotator::new(0, 0, 0),
+            draw_scale: 1.0,
+            draw_scale3d: [1.0, 1.0, 1.0],
+        };
+        let comp = ComponentPose {
+            translation: [0.0, 0.0, 0.0],
+            rotation: Rotator::new(0, 0, 0),
+            scale: 1.0,
+            scale3d: [1.0, 1.0, 1.0],
+        };
+        let world = compose_instanced_matrix(decoded[0].matrix, &actor, &comp)
+            .expect("valid composed world matrix");
+        assert!((world[12] - 110.0).abs() < 1e-4);
+        assert!((world[13] - 70.0).abs() < 1e-4);
+        assert!((world[14] - 40.0).abs() < 1e-4);
+        assert!((world[15] - 1.0).abs() < 1e-5);
     }
 }
