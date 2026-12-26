@@ -824,7 +824,28 @@ pub(in crate::play) fn draw_world(
     }
     let scene_fmt = renderer.scene_color_format();
     let twilight_weight = lighting.fog.sky_twilight_weight.clamp(0.0, 1.0);
-    let prop_lighting = renderer.world_prop_lighting();
+    // Wave 43 (#1458 Finding #3): `SceneRenderer::encode_with_hooks` runs Pass 3
+    // (`fullscreen_height_fog`) over the entire Pass-2 opaque depth buffer right after
+    // `hooks.world_opaque`. Disable inline fog on every Pass-2 world-opaque layer whenever Pass 3
+    // is active (or fog is disabled by `DebugPassMode`) so story actors, pawns, Re-Rez/podium
+    // Maya, world skeletal props, dynamic 3D props, loot/pickups, and `--play` BSP are never
+    // double-fogged, while keeping `lighting` untouched for `post_ink_translucent` (`vfx` /
+    // `ambient_vfx`) and standalone/non-invertible fallbacks (**UNVERIFIED** against live
+    // `Borderlands2.exe` pass ordering).
+    let pass_mode = renderer.debug_pass_mode();
+    let fog_disabled_by_debug_mode = matches!(
+        pass_mode,
+        crate::render::DebugPassMode::NoFogNoPost
+            | crate::render::DebugPassMode::NoDShadowNoFogNoPost
+    );
+    let fullscreen_fog_active = fullscreen_height_fog_active_for_pass(lighting, pass_mode, vp);
+    let strip_opaque_inline_fog = fullscreen_fog_active || fog_disabled_by_debug_mode;
+    let opaque_lighting =
+        world_opaque_lighting_for_fullscreen_fog(lighting, strip_opaque_inline_fog);
+    let prop_lighting = world_opaque_lighting_for_fullscreen_fog(
+        &renderer.world_prop_lighting(),
+        strip_opaque_inline_fog,
+    );
     let (shadow_vp, shadow_params) = renderer.frame_directional_shadow(vp, view.eye, size);
     let draw_bsp = if let Some(bsp) = bsp_renderer.as_mut()
         && bsp.batch_count() > 0
@@ -840,7 +861,7 @@ pub(in crate::play) fn draw_world(
         }
         bsp.set_directional_shadow(shadow_vp, shadow_params);
         let cam = crate::bsp_draw::BspCameraUniform::new(*vp, view.eye);
-        let mut light = lighting.to_bsp_uniform();
+        let mut light = opaque_lighting.to_bsp_uniform();
         light.fog = light.fog.with_twilight_weight(twilight_weight);
         let _ = bsp.write_uniforms(&cam, &light);
         true
@@ -861,7 +882,7 @@ pub(in crate::play) fn draw_world(
         size,
         vp,
         view.eye,
-        lighting,
+        &opaque_lighting,
         world_elapsed_secs,
         prop_shadow,
         story_actor_instances,
@@ -880,14 +901,14 @@ pub(in crate::play) fn draw_world(
         encoder,
         renderer,
         vp,
-        lighting,
+        &opaque_lighting,
         &sm3_piles,
     );
     if let Some(dyn_props) = dynamic_3d_props.as_mut() {
         dyn_props.prepare(
             queue,
             vp,
-            lighting,
+            &opaque_lighting,
             thrown_rocks,
             claptrap_eye_pickup_pose,
             world_elapsed_secs,
@@ -955,10 +976,19 @@ pub(in crate::play) fn draw_world(
         }
     }
     if let Some(pawns) = pawns.as_mut() {
-        pawns.prepare_with_device(device, queue, encoder, vp, lighting)?;
+        pawns.prepare_with_device(device, queue, encoder, vp, &opaque_lighting)?;
     }
     if rerez_visual.is_some() {
-        rerez_maya.prepare(device, queue, encoder, scene_fmt, vp, lighting, cooked, rerez_visual);
+        rerez_maya.prepare(
+            device,
+            queue,
+            encoder,
+            scene_fmt,
+            vp,
+            &opaque_lighting,
+            cooked,
+            rerez_visual,
+        );
         podium_maya.ready_to_draw = false;
     } else if let Some((feet_pos, podium_rot)) = menu_podium_avatar {
         rerez_maya.ready_to_draw = false;
@@ -967,7 +997,7 @@ pub(in crate::play) fn draw_world(
         // `Rgba16Float` HDR scene color so Maya's podium mesh is never triple-darkened by legacy
         // SDR `1 / peak` exposure (`~0.327` on `Menumap`), using subtle studio key lighting that
         // keeps skin/face readable without overblowing her chest (**UNVERIFIED** host calibration).
-        let mut podium_lighting = *lighting;
+        let mut podium_lighting = opaque_lighting;
         if scene_fmt == wgpu::TextureFormat::Rgba16Float
             && let Some((raw_u, raw_l)) = podium_lighting.fog.raw_sky
         {
@@ -2057,7 +2087,152 @@ pub(in crate::play) fn sync_vfx_renderer_atmosphere_and_decal_lighting(
     vfx.set_soft_particle_range(soft_range_uu, near_fade_start_uu);
 }
 
+// ------------------------------------------------------------------------------------------------
+// Wave 43 (#1458 Finding #3): Pass-2 world-opaque vs Pass-3 fullscreen HeightFog coupling helpers.
+//
+// AI-assisted (Antigravity / Gemini 4 Neon). Status: **UNVERIFIED** host pass-coupling rules
+// against live `Borderlands2.exe` pass ordering (AGENTS.md rule 7).
+// ------------------------------------------------------------------------------------------------
+
+/// Returns `true` iff `vp` is finite and invertible in `f64` (matching `render/types.rs`'s
+/// `invert_mat4_f64` guard that gates Pass 3 `fullscreen_height_fog` inside
+/// [`SceneRenderer::encode_with_hooks`]; **UNVERIFIED** host pass-coupling check).
+fn view_proj_is_invertible(vp: &Mat4) -> bool {
+    if !vp.is_finite() {
+        return false;
+    }
+    let mut aug = [[0.0_f64; 8]; 4];
+    for r in 0..4 {
+        for c in 0..4 {
+            aug[r][c] = f64::from(vp.cols[c][r]);
+        }
+        aug[r][4 + r] = 1.0;
+    }
+    for col in 0..4 {
+        let mut pivot = col;
+        let mut best = aug[col][col].abs();
+        for (r, row) in aug.iter().enumerate().skip(col + 1) {
+            let v = row[col].abs();
+            if v > best {
+                best = v;
+                pivot = r;
+            }
+        }
+        if !best.is_finite() || best <= 1e-18 {
+            return false;
+        }
+        if pivot != col {
+            aug.swap(col, pivot);
+        }
+        let inv_diag = 1.0 / aug[col][col];
+        for j in 0..8 {
+            aug[col][j] *= inv_diag;
+        }
+        for r in 0..4 {
+            if r == col {
+                continue;
+            }
+            let f = aug[r][col];
+            if f != 0.0 {
+                for j in 0..8 {
+                    aug[r][j] -= f * aug[col][j];
+                }
+            }
+        }
+    }
+    for row in &aug {
+        for &v in &row[4..8] {
+            if !(v as f32).is_finite() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Returns `true` when `lighting` carries any active finite primary or secondary HeightFog layer
+/// (`max_opacity > 0.0`, covering both cooked `has_scene_fog` BL2 layers and manual/synthetic
+/// [`crate::render::FogParams`]; **UNVERIFIED** host pass-coupling helper).
+pub(in crate::play) fn lighting_has_active_height_fog(lighting: &Lighting) -> bool {
+    let fog = lighting.fog.sanitized();
+    if fog.has_scene_fog {
+        fog.bl2_active_fog.is_some_and(|l| l.max_opacity > 0.0)
+            || fog.bl2_active_fog2.is_some_and(|l| l.max_opacity > 0.0)
+            || fog.max_opacity > 0.0
+            || fog.secondary.is_some_and(|l2| l2.max_opacity > 0.0)
+    } else {
+        fog.max_opacity > 0.0 || fog.secondary.is_some_and(|l2| l2.max_opacity > 0.0)
+    }
+}
+
+/// Returns `true` iff Pass 3 (`fullscreen_height_fog` inside [`SceneRenderer::encode_with_hooks`])
+/// will execute over the Pass-2 opaque depth buffer for `(lighting, pass_mode, vp)`:
+/// fog is enabled by `pass_mode` (`Final | NoOutline | NoPost`), `lighting` has active fog, and
+/// `vp` is finite and invertible (**UNVERIFIED** against live `Borderlands2.exe` pass ordering).
+pub(in crate::play) fn fullscreen_height_fog_active_for_pass(
+    lighting: &Lighting,
+    pass_mode: crate::render::DebugPassMode,
+    vp: &Mat4,
+) -> bool {
+    let run_fog = matches!(
+        pass_mode,
+        crate::render::DebugPassMode::Final
+            | crate::render::DebugPassMode::NoOutline
+            | crate::render::DebugPassMode::NoPost
+    );
+    run_fog && lighting_has_active_height_fog(lighting) && view_proj_is_invertible(vp)
+}
+
+/// Resolves the [`Lighting`] passed to Pass-2 (`hooks.world_opaque`) opaque renderers
+/// (`bsp_renderer`, `story_actors`, `world_skeletal_props`, `dynamic_3d_props`, `pawns`,
+/// `rerez_maya`, `podium_maya`, loot containers, and opaque world pickups):
+/// - When `fullscreen_fog_active` is `true`, replaces fog with [`crate::render::FogParams::disabled`]
+///   (while preserving `sun`, `sky_upper`, `sky_lower`, `exposure`, `raw_sky`, `lightmap_tint`,
+///   `sky_twilight_weight`, `tod_specular_tint`, `sdf_shadow_params`, `rim_color`, and sky
+///   metadata) so Pass-3 `fullscreen_height_fog` applies HeightFog strictly ONCE (no
+///   double-fogging).
+/// - When `fullscreen_fog_active` is `false`, preserves `*lighting` unchanged so standalone or
+///   fallback inline HeightFog remains intact.
+///
+/// **Status: UNVERIFIED** host pass-coupling rule against live `Borderlands2.exe`.
+pub(in crate::play) fn world_opaque_lighting_for_fullscreen_fog(
+    lighting: &Lighting,
+    fullscreen_fog_active: bool,
+) -> Lighting {
+    if fullscreen_fog_active {
+        lighting.with_fog(crate::render::FogParams::disabled())
+    } else {
+        *lighting
+    }
+}
+
 impl PlayDrawer {
+    /// Pure-CPU helper exposing [`world_opaque_lighting_for_fullscreen_fog`]: disables inline fog
+    /// on Pass-2 opaque layers whenever Pass-3 `fullscreen_height_fog` is active while preserving
+    /// lighting metadata and standalone inline fog when Pass 3 is inactive (**UNVERIFIED**).
+    pub fn world_opaque_lighting_for_fullscreen_fog(
+        lighting: &Lighting,
+        fullscreen_fog_active: bool,
+    ) -> Lighting {
+        world_opaque_lighting_for_fullscreen_fog(lighting, fullscreen_fog_active)
+    }
+
+    /// Pure-CPU helper exposing [`fullscreen_height_fog_active_for_pass`]: matches
+    /// [`SceneRenderer::encode_with_hooks`]'s Pass-3 `fullscreen_height_fog` activation predicate
+    /// (**UNVERIFIED** against live `Borderlands2.exe` pass ordering).
+    pub fn fullscreen_height_fog_active_for_pass(
+        lighting: &Lighting,
+        pass_mode: crate::render::DebugPassMode,
+        vp: &Mat4,
+    ) -> bool {
+        fullscreen_height_fog_active_for_pass(lighting, pass_mode, vp)
+    }
+
+    /// Pure-CPU helper exposing [`lighting_has_active_height_fog`] (**UNVERIFIED**).
+    pub fn lighting_has_active_height_fog(lighting: &Lighting) -> bool {
+        lighting_has_active_height_fog(lighting)
+    }
+
     /// Builds a finite-guarded [`crate::vfx::VfxAtmosphereFog`] from live [`Lighting`], optional
     /// [`crate::lighting::SceneLights`], and `camera_eye` (`Menumap` and untitled scenes return
     /// exact `T = 1.0` identity; **UNVERIFIED** host wire-up).

@@ -1626,6 +1626,119 @@ pub fn apply_skinned_fog_sun_inscatter(
     ])
 }
 
+/// Unpacked per-draw height-fog uniform channels uploaded into `Globals` by
+/// [`SkinnedMesh::write_view`] (`SKINNED_GLOBALS_BYTES == 416`; **UNVERIFIED** host uniform
+/// packing).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SkinnedPackedFogChannels {
+    pub primary_color: [f32; 3],
+    pub primary_start: f32,
+    pub primary_end: f32,
+    pub primary_max_opacity: f32,
+    pub primary_density: f32,
+    pub primary_height: f32,
+    pub primary_falloff: f32,
+    pub primary_extinction: f32,
+    pub primary_is_slab: bool,
+    pub inscatter_strength: f32,
+    pub secondary: Option<crate::render::FogLayerParams>,
+    pub raw_ue3_exp: f32,
+    pub skip_inline_fog: f32,
+}
+
+impl SkinnedPackedFogChannels {
+    /// Returns `true` iff `fs_main` in `SHADER` will execute inline height-fog attenuation and
+    /// inscattering for world fragments beyond [`SKINNED_HEIGHT_FOG_MIN_DIST_UU`] (`140.0 uu`).
+    ///
+    /// Strictly `false` when `skip_inline_fog` is set OR when [`crate::render::FogParams::disabled`]
+    /// was supplied (preventing Pass-2 + Pass-3 double-fogging; **UNVERIFIED** host pass coupling).
+    pub fn will_apply_inline_fog(&self) -> bool {
+        let fog_max = if self.primary_max_opacity.is_finite() {
+            self.primary_max_opacity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let fog2_max = self.secondary.map_or(0.0, |l| {
+            if l.max_opacity.is_finite() {
+                l.max_opacity.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        });
+        self.skip_inline_fog <= 0.5 && (fog_max > 0.0 || fog2_max > 0.0)
+    }
+}
+
+/// Resolves the exact GPU `Globals` height-fog channels for `fog` and `skip_inline_fog`
+/// (shared verbatim by [`SkinnedMesh::write_view`] so passing [`crate::render::FogParams::disabled`]
+/// guarantees zero inline fog attenuation/inscattering in Pass 2 while preserving exact standalone
+/// `#1530` HeightFog when Pass 3 does not run; **UNVERIFIED** host pass coupling).
+pub fn pack_skinned_fog_channels(
+    fog: &crate::render::FogParams,
+    skip_inline_fog: bool,
+) -> SkinnedPackedFogChannels {
+    let fog = fog.sanitized();
+    let raw_ue3_exp = if fog.has_scene_fog { 1.0_f32 } else { 0.0_f32 };
+    let (
+        primary_color,
+        primary_start,
+        primary_end,
+        primary_max_opacity,
+        primary_density,
+        primary_height,
+        primary_falloff,
+        primary_extinction,
+        primary_is_slab,
+        secondary,
+    ) = if fog.has_scene_fog {
+        match fog.bl2_active_fog {
+            Some(l1) => (
+                l1.color,
+                l1.start,
+                l1.start + 25_000.0,
+                l1.max_opacity,
+                l1.density,
+                l1.height,
+                l1.height_falloff,
+                l1.extinction_distance,
+                l1.is_slab,
+                fog.bl2_active_fog2
+                    .map(crate::render::FogLayerParams::sanitized),
+            ),
+            None => ([0.0; 3], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100_000_000.0, false, None),
+        }
+    } else {
+        (
+            fog.color,
+            fog.start,
+            fog.end,
+            fog.max_opacity,
+            fog.density,
+            fog.height,
+            fog.height_falloff,
+            fog.extinction_distance,
+            fog.is_slab,
+            fog.secondary
+                .map(crate::render::FogLayerParams::sanitized),
+        )
+    };
+    SkinnedPackedFogChannels {
+        primary_color,
+        primary_start,
+        primary_end,
+        primary_max_opacity,
+        primary_density,
+        primary_height,
+        primary_falloff,
+        primary_extinction,
+        primary_is_slab,
+        inscatter_strength: fog.inscatter_strength,
+        secondary,
+        raw_ue3_exp,
+        skip_inline_fog: if skip_inline_fog { 1.0 } else { 0.0 },
+    }
+}
+
 /// Evaluates the full skinned-character BL2 height fog + directional sun inscattering on CPU,
 /// enforcing `skip_inline_fog` and the `SKINNED_HEIGHT_FOG_MIN_DIST_UU` (`140.0 uu`) viewmodel guard.
 pub fn eval_skinned_height_fog(
@@ -5101,42 +5214,21 @@ impl SkinnedMesh {
         twilight: f32,
         is_story_actor: bool,
     ) {
-        let fog = self.height_fog.unwrap_or(lighting.fog).sanitized();
-        let raw_ue3_exp = if fog.has_scene_fog { 1.0_f32 } else { 0.0_f32 };
-        let (p_col, p_start, p_end, p_max, p_dens, p_height, p_falloff, p_ext, p_slab, fog2) =
-            if fog.has_scene_fog {
-                match fog.bl2_active_fog {
-                    Some(l1) => (
-                        l1.color,
-                        l1.start,
-                        l1.start + 25_000.0,
-                        l1.max_opacity,
-                        l1.density,
-                        l1.height,
-                        l1.height_falloff,
-                        l1.extinction_distance,
-                        l1.is_slab,
-                        fog.bl2_active_fog2.map(crate::render::FogLayerParams::sanitized),
-                    ),
-                    None => ([0.0; 3], 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100_000_000.0, false, None),
-                }
-            } else {
-                (
-                    fog.color,
-                    fog.start,
-                    fog.end,
-                    fog.max_opacity,
-                    fog.density,
-                    fog.height,
-                    fog.height_falloff,
-                    fog.extinction_distance,
-                    fog.is_slab,
-                    fog.secondary.map(crate::render::FogLayerParams::sanitized),
-                )
-            };
+        let effective_fog = self.height_fog.unwrap_or(lighting.fog);
+        let packed_fog = pack_skinned_fog_channels(&effective_fog, self.skip_inline_fog);
+        let p_col = packed_fog.primary_color;
+        let p_start = packed_fog.primary_start;
+        let p_end = packed_fog.primary_end;
+        let p_max = packed_fog.primary_max_opacity;
+        let p_dens = packed_fog.primary_density;
+        let p_height = packed_fog.primary_height;
+        let p_falloff = packed_fog.primary_falloff;
+        let p_ext = packed_fog.primary_extinction;
+        let p_slab = packed_fog.primary_is_slab;
+        let fog2 = packed_fog.secondary;
         // Reuses the former `RimShader_Color` slot for `raw_ue3_exp` (`RE-Shader-1` confirmed zero
         // compiled BL2 shaders bind `RimShader_Color`).
-        let fog_parity_extra = [raw_ue3_exp, 0.0f32, 0.0f32, 0.0f32];
+        let fog_parity_extra = [packed_fog.raw_ue3_exp, 0.0f32, 0.0f32, 0.0f32];
         let (eye, has_eye) = match camera_eye_from_view_proj(view_proj) {
             Some(e) => (e, 1.0f32),
             None => ([0.0; 3], 0.0f32),
@@ -5175,7 +5267,7 @@ impl SkinnedMesh {
             clean_nonneg(lighting.exposure),
             p_dens,
             p_falloff,
-            fog.inscatter_strength,
+            packed_fog.inscatter_strength,
             clean_nonneg(self.color[0]),
             clean_nonneg(self.color[1]),
             clean_nonneg(self.color[2]),
@@ -5203,7 +5295,7 @@ impl SkinnedMesh {
             fog2.map_or(0.0, |l| if l.is_slab { 1.0 } else { 0.0 }),
             fog2.map_or(0.0, |l| l.extinction_distance),
             if is_story_actor { 1.0 } else { 0.0 },
-            if self.skip_inline_fog { 1.0 } else { 0.0 },
+            packed_fog.skip_inline_fog,
             fog_parity_extra[0],
             fog_parity_extra[1],
             fog_parity_extra[2],
