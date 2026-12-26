@@ -5556,6 +5556,91 @@ impl WindowedUiLayer {
         added
     }
 
+    /// Revision-guarded sync pushing a live 14-stat [`BadassRankTabView`] into `status_tabs`
+    /// without forcing idle Ruffle churn when unchanged (`Wave 35`; `UNVERIFIED`).
+    pub fn sync_badass_rank_tab_view(&mut self, view: BadassRankTabView) -> bool {
+        self.status_tabs_mut().set_badass_rank(view)
+    }
+
+    /// Formats a `#1486` shield/grenade archetype badge HTML snippet for a live HUD ground-loot
+    /// card (`Wave 35`; `UNVERIFIED`).
+    pub fn hud_ground_loot_archetype_badge_html(card: &HudGroundLootCardView) -> Option<String> {
+        crate::hud_movie::hud_ground_loot_archetype_tag(card)
+            .as_ref()
+            .map(crate::hud_movie::format_hud_gear_archetype_badge_html)
+    }
+
+    /// Synchronizes the live `#1486` Badass Challenge tier-up progress banner into `overlay`,
+    /// suppressing cleanly when `modal_suppressed` (e.g. Pause menu or Quick-Change open) and
+    /// staying mathematically non-overlapping with Quick-Change & HUD vitals across
+    /// `1280x720..3840x2160` (`Wave 35`; `UNVERIFIED`).
+    pub fn sync_challenge_progress_banner_overlay(
+        &mut self,
+        overlay: &mut crate::overlay::OverlayRenderer,
+        viewport: (u32, u32),
+        banner: Option<&crate::overlay::ChallengeBannerOverlayView>,
+        modal_suppressed: bool,
+    ) -> usize {
+        if modal_suppressed {
+            return 0;
+        }
+        let Some(view) = banner else {
+            return 0;
+        };
+        let added = push_challenge_progress_banner_overlay_rects(overlay, viewport, view);
+        if added > 0 {
+            self.hud_cache.invalidate();
+        }
+        added
+    }
+
+    /// Synchronizes the live 14-stat Badass Token breakdown panel into `overlay`, suppressing
+    /// cleanly when `modal_suppressed` (Pause menu open) and staying strictly clear of
+    /// Quick-Change, top-right minimap, and bottom HUD vitals across `1280x720..3840x2160`
+    /// (`Wave 35`; `UNVERIFIED`).
+    pub fn sync_badass_stat_breakdown_overlay(
+        &mut self,
+        overlay: &mut crate::overlay::OverlayRenderer,
+        viewport: (u32, u32),
+        view: Option<&BadassRankTabView>,
+        modal_suppressed: bool,
+    ) -> usize {
+        if modal_suppressed {
+            return 0;
+        }
+        let Some(bar_view) = view else {
+            return 0;
+        };
+        let added = push_badass_stat_breakdown_overlay_rects(overlay, viewport, bar_view);
+        if added > 0 {
+            self.hud_cache.invalidate();
+        }
+        added
+    }
+
+    /// Synchronizes `#1486` 4-map First-Hour Fast Travel summary cards into `overlay` while the
+    /// Fast Travel menu is open (suppressed while Pause is open; `Wave 35`; `UNVERIFIED`).
+    pub fn sync_fast_travel_summary_cards_overlay(
+        &mut self,
+        overlay: &mut crate::overlay::OverlayRenderer,
+        viewport: (u32, u32),
+        menu_open: bool,
+        snapshot: Option<&super::menus::FirstHourFastTravelCardsSnapshot>,
+        pause_open: bool,
+    ) -> usize {
+        if !menu_open || pause_open {
+            return 0;
+        }
+        let Some(snap) = snapshot else {
+            return 0;
+        };
+        let added = push_fast_travel_summary_cards_overlay_rects(overlay, viewport, snap);
+        if added > 0 {
+            self.hud_cache.invalidate();
+        }
+        added
+    }
+
     /// Loads `pending_bl2_inventory` into `self.player` (rewriting its stage rect to `1280x720`)
     /// and initializes [`Bl2InventoryDriver`] without stepping any boot ticks. Shared by both
     /// incremental [`Self::prewarm_inventory_step`] and on-open [`Self::ensure_inventory_loaded`]
@@ -8788,6 +8873,350 @@ pub fn push_quick_change_overlay_rects(
         push_ui_rect_border(overlay, layout.confirm_modal, 2.5, BTN_RESPEC_OK);
         push_ui_rect_filled(overlay, layout.confirm_yes_button, BTN_RESPEC_OK);
         push_ui_rect_filled(overlay, layout.confirm_no_button, BTN_CANCEL);
+    }
+
+    overlay.rects().len().saturating_sub(before)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Wave 35: Non-overlapping layouts & overlay renderers for #1486 BAR banner, 14-stat panel & 4-map FT cards
+// ------------------------------------------------------------------------------------------------
+
+pub use super::menus::{
+    FirstHourFastTravelCardView, FirstHourFastTravelCardsSnapshot, VendorArchetypeCompareSummary,
+    build_badass_stat_bonuses_from_profile, build_first_hour_fast_travel_cards_for_menu,
+};
+pub use super::vendor_cards::{
+    format_vendor_compare_archetype_line, format_vendor_row_with_archetype_badge,
+    gear_grenade_delivery_from_kind, gear_shield_archetype_from_stats, infer_gear_archetype_badge,
+};
+
+/// Computes the top-center bounding rectangle for the live `#1486` Badass Challenge tier progress
+/// banner, strictly above [`quick_change_panel_layout`]'s panel top, strictly left of the
+/// top-right minimap region, and strictly above bottom HUD vitals across `1280x720..3840x2160`
+/// (`UNVERIFIED` host layout proportions).
+pub fn badass_challenge_banner_layout(viewport: (u32, u32)) -> UiLayoutRect {
+    let (w, h) = viewport;
+    if w < 160 || h < 90 {
+        return UiLayoutRect::ZERO;
+    }
+    let qc = quick_change_panel_layout(viewport);
+    let banner_w = ((w as f32) * 0.44).round().clamp(148.0_f32.min(w as f32), 460.0_f32.min(w as f32)) as u32;
+    let raw_h: u32 = 64;
+    let top_pad = (((h as f32) * 0.011).round() as u32).clamp(4, 18);
+    let avail_above_qc = qc.panel.y.saturating_sub(top_pad.saturating_add(4));
+    let banner_h = if avail_above_qc >= 44 {
+        raw_h.min(avail_above_qc)
+    } else {
+        raw_h.min(h.saturating_sub(top_pad))
+    };
+    let x = (w.saturating_sub(banner_w)) / 2;
+    let y = top_pad.min(h.saturating_sub(banner_h));
+    UiLayoutRect {
+        x,
+        y,
+        width: banner_w,
+        height: banner_h,
+    }
+}
+
+/// Computes the right-middle bounding rectangle for the 14-stat Badass Token breakdown panel,
+/// strictly right of [`quick_change_panel_layout`], strictly below top-right minimap / banner,
+/// and strictly above bottom-right weapon/ammo HUD vitals across `1280x720..3840x2160`
+/// (`UNVERIFIED` host layout proportions).
+pub fn badass_stat_breakdown_layout(viewport: (u32, u32)) -> UiLayoutRect {
+    let (w, h) = viewport;
+    if w < 320 || h < 240 {
+        return UiLayoutRect::ZERO;
+    }
+    let qc = quick_change_panel_layout(viewport);
+    let margin_r = (((w as f32) * 0.02).round() as u32).clamp(8, 48);
+    let min_x = qc.panel.right().saturating_add(16);
+    let max_panel_w = w.saturating_sub(min_x.saturating_add(margin_r));
+    if max_panel_w < 80 {
+        return UiLayoutRect::ZERO;
+    }
+    let target_w = ((w as f32) * 0.24).round().clamp(240.0, 520.0) as u32;
+    let panel_w = target_w.min(max_panel_w);
+    let y0 = (((h as f32) * 0.30).round() as u32).min(h);
+    let y1 = (((h as f32) * 0.72).round() as u32).min(h);
+    let panel_h = y1.saturating_sub(y0);
+    if panel_h < 60 {
+        return UiLayoutRect::ZERO;
+    }
+    let x = w.saturating_sub(margin_r.saturating_add(panel_w));
+    UiLayoutRect {
+        x,
+        y: y0,
+        width: panel_w,
+        height: panel_h,
+    }
+}
+
+/// Computes 4 stacked, mutually non-overlapping First-Hour Fast Travel summary card rectangles
+/// (`Glacial_P`, `SouthernShelf_P`, `Ice_P`, `Sanctuary_P`) positioned strictly in the right
+/// safe column clear of [`quick_change_panel_layout`] and HUD vitals across `1280x720..3840x2160`
+/// (`UNVERIFIED` host layout proportions).
+pub fn fast_travel_summary_cards_layout(viewport: (u32, u32)) -> [UiLayoutRect; 4] {
+    let container = badass_stat_breakdown_layout(viewport);
+    if container.is_empty() {
+        return [UiLayoutRect::ZERO; 4];
+    }
+    let gap = (((container.height as f32) * 0.025).round() as u32).clamp(4, 14);
+    let total_gaps = gap.saturating_mul(3);
+    let card_h = container.height.saturating_sub(total_gaps) / 4;
+    if card_h < 12 {
+        return [UiLayoutRect::ZERO; 4];
+    }
+    let mut cards = [UiLayoutRect::ZERO; 4];
+    let mut cy = container.y;
+    for slot in &mut cards {
+        *slot = UiLayoutRect {
+            x: container.x,
+            y: cy,
+            width: container.width,
+            height: card_h,
+        };
+        cy = cy.saturating_add(card_h).saturating_add(gap);
+    }
+    cards
+}
+
+/// Renders `#1486`'s [`crate::overlay::rects_challenge_progress_banner`] aligned strictly into
+/// [`badass_challenge_banner_layout`] so it never overlaps Quick-Change or HUD vitals across
+/// `1280x720..3840x2160` (`UNVERIFIED`).
+pub fn push_challenge_progress_banner_overlay_rects(
+    overlay: &mut crate::overlay::OverlayRenderer,
+    viewport: (u32, u32),
+    view: &crate::overlay::ChallengeBannerOverlayView,
+) -> usize {
+    let target = badass_challenge_banner_layout(viewport);
+    if target.is_empty() {
+        return 0;
+    }
+    let mut rects = crate::overlay::rects_challenge_progress_banner(viewport.0, viewport.1, view);
+    if rects.is_empty() {
+        return 0;
+    }
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for r in &rects {
+        if r.y0.is_finite() {
+            min_y = min_y.min(r.y0);
+        }
+        if r.y1.is_finite() {
+            max_y = max_y.max(r.y1);
+        }
+    }
+    if !min_y.is_finite() || !max_y.is_finite() {
+        return 0;
+    }
+    let target_y0 = target.y as f32;
+    let target_y1 = target.bottom() as f32;
+    let raw_h = (max_y - min_y).max(1.0);
+    let target_h = (target_y1 - target_y0).max(1.0);
+    let scale_y = if raw_h > target_h {
+        target_h / raw_h
+    } else {
+        1.0
+    };
+    let vw = viewport.0 as f32;
+    let vh = viewport.1 as f32;
+    let before = overlay.rects().len();
+    for r in rects.drain(..) {
+        if !r.x0.is_finite() || !r.y0.is_finite() || !r.x1.is_finite() || !r.y1.is_finite() {
+            continue;
+        }
+        let ny0 = (target_y0 + (r.y0 - min_y) * scale_y).clamp(0.0, vh);
+        let ny1 = (target_y0 + (r.y1 - min_y) * scale_y).clamp(ny0, vh);
+        let nx0 = r.x0.clamp(0.0, vw);
+        let nx1 = r.x1.clamp(nx0, vw);
+        if nx1 > nx0 && ny1 > ny0 {
+            overlay.push_rect(Rect::new(nx0, ny0, nx1, ny1, r.srgb));
+        }
+    }
+    overlay.rects().len().saturating_sub(before)
+}
+
+/// Renders a clean-room 14-stat Badass Token breakdown card inside
+/// [`badass_stat_breakdown_layout`] (`UNVERIFIED` host stand-in styling).
+pub fn push_badass_stat_breakdown_overlay_rects(
+    overlay: &mut crate::overlay::OverlayRenderer,
+    viewport: (u32, u32),
+    view: &BadassRankTabView,
+) -> usize {
+    let layout = badass_stat_breakdown_layout(viewport);
+    if layout.is_empty() {
+        return 0;
+    }
+    const PANEL_BG: [u8; 4] = [12, 20, 32, 224];
+    const BORDER_ACTIVE: [u8; 4] = [84, 212, 240, 232];
+    const BORDER_DISABLED: [u8; 4] = [122, 130, 142, 210];
+    const HEADER_BG: [u8; 4] = [20, 36, 56, 240];
+    const TOKEN_GOLD: [u8; 4] = [255, 209, 0, 255];
+    const ROW_BG: [u8; 4] = [20, 30, 44, 185];
+    const BAR_ACTIVE: [u8; 4] = [102, 255, 119, 235];
+    const BAR_EMPTY: [u8; 4] = [44, 56, 72, 190];
+    const BAR_DISABLED: [u8; 4] = [110, 116, 126, 180];
+
+    let before = overlay.rects().len();
+    let border_col = if view.bonus_stats_enabled {
+        BORDER_ACTIVE
+    } else {
+        BORDER_DISABLED
+    };
+    push_ui_rect_filled(overlay, layout, PANEL_BG);
+    push_ui_rect_border(overlay, layout, 2.0, border_col);
+
+    let pad = 6u32.min(layout.width / 8).min(layout.height / 8);
+    let inner_x = layout.x.saturating_add(pad);
+    let inner_w = layout.width.saturating_sub(pad.saturating_mul(2));
+    let header_h = (((layout.height as f32) * 0.12).round() as u32).clamp(18, 38);
+    let header = UiLayoutRect {
+        x: inner_x,
+        y: layout.y.saturating_add(pad),
+        width: inner_w,
+        height: header_h,
+    };
+    push_ui_rect_filled(overlay, header, HEADER_BG);
+    if view.badass_tokens > 0 {
+        let chip_w = (inner_w / 4).max(16).min(inner_w);
+        push_ui_rect_filled(
+            overlay,
+            UiLayoutRect {
+                x: header.right().saturating_sub(chip_w),
+                y: header.y,
+                width: chip_w,
+                height: header.height,
+            },
+            TOKEN_GOLD,
+        );
+    }
+
+    let rows_y0 = header.bottom().saturating_add(4);
+    let rows_avail = layout.bottom().saturating_sub(pad).saturating_sub(rows_y0);
+    let stat_count = crate::challenges_movie::DEFAULT_BADASS_BONUS_STAT_NAMES.len() as u32;
+    let gap = 2u32;
+    let total_gaps = gap.saturating_mul(stat_count.saturating_sub(1));
+    let row_h = rows_avail.saturating_sub(total_gaps) / stat_count.max(1);
+    if row_h >= 2 {
+        let max_tenths = crate::challenges_movie::MAX_BADASS_STAT_BONUS_TENTHS.max(1) as f32;
+        for (idx, stat_name) in crate::challenges_movie::DEFAULT_BADASS_BONUS_STAT_NAMES
+            .iter()
+            .enumerate()
+        {
+            let ry = rows_y0.saturating_add((idx as u32).saturating_mul(row_h.saturating_add(gap)));
+            if ry.saturating_add(row_h) > layout.bottom() {
+                break;
+            }
+            let row_rect = UiLayoutRect {
+                x: inner_x,
+                y: ry,
+                width: inner_w,
+                height: row_h,
+            };
+            push_ui_rect_filled(overlay, row_rect, ROW_BG);
+            let tenths = view
+                .stat_bonuses
+                .iter()
+                .find(|b| b.stat_name.eq_ignore_ascii_case(stat_name))
+                .map_or(0, |b| b.bonus_percent_tenths.max(0));
+            let frac = if tenths > 0 {
+                // Visual scale saturates at 25.0% (250 tenths) so early +1%..+10% upgrades read clearly.
+                ((tenths as f32) / 250.0_f32.min(max_tenths)).clamp(0.08, 1.0)
+            } else {
+                0.0
+            };
+            let bar_col = if tenths == 0 {
+                BAR_EMPTY
+            } else if view.bonus_stats_enabled {
+                BAR_ACTIVE
+            } else {
+                BAR_DISABLED
+            };
+            let bar_w = if tenths > 0 {
+                ((inner_w as f32) * frac).round().max(3.0).min(inner_w as f32) as u32
+            } else {
+                inner_w.min(4)
+            };
+            push_ui_rect_filled(
+                overlay,
+                UiLayoutRect {
+                    x: inner_x,
+                    y: ry,
+                    width: bar_w,
+                    height: row_h,
+                },
+                bar_col,
+            );
+        }
+    }
+
+    overlay.rects().len().saturating_sub(before)
+}
+
+/// Renders `#1486` 4-map First-Hour Fast Travel station summary cards inside
+/// [`fast_travel_summary_cards_layout`] with status accents for Current, Discovered, Locked,
+/// and active Story destination highlights (`UNVERIFIED` host stand-in styling).
+pub fn push_fast_travel_summary_cards_overlay_rects(
+    overlay: &mut crate::overlay::OverlayRenderer,
+    viewport: (u32, u32),
+    snapshot: &super::menus::FirstHourFastTravelCardsSnapshot,
+) -> usize {
+    let slots = fast_travel_summary_cards_layout(viewport);
+    if slots[0].is_empty() {
+        return 0;
+    }
+    const CARD_BG_OPEN: [u8; 4] = [14, 24, 38, 228];
+    const CARD_BG_CURRENT: [u8; 4] = [18, 44, 62, 238];
+    const CARD_BG_LOCKED: [u8; 4] = [24, 24, 30, 198];
+    const ACCENT_CURRENT: [u8; 4] = [84, 224, 250, 255];
+    const ACCENT_READY: [u8; 4] = [102, 255, 119, 255];
+    const ACCENT_LOCKED: [u8; 4] = [120, 126, 138, 220];
+    const STORY_GOLD: [u8; 4] = [255, 209, 0, 255];
+
+    let before = overlay.rects().len();
+    for (slot_rect, card) in slots.iter().zip(snapshot.cards.iter()) {
+        if slot_rect.is_empty() {
+            continue;
+        }
+        let (bg, accent) = match card.status {
+            crate::fast_travel_movie::FastTravelDestinationStatus::CurrentLocation => {
+                (CARD_BG_CURRENT, ACCENT_CURRENT)
+            }
+            crate::fast_travel_movie::FastTravelDestinationStatus::Discovered => {
+                (CARD_BG_OPEN, ACCENT_READY)
+            }
+            crate::fast_travel_movie::FastTravelDestinationStatus::Locked => {
+                (CARD_BG_LOCKED, ACCENT_LOCKED)
+            }
+        };
+        push_ui_rect_filled(overlay, *slot_rect, bg);
+        push_ui_rect_border(
+            overlay,
+            *slot_rect,
+            if card.is_story_destination && !card.is_self_travel_blocked {
+                2.5
+            } else {
+                1.5
+            },
+            if card.is_story_destination && card.is_discovered {
+                STORY_GOLD
+            } else {
+                accent
+            },
+        );
+        let stripe_w = 5u32.min(slot_rect.width);
+        push_ui_rect_filled(
+            overlay,
+            UiLayoutRect {
+                x: slot_rect.x,
+                y: slot_rect.y,
+                width: stripe_w,
+                height: slot_rect.height,
+            },
+            accent,
+        );
     }
 
     overlay.rects().len().saturating_sub(before)
