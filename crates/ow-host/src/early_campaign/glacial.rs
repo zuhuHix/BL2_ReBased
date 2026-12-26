@@ -6805,6 +6805,29 @@ impl EarlyCampaignController {
         let gate_flipped = kd_defeated || self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
 
         if got_gun || gate_flipped || kd_defeated || eye_returned {
+            if self.eye_rip_cutscene.is_some() {
+                self.eye_rip_cutscene = None;
+                repairs += 1;
+            }
+            if !matches!(self.opening_phase, OpeningCinematicPhase::Complete) {
+                self.opening_phase = OpeningCinematicPhase::Complete;
+                self.wake_elapsed_sec = None;
+                repairs += 1;
+            }
+            if !self.pistol_cabinet_unlocked {
+                self.pistol_cabinet_unlocked = true;
+                repairs += 1;
+            }
+            if self.glacial_escort_stage != GlacialEscortStage::Completed {
+                self.glacial_escort_stage = GlacialEscortStage::Completed;
+                self.glacial_waiting_at_rendezvous = false;
+                repairs += 1;
+            }
+            if !eye_returned && !self.claptrap_blinded {
+                self.claptrap_blinded = true;
+                stamp_claptrap_blind_idle(&mut self.actors);
+                repairs += 1;
+            }
             if self.save.mark_story_flag(FLAG_HUD_BOOTED) {
                 repairs += 1;
             }

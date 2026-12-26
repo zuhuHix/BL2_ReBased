@@ -594,8 +594,15 @@ fn sanitize_patrol_loop(raw: &[[f32; 3]]) -> Option<(Vec<[f32; 3]>, f64)> {
         }
         pts.push(p);
     }
-    while pts.len() >= 2 && dist_3d_f64(pts[0], *pts.last().unwrap()) < 1.0 {
-        pts.pop();
+    while pts.len() >= 2 {
+        let Some(&last) = pts.last() else {
+            break;
+        };
+        if dist_3d_f64(pts[0], last) < 1.0 {
+            pts.pop();
+        } else {
+            break;
+        }
     }
     if pts.len() < 2 {
         return None;
