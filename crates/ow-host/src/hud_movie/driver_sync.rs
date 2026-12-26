@@ -4191,8 +4191,26 @@ impl Bl2HudDriver {
                     self.set_bool(player, &format!("{prefix}slag"), boss.slagged)?;
                     self.set_bool(player, &format!("{prefix}phaselocked"), boss.phaselocked)?;
                     self.set_string(player, &format!("{prefix}afflictions"), &aff_tags)?;
+                    let proc_mask = ElementalProcMask::from_boss_flags(
+                        boss.burning,
+                        boss.electrocuted,
+                        boss.corroding,
+                        boss.slagged,
+                    );
+                    self.set_number(
+                        player,
+                        &format!("{prefix}proc_mask"),
+                        f64::from(proc_mask.bits()),
+                    )?;
+                    self.set_string(
+                        player,
+                        &format!("{prefix}proc_tokens"),
+                        &proc_mask.to_serialized_tokens(),
+                    )?;
                 } else {
                     let _ = self.set_bool(player, &format!("{prefix}visible"), false);
+                    let _ = self.set_number(player, &format!("{prefix}proc_mask"), 0.0);
+                    let _ = self.set_string(player, &format!("{prefix}proc_tokens"), "");
                 }
             }
         } else {
@@ -4212,9 +4230,444 @@ impl Bl2HudDriver {
         for i in 0..crate::overlay::MAX_BOSS_HEALTH_BARS {
             let prefix = format!("{HUD_BOSS_BAR_ROOT_CLIP}.s{i}_");
             let _ = self.set_bool(player, &format!("{prefix}visible"), false);
+            let _ = self.set_number(player, &format!("{prefix}proc_mask"), 0.0);
+            let _ = self.set_string(player, &format!("{prefix}proc_tokens"), "");
         }
         Ok(())
     }
+
+    /// Synchronizes active elemental status proc icon badges beside the native target-enemy
+    /// health bar (`p1.ring`) into `_root.__ow_ring_procs` (Wave 37; visual colors/layout
+    /// **UNVERIFIED** against running `Borderlands2.exe`).
+    pub(super) fn sync_target_enemy_proc_icons(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        allow_visible: bool,
+        procs: ElementalProcMask,
+    ) -> Result<(), MovieError> {
+        self.sync_elemental_proc_strip(player, ElementalProcStripTarget::Ring, allow_visible, procs)
+    }
+
+    /// Synchronizes active elemental status proc icon badges beside the native dedicated boss
+    /// health bar (`p1.bossModule`) into `_root.__ow_boss_procs` (Wave 37; visual colors/layout
+    /// **UNVERIFIED** against running `Borderlands2.exe`).
+    pub(super) fn sync_boss_enemy_proc_icons(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        allow_visible: bool,
+        procs: ElementalProcMask,
+    ) -> Result<(), MovieError> {
+        self.sync_elemental_proc_strip(player, ElementalProcStripTarget::Boss, allow_visible, procs)
+    }
+
+    fn sync_elemental_proc_strip(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        strip: ElementalProcStripTarget,
+        allow_visible: bool,
+        raw_procs: ElementalProcMask,
+    ) -> Result<(), MovieError> {
+        let (root_clip, root_depth, target_bar, origin, badge_size, badge_gap) = match strip {
+            ElementalProcStripTarget::Ring => (
+                HUD_RING_PROC_ICONS_CLIP,
+                HUD_RING_PROC_ICONS_DEPTH,
+                "ring",
+                HUD_RING_PROC_ICON_ORIGIN,
+                HUD_RING_PROC_ICON_SIZE,
+                HUD_RING_PROC_ICON_GAP,
+            ),
+            ElementalProcStripTarget::Boss => (
+                HUD_BOSS_PROC_ICONS_CLIP,
+                HUD_BOSS_PROC_ICONS_DEPTH,
+                "bossModule",
+                HUD_BOSS_PROC_ICON_ORIGIN,
+                HUD_BOSS_PROC_ICON_SIZE,
+                HUD_BOSS_PROC_ICON_GAP,
+            ),
+        };
+
+        let effective_mask = if allow_visible {
+            raw_procs
+        } else {
+            ElementalProcMask::EMPTY
+        };
+        let desired_visible = !effective_mask.is_empty();
+
+        let (prev_mask, prev_vis, created, failed) = match strip {
+            ElementalProcStripTarget::Ring => (
+                self.last.ring_proc_icons_mask,
+                self.last.ring_proc_icons_visible,
+                self.last.ring_proc_icons_created,
+                self.last.ring_proc_icons_failed,
+            ),
+            ElementalProcStripTarget::Boss => (
+                self.last.boss_proc_icons_mask,
+                self.last.boss_proc_icons_visible,
+                self.last.boss_proc_icons_created,
+                self.last.boss_proc_icons_failed,
+            ),
+        };
+
+        if prev_mask == Some(effective_mask) && prev_vis == Some(desired_visible) {
+            return Ok(());
+        }
+
+        let layouts = compute_elemental_proc_badge_layouts(
+            effective_mask,
+            origin,
+            badge_size,
+            badge_gap,
+        );
+        let serialized = effective_mask.to_serialized_tokens();
+        let count = layouts.len().min(MAX_ELEMENTAL_PROC_ICONS);
+
+        let mut use_clip = created;
+        if !use_clip && !failed {
+            let exists = player
+                .get_variable(self.movie, &format!("{root_clip}._name"))
+                .ok()
+                .is_some_and(|v| matches!(v, AsValue::String(ref s) if !s.is_empty()));
+            if exists {
+                use_clip = true;
+            } else if desired_visible {
+                let invoked = self.invoke_raw(
+                    player,
+                    "createEmptyMovieClip",
+                    &[
+                        AsValue::String(root_clip.to_string()),
+                        AsValue::Number(root_depth),
+                    ],
+                );
+                let verified = invoked.is_ok()
+                    && player
+                        .get_variable(self.movie, &format!("{root_clip}._name"))
+                        .ok()
+                        .is_some_and(|v| matches!(v, AsValue::String(ref s) if !s.is_empty()));
+                if verified {
+                    use_clip = true;
+                    let _ = self.set_string(player, &format!("{root_clip}.target_bar"), target_bar);
+                } else {
+                    match strip {
+                        ElementalProcStripTarget::Ring => {
+                            self.last.ring_proc_icons_failed = true;
+                        }
+                        ElementalProcStripTarget::Boss => {
+                            self.last.boss_proc_icons_failed = true;
+                        }
+                    }
+                }
+            }
+            if use_clip {
+                match strip {
+                    ElementalProcStripTarget::Ring => {
+                        self.last.ring_proc_icons_created = true;
+                    }
+                    ElementalProcStripTarget::Boss => {
+                        self.last.boss_proc_icons_created = true;
+                    }
+                }
+            }
+        }
+
+        if use_clip {
+            let _ = self.set_bool(player, &format!("{root_clip}._visible"), desired_visible);
+            self.set_number(player, &format!("{root_clip}.count"), count as f64)?;
+            self.set_number(
+                player,
+                &format!("{root_clip}.mask"),
+                f64::from(effective_mask.bits()),
+            )?;
+            self.set_string(player, &format!("{root_clip}.serialized"), &serialized)?;
+            self.set_string(player, &format!("{root_clip}.target_bar"), target_bar)?;
+
+            for i in 0..MAX_ELEMENTAL_PROC_ICONS {
+                let prefix = format!("{root_clip}.s{i}_");
+                let slot_path = format!("{root_clip}.slot{i}");
+                let bg_path = format!("{slot_path}.bg");
+                let prev_kind = match strip {
+                    ElementalProcStripTarget::Ring => {
+                        self.last.ring_proc_slot_kinds.get(i).copied().flatten()
+                    }
+                    ElementalProcStripTarget::Boss => {
+                        self.last.boss_proc_slot_kinds.get(i).copied().flatten()
+                    }
+                };
+
+                if let Some(layout) = layouts.get(i) {
+                    let kind = layout.kind;
+                    let slot_exists = player
+                        .get_variable(self.movie, &format!("{slot_path}._name"))
+                        .ok()
+                        .is_some_and(|v| matches!(v, AsValue::String(ref s) if !s.is_empty()));
+                    if !slot_exists {
+                        let slot_name = format!("slot{i}");
+                        let _ = self.invoke_raw(
+                            player,
+                            &format!("{root_clip}.createEmptyMovieClip"),
+                            &[AsValue::String(slot_name), AsValue::Number((i + 1) as f64)],
+                        );
+                        let _ = self.invoke_raw(
+                            player,
+                            &format!("{slot_path}.createEmptyMovieClip"),
+                            &[AsValue::String("bg".to_string()), AsValue::Number(1.0)],
+                        );
+                    }
+
+                    self.set_bool(player, &format!("{prefix}visible"), true)?;
+                    self.set_string(player, &format!("{prefix}kind"), kind.token())?;
+                    self.set_string(player, &format!("{prefix}short_tag"), kind.short_tag())?;
+                    self.set_string(player, &format!("{prefix}label"), kind.label())?;
+                    self.set_string(player, &format!("{prefix}color_hex"), kind.color_hex())?;
+                    self.set_number(
+                        player,
+                        &format!("{prefix}color_rgb"),
+                        f64::from(kind.color_rgb()),
+                    )?;
+                    self.set_number(player, &format!("{prefix}x"), layout.x)?;
+                    self.set_number(player, &format!("{prefix}y"), layout.y)?;
+
+                    let _ = self.set_bool(player, &format!("{slot_path}._visible"), true);
+                    let _ = self.set_number(player, &format!("{slot_path}._x"), layout.x);
+                    let _ = self.set_number(player, &format!("{slot_path}._y"), layout.y);
+                    let _ = self.set_string(player, &format!("{slot_path}.kind"), kind.token());
+                    let _ = self.set_string(player, &format!("{slot_path}.color_hex"), kind.color_hex());
+                    let _ = self.set_number(
+                        player,
+                        &format!("{slot_path}.color_rgb"),
+                        f64::from(kind.color_rgb()),
+                    );
+
+                    if prev_kind != Some(kind) || !slot_exists {
+                        let _ = self.invoke_raw(player, &format!("{bg_path}.clear"), &[]);
+                        self.draw_elemental_proc_badge(player, &bg_path, kind, layout.size)?;
+                    }
+                    match strip {
+                        ElementalProcStripTarget::Ring => {
+                            if let Some(slot) = self.last.ring_proc_slot_kinds.get_mut(i) {
+                                *slot = Some(kind);
+                            }
+                        }
+                        ElementalProcStripTarget::Boss => {
+                            if let Some(slot) = self.last.boss_proc_slot_kinds.get_mut(i) {
+                                *slot = Some(kind);
+                            }
+                        }
+                    }
+                } else {
+                    self.set_bool(player, &format!("{prefix}visible"), false)?;
+                    self.set_string(player, &format!("{prefix}kind"), "")?;
+                    if prev_kind.is_some() {
+                        let _ = self.invoke_raw(player, &format!("{bg_path}.clear"), &[]);
+                    }
+                    let _ = self.set_bool(player, &format!("{slot_path}._visible"), false);
+                    match strip {
+                        ElementalProcStripTarget::Ring => {
+                            if let Some(slot) = self.last.ring_proc_slot_kinds.get_mut(i) {
+                                *slot = None;
+                            }
+                        }
+                        ElementalProcStripTarget::Boss => {
+                            if let Some(slot) = self.last.boss_proc_slot_kinds.get_mut(i) {
+                                *slot = None;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // Fallback for minimal synthetic SWFs without `createEmptyMovieClip`.
+            self.set_bool(player, &format!("{root_clip}_visible"), desired_visible)?;
+            self.set_number(player, &format!("{root_clip}_count"), count as f64)?;
+            self.set_number(
+                player,
+                &format!("{root_clip}_mask"),
+                f64::from(effective_mask.bits()),
+            )?;
+            self.set_string(player, &format!("{root_clip}_serialized"), &serialized)?;
+            self.set_string(player, &format!("{root_clip}_target_bar"), target_bar)?;
+            for i in 0..MAX_ELEMENTAL_PROC_ICONS {
+                let prefix = format!("{root_clip}_s{i}_");
+                if let Some(layout) = layouts.get(i) {
+                    let kind = layout.kind;
+                    self.set_bool(player, &format!("{prefix}visible"), true)?;
+                    self.set_string(player, &format!("{prefix}kind"), kind.token())?;
+                    self.set_string(player, &format!("{prefix}short_tag"), kind.short_tag())?;
+                    self.set_string(player, &format!("{prefix}color_hex"), kind.color_hex())?;
+                    self.set_number(
+                        player,
+                        &format!("{prefix}color_rgb"),
+                        f64::from(kind.color_rgb()),
+                    )?;
+                    self.set_number(player, &format!("{prefix}x"), layout.x)?;
+                    self.set_number(player, &format!("{prefix}y"), layout.y)?;
+                } else {
+                    self.set_bool(player, &format!("{prefix}visible"), false)?;
+                    self.set_string(player, &format!("{prefix}kind"), "")?;
+                }
+            }
+        }
+
+        match strip {
+            ElementalProcStripTarget::Ring => {
+                self.last.ring_proc_icons_mask = Some(effective_mask);
+                self.last.ring_proc_icons_visible = Some(desired_visible);
+            }
+            ElementalProcStripTarget::Boss => {
+                self.last.boss_proc_icons_mask = Some(effective_mask);
+                self.last.boss_proc_icons_visible = Some(desired_visible);
+            }
+        }
+        Ok(())
+    }
+
+    /// Draws a chamfered dark badge with a colored elemental border and crisp vector glyph
+    /// inside `clip_path` using pure arithmetic (zero trig, **UNVERIFIED** visual geometry
+    /// against running `Borderlands2.exe`).
+    fn draw_elemental_proc_badge(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        clip_path: &str,
+        kind: ElementalProcKind,
+        size: f64,
+    ) -> Result<(), MovieError> {
+        const BADGE_BG_RGB: u32 = 0x0B0F14;
+        const BADGE_BG_ALPHA: f64 = 90.0;
+        const BORDER_WIDTH: f64 = 1.5;
+        let s = if size.is_finite() && size > 4.0 {
+            size
+        } else {
+            HUD_RING_PROC_ICON_SIZE
+        };
+        let c = s * 0.18;
+        let frame_pts = [
+            (c, 0.0),
+            (s - c, 0.0),
+            (s, c),
+            (s, s - c),
+            (s - c, s),
+            (c, s),
+            (0.0, s - c),
+            (0.0, c),
+        ];
+        self.draw_boss_card_polygon(
+            player,
+            clip_path,
+            BADGE_BG_RGB,
+            BADGE_BG_ALPHA,
+            Some((BORDER_WIDTH, kind.color_rgb(), 100.0)),
+            &frame_pts,
+        )?;
+
+        let accent = kind.color_rgb();
+        let p = |nx: f64, ny: f64| (nx * s, ny * s);
+        match kind {
+            ElementalProcKind::Fire => {
+                // Stylized twin-lick flame + warm inner ember core.
+                let outer = [
+                    p(0.50, 0.16),
+                    p(0.68, 0.42),
+                    p(0.74, 0.62),
+                    p(0.62, 0.82),
+                    p(0.38, 0.82),
+                    p(0.26, 0.62),
+                    p(0.34, 0.44),
+                    p(0.42, 0.50),
+                ];
+                let core = [
+                    p(0.50, 0.42),
+                    p(0.60, 0.62),
+                    p(0.50, 0.78),
+                    p(0.40, 0.62),
+                ];
+                self.draw_boss_card_polygon(player, clip_path, accent, 100.0, None, &outer)?;
+                self.draw_boss_card_polygon(player, clip_path, 0xFFE082, 95.0, None, &core)
+            }
+            ElementalProcKind::Shock => {
+                // Electric zigzag bolt + bright cyan-white core.
+                let bolt = [
+                    p(0.58, 0.15),
+                    p(0.30, 0.54),
+                    p(0.50, 0.54),
+                    p(0.40, 0.85),
+                    p(0.72, 0.44),
+                    p(0.52, 0.44),
+                ];
+                self.draw_boss_card_polygon(
+                    player,
+                    clip_path,
+                    accent,
+                    100.0,
+                    Some((0.75, 0xD8F6FF, 85.0)),
+                    &bolt,
+                )
+            }
+            ElementalProcKind::Corrosive => {
+                // Acid hazard droplet + bright highlight core.
+                let drop = [
+                    p(0.50, 0.16),
+                    p(0.72, 0.54),
+                    p(0.68, 0.74),
+                    p(0.50, 0.84),
+                    p(0.32, 0.74),
+                    p(0.28, 0.54),
+                ];
+                let core = [
+                    p(0.50, 0.44),
+                    p(0.59, 0.62),
+                    p(0.50, 0.74),
+                    p(0.41, 0.62),
+                ];
+                self.draw_boss_card_polygon(player, clip_path, accent, 100.0, None, &drop)?;
+                self.draw_boss_card_polygon(player, clip_path, 0xC8FFB8, 88.0, None, &core)
+            }
+            ElementalProcKind::Slag => {
+                // Faceted violet slag crystal + bright inner diamond.
+                let crystal = [
+                    p(0.50, 0.14),
+                    p(0.76, 0.38),
+                    p(0.76, 0.62),
+                    p(0.50, 0.86),
+                    p(0.24, 0.62),
+                    p(0.24, 0.38),
+                ];
+                let core = [
+                    p(0.50, 0.30),
+                    p(0.64, 0.50),
+                    p(0.50, 0.70),
+                    p(0.36, 0.50),
+                ];
+                self.draw_boss_card_polygon(player, clip_path, accent, 100.0, None, &crystal)?;
+                self.draw_boss_card_polygon(player, clip_path, 0xECC8FF, 92.0, None, &core)
+            }
+            ElementalProcKind::Explosive => {
+                // 4-point starburst diamond.
+                let star = [
+                    p(0.50, 0.14),
+                    p(0.58, 0.42),
+                    p(0.86, 0.50),
+                    p(0.58, 0.58),
+                    p(0.50, 0.86),
+                    p(0.42, 0.58),
+                    p(0.14, 0.50),
+                    p(0.42, 0.42),
+                ];
+                self.draw_boss_card_polygon(
+                    player,
+                    clip_path,
+                    accent,
+                    100.0,
+                    Some((0.75, 0xFFF3B8, 90.0)),
+                    &star,
+                )
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ElementalProcStripTarget {
+    Ring,
+    Boss,
 }
 
 fn hud_toast_accent_rgb(kind: HudToastKind) -> u32 {

@@ -2476,6 +2476,312 @@ pub struct BossEnemyHudState {
     pub has_shield: bool,
 }
 
+/// Persistent `_root` MovieClip name for active elemental status proc icons beside `p1.ring`
+/// (Wave 37; visual layout and colors **UNVERIFIED** against running `Borderlands2.exe`).
+pub const HUD_RING_PROC_ICONS_CLIP: &str = "__ow_ring_procs";
+/// Depth on `_root` for [`HUD_RING_PROC_ICONS_CLIP`] (above `__ow_boss_bar` at `19_280`,
+/// below `__ow_boss_card` at `19_500`; **UNVERIFIED**).
+pub(super) const HUD_RING_PROC_ICONS_DEPTH: f64 = 19_285.0;
+/// Persistent `_root` MovieClip name for active elemental status proc icons beside `p1.bossModule`
+/// (Wave 37; visual layout and colors **UNVERIFIED** against running `Borderlands2.exe`).
+pub const HUD_BOSS_PROC_ICONS_CLIP: &str = "__ow_boss_procs";
+/// Depth on `_root` for [`HUD_BOSS_PROC_ICONS_CLIP`] (above `__ow_ring_procs` at `19_285`,
+/// below `__ow_boss_card` at `19_500`; **UNVERIFIED**).
+pub(super) const HUD_BOSS_PROC_ICONS_DEPTH: f64 = 19_290.0;
+/// Maximum simultaneous elemental status proc icon slots per target/boss bar.
+pub const MAX_ELEMENTAL_PROC_ICONS: usize = 5;
+/// Top-left `1280x720` stage anchor `(x, y)` for the `p1.ring` elemental proc icon strip
+/// (**UNVERIFIED** against running `Borderlands2.exe`).
+pub const HUD_RING_PROC_ICON_ORIGIN: (f64, f64) = (776.0, 72.0);
+/// Badge square side length (stage px) for `p1.ring` elemental proc icons (**UNVERIFIED**).
+pub const HUD_RING_PROC_ICON_SIZE: f64 = 22.0;
+/// Horizontal gap (stage px) between stacked `p1.ring` elemental proc icons (**UNVERIFIED**).
+pub const HUD_RING_PROC_ICON_GAP: f64 = 4.0;
+/// Top-left `1280x720` stage anchor `(x, y)` for the `p1.bossModule` elemental proc icon strip
+/// (**UNVERIFIED** against running `Borderlands2.exe`).
+pub const HUD_BOSS_PROC_ICON_ORIGIN: (f64, f64) = (920.0, 22.0);
+/// Badge square side length (stage px) for `p1.bossModule` elemental proc icons (**UNVERIFIED**).
+pub const HUD_BOSS_PROC_ICON_SIZE: f64 = 24.0;
+/// Horizontal gap (stage px) between stacked `p1.bossModule` elemental proc icons (**UNVERIFIED**).
+pub const HUD_BOSS_PROC_ICON_GAP: f64 = 4.0;
+
+/// Canonical elemental status proc kind displayed as a color-coded status glyph beside BL2's
+/// target-enemy health bar (`p1.ring`) and dedicated boss health bar (`p1.bossModule`).
+///
+/// Colors, glyph geometry, and screen anchors are clean-room stand-ins (**UNVERIFIED** against
+/// running `Borderlands2.exe`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ElementalProcKind {
+    Fire,
+    Shock,
+    Corrosive,
+    Slag,
+    Explosive,
+}
+
+impl ElementalProcKind {
+    /// Canonical display stacking order for multi-proc badges beside HP bars (**UNVERIFIED**).
+    pub const ALL: [Self; MAX_ELEMENTAL_PROC_ICONS] = [
+        Self::Fire,
+        Self::Shock,
+        Self::Corrosive,
+        Self::Slag,
+        Self::Explosive,
+    ];
+
+    /// Single-bit mask value inside [`ElementalProcMask`].
+    pub const fn bit(self) -> u8 {
+        match self {
+            Self::Fire => 1 << 0,
+            Self::Shock => 1 << 1,
+            Self::Corrosive => 1 << 2,
+            Self::Slag => 1 << 3,
+            Self::Explosive => 1 << 4,
+        }
+    }
+
+    /// Lowercase machine token for serialized Scaleform state.
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Fire => "fire",
+            Self::Shock => "shock",
+            Self::Corrosive => "corrosive",
+            Self::Slag => "slag",
+            Self::Explosive => "explosive",
+        }
+    }
+
+    /// Compact 3-letter uppercase glyph tag (**UNVERIFIED**).
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            Self::Fire => "FIR",
+            Self::Shock => "SHK",
+            Self::Corrosive => "COR",
+            Self::Slag => "SLG",
+            Self::Explosive => "EXP",
+        }
+    }
+
+    /// Full uppercase label for accessibility/inspection metadata (**UNVERIFIED**).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Fire => "FIRE",
+            Self::Shock => "SHOCK",
+            Self::Corrosive => "CORROSIVE",
+            Self::Slag => "SLAG",
+            Self::Explosive => "EXPLOSIVE",
+        }
+    }
+
+    /// Clean-room packed `0xRRGGBB` accent color matching [`DamageNumberElement::color_hex`]
+    /// (Fire = warm orange-red, Shock = electric cyan-blue, Corrosive = acid green,
+    /// Slag = bright violet-purple, Explosive = amber gold; **UNVERIFIED** against running
+    /// `Borderlands2.exe`).
+    pub const fn color_rgb(self) -> u32 {
+        match self {
+            Self::Fire => 0xFF6A1A,
+            Self::Shock => 0x38B6FF,
+            Self::Corrosive => 0x5CFF47,
+            Self::Slag => 0xC05CFF,
+            Self::Explosive => 0xFFD84D,
+        }
+    }
+
+    /// Clean-room `#RRGGBB` accent hex string (**UNVERIFIED** against running `Borderlands2.exe`).
+    pub const fn color_hex(self) -> &'static str {
+        match self {
+            Self::Fire => "#FF6A1A",
+            Self::Shock => "#38B6FF",
+            Self::Corrosive => "#5CFF47",
+            Self::Slag => "#C05CFF",
+            Self::Explosive => "#FFD84D",
+        }
+    }
+}
+
+/// Bitmask of active elemental status procs displayed beside BL2's target-enemy bar (`p1.ring`)
+/// and dedicated boss bar (`p1.bossModule`).
+///
+/// `Default` is [`Self::EMPTY`] so existing callers remain unchanged. Visual colors, glyph shapes,
+/// and placement are **UNVERIFIED** against running `Borderlands2.exe`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ElementalProcMask(u8);
+
+impl ElementalProcMask {
+    const ALL_VALID_BITS: u8 = (1 << MAX_ELEMENTAL_PROC_ICONS) - 1;
+
+    pub const EMPTY: Self = Self(0);
+    pub const FIRE: Self = Self(ElementalProcKind::Fire.bit());
+    pub const SHOCK: Self = Self(ElementalProcKind::Shock.bit());
+    pub const CORROSIVE: Self = Self(ElementalProcKind::Corrosive.bit());
+    pub const SLAG: Self = Self(ElementalProcKind::Slag.bit());
+    pub const EXPLOSIVE: Self = Self(ElementalProcKind::Explosive.bit());
+
+    /// Builds a mask from raw bits, truncating any unknown upper bits.
+    pub const fn from_bits_truncate(bits: u8) -> Self {
+        Self(bits & Self::ALL_VALID_BITS)
+    }
+
+    /// Returns the sanitized bit representation.
+    pub const fn bits(self) -> u8 {
+        self.0 & Self::ALL_VALID_BITS
+    }
+
+    /// Returns `true` when no elemental proc flags are active.
+    pub const fn is_empty(self) -> bool {
+        self.bits() == 0
+    }
+
+    /// Returns `true` when `kind` is active in this mask.
+    pub const fn contains(self, kind: ElementalProcKind) -> bool {
+        (self.0 & kind.bit()) != 0
+    }
+
+    /// Returns a copy of `self` with `kind` enabled.
+    pub const fn with(self, kind: ElementalProcKind) -> Self {
+        Self((self.0 & Self::ALL_VALID_BITS) | kind.bit())
+    }
+
+    /// Returns a copy of `self` with `kind` disabled.
+    pub const fn without(self, kind: ElementalProcKind) -> Self {
+        Self((self.0 & Self::ALL_VALID_BITS) & !kind.bit())
+    }
+
+    /// Returns the union of two proc masks.
+    pub const fn union(self, other: Self) -> Self {
+        Self((self.0 | other.0) & Self::ALL_VALID_BITS)
+    }
+
+    /// Sets or clears `kind` in place.
+    pub fn set(&mut self, kind: ElementalProcKind, active: bool) {
+        if active {
+            self.insert(kind);
+        } else {
+            self.remove(kind);
+        }
+    }
+
+    /// Enables `kind` in place.
+    pub fn insert(&mut self, kind: ElementalProcKind) {
+        self.0 = (self.0 & Self::ALL_VALID_BITS) | kind.bit();
+    }
+
+    /// Disables `kind` in place.
+    pub fn remove(&mut self, kind: ElementalProcKind) {
+        self.0 = (self.0 & Self::ALL_VALID_BITS) & !kind.bit();
+    }
+
+    /// Clears all active proc flags in place.
+    pub fn clear(&mut self) {
+        self.0 = 0;
+    }
+
+    /// Number of active elemental proc flags (`0..=MAX_ELEMENTAL_PROC_ICONS`).
+    pub fn count(self) -> usize {
+        self.bits().count_ones() as usize
+    }
+
+    /// Lists active proc kinds in canonical stacking order (`Fire`, `Shock`, `Corrosive`,
+    /// `Slag`, `Explosive`).
+    pub fn active_procs(self) -> Vec<ElementalProcKind> {
+        ElementalProcKind::ALL
+            .into_iter()
+            .filter(|&k| self.contains(k))
+            .collect()
+    }
+
+    /// Constructs a mask from the 4 elemental DoT/debuff booleans used on `BossHealthBarView`.
+    pub const fn from_boss_flags(
+        burning: bool,
+        electrocuted: bool,
+        corroding: bool,
+        slagged: bool,
+    ) -> Self {
+        let mut bits = 0u8;
+        if burning {
+            bits |= ElementalProcKind::Fire.bit();
+        }
+        if electrocuted {
+            bits |= ElementalProcKind::Shock.bit();
+        }
+        if corroding {
+            bits |= ElementalProcKind::Corrosive.bit();
+        }
+        if slagged {
+            bits |= ElementalProcKind::Slag.bit();
+        }
+        Self(bits)
+    }
+
+    /// Serializes active procs as comma-separated lowercase tokens (e.g. `"fire,slag"`).
+    pub fn to_serialized_tokens(self) -> String {
+        self.active_procs()
+            .into_iter()
+            .map(ElementalProcKind::token)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+}
+
+impl std::ops::BitOr for ElementalProcMask {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
+impl std::ops::BitOrAssign for ElementalProcMask {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 = (self.0 | rhs.0) & Self::ALL_VALID_BITS;
+    }
+}
+
+/// Computed `1280x720` stage placement for a single stacked elemental proc badge
+/// (**UNVERIFIED** against running `Borderlands2.exe`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElementalProcBadgeLayout {
+    pub slot_index: usize,
+    pub kind: ElementalProcKind,
+    pub x: f64,
+    pub y: f64,
+    pub size: f64,
+}
+
+/// Computes horizontal non-overlapping badge placements for `mask` starting at `origin`
+/// (**UNVERIFIED** against running `Borderlands2.exe`).
+pub fn compute_elemental_proc_badge_layouts(
+    mask: ElementalProcMask,
+    origin: (f64, f64),
+    size: f64,
+    gap: f64,
+) -> Vec<ElementalProcBadgeLayout> {
+    let safe_size = if size.is_finite() && size > 0.0 {
+        size
+    } else {
+        HUD_RING_PROC_ICON_SIZE
+    };
+    let safe_gap = if gap.is_finite() && gap >= 0.0 {
+        gap
+    } else {
+        HUD_RING_PROC_ICON_GAP
+    };
+    let step = safe_size + safe_gap;
+    mask.active_procs()
+        .into_iter()
+        .take(MAX_ELEMENTAL_PROC_ICONS)
+        .enumerate()
+        .map(|(slot_index, kind)| ElementalProcBadgeLayout {
+            slot_index,
+            kind,
+            x: origin.0 + (slot_index as f64) * step,
+            y: origin.1,
+            size: safe_size,
+        })
+        .collect()
+}
+
 /// Maps a `0.0..=1.0` fill fraction onto BL2's 100-frame enemy/boss health & shield bars
 /// (`p1.ring.health` Sprite 713, `p1.ring.shield` Sprite 726, `p1.bossModule.bossBar` Sprite 352,
 /// `p1.bossModule.bossShield` Sprite 348 — all verified `bar_frame_down` in `UI_HUD/HUD.swf`:
@@ -3714,6 +4020,14 @@ pub struct Bl2HudState {
     /// the active enemy target health bar (auto-also enabled if target `display_name` contains
     /// `"badass"`, ASCII case-insensitive; **UNVERIFIED** live).
     pub target_enemy_is_badass: bool,
+    /// Active elemental status proc icon mask (Fire / Shock / Corrosive / Slag / Explosive)
+    /// rendered beside the native target-enemy health bar (`p1.ring`; default empty,
+    /// **UNVERIFIED** visual colors/layout against running `Borderlands2.exe`).
+    pub target_enemy_procs: ElementalProcMask,
+    /// Active elemental status proc icon mask (Fire / Shock / Corrosive / Slag / Explosive)
+    /// rendered beside the native dedicated boss health bar (`p1.bossModule`; default empty,
+    /// **UNVERIFIED** visual colors/layout against running `Borderlands2.exe`).
+    pub boss_enemy_procs: ElementalProcMask,
     /// Optional projected 3D world-space mission waypoint diamond driven onto
     /// `_root.WorldSpaceClip.SubPanel.ow_obj0` (`"objective clip"`; `None` hides cleanly;
     /// lane L7-4, **UNVERIFIED** live).
@@ -3785,6 +4099,8 @@ impl Default for Bl2HudState {
             hud_booted: true,
             uncovered_fog_blobs: None,
             target_enemy_is_badass: false,
+            target_enemy_procs: ElementalProcMask::EMPTY,
+            boss_enemy_procs: ElementalProcMask::EMPTY,
             world_waypoint: None,
             xp_popups: Vec::new(),
             vehicle: None,
@@ -4173,6 +4489,40 @@ impl Bl2HudState {
         self
     }
 
+    /// Builder helper setting active elemental status proc icons beside `p1.ring`
+    /// (**UNVERIFIED** visual colors/layout against running `Borderlands2.exe`).
+    pub fn with_target_enemy_procs(mut self, procs: ElementalProcMask) -> Self {
+        self.target_enemy_procs = procs;
+        self
+    }
+
+    /// Sets active elemental status proc icons beside `p1.ring` in place.
+    pub fn set_target_enemy_procs(&mut self, procs: ElementalProcMask) {
+        self.target_enemy_procs = procs;
+    }
+
+    /// Clears all active elemental status proc icons beside `p1.ring`.
+    pub fn clear_target_enemy_procs(&mut self) {
+        self.target_enemy_procs.clear();
+    }
+
+    /// Builder helper setting active elemental status proc icons beside `p1.bossModule`
+    /// (**UNVERIFIED** visual colors/layout against running `Borderlands2.exe`).
+    pub fn with_boss_enemy_procs(mut self, procs: ElementalProcMask) -> Self {
+        self.boss_enemy_procs = procs;
+        self
+    }
+
+    /// Sets active elemental status proc icons beside `p1.bossModule` in place.
+    pub fn set_boss_enemy_procs(&mut self, procs: ElementalProcMask) {
+        self.boss_enemy_procs = procs;
+    }
+
+    /// Clears all active elemental status proc icons beside `p1.bossModule`.
+    pub fn clear_boss_enemy_procs(&mut self) {
+        self.boss_enemy_procs.clear();
+    }
+
     /// Builder helper setting whether the active weapon is currently reloading (`p1.reload` gate).
     pub fn with_reloading(mut self, reloading: bool) -> Self {
         self.reloading = reloading;
@@ -4428,6 +4778,16 @@ struct AppliedHudCache {
     show_minimap_inner: Option<bool>,
     target_enemy: Option<Option<AppliedTargetEnemy>>,
     boss_enemy: Option<Option<AppliedBossEnemy>>,
+    ring_proc_icons_created: bool,
+    ring_proc_icons_failed: bool,
+    ring_proc_icons_mask: Option<ElementalProcMask>,
+    ring_proc_icons_visible: Option<bool>,
+    ring_proc_slot_kinds: [Option<ElementalProcKind>; MAX_ELEMENTAL_PROC_ICONS],
+    boss_proc_icons_created: bool,
+    boss_proc_icons_failed: bool,
+    boss_proc_icons_mask: Option<ElementalProcMask>,
+    boss_proc_icons_visible: Option<bool>,
+    boss_proc_slot_kinds: [Option<ElementalProcKind>; MAX_ELEMENTAL_PROC_ICONS],
     world_discovery: Option<Option<AppliedWorldDiscovery>>,
     world_discovery_disp_base_height: Option<f64>,
     echo_caller: Option<Option<AppliedEchoCaller>>,
