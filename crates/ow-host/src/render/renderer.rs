@@ -37,7 +37,34 @@ impl SceneRenderer {
             .as_ref()
             .map(|(cache, stamps)| (cache, stamps.as_slice()));
         Self::new_with_gpu_textures_cached(
-            device, queue, format, plan, lighting, textures, cache_arg, None, false,
+            device, queue, format, plan, lighting, textures, cache_arg, None, false, None,
+        )
+    }
+
+    /// Uploads `plan` like [`SceneRenderer::new_with_gpu_textures`] with an explicit SM3 shader
+    /// library override (`Some(Some(lib))` enables SM3 using `lib`, `Some(None)` disables SM3
+    /// regardless of environment, `None` follows `OPENWILLOW_SM3_SHADERS` + default discovery).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_gpu_textures_and_sm3(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        plan: &DrawPlan,
+        lighting: Lighting,
+        textures: &mut dyn FnMut(&str) -> Result<GpuTexture, String>,
+        sm3_override: Option<Option<Arc<Sm3ShaderLibrary>>>,
+    ) -> Result<SceneRenderer, String> {
+        Self::new_with_gpu_textures_cached(
+            device,
+            queue,
+            format,
+            plan,
+            lighting,
+            textures,
+            None,
+            None,
+            false,
+            sm3_override,
         )
     }
 
@@ -67,6 +94,7 @@ impl SceneRenderer {
             Some((cache, stamps)),
             device_cache,
             true,
+            None,
         )
     }
 
@@ -81,6 +109,7 @@ impl SceneRenderer {
         disk_cache: Option<(&GpuTextureDiskCache, &[SourceFileStamp])>,
         device_cache: Option<&DeviceRenderCache>,
         persist_inline_textures: bool,
+        sm3_override: Option<Option<Arc<Sm3ShaderLibrary>>>,
     ) -> Result<SceneRenderer, String> {
         if capture_order(format).is_none() {
             return Err(format!(
@@ -1044,16 +1073,20 @@ impl SceneRenderer {
             mat_uniform_locs[0],
         );
         let mut material_groups = Vec::with_capacity(pending_slots.len());
-        let mut skipped = vec![false; pending_slots.len()];
+        // Split genuinely unrenderable `blended_undecoded` slots (`pre_skipped`) from opaque-diffuse
+        // translucent slots (`translucent_without_alpha`) so cooked SM3 shaders that compute alpha
+        // procedurally (smoke plumes, TitleCards, VSS icon sign, moon projector) can bind via SM3
+        // before any unbound slots are pruned (`UNVERIFIED`).
+        let mut pre_skipped = vec![false; pending_slots.len()];
+        let mut translucent_without_alpha = vec![false; pending_slots.len()];
         for (index, slot) in pending_slots.iter().enumerate() {
-            let mut is_skipped = slot.pre_skipped;
-            if let Some(colour_id) = slot.check_translucent_opaque
+            pre_skipped[index] = slot.pre_skipped;
+            if !slot.pre_skipped
+                && let Some(colour_id) = slot.check_translucent_opaque
                 && finished_views[colour_id].as_ref().is_some_and(|(_, opaque)| *opaque)
             {
-                upload.translucent_without_alpha += 1;
-                is_skipped = true;
+                translucent_without_alpha[index] = true;
             }
-            skipped[index] = is_skipped;
             material_groups.push(make_material_group(
                 slot.colour,
                 slot.data,
@@ -1128,6 +1161,31 @@ impl SceneRenderer {
         upload.index_bytes = total_index_bytes;
         upload.meshes = plan.meshes.len();
 
+        // Optional clean-room runtime D3D9 SM3 -> WGSL material shader bridge (Lane SM3-LIVE-1;
+        // gated by `OPENWILLOW_SM3_SHADERS`, with zero cost when disabled and seamless per-batch
+        // fallback to Wave 8's WGSL pipeline for any unbound or incompatible shader). Resolve early
+        // so `translucent_without_alpha` shader-alpha batches stay alive into `Sm3RuntimeScene`
+        // compilation when SM3 is enabled, and are skipped immediately when SM3 is disabled.
+        let (sm3_shaders_enabled, sm3_library) = match sm3_override {
+            Some(Some(lib)) => (true, Some(lib)),
+            Some(None) => (false, None),
+            None => {
+                let enabled = sm3_shaders_enabled_from_env();
+                let lib = if enabled {
+                    Sm3ShaderLibrary::discover_default()
+                } else {
+                    None
+                };
+                (enabled, lib)
+            }
+        };
+        let sm3_can_bind = sm3_shaders_enabled
+            && sm3_library.is_some()
+            && plan
+                .slots
+                .iter()
+                .any(|s| s.extra.as_deref().and_then(|e| e.sm3.as_ref()).is_some());
+
         // Build batch metadata and identify the exact set of pipeline variants needed by `plan`.
         let mesh_bounds: Vec<Option<([f32; 3], [f32; 3])>> =
             plan.meshes.iter().map(MeshData::local_bounds).collect();
@@ -1142,8 +1200,6 @@ impl SceneRenderer {
             Vec::with_capacity(total_instances_est.saturating_mul(INSTANCE_BYTES as usize));
         let mut batches = Vec::with_capacity(plan.batches.len());
         let mut batch_upload_info: DetMap<usize, (u64, bool, bool)> = DetMap::new();
-        let mut needed_scene_keys: BTreeSet<(Pass, bool, bool)> = BTreeSet::new();
-        let mut needed_depth_keys: BTreeSet<(bool, bool)> = BTreeSet::new();
 
         for (plan_batch_index, b) in plan.batches.iter().enumerate() {
             let Some(range) = plan
@@ -1154,12 +1210,22 @@ impl SceneRenderer {
                 continue;
             };
             let slot = b.key.material.and_then(|m| plan.slots.get(m as usize));
-            if b.key
-                .material
-                .and_then(|m| skipped.get(m as usize))
+            let mat_idx = b.key.material.map(|m| m as usize);
+            let is_pre_skipped = mat_idx
+                .and_then(|m| pre_skipped.get(m))
                 .copied()
-                .unwrap_or(false)
-            {
+                .unwrap_or(false);
+            let is_twa = mat_idx
+                .and_then(|m| translucent_without_alpha.get(m))
+                .copied()
+                .unwrap_or(false);
+            let slot_can_try_sm3 = sm3_can_bind
+                && slot.is_some_and(|s| {
+                    s.extra
+                        .as_deref()
+                        .is_some_and(|e| e.sm3.is_some() || e.is_decal)
+                });
+            if is_pre_skipped || (is_twa && !slot_can_try_sm3) {
                 upload.skipped_instances += b.instances.len();
                 continue;
             }
@@ -1172,10 +1238,6 @@ impl SceneRenderer {
                     .unwrap_or(false)
             {
                 upload.sky_batches += 1;
-            }
-            needed_scene_keys.insert((pass, b.key.two_sided, b.key.mirrored));
-            if pass == Pass::Opaque {
-                needed_depth_keys.insert((b.key.two_sided, b.key.mirrored));
             }
             let instance_offset = instance_data.len() as u64;
             let (light_ok, shadow_ok) = b
@@ -1281,20 +1343,7 @@ impl SceneRenderer {
             plan_to_gpu_batch.insert(b.plan_batch_index, gpu_idx);
         }
 
-        // Optional clean-room runtime D3D9 SM3 -> WGSL material shader bridge (Lane SM3-LIVE-1;
-        // gated by `OPENWILLOW_SM3_SHADERS`, with zero cost when disabled and seamless per-batch
-        // fallback to Wave 8's WGSL pipeline for any unbound or incompatible shader).
-        let sm3_shaders_enabled = sm3_shaders_enabled_from_env();
-        let sm3_library = if sm3_shaders_enabled {
-            Sm3ShaderLibrary::discover_default()
-        } else {
-            None
-        };
-        let sm3_runtime = if sm3_shaders_enabled
-            && plan
-                .slots
-                .iter()
-                .any(|s| s.extra.as_deref().and_then(|e| e.sm3.as_ref()).is_some())
+        let sm3_runtime = if sm3_can_bind
             && let Some(sm3_lib) = sm3_library.as_ref()
         {
             let lm_view_for = |opt_id: Option<usize>, fallback: &'static str| -> &wgpu::TextureView {
@@ -1486,6 +1535,61 @@ impl SceneRenderer {
         };
         drop(pending_lightings);
         drop(finished_views);
+
+        // Immediately after `Sm3RuntimeScene` builds, retain `translucent_without_alpha` batches
+        // that bound cleanly via SM3 (marking `resolved_material = None` so runtime SM3-off
+        // toggling never falls back to solid-quad Wave 8 alpha) and prune every unbound
+        // `translucent_without_alpha` batch while preserving `batches` indices for SM3 lookup.
+        let mut twa_slot_bound_sm3 = vec![false; translucent_without_alpha.len()];
+        let mut pruned_batch = vec![false; batches.len()];
+        for (gpu_idx, b) in batches.iter_mut().enumerate() {
+            let Some(mat_idx) = b.key.material.map(|m| m as usize) else {
+                continue;
+            };
+            if !translucent_without_alpha
+                .get(mat_idx)
+                .copied()
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            let sm3_bound = sm3_runtime
+                .as_ref()
+                .is_some_and(|sm3| sm3.basepass(gpu_idx).is_some());
+            if sm3_bound {
+                twa_slot_bound_sm3[mat_idx] = true;
+                b.resolved_material = None;
+            } else {
+                upload.skipped_instances += b.instances as usize;
+                b.instances = 0;
+                b.origins.clear();
+                b.instance_bounds.clear();
+                b.instance_spheres.clear();
+                b.bounds = None;
+                b.bounding_sphere = None;
+                b.resolved_material = None;
+                pruned_batch[gpu_idx] = true;
+                plan_to_gpu_batch.remove(&b.plan_batch_index);
+                batch_upload_info.remove(&b.plan_batch_index);
+            }
+        }
+        for (slot_idx, &is_twa) in translucent_without_alpha.iter().enumerate() {
+            if is_twa && !twa_slot_bound_sm3[slot_idx] {
+                upload.translucent_without_alpha += 1;
+            }
+        }
+
+        let mut needed_scene_keys: BTreeSet<(Pass, bool, bool)> = BTreeSet::new();
+        let mut needed_depth_keys: BTreeSet<(bool, bool)> = BTreeSet::new();
+        for (gpu_idx, b) in batches.iter().enumerate() {
+            if pruned_batch[gpu_idx] {
+                continue;
+            }
+            needed_scene_keys.insert((b.pass, b.key.two_sided, b.key.mirrored));
+            if b.pass == Pass::Opaque {
+                needed_depth_keys.insert((b.key.two_sided, b.key.mirrored));
+            }
+        }
         let mut dynamic_instances: DetMap<ExportKey, Vec<DynamicInstanceSlot>> = DetMap::new();
         for (&export_key, refs) in &plan.dynamic_placements {
             let mut slots = Vec::with_capacity(refs.len());
@@ -1757,6 +1861,9 @@ impl SceneRenderer {
         let mut masked_batches = Vec::new();
         let mut blended_batches = Vec::new();
         for (idx, b) in batches.iter().enumerate() {
+            if pruned_batch[idx] {
+                continue;
+            }
             match b.pass {
                 Pass::Sky => sky_batches.push(idx),
                 Pass::Opaque => opaque_batches.push(idx),
@@ -3388,9 +3495,15 @@ impl SceneRenderer {
 
     /// Blended instances, each its own draw in back-to-front order.
     pub fn blended_instances(&self) -> usize {
+        let sm3_active = self.sm3_shaders_enabled && self.sm3_runtime.is_some();
         self.batches
             .iter()
-            .filter(|b| b.pass.blended())
+            .filter(|b| {
+                b.pass.blended()
+                    && !(b.pass == Pass::Translucent
+                        && b.resolved_material.is_none()
+                        && !sm3_active)
+            })
             .map(|b| b.instances as usize)
             .sum()
     }
@@ -4185,9 +4298,20 @@ impl SceneRenderer {
                 self.batch_visible_mark[i] = vis_gen;
                 visible_draws += 1;
             }
+            let sm3_active_rt = if self.sm3_shaders_enabled {
+                self.sm3_runtime.as_ref()
+            } else {
+                None
+            };
             for &i in &self.blended_batches {
                 let b = &self.batches[i];
                 if !decals_on && b.is_decal {
+                    continue;
+                }
+                if b.pass == Pass::Translucent
+                    && b.resolved_material.is_none()
+                    && sm3_active_rt.is_none_or(|sm3| sm3.basepass(i).is_none())
+                {
                     continue;
                 }
                 if let Some((min, max)) = b.bounds
@@ -5168,6 +5292,9 @@ impl SceneRenderer {
                         visible_blended += 1;
                         continue;
                     }
+                    if b.pass == Pass::Translucent && b.resolved_material.is_none() {
+                        continue;
+                    }
                     if in_sm3_mode {
                         bpass.set_bind_group(0, &self.globals_group, &[]);
                         bound.pipeline = None;
@@ -5266,12 +5393,19 @@ impl SceneRenderer {
             && world_ink_strength > 0.0
             && let Some(cached) = self.cached_encode_bgs.as_ref()
         {
-            let edge_bytes = edge_apply_uniform_bytes(
+            let edge_fog_dissolve = if use_fullscreen_fog && eff_lighting.fog.has_scene_fog {
+                compute_edge_fog_dissolve(eye[2], &eff_lighting)
+            } else {
+                [0.0, 0.0, 0.0]
+            };
+            let edge_bytes = edge_apply_uniform_bytes_ex(
                 scene_size.0,
                 scene_size.1,
                 crate::camera::NEAR,
                 false,
                 world_ink_strength,
+                edge_fog_dissolve,
+                false,
             );
             if self.last_edge_world_bytes.as_ref() != Some(&edge_bytes) {
                 queue.write_buffer(&self.edge_apply_world_uniform, 0, &edge_bytes);
