@@ -5717,3 +5717,172 @@ fn phase4a_suppressed_opening_vo_and_kismet_signals_survive_authority_release() 
     assert!(out_rel.dialog_requests.iter().any(|d| d.event_name.as_deref() == Some(VO_EP1_INTRO_DIG)));
     assert!(ctrl.pending_kismet_signals.is_empty());
 }
+
+#[test]
+fn wave32_blind_exit_to_doggy_door_mid_beat_reload_and_nan_timer_recovery() {
+    let origin = [0.0_f32, 0.0, 0.0];
+    let make_door = |idx: i32, tag: &str, x: f32| {
+        Door::synthetic_sliding(
+            ow_assets::scene::ExportKey { level: 0, export: idx },
+            tag,
+            [x, 0.0, 0.0],
+            [0.0, 0.0, 220.0],
+            0.2,
+            DoorLockState::LockedByStory {
+                reason: "Story locked".into(),
+            },
+            Some(tag.to_string()),
+            None,
+        )
+    };
+    let mut doors = DoorsState::from_doors(vec![
+        make_door(10, DOOR_TAG_GLACIAL_DOGGY_DOOR, 1200.0),
+        make_door(11, DOOR_TAG_GLACIAL_COURTYARD_GATE, 1800.0),
+        make_door(12, DOOR_TAG_GLACIAL_BACK_EXIT, 2400.0),
+        make_door(13, DOOR_TAG_GLACIAL_CREVASSE_CONTAINER, 3000.0),
+        make_door(14, "windshear_exit_gate", 3800.0),
+    ]);
+
+    // 1. Fresh post-cabinet save starts Blind Claptrap at `ToDoggyDoor`.
+    let mut save = CampaignSaveState::new_game_opening();
+    save.mark_story_flag(FLAG_HUD_BOOTED);
+    save.mark_story_flag(FLAG_EYE_RIP_COMPLETED);
+    save.mark_story_flag(FLAG_GOT_FIRST_GUN);
+    save.mark_story_flag(FLAG_FIRST_GUN_LOOTED);
+    let mut ctrl = EarlyCampaignController::for_map(
+        "Glacial_P",
+        origin,
+        save.clone(),
+        LevelTravelPortalSet::empty(),
+    );
+    let _ = ctrl.step(0.05, origin, 0.0, &mut doors);
+    assert_eq!(ctrl.blind_exit_stage, BlindExitStage::ToDoggyDoor);
+
+    // 2. Reload where DoggyDoor, CourtyardGate, and BackExit are already open, while
+    //    `HyperionContainerDoor` is STILL locked -> must resume at `ToCrevasseContainer`,
+    //    NOT skip straight to `Done`, and activate Knuckle Dragger's wave.
+    for tag in [
+        DOOR_TAG_GLACIAL_DOGGY_DOOR,
+        DOOR_TAG_GLACIAL_COURTYARD_GATE,
+        DOOR_TAG_GLACIAL_BACK_EXIT,
+    ] {
+        doors.unlock_by_tag(tag);
+        let _ = doors.set_open_by_tag(tag, true);
+    }
+    step_doors_dt(&mut doors, 1.0, origin);
+    let mut reloaded = EarlyCampaignController::for_map(
+        "Glacial_P",
+        origin,
+        save.clone(),
+        LevelTravelPortalSet::empty(),
+    );
+    let _ = reloaded.step(0.05, origin, 0.0, &mut doors);
+    assert_eq!(reloaded.blind_exit_stage, BlindExitStage::ToCrevasseContainer);
+    assert!(reloaded.save_state().has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED));
+
+    // 3. Inject NaN timers + stale `ToDoggyDoor` stage after `FLAG_CLAPTRAP_EYE_RETURNED`:
+    //    `sanitize_chapter1_for_reload` must heal them cleanly and be strictly idempotent.
+    reloaded.crevasse_container_hack_elapsed_sec = Some(f32::NAN);
+    reloaded.barge_gate_hack_state = BargeGateHackState::Hacking {
+        elapsed_sec: f32::NAN,
+        cue_flags: 1,
+    };
+    reloaded.deferred_intro_dig_pending = true;
+    let r1 = reloaded.sanitize_chapter1_for_reload(&mut doors);
+    assert!(r1 >= 3);
+    assert!(reloaded.crevasse_container_hack_elapsed_sec.is_none());
+    assert!(!reloaded.deferred_intro_dig_pending);
+    assert!(matches!(
+        reloaded.barge_gate_hack_state,
+        BargeGateHackState::Hacking { elapsed_sec, .. } if elapsed_sec == 0.0
+    ));
+    assert_eq!(reloaded.sanitize_chapter1_for_reload(&mut doors), 0);
+
+    reloaded.blind_exit_stage = BlindExitStage::ToDoggyDoor;
+    reloaded.save.mark_story_flag(FLAG_CLAPTRAP_EYE_RETURNED);
+    assert!(reloaded.sanitize_chapter1_for_reload(&mut doors) >= 1);
+    assert_eq!(reloaded.blind_exit_stage, BlindExitStage::Done);
+    assert!(matches!(reloaded.barge_gate_hack_state, BargeGateHackState::Opened));
+    assert_eq!(reloaded.sanitize_chapter1_for_reload(&mut doors), 0);
+}
+
+#[test]
+fn wave32_live_kismet_intro_dig_handoff_cancels_cleanly_on_fire_skip_and_non_finite_dt() {
+    let mut doors = DoorsState::empty();
+
+    // Case A: live Kismet fires VO_EP1_INTRO_DIG inside the 0.5 s grace window -> never replays
+    // even after grace elapses or authority releases.
+    let mut a = EarlyCampaignController::for_map(
+        "Glacial_P",
+        [0.0, 0.0, 0.0],
+        CampaignSaveState::new_game_opening(),
+        LevelTravelPortalSet::empty(),
+    );
+    a.set_kismet_live_authority(true);
+    let _ = a.step(0.05, [0.0, 0.0, 0.0], 0.0, &mut doors);
+    assert!(a.deferred_intro_dig_pending);
+    // Non-finite / zero dt ticks must not corrupt or advance the grace timer.
+    let _ = a.step(f32::NAN, [0.0, 0.0, 0.0], 0.0, &mut doors);
+    let _ = a.step(-2.0, [0.0, 0.0, 0.0], 0.0, &mut doors);
+    assert!(a.opening_intro_dig_grace_sec.is_finite() && a.opening_intro_dig_grace_sec < 0.1);
+    assert!(a.mark_live_kismet_vo_fired(VO_EP1_INTRO_DIG));
+    assert!(!a.deferred_intro_dig_pending);
+    a.set_kismet_live_authority(false);
+    let out_a = a.step(1.0, [0.0, 0.0, 0.0], 0.0, &mut doors);
+    assert!(
+        !out_a
+            .dialog_requests
+            .iter()
+            .any(|d| d.event_name.as_deref() == Some(VO_EP1_INTRO_DIG)),
+        "live-fired VO_EP1_INTRO_DIG must never double-trigger after authority release"
+    );
+
+    // Case B: skipping opening during grace cancels deferred dig permanently.
+    let mut b = EarlyCampaignController::for_map(
+        "Glacial_P",
+        [0.0, 0.0, 0.0],
+        CampaignSaveState::new_game_opening(),
+        LevelTravelPortalSet::empty(),
+    );
+    b.set_kismet_live_authority(true);
+    let _ = b.step(0.05, [0.0, 0.0, 0.0], 0.0, &mut doors);
+    assert!(b.deferred_intro_dig_pending);
+    b.skip_opening_cinematic();
+    assert!(!b.deferred_intro_dig_pending);
+    b.set_kismet_live_authority(false);
+    let out_b = b.step(1.0, [0.0, 0.0, 0.0], 0.0, &mut doors);
+    assert!(
+        !out_b
+            .dialog_requests
+            .iter()
+            .any(|d| d.event_name.as_deref() == Some(VO_EP1_INTRO_DIG)),
+        "skip_opening_cinematic must cancel deferred VO_EP1_INTRO_DIG"
+    );
+
+    // Case C: placeholder subtitle prefixes are scrubbed case-insensitively.
+    for fake in [
+        "[unverified] test",
+        "UNVERIFIED: test",
+        "[placeholder] test",
+        "PLACEHOLDER: test",
+        "TODO: test",
+        "[todo] test",
+    ] {
+        b.queue_dialog_and_echo(
+            "Claptrap",
+            "Echo-Claptrap",
+            fake,
+            DialogDelivery {
+                is_echo: false,
+                priority: 80,
+                duration_sec: 2.0,
+            },
+        );
+        assert!(
+            b.pending_dialogs
+                .last()
+                .is_some_and(|d| d.subtitle_text.is_empty()),
+            "placeholder fallback must be scrubbed: {fake}"
+        );
+    }
+}

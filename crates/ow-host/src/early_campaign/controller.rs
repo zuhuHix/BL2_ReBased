@@ -222,14 +222,65 @@ impl EarlyCampaignController {
         if save.has_story_flag(FLAG_HUD_BOOTED) {
             emitted_one_shot_vo_events.insert(VO_EP1_INTRO_DIG);
         }
+        if save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER)
+            || save.has_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED)
+        {
+            emitted_one_shot_vo_events.insert(VO_EP1_EYE_RECOVERED);
+        }
+        if eye_returned {
+            emitted_one_shot_vo_events.insert(VO_EP1_EYE_RETURNED);
+        }
+        if save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED) {
+            for ev in [
+                VO_EP1_BARGE_APPROACH,
+                VO_EP1_BARGE_LOCKED,
+                VO_EP1_BARGE_HACKING,
+                VO_EP1_BARGE_ANGEL_HELP,
+                VO_EP1_BARGE_GRANTED,
+                VO_EP1_BARGE_OPENED,
+            ] {
+                emitted_one_shot_vo_events.insert(ev);
+            }
+        }
         if save.has_story_flag("ep2_arrival_vo_played") {
             emitted_one_shot_vo_events.insert(VO_EP2_LIARS_BERG_ARRIVAL);
+        }
+        if save.is_boss_defeated(BOSS_ID_BOOM_BEWM)
+            || save.has_story_flag(FLAG_BOOM_BEWM_DEFEATED)
+        {
+            emitted_one_shot_vo_events.insert(VO_EP2_BOOM_BEWM_ENCOUNTER);
+            emitted_one_shot_vo_events.insert(VO_EP2_BOOM_BEWM_TAUNT);
+        }
+        if save.is_boss_defeated(BOSS_ID_CAPTAIN_FLYNT)
+            || save.has_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED)
+        {
+            emitted_one_shot_vo_events.insert(VO_EP2_FLYNT_TAUNT);
+            emitted_one_shot_vo_events.insert(VO_EP2_FLYNT_FLAME_TAUNT);
+            emitted_one_shot_vo_events.insert(VO_EP2_FLYNT_DEFEAT);
         }
         if save.has_story_flag("ep3_arrival_vo_played") {
             emitted_one_shot_vo_events.insert(VO_EP3_ARRIVAL_SCOOTER);
         }
+        if save.has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED) {
+            emitted_one_shot_vo_events.insert(VO_EP3_CATCH_A_RIDE_ONLINE);
+        }
         if save.has_story_flag("ep3_reiss_distress_vo_played") {
             emitted_one_shot_vo_events.insert(VO_EP3_REISS_DISTRESS);
+        }
+        if save.has_story_flag(FLAG_REISS_BANDITS_DEFEATED) {
+            emitted_one_shot_vo_events.insert(VO_EP3_REISS_BANDITS_CLEARED);
+            emitted_one_shot_vo_events.insert(VO_EP3_REISS_BANDITS_CLEARED_SCOOTER);
+        }
+        if save.has_story_flag(FLAG_POWER_CORE_COLLECTED)
+            || save.has_story_flag(FLAG_POWER_CORE_RECOVERED)
+        {
+            emitted_one_shot_vo_events.insert(VO_EP3_POWER_CORE_PICKUP);
+        }
+        if save.has_story_flag(FLAG_SANCTUARY_GATE_POWERED)
+            || save.has_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED)
+            || save.has_story_flag(FLAG_ICE_SANCTUARY_GATE_UNLOCKED)
+        {
+            emitted_one_shot_vo_events.insert(VO_EP3_SANCTUARY_GATE_POWERED);
         }
         if save.has_story_flag(FLAG_SANCTUARY_ARRIVAL_VO_PLAYED) {
             emitted_one_shot_vo_events.insert(VO_SANCTUARY_FIRST_ARRIVAL);
@@ -888,17 +939,27 @@ impl EarlyCampaignController {
 
         // 2a. Advance startup grace timer for `VO_EP1_INTRO_DIG`: if live Kismet did not fire
         //     `VO_EP1_INTRO_DIG` within 0.5 s (or released authority), emit fallback cleanly.
+        //     Cancel immediately if the opening cinematic already left `Act1SnowWake`, or if
+        //     live Kismet / fallback already triggered `VO_EP1_INTRO_DIG`.
         if self.deferred_intro_dig_pending {
-            self.opening_intro_dig_grace_sec += dt;
-            if !self.kismet_live_authority || self.opening_intro_dig_grace_sec >= 0.5 {
+            if self.mode != MapMode::Chapter1Glacial
+                || !matches!(self.opening_phase, OpeningCinematicPhase::Act1SnowWake { .. })
+                || self.was_live_kismet_vo_fired(VO_EP1_INTRO_DIG)
+                || self.emitted_one_shot_vo_events.contains(VO_EP1_INTRO_DIG)
+            {
                 self.deferred_intro_dig_pending = false;
-                if !self.was_live_kismet_vo_fired(VO_EP1_INTRO_DIG)
-                    && !self.emitted_one_shot_vo_events.contains(VO_EP1_INTRO_DIG)
-                {
+                self.opening_intro_dig_grace_sec = self.opening_intro_dig_grace_sec.max(0.5);
+            } else {
+                if dt.is_finite() && dt > 0.0 {
+                    self.opening_intro_dig_grace_sec += dt;
+                }
+                if !self.kismet_live_authority || self.opening_intro_dig_grace_sec >= 0.5 {
+                    self.deferred_intro_dig_pending = false;
+                    // UNVERIFIED: Windshear Waste Act 1 opening dig cue.
                     self.queue_dialog_with_event(
                         "Claptrap",
                         "Echo-Claptrap",
-                        "[UNVERIFIED] Claptrap rummages in the Windshear Waste snow ahead of the Vault Hunter.",
+                        "",
                         DialogDelivery {
                             is_echo: false,
                             priority: 90,
@@ -1464,10 +1525,11 @@ impl EarlyCampaignController {
         self.pending_world_sfx.extend(combat_sfx);
         self.pending_boss_cues.extend(boss_cues);
         if flynt_entered_flame_phase {
+            // UNVERIFIED: Captain Flynt flame-cloak phase taunt cue.
             self.queue_dialog_with_event(
                 "Captain Flynt",
                 "Echo-Flynt",
-                "[UNVERIFIED] Captain Flynt ignites the deck valves and cloaks himself in flame.",
+                "",
                 DialogDelivery { is_echo: true, priority: 96, duration_sec: 3.2 },
                 Some(VO_EP2_FLYNT_FLAME_TAUNT),
             );
@@ -1629,6 +1691,15 @@ impl EarlyCampaignController {
     /// and stand-in `StoryKismetRunner` stepping are suppressed in favor of live cooked Kismet.
     pub fn set_kismet_live_authority(&mut self, active: bool) {
         self.kismet_live_authority = active;
+        if active
+            && (self.mode != MapMode::Chapter1Glacial
+                || !matches!(self.opening_phase, OpeningCinematicPhase::Act1SnowWake { .. })
+                || self.was_live_kismet_vo_fired(VO_EP1_INTRO_DIG)
+                || self.emitted_one_shot_vo_events.contains(VO_EP1_INTRO_DIG))
+        {
+            self.deferred_intro_dig_pending = false;
+            self.opening_intro_dig_grace_sec = self.opening_intro_dig_grace_sec.max(0.5);
+        }
     }
 
     /// Returns `true` when live VM-native Kismet owns opening dialogs and camera fades (`Phase 4A`).
@@ -1690,7 +1761,12 @@ impl EarlyCampaignController {
             VO_EP3_ARRIVAL_SCOOTER,
             VO_SANCTUARY_FIRST_ARRIVAL,
         ];
-        for &ev in KNOWN_VO {
+        for &ev in KNOWN_VO
+            .iter()
+            .chain(constants::CHAPTER2_COOKED_VO_EVENTS.iter())
+            .chain(constants::CHAPTER3_COOKED_VO_EVENTS.iter())
+            .chain(constants::SANCTUARY_COOKED_VO_EVENTS.iter())
+        {
             let lower = ev.to_ascii_lowercase();
             let stripped = lower.strip_prefix("ak_").unwrap_or(&lower);
             if ow_assets::wwise::fnv1_32(&lower) == short_id
@@ -1734,6 +1810,10 @@ impl EarlyCampaignController {
                 self.live_kismet_fired_vo_events.insert(format!("id:{sid}"));
             }
             self.live_kismet_fired_vo_events.insert(name.clone());
+            if name.eq_ignore_ascii_case(VO_EP1_INTRO_DIG) {
+                self.deferred_intro_dig_pending = false;
+                self.opening_intro_dig_grace_sec = self.opening_intro_dig_grace_sec.max(0.5);
+            }
         }
         !already_fired
     }
@@ -2034,6 +2114,8 @@ impl EarlyCampaignController {
         }
         self.opening_phase = OpeningCinematicPhase::Complete;
         self.wake_elapsed_sec = None;
+        self.deferred_intro_dig_pending = false;
+        self.opening_intro_dig_grace_sec = 0.5;
         self.claptrap_greeted_player = true;
         if let Some(ct_pos) = self.actor_position("claptrap") {
             self.trigger_glacial_echo_handover(ct_pos, false);
@@ -2344,10 +2426,11 @@ impl EarlyCampaignController {
         self.pending_world_sfx.extend(combat_sfx);
         self.pending_boss_cues.extend(boss_cues);
         if flynt_entered_flame_phase {
+            // UNVERIFIED: Captain Flynt flame-cloak phase taunt cue.
             self.queue_dialog_with_event(
                 "Captain Flynt",
                 "Echo-Flynt",
-                "[UNVERIFIED] Captain Flynt ignites the deck valves and cloaks himself in flame.",
+                "",
                 DialogDelivery { is_echo: true, priority: 96, duration_sec: 3.2 },
                 Some(VO_EP2_FLYNT_FLAME_TAUNT),
             );
@@ -2534,10 +2617,11 @@ impl EarlyCampaignController {
                 // Fresh Windshear Waste Frame 1: Claptrap digs right in front of the player in
                 // person (`is_echo: false`, no ECHO portrait, no premature HUD bootup / banners).
                 if defer_glacial_pre_echo {
+                    // UNVERIFIED: Windshear Waste Act 1 opening dig cue.
                     self.queue_dialog_with_event(
                         "Claptrap",
                         "Echo-Claptrap",
-                        "[UNVERIFIED] Claptrap rummages in the Windshear Waste snow ahead of the Vault Hunter.",
+                        "",
                         DialogDelivery {
                             is_echo: false,
                             priority: 90,
@@ -2570,10 +2654,11 @@ impl EarlyCampaignController {
                     && !self.has_completed_objective(MISSION_CLEANING_UP_THE_BERG, "clear_liars_berg")
                     && self.save.mark_story_flag("ep2_arrival_vo_played")
                 {
+                    // UNVERIFIED: Chapter 2 Southern Shelf arrival cue.
                     self.queue_dialog_with_event(
                         "Sir Hammerlock",
                         "Echo-SirHammerlock",
-                        "[UNVERIFIED] Sir Hammerlock reports Captain Flynt's bandits raiding Liar's Berg.",
+                        "",
                         DialogDelivery { is_echo: true, priority: 80, duration_sec: 3.5 },
                         Some(VO_EP2_LIARS_BERG_ARRIVAL),
                     );
@@ -2595,10 +2680,11 @@ impl EarlyCampaignController {
                     && !self.has_chapter3_power_core_collected()
                     && self.save.mark_story_flag("ep3_arrival_vo_played")
                 {
+                    // UNVERIFIED: Chapter 3 Three Horns Divide arrival / Catch-A-Ride cue.
                     self.queue_dialog_with_event(
                         "Scooter",
                         "Echo-Scooter",
-                        "[UNVERIFIED] Scooter hails the Vault Hunter over ECHO to fire up the Catch-A-Ride station.",
+                        "",
                         DialogDelivery { is_echo: true, priority: 85, duration_sec: 4.0 },
                         Some(VO_EP3_ARRIVAL_SCOOTER),
                     );
@@ -2634,10 +2720,11 @@ impl EarlyCampaignController {
                     }
                 }
                 if !free_roam_ready && self.save.mark_story_flag(FLAG_SANCTUARY_ARRIVAL_VO_PLAYED) {
+                    // UNVERIFIED: Sanctuary Plaza first-arrival ECHO cue.
                     self.queue_dialog_with_event(
                         "Angel",
                         "Echo-Angel",
-                        "[UNVERIFIED] Angel welcomes the Vault Hunter upon first arriving in Sanctuary Plaza.",
+                        "",
                         DialogDelivery { is_echo: true, priority: 88, duration_sec: 4.0 },
                         Some(VO_SANCTUARY_FIRST_ARRIVAL),
                     );
@@ -2797,6 +2884,9 @@ impl EarlyCampaignController {
             } else if ev == VO_EP1_INTRO_DIG
                 && self.kismet_live_authority
                 && self.opening_intro_dig_grace_sec < 0.5
+                && self.mode == MapMode::Chapter1Glacial
+                && matches!(self.opening_phase, OpeningCinematicPhase::Act1SnowWake { .. })
+                && !self.emitted_one_shot_vo_events.contains(VO_EP1_INTRO_DIG)
             {
                 self.suppressed_opening_vo_count =
                     self.suppressed_opening_vo_count.saturating_add(1);
@@ -2845,9 +2935,16 @@ impl EarlyCampaignController {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let trimmed_fallback = subtitle.trim();
+        let upper_fallback = trimmed_fallback.to_ascii_uppercase();
+        let is_placeholder_fallback = upper_fallback.starts_with("[UNVERIFIED]")
+            || upper_fallback.starts_with("UNVERIFIED:")
+            || upper_fallback.starts_with("[PLACEHOLDER]")
+            || upper_fallback.starts_with("PLACEHOLDER:")
+            || upper_fallback.starts_with("TODO:")
+            || upper_fallback.starts_with("[TODO]");
         let clean_subtitle = if let Some(real) = localized_subtitle {
             real
-        } else if trimmed_fallback.starts_with("[UNVERIFIED]") {
+        } else if is_placeholder_fallback {
             ""
         } else {
             trimmed_fallback
@@ -2950,10 +3047,11 @@ impl EarlyCampaignController {
                 }
                 if (self.opening_cue_flags & (1 << 2)) == 0 {
                     self.opening_cue_flags |= 1 << 2;
+                    // UNVERIFIED: Windshear Waste Act 1/2 transition intro cue.
                     self.queue_dialog_with_event(
                         "Claptrap",
                         "Echo-Claptrap",
-                        "[UNVERIFIED] Claptrap realizes the Vault Hunter is alive, introduces himself, and hands over the ECHO device.",
+                        "",
                         DialogDelivery {
                             is_echo: false,
                             priority: 94,
@@ -2964,10 +3062,11 @@ impl EarlyCampaignController {
                 }
                 if (self.opening_cue_flags & (1 << 9)) == 0 {
                     self.opening_cue_flags |= 1 << 9;
+                    // UNVERIFIED: Windshear Waste ECHO introduction cue.
                     self.queue_dialog_with_event(
                         "Claptrap",
                         "Echo-Claptrap",
-                        "[UNVERIFIED] Claptrap finishes his introduction in Windshear Waste.",
+                        "",
                         DialogDelivery {
                             is_echo: false,
                             priority: 93,
@@ -3080,10 +3179,11 @@ impl EarlyCampaignController {
                     && dist_sq_f64(player_pos_uu, a.feet_pos_uu).is_some_and(|d2| d2 <= distress_r_sq)
             });
             if near_reiss && self.save.mark_story_flag("ep3_reiss_distress_vo_played") {
+                // UNVERIFIED: Corporal Reiss bandit ambush distress ECHO cue.
                 self.queue_dialog_with_event(
                     "Corporal Reiss",
                     "Echo-Generic",
-                    "[UNVERIFIED] Corporal Reiss broadcasts a distress call from the bandit ambush camp.",
+                    "",
                     DialogDelivery { is_echo: true, priority: 90, duration_sec: 3.4 },
                     Some(VO_EP3_REISS_DISTRESS),
                 );
@@ -3142,10 +3242,11 @@ impl EarlyCampaignController {
                     gain: 0.88,
                     max_distance_uu: 4_000.0,
                 });
+                // UNVERIFIED: Knuckle Dragger encounter warning cue.
                 self.queue_dialog_with_event(
                     "Claptrap",
                     "Echo-Claptrap",
-                    "[UNVERIFIED] Claptrap warns that Knuckle Dragger is charging in Windshear Waste.",
+                    "",
                     DialogDelivery { is_echo: true, priority: 95, duration_sec: 3.6 },
                     Some(VO_EP1_KNUCKLE_DRAGGER),
                 );
@@ -3160,10 +3261,11 @@ impl EarlyCampaignController {
                     gain: 0.90,
                     max_distance_uu: 8_000.0,
                 });
+                // UNVERIFIED: Sir Hammerlock Liar's Berg greeting cue.
                 self.queue_dialog_with_event(
                     "Sir Hammerlock",
                     "Echo-SirHammerlock",
-                    "[UNVERIFIED] Sir Hammerlock greets the Vault Hunter in Liar's Berg.",
+                    "",
                     DialogDelivery { is_echo: false, priority: 86, duration_sec: 3.2 },
                     Some(VO_EP2_HAMMERLOCK_GREETING),
                 );
@@ -3179,17 +3281,18 @@ impl EarlyCampaignController {
                     gain: 0.90,
                     max_distance_uu: 8_000.0,
                 });
+                // UNVERIFIED: Boom & Bewm encounter intro cues.
                 self.queue_dialog_with_event(
                     "Claptrap",
                     "Echo-Claptrap",
-                    "[UNVERIFIED] Claptrap warns of Boom and Bewm guarding the artillery approach to Captain Flynt's ship.",
+                    "",
                     DialogDelivery { is_echo: true, priority: 95, duration_sec: 3.2 },
                     Some(VO_EP2_BOOM_BEWM_ENCOUNTER),
                 );
                 self.queue_dialog_with_event(
                     "Boom",
                     "Echo-Generic",
-                    "[UNVERIFIED] Boom and Bewm shout a challenge from Big Bertha.",
+                    "",
                     DialogDelivery { is_echo: false, priority: 94, duration_sec: 2.6 },
                     Some(VO_EP2_BOOM_BEWM_TAUNT),
                 );
@@ -3210,10 +3313,11 @@ impl EarlyCampaignController {
                     gain: 0.86,
                     max_distance_uu: 6_000.0,
                 });
+                // UNVERIFIED: Captain Flynt ship deck intro taunt cue.
                 self.queue_dialog_with_event(
                     "Captain Flynt",
                     "Echo-Flynt",
-                    "[UNVERIFIED] Captain Flynt taunts the Vault Hunter from his ship deck over ECHO.",
+                    "",
                     DialogDelivery { is_echo: true, priority: 98, duration_sec: 3.5 },
                     Some(VO_EP2_FLYNT_TAUNT),
                 );
@@ -3792,10 +3896,11 @@ impl EarlyCampaignController {
             }
         }
         if emit_beckon_vo {
+            // UNVERIFIED: Escort wait beckon cue.
             self.queue_dialog_with_event(
                 "Claptrap",
                 "Echo-Claptrap",
-                "[UNVERIFIED] Claptrap beckons the Vault Hunter to catch up.",
+                "",
                 DialogDelivery { is_echo: false, priority: 78, duration_sec: 2.5 },
                 Some(VO_EP1_WAIT_BECKON),
             );
@@ -3883,10 +3988,11 @@ impl EarlyCampaignController {
                     // once exit doors open.
                     self.activate_encounter_actors("knuckle_dragger_wave");
                     self.start_blind_claptrap_exit_route(doors);
+                    // UNVERIFIED: Starter pistol cabinet looted reaction cue.
                     self.queue_dialog_with_event(
                         "Claptrap",
                         "Echo-Claptrap",
-                        "[UNVERIFIED] Claptrap reacts to the Vault Hunter grabbing the starter pistol from his cabinet.",
+                        "",
                         DialogDelivery { is_echo: false, priority: 90, duration_sec: 4.0 },
                         Some(VO_EP1_IGLOO_CABINET),
                     );
@@ -3927,10 +4033,11 @@ impl EarlyCampaignController {
                         &title,
                         Some(&detail),
                     );
+                    // UNVERIFIED: Claptrap eye recovered turn-in prompt cue.
                     self.queue_dialog_with_event(
                         "Claptrap",
                         "Echo-Claptrap",
-                        "[UNVERIFIED] Claptrap calls out excitedly for the Vault Hunter to return his eye.",
+                        "",
                         DialogDelivery { is_echo: true, priority: 92, duration_sec: 4.0 },
                         Some(VO_EP1_EYE_RECOVERED),
                     );
@@ -3993,10 +4100,11 @@ impl EarlyCampaignController {
                         "THE ROAD TO SANCTUARY",
                         Some("Install Power Core at Sanctuary Gate"),
                     );
+                    // UNVERIFIED: Power Core collected objective cue.
                     self.queue_dialog_with_event(
                         "Corporal Reiss",
                         "Echo-Generic",
-                        "[UNVERIFIED] Corporal Reiss urges the Vault Hunter to bring the Power Core to Sanctuary's outer gate.",
+                        "",
                         DialogDelivery { is_echo: true, priority: 92, duration_sec: 3.5 },
                         Some(VO_EP3_POWER_CORE_PICKUP),
                     );
@@ -4100,12 +4208,20 @@ impl EarlyCampaignController {
                                 max_distance_uu: 3_600.0,
                             });
                         }
-                        self.queue_dialog_and_echo(
-                            "Claptrap",
-                            "Echo-Claptrap",
-                            "[UNVERIFIED] Captain Flynt's ship elevator engages, clearing the ascent to the upper deck.",
-                            DialogDelivery { is_echo: true, priority: 84, duration_sec: 3.0 },
-                        );
+                        // UNVERIFIED: Captain Flynt ship hoist / elevator engaged cue.
+                        if self.save.mark_story_flag("ep2_vo_flynt_ship_elevator") {
+                            self.queue_dialog_with_event(
+                                "Claptrap",
+                                "Echo-Claptrap",
+                                "",
+                                DialogDelivery {
+                                    is_echo: true,
+                                    priority: 84,
+                                    duration_sec: constants::VO_EP2_FLYNT_SHIP_ELEVATOR_DURATION_SEC,
+                                },
+                                Some(constants::VO_EP2_FLYNT_SHIP_ELEVATOR),
+                            );
+                        }
                         self.pending_kismet_signals
                             .push(StoryKismetSignal::InteractableActivated {
                                 tag: INTERACTABLE_FLYNT_ELEVATOR_LEVER.to_string(),
@@ -4158,11 +4274,16 @@ impl EarlyCampaignController {
                             "THE ROAD TO SANCTUARY",
                             Some("Travel to Sanctuary"),
                         );
+                        // UNVERIFIED: Sanctuary outer gate powered confirmation cue.
                         self.queue_dialog_with_event(
                             "Roland",
                             "Echo-Roland",
-                            "[UNVERIFIED] Roland confirms Sanctuary's power core is online and opens the outer gate.",
-                            DialogDelivery { is_echo: true, priority: 94, duration_sec: 4.0 },
+                            "",
+                            DialogDelivery {
+                                is_echo: true,
+                                priority: 94,
+                                duration_sec: constants::VO_EP3_SANCTUARY_GATE_POWERED_DURATION_SEC,
+                            },
                             Some(VO_EP3_SANCTUARY_GATE_POWERED),
                         );
                         self.pending_kismet_signals
@@ -4283,18 +4404,20 @@ impl EarlyCampaignController {
                         &title,
                         Some(&detail),
                     );
+                    // UNVERIFIED: Claptrap eye returned / barge gate departure cue.
                     self.queue_dialog_with_event(
                         "Claptrap",
                         "Echo-Claptrap",
-                        "[UNVERIFIED] Claptrap celebrates recovering his eye and heads to open the Hyperion barge gate to Southern Shelf.",
+                        "",
                         DialogDelivery { is_echo: false, priority: 95, duration_sec: 4.0 },
                         Some(VO_EP1_EYE_RETURNED),
                     );
                 } else {
+                    // UNVERIFIED: Generic Windshear Waste Claptrap encouragement prompt (no Wwise VO).
                     self.queue_dialog_and_echo(
                         "Claptrap",
                         "Echo-Claptrap",
-                        "[UNVERIFIED] Claptrap urges the Vault Hunter forward through Windshear Waste.",
+                        "",
                         DialogDelivery { is_echo: false, priority: 92, duration_sec: 3.0 },
                     );
                 }
@@ -4320,10 +4443,11 @@ impl EarlyCampaignController {
                         "CLEANING UP THE BERG",
                         Some("Speak with Sir Hammerlock for next assignment"),
                     );
+                    // UNVERIFIED: Hammerlock starter shield reward cue.
                     self.queue_dialog_with_event(
                         "Sir Hammerlock",
                         "Echo-SirHammerlock",
-                        "[UNVERIFIED] Sir Hammerlock rewards the Vault Hunter with a shield for clearing Liar's Berg.",
+                        "",
                         DialogDelivery { is_echo: true, priority: 88, duration_sec: 3.0 },
                         Some(VO_EP2_HAMMERLOCK_EYE_REPAIR),
                     );
@@ -4337,26 +4461,29 @@ impl EarlyCampaignController {
                         "BEST MINION EVER",
                         Some("Destroy the electric fence fuse box"),
                     );
+                    // UNVERIFIED: Best Minion Ever mission briefing cue.
                     self.queue_dialog_with_event(
                         "Sir Hammerlock",
                         "Echo-SirHammerlock",
-                        "[UNVERIFIED] Sir Hammerlock outlines the route past Boom, Bewm, and Captain Flynt.",
+                        "",
                         DialogDelivery { is_echo: true, priority: 88, duration_sec: 3.5 },
                         Some(VO_EP2_HAMMERLOCK_BEST_MINION),
                     );
                 } else if self.trigger_hammerlock_eye_repair(hl_pos) {
+                    // UNVERIFIED: Hammerlock eye repair & Liar's Berg bandit objective cue.
                     self.queue_dialog_with_event(
                         "Sir Hammerlock",
                         "Echo-SirHammerlock",
-                        "[UNVERIFIED] Sir Hammerlock repairs Claptrap's optics and asks the Vault Hunter to clear Flynt's bandits from Liar's Berg.",
+                        "",
                         DialogDelivery { is_echo: false, priority: 86, duration_sec: 3.5 },
                         Some(VO_EP2_HAMMERLOCK_GREETING),
                     );
                 } else {
+                    // UNVERIFIED: Hammerlock Liar's Berg repeat-interact cue.
                     self.queue_dialog_with_event(
                         "Sir Hammerlock",
                         "Echo-SirHammerlock",
-                        "[UNVERIFIED] Sir Hammerlock monitors Liar's Berg from his outpost.",
+                        "",
                         DialogDelivery { is_echo: true, priority: 60, duration_sec: 2.5 },
                         Some(VO_SANCTUARY_HAMMERLOCK_GREET),
                     );
@@ -4364,54 +4491,60 @@ impl EarlyCampaignController {
             }
             (MapMode::Chapter3ThreeHornsDivide, "corporal_reiss") => {
                 if !self.save.has_story_flag(FLAG_REISS_BANDITS_DEFEATED) {
+                    // UNVERIFIED: Corporal Reiss ambush distress cue.
                     self.queue_dialog_with_event(
                         "Corporal Reiss",
                         "Echo-Generic",
-                        "[UNVERIFIED] Corporal Reiss calls for help against the raiding bandits.",
+                        "",
                         DialogDelivery { is_echo: false, priority: 88, duration_sec: 3.0 },
                         Some(VO_EP3_REISS_DISTRESS),
                     );
                 } else if !self.has_chapter3_power_core_collected() {
+                    // UNVERIFIED: Corporal Reiss Power Core pickup objective cue.
                     self.queue_dialog_with_event(
                         "Corporal Reiss",
                         "Echo-Generic",
-                        "[UNVERIFIED] Corporal Reiss asks the Vault Hunter to pick up the Sanctuary Power Core.",
+                        "",
                         DialogDelivery { is_echo: false, priority: 88, duration_sec: 3.0 },
                         Some(VO_EP3_REISS_BANDITS_CLEARED),
                     );
                 } else {
+                    // UNVERIFIED: Corporal Reiss Sanctuary gate install objective cue.
                     self.queue_dialog_with_event(
                         "Corporal Reiss",
                         "Echo-Generic",
-                        "[UNVERIFIED] Corporal Reiss urges the Vault Hunter to install the Power Core at Sanctuary's gate.",
+                        "",
                         DialogDelivery { is_echo: false, priority: 86, duration_sec: 3.0 },
                         Some(VO_EP3_POWER_CORE_PICKUP),
                     );
                 }
             }
             (MapMode::SanctuaryHub, "marcus") => {
+                // UNVERIFIED: Sanctuary Marcus repeat-interact cue.
                 self.queue_dialog_with_event(
                     "Marcus",
                     "Echo-Generic",
-                    "[UNVERIFIED] Marcus welcomes the Vault Hunter to his Sanctuary munitions counter.",
+                    "",
                     DialogDelivery { is_echo: false, priority: 65, duration_sec: 2.5 },
                     Some(VO_SANCTUARY_MARCUS_GREET),
                 );
             }
             (MapMode::SanctuaryHub, "scooter") => {
+                // UNVERIFIED: Sanctuary Scooter repeat-interact cue.
                 self.queue_dialog_with_event(
                     "Scooter",
                     "Echo-Scooter",
-                    "[UNVERIFIED] Scooter greets the Vault Hunter from his Sanctuary garage.",
+                    "",
                     DialogDelivery { is_echo: false, priority: 65, duration_sec: 2.5 },
                     Some(VO_SANCTUARY_SCOOTER_GREET),
                 );
             }
             (MapMode::SanctuaryHub, "sir_hammerlock") => {
+                // UNVERIFIED: Sanctuary Sir Hammerlock repeat-interact cue.
                 self.queue_dialog_with_event(
                     "Sir Hammerlock",
                     "Echo-SirHammerlock",
-                    "[UNVERIFIED] Sir Hammerlock greets the Vault Hunter in Sanctuary.",
+                    "",
                     DialogDelivery { is_echo: false, priority: 65, duration_sec: 2.5 },
                     Some(VO_SANCTUARY_HAMMERLOCK_GREET),
                 );
@@ -4419,10 +4552,11 @@ impl EarlyCampaignController {
             (_, "claptrap") => {
                 self.actors[actor_idx].wave_timer_sec = 1.4;
                 self.actors[actor_idx].talk_timer_sec = 3.0;
+                // UNVERIFIED: Claptrap repeat-interact greeting cue.
                 self.queue_dialog_with_event(
                     "Claptrap",
                     "Echo-Claptrap",
-                    "[UNVERIFIED] Claptrap waves enthusiastically at the Vault Hunter.",
+                    "",
                     DialogDelivery { is_echo: false, priority: 90, duration_sec: 2.8 },
                     Some(VO_SANCTUARY_CLAPTRAP_GREET),
                 );
@@ -4585,10 +4719,11 @@ impl EarlyCampaignController {
                     &title,
                     Some(&completed_obj),
                 );
+                // UNVERIFIED: Knuckle Dragger defeated; recover Claptrap's eye objective cue.
                 self.queue_dialog_with_event(
                     "Claptrap",
                     "Echo-Claptrap",
-                    "[UNVERIFIED] Knuckle Dragger dropped my eye! Grab it and bring it back to me!",
+                    "",
                     DialogDelivery { is_echo: true, priority: 92, duration_sec: 3.6 },
                     Some(VO_EP1_EYE_RECOVERED),
                 );
@@ -4729,10 +4864,11 @@ impl EarlyCampaignController {
                     "BEST MINION EVER",
                     Some("Board ship to Three Horns Divide"),
                 );
+                // UNVERIFIED: Captain Flynt defeated; board ship to Three Horns Divide cue.
                 self.queue_dialog_with_event(
                     "Claptrap",
                     "Echo-Claptrap",
-                    "[UNVERIFIED] Captain Flynt is defeated; Claptrap readies the ship for Three Horns Divide.",
+                    "",
                     DialogDelivery { is_echo: true, priority: 92, duration_sec: 3.5 },
                     Some(VO_EP2_FLYNT_DEFEAT),
                 );
@@ -4789,17 +4925,18 @@ impl EarlyCampaignController {
                             "THE ROAD TO SANCTUARY",
                             Some("Recover Sanctuary Power Core"),
                         );
+                        // UNVERIFIED: Reiss ambush cleared; Power Core recovery cues.
                         self.queue_dialog_with_event(
                             "Corporal Reiss",
                             "Echo-Generic",
-                            "[UNVERIFIED] Corporal Reiss hands over the Sanctuary Power Core after the bandit ambush is cleared.",
+                            "",
                             DialogDelivery { is_echo: true, priority: 90, duration_sec: 3.2 },
                             Some(VO_EP3_REISS_BANDITS_CLEARED),
                         );
                         self.queue_dialog_with_event(
                             "Scooter",
                             "Echo-Scooter",
-                            "[UNVERIFIED] Bandits cleared; grab the Power Core and head for Sanctuary.",
+                            "",
                             DialogDelivery { is_echo: true, priority: 88, duration_sec: 3.0 },
                             Some(VO_EP3_REISS_BANDITS_CLEARED_SCOOTER),
                         );
