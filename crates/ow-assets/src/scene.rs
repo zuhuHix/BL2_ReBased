@@ -131,18 +131,21 @@ fn eval_sign_dist_lookup_table(
     let num_elem = usize::from(num_elem_opt.unwrap_or(if op == 2 { 2 } else { 1 })).max(1);
     let default_chunk = if num_elem >= 2 { 6u8 } else { 3u8 };
     let chunk = usize::from(chunk_opt.unwrap_or(default_chunk)).max(3);
-    if table.len() < 2 + chunk {
+    let min_len = 2usize.checked_add(chunk).ok_or(())?;
+    if table.len() < min_len {
         return Err(());
     }
-    let samples = &table[2..];
+    let samples = table.get(2..).ok_or(())?;
     let val = if chunk >= 6 {
+        let s = samples.get(0..6).ok_or(())?;
         [
-            0.5 * (samples[0] + samples[3]),
-            0.5 * (samples[1] + samples[4]),
-            0.5 * (samples[2] + samples[5]),
+            0.5 * (s[0] + s[3]),
+            0.5 * (s[1] + s[4]),
+            0.5 * (s[2] + s[5]),
         ]
     } else {
-        [samples[0], samples[1], samples[2]]
+        let s = samples.get(0..3).ok_or(())?;
+        [s[0], s[1], s[2]]
     };
     if val.iter().all(|v| v.is_finite()) {
         Ok(val)
@@ -167,7 +170,8 @@ fn eval_sign_dist_vec3(fields: &[props::PropEntry]) -> Result<Option<[f32; 3]>, 
     let PropValue::Array(items) = &table_entry.value else {
         return Err(());
     };
-    let mut table = Vec::with_capacity(items.len());
+    let mut table = Vec::new();
+    table.try_reserve_exact(items.len()).map_err(|_| ())?;
     for item in items {
         let PropValue::Float(v) = item else {
             return Err(());
@@ -537,6 +541,10 @@ fn parse_component_tags_fast(pkg: &Package, export: i32) -> PreParsedComponent {
                 out.needs_fallback = true;
                 return out;
             };
+            if !f.is_finite() {
+                out.needs_fallback = true;
+                return out;
+            }
             out.scale = Some(f);
         } else if entry.name.eq_ignore_ascii_case("Scale3D") {
             if entry.index != 0 {
@@ -636,6 +644,10 @@ fn parse_actor_tags_fast(pkg: &Package, export: i32) -> PreParsedActor {
                 out.needs_fallback = true;
                 return out;
             };
+            if !f.is_finite() {
+                out.needs_fallback = true;
+                return out;
+            }
             out.draw_scale = Some(f);
         } else if entry.name.eq_ignore_ascii_case("DrawScale3D") {
             if entry.index != 0 {
@@ -3864,6 +3876,10 @@ impl Scene {
                                         for k in 0..3 {
                                             loc[k] += v[k];
                                         }
+                                        if !loc.iter().all(|c| c.is_finite()) {
+                                            valid_pose = false;
+                                            break;
+                                        }
                                     }
                                     Ok(None) => {}
                                     Err(()) => {
@@ -3886,6 +3902,10 @@ impl Scene {
                                         }) {
                                             for k in 0..3 {
                                                 scale3d[k] *= v[k];
+                                            }
+                                            if !scale3d.iter().all(|c| c.is_finite()) {
+                                                valid_pose = false;
+                                                break;
                                             }
                                         } else {
                                             valid_pose = false;
@@ -7000,7 +7020,8 @@ fn read_component_defaults(
 /// int, a GUID and a resource int (36 bytes up to the array), then the texture-reference count and the references.
 pub fn cooked_texture_references(tail: &[u8]) -> Result<Vec<i32>, String> {
     let word = |at: usize| -> Option<i32> {
-        tail.get(at..at + 4)
+        let end = at.checked_add(4)?;
+        tail.get(at..end)
             .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     };
     if tail.len() < 36 {
@@ -7016,7 +7037,13 @@ pub fn cooked_texture_references(tail: &[u8]) -> Result<Vec<i32>, String> {
         .filter(|&c| c <= room)
         .ok_or("invalid cooked material texture count")?;
     (0..count)
-        .map(|i| word(36 + i * 4).ok_or_else(|| "truncated texture reference".to_string()))
+        .map(|i| {
+            let off = i
+                .checked_mul(4)
+                .and_then(|d| 36usize.checked_add(d))
+                .ok_or_else(|| "texture reference offset overflow".to_string())?;
+            word(off).ok_or_else(|| "truncated texture reference".to_string())
+        })
         .collect()
 }
 
@@ -7205,20 +7232,38 @@ pub fn read_rotator(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<Rotato
 }
 
 fn actor_pose(space: &ObjectSpace, o: ObjRef) -> Result<ActorPose, String> {
+    let location = read_vector(space, o, "Location")?;
+    let draw_scale = read_float(space, o, "DrawScale")?;
+    let draw_scale3d = read_vector(space, o, "DrawScale3D")?;
+    if !location.iter().all(|v| v.is_finite())
+        || !draw_scale.is_finite()
+        || !draw_scale3d.iter().all(|v| v.is_finite())
+    {
+        return Err("non-finite actor pose".into());
+    }
     Ok(ActorPose {
-        location: read_vector(space, o, "Location")?,
+        location,
         rotation: read_rotator(space, o, "Rotation")?,
-        draw_scale: read_float(space, o, "DrawScale")?,
-        draw_scale3d: read_vector(space, o, "DrawScale3D")?,
+        draw_scale,
+        draw_scale3d,
     })
 }
 
 fn component_pose(space: &ObjectSpace, o: ObjRef) -> Result<ComponentPose, String> {
+    let translation = read_vector(space, o, "Translation")?;
+    let scale = read_float(space, o, "Scale")?;
+    let scale3d = read_vector(space, o, "Scale3D")?;
+    if !translation.iter().all(|v| v.is_finite())
+        || !scale.is_finite()
+        || !scale3d.iter().all(|v| v.is_finite())
+    {
+        return Err("non-finite component pose".into());
+    }
     Ok(ComponentPose {
-        translation: read_vector(space, o, "Translation")?,
+        translation,
         rotation: read_rotator(space, o, "Rotation")?,
-        scale: read_float(space, o, "Scale")?,
-        scale3d: read_vector(space, o, "Scale3D")?,
+        scale,
+        scale3d,
     })
 }
 

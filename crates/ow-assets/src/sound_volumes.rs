@@ -170,6 +170,9 @@ impl WwiseSoundVolumeZone {
             return false;
         }
         if let (Some(lo), Some(hi)) = (self.bounds_min, self.bounds_max) {
+            if !lo.iter().all(|v| v.is_finite()) || !hi.iter().all(|v| v.is_finite()) {
+                return false;
+            }
             let pad = if self.convex_hulls.is_empty() { 1e-2 } else { 1.0 };
             if pos[0] < lo[0] - pad
                 || pos[0] > hi[0] + pad
@@ -186,7 +189,10 @@ impl WwiseSoundVolumeZone {
         }
         if !self.convex_hulls.is_empty() {
             for brush in &self.convex_hulls {
-                if brush.planes.len() > MAX_HULL_PLANES {
+                if brush.planes.len() > MAX_HULL_PLANES
+                    || !brush.lo.iter().all(|v| v.is_finite())
+                    || !brush.hi.iter().all(|v| v.is_finite())
+                {
                     continue;
                 }
                 if pos[0] < brush.lo[0] - 1.0
@@ -200,7 +206,7 @@ impl WwiseSoundVolumeZone {
                 }
                 let inside = brush.planes.iter().all(|plane| {
                     let dot = plane.n[0] * pos[0] + plane.n[1] * pos[1] + plane.n[2] * pos[2];
-                    dot <= plane.d + 1e-2
+                    dot.is_finite() && plane.d.is_finite() && dot <= plane.d + 1e-2
                 });
                 if inside {
                     return true;
@@ -208,7 +214,10 @@ impl WwiseSoundVolumeZone {
             }
             return false;
         }
-        if !self.radius_uu.is_finite() || self.radius_uu <= 0.0 {
+        if !self.radius_uu.is_finite()
+            || self.radius_uu <= 0.0
+            || !self.midpoint_uu.iter().all(|c| c.is_finite())
+        {
             return false;
         }
         let dx = pos[0] - f64::from(self.midpoint_uu[0]);
@@ -363,9 +372,14 @@ pub fn compute_sound_volume_occlusion(
         if emitter_zones.contains(&li) {
             continue;
         }
-        let lz = &volumes[li];
+        let Some(lz) = volumes.get(li) else {
+            continue;
+        };
         for &ei in &emitter_zones {
-            if let Some(occ) = lz.occlusion_for_volume(&volumes[ei].actor_path) {
+            let Some(ez) = volumes.get(ei) else {
+                continue;
+            };
+            if let Some(occ) = lz.occlusion_for_volume(&ez.actor_path) {
                 max_occ = max_occ.max(occ);
             }
         }
@@ -374,9 +388,14 @@ pub fn compute_sound_volume_occlusion(
         if listener_zones.contains(&ei) {
             continue;
         }
-        let ez = &volumes[ei];
+        let Some(ez) = volumes.get(ei) else {
+            continue;
+        };
         for &li in &listener_zones {
-            if let Some(occ) = ez.occlusion_for_volume(&volumes[li].actor_path) {
+            let Some(lz) = volumes.get(li) else {
+                continue;
+            };
+            if let Some(occ) = ez.occlusion_for_volume(&lz.actor_path) {
                 max_occ = max_occ.max(occ);
             }
         }
@@ -679,18 +698,21 @@ fn extract_sound_volume_export(
         .filter(|&r| r > 0)
         .or(child_brush_export);
     let (convex_hulls, bounds_min, bounds_max) = brush_comp_exp
-        .map(|comp| extract_volume_brush_hulls(pkg, comp, &placement, export as u32))
+        .map(|comp| extract_volume_brush_hulls(pkg, comp, &placement, u32::try_from(export).unwrap_or(0)))
         .unwrap_or_else(|| (Vec::new(), None, None));
 
     let midpoint_uu = prop_vec3(&entries, "Midpoint")
         .filter(|&p| valid_coords(p))
         .or_else(|| {
             match (bounds_min, bounds_max) {
-                (Some(lo), Some(hi)) => Some([
-                    (0.5 * (lo[0] + hi[0])) as f32,
-                    (0.5 * (lo[1] + hi[1])) as f32,
-                    (0.5 * (lo[2] + hi[2])) as f32,
-                ]),
+                (Some(lo), Some(hi)) => {
+                    let m = [
+                        (0.5 * (lo[0] + hi[0])) as f32,
+                        (0.5 * (lo[1] + hi[1])) as f32,
+                        (0.5 * (lo[2] + hi[2])) as f32,
+                    ];
+                    m.iter().all(|c| c.is_finite()).then_some(m)
+                }
                 _ => None,
             }
         })
@@ -768,7 +790,10 @@ fn extract_volume_brush_hulls(
     let Ok((hulls, _, _)) = decode_aggregate_all_shapes(&agg_entry.value) else {
         return (Vec::new(), None, None);
     };
-    let mut world_brushes = Vec::with_capacity(hulls.len().min(MAX_VOLUME_HULLS));
+    let mut world_brushes = Vec::new();
+    if world_brushes.try_reserve_exact(hulls.len().min(MAX_VOLUME_HULLS)).is_err() {
+        return (Vec::new(), None, None);
+    }
     let mut min_pt = [f64::INFINITY; 3];
     let mut max_pt = [f64::NEG_INFINITY; 3];
     for hull in hulls.into_iter().take(MAX_VOLUME_HULLS) {
