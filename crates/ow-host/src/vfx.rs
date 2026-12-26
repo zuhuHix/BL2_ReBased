@@ -1019,12 +1019,15 @@ fn fs_weather(in: VertexOut) -> @location(0) vec4<f32> {
     var out_alpha = 0.0;
 
     if (mode < 0.5) {
-        // 4x4 Snow_Flakes_Dif random SubUV tile (PF_DXT1 luminance-masked sprite).
+        // 4x4 Snow_Flakes_Dif random SubUV tile (PF_DXT1 luminance-masked sprite):
+        // tighten radial feather & luma ramp so close snowflakes stay crisp windblown flecks
+        // instead of bloated fuzzy 6-pointed asterisks (UNVERIFIED host calibration).
         let tile = u32(max(floor(in.style.y), 0.0)) % 16u;
         let tex_uv = subuv_coords(uv, tile, 4u, 4u);
         let sample_rgb = textureSample(snow_flakes_tex, weather_sampler, tex_uv).rgb;
         let luma = max(sample_rgb.r, max(sample_rgb.g, sample_rgb.b));
-        let mask = smoothstep(0.06, 0.55, luma) * edge_feather;
+        let flake_feather = 1.0 - smoothstep(0.32, 0.86, r);
+        let mask = smoothstep(0.18, 0.72, luma) * flake_feather;
         out_alpha = clamp(mask * in.color.a, 0.0, 1.0);
         rgb = in.color.rgb * mix(vec3<f32>(0.82), vec3<f32>(1.08), luma);
     } else {
@@ -1066,7 +1069,8 @@ fn fs_screen_splat(in: VertexOut) -> @location(0) vec4<f32> {
     }
     let tile = u32(max(floor(in.style.y), 0.0)) % 16u;
     let melt = clamp(fract(max(in.style.y, 0.0)) / 0.98, 0.0, 1.0);
-    let edge_feather = 1.0 - smoothstep(0.68, 0.98, r);
+    // Soft outer feather so lens-edge frost specks melt smoothly instead of hard-edged paper cutouts (UNVERIFIED).
+    let edge_feather = 1.0 - smoothstep(0.35, 0.92, r);
 
     if (in.style.x < 2.5) {
         // Cooked 4x4 Snow_FlakesScreen_Dif eroded smoothly by Snow_Dissipate_Mask.
@@ -1081,20 +1085,19 @@ fn fs_screen_splat(in: VertexOut) -> @location(0) vec4<f32> {
         let splat_luma = max(splat_rgb.r, max(splat_rgb.g, splat_rgb.b));
         let diss_luma = max(diss_rgb.r, max(diss_rgb.g, diss_rgb.b));
         let erode = smoothstep(melt - 0.14, melt + 0.18, diss_luma);
-        let mask = smoothstep(0.08, 0.58, splat_luma) * erode * edge_feather;
-        // Host-tuned lens-splat alpha ceiling (0.38; UNVERIFIED against running game).
-        let out_alpha = clamp(mask * in.color.a, 0.0, 0.38);
+        let mask = smoothstep(0.14, 0.78, splat_luma) * erode * edge_feather;
+        // Host-tuned lens-splat alpha ceiling (0.18; UNVERIFIED against running game).
+        let out_alpha = clamp(mask * in.color.a, 0.0, 0.18);
         if (out_alpha <= 0.004) {
             discard;
         }
         return vec4<f32>(in.color.rgb, out_alpha);
     } else {
-        // Analytic lens-edge frost crystal fallback when cooked weather textures are absent.
-        let ang = select(0.0, atan2(uv.y, uv.x), r > 1e-5);
-        let crystal = 0.80 + 0.20 * cos(ang * 6.0 + f32(tile));
-        let core = (1.0 - smoothstep(0.18, 0.72, r / crystal)) * (1.0 - melt * 0.92);
-        // Host-tuned analytic lens-splat alpha ceiling (0.34; UNVERIFIED against running game).
-        let out_alpha = clamp(core * edge_feather * in.color.a, 0.0, 0.34);
+        // Analytic lens-edge frost mist fallback when cooked weather textures are absent
+        // (soft radial mist speck with zero 6-point star lobes; UNVERIFIED host calibration).
+        let core = (1.0 - smoothstep(0.08, 0.72, r)) * (1.0 - melt * 0.92);
+        // Host-tuned analytic lens-splat alpha ceiling (0.16; UNVERIFIED against running game).
+        let out_alpha = clamp(core * edge_feather * in.color.a, 0.0, 0.16);
         if (out_alpha <= 0.004) {
             discard;
         }
@@ -1414,17 +1417,15 @@ fn eval_quad_fragment(in: VertexOut, is_additive: bool) -> vec4<f32> {
         mask = clamp((core + aura) * flicker * (1.0 - smoothstep(0.32, 1.0, r)), 0.0, 1.0);
         rgb = mix(in.color.rgb, vec3<f32>(1.0, 0.97, 0.92) * 2.3, clamp(core * 0.52, 0.0, 1.0));
     } else if (shape < 11.5) {
-        // Crisp soft circular snowflake crystal with subtle 6-fold crystalline facets & zero square edge (UNVERIFIED).
+        // Crisp compact windblown snow fleck with soft radial feather & zero 6-point star bloat (UNVERIFIED).
         if (r >= 1.0) {
             discard;
         }
-        let ang = select(0.0, atan2(uv.y, uv.x), r > 1e-5) + phase * 0.35;
-        let crystal = 0.86 + 0.14 * cos(ang * 6.0);
-        let core = 1.0 - smoothstep(0.16, 0.58, r / crystal);
-        let soft_halo = exp(-r * r * 5.2) * 0.45;
-        let outer_cut = 1.0 - smoothstep(0.62, 0.98, r);
+        let core = 1.0 - smoothstep(0.10, 0.50, r);
+        let soft_halo = exp(-r * r * 6.5) * 0.32;
+        let outer_cut = 1.0 - smoothstep(0.45, 0.92, r);
         mask = clamp((core * 0.92 + soft_halo) * outer_cut, 0.0, 1.0);
-        let core_tint = min(in.color.rgb * 1.18, vec3<f32>(0.90, 0.94, 0.98));
+        let core_tint = min(in.color.rgb * 1.15, vec3<f32>(0.90, 0.94, 0.98));
         rgb = mix(in.color.rgb, core_tint, clamp(core * 0.45, 0.0, 1.0));
     } else if (shape < 12.5) {
         // Elongated soft wind-swept translucent snow gust / spindrift wisp with zero square or blob border (UNVERIFIED).
@@ -9482,7 +9483,7 @@ pub fn build_screen_splat_vertices_into(
         } else {
             16.0 / 9.0
         };
-        let color = [0.84_f32, 0.91, 0.98, s.alpha.clamp(0.0, 0.36)];
+        let color = [0.84_f32, 0.91, 0.98, s.alpha.clamp(0.0, 0.14)];
         let melt = if s.melt.is_finite() { s.melt.clamp(0.0, 1.0) } else { 0.0 };
         let packed_style_y = f32::from(s.subuv_tile % 16) + melt * 0.98;
         let style = [mode, packed_style_y];
@@ -12621,5 +12622,31 @@ mod phaselock_vfx_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn wave44_weather_subuv_and_quad_shaders_soften_screen_splats_and_remove_asterisk_star_lobes() {
+        // Screen lens splat shader softens edge feather & luma ramp and caps alpha at 0.18 / 0.16.
+        assert!(WEATHER_SUBUV_SHADER.contains("let edge_feather = 1.0 - smoothstep(0.35, 0.92, r);"));
+        assert!(WEATHER_SUBUV_SHADER.contains("smoothstep(0.14, 0.78, splat_luma) * erode * edge_feather"));
+        assert!(WEATHER_SUBUV_SHADER.contains("clamp(mask * in.color.a, 0.0, 0.18)"));
+        assert!(WEATHER_SUBUV_SHADER.contains("clamp(core * edge_feather * in.color.a, 0.0, 0.16)"));
+        assert!(!WEATHER_SUBUV_SHADER.contains("smoothstep(0.68, 0.98, r)"));
+        assert!(!WEATHER_SUBUV_SHADER.contains("smoothstep(0.08, 0.58, splat_luma)"));
+        assert!(!WEATHER_SUBUV_SHADER.contains("cos(ang * 6.0"));
+
+        // World falling snowflake SubUV & procedural fallback remove bloated 6-pointed star lobes
+        // (while leaving the unrelated hexagonal shield impact ring in `shape < 21.5` intact).
+        assert!(WEATHER_SUBUV_SHADER.contains("let flake_feather = 1.0 - smoothstep(0.32, 0.86, r);"));
+        assert!(WEATHER_SUBUV_SHADER.contains("smoothstep(0.18, 0.72, luma) * flake_feather"));
+        let flake_start = QUAD_SHADER
+            .find("else if (shape < 11.5)")
+            .expect("snowflake branch start");
+        let flake_end = QUAD_SHADER[flake_start..]
+            .find("else if (shape < 12.5)")
+            .expect("snowflake branch end");
+        let snowflake_branch = &QUAD_SHADER[flake_start..flake_start + flake_end];
+        assert!(!snowflake_branch.contains("cos(ang * 6.0"));
+        assert!(snowflake_branch.contains("let core = 1.0 - smoothstep(0.10, 0.50, r);"));
     }
 }

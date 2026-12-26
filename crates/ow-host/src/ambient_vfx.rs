@@ -78,8 +78,9 @@ pub const DEFAULT_WEATHER_SOFT_PARTICLE_RANGE_UU: f32 = 48.0;
 
 /// Default near-camera soft-particle fade start distance (uu) recommended for outdoor weather
 /// sprites so approaching snow/smoke billboards feather cleanly before reaching the near plane
-/// (**UNVERIFIED** host approximation; `0.0` disables).
-pub const DEFAULT_WEATHER_NEAR_FADE_START_UU: f32 = 64.0;
+/// and never bloat into giant blurry flakes on the lens (**UNVERIFIED** host approximation;
+/// `0.0` disables).
+pub const DEFAULT_WEATHER_NEAR_FADE_START_UU: f32 = 120.0;
 
 /// Computes recommended `(soft_range_uu, near_fade_start_uu)` soft-particle feathering parameters
 /// for [`AmbientWeatherMode`] scaled by `outdoor_density` in `[0.0, 1.0]` (**UNVERIFIED** host
@@ -103,9 +104,10 @@ pub fn recommended_weather_soft_particle_params(
     (base_range * scale, base_near * scale)
 }
 
-/// Normalized NDC half-extent of the center crosshair keepout region (`[-0.58..=0.58]`) that
-/// `Part_Snow_Screen` lens splats strictly never overlap (**UNVERIFIED** host comfort).
-pub const SCREEN_SPLAT_CENTER_KEEPOUT_NDC: f32 = 0.58;
+/// Normalized NDC half-extent of the center crosshair keepout region (`[-0.78..=0.78]`) that
+/// `Part_Snow_Screen` lens splats strictly never overlap, keeping frost specks strictly along
+/// the outer viewport rim (**UNVERIFIED** host comfort).
+pub const SCREEN_SPLAT_CENTER_KEEPOUT_NDC: f32 = 0.78;
 
 /// One decoded cooked weather `Texture2D` asset extracted from `Glacial_P.upk` (RGBA8, top-down).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -389,7 +391,7 @@ pub struct ScreenSnowSplat {
     pub subuv_tile: u8,
     /// Melting erosion progress in `[0.0, 1.0]` driven against `Snow_Dissipate_Mask`.
     pub melt: f32,
-    /// Subtle opacity in `[0.0, 0.36]`.
+    /// Subtle opacity in `[0.0, 0.14]` (**UNVERIFIED** host calibration).
     pub alpha: f32,
 }
 
@@ -461,7 +463,8 @@ impl ScreenSnowSplatPool {
         let exposure_scale = ((outdoor - SCREEN_SNOW_SPLAT_EXPOSURE_THRESHOLD)
             / (1.0 - SCREEN_SNOW_SPLAT_EXPOSURE_THRESHOLD))
             .clamp(0.0, 1.0);
-        let target_max = (3.0 + 5.0 * intensity * exposure_scale).round() as usize;
+        // Subtle outer-rim frost speck budget (`1..=3`; **UNVERIFIED** host calibration).
+        let target_max = (1.0 + 2.0 * intensity * exposure_scale).round() as usize;
         let spawn_rate = (0.75 + 1.15 * intensity) * exposure_scale;
         if !self.spawn_accum.is_finite() || self.spawn_accum < 0.0 {
             self.spawn_accum = 0.0;
@@ -495,12 +498,13 @@ impl ScreenSnowSplatPool {
             let abs_c = cos_f64(f64::from(roll_rad)).abs() as f32;
             let abs_s = sin_f64(f64::from(roll_rad)).abs() as f32;
 
-            // Isotropic sprite half-extents in NDC-Y units, clamped so the exact rotated bounding
-            // half-extent always leaves comfortable room outside SCREEN_SPLAT_CENTER_KEEPOUT_NDC.
-            let mut local_w = 0.080 + (hash_unit(seed, 3) as f32) * 0.045;
-            let mut local_h = local_w * (0.88 + (hash_unit(seed, 4) as f32) * 0.24);
-            let max_allowed_x = (0.96 - SCREEN_SPLAT_CENTER_KEEPOUT_NDC - 0.025).max(0.08);
-            let max_allowed_y = (0.96 - SCREEN_SPLAT_CENTER_KEEPOUT_NDC - 0.025).max(0.08);
+            // Compact isotropic lens-edge snow speck half-extents in NDC-Y units (`<= 0.05`),
+            // clamped so the exact rotated bounding half-extent always stays strictly outside
+            // SCREEN_SPLAT_CENTER_KEEPOUT_NDC (**UNVERIFIED** host calibration).
+            let mut local_w = 0.026 + (hash_unit(seed, 3) as f32) * 0.018;
+            let mut local_h = (local_w * (0.88 + (hash_unit(seed, 4) as f32) * 0.24)).min(0.05);
+            let max_allowed_x = (0.96 - SCREEN_SPLAT_CENTER_KEEPOUT_NDC - 0.025).max(0.05);
+            let max_allowed_y = (0.96 - SCREEN_SPLAT_CENTER_KEEPOUT_NDC - 0.025).max(0.05);
             let raw_bound_x = (local_w * abs_c + local_h * abs_s) / aspect;
             let raw_bound_y = local_w * abs_s + local_h * abs_c;
             let scale_x = if raw_bound_x > max_allowed_x {
@@ -536,7 +540,8 @@ impl ScreenSnowSplatPool {
             };
             let subuv_tile = (seed.wrapping_mul(17) % 16) as u8;
             let lifetime = 2.4 + (hash_unit(seed, 6) as f32) * 2.2;
-            let peak_alpha = (0.16 + 0.16 * intensity * exposure_scale).clamp(0.08, 0.34);
+            // Delicate translucent frost mist ceiling (`0.05..=0.13`; **UNVERIFIED** host calibration).
+            let peak_alpha = (0.05 + 0.08 * intensity * exposure_scale).clamp(0.05, 0.13);
             *empty_slot = Some(ScreenSnowSplatSlot {
                 edge,
                 ndc_pos,
@@ -565,7 +570,7 @@ impl ScreenSnowSplatPool {
             let fade_in = (u / 0.12).clamp(0.0, 1.0);
             let melt = ((u - 0.18) / 0.82).clamp(0.0, 1.0);
             let alpha = (slot.peak_alpha * fade_in * (1.0 - melt * 0.85) * (0.25 + 0.75 * exposure_fade))
-                .clamp(0.0, 0.36);
+                .clamp(0.0, 0.14);
             if alpha <= 0.005 {
                 continue;
             }
@@ -672,8 +677,11 @@ pub const DUST_MOTE_MAX_DIST: f32 = 900.0;
 pub const SNOW_NEAR_KEEPOUT_XY: f32 = 70.0;
 /// Inner 3D radius (uu) inside which camera-local falling snowflakes fade out cleanly (`== SNOW_NEAR_KEEPOUT_XY`).
 pub const SNOWFLAKE_MIN_DIST: f32 = SNOW_NEAR_KEEPOUT_XY;
+/// Near-camera 3D exclusion radius (uu) for `NearCrystal` flakes so close crystals stay small,
+/// crisp windblown flecks instead of huge blurry lens stars (**UNVERIFIED** host calibration).
+const SNOWFLAKE_NEAR_MIN_DIST: f32 = 120.0;
 /// Distance (uu) where camera-local foreground snow crystals reach full crisp opacity (**UNVERIFIED**).
-pub const SNOWFLAKE_FADE_IN_DIST: f32 = 135.0;
+pub const SNOWFLAKE_FADE_IN_DIST: f32 = 220.0;
 /// Distance (uu) where mid-field falling snowflakes begin fading out toward the outer shell.
 pub const SNOWFLAKE_FADE_OUT_DIST: f32 = 860.0;
 /// Outer radius (uu) beyond which camera-local falling snowflakes fade completely to zero.
@@ -1731,7 +1739,8 @@ fn build_blizzard_pool() -> Vec<BlizzardParticle> {
             flutter_amp: 12.0 + hash_unit(seed, 7) * 14.0,
             flutter_freq: 1.5 + hash_unit(seed, 8) * 1.4,
             phase_offset: hash_unit(seed, 9) * std::f64::consts::TAU,
-            base_half_size: (2.6 + hash_unit(seed, 10) * 2.2) as f32,
+            // Compact foreground snow flecks (1.15..2.30 uu; **UNVERIFIED** host calibration).
+            base_half_size: (1.15 + hash_unit(seed, 10) * 1.15) as f32,
             tint_var: (hash_unit(seed, 11) - 0.5) as f32,
         });
     }
@@ -1756,7 +1765,8 @@ fn build_blizzard_pool() -> Vec<BlizzardParticle> {
             flutter_amp: 16.0 + hash_unit(seed, 7) * 16.0,
             flutter_freq: 1.0 + hash_unit(seed, 8) * 0.9,
             phase_offset: hash_unit(seed, 9) * std::f64::consts::TAU,
-            base_half_size: (3.6 + hash_unit(seed, 10) * 2.8) as f32,
+            // Compact mid-field snow flecks (1.65..3.40 uu; **UNVERIFIED** host calibration).
+            base_half_size: (1.65 + hash_unit(seed, 10) * 1.75) as f32,
             tint_var: (hash_unit(seed, 11) - 0.5) as f32,
         });
     }
@@ -5076,13 +5086,13 @@ fn emit_camera_blizzard(
 
             match p.layer {
                 BlizzardLayer::NearCrystal => {
-                    if dist <= f64::from(SNOWFLAKE_MIN_DIST)
+                    if dist <= f64::from(SNOWFLAKE_NEAR_MIN_DIST)
                         || dist >= f64::from(SNOWFLAKE_NEAR_MAX_DIST)
                     {
                         continue;
                     }
                     let near_fade = smoothstep_f64(
-                        f64::from(SNOWFLAKE_MIN_DIST),
+                        f64::from(SNOWFLAKE_NEAR_MIN_DIST),
                         f64::from(SNOWFLAKE_FADE_IN_DIST),
                         dist,
                     );
@@ -5344,22 +5354,22 @@ fn emit_snowfall_emitter(
             (f64::from(em.location[2]) + dz) as f32,
         ];
         let dist = sqrt_f64(dist_sq_3(pos, cam));
-        let near_fade = smoothstep_f64(90.0, 200.0, dist);
+        let near_fade = smoothstep_f64(140.0, 260.0, dist);
         let far_fade = 1.0 - smoothstep_f64(4200.0, SKYLINE_EMITTER_MAX_DIST, dist);
         let life_fade = smoothstep_f64(0.0, 0.18, u) * (1.0 - smoothstep_f64(0.75, 1.0, u));
         let alpha = (base_alpha * life_fade * near_fade * far_fade) as f32;
         if alpha <= 0.005 {
             continue;
         }
-        // Keep placed snowfall flakes fine (2.0..6.5 uu) and strictly sub-1.0 linear twilight blue-white
-        // so they never bloom into bright orbs (**UNVERIFIED** host calibration).
+        // Keep placed snowfall flakes fine (1.4..3.8 uu) and strictly sub-1.0 linear twilight blue-white
+        // so they never bloat into blurry lens stars or bright orbs (**UNVERIFIED** host calibration).
         let half_size = cascade_half_size(
             profile,
-            ((2.2 + hash_unit(p_seed, 58) * 3.3) * pow_f64(scale, 0.40)).clamp(2.0, 6.5),
-            2.0,
-            6.5,
+            ((1.4 + hash_unit(p_seed, 58) * 1.8) * pow_f64(scale, 0.40)).clamp(1.4, 3.8),
+            1.4,
+            3.8,
             scale,
-            0.70 + 0.45 * hash_unit(p_seed, 58),
+            0.55 + 0.35 * hash_unit(p_seed, 58),
         );
         let roll = (hash_unit(p_seed, 59) * std::f64::consts::TAU + u * 2.4) as f32;
         let default_rgb = [0.55_f32, 0.72, 0.94];
@@ -8050,8 +8060,8 @@ mod tests {
                 AmbientQuadShape::Snowflake => {
                     flake_n += 1;
                     assert!(
-                        (2.6..=6.4).contains(&q.half_size),
-                        "camera snowflake half_size {:?} outside 2.6..=6.4 uu",
+                        (1.15..=3.40).contains(&q.half_size),
+                        "camera snowflake half_size {:?} outside 1.15..=3.40 uu",
                         q.half_size
                     );
                     assert!(

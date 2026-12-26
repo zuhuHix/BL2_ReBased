@@ -205,23 +205,27 @@ fn pp_volume_blender_smooth_crossfade_and_zero_settled_uploads() {
 fn ink_distance_profile_scales_smoothly_and_sanitizes_bad_bounds() {
     let mut drawer = headless_drawer("Sanctuary_P");
 
-    // Default profile: 1.0 up to 2000 uu, smooth C1 Hermite drop, 0.0 past 8000 uu.
+    // Default Wave 44 profile: 1.0 up to 850 uu, smooth C1 Hermite drop, 0.0 past 3200 uu.
+    let def_prof = drawer.ink_distance_profile();
+    let mid_d = 0.5 * (def_prof.near_fade_start_uu + def_prof.far_fade_end_uu);
     assert_eq!(drawer.evaluate_ink_distance_weight(0.0), 1.0);
-    assert_eq!(drawer.evaluate_ink_distance_weight(2000.0), 1.0);
-    let mid = drawer.evaluate_ink_distance_weight(5000.0);
+    assert_eq!(drawer.evaluate_ink_distance_weight(def_prof.near_fade_start_uu), 1.0);
+    let mid = drawer.evaluate_ink_distance_weight(mid_d);
     assert!(
         (mid - 0.5).abs() < 1e-4,
-        "midpoint of 2000..8000 uu must be 0.5, got {mid}"
+        "midpoint of {}..{} uu must be 0.5, got {mid}",
+        def_prof.near_fade_start_uu,
+        def_prof.far_fade_end_uu
     );
-    assert_eq!(drawer.evaluate_ink_distance_weight(8000.0), 0.0);
+    assert_eq!(drawer.evaluate_ink_distance_weight(def_prof.far_fade_end_uu), 0.0);
     assert_eq!(drawer.evaluate_ink_distance_weight(20_000.0), 0.0);
     assert_eq!(drawer.evaluate_ink_distance_weight(f32::NAN), 0.0);
 
     // Edge attenuation preserves foreground Sobel edges and dissolves distant clutter.
-    assert!((drawer.attenuate_ink_edge_at_distance(0.8, 1200.0) - 0.8).abs() < 1e-5);
-    assert!((drawer.attenuate_ink_edge_at_distance(0.8, 5000.0) - 0.4).abs() < 1e-5);
-    assert_eq!(drawer.attenuate_ink_edge_at_distance(0.8, 9000.0), 0.0);
-    assert_eq!(drawer.attenuate_ink_edge_at_distance(f32::NAN, 1000.0), 0.0);
+    assert!((drawer.attenuate_ink_edge_at_distance(0.8, 600.0) - 0.8).abs() < 1e-5);
+    assert!((drawer.attenuate_ink_edge_at_distance(0.8, mid_d) - 0.4).abs() < 1e-5);
+    assert_eq!(drawer.attenuate_ink_edge_at_distance(0.8, 4000.0), 0.0);
+    assert_eq!(drawer.attenuate_ink_edge_at_distance(f32::NAN, 600.0), 0.0);
 
     // Custom profile with non-zero far floor & inverted/NaN guard sanitization.
     drawer.set_ink_distance_profile(InkDistanceProfile::new(1500.0, 6500.0, 0.15));
