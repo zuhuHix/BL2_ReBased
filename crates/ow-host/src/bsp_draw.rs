@@ -63,6 +63,13 @@ pub const BSP_CLUSTER_MIN_POLYGONS: usize = 8;
 /// Lower bound for unlightmapped geometric corner/overhang vertex AO so indoor rooms retain
 /// readable cel-shaded contrast without crushing to black (**UNVERIFIED** host approximation).
 pub const MIN_VERTEX_AO: f32 = 0.45;
+/// Upper red-channel threshold (`0.0..=1.0`) below which a direct shadow-factor BSP shadowmap
+/// (`shadow_factor = true`) is classified as fully sun-occluded (**UNVERIFIED** host heuristic).
+pub const BSP_SHADOW_FACTOR_OCCLUDED_EPS: f32 = 0.02;
+/// Linear luminance threshold below which a lightmapped BSP batch without a shadowmap and with
+/// zero `DominantBouncemap` (`coeff_1 * scale_1`) contribution is classified as sun-occluded
+/// (**UNVERIFIED** host heuristic).
+pub const BSP_LIGHTMAP_ZERO_SUN_EPS: f32 = 1e-4;
 
 const BLACK_LINEAR: [u8; 4] = [0, 0, 0, 255];
 const WHITE_LINEAR: [u8; 4] = [255, 255, 255, 255];
@@ -411,6 +418,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let spec_norm = (spec_power + 8.0) / 25.1327412;
 
     let has_lm = bsp_lightmap.scale0_mode.w > 0.5;
+    let has_sm = bsp_lightmap.scale1_shadow.w > 0.5;
     let sun_occluded = material.flags.x > 0.5;
     var sun_visible = 1.0;
     if (sun_occluded) {
@@ -421,8 +429,21 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             0.5 + DISTANCE_FIELD_HALF_WIDTH,
             shadow_texel,
         );
-    } else if (bsp_lightmap.scale1_shadow.w > 0.5) {
-        sun_visible = shadow_texel;
+    } else if (has_sm) {
+        sun_visible = clamp(shadow_texel, 0.0, 1.0);
+    }
+
+    // Per-surface sun occlusion derived from batch flag OR cooked lightmap/shadowmap
+    // (UNVERIFIED host approximation: catches indoor brushes sharing a material atlas with
+    // outdoor brushes without breaking sunlit outdoor BSP geometry or Sanctuary_P lightmaps).
+    let c0_lin = max(lm_c0 * bsp_lightmap.scale0_mode.xyz, vec3<f32>(0.0));
+    let c1_lin = max(lm_c1 * bsp_lightmap.scale1_shadow.xyz, vec3<f32>(0.0));
+    let c1_luma = dot(c1_lin, vec3<f32>(0.299, 0.587, 0.114));
+    let surface_lm_zero_sun = has_lm && !has_sm && c1_luma <= 1e-4;
+    let surface_sm_occluded = has_sm && sun_visible <= 1e-3;
+    let surface_sun_occluded = sun_occluded || surface_sm_occluded || surface_lm_zero_sun;
+    if (surface_sun_occluded) {
+        sun_visible = 0.0;
     }
 
     // Exact compiled D3D9 quadratic SkyLight hemisphere (0.25 each at horizon N.z = 0).
@@ -430,17 +451,17 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let n_down = 0.5 - 0.5 * shaded_n.z;
     let w_up = n_up * n_up;
     let w_down = n_down * n_down;
-    let sky_term = w_up * lighting.sky_upper.rgb + w_down * lighting.sky_lower.rgb;
+    let sky_term = max(
+        w_up * lighting.sky_upper.rgb + w_down * lighting.sky_lower.rgb,
+        vec3<f32>(0.0),
+    );
 
     var indirect = sky_term;
     if (has_lm) {
         // Directional lightmap decode matching render.rs (UNVERIFIED host approximation):
         // c0 = EnvironmentLightmap * scale0, c1 = DominantBouncemap * scale1.
-        let c0_lin = lm_c0 * bsp_lightmap.scale0_mode.xyz;
-        let c1_lin = lm_c1 * bsp_lightmap.scale1_shadow.xyz;
-        let c1_luma = dot(c1_lin, vec3<f32>(0.299, 0.587, 0.114));
         let c1_twilight = clamp(lighting.fog2_extra.z, 0.0, 1.0);
-        let c1_crush_w = select(0.0, smoothstep(0.0, 0.25, c1_twilight), sun_occluded);
+        let c1_crush_w = select(0.0, smoothstep(0.0, 0.25, c1_twilight), surface_sun_occluded);
         let c1_eff = mix(c1_lin, vec3<f32>(c1_luma * 0.12), c1_crush_w);
         indirect = (c0_lin + c1_eff) * lm_normal_weight;
         let map_hdr_blue_fog = smoothstep(
@@ -448,7 +469,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             1.40,
             lighting.fog_color_density.b - max(lighting.fog_color_density.r, lighting.fog_color_density.g),
         );
-        if (sun_occluded && map_hdr_blue_fog > 0.0) {
+        if (surface_sun_occluded && map_hdr_blue_fog > 0.0) {
             let sky_hemi_luma = dot(sky_term, vec3<f32>(0.299, 0.587, 0.114));
             let sky_neutral = mix(sky_term, vec3<f32>(sky_hemi_luma), 0.60);
             let hemi_normal_mod = 0.55 + 0.45 * lm_normal_weight;
@@ -468,10 +489,10 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let sun_len = length(lighting.sun_dir.xyz);
     var sun_term = vec3<f32>(0.0, 0.0, 0.0);
     var sun_spec = vec3<f32>(0.0, 0.0, 0.0);
-    if (sun_len > 1e-6) {
+    if (!surface_sun_occluded && sun_len > 1e-6) {
         let sun_unit = lighting.sun_dir.xyz / sun_len;
         let sun_ndotl = max(dot(shaded_n, sun_unit), 0.0);
-        if (!sun_occluded && sun_ndotl > 0.0 && shadow_u.shadow_params.w > 0.5 && shadow_u.shadow_params.x > 0.0) {
+        if (sun_ndotl > 0.0 && shadow_u.shadow_params.w > 0.5 && shadow_u.shadow_params.x > 0.0) {
             let rt_shadow = sample_bsp_directional_shadow(in.world_pos, unit_n, sun_unit);
             let shadow_strength = clamp(shadow_u.shadow_params.x, 0.0, 1.0);
             // Linear directional shadow attenuation matching UE3 LightAttenuationTexture semantics
@@ -479,13 +500,14 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let rt_vis = mix(1.0, rt_shadow, shadow_strength);
             sun_visible = sun_visible * rt_vis;
         }
-        sun_term = lighting.sun_color.rgb * sun_ndotl;
+        let safe_sun_rgb = max(lighting.sun_color.rgb, vec3<f32>(0.0));
+        sun_term = safe_sun_rgb * sun_ndotl;
         // Exact compiled D3D9 Phong sun specular gated by sun_visible matching render.rs (UNVERIFIED).
         if (sun_ndotl > 0.0 && sun_visible > 0.0) {
             let rdotl = max(dot(reflect_dir, sun_unit), 0.0);
             if (rdotl > 0.0) {
                 let spec_lobe = pow(max(rdotl, 1e-6), spec_power);
-                sun_spec = lighting.sun_color.rgb * (spec_lobe * spec_norm * fresnel_schlick * sun_visible);
+                sun_spec = safe_sun_rgb * (spec_lobe * spec_norm * fresnel_schlick * sun_visible);
             }
         }
     }
@@ -569,20 +591,20 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         }
     }
 
-    let exposure = lighting.params.x;
-    let dyn_exposed = dynamic_sum * exposure;
+    let exposure = max(lighting.params.x, 0.0);
+    let dyn_exposed = max(dynamic_sum, vec3<f32>(0.0)) * exposure;
     let dyn_soft = dyn_exposed / (vec3<f32>(1.0) + dyn_exposed * 0.35);
-    let static_exposed = static_sum * (exposure * 0.50);
+    let static_exposed = max(static_sum, vec3<f32>(0.0)) * (exposure * 0.50);
     let static_soft = static_exposed / (vec3<f32>(1.0) + static_exposed * 0.75);
-    let light = (indirect + sun_term * sun_visible) * exposure + dyn_soft + static_soft;
+    let light = max(indirect + sun_term * sun_visible, vec3<f32>(0.0)) * exposure + dyn_soft + static_soft;
 
-    let raw_spec = vec3<f32>(0.12) * (sun_spec + dynamic_spec + static_spec * 0.25) * exposure;
+    let raw_spec = vec3<f32>(0.12) * max(sun_spec + dynamic_spec + static_spec * 0.25, vec3<f32>(0.0)) * exposure;
     let spec_out = raw_spec / (vec3<f32>(1.0) + raw_spec * 0.35);
 
-    // Linear HDR BasePass output (clamped at 4.0; legacy 0.36 diffuse luma highlight crush
-    // removed for parity with render/shaders.rs and terrain_draw.rs; UNVERIFIED).
-    let diffuse_lit = diffuse.rgb * material.tint_and_strength.xyz * light;
-    let lit_rgb = min(diffuse_lit + spec_out, vec3<f32>(4.0));
+    // Finite-guarded linear HDR BasePass output (clamped to [0.0, 4.0]; legacy 0.36 diffuse luma
+    // highlight crush removed for parity with render/shaders.rs and terrain_draw.rs; UNVERIFIED).
+    let diffuse_lit = diffuse.rgb * max(material.tint_and_strength.xyz, vec3<f32>(0.0)) * max(light, vec3<f32>(0.0));
+    let lit_rgb = clamp(diffuse_lit + spec_out, vec3<f32>(0.0), vec3<f32>(4.0));
 
     let skip_inline_fog = lighting.fog2_extra.w > 0.5;
     let fog_max = clamp(lighting.fog_color_density.w, 0.0, 1.0);
@@ -651,16 +673,21 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 let blue_excess = max(exposed_fog.b - max(exposed_fog.r, exposed_fog.g), 0.0);
                 let near_fog_rgb = exposed_fog + blue_excess * vec3<f32>(0.02, 0.04, -0.62);
                 fog_rgb = mix(fog_rgb, near_fog_rgb, near_weight);
-                if (sun_occluded) {
+                if (surface_sun_occluded) {
                     eff_fog_t = fog_t * mix(1.0, 0.30, near_weight);
                 }
             }
-            final_rgb = mix(lit_rgb, fog_rgb, eff_fog_t);
+            final_rgb = mix(lit_rgb, max(fog_rgb, vec3<f32>(0.0)), eff_fog_t);
         }
     }
-    return vec4<f32>(final_rgb, 1.0);
+    return vec4<f32>(clamp(final_rgb, vec3<f32>(0.0), vec3<f32>(4.0)), 1.0);
 }
 "#;
+
+/// Returns the BSP renderer WGSL shader source for validation and testing.
+pub fn bsp_wgsl_source() -> &'static str {
+    SHADER
+}
 
 /// Why BSP GPU upload or uniform packing failed.
 #[non_exhaustive]
@@ -1296,6 +1323,252 @@ impl BspMaterialInput {
         self.ambient_occlusion_strength = strength;
         self
     }
+
+    /// Derives effective per-batch `sun_occluded` from explicit [`Self::sun_occluded`] OR cooked
+    /// BSP lightmap/shadowmap data via [`derive_bsp_batch_sun_occluded`] (**UNVERIFIED**).
+    pub fn effective_sun_occluded(&self, batch: Option<&BspSurfaceBatch>) -> bool {
+        derive_bsp_batch_sun_occluded(self, batch)
+    }
+}
+
+fn bsp_uv_rect_for_batch(
+    lightmap_uvs: Option<&[[f32; 2]]>,
+    batch: Option<&BspSurfaceBatch>,
+    uv_scale: [f32; 2],
+    uv_bias: [f32; 2],
+) -> Option<([f32; 2], [f32; 2])> {
+    if !is_finite_2(uv_scale) || !is_finite_2(uv_bias) {
+        return None;
+    }
+    let transform = |uv: [f32; 2]| -> Option<[f32; 2]> {
+        if !is_finite_2(uv) {
+            return None;
+        }
+        let bx = uv[0].clamp(0.0, 1.0);
+        let by = uv[1].clamp(0.0, 1.0);
+        let u = (bx * uv_scale[0] + uv_bias[0]).clamp(0.0, 1.0);
+        let v = (by * uv_scale[1] + uv_bias[1]).clamp(0.0, 1.0);
+        if u.is_finite() && v.is_finite() {
+            Some([u, v])
+        } else {
+            None
+        }
+    };
+
+    let mut min_uv = [1.0f32, 1.0f32];
+    let mut max_uv = [0.0f32, 0.0f32];
+    let mut any = false;
+    if let Some(uvs) = lightmap_uvs {
+        for &uv in uvs {
+            let t = transform(uv)?;
+            min_uv[0] = min_uv[0].min(t[0]);
+            min_uv[1] = min_uv[1].min(t[1]);
+            max_uv[0] = max_uv[0].max(t[0]);
+            max_uv[1] = max_uv[1].max(t[1]);
+            any = true;
+        }
+    } else if let Some(b) = batch {
+        for v in &b.vertices {
+            let t = transform(v.uv)?;
+            min_uv[0] = min_uv[0].min(t[0]);
+            min_uv[1] = min_uv[1].min(t[1]);
+            max_uv[0] = max_uv[0].max(t[0]);
+            max_uv[1] = max_uv[1].max(t[1]);
+            any = true;
+        }
+    }
+    if !any {
+        let a = transform([0.0, 0.0])?;
+        let b = transform([1.0, 1.0])?;
+        min_uv = [a[0].min(b[0]), a[1].min(b[1])];
+        max_uv = [a[0].max(b[0]), a[1].max(b[1])];
+    }
+    Some((min_uv, max_uv))
+}
+
+fn scan_rgba_uv_rect_peak(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    min_uv: [f32; 2],
+    max_uv: [f32; 2],
+    mut metric: impl FnMut(u8, u8, u8) -> f32,
+) -> Option<f32> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))?;
+    if rgba.len() != expected {
+        return None;
+    }
+    let w_max = width - 1;
+    let h_max = height - 1;
+    let x0 = ((min_uv[0].clamp(0.0, 1.0) * (w_max as f32)).floor() as i64 - 1)
+        .clamp(0, i64::from(w_max)) as u32;
+    let x1 = ((max_uv[0].clamp(0.0, 1.0) * (w_max as f32)).ceil() as i64 + 1)
+        .clamp(0, i64::from(w_max)) as u32;
+    let y0 = ((min_uv[1].clamp(0.0, 1.0) * (h_max as f32)).floor() as i64 - 1)
+        .clamp(0, i64::from(h_max)) as u32;
+    let y1 = ((max_uv[1].clamp(0.0, 1.0) * (h_max as f32)).ceil() as i64 + 1)
+        .clamp(0, i64::from(h_max)) as u32;
+    let span_x = x1.saturating_sub(x0) + 1;
+    let span_y = y1.saturating_sub(y0) + 1;
+    let step_x = span_x.div_ceil(64).max(1);
+    let step_y = span_y.div_ceil(64).max(1);
+
+    let mut peak = 0.0f32;
+    let mut eval_px = |x: u32, y: u32| {
+        let off = ((y as usize) * (width as usize) + (x as usize)) * 4;
+        let val = metric(rgba[off], rgba[off + 1], rgba[off + 2]);
+        if val.is_finite() && val > peak {
+            peak = val;
+        }
+    };
+    let mut y = y0;
+    loop {
+        let mut x = x0;
+        loop {
+            eval_px(x, y);
+            if x >= x1 {
+                break;
+            }
+            x = x.saturating_add(step_x).min(x1);
+        }
+        if y >= y1 {
+            break;
+        }
+        y = y.saturating_add(step_y).min(y1);
+    }
+    Some(peak)
+}
+
+fn gpu_texture_uv_rect_peak(
+    tex: &GpuTexture,
+    min_uv: [f32; 2],
+    max_uv: [f32; 2],
+    metric: impl FnMut(u8, u8, u8) -> f32,
+) -> Option<f32> {
+    match tex {
+        GpuTexture::Rgba(rgba_tex) => {
+            let mip = rgba_tex.mips.iter().find(|m| {
+                m.width > 0
+                    && m.height > 0
+                    && (m.width as usize)
+                        .checked_mul(m.height as usize)
+                        .and_then(|px| px.checked_mul(4))
+                        == Some(m.rgba.len())
+            })?;
+            scan_rgba_uv_rect_peak(mip.width, mip.height, &mip.rgba, min_uv, max_uv, metric)
+        }
+        GpuTexture::Compressed(comp) => {
+            let u_span = (max_uv[0] - min_uv[0]).abs().max(1e-4);
+            let v_span = (max_uv[1] - min_uv[1]).abs().max(1e-4);
+            let mut chosen = None;
+            for mip in &comp.mips {
+                if mip.width == 0
+                    || mip.height == 0
+                    || comp.format.expected_bytes(mip.width, mip.height) != Ok(mip.data.len())
+                {
+                    continue;
+                }
+                chosen = Some(mip);
+                let covers_rect = (mip.width as f32 * u_span) >= 4.0
+                    && (mip.height as f32 * v_span) >= 4.0;
+                if mip.width <= 64 && mip.height <= 64 && covers_rect {
+                    break;
+                }
+            }
+            let mip = chosen?;
+            let decoded = comp.format.decode_rgba(&mip.data, mip.width, mip.height).ok()?;
+            scan_rgba_uv_rect_peak(mip.width, mip.height, &decoded, min_uv, max_uv, metric)
+        }
+        _ => None,
+    }
+}
+
+/// Derives per-batch indoor `sun_occluded` from explicit [`BspMaterialInput::sun_occluded`] OR
+/// cooked BSP surface shadowmaps / directional lightmaps (**UNVERIFIED** host approximation):
+///
+/// 1. Explicit `mat.sun_occluded == true` is always preserved.
+/// 2. If a cooked [`BspShadowmapInput`] is attached, samples the batch's padded shadowmap UV
+///    region (`[lm_uv * uv_scale + uv_bias]`):
+///    - For direct shadow-factor textures (`shadow_factor == true`), returns `true` iff every
+///      sampled texel has red channel `<= BSP_SHADOW_FACTOR_OCCLUDED_EPS` (`0.02`).
+///    - For distance-field shadowmaps (`shadow_factor == false`), returns `true` iff every
+///      sampled texel has red channel `<= 0.5 - BSP_DISTANCE_FIELD_HALF_WIDTH` (`0.45`, exact
+///      zero of `smoothstep(0.45, 0.55, texel)`).
+///    - If any sampled texel is sunlit above threshold, returns `false` (never overrides a sunlit
+///      shadowmap).
+/// 3. Else if a cooked [`BspLightmapInput`] with at least one bound coefficient texture is
+///    attached (and no shadowmap), returns `true` iff the directional bounce (`DominantBouncemap`,
+///    `coeff_1 * scale_1`) has zero linear luminance (`<= BSP_LIGHTMAP_ZERO_SUN_EPS`) across the
+///    batch's lightmap UV region.
+/// 4. Unlightmapped batches without shadowmaps default to `false` so outdoor BSP geometry stays
+///    sunlit unless explicitly marked occluded.
+pub fn derive_bsp_batch_sun_occluded(
+    mat: &BspMaterialInput,
+    batch: Option<&BspSurfaceBatch>,
+) -> bool {
+    if mat.sun_occluded {
+        return true;
+    }
+    if let Some(sm) = &mat.shadowmap {
+        let Some((min_uv, max_uv)) = bsp_uv_rect_for_batch(
+            mat.lightmap_uvs.as_deref(),
+            batch,
+            sm.uv_scale,
+            sm.uv_bias,
+        ) else {
+            return false;
+        };
+        let Some(max_r) =
+            gpu_texture_uv_rect_peak(&sm.texture, min_uv, max_uv, |r, _, _| f32::from(r) / 255.0)
+        else {
+            return false;
+        };
+        let threshold = if sm.shadow_factor {
+            BSP_SHADOW_FACTOR_OCCLUDED_EPS
+        } else {
+            0.5 - BSP_DISTANCE_FIELD_HALF_WIDTH
+        };
+        return max_r <= threshold;
+    }
+    if let Some(lm) = &mat.lightmap {
+        if lm.coeff_0.is_none() && lm.coeff_1.is_none() {
+            return false;
+        }
+        if !is_finite_3(lm.scale_1) || lm.scale_1.iter().any(|&v| v < 0.0) {
+            return false;
+        }
+        let max_scale1 = lm.scale_1[0].max(lm.scale_1[1]).max(lm.scale_1[2]);
+        let Some(c1_tex) = &lm.coeff_1 else {
+            return true;
+        };
+        if max_scale1 <= BSP_LIGHTMAP_ZERO_SUN_EPS {
+            return true;
+        }
+        let Some((min_uv, max_uv)) = bsp_uv_rect_for_batch(
+            mat.lightmap_uvs.as_deref(),
+            batch,
+            lm.uv_scale,
+            lm.uv_bias,
+        ) else {
+            return false;
+        };
+        let s1 = lm.scale_1;
+        let Some(max_c1_luma) = gpu_texture_uv_rect_peak(c1_tex, min_uv, max_uv, |r, g, b| {
+            let lin_r = (f32::from(r) / 255.0) * s1[0];
+            let lin_g = (f32::from(g) / 255.0) * s1[1];
+            let lin_b = (f32::from(b) / 255.0) * s1[2];
+            0.299 * lin_r + 0.587 * lin_g + 0.114 * lin_b
+        }) else {
+            return false;
+        };
+        return max_c1_luma <= BSP_LIGHTMAP_ZERO_SUN_EPS;
+    }
+    false
 }
 
 /// Resolves one BSP batch's diffuse texture, optional normal map, and linear tint through a
@@ -2482,6 +2755,9 @@ pub struct BspUploadStats {
     pub shadowmap_textures: usize,
     /// Total GPU draw clusters uploaded (greater than source batches when oversized batches split).
     pub spatial_clusters: usize,
+    /// Number of uploaded source batches marked `sun_occluded` (explicit or derived from cooked
+    /// BSP lightmaps/shadowmaps).
+    pub sun_occluded_batches: usize,
 }
 
 struct GpuBspMaterialSlot {
@@ -2625,7 +2901,7 @@ impl BspRenderer {
         // Pre-validate every batch, spatial cluster, material, and lightmap before creating GPU objects.
         let mut prepared = Vec::with_capacity(non_empty.len());
         for ((orig_i, batch), ao) in non_empty.into_iter().zip(vertex_aos.iter()) {
-            let mat = resolve_material(batch.material_path.as_deref());
+            let mut mat = resolve_material(batch.material_path.as_deref());
             // Validate material and optional lightmap/shadowmap parameters upfront.
             let _ = pack_material_uniform_full(
                 mat.tint,
@@ -2639,6 +2915,7 @@ impl BspRenderer {
             if let Some(sm) = &mat.shadowmap {
                 sm.validate()?;
             }
+            mat.sun_occluded = derive_bsp_batch_sun_occluded(&mat, Some(batch));
             let clusters = build_spatial_clusters(
                 orig_i,
                 batch,
@@ -3190,6 +3467,9 @@ impl BspRenderer {
                     (Arc::clone(&default_lighting_group), 0)
                 };
 
+            if mat.sun_occluded {
+                stats.sun_occluded_batches += 1;
+            }
             material_slots.push(GpuBspMaterialSlot {
                 material_buffer: mat_buffer,
                 tint: mat.tint,
@@ -3452,6 +3732,11 @@ impl BspRenderer {
     /// Returns whether uploaded source batch `batch_index` currently occludes direct sunlight.
     pub fn batch_sun_occluded(&self, batch_index: usize) -> Option<bool> {
         self.materials.get(batch_index).map(|m| m.sun_occluded)
+    }
+
+    /// Number of uploaded source batches currently marked `sun_occluded`.
+    pub fn sun_occluded_batch_count(&self) -> usize {
+        self.materials.iter().filter(|m| m.sun_occluded).count()
     }
 
     /// Writes `camera` and `lighting` uniforms to the GPU (respecting [`Self::skip_inline_fog`])
@@ -3949,7 +4234,8 @@ mod compiled_shader_tests {
         assert!(SHADER.contains("fn sample_bsp_directional_shadow("));
         assert!(SHADER.contains("let rt_vis = mix(1.0, rt_shadow, shadow_strength);"));
         assert!(SHADER.contains("let indoor_sky_scale = select(1.0, 0.0, sun_occluded);"));
-        assert!(SHADER.contains("let lit_rgb = min(diffuse_lit + spec_out, vec3<f32>(4.0));"));
+        assert!(SHADER.contains("let surface_sun_occluded = sun_occluded || surface_sm_occluded || surface_lm_zero_sun;"));
+        assert!(SHADER.contains("let lit_rgb = clamp(diffuse_lit + spec_out, vec3<f32>(0.0), vec3<f32>(4.0));"));
         assert!(SHADER.contains("let skip_inline_fog = lighting.fog2_extra.w > 0.5;"));
         assert!(SHADER.contains("smoothstep(0.14, 0.52, fog_t)"));
         assert!(SHADER.contains("vec3<f32>(0.02, 0.04, -0.62)"));

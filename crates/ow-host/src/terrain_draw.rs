@@ -49,6 +49,10 @@ pub const TERRAIN_FRAME_UNIFORM_BYTES: usize = 240;
 /// Bytes of the per-mesh layer UV parameter uniform buffer (8 `vec4<f32>` rows = 128 bytes).
 pub const TERRAIN_LAYER_PARAMS_BYTES: usize = 128;
 
+/// Bytes of the directional sun shadow uniform buffer: `shadow_view_proj: mat4x4<f32>` (64)
+/// + `shadow_params: vec4<f32>` (16) = 80 bytes (16-byte aligned).
+pub const TERRAIN_SHADOW_UNIFORM_BYTES: usize = 80;
+
 /// World-space XY span threshold (uu) above which multi-triangle terrain meshes split into spatial
 /// frustum-cullable index chunks (**UNVERIFIED** host performance heuristic).
 pub const TERRAIN_CHUNK_SPAN_THRESHOLD_UU: f32 = 2048.0;
@@ -542,26 +546,45 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let w_down = n_down * n_down;
     let sky_hemi_lm = w_up * frame.sky_upper_fog_max.rgb + w_down * frame.sky_lower.rgb;
     let sun_occluded = frame.fog2_extra.w > 0.5;
-    var sky_term = sky_hemi_lm;
+    var sky_term = max(sky_hemi_lm, vec3<f32>(0.0));
     if (sun_occluded) {
         // Guard fallback indoor/sun-occluded terrain against outdoor cobalt-blue SkyLight bleed
         // (`UNVERIFIED`, matching Wave 9B's `render/shaders.rs` and `bsp_draw.rs`).
-        let sky_luma = dot(sky_hemi_lm, vec3<f32>(0.299, 0.587, 0.114));
-        let sky_neutral = mix(sky_hemi_lm, vec3<f32>(sky_luma), 0.65);
+        let sky_hemi_pos = max(sky_hemi_lm, vec3<f32>(0.0));
+        let sky_luma = dot(sky_hemi_pos, vec3<f32>(0.299, 0.587, 0.114));
+        let sky_neutral = mix(sky_hemi_pos, vec3<f32>(sky_luma), 0.65);
         sky_term = sky_neutral * 0.45;
     }
+
+    // Per-layer baked lightmap coverage (matching `fs_dynamic_lights`): suppresses redundant
+    // fallback directional sun shadows and baked static point lights on already-lightmapped
+    // terrain patches so they never double-darken (`UNVERIFIED`; live SM3 terrain uses
+    // `Sm3TerrainRuntime` distance-faded `LightAttenuationTexture` + `ShadowMap2D`).
+    let lm_coverage = clamp(
+        layer_params.uv_rot[i0].w * w.x
+            + layer_params.uv_rot[i1].w * w.y
+            + layer_params.uv_rot[i2].w * w.z
+            + layer_params.uv_rot[i3].w * w.w,
+        0.0,
+        1.0,
+    );
+    let has_lm = lm_coverage >= 0.999;
+    let static_weight = 1.0 - lm_coverage;
 
     let sun_len = length(frame.sun_dir_fog_start.xyz);
     var sun_term = vec3<f32>(0.0);
     if (!sun_occluded && sun_len > 1e-6) {
         let sun_dir = frame.sun_dir_fog_start.xyz / sun_len;
         let sun_ndotl = max(dot(unit_n, sun_dir), 0.0);
-        let rt_shadow = sample_terrain_directional_shadow(in.world_pos, geom_n, sun_dir);
-        let shadow_strength = clamp(shadow_u.shadow_params.x, 0.0, 1.0);
-        // Linear directional shadow attenuation matching UE3 `LightAttenuationTexture` semantics
-        // (avoids squaring PCF penumbras to `rt_shadow * rt_shadow`).
-        let sun_vis = mix(1.0, rt_shadow, shadow_strength);
-        sun_term = frame.sun_color_fog_end.rgb * (sun_ndotl * sun_vis);
+        let eff_shadow_strength = clamp(shadow_u.shadow_params.x, 0.0, 1.0) * static_weight;
+        var sun_vis = 1.0;
+        if (eff_shadow_strength > 1e-4 && shadow_u.shadow_params.w > 0.5) {
+            let rt_shadow = sample_terrain_directional_shadow(in.world_pos, geom_n, sun_dir);
+            // Linear directional shadow attenuation matching UE3 `LightAttenuationTexture` semantics
+            // (avoids squaring PCF penumbras to `rt_shadow * rt_shadow`).
+            sun_vis = mix(1.0, rt_shadow, eff_shadow_strength);
+        }
+        sun_term = max(frame.sun_color_fog_end.rgb, vec3<f32>(0.0)) * (sun_ndotl * sun_vis);
     }
 
     // Dynamic point and spot lights: exact compiled D3D9 quadratic radial falloff
@@ -574,6 +597,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         for (var i = 0u; i < light_count; i = i + 1u) {
             let dl = dynamic_lights.lights[i];
             let is_static_baked = dl.cone_params.z > 0.5;
+            if (has_lm && is_static_baked) {
+                continue;
+            }
             let to_light = dl.pos_inv_radius.xyz - in.world_pos;
             let dist_sq = dot(to_light, to_light);
             let inv_r = dl.pos_inv_radius.w;
@@ -609,10 +635,10 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                             let falloff = clamp(dl.cone_params.y, 0.25, 16.0);
                             var atten = 0.0;
                             if (base_atten > 0.0) {
-                                atten = pow(base_atten, falloff) * spot_atten;
+                                atten = pow(max(base_atten, 1e-6), falloff) * spot_atten;
                             }
                             if (atten > 0.0) {
-                                let contrib = dl.color_kind.rgb * (ndotl * atten);
+                                let contrib = max(dl.color_kind.rgb, vec3<f32>(0.0)) * (ndotl * atten);
                                 if (is_static_baked) {
                                     static_sum = static_sum + contrib;
                                 } else {
@@ -626,14 +652,14 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         }
     }
 
-    let exposure = frame.camera_pos_exposure.w;
-    let dyn_exposed = dynamic_sum * exposure;
-    let static_exposed = static_sum * (exposure * 0.25);
-    let light = (sky_term + sun_term) * exposure + dyn_exposed + static_exposed;
+    let exposure = max(frame.camera_pos_exposure.w, 0.0);
+    let dyn_exposed = max(dynamic_sum, vec3<f32>(0.0)) * exposure;
+    let static_exposed = max(static_sum, vec3<f32>(0.0)) * (exposure * 0.25 * static_weight);
+    let light = max(sky_term + sun_term, vec3<f32>(0.0)) * exposure + dyn_exposed + static_exposed;
 
-    // Exact BL2 terrain BasePass linear HDR output (clamped at 4.0; zero invented matte snow/rock
-    // Fresnel specular; `basepass_fog_sky_spec.md` §1.4-1.5 & §2.1).
-    var lit = min(albedo * light, vec3<f32>(4.0));
+    // Finite-guarded BL2 terrain BasePass linear HDR output (clamped to [0.0, 4.0]; zero invented
+    // matte snow/rock Fresnel specular; `basepass_fog_sky_spec.md` §1.4-1.5 & §2.1).
+    var lit = clamp(albedo * light, vec3<f32>(0.0), vec3<f32>(4.0));
 
     let fog_max = clamp(frame.sky_upper_fog_max.w, 0.0, 1.0);
     let fog2_max = clamp(frame.fog2_color_max.w, 0.0, 1.0);
@@ -642,7 +668,11 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let dist = length(to_frag);
         let fog_res = eval_combined_height_fog(frame.camera_pos_exposure.z, in.world_pos.z, dist);
         if (fog_res.transmittance < 0.99999) {
-            lit = lit * fog_res.transmittance + fog_res.inscatter;
+            lit = clamp(
+                lit * fog_res.transmittance + max(fog_res.inscatter, vec3<f32>(0.0)),
+                vec3<f32>(0.0),
+                vec3<f32>(4.0),
+            );
         }
     }
     return vec4<f32>(lit, 1.0);
@@ -792,10 +822,11 @@ fn fs_dynamic_lights(in: VertexOut, @builtin(front_facing) front: bool) -> @loca
             }
         }
     }
-    let exposure = frame.camera_pos_exposure.w;
-    let diffuse_add =
-        albedo * (dynamic_sum * exposure + static_sum * (exposure * 0.25 * static_weight));
-    return vec4<f32>(min(diffuse_add, vec3<f32>(4.0)), 0.0);
+    let exposure = max(frame.camera_pos_exposure.w, 0.0);
+    let diffuse_add = albedo
+        * (max(dynamic_sum, vec3<f32>(0.0)) * exposure
+            + max(static_sum, vec3<f32>(0.0)) * (exposure * 0.25 * static_weight));
+    return vec4<f32>(clamp(diffuse_add, vec3<f32>(0.0), vec3<f32>(4.0)), 0.0);
 }
 "#;
 
@@ -1730,6 +1761,95 @@ pub fn pack_layer_params_with_normals_and_layer_lightmaps(
     Ok(out)
 }
 
+/// Sanitizes directional sun shadow matrix and parameters `[shadow_strength, depth_bias, inv_dim, active]`
+/// for terrain rendering, degrading cleanly to `(Mat4::IDENTITY, [0.0; 4])` (`1.0` sunlit fallback)
+/// whenever no directional shadow map is bound or any input is non-finite (**UNVERIFIED**).
+pub fn sanitize_terrain_directional_shadow_params(
+    shadow_view_proj: &Mat4,
+    shadow_params: [f32; 4],
+    shadow_map_bound: bool,
+) -> (Mat4, [f32; 4]) {
+    if !shadow_map_bound
+        || !shadow_view_proj.is_finite()
+        || !shadow_params.iter().all(|v| v.is_finite())
+    {
+        return (Mat4::IDENTITY, [0.0; 4]);
+    }
+    let strength = shadow_params[0].clamp(0.0, 1.0);
+    let depth_bias = shadow_params[1].max(0.0);
+    let inv_dim = shadow_params[2].max(0.0);
+    let active = if shadow_params[3] > 0.5 && strength > 0.0 {
+        1.0
+    } else {
+        0.0
+    };
+    if active <= 0.5 {
+        return (Mat4::IDENTITY, [0.0; 4]);
+    }
+    (*shadow_view_proj, [strength, depth_bias, inv_dim, active])
+}
+
+/// Packs directional sun shadow matrix and parameters `[shadow_strength, depth_bias, inv_dim, active]`
+/// into the 80-byte 16-byte-aligned WGSL `ShadowUniforms` layout (`@group(0) @binding(4)`),
+/// degrading safely to `[0.0; 4]` sunlit fallback when unbound or given non-finite inputs
+/// (**UNVERIFIED**).
+pub fn pack_terrain_directional_shadow_uniform(
+    shadow_view_proj: &Mat4,
+    shadow_params: [f32; 4],
+    shadow_map_bound: bool,
+) -> [u8; TERRAIN_SHADOW_UNIFORM_BYTES] {
+    let (vp, params) =
+        sanitize_terrain_directional_shadow_params(shadow_view_proj, shadow_params, shadow_map_bound);
+    let mut bytes = [0u8; TERRAIN_SHADOW_UNIFORM_BYTES];
+    let mut pos = 0usize;
+    for col in &vp.cols {
+        for &v in col {
+            bytes[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+            pos += 4;
+        }
+    }
+    for &v in &params {
+        bytes[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+        pos += 4;
+    }
+    debug_assert_eq!(pos, TERRAIN_SHADOW_UNIFORM_BYTES);
+    bytes
+}
+
+/// Computes the effective fallback directional sun shadow strength on a terrain fragment given
+/// raw `shadow_strength` and per-layer lightmap coverage `lm_coverage`, matching `TERRAIN_SHADER`
+/// `fs_main` so already-lightmapped terrain patches avoid redundant dynamic-shadow double-darkening
+/// while unlightmapped patches receive full linear shadows (**UNVERIFIED**).
+pub fn effective_terrain_shadow_strength(shadow_strength: f32, lm_coverage: f32) -> f32 {
+    if !shadow_strength.is_finite() {
+        return 0.0;
+    }
+    let s = shadow_strength.clamp(0.0, 1.0);
+    let lm = if lm_coverage.is_finite() {
+        lm_coverage.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    s * (1.0 - lm)
+}
+
+/// Sanitizes a cooked [`TerrainLightmapInfo`] before GPU/SM3 binding so non-finite lightmap scales
+/// or UV scale/bias values never propagate `NaN`/`Inf` into terrain lightmap shaders, while keeping
+/// valid cooked `#1393` scales and border-padded UV transforms bit-identical (**UNVERIFIED**).
+pub fn sanitize_terrain_lightmap_info(info: &TerrainLightmapInfo) -> Option<TerrainLightmapInfo> {
+    if info.lm0_path.trim().is_empty() || info.lm1_path.trim().is_empty() {
+        return None;
+    }
+    if !info.lm_scale_0.iter().all(|v| v.is_finite() && *v >= 0.0)
+        || !info.lm_scale_1.iter().all(|v| v.is_finite() && *v >= 0.0)
+        || !info.lm_uv_scale_bias.iter().all(|v| v.is_finite())
+        || !info.sh_uv_scale_bias.iter().all(|v| v.is_finite())
+    {
+        return None;
+    }
+    Some(info.clone())
+}
+
 // ----------------------------------------------------------------------------------------- GPU helpers
 
 /// Valid mip chain matching `crate::render::mip_chain`: largest resident mip within
@@ -2245,7 +2365,10 @@ pub struct TerrainRenderer {
     shadow_caster_buffer: wgpu::Buffer,
     shadow_caster_group: wgpu::BindGroup,
     _fallback_shadow_tex: wgpu::Texture,
+    fallback_shadow_view: wgpu::TextureView,
+    fallback_shadow_sampler: wgpu::Sampler,
     frame_group: wgpu::BindGroup,
+    directional_shadow_bound: bool,
     meshes: Vec<GpuTerrainMesh>,
     texture_cache: BTreeMap<TerrainTextureCacheKey, Arc<wgpu::TextureView>>,
     cull_state: Mutex<TerrainCullState>,
@@ -2883,7 +3006,9 @@ impl TerrainRenderer {
                 }
             }
 
-            let lightmap = lookup_terrain_lightmap(&mesh.name, mesh.vertices.len()).and_then(|lm| {
+            let lightmap = lookup_terrain_lightmap(&mesh.name, mesh.vertices.len())
+                .and_then(|raw| sanitize_terrain_lightmap_info(&raw))
+                .and_then(|lm| {
                 let mut upload_lm_tex = |path: &str, srgb: bool| -> Option<Arc<wgpu::TextureView>> {
                     let key = (path.to_string(), srgb);
                     if let Some(cached) = path_cache.get(&key) {
@@ -3046,7 +3171,10 @@ impl TerrainRenderer {
             shadow_caster_buffer,
             shadow_caster_group,
             _fallback_shadow_tex: fallback_shadow_tex,
+            fallback_shadow_view,
+            fallback_shadow_sampler,
             frame_group,
+            directional_shadow_bound: false,
             meshes: gpu_meshes,
             texture_cache,
             cull_state: Mutex::new(TerrainCullState::default()),
@@ -3094,31 +3222,75 @@ impl TerrainRenderer {
                 },
             ],
         });
+        self.directional_shadow_bound = true;
+    }
+
+    /// Unbinds any external directional sun shadow depth map, rebinding the 1x1 fallback depth
+    /// texture and restoring graceful `1.0` sunlit fallback (**UNVERIFIED**).
+    pub fn clear_directional_shadow_map(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.frame_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("terrain frame bind group"),
+            layout: &self.frame_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.frame_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: self.lights_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&self.fallback_shadow_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.fallback_shadow_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: self.shadow_buffer.as_entire_binding(),
+                },
+            ],
+        });
+        self.directional_shadow_bound = false;
+        let bytes = pack_terrain_directional_shadow_uniform(&Mat4::IDENTITY, [0.0; 4], false);
+        queue.write_buffer(&self.shadow_buffer, 0, &bytes);
+    }
+
+    /// Whether an external directional sun shadow map is currently bound.
+    pub fn has_directional_shadow_map(&self) -> bool {
+        self.directional_shadow_bound
     }
 
     /// Writes the current frame's directional sun shadow-map projection matrix and parameters
     /// (`[shadow_strength, bias, inv_dim, active]`) into both the terrain shadow-receiver uniform
-    /// buffer and the Pass-0 directional shadow-caster uniform buffer.
+    /// buffer (sanitized & degrading safely to `1.0` sunlit fallback when unbound or non-finite)
+    /// and the Pass-0 directional shadow-caster uniform buffer (when `shadow_view_proj` is finite).
     pub fn update_directional_shadow(
         &self,
         queue: &wgpu::Queue,
         shadow_view_proj: &Mat4,
         shadow_params: [f32; 4],
     ) {
-        let mut bytes = [0u8; 80];
-        let mut pos = 0usize;
-        for col in &shadow_view_proj.cols {
-            for &v in col {
-                bytes[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
-                pos += 4;
-            }
-        }
-        for &v in &shadow_params {
-            bytes[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
-            pos += 4;
-        }
+        let bytes = pack_terrain_directional_shadow_uniform(
+            shadow_view_proj,
+            shadow_params,
+            self.directional_shadow_bound,
+        );
         queue.write_buffer(&self.shadow_buffer, 0, &bytes);
-        queue.write_buffer(&self.shadow_caster_buffer, 0, &bytes[..64]);
+        if shadow_view_proj.is_finite() {
+            let mut caster_bytes = [0u8; 64];
+            let mut pos = 0usize;
+            for col in &shadow_view_proj.cols {
+                for &v in col {
+                    caster_bytes[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+                    pos += 4;
+                }
+            }
+            queue.write_buffer(&self.shadow_caster_buffer, 0, &caster_bytes);
+        }
     }
 
     /// Updates the light-space view-projection matrix used by [`Self::draw_shadow_pass`] for
@@ -3143,6 +3315,34 @@ impl TerrainRenderer {
         self.meshes
             .get(mesh_index)
             .is_some_and(|m| m.lightmap.is_some())
+    }
+
+    /// Returns whether uploaded terrain mesh `mesh_index` has a bound baked `ShadowMap2D`.
+    pub fn mesh_has_baked_shadowmap(&self, mesh_index: usize) -> bool {
+        self.meshes
+            .get(mesh_index)
+            .is_some_and(|m| m.lightmap.as_ref().is_some_and(|lm| lm.shadow_view.is_some()))
+    }
+
+    /// Returns whether uploaded terrain mesh `mesh_index` opts into Pass-0 dynamic shadow casting
+    /// (cooked `bCastShadow && bCastDynamicShadow`).
+    pub fn mesh_casts_dynamic_shadow(&self, mesh_index: usize) -> bool {
+        self.meshes
+            .get(mesh_index)
+            .is_some_and(|m| m.cast_dynamic_shadow)
+    }
+
+    /// Number of uploaded terrain meshes with a bound baked `FLightMap2D`.
+    pub fn lightmapped_mesh_count(&self) -> usize {
+        self.meshes.iter().filter(|m| m.lightmap.is_some()).count()
+    }
+
+    /// Number of uploaded terrain meshes with a bound baked `ShadowMap2D`.
+    pub fn baked_shadowmap_mesh_count(&self) -> usize {
+        self.meshes
+            .iter()
+            .filter(|m| m.lightmap.as_ref().is_some_and(|lm| lm.shadow_view.is_some()))
+            .count()
     }
 
     /// Upload statistics for the uploaded terrain meshes and layer textures.
@@ -4086,7 +4286,8 @@ mod compiled_shader_tests {
         assert!(TERRAIN_SHADER.contains("struct LightBuffer"));
         assert!(TERRAIN_SHADER.contains("@group(0) @binding(1) var<uniform> dynamic_lights: LightBuffer;"));
         assert!(TERRAIN_SHADER.contains("sample_terrain_directional_shadow("));
-        assert!(TERRAIN_SHADER.contains("min(albedo * light, vec3<f32>(4.0))"));
+        assert!(TERRAIN_SHADER.contains("let eff_shadow_strength = clamp(shadow_u.shadow_params.x, 0.0, 1.0) * static_weight;"));
+        assert!(TERRAIN_SHADER.contains("clamp(albedo * light, vec3<f32>(0.0), vec3<f32>(4.0))"));
         assert!(TERRAIN_SHADER.contains("const INV_LN2: f32 = 1.44269504;"));
         assert!(TERRAIN_SHADER.contains("fn eval_classic_slab_transmittance("));
         assert!(TERRAIN_SHADER.contains("if (has_lm && is_static_baked)"));
