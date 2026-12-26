@@ -97,26 +97,27 @@ pub const WILLOW_INK_FLAT_REJECT_RATIO: f32 = 0.993;
 /// Linear depth ceiling (uu) at or above which ink is suppressed as sky (`FarDist = 65000.0`;
 /// confirmed `Startup.upk` + `ORACLE-LIVE-3`).
 pub const WILLOW_INK_SKY_DEPTH_UU: f32 = 65_000.0;
-/// Distance (uu) where smooth atmospheric far-horizon ink dissolve begins so close and midground
-/// rocks, crates, weapons, characters, and architectural seams (`<= 2000 uu`) keep 100% crisp
-/// comic ink (**UNVERIFIED** live calibration).
-pub const WILLOW_INK_DIST_FADE_START_UU: f32 = 2_000.0;
-/// Distance (uu) where smooth atmospheric far-horizon ink dissolve reaches `0.0` so distant
-/// icebergs, fogged train ribs, and fjord cliffs dissolve seamlessly into pale horizon fog
-/// (**UNVERIFIED** live calibration).
-pub const WILLOW_INK_DIST_FADE_END_UU: f32 = 8_000.0;
+/// Distance (uu) where smooth atmospheric far-horizon ink dissolve begins so close foreground
+/// objects — Claptrap, shovel, nearby corpses, Maya's hands, weapons, rocks, and architectural
+/// seams (`<= 850 uu`) — keep 100% crisp BL2 comic ink (**UNVERIFIED** live visual calibration).
+pub const WILLOW_INK_DIST_FADE_START_UU: f32 = 850.0;
+/// Distance (uu) where smooth atmospheric far-horizon ink dissolve reaches `0.0` so midground
+/// snow horizon creases, distant ice cliffs, and fogged train wreckage ribs dissolve seamlessly
+/// into pale arctic horizon fog (**UNVERIFIED** live visual calibration).
+pub const WILLOW_INK_DIST_FADE_END_UU: f32 = 3_200.0;
 /// Extra sky-edge atmospheric fade weight applied past [`WILLOW_INK_DIST_FADE_START_UU`] when a
-/// silhouette borders sky (`d_i <= d_sky_cutoff`), softening distant fogged metal/ridge crests
-/// against the sky without affecting `< 2000 uu` silhouettes (**UNVERIFIED** host shader calibration).
-pub const WILLOW_INK_SKY_EDGE_FADE_WEIGHT: f32 = 0.65;
+/// silhouette borders sky (`d_i <= d_sky_cutoff`), dissolving distant fogged train ribs and
+/// mountain crests gently into horizon fog without affecting `<= 850 uu` silhouettes
+/// (**UNVERIFIED** host shader calibration).
+pub const WILLOW_INK_SKY_EDGE_FADE_WEIGHT: f32 = 0.88;
 /// Lower bound of the reverse-Z opposing-pair convexity gate (`2 * d_c - d_a - d_b` over local
-/// depth step): flat grazing snow-cliff planes have exact `0.0` convexity in affine reverse-Z
-/// space, suppressing thick smudgy black blobs on grazing slopes (**UNVERIFIED** host calibration).
-pub const WILLOW_INK_GRAZING_CURV_LO: f32 = 0.22;
+/// depth step): flat grazing snow-cliff planes (`0.0`) and shallow midground snow horizon slopes
+/// stay cleanly suppressed without thick smudgy black blobs (**UNVERIFIED** host calibration).
+pub const WILLOW_INK_GRAZING_CURV_LO: f32 = 0.28;
 /// Upper bound of the reverse-Z opposing-pair convexity gate: true silhouettes, 90-degree
 /// architectural corners, and sharp rock crests reach `0.90..=1.0`, preserving crisp 1-2 px
-/// uniform comic ink strokes (**UNVERIFIED** host shader calibration).
-pub const WILLOW_INK_GRAZING_CURV_HI: f32 = 0.52;
+/// uniform comic ink strokes (**UNVERIFIED** host calibration).
+pub const WILLOW_INK_GRAZING_CURV_HI: f32 = 0.58;
 /// Bytes of the [`InkPass`] GPU uniform buffer (32-byte [`InkParams`] + 16-byte live-tune row).
 pub const INK_PASS_PARAMS_BYTES: u64 = 48;
 /// Default distance (uu) where primary volumetric/height fog starts attenuating world ink
@@ -215,21 +216,22 @@ fn ink_pair_convexity(d_c: f32, d_a: f32, d_b: f32, d_sky: f32) -> f32 {
 }
 
 // Smooth grazing-angle anti-blob gate controlled by `normal_threshold_scale` (`1.0` = default
-// `0.22..0.52` convexity band, `0.0` = bypass grazing suppression; `UNVERIFIED` host calibration).
+// `0.28..0.58` convexity band, `0.0` = bypass grazing suppression; `UNVERIFIED` host calibration).
 fn ink_grazing_gate(curv: f32, normal_threshold_scale: f32) -> f32 {
     if (normal_threshold_scale <= 1e-4) {
         return 1.0;
     }
-    let lo = clamp(0.22 * normal_threshold_scale, 0.0, 0.88);
+    let lo = clamp(0.28 * normal_threshold_scale, 0.0, 0.88);
     let hi = clamp(lo + 0.30, lo + 0.04, 1.0);
     return smoothstep(lo, hi, curv);
 }
 
 // Parameterized smooth atmospheric far-horizon ink dissolve in direct reverse-Z depth space:
-// - Close & midground (`z <= fade_start_uu`, default `2000 uu`): exact `1.0` with zero divisions.
-// - Distant ridges & sky-bordering structures (`fade_start_uu..fade_end_uu`, default `2000..8000 uu`):
-//   smooth C1 polynomial dissolve to `0.0` (zero `pow(0, y)` hazard) with extra sky-edge softening
-//   when `borders_sky` is true so distant fogged ribs dissolve into atmospheric fog (UNVERIFIED live).
+// - Close foreground (`z <= fade_start_uu`, default `850 uu`): exact `1.0` with zero divisions.
+// - Midground ridges & distant sky-bordering structures (`fade_start_uu..fade_end_uu`, default
+//   `850..3200 uu`): smooth C1 polynomial dissolve to `0.0` (zero `pow(0, y)` hazard) with strong
+//   `0.88` sky-edge softening when `borders_sky` is true so distant fogged ribs dissolve cleanly
+//   into arctic horizon fog (UNVERIFIED live visual calibration).
 fn ink_far_distance_atten_range(
     d_c: f32,
     near_plane: f32,
@@ -259,15 +261,15 @@ fn ink_far_distance_atten_range(
     let s = u * u * (3.0 - 2.0 * u);
     let base = s * u;
     if (borders_sky) {
-        let sky_mul = 1.0 - 0.65 * t;
+        let sky_mul = 1.0 - 0.88 * t;
         return clamp(base * sky_mul, 0.0, 1.0);
     }
     return base;
 }
 
-// Smooth atmospheric far-horizon ink dissolve at default `2000..8000 uu` range (UNVERIFIED live).
+// Smooth atmospheric far-horizon ink dissolve at default `850..3200 uu` range (UNVERIFIED live).
 fn ink_far_distance_atten(d_c: f32, near_plane: f32) -> f32 {
-    return ink_far_distance_atten_range(d_c, near_plane, 2000.0, 8000.0, false);
+    return ink_far_distance_atten_range(d_c, near_plane, 850.0, 3200.0, false);
 }
 
 // Reusable dual-fog atmospheric transmittance ink dissolve for reverse-Z depth `d_c`:
@@ -1048,7 +1050,7 @@ impl InkLiveOverrides {
 
     /// Resolved `(far_fade_start_uu, far_fade_end_uu)` for `--live-tune` distance fade.
     /// Returns `(0.0, 0.0)` (disabled) when both overrides are unset so exact BL2 `WillowOutline`
-    /// runs with no invented `2000..8000 uu` distance fade; when either bound is explicitly set,
+    /// runs with no invented `850..3200 uu` distance fade; when either bound is explicitly set,
     /// guarantees `end > start`.
     pub fn resolved_far_fade_range(&self) -> (f32, f32) {
         let s = self.sanitized();
@@ -1184,10 +1186,11 @@ pub fn eval_willow_ink_distance_atten_range(
     }
 }
 
-/// CPU mirror of WGSL `ink_far_distance_atten`: returns exact `1.0` for close/midground
-/// distances (`<= WILLOW_INK_DIST_FADE_START_UU = 2000 uu`), dissolves smoothly to `0.0` across
-/// `2000..8000 uu` so distant icebergs, fogged ribs, and fjord cliffs dissolve seamlessly into
-/// pale horizon fog, and returns `0.0` for sky or non-finite distances (**UNVERIFIED** live).
+/// CPU mirror of WGSL `ink_far_distance_atten`: returns exact `1.0` for close foreground
+/// distances (`<= WILLOW_INK_DIST_FADE_START_UU = 850 uu`), dissolves smoothly to `0.0` across
+/// `850..3200 uu` so midground snow ridges, fogged train ribs, and distant ice cliffs dissolve
+/// seamlessly into pale arctic horizon fog, and returns `0.0` for sky or non-finite distances
+/// (**UNVERIFIED** live visual calibration).
 pub fn eval_willow_ink_distance_atten(z_uu: f32) -> f32 {
     eval_willow_ink_distance_atten_range(
         z_uu,
@@ -1197,13 +1200,14 @@ pub fn eval_willow_ink_distance_atten(z_uu: f32) -> f32 {
     )
 }
 
-/// Default near fade start distance (uu) for [`InkDistanceProfile`] (`2000.0 uu` — preserves
-/// crisp `1.0` comic outlines on foreground/midground geometry; **UNVERIFIED** host blend curve).
+/// Default near fade start distance (uu) for [`InkDistanceProfile`] (`850.0 uu` — preserves
+/// crisp `1.0` comic outlines on close foreground actors, weapons, and props; **UNVERIFIED** host
+/// blend curve).
 pub const DEFAULT_INK_NEAR_FADE_START_UU: f32 = WILLOW_INK_DIST_FADE_START_UU;
 
-/// Default far fade end distance (uu) for [`InkDistanceProfile`] (`8000.0 uu` — tapers distant
-/// snowy peaks and Sanctuary skyline cleanly to [`DEFAULT_INK_FAR_FLOOR`]; **UNVERIFIED** host
-/// blend curve).
+/// Default far fade end distance (uu) for [`InkDistanceProfile`] (`3200.0 uu` — tapers midground
+/// snow horizon ridges, fogged wreckage ribs, and distant peaks cleanly to
+/// [`DEFAULT_INK_FAR_FLOOR`]; **UNVERIFIED** host blend curve).
 pub const DEFAULT_INK_FAR_FADE_END_UU: f32 = WILLOW_INK_DIST_FADE_END_UU;
 
 /// Default far-distance comic ink attenuation floor for [`InkDistanceProfile`] (`0.0` — keeps
@@ -1312,7 +1316,7 @@ impl InkDistanceProfile {
 }
 
 /// Evaluates the default [`InkDistanceProfile`] comic ink attenuation weight at linear view
-/// distance `distance_uu` (`1.0` up to `2000 uu`, smooth C1 taper to `0.0` past `8000 uu`;
+/// distance `distance_uu` (`1.0` up to `850 uu`, smooth C1 taper to `0.0` past `3200 uu`;
 /// **UNVERIFIED** host blend curve).
 pub fn evaluate_ink_distance_weight(distance_uu: f32) -> f32 {
     InkDistanceProfile::default().evaluate_ink_distance_weight(distance_uu)
@@ -4182,20 +4186,21 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{
         assert!(BL2_INK_HELPERS_WGSL.contains("fn ink_far_distance_atten("));
         assert!(BL2_INK_HELPERS_WGSL.contains("fn ink_dual_fog_transmittance_atten("));
 
-        // 2. Smooth atmospheric far-distance dissolve: close/midground <= 2000 uu stay 1.0,
-        //    mid-distant icebergs soften monotonically, and far fjord cliffs >= 8000 uu dissolve to 0.0.
+        // 2. Smooth atmospheric far-distance dissolve: close foreground <= 850 uu stay 1.0,
+        //    midground ridges soften monotonically across 850..3200 uu, and distant horizon cliffs
+        //    >= 3200 uu dissolve cleanly to 0.0.
         assert_eq!(eval_willow_ink_distance_atten(200.0), 1.0);
-        assert_eq!(eval_willow_ink_distance_atten(1_800.0), 1.0);
-        assert_eq!(eval_willow_ink_distance_atten(2_000.0), 1.0);
-        let d_4000 = eval_willow_ink_distance_atten(4_000.0);
-        let d_5500 = eval_willow_ink_distance_atten(5_500.0);
-        let d_7500 = eval_willow_ink_distance_atten(7_500.0);
+        assert_eq!(eval_willow_ink_distance_atten(800.0), 1.0);
+        assert_eq!(eval_willow_ink_distance_atten(850.0), 1.0);
+        let d_1400 = eval_willow_ink_distance_atten(1_400.0);
+        let d_2000 = eval_willow_ink_distance_atten(2_000.0);
+        let d_2900 = eval_willow_ink_distance_atten(2_900.0);
         assert!(
-            d_4000 < 0.80 && d_4000 > d_5500 && d_5500 > d_7500 && d_7500 < 0.08,
-            "monotonic atmospheric dissolve failed: 4000={d_4000:?} 5500={d_5500:?} 7500={d_7500:?}"
+            d_1400 < 0.80 && d_1400 > d_2000 && d_2000 > d_2900 && d_2900 < 0.08,
+            "monotonic atmospheric dissolve failed: 1400={d_1400:?} 2000={d_2000:?} 2900={d_2900:?}"
         );
+        assert_eq!(eval_willow_ink_distance_atten(3_200.0), 0.0);
         assert_eq!(eval_willow_ink_distance_atten(8_000.0), 0.0);
-        assert_eq!(eval_willow_ink_distance_atten(9_500.0), 0.0);
         assert_eq!(eval_willow_ink_distance_atten(20_000.0), 0.0);
         assert_eq!(eval_willow_ink_distance_atten(f32::NAN), 0.0);
 
@@ -4224,9 +4229,9 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{
         assert!(mid_fog < 0.20 && far_fog < 0.01, "mid_fog={mid_fog:?} far_fog={far_fog:?}");
         assert_eq!(eval_willow_ink_fog_attenuation(f32::NAN, 0.001, 0.0, 1.0, 0.0, 0.0, 0.0), 0.0);
 
-        // 5. Headless GPU pixel readback verifying foreground rock (z=300) & midground ridge (z=1800)
-        //    keep crisp charcoal ink, mid-far iceberg (z=5200) softens cleanly, far fjord cliff
-        //    (z=11000) dissolves completely, and ink_dual_fog_transmittance_atten compiles & runs cleanly.
+        // 5. Headless GPU pixel readback verifying foreground rock (z=300) & close ridge (z=800)
+        //    keep crisp jet-black ink, midground ridge (z=1900) softens cleanly, distant horizon
+        //    cliff (z=4200) dissolves completely, and ink_dual_fog_transmittance_atten compiles & runs cleanly.
         use crate::executor::block_on;
 
         let instance =
@@ -4273,17 +4278,17 @@ fn fs(@builtin(position) pos: vec4<f32>) -> Out {
     var out: Out;
     out.col = vec4<f32>(0.78, 0.84, 0.92, 1.0);
     // 4 horizontal silhouette bands (left half = cliff/iceberg, right half = sky d=0):
-    //   y < 32:   far fjord cliff (z = 11000 uu)
-    //   32..64:   mid-far iceberg (z = 5200 uu)
-    //   64..96:   midground ridge (z = 1800 uu)
+    //   y < 32:   far horizon cliff (z = 4200 uu)
+    //   32..64:   midground ridge (z = 1900 uu)
+    //   64..96:   close foreground ridge (z = 800 uu)
     //   y >= 96:  foreground rock (z = 300 uu)
     var z = 300.0;
     if (pos.y < 32.0) {
-        z = 11000.0;
+        z = 4200.0;
     } else if (pos.y < 64.0) {
-        z = 5200.0;
+        z = 1900.0;
     } else if (pos.y < 96.0) {
-        z = 1800.0;
+        z = 800.0;
     }
     out.depth = select(0.0, 10.0 / z, pos.x < 64.0);
     return out;
@@ -4523,21 +4528,21 @@ fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{
         let px_r = |x: u32, y: u32| -> u8 { data[(y * padded + x * 4) as usize] };
 
         let fg_edge = px_r(63, 112);   // z = 300 uu foreground rock
-        let mid_edge = px_r(63, 80);   // z = 1800 uu midground ridge
-        let berg_edge = px_r(63, 48);  // z = 5200 uu mid-far iceberg
-        let cliff_edge = px_r(63, 16); // z = 11000 uu far fjord cliff
+        let mid_edge = px_r(63, 80);   // z = 800 uu close foreground ridge
+        let berg_edge = px_r(63, 48);  // z = 1900 uu midground snow ridge
+        let cliff_edge = px_r(63, 16); // z = 4200 uu far horizon cliff
         let interior = px_r(30, 112);  // un-inked bright interior (~204)
 
         assert!(interior >= 200, "interior must stay un-inked (~204), got {interior:?}");
         assert_eq!(fg_edge, 0, "foreground rock must hit exact #000000 pure jet black: {fg_edge:?}");
-        assert!(mid_edge < 140, "midground ridge must keep crisp comic ink under fog: {mid_edge:?}");
+        assert!(mid_edge < 140, "close ridge (z=800 <= 850) must keep crisp comic ink under fog: {mid_edge:?}");
         assert!(
             berg_edge > fg_edge + 60 && berg_edge <= interior,
-            "mid-far iceberg (z=5200) must soften cleanly into atmospheric haze: berg={berg_edge:?} fg={fg_edge:?} int={interior:?}"
+            "midground snow ridge (z=1900) must soften cleanly into atmospheric haze: berg={berg_edge:?} fg={fg_edge:?} int={interior:?}"
         );
         assert!(
             cliff_edge >= interior.saturating_sub(2),
-            "far fjord cliff (z=11000) must dissolve completely into horizon fog: cliff={cliff_edge:?} int={interior:?}"
+            "far horizon cliff (z=4200 >= 3200) must dissolve completely into horizon fog: cliff={cliff_edge:?} int={interior:?}"
         );
 
         drop(data);

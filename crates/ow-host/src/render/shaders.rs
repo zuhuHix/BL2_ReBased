@@ -241,8 +241,9 @@ fn fs_shadow_masked(in: ShadowMaskedOut) {
 }
 "#;
 
-/// Pre-fog linear-HDR multiplicative comic ink pass (`WillowOutline` `FEdgeDetectionPostProcessBlendPixelShader`
-/// for world DPG and `FForegroundEdgeDetectionPostProcessBlendPixelShader` for foreground viewmodel DPG;
+/// Post-fog / pre-translucency linear-HDR multiplicative comic ink pass (`WillowOutline`
+/// `FEdgeDetectionPostProcessBlendPixelShader` for world DPG and
+/// `FForegroundEdgeDetectionPostProcessBlendPixelShader` for foreground viewmodel DPG;
 /// `ink_lut_hud_spec.md` §1.2-1.4; verified against compiled SM3 shader & UPK, **UNVERIFIED** live).
 pub const EDGE_APPLY_SHADER: &str = r#"
 struct EdgeApplyUniforms {
@@ -273,6 +274,49 @@ fn load_depth_clamped(c: vec2<i32>, max_c: vec2<i32>) -> f32 {
     return textureLoad(depth_tex, clamp(c, vec2<i32>(0, 0), max_c), 0);
 }
 
+// Reverse-Z opposing-pair convexity ratio `(2*d_c - d_a - d_b) / step_far`: flat affine grazing
+// snow slopes evaluate to `0.0` while true silhouettes and 90-degree corners evaluate to `~1.0`
+// (UNVERIFIED host shader calibration matching `ink.rs::ink_pair_convexity`).
+fn edge_pair_convexity(d_c: f32, d_a: f32, d_b: f32, d_sky: f32) -> f32 {
+    let da = select(d_sky, max(d_a, d_sky), d_a > 1e-6);
+    let db = select(d_sky, max(d_b, d_sky), d_b > 1e-6);
+    let step_far = max(max(d_c - da, d_c - db), 0.0);
+    if (step_far <= 1e-7) {
+        return 0.0;
+    }
+    let lap = max(2.0 * d_c - da - db, 0.0);
+    return clamp(lap / step_far, 0.0, 1.0);
+}
+
+// Smooth grazing-angle anti-blob gate (`0.28..0.58` convexity band; suppresses flat snow-slope
+// blobs & shallow midground horizon stripes while keeping crisp 90-deg corners/silhouettes;
+// UNVERIFIED host shader calibration matching `ink.rs::ink_grazing_gate`).
+fn edge_grazing_gate(curv: f32) -> f32 {
+    return smoothstep(0.28, 0.58, curv);
+}
+
+// Smooth atmospheric far-horizon ink dissolve (`850..3200 uu` + `0.88` sky-edge softening;
+// keeps close foreground actors/props <= 850 uu at 100% crisp BL2 ink while dissolving midground
+// snow ridges & distant fogged train ribs into arctic horizon fog; UNVERIFIED live calibration
+// matching `ink.rs::ink_far_distance_atten_range`).
+fn edge_far_distance_atten(z_c: f32, borders_sky: bool) -> f32 {
+    if (z_c <= 850.0) {
+        return 1.0;
+    }
+    if (z_c >= 3200.0) {
+        return 0.0;
+    }
+    let t = clamp((z_c - 850.0) / (3200.0 - 850.0), 0.0, 1.0);
+    let u = clamp(1.0 - t, 0.0, 1.0);
+    let s = u * u * (3.0 - 2.0 * u);
+    let base = s * u;
+    if (borders_sky) {
+        let sky_mul = 1.0 - 0.88 * t;
+        return clamp(base * sky_mul, 0.0, 1.0);
+    }
+    return base;
+}
+
 @fragment
 fn fs_edge_apply(in: EdgeVertOut) -> @location(0) vec4<f32> {
     let strength = clamp(edge_u.extra.x, 0.0, 1.0);
@@ -292,6 +336,15 @@ fn fs_edge_apply(in: EdgeVertOut) -> @location(0) vec4<f32> {
     if (!(d_c > 1e-6) || (!is_fg && d_c <= d_sky_cutoff)) {
         discard;
     }
+    let fog_start = max(edge_u.extra.y, 0.0);
+    let fog_k = max(edge_u.extra.z, 0.0);
+    let fog_max = clamp(edge_u.extra.w, 0.0, 1.0);
+    let has_scene_fog = !is_fg && fog_k > 1e-8 && fog_max > 1e-4;
+    // Early-out beyond 3200 uu on fogged worlds before sampling neighbor depth texels (UNVERIFIED).
+    if (has_scene_fog && d_c <= near_plane * (1.0 / 3200.0)) {
+        discard;
+    }
+
     // Real BL2 `FEdgeDetectionPostProcessBlendPixelShader` preserves crisp 2px Sobel comic ink
     // silhouettes at <=1080p (matching `ref_01_final.png` / `ref_03_final.png` at 1280x720) and
     // scales proportionally above 1080p (1440p -> 3px, 4K -> 4px) with exact `edge_lo = 0.10`.
@@ -303,10 +356,12 @@ fn fs_edge_apply(in: EdgeVertOut) -> @location(0) vec4<f32> {
     let d_l = load_depth_clamped(c + vec2<i32>(-sx,   0), max_c);
     let d_r = load_depth_clamped(c + vec2<i32>( sx,   0), max_c);
     let d_b = load_depth_clamped(c + vec2<i32>(  0,  sy), max_c);
-    let d_sky = near_plane * (1.0 / 65536.0);
+    let d_sky = max(near_plane * (1.0 / 65536.0), 1e-10);
 
     var gx = 0.0;
     var gy = 0.0;
+    var grazing_gate = 1.0;
+    var borders_sky = false;
     if (fast_4tap) {
         var r_t = 0.0;
         var r_l = 0.0;
@@ -320,6 +375,15 @@ fn fs_edge_apply(in: EdgeVertOut) -> @location(0) vec4<f32> {
         } else {
             let d_min4 = min(min(d_t, d_l), min(d_r, d_b));
             if (d_min4 > 1e-6 && d_min4 >= d_c * 0.993) {
+                discard;
+            }
+            borders_sky = d_min4 <= d_sky_cutoff;
+            let curv = max(
+                edge_pair_convexity(d_c, d_l, d_r, d_sky),
+                edge_pair_convexity(d_c, d_t, d_b, d_sky),
+            );
+            grazing_gate = edge_grazing_gate(curv);
+            if (grazing_gate <= 1e-4) {
                 discard;
             }
             r_t = select(0.0, max(d_c / select(d_sky, max(d_t, d_sky), d_t > 1e-6) - 1.0, 0.0), d_t < d_c);
@@ -357,6 +421,19 @@ fn fs_edge_apply(in: EdgeVertOut) -> @location(0) vec4<f32> {
             if (d_min > 1e-6 && d_min >= d_c * 0.993) {
                 discard;
             }
+            borders_sky = d_min <= d_sky_cutoff;
+            let curv_hv = max(
+                edge_pair_convexity(d_c, d_l, d_r, d_sky),
+                edge_pair_convexity(d_c, d_t, d_b, d_sky),
+            );
+            let curv_diag = max(
+                edge_pair_convexity(d_c, d_tl, d_br, d_sky),
+                edge_pair_convexity(d_c, d_tr, d_bl, d_sky),
+            );
+            grazing_gate = edge_grazing_gate(max(curv_hv, curv_diag));
+            if (grazing_gate <= 1e-4) {
+                discard;
+            }
             r_tl = select(0.0, max(d_c / select(d_sky, max(d_tl, d_sky), d_tl > 1e-6) - 1.0, 0.0), d_tl < d_c);
             r_t  = select(0.0, max(d_c / select(d_sky, max(d_t,  d_sky), d_t  > 1e-6) - 1.0, 0.0), d_t  < d_c);
             r_tr = select(0.0, max(d_c / select(d_sky, max(d_tr, d_sky), d_tr > 1e-6) - 1.0, 0.0), d_tr < d_c);
@@ -372,26 +449,23 @@ fn fs_edge_apply(in: EdgeVertOut) -> @location(0) vec4<f32> {
 
     let g = sqrt(gx * gx + gy * gy);
     let z_c = min(near_plane / d_c, 65000.0);
-    // Dissolve distant world ink smoothly with scene HeightFog transmittance so silhouettes at
-    // 3000-12000 uu blend into blizzard/distance fog instead of punching harsh #000000 bars
-    // through dense fog (UNVERIFIED).
+    // Dissolve distant world ink smoothly with scene HeightFog transmittance + 850..3200 uu
+    // far-horizon / 0.88 sky-edge fade on fogged worlds so close foreground silhouettes (<= 850 uu)
+    // keep 100% crisp BL2 comic ink while midground snow ridges and distant train wreckage dissolve
+    // smoothly into arctic fog (UNVERIFIED live visual calibration).
     var fog_keep = 1.0;
-    if (!is_fg) {
-        let fog_start = max(edge_u.extra.y, 0.0);
-        let fog_k = max(edge_u.extra.z, 0.0);
-        let fog_max = clamp(edge_u.extra.w, 0.0, 1.0);
-        if (fog_k > 1e-8 && fog_max > 1e-4 && z_c > fog_start) {
-            let fog_dist = z_c - fog_start;
-            let raw_t = exp(-min(fog_dist * fog_k, 40.0));
-            fog_keep = clamp(max(raw_t, 1.0 - fog_max), 0.0, 1.0);
-        }
+    if (has_scene_fog && z_c > fog_start) {
+        let fog_dist = z_c - fog_start;
+        let raw_t = exp(-min(fog_dist * fog_k, 40.0));
+        fog_keep = clamp(max(raw_t, 1.0 - fog_max), 0.0, 1.0);
     }
-    let dist_fade = select(
-        clamp(1.0 - max(z_c - 12000.0, 0.0) * (1.0 / 53000.0), 0.0, 1.0) * fog_keep,
-        1.0,
-        is_fg,
+    let far_atten = select(
+        clamp(1.0 - max(z_c - 12000.0, 0.0) * (1.0 / 53000.0), 0.0, 1.0),
+        edge_far_distance_atten(z_c, borders_sky) * fog_keep,
+        has_scene_fog,
     );
-    let edge = select(smoothstep(edge_lo, 1.00, g), clamp(g, 0.0, 1.0), is_fg)
+    let dist_fade = select(far_atten, 1.0, is_fg);
+    let edge = select(smoothstep(edge_lo, 1.00, g) * grazing_gate, clamp(g, 0.0, 1.0), is_fg)
         * strength * dist_fade;
     let factor = clamp(1.0 - edge, 0.0, 1.0);
     if (factor > (244.0 / 255.0)) {
