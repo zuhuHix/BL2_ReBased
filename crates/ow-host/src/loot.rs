@@ -7123,6 +7123,617 @@ pub fn roll_first_hour_boss_dedicated_drop_with_story_flag(
     roll_first_hour_boss_dedicated_drop(boss_id, level, seed)
 }
 
+// ------------------------------------------------------------------------------------------------
+// Wave 23: First-Hour Boss Loot Fountain Choreography & Hold-[E] Vacuum Sweep (UNVERIFIED)
+// ------------------------------------------------------------------------------------------------
+
+/// Minimum items planned in a [`BossLootFountainPlan`] so boss bursts around Knuckle Dragger,
+/// Boom & Bewm, Captain Flynt, and Bad Maw always fan out cleanly (**UNVERIFIED** host rule).
+pub const BOSS_FOUNTAIN_MIN_ITEMS: usize = 4;
+
+/// Maximum items planned in a [`BossLootFountainPlan`] to prevent excessive overlapping clutter
+/// (**UNVERIFIED** host cap).
+pub const BOSS_FOUNTAIN_MAX_ITEMS: usize = 12;
+
+/// Golden angle in radians (`pi * (3 - sqrt(5))`) used for low-discrepancy azimuthal radial
+/// dispersion of boss loot fountain arcs (**UNVERIFIED** host choreography constant).
+pub const GOLDEN_ANGLE_RAD: f64 = 2.399_963_229_728_653_3;
+
+/// Per-item launch stagger delay in seconds between consecutive boss fountain drops (**UNVERIFIED**).
+pub const BOSS_FOUNTAIN_STAGGER_SEC: f32 = 0.055;
+
+/// Default and maximum allowed Hold-`[E]` multi-item consumable vacuum sweep radius in uu
+/// (strictly `<= 280 uu`; **UNVERIFIED** host ergonomics constant).
+pub const AUTO_PICKUP_VACUUM_MAX_RADIUS_UU: f32 = 280.0;
+
+/// Minimum radial magnet pull speed (uu/s) at the outer rim of the Hold-`[E]` sweep (**UNVERIFIED**).
+pub const AUTO_PICKUP_VACUUM_MIN_PULL_SPEED_UU_S: f32 = 220.0;
+
+/// Maximum radial magnet pull speed (uu/s) close to the player during Hold-`[E]` sweep (**UNVERIFIED**).
+pub const AUTO_PICKUP_VACUUM_MAX_PULL_SPEED_UU_S: f32 = 760.0;
+
+/// Snap-collect distance (uu) at which a vacuum-pulled consumable is collected into the player's
+/// inventory (**UNVERIFIED**).
+pub const AUTO_PICKUP_VACUUM_COLLECT_DIST_UU: f32 = 34.0;
+
+/// Hold duration (seconds) on `[E]` before the multi-item consumable vacuum sweep activates
+/// (**UNVERIFIED**).
+pub const AUTO_PICKUP_VACUUM_HOLD_THRESHOLD_SEC: f32 = 0.22;
+
+/// Planned ballistic launch choreography for a single item inside a [`BossLootFountainPlan`]
+/// (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BossLootFountainArc {
+    pub index: usize,
+    pub rarity: LootRarityTier,
+    pub azimuth_rad: f64,
+    pub horizontal_speed_uu_s: f32,
+    pub launch_velocity_uu_s: [f32; 3],
+    pub stagger_delay_sec: f32,
+    pub estimated_flight_sec: f32,
+    pub estimated_landing_radius_uu: f32,
+}
+
+impl BossLootFountainArc {
+    /// True when every kinematic component is finite and physically sane.
+    pub fn is_valid(&self) -> bool {
+        self.azimuth_rad.is_finite()
+            && self.horizontal_speed_uu_s.is_finite()
+            && self.horizontal_speed_uu_s >= 0.0
+            && self.launch_velocity_uu_s.iter().all(|c| c.is_finite())
+            && self.stagger_delay_sec.is_finite()
+            && self.stagger_delay_sec >= 0.0
+            && self.estimated_flight_sec.is_finite()
+            && self.estimated_flight_sec >= 0.0
+            && self.estimated_landing_radius_uu.is_finite()
+            && self.estimated_landing_radius_uu >= 0.0
+    }
+}
+
+/// Deterministic radial fan-out launch plan for a boss loot burst (`4..=12` items, golden-angle
+/// azimuthal spread, rarity-tiered loft heights; **UNVERIFIED** host choreography).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BossLootFountainPlan {
+    pub origin: [f32; 3],
+    pub base_yaw_rad: f64,
+    pub requested_count: usize,
+    pub arcs: Vec<BossLootFountainArc>,
+}
+
+impl BossLootFountainPlan {
+    /// Estimated resting `(x, y)` ground position (uu) for `arc` on flat terrain.
+    pub fn estimated_landing_xy(&self, arc: &BossLootFountainArc) -> [f32; 2] {
+        let dir_x = cos_f64(arc.azimuth_rad);
+        let dir_y = sin_f64(arc.azimuth_rad);
+        let r = f64::from(arc.estimated_landing_radius_uu);
+        let lx = f64::from(self.origin[0]) + dir_x * r;
+        let ly = f64::from(self.origin[1]) + dir_y * r;
+        [
+            if lx.is_finite() { lx as f32 } else { self.origin[0] },
+            if ly.is_finite() { ly as f32 } else { self.origin[1] },
+        ]
+    }
+
+    /// Minimum horizontal Euclidean separation (uu) between any two planned landing spots.
+    pub fn min_pairwise_landing_separation_uu(&self) -> f32 {
+        if self.arcs.len() < 2 {
+            return 0.0;
+        }
+        let positions: Vec<[f32; 2]> = self
+            .arcs
+            .iter()
+            .map(|arc| self.estimated_landing_xy(arc))
+            .collect();
+        let mut best_sq = f64::INFINITY;
+        for i in 0..positions.len() {
+            for j in (i + 1)..positions.len() {
+                let dx = f64::from(positions[j][0]) - f64::from(positions[i][0]);
+                let dy = f64::from(positions[j][1]) - f64::from(positions[i][1]);
+                let d_sq = dx * dx + dy * dy;
+                if d_sq.is_finite() && d_sq < best_sq {
+                    best_sq = d_sq;
+                }
+            }
+        }
+        if best_sq.is_finite() { sqrt_f64(best_sq.max(0.0)) as f32 } else { 0.0 }
+    }
+
+    /// True when the plan respects the `4..=12` cap and all arcs carry finite values.
+    pub fn is_valid(&self) -> bool {
+        self.origin.iter().all(|c| c.is_finite())
+            && self.base_yaw_rad.is_finite()
+            && self.arcs.len() >= BOSS_FOUNTAIN_MIN_ITEMS
+            && self.arcs.len() <= BOSS_FOUNTAIN_MAX_ITEMS
+            && self.arcs.iter().all(BossLootFountainArc::is_valid)
+    }
+}
+
+/// Rarity-tiered `(horizontal_speed_base, vertical_loft_base)` in uu/s so higher-tier boss drops
+/// soar noticeably higher and land on an outer celebratory ring (**UNVERIFIED** host curve).
+const fn fountain_rarity_kinematics(rarity: LootRarityTier) -> (f64, f64) {
+    match rarity {
+        LootRarityTier::Common => (122.0, 250.0),
+        LootRarityTier::Uncommon => (136.0, 278.0),
+        LootRarityTier::Rare => (152.0, 310.0),
+        LootRarityTier::Epic => (170.0, 345.0),
+        LootRarityTier::Legendary => (190.0, 385.0),
+    }
+}
+
+/// Builds a deterministic [`BossLootFountainPlan`] with `4..=12` golden-angle staggered radial
+/// arcs and rarity-tiered loft heights (**UNVERIFIED** host choreography).
+///
+/// - If `rarities.len() > BOSS_FOUNTAIN_MAX_ITEMS`, the plan caps cleanly at `12`.
+/// - If `rarities.len() < BOSS_FOUNTAIN_MIN_ITEMS`, remaining slots pad with `LootRarityTier::Common`.
+/// - Non-finite `origin` or `base_yaw_rad` inputs are sanitized cleanly to `0.0`.
+pub fn plan_boss_loot_fountain_arcs(
+    origin: [f32; 3],
+    base_yaw_rad: f64,
+    rarities: &[LootRarityTier],
+    seed: u64,
+) -> BossLootFountainPlan {
+    let safe_origin = sanitize_finite_vec3(origin, [0.0; 3]);
+    let safe_yaw = if base_yaw_rad.is_finite() { base_yaw_rad } else { 0.0 };
+    let requested_count = rarities.len();
+    let count = requested_count.clamp(BOSS_FOUNTAIN_MIN_ITEMS, BOSS_FOUNTAIN_MAX_ITEMS);
+    let mut rng_state = mix_u64(seed ^ 0x464F_554E_5441_494E);
+    let gravity = f64::from(LOOT_FOUNTAIN_GRAVITY_UU_S2);
+    let drop_height = (24.0_f64 - f64::from(LOOT_REST_Z_OFFSET_UU)).max(0.0);
+
+    let mut arcs = Vec::with_capacity(count);
+    for i in 0..count {
+        let rarity = rarities.get(i).copied().unwrap_or(LootRarityTier::Common);
+        let (h_base, v_base) = fountain_rarity_kinematics(rarity);
+        let r_ang = next_unit_f64(&mut rng_state);
+        let r_spd = next_unit_f64(&mut rng_state);
+        let r_loft = next_unit_f64(&mut rng_state);
+
+        // Tight jitter around the golden-angle spiral keeps consecutive drops widely separated.
+        let jitter = (r_ang - 0.5) * 0.14;
+        let azimuth_rad = (safe_yaw + (i as f64) * GOLDEN_ANGLE_RAD + jitter).rem_euclid(std::f64::consts::TAU);
+        let ring_band = ((i % 3) as f64) * 14.0;
+        let horiz_speed = h_base + ring_band + (r_spd - 0.5) * 18.0;
+        let vz = v_base + (r_loft - 0.5) * 20.0;
+
+        let vel = sanitize_scatter_velocity([
+            (cos_f64(azimuth_rad) * horiz_speed) as f32,
+            (sin_f64(azimuth_rad) * horiz_speed) as f32,
+            vz as f32,
+        ]);
+        let vx_f = f64::from(vel[0]);
+        let vy_f = f64::from(vel[1]);
+        let vz_f = f64::from(vel[2]);
+        let actual_horiz = sqrt_f64((vx_f * vx_f + vy_f * vy_f).max(0.0));
+        let disc = (vz_f * vz_f + 2.0 * gravity * drop_height).max(0.0);
+        let flight_sec = if gravity > 1e-4 { ((vz_f + sqrt_f64(disc)) / gravity).max(0.0) } else { 0.0 };
+        let landing_r = (actual_horiz * flight_sec).max(0.0);
+        let stagger_delay_sec = (i as f32) * BOSS_FOUNTAIN_STAGGER_SEC;
+
+        arcs.push(BossLootFountainArc {
+            index: i,
+            rarity,
+            azimuth_rad,
+            horizontal_speed_uu_s: actual_horiz as f32,
+            launch_velocity_uu_s: vel,
+            stagger_delay_sec,
+            estimated_flight_sec: flight_sec as f32,
+            estimated_landing_radius_uu: landing_r as f32,
+        });
+    }
+
+    BossLootFountainPlan {
+        origin: safe_origin,
+        base_yaw_rad: safe_yaw,
+        requested_count,
+        arcs,
+    }
+}
+
+impl LootWorldState {
+    /// Spawns up to `plan.arcs.len()` drops into collision-aware ballistic flight using the
+    /// golden-angle radial fan-out velocities computed by [`plan_boss_loot_fountain_arcs`]
+    /// (**UNVERIFIED** host choreography helper).
+    pub fn spawn_planned_boss_fountain(
+        &mut self,
+        plan: &BossLootFountainPlan,
+        drops: Vec<(LootPickupKind, Option<StaticPickupFlavor>)>,
+    ) -> Vec<u64> {
+        let base = sanitize_finite_vec3(plan.origin, [0.0; 3]);
+        let pop_origin = [base[0], base[1], base[2] + 24.0];
+        let floor_z = base[2] + LOOT_REST_Z_OFFSET_UU;
+        let limit = plan.arcs.len().min(drops.len());
+        let mut ids = Vec::with_capacity(limit);
+        for (arc, (kind, flavor)) in plan.arcs.iter().zip(drops).take(limit) {
+            let id = self.spawn_pickup_ballistic(
+                pop_origin,
+                arc.launch_velocity_uu_s,
+                floor_z,
+                kind,
+                flavor,
+                None,
+            );
+            ids.push(id);
+        }
+        ids
+    }
+}
+
+/// Priority ranking for loot drop/pickup audio chimes so higher-value pickups always win when
+/// multiple items are collected or swept on the same frame:
+/// `Legendary > Epic > Eridium > Rare > Cash > Ammo` (**UNVERIFIED** host audio ranking).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LootChimePriority {
+    Ammo = 0,
+    Cash = 1,
+    Rare = 2,
+    Eridium = 3,
+    Epic = 4,
+    Legendary = 5,
+}
+
+impl LootChimePriority {
+    /// Maps a [`LootPickupKind`] to its chime priority rank (**UNVERIFIED**).
+    pub fn from_pickup_kind(kind: &LootPickupKind) -> Self {
+        match kind {
+            LootPickupKind::Eridium { .. } => LootChimePriority::Eridium,
+            LootPickupKind::Cash { .. } => LootChimePriority::Cash,
+            LootPickupKind::Ammo { .. } | LootPickupKind::Grenade { .. } | LootPickupKind::Health { .. } => {
+                LootChimePriority::Ammo
+            }
+            LootPickupKind::Weapon { slot } => Self::from_rarity_name(&slot.rarity_name),
+            LootPickupKind::Gear { item } => Self::from_rarity_name(&item.rarity_name),
+        }
+    }
+
+    /// Maps a rarity band name (`"Legendary"`, `"Epic"`, `"Rare"`, `"Eridium"`, `"Cash"`, `"Ammo"`, etc.)
+    /// to its [`LootChimePriority`] (**UNVERIFIED**).
+    pub fn from_rarity_name(rarity_name: &str) -> Self {
+        let norm = rarity_name
+            .trim()
+            .strip_prefix("RARITY_")
+            .unwrap_or(rarity_name.trim());
+        match norm.to_ascii_lowercase().as_str() {
+            "legendary" | "orange" | "legendaryplus" => LootChimePriority::Legendary,
+            "epic" | "veryrare" | "very_rare" | "purple" | "e-tech" | "etech" | "e_tech"
+            | "magenta" | "seraph" | "pink" | "pearlescent" | "pearl" | "cyan" | "rainbow"
+            | "effervescent" => LootChimePriority::Epic,
+            "eridium" => LootChimePriority::Eridium,
+            "rare" | "blue" | "mission" => LootChimePriority::Rare,
+            "cash" | "money" | "credits" => LootChimePriority::Cash,
+            _ => LootChimePriority::Ammo,
+        }
+    }
+
+    /// Selects the highest-priority chime across a batch of pickups, returning `None` if empty.
+    pub fn highest_from_kinds<'a>(
+        kinds: impl IntoIterator<Item = &'a LootPickupKind>,
+    ) -> Option<Self> {
+        kinds.into_iter().map(Self::from_pickup_kind).max()
+    }
+
+    /// Canonical one-shot audio cue associated with this priority rank (**UNVERIFIED** host stand-in).
+    pub const fn audio_cue(self) -> WorldAudioCue {
+        match self {
+            LootChimePriority::Legendary | LootChimePriority::Epic | LootChimePriority::Rare => {
+                WorldAudioCue::PickupWeapon
+            }
+            LootChimePriority::Eridium | LootChimePriority::Cash => WorldAudioCue::PickupCash,
+            LootChimePriority::Ammo => WorldAudioCue::PickupAmmo,
+        }
+    }
+}
+
+/// Sanitized configuration parameters for [`AutoPickupVacuumSweep`] (**UNVERIFIED** host tuning).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VacuumSweepConfig {
+    /// Horizontal magnet sweep radius in uu (always clamped `<= 280.0 uu`).
+    pub radius_uu: f32,
+    /// Pull speed (uu/s) at the outer rim of the magnet radius.
+    pub min_pull_speed_uu_s: f32,
+    /// Pull speed (uu/s) near the player's feet.
+    pub max_pull_speed_uu_s: f32,
+    /// Snap-collect distance (uu) from player feet.
+    pub collect_dist_uu: f32,
+    /// Maximum vertical distance (uu) eligible for magnet pulling.
+    pub vertical_delta_uu: f32,
+    /// Hold duration (seconds) on `[E]` required to trigger sweeping.
+    pub hold_threshold_sec: f32,
+}
+
+impl Default for VacuumSweepConfig {
+    fn default() -> Self {
+        Self {
+            radius_uu: AUTO_PICKUP_VACUUM_MAX_RADIUS_UU,
+            min_pull_speed_uu_s: AUTO_PICKUP_VACUUM_MIN_PULL_SPEED_UU_S,
+            max_pull_speed_uu_s: AUTO_PICKUP_VACUUM_MAX_PULL_SPEED_UU_S,
+            collect_dist_uu: AUTO_PICKUP_VACUUM_COLLECT_DIST_UU,
+            vertical_delta_uu: AUTO_PICKUP_VERTICAL_DELTA_UU,
+            hold_threshold_sec: AUTO_PICKUP_VACUUM_HOLD_THRESHOLD_SEC,
+        }
+    }
+}
+
+impl VacuumSweepConfig {
+    /// Returns a finite, clamped copy ensuring `radius_uu <= 280.0 uu` and monotonic speeds.
+    pub fn sanitized(self) -> Self {
+        let radius_uu = if self.radius_uu.is_finite() {
+            self.radius_uu.clamp(0.0, AUTO_PICKUP_VACUUM_MAX_RADIUS_UU)
+        } else {
+            AUTO_PICKUP_VACUUM_MAX_RADIUS_UU
+        };
+        let min_pull_speed_uu_s = if self.min_pull_speed_uu_s.is_finite() {
+            self.min_pull_speed_uu_s.clamp(1.0, MAX_SCATTER_SPEED_UU_S)
+        } else {
+            AUTO_PICKUP_VACUUM_MIN_PULL_SPEED_UU_S
+        };
+        let max_pull_speed_uu_s = if self.max_pull_speed_uu_s.is_finite() {
+            self.max_pull_speed_uu_s.clamp(min_pull_speed_uu_s, MAX_SCATTER_SPEED_UU_S)
+        } else {
+            AUTO_PICKUP_VACUUM_MAX_PULL_SPEED_UU_S.max(min_pull_speed_uu_s)
+        };
+        let collect_dist_uu = if self.collect_dist_uu.is_finite() {
+            self.collect_dist_uu.clamp(0.0, radius_uu)
+        } else {
+            AUTO_PICKUP_VACUUM_COLLECT_DIST_UU.min(radius_uu)
+        };
+        let vertical_delta_uu = if self.vertical_delta_uu.is_finite() {
+            self.vertical_delta_uu.clamp(0.0, AUTO_PICKUP_MAX_VERTICAL_CAP)
+        } else {
+            AUTO_PICKUP_VERTICAL_DELTA_UU
+        };
+        let hold_threshold_sec = if self.hold_threshold_sec.is_finite() {
+            self.hold_threshold_sec.clamp(0.0, 5.0)
+        } else {
+            AUTO_PICKUP_VACUUM_HOLD_THRESHOLD_SEC
+        };
+        Self {
+            radius_uu,
+            min_pull_speed_uu_s,
+            max_pull_speed_uu_s,
+            collect_dist_uu,
+            vertical_delta_uu,
+            hold_threshold_sec,
+        }
+    }
+}
+
+const AUTO_PICKUP_MAX_VERTICAL_CAP: f32 = 300.0;
+
+/// Telemetry for one pickup acted on during an [`AutoPickupVacuumSweep::step_sweep`] tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VacuumPulledItem {
+    pub pickup_id: u64,
+    pub distance_uu: f32,
+    pub pull_speed_uu_s: f32,
+    pub velocity_uu_s: [f32; 3],
+    pub chime_priority: LootChimePriority,
+    pub collected: bool,
+    pub audio_cue: WorldAudioCue,
+}
+
+/// Summary outcome returned by [`AutoPickupVacuumSweep::step_sweep`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct VacuumSweepResult {
+    pub active: bool,
+    pub pulled_items: Vec<VacuumPulledItem>,
+    pub collected: Vec<CollectedPickup>,
+    pub highest_chime: Option<LootChimePriority>,
+    pub primary_audio_cue: Option<WorldAudioCue>,
+}
+
+/// Hold-`[E]` multi-item consumable magnet sweep controller pulling settled `Cash`, `Eridium`,
+/// `Ammo`, `Grenade`, and `Health` ground pickups within `<= 280 uu` along an accelerating pull
+/// velocity curve while ranking chimes `Legendary > Epic > Eridium > Rare > Cash > Ammo`
+/// (**UNVERIFIED** host ergonomics controller).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AutoPickupVacuumSweep {
+    config: VacuumSweepConfig,
+    hold_elapsed_sec: f32,
+    sweeping: bool,
+}
+
+impl Default for AutoPickupVacuumSweep {
+    fn default() -> Self {
+        Self::new(VacuumSweepConfig::default())
+    }
+}
+
+impl AutoPickupVacuumSweep {
+    /// Creates a new sweep controller with sanitized config (`radius_uu <= 280.0`).
+    pub fn new(config: VacuumSweepConfig) -> Self {
+        Self {
+            config: config.sanitized(),
+            hold_elapsed_sec: 0.0,
+            sweeping: false,
+        }
+    }
+
+    /// Creates a sweep controller with `radius_uu` clamped to `0.0..=280.0`.
+    pub fn with_radius(radius_uu: f32) -> Self {
+        Self::new(VacuumSweepConfig {
+            radius_uu,
+            ..VacuumSweepConfig::default()
+        })
+    }
+
+    pub const fn config(&self) -> VacuumSweepConfig {
+        self.config
+    }
+
+    pub const fn is_active(&self) -> bool {
+        self.sweeping
+    }
+
+    pub const fn hold_elapsed_sec(&self) -> f32 {
+        self.hold_elapsed_sec
+    }
+
+    /// Updates Hold-`[E]` button state; returns `true` once held at least `hold_threshold_sec`.
+    pub fn update_hold(&mut self, held: bool, dt: f32) -> bool {
+        if !held {
+            self.hold_elapsed_sec = 0.0;
+            self.sweeping = false;
+            return false;
+        }
+        let step = if dt.is_finite() && dt > 0.0 { dt.min(MAX_LOOT_STEP_DT_SEC) } else { 0.0 };
+        self.hold_elapsed_sec = (self.hold_elapsed_sec + step).min(MAX_PICKUP_AGE_SEC);
+        self.sweeping = self.hold_elapsed_sec >= self.config.hold_threshold_sec;
+        self.sweeping
+    }
+
+    /// Evaluates the accelerating radial pull speed (uu/s) at horizontal distance `distance_uu`.
+    /// Pickups at the outer rim move at `min_pull_speed_uu_s`, accelerating quadratically to
+    /// `max_pull_speed_uu_s` as they approach the player's feet (**UNVERIFIED**).
+    pub fn pull_speed_at_distance(&self, distance_uu: f32) -> f32 {
+        let cfg = self.config;
+        if !distance_uu.is_finite() || distance_uu < 0.0 || cfg.radius_uu <= 0.0 {
+            return 0.0;
+        }
+        if distance_uu > cfg.radius_uu {
+            return 0.0;
+        }
+        let t = (distance_uu / cfg.radius_uu).clamp(0.0, 1.0);
+        let proximity = 1.0 - t;
+        let curve = proximity * proximity;
+        let speed = cfg.min_pull_speed_uu_s + (cfg.max_pull_speed_uu_s - cfg.min_pull_speed_uu_s) * curve;
+        if speed.is_finite() {
+            speed.clamp(cfg.min_pull_speed_uu_s, cfg.max_pull_speed_uu_s)
+        } else {
+            cfg.min_pull_speed_uu_s
+        }
+    }
+
+    /// Advances active Hold-`[E]` vacuum pulling across `world.pickups` for `dt` seconds.
+    /// Only settled non-perched auto-pickup items (`Cash`, `Eridium`, `Ammo`, `Grenade`, `Health`)
+    /// within `radius_uu <= 280 uu` are pulled; weapons and gear remain untouched for manual `[E]`.
+    pub fn step_sweep(
+        &mut self,
+        world: &mut LootWorldState,
+        player_feet_uu: [f32; 3],
+        dt: f32,
+    ) -> VacuumSweepResult {
+        if !self.sweeping
+            || !dt.is_finite()
+            || dt <= 0.0
+            || !player_feet_uu.iter().all(|c| c.is_finite())
+        {
+            return VacuumSweepResult {
+                active: self.sweeping,
+                pulled_items: Vec::new(),
+                collected: Vec::new(),
+                highest_chime: None,
+                primary_audio_cue: None,
+            };
+        }
+        let step_dt = dt.min(MAX_LOOT_STEP_DT_SEC);
+        let cfg = self.config;
+        let fx = f64::from(player_feet_uu[0]);
+        let fy = f64::from(player_feet_uu[1]);
+        let fz = f64::from(player_feet_uu[2]);
+        let r_max = f64::from(cfg.radius_uu);
+        let max_dz = f64::from(cfg.vertical_delta_uu);
+        let collect_r = f64::from(cfg.collect_dist_uu);
+
+        let mut pulled_items = Vec::new();
+        let mut collected = Vec::new();
+        let mut remaining = Vec::with_capacity(world.pickups.len());
+
+        for mut pickup in world.pickups.drain(..) {
+            let eligible = !pickup.perched
+                && pickup.is_auto_pickup()
+                && pickup.age_sec.is_finite()
+                && pickup.age_sec >= AUTO_PICKUP_SETTLE_SEC
+                && pickup.position.iter().all(|c| c.is_finite());
+
+            if !eligible {
+                remaining.push(pickup);
+                continue;
+            }
+
+            let dx = fx - f64::from(pickup.position[0]);
+            let dy = fy - f64::from(pickup.position[1]);
+            let dz = fz - f64::from(pickup.position[2]);
+            let dist_sq = dx * dx + dy * dy;
+            if !dx.is_finite()
+                || !dy.is_finite()
+                || !dz.is_finite()
+                || !dist_sq.is_finite()
+                || dz.abs() > max_dz
+                || dist_sq > r_max * r_max
+            {
+                remaining.push(pickup);
+                continue;
+            }
+
+            let horiz_dist = sqrt_f64(dist_sq.max(0.0));
+            let speed = self.pull_speed_at_distance(horiz_dist as f32);
+            let chime_priority = LootChimePriority::from_pickup_kind(&pickup.kind);
+            let audio_cue = pickup.kind.audio_cue();
+
+            let (vel, will_collect) = if horiz_dist <= collect_r || horiz_dist <= 1e-4 {
+                ([0.0, 0.0, 0.0], true)
+            } else {
+                let travel = f64::from(speed) * f64::from(step_dt);
+                let nx = dx / horiz_dist;
+                let ny = dy / horiz_dist;
+                let nz = dz / horiz_dist.max(1.0);
+                let clamped_travel = travel.min(horiz_dist);
+                pickup.position[0] = (f64::from(pickup.position[0]) + nx * clamped_travel) as f32;
+                pickup.position[1] = (f64::from(pickup.position[1]) + ny * clamped_travel) as f32;
+                pickup.position[2] = (f64::from(pickup.position[2]) + nz * clamped_travel * 0.5) as f32;
+                let new_dist = horiz_dist - clamped_travel;
+                (
+                    [
+                        (nx * f64::from(speed)) as f32,
+                        (ny * f64::from(speed)) as f32,
+                        (nz * f64::from(speed) * 0.5) as f32,
+                    ],
+                    new_dist <= collect_r,
+                )
+            };
+
+            pulled_items.push(VacuumPulledItem {
+                pickup_id: pickup.id,
+                distance_uu: horiz_dist as f32,
+                pull_speed_uu_s: speed,
+                velocity_uu_s: vel,
+                chime_priority,
+                collected: will_collect,
+                audio_cue,
+            });
+
+            if will_collect {
+                if world.aimed == Some(LootAimTarget::Pickup(pickup.id)) {
+                    world.aimed = None;
+                    world.active_prompt = None;
+                }
+                let label = pickup.display_label();
+                collected.push(CollectedPickup {
+                    id: pickup.id,
+                    label,
+                    kind: pickup.kind,
+                    audio_cue,
+                    flavor: pickup.flavor,
+                });
+            } else {
+                remaining.push(pickup);
+            }
+        }
+        world.pickups = remaining;
+
+        let highest_chime = LootChimePriority::highest_from_kinds(collected.iter().map(|c| &c.kind));
+        let primary_audio_cue = highest_chime.map(LootChimePriority::audio_cue);
+
+        VacuumSweepResult {
+            active: true,
+            pulled_items,
+            collected,
+            highest_chime,
+            primary_audio_cue,
+        }
+    }
+}
+
 #[cfg(test)]
 mod perf_fast_load_tests {
     use super::*;
