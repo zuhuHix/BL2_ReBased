@@ -348,6 +348,24 @@ fn max32(a: f32, b: f32) -> f32 {
     if a > b { a } else { b }
 }
 
+/// Replaces non-finite coordinates/extents/radius and negative extents/radius with `0.0` (UNVERIFIED Off-mode guard).
+pub fn sanitize_bounds(b: Bounds) -> Bounds {
+    let finite = |x: f32| if x.is_finite() { x } else { 0.0 };
+    let non_neg = |x: f32| if x.is_finite() && x > 0.0 { x } else { 0.0 };
+    Bounds {
+        origin: [finite(b.origin[0]), finite(b.origin[1]), finite(b.origin[2])],
+        extent: [non_neg(b.extent[0]), non_neg(b.extent[1]), non_neg(b.extent[2])],
+        radius: non_neg(b.radius),
+    }
+}
+
+/// Finite-guarded bounds union for `ParityMode::Off` fallbacks (UNVERIFIED for non-finite inputs; bit-identical to
+/// [`union`] for finite inputs with non-negative extents and radius).
+pub fn union_finite(cur: Bounds, entry: Bounds) -> Bounds {
+    let out = union(sanitize_bounds(cur), sanitize_bounds(entry));
+    sanitize_bounds(out)
+}
+
 /// The note's section 2 union of `cur` (O, E, R) with `entry` (P, F, S), in its operation order, every step in f32.
 pub fn union(cur: Bounds, entry: Bounds) -> Bounds {
     let (o, e, p, f) = (cur.origin, cur.extent, entry.origin, entry.extent);
@@ -375,6 +393,16 @@ pub fn union(cur: Bounds, entry: Bounds) -> Bounds {
 /// The fill routine (the note's section 2) on `current`, the component's `GestaltData` value, for definition `g` and
 /// name list `names`: the new value. Reads only; the caller has run the preflight's declaration checks.
 pub fn fill_value(vm: &Vm, current: &Value, g: ObjRef, names: &[NameId]) -> Result<Value, VmError> {
+    fill_value_inner(vm, current, g, names, false)
+}
+
+fn fill_value_inner(
+    vm: &Vm,
+    current: &Value,
+    g: ObjRef,
+    names: &[NameId],
+    finite_guard: bool,
+) -> Result<Value, VmError> {
     let what = BUILD;
     let read = |n: &str| -> Result<Value, VmError> {
         let class = vm.space.heap.get(g)?.class;
@@ -439,7 +467,16 @@ pub fn fill_value(vm: &Vm, current: &Value, g: ObjRef, names: &[NameId]) -> Resu
                 continue;
             }
             let entry = read_bounds(vm, get(vm, b, "ReferencePoseBounds", what)?, what)?;
-            bounds = if bounds.radius > 0.0 { union(bounds, entry) } else { entry };
+            if finite_guard {
+                let entry = sanitize_bounds(entry);
+                bounds = if bounds.radius > 0.0 {
+                    union_finite(bounds, entry)
+                } else {
+                    entry
+                };
+            } else {
+                bounds = if bounds.radius > 0.0 { union(bounds, entry) } else { entry };
+            }
         }
     }
     put(vm, &mut v, "SocketMappings", Value::array(mappings), what)?;
@@ -478,17 +515,39 @@ fn checked(vm: &Vm, o: ObjRef, p: ow_object::ids::PropId, kind: &PropKind, value
 /// The fill's preflight (module documentation, steps 1 to 5) for component `c`, definition `g` and names `names`:
 /// the planned write. Writes, loads and draws nothing.
 pub fn plan_fill(vm: &Vm, c: ObjRef, g: ObjRef, names: &[NameId]) -> Result<SlotWrite, VmError> {
+    plan_fill_inner(vm, c, g, names, false)?.ok_or_else(|| bad(BUILD, "unexpected empty fill plan"))
+}
+
+/// Optional variant of [`plan_fill`] that honors [`crate::gestalt::GestaltFallbackPolicy`] in `ParityMode::Off`
+/// (UNVERIFIED: skips writes for undecoded/stand-in components, uses validated heap arrays when package tag walk has
+/// raw parts, and sanitizes non-finite bounds).
+pub fn plan_fill_opt(vm: &Vm, c: ObjRef, g: ObjRef, names: &[NameId]) -> Result<Option<SlotWrite>, VmError> {
+    plan_fill_inner(vm, c, g, names, crate::gestalt::fallback_enabled(vm))
+}
+
+fn plan_fill_inner(
+    vm: &Vm,
+    c: ObjRef,
+    g: ObjRef,
+    names: &[NameId],
+    fallback: bool,
+) -> Result<Option<SlotWrite>, VmError> {
     let (p, kind) = shaped(vm, c, "GestaltData", &CONTAINER, BUILD)?;
     // `fill_value` clones `c`'s existing `GestaltData` and preserves `GestaltAccessoryList` and
     // `GestaltPartMatricesContainer` untouched (NATIVE_GESTALT_DATA_LAYER.md section 2), so `c` must be clean.
-    held_whole(vm, c, Native::Build)?;
+    if let Err(e) = held_whole(vm, c, Native::Build) {
+        if fallback && crate::gestalt::is_not_ported(&e) {
+            return Ok(None);
+        }
+        return Err(e);
+    }
     for (name, shape) in &DEFINITION {
         let (dp, dk) = shaped(vm, g, name, shape, BUILD)?;
         if !crate::gestalt::complete(vm, vm.space.read(g, PropAddr::scalar(dp))?, &dk, 1) {
             return Err(bad(BUILD, format!("the gestalt definition's {name} does not match its declaration")));
         }
     }
-    if !arrays_decoded(vm, g)? {
+    if !arrays_decoded(vm, g)? && !fallback {
         return Err(NotYet::not_ported(ARRAYS_NOT_DECODED, DATA_RECORD).into());
     }
     for (name, _) in &DEFINITION {
@@ -504,23 +563,43 @@ pub fn plan_fill(vm: &Vm, c: ObjRef, g: ObjRef, names: &[NameId]) -> Result<Slot
         }
     }
     let current = vm.space.read(c, PropAddr::scalar(p))?.clone();
-    let value = fill_value(vm, &current, g, names)?;
-    checked(vm, c, p, &kind, value, BUILD)
+    let value = fill_value_inner(vm, &current, g, names, fallback)?;
+    checked(vm, c, p, &kind, value, BUILD).map(Some)
 }
 
 /// The copy's check 4 and write plan (module documentation): F1 on `this` (destination only needs layout, residency,
 /// and slot-completeness checks because the copy replaces all seven members of `GestaltData`) then on `from` (source
 /// must also be free of skipped-decode taint), then `from`'s value checked against `this`'s declaration.
 pub fn plan_copy(vm: &Vm, this: ObjRef, from: ObjRef) -> Result<SlotWrite, VmError> {
-    held_whole_checked(vm, this, Native::Init, false)?;
-    held_whole_checked(vm, from, Native::Init, true)?;
+    plan_copy_inner(vm, this, from, false)?.ok_or_else(|| bad(INIT, "unexpected empty copy plan"))
+}
+
+/// Optional variant of [`plan_copy`] honoring [`crate::gestalt::GestaltFallbackPolicy`] in `ParityMode::Off`
+/// (UNVERIFIED: returns `Ok(None)` no-op for undecoded/stand-in components).
+pub fn plan_copy_opt(vm: &Vm, this: ObjRef, from: ObjRef) -> Result<Option<SlotWrite>, VmError> {
+    plan_copy_inner(vm, this, from, crate::gestalt::fallback_enabled(vm))
+}
+
+fn plan_copy_inner(vm: &Vm, this: ObjRef, from: ObjRef, fallback: bool) -> Result<Option<SlotWrite>, VmError> {
+    if let Err(e) = held_whole_checked(vm, this, Native::Init, false) {
+        if fallback && crate::gestalt::is_not_ported(&e) {
+            return Ok(None);
+        }
+        return Err(e);
+    }
+    if let Err(e) = held_whole_checked(vm, from, Native::Init, true) {
+        if fallback && crate::gestalt::is_not_ported(&e) {
+            return Ok(None);
+        }
+        return Err(e);
+    }
     let class = vm.space.heap.get(this)?.class;
     let p = vm.space.prop(class, "GestaltData").ok_or_else(|| bad(INIT, INIT_MISMATCH))?;
     let kind = vm.space.classes.decl(p).ok_or_else(|| bad(INIT, INIT_MISMATCH))?.kind.clone();
     let from_class = vm.space.heap.get(from)?.class;
     let fp = vm.space.prop(from_class, "GestaltData").ok_or_else(|| bad(INIT, INIT_MISMATCH))?;
     let value = vm.space.read(from, PropAddr::scalar(fp))?.clone();
-    checked(vm, this, p, &kind, value, INIT)
+    checked(vm, this, p, &kind, value, INIT).map(Some)
 }
 
 #[cfg(test)]
