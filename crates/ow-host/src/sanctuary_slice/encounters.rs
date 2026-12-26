@@ -671,11 +671,13 @@ impl ActionSkillRuntime {
         if self.kind != ActiveActionSkillKind::SabreTurret || !self.is_active() {
             return None;
         }
+        let cd_dur = sanitize_non_negative_f32(self.cooldown_duration_s, SABRE_TURRET_COOLDOWN_SEC);
         let rem_frac = self.active_fraction().unwrap_or(0.0);
         let refund_frac = (rem_frac * SABRE_TURRET_RECLAIM_REFUND_MAX).clamp(0.0, 1.0);
-        let refunded_s = (self.cooldown_duration_s * refund_frac).max(0.0);
-        let next_cd = (self.cooldown_duration_s - refunded_s).max(0.0);
+        let refunded_s = (cd_dur * refund_frac).max(0.0);
+        let next_cd = (cd_dur - refunded_s).max(0.0);
 
+        self.cooldown_duration_s = cd_dur;
         self.active_remaining_s = 0.0;
         self.deployable_pos = None;
         self.fire_accum_s = 0.0;
@@ -691,11 +693,13 @@ impl ActionSkillRuntime {
         if !self.stealth_active() {
             return (1.0, 1.0);
         }
+        let cd_dur = sanitize_non_negative_f32(self.cooldown_duration_s, DECEPTION_COOLDOWN_SEC);
         let mults = self.deception_damage_multipliers();
+        self.cooldown_duration_s = cd_dur;
         self.active_remaining_s = 0.0;
         self.deployable_pos = None;
         self.fire_accum_s = 0.0;
-        self.cooldown_remaining_s = self.cooldown_duration_s;
+        self.cooldown_remaining_s = cd_dur;
         mults
     }
 
@@ -749,7 +753,7 @@ impl ActionSkillRuntime {
         }
         let mut best: Option<(String, [f64; 3], f64)> = None;
         for c in range.combatants() {
-            if !c.alive || !all_finite_v3(c.location) {
+            if !c.alive || c.is_friendly_npc() || !all_finite_v3(c.location) {
                 continue;
             }
             let Some(dist) = distance_v3(origin, c.location) else {
@@ -826,13 +830,18 @@ impl ActionSkillRuntime {
                             ) {
                                 self.shots_fired = self.shots_fired.saturating_add(1);
                                 report.shots_fired = report.shots_fired.saturating_add(1);
-                                report.damage_dealt += ev.amount;
+                                if ev.amount.is_finite() && ev.amount > 0.0 {
+                                    report.damage_dealt += ev.amount;
+                                }
                                 if ev.killed {
                                     self.kills_during_skill =
                                         self.kills_during_skill.saturating_add(1);
                                     report.kills = report.kills.saturating_add(1);
                                 }
-                                report.tracers.push([turret_pos_f32, v3_to_f32(target_loc)]);
+                                let tgt_f32 = v3_to_f32(target_loc);
+                                if all_finite_v3_f32(tgt_f32) {
+                                    report.tracers.push([turret_pos_f32, tgt_f32]);
+                                }
                             }
                         }
                     }
@@ -862,29 +871,45 @@ impl ActionSkillRuntime {
                         .as_ref()
                         .map(|(_, loc, _)| *loc)
                         .unwrap_or(player_f64);
-                    let elapsed_s =
-                        (self.active_duration_s - self.active_remaining_s + active_dt).max(0.0);
-                    let orbit_angle = f64::from(elapsed_s) * DEATHTRAP_ORBIT_RAD_PER_SEC;
+                    let active_dur = sanitize_positive_f32(
+                        self.active_duration_s,
+                        DEATHTRAP_DURATION_SEC,
+                    );
+                    let elapsed_s = (active_dur - self.active_remaining_s + active_dt).max(0.0);
+                    let orbit_angle = if elapsed_s.is_finite() {
+                        f64::from(elapsed_s) * DEATHTRAP_ORBIT_RAD_PER_SEC
+                    } else {
+                        0.0
+                    };
                     let desired = [
                         anchor[0] + cos_f64(orbit_angle) * DEATHTRAP_ORBIT_RADIUS_UU,
                         anchor[1] + sin_f64(orbit_angle) * DEATHTRAP_ORBIT_RADIUS_UU,
                         anchor[2] + 40.0,
                     ];
-                    let next_pos = if let Some(dist) = distance_v3(current_pos, desired)
+                    let next_pos = if !all_finite_v3(desired) {
+                        current_pos
+                    } else if let Some(dist) = distance_v3(current_pos, desired)
                         && dist > 1.0e-6
                     {
                         let adv = (DEATHTRAP_MOVE_SPEED_UU_PER_SEC * f64::from(active_dt)).min(dist);
                         let ratio = adv / dist;
-                        [
+                        let candidate = [
                             current_pos[0] + (desired[0] - current_pos[0]) * ratio,
                             current_pos[1] + (desired[1] - current_pos[1]) * ratio,
                             current_pos[2] + (desired[2] - current_pos[2]) * ratio,
-                        ]
+                        ];
+                        if all_finite_v3(candidate) {
+                            candidate
+                        } else {
+                            current_pos
+                        }
                     } else {
                         desired
                     };
                     let next_pos_f32 = v3_to_f32(next_pos);
-                    self.deployable_pos = Some(next_pos_f32);
+                    if all_finite_v3_f32(next_pos_f32) {
+                        self.deployable_pos = Some(next_pos_f32);
+                    }
 
                     self.fire_accum_s = if self.fire_accum_s.is_finite() {
                         self.fire_accum_s + active_dt
@@ -915,13 +940,18 @@ impl ActionSkillRuntime {
                         ) {
                             self.shots_fired = self.shots_fired.saturating_add(1);
                             report.shots_fired = report.shots_fired.saturating_add(1);
-                            report.damage_dealt += ev.amount;
+                            if ev.amount.is_finite() && ev.amount > 0.0 {
+                                report.damage_dealt += ev.amount;
+                            }
                             if ev.killed {
                                 self.kills_during_skill =
                                     self.kills_during_skill.saturating_add(1);
                                 report.kills = report.kills.saturating_add(1);
                             }
-                            report.tracers.push([next_pos_f32, v3_to_f32(target_loc)]);
+                            let tgt_f32 = v3_to_f32(target_loc);
+                            if all_finite_v3_f32(tgt_f32) {
+                                report.tracers.push([next_pos_f32, tgt_f32]);
+                            }
                         }
                     }
                 }
@@ -1785,7 +1815,7 @@ impl PlaySliceGateObserver {
         }
 
         // L3 ADS state.
-        if sim.ads_held() || sim.ads_state().blend > 0.05 {
+        if sim.ads_held() || (sim.ads_state().blend.is_finite() && sim.ads_state().blend > 0.05) {
             self.mark_passed(
                 PlaySliceLink::L3AimAndAds,
                 format!(
@@ -1876,7 +1906,9 @@ impl PlaySliceGateObserver {
                 "HostPlayDownRuntime entered DownPhase::Downed".to_string(),
             );
         }
-        if sim.host_down().second_wind_flash_sec() > 0.0 {
+        if sim.host_down().second_wind_flash_sec().is_finite()
+            && sim.host_down().second_wind_flash_sec() > 0.0
+        {
             self.saw_second_wind = true;
             self.update_l12_second_wind_or_bleed_out();
         }

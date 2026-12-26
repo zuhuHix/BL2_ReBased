@@ -2,6 +2,12 @@ use super::*;
 
 // ------------------------------------------------------------------------------------------------ Part 2b: Multi-Elemental Rock, Paper, Genocide Firing-Range Trials (lanes W1-SANCTUARY-SLICE-FT & WD-8; UNVERIFIED)
 
+/// Maximum queued [`BorrowedWeaponAction`] entries retained before dropping the oldest (`UNVERIFIED` host guard).
+const MAX_PENDING_WEAPON_ACTIONS: usize = 32;
+
+/// Maximum queued [`BorrowedWeaponAmmoRefill`] entries retained before dropping the oldest (`UNVERIFIED` host guard).
+const MAX_PENDING_AMMO_REFILLS: usize = 32;
+
 /// The four sequential elemental trials in Marcus's Sanctuary firing-range questline
 /// (`GD_Z1_RockPaperGenocide`: Fire, Shock, Corrosive, Slag; `UNVERIFIED` host stand-in).
 ///
@@ -1176,7 +1182,7 @@ impl RockPaperGenocideState {
             reserve_rounds: spec.clip_size.saturating_mul(10),
             reason: "marcus_range_ammo_refill",
         };
-        self.pending_ammo_refills.push(refill.clone());
+        self.push_ammo_refill(refill.clone());
         self.bump_revision();
         Some(refill)
     }
@@ -1204,7 +1210,7 @@ impl RockPaperGenocideState {
                 reserve_rounds: spec.clip_size.saturating_mul(10),
                 reason: "auto_low_ammo_top_up",
             };
-            self.pending_ammo_refills.push(refill.clone());
+            self.push_ammo_refill(refill.clone());
             self.bump_revision();
             Some(refill)
         } else {
@@ -1458,6 +1464,20 @@ impl RockPaperGenocideState {
         self.revision = self.revision.saturating_add(1);
     }
 
+    fn push_weapon_action(&mut self, action: BorrowedWeaponAction) {
+        if self.pending_weapon_actions.len() >= MAX_PENDING_WEAPON_ACTIONS {
+            self.pending_weapon_actions.remove(0);
+        }
+        self.pending_weapon_actions.push(action);
+    }
+
+    fn push_ammo_refill(&mut self, refill: BorrowedWeaponAmmoRefill) {
+        if self.pending_ammo_refills.len() >= MAX_PENDING_AMMO_REFILLS {
+            self.pending_ammo_refills.remove(0);
+        }
+        self.pending_ammo_refills.push(refill);
+    }
+
     /// Active mission title for the current stage (from [`ExtractedMissionDef`] or neutral fallback).
     pub fn active_mission_title(&self) -> &str {
         self.title_for(self.active_element)
@@ -1679,20 +1699,19 @@ impl RockPaperGenocideState {
                 self.borrowed_weapon = Some(element);
                 return;
             }
-            self.pending_weapon_actions.push(BorrowedWeaponAction::Reclaim {
+            self.push_weapon_action(BorrowedWeaponAction::Reclaim {
                 item_id: prev.borrowed_weapon_item_id(),
                 trial: prev,
             });
         }
         self.borrowed_weapon = Some(element);
-        self.pending_weapon_actions
-            .push(BorrowedWeaponAction::Grant(element.borrowed_weapon_spec()));
+        self.push_weapon_action(BorrowedWeaponAction::Grant(element.borrowed_weapon_spec()));
     }
 
     fn reclaim_active_borrowed_weapon(&mut self) -> Option<&'static str> {
         let prev = self.borrowed_weapon.take()?;
         let item_id = prev.borrowed_weapon_item_id();
-        self.pending_weapon_actions.push(BorrowedWeaponAction::Reclaim {
+        self.push_weapon_action(BorrowedWeaponAction::Reclaim {
             item_id,
             trial: prev,
         });
@@ -1880,6 +1899,7 @@ impl RockPaperGenocideState {
             }
             RockPaperGenocideProgressionMode::ChainedFourStage => {
                 if let Some(next_elem) = trial.next() {
+                    range.discard_pending_kills_for(trial.dummy_id());
                     self.records[idx].stage = SanctuaryFireMissionStage::Complete;
                     self.active_element = next_elem;
                     self.records[next_elem.index()].stage =
@@ -1989,26 +2009,31 @@ impl RockPaperGenocideState {
                     });
                 }
                 DummyElementalImmunityResult::SlagCoatingPrime => {
-                    // Prevent a high-damage Slag shot from prematurely killing the Stage 4 dummy
-                    // before the player swaps to a non-Slag weapon.
-                    let hp_headroom = range.combatant_by_id(dummy_id).map_or(1.0, |d| {
-                        let gap = d.hp - 1.0;
-                        if gap > 0.05 {
-                            gap
-                        } else {
-                            (d.hp * 0.25).max(0.01)
+                    // Prevent a high-damage Slag shot (or a shot on a 1 HP target) from prematurely
+                    // killing the Stage 4 dummy before the player swaps to a non-Slag weapon.
+                    let cur_hp = range.combatant_by_id(dummy_id).map_or(0.0, |d| d.hp);
+                    let safe_slag_dmg = if cur_hp.is_finite() && cur_hp > 1.0 {
+                        raw_damage.min(cur_hp - 1.0)
+                    } else {
+                        0.0
+                    };
+                    let (damage_dealt, shield_broken) = if safe_slag_dmg > 0.0 {
+                        let dmg_ev = range.apply_elemental_damage(
+                            dummy_id,
+                            safe_slag_dmg,
+                            DamageElement::Slag,
+                            is_critical,
+                            0.0,
+                            1.0,
+                            hit_world_pos,
+                        )?;
+                        (f64::from(dmg_ev.amount), dmg_ev.shield_broken)
+                    } else {
+                        if !range.prime_slag_without_damage(dummy_id, DEFAULT_SLAG_DURATION_SEC) {
+                            return None;
                         }
-                    });
-                    let safe_slag_dmg = raw_damage.min(hp_headroom).max(0.01);
-                    let dmg_ev = range.apply_elemental_damage(
-                        dummy_id,
-                        safe_slag_dmg,
-                        DamageElement::Slag,
-                        is_critical,
-                        0.0,
-                        status_chance.max(1.0),
-                        hit_world_pos,
-                    )?;
+                        (0.0, false)
+                    };
                     self.records[idx].elemental_hits =
                         self.records[idx].elemental_hits.saturating_add(1);
                     self.records[idx].dot_or_slag_procs =
@@ -2021,7 +2046,11 @@ impl RockPaperGenocideState {
                     return Some(ElementalRangeHitFeedback {
                         trial,
                         hit_element: DamageElement::Slag,
-                        damage_dealt: f64::from(dmg_ev.amount),
+                        damage_dealt: if damage_dealt.is_finite() && damage_dealt >= 0.0 {
+                            damage_dealt
+                        } else {
+                            0.0
+                        },
                         effectiveness_multiplier: 1.0,
                         is_effective_match: true,
                         dot_or_slag_applied: true,
@@ -2033,7 +2062,7 @@ impl RockPaperGenocideState {
                         wrong_element_hint: None,
                         advanced_to_next_element: None,
                         dummy_reset_for_retry: false,
-                        shield_broken: dmg_ev.shield_broken,
+                        shield_broken,
                     });
                 }
                 DummyElementalImmunityResult::MatchingElement
@@ -2727,6 +2756,7 @@ impl RockPaperGenocideState {
         self.active_element = next_active;
         self.completion_persisted = self.all_trials_complete();
         self.pending_weapon_actions.clear();
+        self.pending_ammo_refills.clear();
         self.last_hint = None;
 
         match self.active_stage() {
@@ -2774,6 +2804,7 @@ impl RockPaperGenocideState {
         match stage {
             SanctuaryFireMissionStage::NotStarted => {
                 self.dummy_state = RangeDummyTrialState::Idle;
+                self.pending_ammo_refills.clear();
                 let _ = self.reclaim_active_borrowed_weapon();
             }
             SanctuaryFireMissionStage::GoToRange => {
@@ -2792,6 +2823,7 @@ impl RockPaperGenocideState {
             }
             SanctuaryFireMissionStage::Complete => {
                 self.dummy_state = RangeDummyTrialState::ObjectiveComplete;
+                self.pending_ammo_refills.clear();
                 let _ = self.reclaim_active_borrowed_weapon();
             }
         }
