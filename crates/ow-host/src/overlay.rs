@@ -141,6 +141,17 @@ const FLOATING_DAMAGE_RISE_PX: f32 = 52.0;
 const DAMAGE_SHADOW_RGB: [u8; 3] = [8, 10, 14];
 const CRIT_BANNER_FILL_RGB: [u8; 3] = [184, 24, 24];
 const CRIT_BANNER_GOLD_RGB: [u8; 3] = [255, 214, 56];
+// Wave 13 #3: RESIST! / BLOCKED! callout banner palettes (UNVERIFIED host stand-in presentation).
+const RESIST_BANNER_FILL_RGB: [u8; 3] = [44, 58, 78];
+const RESIST_BANNER_TEXT_RGB: [u8; 3] = [156, 190, 224];
+const BLOCKED_BANNER_FILL_RGB: [u8; 3] = [52, 56, 64];
+const BLOCKED_BANNER_TEXT_RGB: [u8; 3] = [208, 216, 226];
+/// Hard upper bound on rectangles emitted per floating-damage event (Wave 13 #3; **UNVERIFIED**).
+pub const MAX_FLOATING_DAMAGE_RECTS_PER_EVENT: usize = 512;
+/// Hard upper bound on total rectangles emitted by [`rects_floating_damage_numbers`] (Wave 13 #3;
+/// **UNVERIFIED**).
+pub const MAX_FLOATING_DAMAGE_TOTAL_RECTS: usize =
+    MAX_FLOATING_DAMAGE_EVENTS * MAX_FLOATING_DAMAGE_RECTS_PER_EVENT;
 
 const MAX_ENEMY_HEALTH_BARS: usize = 24;
 const ENEMY_BAR_FRAME_BG: [u8; 4] = [12, 15, 20, 224];
@@ -198,6 +209,13 @@ const MINIMAP_BLIP_GLYPH_DARK: [u8; 4] = [18, 16, 10, 255];
 const HITMARKER_NORMAL_RGB: [u8; 3] = [248, 248, 252];
 const HITMARKER_CRIT_RGB: [u8; 3] = [242, 42, 42];
 const HITMARKER_KILL_ACCENT_RGB: [u8; 3] = [255, 88, 52];
+// Wave 13 #3: Shield / Blocked hitmarker palettes & rect budget (UNVERIFIED host stand-in presentation).
+const HITMARKER_SHIELD_RGB: [u8; 3] = [62, 206, 255];
+const HITMARKER_SHIELD_CHEVRON_RGB: [u8; 3] = [178, 240, 255];
+const HITMARKER_BLOCKED_RGB: [u8; 3] = [156, 166, 178];
+const HITMARKER_BLOCKED_EDGE_RGB: [u8; 3] = [210, 218, 226];
+/// Hard upper bound on rectangles emitted by a single hitmarker draw call (Wave 13 #3; **UNVERIFIED**).
+pub const MAX_HITMARKER_RECTS: usize = 280;
 
 const MAX_DIRECTIONAL_DAMAGE_ARCS: usize = 16;
 const DAMAGE_ARC_HEALTH_RGB: [u8; 3] = [232, 34, 38];
@@ -727,6 +745,18 @@ fn push_critical_health_warning_triangle(
     ));
 }
 
+/// Combat hit callout banner attached to a floating damage number
+/// (Wave 13 #3; AI-assisted (Antigravity / Gemini Helium); **UNVERIFIED** host UI stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FloatingDamageCallout {
+    #[default]
+    None,
+    Critical,
+    Resist,
+    Blocked,
+}
+
 /// World-space floating combat damage number descriptor (lane WB1-FLOATING-DAMAGE-ENEMY-BARS-AND-SUBTITLES;
 /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host UI stand-in).
 #[non_exhaustive]
@@ -738,6 +768,7 @@ pub struct FloatingDamageView {
     pub is_critical: bool,
     pub is_dot: bool,
     pub age_sec: f32,
+    pub callout: FloatingDamageCallout,
 }
 
 impl FloatingDamageView {
@@ -756,16 +787,62 @@ impl FloatingDamageView {
             is_critical,
             is_dot,
             age_sec,
+            callout: if is_critical {
+                FloatingDamageCallout::Critical
+            } else {
+                FloatingDamageCallout::None
+            },
+        }
+    }
+
+    /// Constructs a floating damage view with an explicit [`FloatingDamageCallout`] banner
+    /// (Wave 13 #3; **UNVERIFIED** host UI stand-in).
+    pub fn new_with_callout(
+        world_pos: [f32; 3],
+        amount: f32,
+        color_srgb: [u8; 4],
+        callout: FloatingDamageCallout,
+        is_dot: bool,
+        age_sec: f32,
+    ) -> Self {
+        Self {
+            world_pos,
+            amount,
+            color_srgb,
+            is_critical: matches!(callout, FloatingDamageCallout::Critical),
+            is_dot,
+            age_sec,
+            callout,
+        }
+    }
+
+    /// Returns a copy with `callout` updated (keeping `is_critical` consistent for `Critical`).
+    pub fn with_callout(mut self, callout: FloatingDamageCallout) -> Self {
+        self.callout = callout;
+        if matches!(callout, FloatingDamageCallout::Critical) {
+            self.is_critical = true;
+        }
+        self
+    }
+
+    /// Resolves the effective callout, treating `is_critical == true` with `None` callout as
+    /// [`FloatingDamageCallout::Critical`] for backwards compatibility.
+    pub const fn effective_callout(&self) -> FloatingDamageCallout {
+        match self.callout {
+            FloatingDamageCallout::None if self.is_critical => FloatingDamageCallout::Critical,
+            other => other,
         }
     }
 }
 
-/// Projects world-space floating combat damage numbers and critical hit popups into screen rectangles
-/// (lane WB1-FLOATING-DAMAGE-ENEMY-BARS-AND-SUBTITLES; AI-assisted (Antigravity / Gemini 4 Neon);
-/// **UNVERIFIED** host stand-in dimensions, rise curve, fade curve, and critical banner styling).
+/// Projects world-space floating combat damage numbers and callout popups (`"CRITICAL!"`, `"RESIST!"`,
+/// `"BLOCKED!"`) into screen rectangles
+/// (lane WB1-FLOATING-DAMAGE-ENEMY-BARS-AND-SUBTITLES & Wave 13 #3; AI-assisted (Antigravity / Gemini 4 Neon,
+/// Gemini Helium); **UNVERIFIED** host stand-in dimensions, rise curve, fade curve, and banner styling).
 ///
-/// Skips non-finite inputs, behind-camera or off-screen points, and events outside `0.0..=1.2` seconds;
-/// caps rendered events at 64.
+/// Skips non-finite or negative amounts, behind-camera or off-screen points, and events outside
+/// `0.0..=1.2` seconds; suppresses fake `"1"` digits on zero-damage `Resist`/`Blocked` hits; caps
+/// rendered events at [`MAX_FLOATING_DAMAGE_EVENTS`] and total rects at [`MAX_FLOATING_DAMAGE_TOTAL_RECTS`].
 pub fn rects_floating_damage_numbers(
     width: u32,
     height: u32,
@@ -784,13 +861,15 @@ pub fn rects_floating_damage_numbers(
     let mut rendered = 0usize;
 
     for ev in events {
-        if rendered >= MAX_FLOATING_DAMAGE_EVENTS {
+        if rendered >= MAX_FLOATING_DAMAGE_EVENTS || out.len() >= MAX_FLOATING_DAMAGE_TOTAL_RECTS {
             break;
         }
         if !ev.amount.is_finite()
+            || ev.amount < 0.0
             || !ev.age_sec.is_finite()
             || ev.age_sec < 0.0
             || ev.age_sec > FLOATING_DAMAGE_LIFETIME_SEC
+            || !ev.world_pos.iter().all(|c| c.is_finite())
         {
             continue;
         }
@@ -806,59 +885,96 @@ pub fn rects_floating_damage_numbers(
         let Some((px, py)) = project_world_to_screen(width, height, vp, ev.world_pos) else {
             continue;
         };
+        if !px.is_finite() || !py.is_finite() {
+            continue;
+        }
 
         // Smooth ease-out upward float in screen pixels over 0.0..=1.2 s (UNVERIFIED host stand-in).
         let t = (ev.age_sec / FLOATING_DAMAGE_LIFETIME_SEC).clamp(0.0, 1.0);
         let rise = rise_max * (t * (2.0 - t));
+        let callout = ev.effective_callout();
 
-        let num_scale = if ev.is_critical {
+        // Zero-damage Blocked and Resist hits suppress the fake "1" digit and show only the callout banner.
+        let show_number = match callout {
+            FloatingDamageCallout::Blocked | FloatingDamageCallout::Resist => ev.amount > 0.0,
+            FloatingDamageCallout::None | FloatingDamageCallout::Critical => true,
+        };
+        let clamped_amount = ev.amount.clamp(0.0, 999_999_999.0);
+        let digits_opt = if show_number {
+            Some((clamped_amount.round().max(1.0) as u64).to_string())
+        } else {
+            None
+        };
+
+        let num_scale = if matches!(callout, FloatingDamageCallout::Critical) {
             3.0 * vp_scale
         } else if ev.is_dot {
             1.5 * vp_scale
         } else {
             2.2 * vp_scale
         };
-        let digits = (ev.amount.round().max(1.0) as u64).to_string();
-        let digits_w = text_width_5x7(&digits, num_scale);
         let digits_h = 7.0 * num_scale;
-        let dx = px - digits_w * 0.5;
         let dy = py - rise - digits_h * 0.5;
         let text_col = [ev.color_srgb[0], ev.color_srgb[1], ev.color_srgb[2], alpha];
+        let ev_start = out.len();
 
-        if ev.is_critical {
-            let crit_text = "CRITICAL";
-            let crit_scale = 1.6 * vp_scale;
-            let crit_w = text_width_5x7(crit_text, crit_scale);
-            let crit_h = 7.0 * crit_scale;
+        let banner_spec = match callout {
+            FloatingDamageCallout::None => None,
+            FloatingDamageCallout::Critical => {
+                Some(("CRITICAL!", CRIT_BANNER_FILL_RGB, CRIT_BANNER_GOLD_RGB, 228u8))
+            }
+            FloatingDamageCallout::Resist => {
+                Some(("RESIST!", RESIST_BANNER_FILL_RGB, RESIST_BANNER_TEXT_RGB, 218u8))
+            }
+            FloatingDamageCallout::Blocked => {
+                Some(("BLOCKED!", BLOCKED_BANNER_FILL_RGB, BLOCKED_BANNER_TEXT_RGB, 228u8))
+            }
+        };
+
+        if let Some((banner_text, fill_rgb, fg_rgb, fill_base_a)) = banner_spec {
+            let banner_scale = 1.6 * vp_scale;
+            let banner_w = text_width_5x7(banner_text, banner_scale);
+            let banner_h = 7.0 * banner_scale;
             let pad_x = 5.0 * vp_scale;
             let pad_y = 2.5 * vp_scale;
             let gap = 4.0 * vp_scale;
-            let bx0 = px - (crit_w * 0.5 + pad_x);
-            let bx1 = px + (crit_w * 0.5 + pad_x);
-            let by1 = dy - gap;
-            let by0 = by1 - (crit_h + pad_y * 2.0);
+            let bx0 = px - (banner_w * 0.5 + pad_x);
+            let bx1 = px + (banner_w * 0.5 + pad_x);
+            let (by0, by1) = if digits_opt.is_some() {
+                let y1 = dy - gap;
+                (y1 - (banner_h + pad_y * 2.0), y1)
+            } else {
+                let half_h = banner_h * 0.5 + pad_y;
+                (py - rise - half_h, py - rise + half_h)
+            };
 
             let banner_fill = [
-                CRIT_BANNER_FILL_RGB[0],
-                CRIT_BANNER_FILL_RGB[1],
-                CRIT_BANNER_FILL_RGB[2],
-                scale_alpha(228, fade),
+                fill_rgb[0],
+                fill_rgb[1],
+                fill_rgb[2],
+                scale_alpha(fill_base_a, fade),
             ];
-            let banner_gold = [
-                CRIT_BANNER_GOLD_RGB[0],
-                CRIT_BANNER_GOLD_RGB[1],
-                CRIT_BANNER_GOLD_RGB[2],
-                scale_alpha(255, fade),
-            ];
+            let banner_fg = [fg_rgb[0], fg_rgb[1], fg_rgb[2], scale_alpha(255, fade)];
             out.push(Rect::new(bx0, by0, bx1, by1, banner_fill));
-            push_frame_outline(&mut out, bx0, by0, bx1, by1, 1.5, banner_gold);
-            push_shadowed_bitmap_text(&mut out, px - crit_w * 0.5, by0 + pad_y, crit_scale, crit_text, banner_gold);
+            push_frame_outline(&mut out, bx0, by0, bx1, by1, 1.5, banner_fg);
+            push_shadowed_bitmap_text(&mut out, px - banner_w * 0.5, by0 + pad_y, banner_scale, banner_text, banner_fg);
         }
 
-        push_shadowed_bitmap_text(&mut out, dx, dy, num_scale, &digits, text_col);
+        if let Some(digits) = digits_opt {
+            let digits_w = text_width_5x7(&digits, num_scale);
+            let dx = px - digits_w * 0.5;
+            push_shadowed_bitmap_text(&mut out, dx, dy, num_scale, &digits, text_col);
+        }
+
+        if out.len().saturating_sub(ev_start) > MAX_FLOATING_DAMAGE_RECTS_PER_EVENT {
+            out.truncate(ev_start + MAX_FLOATING_DAMAGE_RECTS_PER_EVENT);
+        }
         rendered += 1;
     }
 
+    if out.len() > MAX_FLOATING_DAMAGE_TOTAL_RECTS {
+        out.truncate(MAX_FLOATING_DAMAGE_TOTAL_RECTS);
+    }
     clamp_rects_to_viewport(&mut out, width, height);
     out
 }
@@ -3238,15 +3354,42 @@ pub struct MinimapOverlayState {
     pub blips: Vec<MinimapBlip>,
 }
 
+/// Hitmarker visual category differentiating normal hits, crits, shield hits, and deflected blocks
+/// (Wave 13 #3; AI-assisted (Antigravity / Gemini Helium); **UNVERIFIED** host stand-in presentation).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HitmarkerKind {
+    #[default]
+    Normal,
+    Crit,
+    Shield,
+    Blocked,
+}
+
 /// Reticle hitmarker confirmation state around screen center
 /// (lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS; AI-assisted (Antigravity / Gemini 4 Neon);
 /// **UNVERIFIED** host stand-in presentation).
+///
+/// Fields are intentionally kept unchanged for 100% struct-literal backwards compatibility; use
+/// [`rects_hitmarker_with_kind`] or [`OverlayRenderer::push_hitmarker_with_kind`] to render
+/// [`HitmarkerKind::Shield`] or [`HitmarkerKind::Blocked`] styling.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HitmarkerOverlayState {
     pub alpha: f32,
     pub is_crit: bool,
     pub is_kill: bool,
     pub element_rgb: Option<[f32; 3]>,
+}
+
+impl HitmarkerOverlayState {
+    /// Resolves the backwards-compatible [`HitmarkerKind`] implied by `self.is_crit`.
+    pub const fn default_kind(&self) -> HitmarkerKind {
+        if self.is_crit {
+            HitmarkerKind::Crit
+        } else {
+            HitmarkerKind::Normal
+        }
+    }
 }
 
 /// Directional incoming-damage warning chevron placed around the screen-center reticle ring
@@ -3431,6 +3574,17 @@ impl OverlayRenderer {
     /// (**UNVERIFIED** host stand-in presentation).
     pub fn push_hitmarker(&mut self, viewport: (u32, u32), state: &HitmarkerOverlayState) {
         push_hitmarker_into(&mut self.rects, viewport.0, viewport.1, state);
+    }
+
+    /// Appends differentiated reticle hitmarker quads for an explicit [`HitmarkerKind`]
+    /// (Wave 13 #3; **UNVERIFIED** host stand-in presentation).
+    pub fn push_hitmarker_with_kind(
+        &mut self,
+        viewport: (u32, u32),
+        state: &HitmarkerOverlayState,
+        kind: HitmarkerKind,
+    ) {
+        push_hitmarker_with_kind_into(&mut self.rects, viewport.0, viewport.1, state, kind);
     }
 
     /// Appends directional incoming-damage warning chevrons around the reticle ring
@@ -4135,6 +4289,46 @@ fn push_diagonal_tick(
     }
 }
 
+fn push_oriented_segment(
+    out: &mut Vec<Rect>,
+    ax: f32,
+    ay: f32,
+    ux: f32,
+    uy: f32,
+    length: f32,
+    half_thick: f32,
+    color: [u8; 4],
+    shadow_alpha: u8,
+) {
+    if !length.is_finite() || length <= 0.0 || !half_thick.is_finite() || half_thick <= 0.0 || color[3] == 0 {
+        return;
+    }
+    let step_px = (half_thick * 0.85).clamp(0.8, 2.0);
+    let steps = ((length / step_px).ceil() as usize).clamp(3, 18);
+    if shadow_alpha > 0 {
+        let shadow_col = [DAMAGE_SHADOW_RGB[0], DAMAGE_SHADOW_RGB[1], DAMAGE_SHADOW_RGB[2], shadow_alpha];
+        let sh_half = half_thick + 0.85;
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let px = ax + ux * (length * t);
+            let py = ay + uy * (length * t);
+            out.push(Rect::new(px - sh_half, py - sh_half, px + sh_half, py + sh_half, shadow_col));
+        }
+    }
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let px = ax + ux * (length * t);
+        let py = ay + uy * (length * t);
+        out.push(Rect::new(
+            px - half_thick,
+            py - half_thick,
+            px + half_thick,
+            py + half_thick,
+            color,
+        ));
+    }
+}
+
 /// Builds crisp diagonal reticle hitmarker rectangles around screen center
 /// (lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS; AI-assisted (Antigravity / Gemini 4 Neon);
 /// **UNVERIFIED** host stand-in presentation).
@@ -4147,7 +4341,35 @@ pub fn rects_hitmarker(width: u32, height: u32, state: &HitmarkerOverlayState) -
     out
 }
 
+/// Builds differentiated reticle hitmarker rectangles for an explicit [`HitmarkerKind`]
+/// (Wave 13 #3; AI-assisted (Antigravity / Gemini Helium); **UNVERIFIED** host stand-in presentation).
+///
+/// - `Normal`: white diagonal ticks (or elemental tint if provided).
+/// - `Crit`: wider vivid-red diagonal ticks (+ optional inner elemental tip accent).
+/// - `Shield`: electric cyan diagonal ticks with outward perpendicular chevron wings.
+/// - `Blocked`: metallic grey/steel angled deflect bars perpendicular to each diagonal (suppresses kill ticks).
+pub fn rects_hitmarker_with_kind(
+    width: u32,
+    height: u32,
+    state: &HitmarkerOverlayState,
+    kind: HitmarkerKind,
+) -> Vec<Rect> {
+    let mut out = Vec::new();
+    push_hitmarker_with_kind_into(&mut out, width, height, state, kind);
+    out
+}
+
 fn push_hitmarker_into(out: &mut Vec<Rect>, width: u32, height: u32, state: &HitmarkerOverlayState) {
+    push_hitmarker_with_kind_into(out, width, height, state, state.default_kind());
+}
+
+fn push_hitmarker_with_kind_into(
+    out: &mut Vec<Rect>,
+    width: u32,
+    height: u32,
+    state: &HitmarkerOverlayState,
+    kind: HitmarkerKind,
+) {
     if width == 0 || height == 0 || !state.alpha.is_finite() || state.alpha <= 0.0 {
         return;
     }
@@ -4173,82 +4395,230 @@ fn push_hitmarker_into(out: &mut Vec<Rect>, width: u32, height: u32, state: &Hit
         }
     });
 
-    let primary_rgb = if state.is_crit {
-        HITMARKER_CRIT_RGB
-    } else if let Some(elem) = elem_rgb {
-        elem
-    } else {
-        HITMARKER_NORMAL_RGB
-    };
-    let primary_col = [primary_rgb[0], primary_rgb[1], primary_rgb[2], alpha_u8];
     let shadow_alpha = scale_alpha(180, alpha_f);
-
-    let (inner_r, outer_r, half_thick) = if state.is_crit {
-        (8.5 * scale, 21.5 * scale, 1.5 * scale)
-    } else {
-        (6.5 * scale, 14.5 * scale, 1.05 * scale)
-    };
-
     let start_len = out.len();
-    out.reserve(if state.is_kill { 160 } else { 96 });
+    out.reserve(if state.is_kill { 192 } else { 144 });
     let dirs = [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)];
+    let inv_diag = std::f32::consts::FRAC_1_SQRT_2;
 
-    for (dx, dy) in dirs {
-        push_diagonal_tick(
-            out,
-            cx,
-            cy,
-            dx,
-            dy,
-            inner_r,
-            outer_r,
-            half_thick,
-            primary_col,
-            shadow_alpha,
-        );
-        // On elemental critical hits, keep primary ticks vivid red and accent the inner tip with the element tint.
-        if state.is_crit
-            && let Some(elem) = elem_rgb
-        {
-            let tip_col = [elem[0], elem[1], elem[2], alpha_u8];
-            push_diagonal_tick(
-                out,
-                cx,
-                cy,
-                dx,
-                dy,
-                inner_r,
-                inner_r + 3.5 * scale,
-                (half_thick * 0.85).max(0.8),
-                tip_col,
-                0,
-            );
+    match kind {
+        HitmarkerKind::Blocked => {
+            // Angled metallic deflect bars tangent to each quadrant around the reticle center.
+            let bar_r = 11.5 * scale;
+            let bar_half_len = 5.5 * scale;
+            let bar_half_thick = (1.35 * scale).max(0.95);
+            let bar_col = [
+                HITMARKER_BLOCKED_RGB[0],
+                HITMARKER_BLOCKED_RGB[1],
+                HITMARKER_BLOCKED_RGB[2],
+                alpha_u8,
+            ];
+            let edge_col = [
+                HITMARKER_BLOCKED_EDGE_RGB[0],
+                HITMARKER_BLOCKED_EDGE_RGB[1],
+                HITMARKER_BLOCKED_EDGE_RGB[2],
+                alpha_u8,
+            ];
+            for (dx, dy) in dirs {
+                let ux = dx * inv_diag;
+                let uy = dy * inv_diag;
+                // Perpendicular tangent vector.
+                let tx = -uy;
+                let ty = ux;
+                let mid_x = cx + ux * bar_r;
+                let mid_y = cy + uy * bar_r;
+                let ax = mid_x - tx * bar_half_len;
+                let ay = mid_y - ty * bar_half_len;
+                push_oriented_segment(
+                    out,
+                    ax,
+                    ay,
+                    tx,
+                    ty,
+                    bar_half_len * 2.0,
+                    bar_half_thick,
+                    bar_col,
+                    shadow_alpha,
+                );
+                let edge_r = bar_r + 1.8 * scale;
+                let ex = cx + ux * edge_r - tx * (bar_half_len * 0.72);
+                let ey = cy + uy * edge_r - ty * (bar_half_len * 0.72);
+                push_oriented_segment(
+                    out,
+                    ex,
+                    ey,
+                    tx,
+                    ty,
+                    bar_half_len * 1.44,
+                    (bar_half_thick * 0.65).max(0.75),
+                    edge_col,
+                    0,
+                );
+            }
         }
-        // Kill confirmation double-tick outer accent.
-        if state.is_kill {
-            let kill_rgb = if state.is_crit {
+        HitmarkerKind::Shield => {
+            let primary_col = [
+                HITMARKER_SHIELD_RGB[0],
+                HITMARKER_SHIELD_RGB[1],
+                HITMARKER_SHIELD_RGB[2],
+                alpha_u8,
+            ];
+            let chevron_col = [
+                HITMARKER_SHIELD_CHEVRON_RGB[0],
+                HITMARKER_SHIELD_CHEVRON_RGB[1],
+                HITMARKER_SHIELD_CHEVRON_RGB[2],
+                alpha_u8,
+            ];
+            let (inner_r, outer_r, half_thick) = (7.5 * scale, 17.5 * scale, 1.25 * scale);
+            let wing_len = 4.5 * scale;
+            for (dx, dy) in dirs {
+                push_diagonal_tick(
+                    out,
+                    cx,
+                    cy,
+                    dx,
+                    dy,
+                    inner_r,
+                    outer_r,
+                    half_thick,
+                    primary_col,
+                    shadow_alpha,
+                );
+                // Outward perpendicular chevron wings at the tip of each shield tick.
+                let ux = dx * inv_diag;
+                let uy = dy * inv_diag;
+                let tx = -uy;
+                let ty = ux;
+                let tip_x = cx + ux * outer_r;
+                let tip_y = cy + uy * outer_r;
+                let back_x = -ux * 0.55;
+                let back_y = -uy * 0.55;
+                let w1x = tx * 0.835 + back_x;
+                let w1y = ty * 0.835 + back_y;
+                let w2x = -tx * 0.835 + back_x;
+                let w2y = -ty * 0.835 + back_y;
+                push_oriented_segment(
+                    out,
+                    tip_x,
+                    tip_y,
+                    w1x,
+                    w1y,
+                    wing_len,
+                    (half_thick * 0.8).max(0.8),
+                    chevron_col,
+                    0,
+                );
+                push_oriented_segment(
+                    out,
+                    tip_x,
+                    tip_y,
+                    w2x,
+                    w2y,
+                    wing_len,
+                    (half_thick * 0.8).max(0.8),
+                    chevron_col,
+                    0,
+                );
+                if state.is_kill {
+                    let kill_col = [
+                        HITMARKER_KILL_ACCENT_RGB[0],
+                        HITMARKER_KILL_ACCENT_RGB[1],
+                        HITMARKER_KILL_ACCENT_RGB[2],
+                        alpha_u8,
+                    ];
+                    push_diagonal_tick(
+                        out,
+                        cx,
+                        cy,
+                        dx,
+                        dy,
+                        outer_r + 3.5 * scale,
+                        outer_r + 9.5 * scale,
+                        (half_thick * 0.95).max(0.9),
+                        kill_col,
+                        shadow_alpha,
+                    );
+                }
+            }
+        }
+        HitmarkerKind::Crit | HitmarkerKind::Normal => {
+            let is_crit = matches!(kind, HitmarkerKind::Crit);
+            let primary_rgb = if is_crit {
                 HITMARKER_CRIT_RGB
+            } else if let Some(elem) = elem_rgb {
+                elem
             } else {
-                HITMARKER_KILL_ACCENT_RGB
+                HITMARKER_NORMAL_RGB
             };
-            let kill_col = [kill_rgb[0], kill_rgb[1], kill_rgb[2], alpha_u8];
-            let k_inner = outer_r + 3.5 * scale;
-            let k_outer = outer_r + 9.5 * scale;
-            push_diagonal_tick(
-                out,
-                cx,
-                cy,
-                dx,
-                dy,
-                k_inner,
-                k_outer,
-                (half_thick * 0.95).max(0.9),
-                kill_col,
-                shadow_alpha,
-            );
+            let primary_col = [primary_rgb[0], primary_rgb[1], primary_rgb[2], alpha_u8];
+
+            let (inner_r, outer_r, half_thick) = if is_crit {
+                (8.5 * scale, 21.5 * scale, 1.5 * scale)
+            } else {
+                (6.5 * scale, 14.5 * scale, 1.05 * scale)
+            };
+
+            for (dx, dy) in dirs {
+                push_diagonal_tick(
+                    out,
+                    cx,
+                    cy,
+                    dx,
+                    dy,
+                    inner_r,
+                    outer_r,
+                    half_thick,
+                    primary_col,
+                    shadow_alpha,
+                );
+                // On elemental critical hits, keep primary ticks vivid red and accent the inner tip with the element tint.
+                if is_crit
+                    && let Some(elem) = elem_rgb
+                {
+                    let tip_col = [elem[0], elem[1], elem[2], alpha_u8];
+                    push_diagonal_tick(
+                        out,
+                        cx,
+                        cy,
+                        dx,
+                        dy,
+                        inner_r,
+                        inner_r + 3.5 * scale,
+                        (half_thick * 0.85).max(0.8),
+                        tip_col,
+                        0,
+                    );
+                }
+                // Kill confirmation double-tick outer accent.
+                if state.is_kill {
+                    let kill_rgb = if is_crit {
+                        HITMARKER_CRIT_RGB
+                    } else {
+                        HITMARKER_KILL_ACCENT_RGB
+                    };
+                    let kill_col = [kill_rgb[0], kill_rgb[1], kill_rgb[2], alpha_u8];
+                    let k_inner = outer_r + 3.5 * scale;
+                    let k_outer = outer_r + 9.5 * scale;
+                    push_diagonal_tick(
+                        out,
+                        cx,
+                        cy,
+                        dx,
+                        dy,
+                        k_inner,
+                        k_outer,
+                        (half_thick * 0.95).max(0.9),
+                        kill_col,
+                        shadow_alpha,
+                    );
+                }
+            }
         }
     }
 
+    if out.len().saturating_sub(start_len) > MAX_HITMARKER_RECTS {
+        out.truncate(start_len + MAX_HITMARKER_RECTS);
+    }
     clamp_rects_from(out, start_len, w, h);
 }
 
