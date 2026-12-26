@@ -1607,15 +1607,16 @@ fn generate_adapter_vs_wgsl_with_extras_and_zones(
                     );
                 }
             }
-            let floor_s = ow_core::fmt::fmt_f(f64::from(INDOOR_ENCLOSED_SKYLIGHT_FLOOR), 3);
+            let floor_zenith_s = ow_core::fmt::fmt_f(f64::from(INDOOR_ENCLOSED_SKYLIGHT_FLOOR), 3);
+            let floor_wall_s = ow_core::fmt::fmt_f(f64::from(INDOOR_ENCLOSED_WALL_SKYLIGHT_FLOOR), 3);
             let _ = writeln!(
                 out,
-                "    let lm_sky_factor = mix({floor_s}, 1.0, lm_sky_vis);\n    out.o_occ_vis = select(lm_sky_factor, 0.0, inst_sun_occluded);"
+                "    let lm_zenith = clamp(wn.z, 0.0, 1.0);\n    let lm_local_floor = mix({floor_wall_s}, {floor_zenith_s}, lm_zenith);\n    let lm_sky_factor = mix(lm_local_floor, 1.0, lm_sky_vis);\n    out.o_occ_vis = select(lm_sky_factor, 0.0, inst_sun_occluded);"
             );
         } else {
             out.push_str(
                 "    var inst_indoor_occ = inst_sun_occluded;\n\
-                 \x20   let inst_world_pos = v.m3.xyz;\n",
+                 \x20   let inst_world_pos = select(v.m3.xyz, world.xyz, length(v.m3.xyz) < 1e-3);\n",
             );
             for z in indoor_zones {
                 if z.iter().all(|v| v.is_finite()) && z[3] > 0.0 {
@@ -1765,11 +1766,82 @@ pub fn resolve_distance_field_parameters(
     [p_x, p_y, p_z, 0.0]
 }
 
-/// Conservative minimum residual `SkyLight` factor preserved on roof-covered / indoor-enclosed
-/// lightmapped surfaces (`LightMode::Texture` / `LightMode::Vertex` and terrain floors) so
-/// open-doorway sky bounce and baked lightmaps are never crushed while attenuating excessive
-/// outdoor cobalt `SkyLight` bleed (`UNVERIFIED` against live `Borderlands2.exe`).
-pub const INDOOR_ENCLOSED_SKYLIGHT_FLOOR: f32 = 0.35;
+/// Minimum residual zenith `SkyLight` factor preserved on roof-covered / indoor-enclosed
+/// upward-facing lightmapped static meshes (`LightMode::Texture` / `LightMode::Vertex` not
+/// tagged `ShadowMode::Occluded`) and explicit indoor-zone terrain adapters so raw outdoor
+/// cobalt zenith `SkyLight` is strongly suppressed under enclosed ceilings while open-doorway
+/// sky bounce and `100%` of baked `LightMapTexture2D` irradiance stay intact (`UNVERIFIED`
+/// against live `Borderlands2.exe`).
+pub const INDOOR_ENCLOSED_SKYLIGHT_FLOOR: f32 = 0.15;
+
+/// Residual `SkyLight` floor for vertical walls and downward-facing soffits (`wn.z <= 0.0`)
+/// inside roof-covered indoor zones, preserving indirect doorway/ground-bounce illumination
+/// while upward-facing roof-occluded surfaces (`wn.z -> 1.0`) attenuate down to
+/// [`INDOOR_ENCLOSED_SKYLIGHT_FLOOR`] (`UNVERIFIED` against live `Borderlands2.exe`).
+pub const INDOOR_ENCLOSED_WALL_SKYLIGHT_FLOOR: f32 = 0.30;
+
+/// Calibrated indoor `SkyLight` floor for [`Sm3TerrainRuntime::build`] on roof-covered terrain
+/// floors (`UNVERIFIED` against live `Borderlands2.exe`). Real UE3 `TerrainComponent` has no
+/// `DynamicLightEnvironmentComponent` and keeps baked `LightMap2D` + `SkyLight`; `ORACLE-LIVE-3`
+/// `Glacial_P` `ref_02` empirical checks show `0.35` starves indoor snow floors in G/B while
+/// `0.55` improves `LumaMAE`, `RgbMAE`, `BlkCorr`, and `ShdRat` without regressing outdoor shots.
+pub const INDOOR_ENCLOSED_TERRAIN_SKYLIGHT_FLOOR: f32 = 0.55;
+
+/// Computes the physically motivated hemisphere/roof-occlusion `SkyLight` floor in
+/// `[INDOOR_ENCLOSED_SKYLIGHT_FLOOR, INDOOR_ENCLOSED_WALL_SKYLIGHT_FLOOR]` from world surface
+/// normal Z (`world_normal_z`; `UNVERIFIED` against live `Borderlands2.exe`).
+///
+/// - Upward-facing surfaces (`world_normal_z >= 1.0`) directly facing an enclosed roof/ceiling
+///   strongly suppress outdoor zenith cobalt `SkyLight` down to [`INDOOR_ENCLOSED_SKYLIGHT_FLOOR`].
+/// - Vertical walls and downward-facing soffits (`world_normal_z <= 0.0`) preserve subtle
+///   indirect doorway/lower-hemisphere bounce at [`INDOOR_ENCLOSED_WALL_SKYLIGHT_FLOOR`].
+/// - Non-finite (`NaN`/`Inf`) inputs sanitize conservatively to `1.0` (zenith floor).
+pub fn compute_indoor_hemisphere_skylight_floor(world_normal_z: f32) -> f32 {
+    let zenith = if world_normal_z.is_finite() {
+        world_normal_z.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    INDOOR_ENCLOSED_WALL_SKYLIGHT_FLOOR
+        + zenith * (INDOOR_ENCLOSED_SKYLIGHT_FLOOR - INDOOR_ENCLOSED_WALL_SKYLIGHT_FLOOR)
+}
+
+/// Like [`compute_indoor_skylight_factor`], additionally weighting enclosed roof attenuation by
+/// surface hemisphere orientation (`world_normal_z`) so upward-facing surfaces directly under an
+/// enclosed ceiling suppress zenith cobalt `SkyLight` to [`INDOOR_ENCLOSED_SKYLIGHT_FLOOR`] while
+/// vertical walls/soffits preserve indirect bounce at [`INDOOR_ENCLOSED_WALL_SKYLIGHT_FLOOR`] and
+/// outdoor surfaces (`enclosure == 0.0`) remain strictly `1.0` (`UNVERIFIED` against live
+/// `Borderlands2.exe`).
+pub fn compute_indoor_skylight_factor_hemisphere(
+    enclosure: f32,
+    sun_shadow_occlusion: f32,
+    world_normal_z: f32,
+    fully_occluded: bool,
+) -> f32 {
+    if fully_occluded {
+        return 0.0;
+    }
+    let enc = if enclosure.is_finite() {
+        enclosure.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let occ = if sun_shadow_occlusion.is_finite() {
+        sun_shadow_occlusion.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let atten = (enc * occ).clamp(0.0, 1.0);
+    if atten <= 0.0 {
+        return 1.0;
+    }
+    let local_floor = compute_indoor_hemisphere_skylight_floor(world_normal_z);
+    if atten >= 1.0 {
+        local_floor
+    } else {
+        local_floor + (1.0 - atten) * (1.0 - local_floor)
+    }
+}
 
 /// Width (uu) of the smooth falloff band inside each cooked indoor occlusion sphere boundary
 /// (`r_inner = max(r_outer - INDOOR_ENCLOSURE_FALLOFF_BAND_UU, 0.0)`; `UNVERIFIED`).
@@ -1825,7 +1897,7 @@ pub fn compute_indoor_enclosure_factor(world_pos: [f32; 3], indoor_zones: &[[f32
 /// - Outdoor surfaces (`enclosure == 0.0`, even when in outdoor shadow): returns `1.0` so
 ///   outdoor meshes and terrain keep `100%` `SkyLight`.
 /// - Roof-enclosed indoor surfaces (`enclosure > 0.0`): smoothly attenuates ONLY excessive
-///   outdoor `SkyLight` down to [`INDOOR_ENCLOSED_SKYLIGHT_FLOOR`] (`0.35`) proportional to
+///   outdoor `SkyLight` down to [`INDOOR_ENCLOSED_SKYLIGHT_FLOOR`] proportional to
 ///   `enclosure * sun_shadow_occlusion`, keeping open-doorway sky bounce and `100%` of baked
 ///   `LightMapTexture2D` irradiance intact.
 /// - Non-finite (`NaN`/`Inf`) inputs are sanitized conservatively to `0.0` enclosure/occlusion.
@@ -3686,8 +3758,9 @@ impl Sm3RuntimeScene {
             let mover_zones: &[[f32; 4]] = if !input.is_decal
                 && input.light_mode == LightMode::None
                 && input.shadow_mode == ShadowMode::None
-                && is_zero_origin_dynamic
                 && !indoor_zones.is_empty()
+                && (is_zero_origin_dynamic
+                    || sphere_overlaps_any_indoor_zone(input.object_center_radius, &indoor_zones))
             {
                 &indoor_zones
             } else {
@@ -4876,6 +4949,26 @@ fn generate_terrain_adapter_vs_wgsl_with_zones(
     semantics: Sm3AdapterSemantics,
     indoor_zones: &[[f32; 4]],
 ) -> String {
+    generate_terrain_adapter_vs_wgsl_with_zones_and_floor(
+        compiled_ps,
+        mode,
+        weight_location,
+        sky_vis_location,
+        semantics,
+        indoor_zones,
+        INDOOR_ENCLOSED_SKYLIGHT_FLOOR,
+    )
+}
+
+fn generate_terrain_adapter_vs_wgsl_with_zones_and_floor(
+    compiled_ps: &CompiledSm3Shader,
+    mode: Sm3AdapterMode,
+    weight_location: Option<u32>,
+    sky_vis_location: Option<u32>,
+    semantics: Sm3AdapterSemantics,
+    indoor_zones: &[[f32; 4]],
+    skylight_floor: f32,
+) -> String {
     let bp_tc4_translated_world = ps_uses_camera_world_pos(compiled_ps);
     let mut loc_semantics: BTreeMap<u32, (Sm3Semantic, u8)> = BTreeMap::new();
     for inp in &compiled_ps.inputs {
@@ -5028,7 +5121,12 @@ fn generate_terrain_adapter_vs_wgsl_with_zones(
                 );
             }
         }
-        let floor_s = ow_core::fmt::fmt_f(f64::from(INDOOR_ENCLOSED_SKYLIGHT_FLOOR), 3);
+        let floor_clamped = if skylight_floor.is_finite() {
+            skylight_floor.clamp(0.0, 1.0)
+        } else {
+            INDOOR_ENCLOSED_SKYLIGHT_FLOOR
+        };
+        let floor_s = ow_core::fmt::fmt_f(f64::from(floor_clamped), 3);
         let _ = writeln!(out, "    out.o_sky_vis = mix({floor_s}, 1.0, t_sky_vis);");
     }
     out.push_str("    return out;\n}\n");
@@ -5158,17 +5256,19 @@ fn build_terrain_sm3_pipeline_safe(
     depth_format: wgpu::TextureFormat,
     front_face: wgpu::FrontFace,
     indoor_zones: &[[f32; 4]],
+    skylight_floor: f32,
 ) -> Option<CompiledSm3Pipeline> {
     let (_, _, _, uniform_bytes) = sm3_constants_layout(compiled_ps)?;
     let (wrapped_ps_wgsl, weight_loc, sky_vis_loc) =
         wrap_terrain_layer_ps_wgsl_with_sky_vis(compiled_ps, key.mode, !indoor_zones.is_empty())?;
-    let vs_wgsl = generate_terrain_adapter_vs_wgsl_with_zones(
+    let vs_wgsl = generate_terrain_adapter_vs_wgsl_with_zones_and_floor(
         compiled_ps,
         key.mode,
         Some(weight_loc),
         sky_vis_loc,
         key.semantics,
         indoor_zones,
+        skylight_floor,
     );
 
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -5339,7 +5439,7 @@ impl Sm3TerrainRuntime {
         F: FnMut(&str, bool) -> Option<wgpu::TextureView>,
     {
         let indoor_zones = current_scene_indoor_occlusion_zones();
-        Self::build_with_indoor_zones(
+        Self::build_with_indoor_zones_and_floor(
             device,
             queue,
             library,
@@ -5350,6 +5450,7 @@ impl Sm3TerrainRuntime {
             mesh_layers,
             fallbacks,
             &indoor_zones,
+            INDOOR_ENCLOSED_TERRAIN_SKYLIGHT_FLOOR,
             resolve_tex_view,
         )
     }
@@ -5370,6 +5471,40 @@ impl Sm3TerrainRuntime {
         mesh_layers: &[Vec<Sm3TerrainLayerInput<'a>>],
         fallbacks: &Sm3FallbackViews<'a>,
         terrain_indoor_zones: &[[f32; 4]],
+        resolve_tex_view: F,
+    ) -> Self
+    where
+        F: FnMut(&str, bool) -> Option<wgpu::TextureView>,
+    {
+        Self::build_with_indoor_zones_and_floor(
+            device,
+            queue,
+            library,
+            target_format,
+            depth_format,
+            front_face,
+            terrain_vertex_bytes,
+            mesh_layers,
+            fallbacks,
+            terrain_indoor_zones,
+            INDOOR_ENCLOSED_SKYLIGHT_FLOOR,
+            resolve_tex_view,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_with_indoor_zones_and_floor<'a, F>(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        library: &Sm3ShaderLibrary,
+        target_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+        front_face: wgpu::FrontFace,
+        terrain_vertex_bytes: u64,
+        mesh_layers: &[Vec<Sm3TerrainLayerInput<'a>>],
+        fallbacks: &Sm3FallbackViews<'a>,
+        terrain_indoor_zones: &[[f32; 4]],
+        skylight_floor: f32,
         mut resolve_tex_view: F,
     ) -> Self
     where
@@ -5598,6 +5733,7 @@ impl Sm3TerrainRuntime {
                         depth_format,
                         front_face,
                         terrain_indoor_zones,
+                        skylight_floor,
                     )
                     .map(Arc::new);
                     if built.is_some() {
@@ -5729,6 +5865,7 @@ impl Sm3TerrainRuntime {
                             depth_format,
                             front_face,
                             &[],
+                            skylight_floor,
                         )
                         .map(Arc::new);
                         if built.is_some() {
@@ -6665,6 +6802,7 @@ impl Sm3SkinnedRuntime {
         }
 
         let mut pending: Vec<PendingSkinSection> = Vec::with_capacity(sections.len());
+        let indoor_zones = current_scene_indoor_occlusion_zones();
 
         for input in sections {
             let Some(sm3_data) = input.sm3_data else {
@@ -6785,8 +6923,24 @@ impl Sm3SkinnedRuntime {
             ) else {
                 continue;
             };
+            let is_zero_origin = input.object_center_radius[0].abs() < 1e-3
+                && input.object_center_radius[1].abs() < 1e-3
+                && input.object_center_radius[2].abs() < 1e-3;
+            let skinned_enclosure = if !input.unlit && !is_zero_origin && !indoor_zones.is_empty() {
+                compute_indoor_enclosure_factor(
+                    [
+                        input.object_center_radius[0],
+                        input.object_center_radius[1],
+                        input.object_center_radius[2],
+                    ],
+                    &indoor_zones,
+                )
+            } else {
+                0.0
+            };
             let batch_uniforms = Sm3BatchUniforms {
                 object_center_radius: input.object_center_radius,
+                indoor_sky_enclosure: skinned_enclosure,
                 ..Default::default()
             };
             let base_draw = PendingSkinDraw {
@@ -8055,6 +8209,7 @@ mod tests {
                     wgpu::TextureFormat::Depth32Float,
                     wgpu::FrontFace::Ccw,
                     &[],
+                    INDOOR_ENCLOSED_SKYLIGHT_FLOOR,
                 )
                 .is_some(),
                 "terrain SM3 pipeline ({mode:?}, additive={additive}) must pass Naga/wgpu validation"
@@ -8081,6 +8236,7 @@ mod tests {
                 wgpu::TextureFormat::Depth32Float,
                 wgpu::FrontFace::Ccw,
                 &[],
+                INDOOR_ENCLOSED_SKYLIGHT_FLOOR,
             )
             .is_none()
         );
