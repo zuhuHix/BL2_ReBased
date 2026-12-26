@@ -133,6 +133,10 @@ const MAP_TOOLTIP_LEADING: i32 = -2;
 /// safety bound preventing `f32`/`f64` overflow when sanitizing runtime positions).
 pub const MAX_MAP_WORLD_COORD: f64 = 1.0e7;
 
+/// Maximum number of typed POI markers accepted by a single ECHO Map view or projection pass
+/// (`UNVERIFIED` host memory/render bound).
+pub const MAX_MAP_POIS: usize = 512;
+
 /// Default world-space edge length of one fog-of-war exploration cell in Unreal units (`UNVERIFIED`
 /// host grid granularity).
 pub const DEFAULT_FOG_CELL_WORLD_SIZE: f64 = 512.0;
@@ -219,6 +223,18 @@ pub fn sanitize_world_xy(x: f64, y: f64) -> [f64; 2] {
     [clamp_one(x), clamp_one(y)]
 }
 
+/// Sanitizes world XYZ `f32` coordinates by mapping non-finite values to `0.0` and clamping finite
+/// coordinates to `[-MAX_MAP_WORLD_COORD, MAX_MAP_WORLD_COORD]` (`UNVERIFIED` host guard).
+pub fn sanitize_world_xyz(pos: [f32; 3]) -> [f32; 3] {
+    let [sx, sy] = sanitize_world_xy(f64::from(pos[0]), f64::from(pos[1]));
+    let sz = if pos[2].is_finite() {
+        f64::from(pos[2]).clamp(-MAX_MAP_WORLD_COORD, MAX_MAP_WORLD_COORD) as f32
+    } else {
+        0.0
+    };
+    [sx as f32, sy as f32, sz]
+}
+
 /// Normalizes a raw map package or zone label into clean Title Case for `map.header.mapName`
 /// (`"Sanctuary"` confirmed in `tabs_live.json` & `07_real_status_map.png`, 2026-12-12):
 /// strips a trailing `_P`/`_p` persistent-map suffix, turns underscores and interior CamelCase
@@ -235,13 +251,11 @@ pub fn normalize_zone_title(raw: &str) -> String {
         "sanctuary_p" | "sanctuary" => return "Sanctuary".to_string(),
         _ => {}
     }
-    let stripped = if trimmed.len() > 2
-        && (trimmed.ends_with("_P") || trimmed.ends_with("_p"))
-    {
-        &trimmed[..trimmed.len() - 2]
-    } else {
-        trimmed
-    };
+    let stripped = trimmed
+        .strip_suffix("_P")
+        .or_else(|| trimmed.strip_suffix("_p"))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed);
     let mut spaced = String::with_capacity(stripped.len() + 4);
     let mut prev: Option<char> = None;
     for ch in stripped.chars() {
@@ -329,6 +343,23 @@ pub struct PlayerFacingCone {
     pub arc_points: [[f64; 2]; 5],
 }
 
+impl PlayerFacingCone {
+    /// True when every coordinate and angular parameter of this cone is finite.
+    pub fn is_finite(&self) -> bool {
+        self.origin.iter().all(|v| v.is_finite())
+            && self.heading_deg.is_finite()
+            && self.fov_deg.is_finite()
+            && self.radius_px.is_finite()
+            && self.left_tip.iter().all(|v| v.is_finite())
+            && self.center_tip.iter().all(|v| v.is_finite())
+            && self.right_tip.iter().all(|v| v.is_finite())
+            && self
+                .arc_points
+                .iter()
+                .all(|p| p[0].is_finite() && p[1].is_finite())
+    }
+}
+
 /// Computes a deterministic 5-point circular sector wedge for the directional facing cone behind
 /// the player arrow (`0 deg` = north / `-Y`, `90 deg` = east / `+X` matching Flash `_rotation`
 /// and [`movie_point`]), routing trigonometry through `ow_core::num::{sin_f64, cos_f64}` (N3 clean;
@@ -384,6 +415,54 @@ pub struct CustomWaypointPin {
     pub clip_pos: [f64; 2],
     pub clamped_to_bounds: bool,
     pub label: String,
+}
+
+impl CustomWaypointPin {
+    /// Constructs a sanitized, bounds-clamped custom waypoint pin from world coordinates
+    /// (`UNVERIFIED` host constructor).
+    pub fn from_world_clamped(
+        world_position: [f32; 3],
+        centre: [f64; 2],
+        bounds: Option<ClipBounds>,
+        label: impl Into<String>,
+    ) -> Self {
+        let sanitized = sanitize_world_xyz(world_position);
+        let raw_mv = movie_point(f64::from(sanitized[0]), f64::from(sanitized[1]), centre);
+        let (movie_pos, clamped_to_bounds) = clamp_movie_point_to_bounds(raw_mv, bounds);
+        let raw_label = label.into();
+        let trimmed = raw_label.trim();
+        Self {
+            world_position: sanitized,
+            movie_pos,
+            clip_pos: [0.0, 0.0],
+            clamped_to_bounds,
+            label: if trimmed.is_empty() {
+                MapPoiKind::CustomWaypoint.fallback_label().to_string()
+            } else {
+                trimmed.to_string()
+            },
+        }
+    }
+
+    /// True when `world_position` lies within `clear_radius_uu` of this pin (N3-clean squared
+    /// distance; non-finite inputs fall back safely without panicking; `UNVERIFIED`).
+    pub fn is_within_clear_radius(&self, world_position: [f32; 3], clear_radius_uu: f64) -> bool {
+        let [wx, wy] = sanitize_world_xy(f64::from(world_position[0]), f64::from(world_position[1]));
+        let [px, py] = sanitize_world_xy(
+            f64::from(self.world_position[0]),
+            f64::from(self.world_position[1]),
+        );
+        let radius = if clear_radius_uu.is_finite() && clear_radius_uu > 0.0 {
+            clear_radius_uu
+        } else {
+            DEFAULT_WAYPOINT_CLEAR_RADIUS_UU
+        };
+        let dx = px - wx;
+        let dy = py - wy;
+        let d2 = dx * dx + dy * dy;
+        let r2 = radius * radius;
+        d2.is_finite() && r2.is_finite() && d2 <= r2
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ Wave 22B ECHO Map viewport, custom waypoint & First-Hour portals (UNVERIFIED)
@@ -1320,19 +1399,52 @@ impl MapPoiMarker {
         label: impl Into<String>,
         world_position: [f32; 3],
     ) -> Self {
-        let [sx, sy] = sanitize_world_xy(f64::from(world_position[0]), f64::from(world_position[1]));
-        let sz = if world_position[2].is_finite() {
-            f64::from(world_position[2]).clamp(-MAX_MAP_WORLD_COORD, MAX_MAP_WORLD_COORD) as f32
-        } else {
-            0.0
-        };
         Self {
             id: id.into(),
             kind,
             label: label.into(),
             subtitle: String::new(),
-            world_position: [sx as f32, sy as f32, sz],
+            world_position: sanitize_world_xyz(world_position),
             yaw_deg: 0.0,
+        }
+    }
+
+    /// Projects this POI marker into unscaled map-movie space and `landmarkContainer` clip space
+    /// without touching Ruffle (`UNVERIFIED` pure-CPU projection).
+    pub fn project(
+        &self,
+        centre: [f64; 2],
+        bounds: Option<ClipBounds>,
+        scale_percent: f64,
+        map_origin_clip: [f64; 2],
+    ) -> ProjectedPoiMarker {
+        let [wx, wy] = self.sanitized_world_xy();
+        let raw_mv = movie_point(wx, wy, centre);
+        let (movie_pos, clamped_to_bounds) = clamp_movie_point_to_bounds(raw_mv, bounds);
+        let scale_factor = clamp_map_scale(scale_percent) / 100.0;
+        let ox = if map_origin_clip[0].is_finite() {
+            map_origin_clip[0]
+        } else {
+            0.0
+        };
+        let oy = if map_origin_clip[1].is_finite() {
+            map_origin_clip[1]
+        } else {
+            0.0
+        };
+        let clip_x = ox + movie_pos[0] * scale_factor;
+        let clip_y = oy + movie_pos[1] * scale_factor;
+        ProjectedPoiMarker {
+            id: self.id.clone(),
+            kind: self.kind,
+            label: self.effective_label().to_string(),
+            subtitle: self.subtitle.clone(),
+            movie_pos,
+            clip_pos: [
+                if clip_x.is_finite() { clip_x } else { 0.0 },
+                if clip_y.is_finite() { clip_y } else { 0.0 },
+            ],
+            clamped_to_bounds,
         }
     }
 
@@ -1575,6 +1687,173 @@ impl ProjectedPoiMarker {
     }
 }
 
+/// Projects up to [`MAX_MAP_POIS`] typed POI markers into map-movie and `landmarkContainer` clip
+/// space with full NaN/Inf guards (`UNVERIFIED` pure-CPU batch projection).
+pub fn project_pois_for_map(
+    pois: &[MapPoiMarker],
+    centre: [f64; 2],
+    bounds: Option<ClipBounds>,
+    scale_percent: f64,
+    map_origin_clip: [f64; 2],
+) -> Vec<ProjectedPoiMarker> {
+    pois.iter()
+        .take(MAX_MAP_POIS)
+        .map(|poi| poi.project(centre, bounds, scale_percent, map_origin_clip))
+        .collect()
+}
+
+/// Inputs for one live ECHO Map exploration frame pushed from `play/ui_layer.rs` (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy)]
+pub struct LiveExplorationFrameInput<'a> {
+    pub map_id: &'a str,
+    pub map_centre: [f64; 2],
+    pub map_bounds: Option<ClipBounds>,
+    pub player_world_pos: [f32; 3],
+    pub player_heading_deg: f64,
+    pub scale_percent: f64,
+    pub pan_clip: [f64; 2],
+    pub fog_reveal_radius_cells: i32,
+    pub facing_cone_fov_deg: f64,
+    pub facing_cone_radius_px: f64,
+    pub pois: &'a [MapPoiMarker],
+    pub toggle_waypoint_at_world: Option<[f32; 3]>,
+    pub clear_waypoint: bool,
+}
+
+/// Snapshot returned by [`sync_live_exploration_frame`] containing updated player facing cone,
+/// fog-of-war reveal stats, custom waypoint state, bounded projected POIs, and First-Hour mission
+/// summary (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveExplorationFrameState {
+    pub map_id: String,
+    pub header_title: String,
+    pub map_changed: bool,
+    pub newly_revealed_cells: usize,
+    pub revealed_cell_count: usize,
+    pub explored_fraction: f64,
+    pub facing_cone: PlayerFacingCone,
+    pub custom_waypoint: Option<CustomWaypointPin>,
+    pub waypoint_changed: bool,
+    pub projected_pois: Vec<ProjectedPoiMarker>,
+    pub pois_truncated: bool,
+    pub mission_summary: FirstHourMapMissionSummary,
+    pub clamped_pan_clip: [f64; 2],
+}
+
+/// Single-call pure-CPU ECHO Map exploration update ready for `play/ui_layer.rs`: resets fog and
+/// waypoint state on map change, reveals bounded fog-of-war cells around the player, computes the
+/// directional [`PlayerFacingCone`], toggles/clears the [`CustomWaypointPin`], clamps pan, and
+/// projects up to [`MAX_MAP_POIS`] typed POI markers (`UNVERIFIED`).
+pub fn sync_live_exploration_frame(
+    fog_grid: &mut FogOfWarGrid,
+    custom_waypoint: &mut Option<CustomWaypointPin>,
+    input: &LiveExplorationFrameInput<'_>,
+) -> LiveExplorationFrameState {
+    let trimmed_id = input.map_id.trim();
+    let header_title = normalize_zone_title(trimmed_id);
+    let map_changed = !trimmed_id.is_empty() && fog_grid.reset_for_map(trimmed_id);
+
+    let mut waypoint_changed = false;
+    if map_changed && custom_waypoint.take().is_some() {
+        waypoint_changed = true;
+    }
+
+    let bounds = input
+        .map_bounds
+        .filter(|r| is_valid_clip_bounds(*r))
+        .or_else(|| first_hour_map_bounds(trimmed_id));
+    let centre = sanitize_world_xy(input.map_centre[0], input.map_centre[1]);
+    let player_xyz = sanitize_world_xyz(input.player_world_pos);
+    let player_mv = movie_point(f64::from(player_xyz[0]), f64::from(player_xyz[1]), centre);
+    let scale = clamp_map_scale(input.scale_percent);
+    let scale_factor = scale / 100.0;
+    let clamped_pan_clip = clamp_pan_bounded(input.pan_clip, player_mv, bounds, scale);
+    let map_origin_clip = [
+        -player_mv[0] * scale_factor + clamped_pan_clip[0],
+        -player_mv[1] * scale_factor + clamped_pan_clip[1],
+    ];
+
+    let newly_revealed_cells = if input.player_world_pos[0].is_finite()
+        && input.player_world_pos[1].is_finite()
+    {
+        fog_grid.reveal_at_world(
+            f64::from(player_xyz[0]),
+            f64::from(player_xyz[1]),
+            input.fog_reveal_radius_cells,
+        )
+    } else {
+        0
+    };
+
+    if input.clear_waypoint && custom_waypoint.take().is_some() {
+        waypoint_changed = true;
+    } else if let Some(wp_world) = input.toggle_waypoint_at_world {
+        let clears_existing = custom_waypoint
+            .as_ref()
+            .is_some_and(|existing| {
+                existing.is_within_clear_radius(wp_world, DEFAULT_WAYPOINT_CLEAR_RADIUS_UU)
+            });
+        if clears_existing {
+            *custom_waypoint = None;
+            waypoint_changed = true;
+        } else {
+            let mut pin = CustomWaypointPin::from_world_clamped(
+                wp_world,
+                centre,
+                bounds,
+                MapPoiKind::CustomWaypoint.fallback_label(),
+            );
+            pin.clip_pos = [
+                map_origin_clip[0] + pin.movie_pos[0] * scale_factor,
+                map_origin_clip[1] + pin.movie_pos[1] * scale_factor,
+            ];
+            *custom_waypoint = Some(pin);
+            waypoint_changed = true;
+        }
+    } else if let Some(existing) = custom_waypoint.as_mut() {
+        let raw_mv = movie_point(
+            f64::from(existing.world_position[0]),
+            f64::from(existing.world_position[1]),
+            centre,
+        );
+        let (movie_pos, clamped) = clamp_movie_point_to_bounds(raw_mv, bounds);
+        existing.movie_pos = movie_pos;
+        existing.clamped_to_bounds = clamped;
+        existing.clip_pos = [
+            map_origin_clip[0] + movie_pos[0] * scale_factor,
+            map_origin_clip[1] + movie_pos[1] * scale_factor,
+        ];
+    }
+
+    let pois_truncated = input.pois.len() > MAX_MAP_POIS;
+    let bounded_pois = &input.pois[..input.pois.len().min(MAX_MAP_POIS)];
+    let projected_pois =
+        project_pois_for_map(bounded_pois, centre, bounds, scale, map_origin_clip);
+    let mission_summary = summarize_map_mission_markers(trimmed_id, bounded_pois);
+    let facing_cone = compute_player_facing_cone(
+        clamped_pan_clip,
+        input.player_heading_deg,
+        input.facing_cone_fov_deg,
+        input.facing_cone_radius_px,
+    );
+
+    LiveExplorationFrameState {
+        map_id: trimmed_id.to_string(),
+        header_title,
+        map_changed,
+        newly_revealed_cells,
+        revealed_cell_count: fog_grid.revealed_cell_count(),
+        explored_fraction: fog_grid.explored_fraction(),
+        facing_cone,
+        custom_waypoint: custom_waypoint.clone(),
+        waypoint_changed,
+        projected_pois,
+        pois_truncated,
+        mission_summary,
+        clamped_pan_clip,
+    }
+}
+
 /// Finds the nearest projected POI within `pick_radius` (in `landmarkContainer` pixel coordinates)
 /// of `cursor_clip` without using `sqrt` (`crate_edges_test.py` N3 clean; `UNVERIFIED`).
 pub fn find_nearest_poi_within<'a>(
@@ -1636,7 +1915,7 @@ impl FogOfWarGrid {
     /// back to [`DEFAULT_FOG_CELL_WORLD_SIZE`] when `cell_size` is non-finite or `<= 0.0`).
     pub fn new(map_id: impl Into<String>, cell_size: f64) -> Self {
         let size = if cell_size.is_finite() && cell_size >= 1.0 {
-            cell_size
+            cell_size.min(MAX_MAP_WORLD_COORD)
         } else {
             DEFAULT_FOG_CELL_WORLD_SIZE
         };
@@ -1913,7 +2192,7 @@ fn hash_extra_landmarks(view: &MapTabView) -> u64 {
         mix(&mut h, lm.kind.as_bytes());
         mix(&mut h, &[0xff]);
         for c in lm.position {
-            let q = if c.is_finite() { (c * 10.0).round() as i64 } else { 0 };
+            let q = quantize_tenths(c);
             mix(&mut h, &q.to_le_bytes());
         }
     }
@@ -2093,9 +2372,12 @@ impl Bl2MapDriver {
         self.hovered_nav_tab
     }
 
-    /// Replaces the runtime-supplied typed POI markers displayed on this map (`UNVERIFIED`).
-    /// Returns `true` if the POI list changed.
-    pub fn set_typed_pois(&mut self, pois: Vec<MapPoiMarker>) -> bool {
+    /// Replaces the runtime-supplied typed POI markers displayed on this map (capped at
+    /// [`MAX_MAP_POIS`]; `UNVERIFIED`). Returns `true` if the POI list changed.
+    pub fn set_typed_pois(&mut self, mut pois: Vec<MapPoiMarker>) -> bool {
+        if pois.len() > MAX_MAP_POIS {
+            pois.truncate(MAX_MAP_POIS);
+        }
         if self.typed_pois == pois {
             return false;
         }
@@ -2447,13 +2729,7 @@ impl Bl2MapDriver {
     /// Places or moves the user Custom Waypoint pin at `world_position`, returning `true` only
     /// when the quantized coordinate changed (zero idle churn; `UNVERIFIED`).
     pub fn set_custom_waypoint(&mut self, world_position: [f32; 3]) -> bool {
-        let [wx, wy] = sanitize_world_xy(f64::from(world_position[0]), f64::from(world_position[1]));
-        let wz = if world_position[2].is_finite() {
-            f64::from(world_position[2]).clamp(-MAX_MAP_WORLD_COORD, MAX_MAP_WORLD_COORD) as f32
-        } else {
-            0.0
-        };
-        let sanitized = [wx as f32, wy as f32, wz];
+        let sanitized = sanitize_world_xyz(world_position);
         let next_q = (quantize_tenths(sanitized[0]), quantize_tenths(sanitized[1]));
         if let Some(existing) = &self.custom_waypoint
             && (
@@ -2464,15 +2740,12 @@ impl Bl2MapDriver {
             return false;
         }
         let centre = [f64::from(self.meta.centre[0]), f64::from(self.meta.centre[1])];
-        let raw_mv = movie_point(wx, wy, centre);
-        let (mv, clamped_to_bounds) = clamp_movie_point_to_bounds(raw_mv, self.map_rect);
-        self.custom_waypoint = Some(CustomWaypointPin {
-            world_position: sanitized,
-            movie_pos: mv,
-            clip_pos: [0.0, 0.0],
-            clamped_to_bounds,
-            label: MapPoiKind::CustomWaypoint.fallback_label().to_string(),
-        });
+        self.custom_waypoint = Some(CustomWaypointPin::from_world_clamped(
+            sanitized,
+            centre,
+            self.map_rect,
+            MapPoiKind::CustomWaypoint.fallback_label(),
+        ));
         self.settle_frames_remaining = self.settle_frames_remaining.max(2);
         true
     }
@@ -2512,6 +2785,54 @@ impl Bl2MapDriver {
         }
         let _ = self.set_custom_waypoint(world_position);
         self.custom_waypoint.as_ref().map(|wp| wp.world_position)
+    }
+
+    /// Single-call live exploration update on [`Bl2MapDriver`] without requiring a
+    /// [`RuffleMoviePlayer`] borrow: updates fog-of-war reveal, player facing cone, custom
+    /// waypoint pin, bounded POI list, and projected POI coordinates (`UNVERIFIED`).
+    pub fn sync_live_exploration_frame(
+        &mut self,
+        map_id: &str,
+        player_world_pos: [f32; 3],
+        player_heading_deg: f64,
+        pois: &[MapPoiMarker],
+        toggle_waypoint_at_world: Option<[f32; 3]>,
+        clear_waypoint: bool,
+    ) -> LiveExplorationFrameState {
+        let input = LiveExplorationFrameInput {
+            map_id,
+            map_centre: [f64::from(self.meta.centre[0]), f64::from(self.meta.centre[1])],
+            map_bounds: self.map_rect,
+            player_world_pos,
+            player_heading_deg,
+            scale_percent: self.view_scale,
+            pan_clip: self.view_pan,
+            fog_reveal_radius_cells: self.fog_reveal_radius_cells,
+            facing_cone_fov_deg: self.facing_cone_fov_deg,
+            facing_cone_radius_px: self.facing_cone_radius_px,
+            pois,
+            toggle_waypoint_at_world,
+            clear_waypoint,
+        };
+        let state = sync_live_exploration_frame(
+            &mut self.fog_grid,
+            &mut self.custom_waypoint,
+            &input,
+        );
+        self.active_map_key = state.map_id.clone();
+        self.last_player_cone = if self.show_facing_cone {
+            Some(state.facing_cone)
+        } else {
+            None
+        };
+        self.view_pan = state.clamped_pan_clip;
+        let bounded_pois = pois[..pois.len().min(MAX_MAP_POIS)].to_vec();
+        let pois_changed = self.set_typed_pois(bounded_pois);
+        self.projected_pois = state.projected_pois.clone();
+        if state.map_changed || state.waypoint_changed || pois_changed || state.newly_revealed_cells > 0 {
+            self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        }
+        state
     }
 
     /// Toggles the user Custom Waypoint pin at the map point currently under `map.crosshairs`
@@ -2731,11 +3052,8 @@ impl Bl2MapDriver {
         let sync_key = MapSyncKey {
             player_x_tenths: quantize_tenths(map_view.player_position[0]),
             player_y_tenths: quantize_tenths(map_view.player_position[1]),
-            yaw_halves: if map_view.compass_heading_deg.is_finite() {
-                (f64::from(map_view.compass_heading_deg) * 2.0).round() as i32
-            } else {
-                0
-            },
+            yaw_halves: (normalize_heading_deg(f64::from(map_view.compass_heading_deg)) * 2.0)
+                .round() as i32,
             scale_tenths: (clamp_map_scale(f64::from(map_view.zoom_percent)) * 10.0).round() as i32,
             pan_steps: tabs.map_pan_steps(),
             legend_visible: tabs.map_legend_visible(),
