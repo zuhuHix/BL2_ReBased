@@ -17,6 +17,8 @@ use ow_host::postprocess::{
     dual_octave_bloom_weights, pack_bloom_params, postprocess_wgsl_sources,
 };
 
+static GPU_LOCK: Mutex<()> = Mutex::new(());
+
 fn request_headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
@@ -190,6 +192,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
 
 #[test]
 fn all_postprocess_wgsl_shaders_validate_cleanly_in_naga() {
+    let _gpu_guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // ResolveParams stays strictly 352 bytes (16-byte aligned, 22 x vec4<f32>).
     assert_eq!(std::mem::size_of::<ResolveParams>(), 352);
     assert_eq!(std::mem::size_of::<ResolveParams>() % 16, 0);
@@ -267,6 +270,7 @@ fn dual_octave_weights_conserve_energy_and_kernel_step_scales_for_200() {
 
 #[test]
 fn odd_and_tiny_viewports_stay_ge_1x1_and_render_with_zero_errors() {
+    let _gpu_guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cases = [
         (0u32, 0u32),
         (1, 1),
@@ -355,6 +359,7 @@ fn odd_and_tiny_viewports_stay_ge_1x1_and_render_with_zero_errors() {
 
 #[test]
 fn headless_gpu_dual_octave_conserves_snow_energy_and_widens_emitter_halos() {
+    let _gpu_guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some((device, queue)) = request_headless_device() else {
         return;
     };
@@ -511,6 +516,7 @@ fn headless_gpu_dual_octave_conserves_snow_energy_and_widens_emitter_halos() {
 
 #[test]
 fn headless_gpu_quarter_only_and_igpu_fallback_are_bit_identical() {
+    let _gpu_guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some((device, queue)) = request_headless_device() else {
         return;
     };
