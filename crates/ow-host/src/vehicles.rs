@@ -6120,6 +6120,584 @@ fn prop_bool_value(entries: &[PropEntry], name: &str) -> Option<bool> {
     }
 }
 
+// ------------------------------------------------------------------------------------------------
+// Wave 18 #5: Enemy Bandit Technical AI Patrol, Pursuit, Ram-Dodge & Turret-Lead Controller
+// All driving, AI, lead, and dismount tunings below are clean-room host stand-ins (`UNVERIFIED`
+// in the running game per `AGENTS.md` rules 4 & 7).
+// ------------------------------------------------------------------------------------------------
+
+/// Maximum waypoints retained by [`BanditTechnicalAiController`] (`UNVERIFIED` host bound).
+pub const BANDIT_TECH_MAX_WAYPOINTS: usize = 64;
+/// Default road-waypoint arrival radius in uu (`UNVERIFIED` host stand-in).
+pub const BANDIT_TECH_DEFAULT_ARRIVAL_RADIUS_UU: f64 = 320.0;
+/// Default target acquisition radius in uu for entering pursuit (`UNVERIFIED` host stand-in).
+pub const BANDIT_TECH_DEFAULT_AGGRO_RADIUS_UU: f64 = 4200.0;
+/// Default leash radius in uu for returning from pursuit to patrol (`UNVERIFIED` host stand-in).
+pub const BANDIT_TECH_DEFAULT_LEASH_RADIUS_UU: f64 = 6400.0;
+/// Default duration (seconds) of a ram-dodge reverse + steer-reversal maneuver (`UNVERIFIED`).
+pub const BANDIT_TECH_DEFAULT_RAM_DODGE_DURATION_SEC: f32 = 0.85;
+/// Default cooldown (seconds) before another automatic ram-dodge can trigger (`UNVERIFIED`).
+pub const BANDIT_TECH_DEFAULT_RAM_DODGE_COOLDOWN_SEC: f32 = 0.60;
+/// Maximum predictive lead time (seconds) accepted by [`compute_turret_lead_point`] (`UNVERIFIED`).
+pub const BANDIT_TECH_DEFAULT_MAX_LEAD_TIME_SEC: f64 = 2.5;
+/// Maximum crew seats supported on an enemy Bandit Technical (`Driver`, `Gunner`, 2 rear riders;
+/// `UNVERIFIED` live).
+pub const BANDIT_TECH_MAX_CREW: u8 = 4;
+
+/// Operating state of [`BanditTechnicalAiController`] (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BanditTechnicalAiMode {
+    /// Following the bounded road-waypoint loop.
+    #[default]
+    Patrol,
+    /// Intercepting an acquired target within leash range.
+    Pursuit,
+    /// Reversing with inverted steer polarity after an obstacle or collision cue.
+    RamDodge,
+    /// Vehicle destroyed; surviving crew dismounted once.
+    Detonated,
+}
+
+/// Tuning parameters for [`BanditTechnicalAiController`] (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BanditTechnicalAiConfig {
+    pub arrival_radius_uu: f64,
+    pub aggro_radius_uu: f64,
+    pub leash_radius_uu: f64,
+    pub ram_dodge_duration_sec: f32,
+    pub ram_dodge_cooldown_sec: f32,
+    pub max_lead_time_sec: f64,
+    pub fire_range_uu: f64,
+    pub fire_max_aim_error_rad: f64,
+    pub default_projectile_speed_uu: f64,
+    pub patrol_throttle: f32,
+    pub pursuit_throttle: f32,
+    pub reverse_dodge_throttle: f32,
+    pub boost_pursuit_distance_uu: f64,
+}
+
+impl Default for BanditTechnicalAiConfig {
+    fn default() -> Self {
+        Self {
+            arrival_radius_uu: BANDIT_TECH_DEFAULT_ARRIVAL_RADIUS_UU,
+            aggro_radius_uu: BANDIT_TECH_DEFAULT_AGGRO_RADIUS_UU,
+            leash_radius_uu: BANDIT_TECH_DEFAULT_LEASH_RADIUS_UU,
+            ram_dodge_duration_sec: BANDIT_TECH_DEFAULT_RAM_DODGE_DURATION_SEC,
+            ram_dodge_cooldown_sec: BANDIT_TECH_DEFAULT_RAM_DODGE_COOLDOWN_SEC,
+            max_lead_time_sec: BANDIT_TECH_DEFAULT_MAX_LEAD_TIME_SEC,
+            fire_range_uu: 3800.0,
+            fire_max_aim_error_rad: 0.35,
+            default_projectile_speed_uu: 2600.0,
+            patrol_throttle: 0.65,
+            pursuit_throttle: 0.95,
+            reverse_dodge_throttle: -0.75,
+            boost_pursuit_distance_uu: 1800.0,
+        }
+    }
+}
+
+/// Single surviving bandit crew member ejected when a Bandit Technical detonates (`#1367`;
+/// `UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BanditTechnicalDismount {
+    pub seat: VehicleSeatRole,
+    pub position: [f64; 3],
+    pub yaw_rad: f64,
+    pub hp_fraction_remaining: f32,
+    pub shield_depleted: bool,
+}
+
+/// Per-tick output produced by [`BanditTechnicalAiController::step`] (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BanditTechnicalAiStepResult {
+    pub input: VehicleControlInput,
+    pub mode: BanditTechnicalAiMode,
+    pub aim_point: Option<[f64; 3]>,
+    pub waypoint_index: usize,
+    pub laps_completed: u32,
+    pub ram_dodge_triggered: bool,
+    pub dismounted: Vec<BanditTechnicalDismount>,
+}
+
+/// Pure quadratic predictive intercept point solver for vehicle turrets (`UNVERIFIED`).
+///
+/// Guards against `NaN`/`Inf`, zero/negative projectile speeds, negative discriminants, and
+/// unbounded lead times. Falls back to `target_pos` (or `[0.0; 3]` if `target_pos` is non-finite).
+pub fn compute_turret_lead_point(
+    shooter_pos: [f64; 3],
+    target_pos: [f64; 3],
+    target_vel: [f64; 3],
+    proj_speed: f64,
+    max_lead_time_sec: f64,
+) -> [f64; 3] {
+    if !is_finite_vec3(target_pos) {
+        return [0.0, 0.0, 0.0];
+    }
+    if !is_finite_vec3(shooter_pos)
+        || !is_finite_vec3(target_vel)
+        || !proj_speed.is_finite()
+        || proj_speed <= 1e-3
+    {
+        return target_pos;
+    }
+    let max_t = if max_lead_time_sec.is_finite() && max_lead_time_sec > 0.0 {
+        max_lead_time_sec
+    } else {
+        BANDIT_TECH_DEFAULT_MAX_LEAD_TIME_SEC
+    };
+
+    let dx = target_pos[0] - shooter_pos[0];
+    let dy = target_pos[1] - shooter_pos[1];
+    let dz = target_pos[2] - shooter_pos[2];
+    let vx = target_vel[0];
+    let vy = target_vel[1];
+    let vz = target_vel[2];
+
+    let a = vx * vx + vy * vy + vz * vz - proj_speed * proj_speed;
+    let b = 2.0 * (dx * vx + dy * vy + dz * vz);
+    let c = dx * dx + dy * dy + dz * dz;
+
+    let t = if a.abs() < 1e-6 {
+        if b.abs() < 1e-6 {
+            0.0
+        } else {
+            (-c / b).max(0.0)
+        }
+    } else {
+        let disc = b * b - 4.0 * a * c;
+        if disc < 0.0 || !disc.is_finite() {
+            sqrt_f64(c) / proj_speed
+        } else {
+            let root = sqrt_f64(disc);
+            let t1 = (-b - root) / (2.0 * a);
+            let t2 = (-b + root) / (2.0 * a);
+            let pos_t1 = if t1.is_finite() && t1 > 0.0 { Some(t1) } else { None };
+            let pos_t2 = if t2.is_finite() && t2 > 0.0 { Some(t2) } else { None };
+            match (pos_t1, pos_t2) {
+                (Some(x), Some(y)) => x.min(y),
+                (Some(x), None) => x,
+                (None, Some(y)) => y,
+                (None, None) => sqrt_f64(c) / proj_speed,
+            }
+        }
+    };
+
+    let t_clamped = if t.is_finite() { t.clamp(0.0, max_t) } else { 0.0 };
+    let predicted = [
+        target_pos[0] + vx * t_clamped,
+        target_pos[1] + vy * t_clamped,
+        target_pos[2] + vz * t_clamped,
+    ];
+    if is_finite_vec3(predicted) {
+        predicted
+    } else {
+        target_pos
+    }
+}
+
+/// Bounded enemy Bandit Technical AI controller handling road-waypoint patrol loops, pursuit
+/// intercept, obstacle/collision ram-dodge steer reversal, predictive gunner turret-lead aiming,
+/// and one-shot surviving crew dismount on vehicle detonation (`#1367`; `UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BanditTechnicalAiController {
+    mode: BanditTechnicalAiMode,
+    config: BanditTechnicalAiConfig,
+    waypoints: Vec<[f64; 3]>,
+    waypoint_index: usize,
+    laps_completed: u32,
+    last_pos: [f64; 3],
+    dodge_remaining_sec: f32,
+    dodge_cooldown_sec: f32,
+    dodge_steer_sign: f64,
+    crew_seats: Vec<VehicleSeatRole>,
+    dismounted_on_death: bool,
+}
+
+impl BanditTechnicalAiController {
+    /// Creates a new bounded controller with sanitized waypoints (capped at
+    /// [`BANDIT_TECH_MAX_WAYPOINTS`]) and a default 2-bandit crew (`Driver` + `Gunner`).
+    pub fn new(waypoints: Vec<[f64; 3]>, config: BanditTechnicalAiConfig) -> Self {
+        let mut clean_waypoints = Vec::with_capacity(waypoints.len().min(BANDIT_TECH_MAX_WAYPOINTS));
+        for wp in waypoints {
+            if is_finite_vec3(wp) {
+                clean_waypoints.push(wp);
+                if clean_waypoints.len() >= BANDIT_TECH_MAX_WAYPOINTS {
+                    break;
+                }
+            }
+        }
+        Self {
+            mode: BanditTechnicalAiMode::Patrol,
+            config,
+            waypoints: clean_waypoints,
+            waypoint_index: 0,
+            laps_completed: 0,
+            last_pos: [0.0, 0.0, 0.0],
+            dodge_remaining_sec: 0.0,
+            dodge_cooldown_sec: 0.0,
+            dodge_steer_sign: 1.0,
+            crew_seats: vec![VehicleSeatRole::Driver, VehicleSeatRole::Gunner],
+            dismounted_on_death: false,
+        }
+    }
+
+    /// Configures surviving crew size (clamped to `0..=BANDIT_TECH_MAX_CREW`).
+    pub fn with_crew(mut self, crew_count: u8) -> Self {
+        const SEAT_ORDER: [VehicleSeatRole; 4] = [
+            VehicleSeatRole::Driver,
+            VehicleSeatRole::Gunner,
+            VehicleSeatRole::RearPassengerLeft,
+            VehicleSeatRole::RearPassengerRight,
+        ];
+        let count = crew_count.min(BANDIT_TECH_MAX_CREW) as usize;
+        self.crew_seats = SEAT_ORDER[..count].to_vec();
+        self
+    }
+
+    pub const fn mode(&self) -> BanditTechnicalAiMode {
+        self.mode
+    }
+
+    pub const fn waypoint_index(&self) -> usize {
+        self.waypoint_index
+    }
+
+    pub const fn laps_completed(&self) -> u32 {
+        self.laps_completed
+    }
+
+    pub fn waypoints(&self) -> &[[f64; 3]] {
+        &self.waypoints
+    }
+
+    pub fn active_crew_count(&self) -> usize {
+        self.crew_seats.len()
+    }
+
+    pub const fn has_dismounted_on_death(&self) -> bool {
+        self.dismounted_on_death
+    }
+
+    /// Predicts where the roof turret should aim for a moving target using the controller's last
+    /// observed vehicle position and configured max lead time (`UNVERIFIED`).
+    pub fn lead_target_point(
+        &self,
+        target_pos: [f64; 3],
+        target_vel: [f64; 3],
+        proj_speed: f64,
+    ) -> [f64; 3] {
+        compute_turret_lead_point(
+            self.last_pos,
+            target_pos,
+            target_vel,
+            proj_speed,
+            self.config.max_lead_time_sec,
+        )
+    }
+
+    /// Forces a bounded obstacle/collision ram-dodge reverse + steer-reversal maneuver unless
+    /// already detonated. Consecutive triggers alternate left/right steer polarity.
+    pub fn trigger_ram_dodge(&mut self) {
+        if self.mode == BanditTechnicalAiMode::Detonated {
+            return;
+        }
+        let duration = if self.config.ram_dodge_duration_sec.is_finite()
+            && self.config.ram_dodge_duration_sec > 0.0
+        {
+            self.config.ram_dodge_duration_sec
+        } else {
+            BANDIT_TECH_DEFAULT_RAM_DODGE_DURATION_SEC
+        };
+        let cooldown = if self.config.ram_dodge_cooldown_sec.is_finite()
+            && self.config.ram_dodge_cooldown_sec >= 0.0
+        {
+            self.config.ram_dodge_cooldown_sec
+        } else {
+            BANDIT_TECH_DEFAULT_RAM_DODGE_COOLDOWN_SEC
+        };
+        self.dodge_steer_sign = -self.dodge_steer_sign;
+        self.dodge_remaining_sec = duration;
+        self.dodge_cooldown_sec = cooldown;
+        self.mode = BanditTechnicalAiMode::RamDodge;
+    }
+
+    /// Cleanly dismounts surviving bandits exactly once when `vehicle.destroyed` becomes true
+    /// (`#1367`). Returns an empty `Vec` if the vehicle is still intact or crew already ejected.
+    pub fn dismount_survivors_on_detonation(
+        &mut self,
+        vehicle: &VehicleInstance,
+        world: Option<&CollisionWorld>,
+    ) -> Vec<BanditTechnicalDismount> {
+        if !vehicle.destroyed || self.dismounted_on_death {
+            return Vec::new();
+        }
+        self.dismounted_on_death = true;
+        self.mode = BanditTechnicalAiMode::Detonated;
+        if self.crew_seats.is_empty() {
+            return Vec::new();
+        }
+        let base_pos = if is_finite_vec3(vehicle.position) {
+            vehicle.position
+        } else {
+            self.last_pos
+        };
+        let base_yaw = if vehicle.yaw_rad.is_finite() {
+            vehicle.yaw_rad
+        } else {
+            0.0
+        };
+        let hp_remaining = (1.0 - COOKED_PLAYER_HEALTH_DAMAGE_PCT_ON_VEHICLE_DEATH).clamp(0.0, 1.0);
+        let half = vehicle.chassis.half_extents_uu();
+        let ring_r = f64::from(half[0].max(half[1])) + DISMOUNT_SIDE_CLEARANCE_UU + 24.0;
+
+        let seats: Vec<VehicleSeatRole> = self.crew_seats.drain(..).collect();
+        let mut out = Vec::with_capacity(seats.len());
+        for seat in seats {
+            let mut probe = vehicle.clone();
+            probe.active_seat = Some(seat);
+            let safe = probe.exit_driver_with_collision(world).position;
+            let mut pos = if is_finite_vec3(safe) {
+                safe
+            } else {
+                let angle = base_yaw + match seat {
+                    VehicleSeatRole::Driver => -FRAC_PI_2,
+                    VehicleSeatRole::Gunner => FRAC_PI_2,
+                    VehicleSeatRole::RearPassengerLeft => PI - 0.55,
+                    VehicleSeatRole::RearPassengerRight => PI + 0.55,
+                };
+                let candidate = [
+                    base_pos[0] + cos_f64(angle) * ring_r,
+                    base_pos[1] + sin_f64(angle) * ring_r,
+                    base_pos[2] + DISMOUNT_Z_LIFT_UU,
+                ];
+                if is_finite_vec3(candidate) {
+                    candidate
+                } else {
+                    base_pos
+                }
+            };
+            // Fan overlapping survivors slightly apart so rear-bed riders don't spawn on the same point.
+            if out.iter().any(|prev: &BanditTechnicalDismount| {
+                let dx = prev.position[0] - pos[0];
+                let dy = prev.position[1] - pos[1];
+                dx * dx + dy * dy < 48.0 * 48.0
+            }) {
+                let angle = base_yaw + match seat {
+                    VehicleSeatRole::Driver => -FRAC_PI_2,
+                    VehicleSeatRole::Gunner => FRAC_PI_2,
+                    VehicleSeatRole::RearPassengerLeft => PI - 0.55,
+                    VehicleSeatRole::RearPassengerRight => PI + 0.55,
+                };
+                let fanned = [
+                    base_pos[0] + cos_f64(angle) * ring_r,
+                    base_pos[1] + sin_f64(angle) * ring_r,
+                    pos[2],
+                ];
+                if is_finite_vec3(fanned) {
+                    pos = fanned;
+                }
+            }
+            let facing = wrap_angle_rad(atan2_f64(pos[1] - base_pos[1], pos[0] - base_pos[0]));
+            out.push(BanditTechnicalDismount {
+                seat,
+                position: pos,
+                yaw_rad: if facing.is_finite() { facing } else { 0.0 },
+                hp_fraction_remaining: hp_remaining,
+                shield_depleted: COOKED_PLAYER_SHIELD_DAMAGE_PCT_ON_VEHICLE_DEATH >= 1.0,
+            });
+        }
+        out
+    }
+
+    /// Advances the AI state machine by `dt_sec` and produces bounded [`VehicleControlInput`]
+    /// plus optional detonation dismounts (`UNVERIFIED`).
+    pub fn step(
+        &mut self,
+        vehicle: &VehicleInstance,
+        target_pos: Option<[f64; 3]>,
+        target_vel: Option<[f64; 3]>,
+        obstacle_ahead: bool,
+        world: Option<&CollisionWorld>,
+        dt_sec: f32,
+    ) -> BanditTechnicalAiStepResult {
+        let dt = sanitize_dt(dt_sec) as f32;
+        if is_finite_vec3(vehicle.position) {
+            self.last_pos = vehicle.position;
+        }
+        let veh_pos = self.last_pos;
+        let veh_yaw = if vehicle.yaw_rad.is_finite() {
+            vehicle.yaw_rad
+        } else {
+            0.0
+        };
+
+        if vehicle.destroyed {
+            let dismounted = self.dismount_survivors_on_detonation(vehicle, world);
+            return BanditTechnicalAiStepResult {
+                input: VehicleControlInput::default(),
+                mode: BanditTechnicalAiMode::Detonated,
+                aim_point: None,
+                waypoint_index: self.waypoint_index,
+                laps_completed: self.laps_completed,
+                ram_dodge_triggered: false,
+                dismounted,
+            };
+        }
+
+        if self.dodge_cooldown_sec > 0.0 {
+            self.dodge_cooldown_sec = (self.dodge_cooldown_sec - dt).max(0.0);
+        }
+
+        let mut ram_dodge_triggered = false;
+        if self.dodge_remaining_sec > 0.0 {
+            self.dodge_remaining_sec = (self.dodge_remaining_sec - dt).max(0.0);
+            if self.dodge_remaining_sec <= 0.0 && self.mode == BanditTechnicalAiMode::RamDodge {
+                self.mode = BanditTechnicalAiMode::Patrol;
+            }
+        } else if obstacle_ahead && self.dodge_cooldown_sec <= 0.0 {
+            self.trigger_ram_dodge();
+            ram_dodge_triggered = true;
+        }
+
+        let valid_target = target_pos.filter(|p| is_finite_vec3(*p));
+        let valid_vel = target_vel.filter(|v| is_finite_vec3(*v)).unwrap_or([0.0, 0.0, 0.0]);
+        let target_dist = valid_target.map(|tp| {
+            let dx = tp[0] - veh_pos[0];
+            let dy = tp[1] - veh_pos[1];
+            sqrt_f64(dx * dx + dy * dy)
+        });
+
+        // Update Patrol <-> Pursuit hysteresis when not mid-dodge.
+        if self.mode != BanditTechnicalAiMode::RamDodge {
+            let aggro = if self.config.aggro_radius_uu.is_finite() && self.config.aggro_radius_uu > 0.0 {
+                self.config.aggro_radius_uu
+            } else {
+                BANDIT_TECH_DEFAULT_AGGRO_RADIUS_UU
+            };
+            let leash = if self.config.leash_radius_uu.is_finite() && self.config.leash_radius_uu > aggro {
+                self.config.leash_radius_uu
+            } else {
+                aggro.max(BANDIT_TECH_DEFAULT_LEASH_RADIUS_UU)
+            };
+            self.mode = match (self.mode, target_dist) {
+                (BanditTechnicalAiMode::Pursuit, Some(d)) if d <= leash => BanditTechnicalAiMode::Pursuit,
+                (_, Some(d)) if d <= aggro => BanditTechnicalAiMode::Pursuit,
+                _ => BanditTechnicalAiMode::Patrol,
+            };
+        }
+
+        let mut input = VehicleControlInput::default();
+        match self.mode {
+            BanditTechnicalAiMode::RamDodge => {
+                input.throttle = if self.config.reverse_dodge_throttle.is_finite() {
+                    self.config.reverse_dodge_throttle.clamp(-1.0, 0.0)
+                } else {
+                    -0.75
+                };
+                input.steer = self.dodge_steer_sign.clamp(-1.0, 1.0) as f32;
+            }
+            BanditTechnicalAiMode::Pursuit => {
+                if let Some(tp) = valid_target {
+                    let intercept = [
+                        tp[0] + valid_vel[0] * 0.45,
+                        tp[1] + valid_vel[1] * 0.45,
+                        tp[2],
+                    ];
+                    let dx = intercept[0] - veh_pos[0];
+                    let dy = intercept[1] - veh_pos[1];
+                    let dist = sqrt_f64(dx * dx + dy * dy);
+                    let desired_yaw = atan2_f64(dy, dx);
+                    let yaw_err = wrap_angle_rad(desired_yaw - veh_yaw);
+                    input.steer = (yaw_err / 0.65).clamp(-1.0, 1.0) as f32;
+                    input.throttle = if self.config.pursuit_throttle.is_finite() {
+                        self.config.pursuit_throttle.clamp(0.0, 1.0)
+                    } else {
+                        0.95
+                    };
+                    input.boost = dist > self.config.boost_pursuit_distance_uu && yaw_err.abs() < 0.35;
+                    input.handbrake = yaw_err.abs() > 1.35 && vehicle.speed_uu > 450.0;
+                }
+            }
+            BanditTechnicalAiMode::Patrol => {
+                if !self.waypoints.is_empty() {
+                    let arrival = if self.config.arrival_radius_uu.is_finite()
+                        && self.config.arrival_radius_uu > 10.0
+                    {
+                        self.config.arrival_radius_uu
+                    } else {
+                        BANDIT_TECH_DEFAULT_ARRIVAL_RADIUS_UU
+                    };
+                    let mut wp = self.waypoints[self.waypoint_index % self.waypoints.len()];
+                    let mut dx = wp[0] - veh_pos[0];
+                    let mut dy = wp[1] - veh_pos[1];
+                    let mut dist = sqrt_f64(dx * dx + dy * dy);
+                    if dist <= arrival {
+                        let next = self.waypoint_index + 1;
+                        if next >= self.waypoints.len() {
+                            self.waypoint_index = 0;
+                            self.laps_completed = self.laps_completed.saturating_add(1);
+                        } else {
+                            self.waypoint_index = next;
+                        }
+                        wp = self.waypoints[self.waypoint_index];
+                        dx = wp[0] - veh_pos[0];
+                        dy = wp[1] - veh_pos[1];
+                        dist = sqrt_f64(dx * dx + dy * dy);
+                    }
+                    if dist > 1e-3 {
+                        let desired_yaw = atan2_f64(dy, dx);
+                        let yaw_err = wrap_angle_rad(desired_yaw - veh_yaw);
+                        input.steer = (yaw_err / 0.75).clamp(-1.0, 1.0) as f32;
+                        input.throttle = if self.config.patrol_throttle.is_finite() {
+                            self.config.patrol_throttle.clamp(0.0, 1.0)
+                        } else {
+                            0.65
+                        };
+                    }
+                }
+            }
+            BanditTechnicalAiMode::Detonated => {}
+        }
+
+        // Predictive gunner turret-lead aiming.
+        let mut aim_point = None;
+        if let (Some(tp), Some(dist)) = (valid_target, target_dist) {
+            let proj_speed = if self.config.default_projectile_speed_uu.is_finite()
+                && self.config.default_projectile_speed_uu > 1e-3
+            {
+                self.config.default_projectile_speed_uu
+            } else {
+                2600.0
+            };
+            let lead = self.lead_target_point(tp, valid_vel, proj_speed);
+            aim_point = Some(lead);
+            let ldx = lead[0] - veh_pos[0];
+            let ldy = lead[1] - veh_pos[1];
+            let ldz = lead[2] - (veh_pos[2] + f64::from(vehicle.chassis.half_extents_uu()[2]));
+            let planar = sqrt_f64(ldx * ldx + ldy * ldy).max(1e-3);
+            let rel_yaw = wrap_angle_rad(atan2_f64(ldy, ldx) - veh_yaw);
+            let rel_pitch = atan2_f64(ldz, planar).clamp(TURRET_MIN_PITCH_RAD, TURRET_MAX_PITCH_RAD);
+            input.turret_yaw_rad = rel_yaw as f32;
+            input.turret_pitch_rad = rel_pitch as f32;
+            let aim_err = wrap_angle_rad(rel_yaw - vehicle.turret_yaw_rad).abs();
+            if dist <= self.config.fire_range_uu && aim_err <= self.config.fire_max_aim_error_rad {
+                input.fire_turret = true;
+            }
+        }
+
+        BanditTechnicalAiStepResult {
+            input,
+            mode: self.mode,
+            aim_point,
+            waypoint_index: self.waypoint_index,
+            laps_completed: self.laps_completed,
+            ram_dodge_triggered,
+            dismounted: Vec::new(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7644,5 +8222,88 @@ mod tests {
         assert!(
             VehicleChassisKind::BanditTechnical.cooked_ram_damage(8, 1000.0, false) > impact_dmg
         );
+    }
+
+    #[test]
+    fn bandit_technical_ai_patrol_pursuit_ram_dodge_lead_and_detonation_dismount() {
+        let waypoints = vec![
+            [400.0, 0.0, 0.0],
+            [900.0, 500.0, 0.0],
+            [0.0, 500.0, 0.0],
+        ];
+        let cfg = BanditTechnicalAiConfig {
+            arrival_radius_uu: 180.0,
+            aggro_radius_uu: 1500.0,
+            leash_radius_uu: 2400.0,
+            fire_range_uu: 2000.0,
+            ..BanditTechnicalAiConfig::default()
+        };
+        let mut ai = BanditTechnicalAiController::new(waypoints, cfg).with_crew(4);
+        let mut tech = VehicleInstance::new_cooked_calibrated(
+            VehicleChassisKind::BanditTechnical,
+            VehicleTurretKind::MachineGun,
+            0,
+            10,
+            [0.0, 0.0, 0.0],
+            0.0,
+        );
+        assert!(tech.enter_driver());
+
+        // 1. Patrol loop advances waypoints cleanly with finite throttle & steering.
+        let dt = 1.0 / 30.0;
+        let mut saw_wp_advance = false;
+        for _ in 0..120 {
+            let step = ai.step(&tech, None, None, false, None, dt);
+            assert_eq!(step.mode, BanditTechnicalAiMode::Patrol);
+            if step.waypoint_index > 0 || step.laps_completed > 0 {
+                saw_wp_advance = true;
+            }
+            let _ = tech.step(step.input, Some(0.0), Some([0.0, 0.0, 1.0]), dt);
+        }
+        assert!(saw_wp_advance, "patrol loop should advance past waypoint 0");
+
+        // 2. Obstacle cue triggers bounded ram-dodge reverse + alternating steer polarity.
+        let d1 = ai.step(&tech, None, None, true, None, dt);
+        assert!(d1.ram_dodge_triggered);
+        assert_eq!(d1.mode, BanditTechnicalAiMode::RamDodge);
+        assert!(d1.input.throttle < 0.0);
+        let first_sign = d1.input.steer.signum();
+        ai.trigger_ram_dodge();
+        let d2 = ai.step(&tech, None, None, false, None, dt);
+        assert_eq!(d2.mode, BanditTechnicalAiMode::RamDodge);
+        assert!(d2.input.steer.signum() * first_sign < 0.0, "consecutive dodges alternate steer");
+
+        // Clear dodge timer and check Pursuit + predictive turret lead.
+        for _ in 0..40 {
+            let _ = ai.step(&tech, None, None, false, None, dt);
+        }
+        let target_pos = [tech.position[0] + 900.0, tech.position[1], 0.0];
+        let target_vel = [0.0, 450.0, 0.0];
+        let lead = ai.lead_target_point(target_pos, target_vel, 2600.0);
+        assert!(lead[1] > target_pos[1], "lead point must lead moving target along +Y: {lead:?}");
+        // NaN / zero-speed guards return sanitized target_pos without panicking.
+        assert_eq!(ai.lead_target_point(target_pos, target_vel, 0.0), target_pos);
+        assert_eq!(ai.lead_target_point(target_pos, [f64::NAN, 0.0, 0.0], 2600.0), target_pos);
+        assert_eq!(ai.lead_target_point([f64::NAN; 3], target_vel, 2600.0), [0.0, 0.0, 0.0]);
+
+        let pursuit = ai.step(&tech, Some(target_pos), Some(target_vel), false, None, dt);
+        assert_eq!(pursuit.mode, BanditTechnicalAiMode::Pursuit);
+        assert!(pursuit.aim_point.is_some());
+
+        // 3. Detonation cleanly dismounts all 4 surviving crew exactly once (#1367).
+        assert!(tech.apply_damage(tech.max_health));
+        let death_step = ai.step(&tech, Some(target_pos), Some(target_vel), false, None, dt);
+        assert_eq!(death_step.mode, BanditTechnicalAiMode::Detonated);
+        assert_eq!(death_step.dismounted.len(), 4);
+        assert!(ai.has_dismounted_on_death());
+        assert_eq!(ai.active_crew_count(), 0);
+        for member in &death_step.dismounted {
+            assert!(is_finite_vec3(member.position));
+            assert!(member.yaw_rad.is_finite());
+            assert!(member.hp_fraction_remaining > 0.0 && member.hp_fraction_remaining < 1.0);
+            assert!(member.shield_depleted);
+        }
+        let second_call = ai.step(&tech, None, None, false, None, dt);
+        assert!(second_call.dismounted.is_empty(), "detonation dismount must fire once");
     }
 }
