@@ -6888,4 +6888,55 @@ impl PlayWorld {
         }
         out
     }
+
+    /// Executes a live one-button **Sell All Trash** transaction against the currently open
+    /// vending machine (`UNVERIFIED` host-tuned toast copy & overflow guard).
+    ///
+    /// - Returns `None` when no vending machine is currently open.
+    /// - Strictly sells only backpack weapons & gear marked `ItemMark::Junk` (`Trash`); NEVER
+    ///   sells `ItemMark::Favorite` items, unmarked items, equipped weapons, or equipped gear.
+    /// - Credits exact total sale value to player cash with saturating `u32` arithmetic (never
+    ///   wraps and never clamps down cash already above `MAX_VENDOR_CREDITS_CAP`), pushes every
+    ///   sold item into the active vendor's Buyback list, and clears stale Sell-tab compare/inspect
+    ///   state via [`crate::vendors::VendorsState::sell_all_trash_with_outcome`].
+    /// - Emits [`PlayAudioCue::VendorSell`] + `"Sold N Trash Item(s) for $X"` when at least one
+    ///   trash item was sold, OR [`PlayAudioCue::VendorDenied`] + `"No Trash Items to Sell"` when
+    ///   zero trash items were present.
+    pub fn sell_all_trash_to_active_vendor(
+        &mut self,
+    ) -> Option<crate::vendor_movie::VendorSellTrashOutcome> {
+        if !self.vendors.is_open() {
+            return None;
+        }
+        let cash_before = self.player_money;
+        let (_trash_count, raw_payout_total) =
+            crate::vendors::VendorsState::trash_summary(&self.inventory);
+        let mut ctx = VendorTransactionContext {
+            player_money: &mut self.player_money,
+            player_eridium: &mut self.player_eridium,
+            player_health: &mut self.host_health,
+            player_max_health: self.host_max_health,
+            ammo_reserves: &mut self.ammo_reserves,
+            ammo_caps: &self.ammo_caps,
+            loadout: self.loadout.as_mut(),
+            inventory: Some(&mut self.inventory),
+        };
+        let mut outcome = self.vendors.sell_all_trash_with_outcome(&mut ctx)?;
+        if cash_before > crate::vendors::MAX_VENDOR_CREDITS_CAP {
+            self.player_money = cash_before.saturating_add(raw_payout_total);
+            outcome.total_cash_gained = self.player_money.saturating_sub(cash_before);
+        }
+        let toast = crate::vendor_movie::format_sell_trash_toast(
+            outcome.sold_count,
+            outcome.total_cash_gained,
+        );
+        outcome.toast = toast.clone();
+        self.set_status_toast(toast);
+        if outcome.succeeded {
+            self.push_audio_cue(PlayAudioCue::VendorSell);
+        } else {
+            self.push_audio_cue(PlayAudioCue::VendorDenied);
+        }
+        Some(outcome)
+    }
 }
