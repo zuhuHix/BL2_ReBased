@@ -1667,9 +1667,11 @@ impl HostInteract {
 
         let hits: Vec<UseHit> = raw_hits.iter().map(|h| h.use_hit).collect();
         let choice = choose_usable(&hits, true);
-        let usable = choice.usable.and_then(|i| raw_hits[i].actor);
-        let distance = choice.usable.map(|i| raw_hits[i].distance);
-        let trade_proxy = choice.trade_proxy.and_then(|i| raw_hits[i].actor);
+        let usable = choice.usable.and_then(|i| raw_hits.get(i).and_then(|h| h.actor));
+        let distance = choice.usable.and_then(|i| raw_hits.get(i).map(|h| h.distance));
+        let trade_proxy = choice
+            .trade_proxy
+            .and_then(|i| raw_hits.get(i).and_then(|h| h.actor));
         Ok(InteractiveSelection { usable, trade_proxy, distance })
     }
 
@@ -4009,6 +4011,9 @@ fn ue3_yaw_to_radians(yaw_units: i32) -> f32 {
 }
 
 fn normalize_radians_f32(rad: f64) -> f32 {
+    if !rad.is_finite() {
+        return 0.0;
+    }
     let mut r = rad.rem_euclid(std::f64::consts::TAU);
     if r >= std::f64::consts::PI {
         r -= std::f64::consts::TAU;
@@ -4950,10 +4955,14 @@ pub fn select_best_interact_target(
                     (1.0_f64, sqrt_f64(aim_sq.max(0.0)))
                 } else if aim_sq.is_finite() {
                     let dist_aim = sqrt_f64(aim_sq);
-                    let dot_aim =
-                        ((dx * fwd[0] + dy * fwd[1] + dz_aim * fwd[2]) / dist_aim).clamp(-1.0, 1.0);
-                    if dot_aim > dot_base {
-                        (dot_aim, dist_aim)
+                    if dist_aim.is_finite() && dist_aim > 0.0 {
+                        let dot_aim = ((dx * fwd[0] + dy * fwd[1] + dz_aim * fwd[2]) / dist_aim)
+                            .clamp(-1.0, 1.0);
+                        if dot_aim > dot_base {
+                            (dot_aim, dist_aim)
+                        } else {
+                            (dot_base, dist_base)
+                        }
                     } else {
                         (dot_base, dist_base)
                     }
@@ -4981,7 +4990,14 @@ pub fn select_best_interact_target(
         let score = f64::from(cfg.angle_weight) * angle_term
             + f64::from(cfg.distance_weight) * dist_term
             + tie_break;
-        if !score.is_finite() || !angle_rad.is_finite() {
+        if !score.is_finite()
+            || !angle_rad.is_finite()
+            || !(best_dist as f32).is_finite()
+            || !(aim_dot as f32).is_finite()
+            || !(angle_rad as f32).is_finite()
+            || !(tie_break as f32).is_finite()
+            || !(score as f32).is_finite()
+        {
             continue;
         }
 
@@ -4995,17 +5011,18 @@ pub fn select_best_interact_target(
             score,
         };
 
+        // Strict transitive total order so winner selection is independent of candidate slice order.
         let replace = match best {
             None => true,
             Some(prev) => {
-                scored.score > prev.score + 1e-9
-                    || ((scored.score - prev.score).abs() <= 1e-9
-                        && (scored.aim_dot > prev.aim_dot + 1e-9
-                            || ((scored.aim_dot - prev.aim_dot).abs() <= 1e-9
-                                && (scored.distance < prev.distance - 1e-6
-                                    || ((scored.distance - prev.distance).abs() <= 1e-6
-                                        && (scored.tie_break > prev.tie_break + 1e-9
-                                            || ((scored.tie_break - prev.tie_break).abs() <= 1e-9
+                scored.score > prev.score
+                    || (scored.score == prev.score
+                        && (scored.aim_dot > prev.aim_dot
+                            || (scored.aim_dot == prev.aim_dot
+                                && (scored.distance < prev.distance
+                                    || (scored.distance == prev.distance
+                                        && (scored.tie_break > prev.tie_break
+                                            || (scored.tie_break == prev.tie_break
                                                 && scored.id < prev.id)))))))
             }
         };
@@ -5015,7 +5032,7 @@ pub fn select_best_interact_target(
     }
 
     let winner = best?;
-    let cand = &candidates[winner.index];
+    let cand = candidates.get(winner.index)?;
     let prompt_mode = InteractPromptMode::from_candidate(cand, 0.0);
     let prompt_text = prompt_mode.format_prompt();
 
@@ -5237,7 +5254,12 @@ impl InteractPromptArbiter {
         let mut best_raw_non_prev: Option<f64> = None;
 
         for cand in candidates {
-            if !cand.enabled || !cand.world_pos.iter().all(|c| c.is_finite()) {
+            if !cand.enabled
+                || !cand.world_pos.iter().all(|c| c.is_finite())
+                || !cand.aim_height_offset_uu.is_finite()
+                || !cand.interact_radius_uu.is_finite()
+                || cand.interact_radius_uu < 0.0
+            {
                 continue;
             }
             let raw_max_range = cand
@@ -5247,17 +5269,8 @@ impl InteractPromptArbiter {
                 continue;
             }
             let max_range = f64::from(raw_max_range).min(global_max);
-
-            let radius = if cand.interact_radius_uu.is_finite() && cand.interact_radius_uu > 0.0 {
-                f64::from(cand.interact_radius_uu).min(global_max)
-            } else {
-                0.0
-            };
-            let aim_offset_z = if cand.aim_height_offset_uu.is_finite() {
-                f64::from(cand.aim_height_offset_uu)
-            } else {
-                0.0
-            };
+            let radius = f64::from(cand.interact_radius_uu).min(global_max);
+            let aim_offset_z = f64::from(cand.aim_height_offset_uu);
 
             let raw_min_dot = cand
                 .min_cone_dot
@@ -5286,29 +5299,50 @@ impl InteractPromptArbiter {
             if !dist_sq.is_finite() {
                 continue;
             }
-            let dist = sqrt_f64(dist_sq);
-            if !dist.is_finite() || dist > range_limit {
+            let dist_base = sqrt_f64(dist_sq);
+            if !dist_base.is_finite() {
                 continue;
             }
 
-            let aim_dot = if dist <= 1e-4 {
-                1.0
+            let (aim_dot, dist) = if dist_base <= 1e-4 {
+                (1.0, dist_base)
             } else {
-                let dot_base = (dx * fwd[0] + dy * fwd[1] + dz * fwd[2]) / dist;
-                let dz_aim = dz + aim_offset_z;
-                let aim_sq = dx * dx + dy * dy + dz_aim * dz_aim;
-                let dot_aim = if aim_offset_z != 0.0 && aim_sq > 1e-8 && aim_sq.is_finite() {
-                    (dx * fwd[0] + dy * fwd[1] + dz_aim * fwd[2]) / sqrt_f64(aim_sq)
+                let dot_base =
+                    ((dx * fwd[0] + dy * fwd[1] + dz * fwd[2]) / dist_base).clamp(-1.0, 1.0);
+                if aim_offset_z != 0.0 {
+                    let dz_aim = dz + aim_offset_z;
+                    let aim_sq = dx * dx + dy * dy + dz_aim * dz_aim;
+                    if aim_sq <= 1e-8 {
+                        (1.0, sqrt_f64(aim_sq.max(0.0)))
+                    } else if aim_sq.is_finite() {
+                        let dist_aim = sqrt_f64(aim_sq);
+                        if dist_aim.is_finite() && dist_aim > 0.0 {
+                            let dot_aim = ((dx * fwd[0] + dy * fwd[1] + dz_aim * fwd[2]) / dist_aim)
+                                .clamp(-1.0, 1.0);
+                            if dot_aim > dot_base {
+                                (dot_aim, dist_aim)
+                            } else {
+                                (dot_base, dist_base)
+                            }
+                        } else {
+                            (dot_base, dist_base)
+                        }
+                    } else {
+                        (dot_base, dist_base)
+                    }
                 } else {
-                    dot_base
-                };
-                dot_base.max(dot_aim).clamp(-1.0, 1.0)
+                    (dot_base, dist_base)
+                }
             };
+            let effective_dist = dist.min(dist_base);
+            if !effective_dist.is_finite() || effective_dist > range_limit {
+                continue;
+            }
             if !aim_dot.is_finite() || aim_dot < min_dot_eff {
                 continue;
             }
 
-            let surface_dist = (dist - radius).max(0.0);
+            let surface_dist = (effective_dist - radius).max(0.0);
             let dist_term = 1.0 - (surface_dist / global_max).clamp(0.0, 1.0);
             // Linear angular alignment (1.0 at 0 deg .. 0.0 at 90 deg) avoids cosine compression near
             // crosshair center so turning deliberately onto an adjacent interactable breaks hysteresis cleanly.
@@ -5323,7 +5357,12 @@ impl InteractPromptArbiter {
                 } else {
                     0.0
                 };
-            if !raw_score.is_finite() || !total_score.is_finite() {
+            if !raw_score.is_finite()
+                || !total_score.is_finite()
+                || !(dist as f32).is_finite()
+                || !(aim_dot as f32).is_finite()
+                || !(total_score as f32).is_finite()
+            {
                 continue;
             }
 
@@ -6350,15 +6389,19 @@ fn score_interact_candidate_with_unit_ray(
                 (1.0_f64, sqrt_f64(aim_sq.max(0.0)), 0.0_f64)
             } else if aim_sq.is_finite() {
                 let dist_aim = sqrt_f64(aim_sq);
-                let proj_aim = dx * fwd[0] + dy * fwd[1] + dz_aim * fwd[2];
-                let dot_aim = (proj_aim / dist_aim).clamp(-1.0, 1.0);
-                let perp_aim = if proj_aim > 0.0 {
-                    sqrt_f64((aim_sq - proj_aim * proj_aim).max(0.0))
-                } else {
-                    dist_aim
-                };
-                if dot_aim > dot_base || (dot_aim == dot_base && perp_aim < perp_base) {
-                    (dot_aim, dist_aim, perp_aim)
+                if dist_aim.is_finite() && dist_aim > 0.0 {
+                    let proj_aim = dx * fwd[0] + dy * fwd[1] + dz_aim * fwd[2];
+                    let dot_aim = (proj_aim / dist_aim).clamp(-1.0, 1.0);
+                    let perp_aim = if proj_aim > 0.0 {
+                        sqrt_f64((aim_sq - proj_aim * proj_aim).max(0.0))
+                    } else {
+                        dist_aim
+                    };
+                    if dot_aim > dot_base || (dot_aim == dot_base && perp_aim < perp_base) {
+                        (dot_aim, dist_aim, perp_aim)
+                    } else {
+                        (dot_base, dist_base, perp_base)
+                    }
                 } else {
                     (dot_base, dist_base, perp_base)
                 }
@@ -6419,7 +6462,14 @@ fn score_interact_candidate_with_unit_ray(
         } else {
             0.0
         };
-    if !raw_score.is_finite() || !total_score.is_finite() {
+    if !raw_score.is_finite()
+        || !total_score.is_finite()
+        || !(best_dist as f32).is_finite()
+        || !(best_perp as f32).is_finite()
+        || !(aim_dot as f32).is_finite()
+        || !(raw_score as f32).is_finite()
+        || !(total_score as f32).is_finite()
+    {
         return None;
     }
 

@@ -2160,6 +2160,9 @@ impl VehicleInstance {
         if remaining <= 0.0 {
             return false;
         }
+        if !self.max_health.is_finite() || self.max_health <= 0.0 {
+            self.max_health = self.chassis.health_at_level(self.level);
+        }
         if !self.health.is_finite() {
             self.health = self.max_health;
         }
@@ -2867,7 +2870,7 @@ impl VehicleInstance {
                 ];
                 let end = [start[0] + rem[0], start[1] + rem[1], start[2] + rem[2]];
                 let hit = world.trace(&shape, start, end);
-                if hit.blocked() {
+                if hit.blocked() && hit.fraction.is_finite() && is_finite_vec3(hit.normal) {
                     let is_earlier = match earliest {
                         None => true,
                         Some((_, prev)) => hit.fraction < prev.fraction,
@@ -2895,9 +2898,11 @@ impl VehicleInstance {
                 let left = (1.0 - safe_f).max(0.0);
                 let rem_x = rem[0] * left;
                 let rem_y = rem[1] * left;
-                let ramp_dz = (-(rem_x * hit.normal[0] + rem_y * hit.normal[1])
-                    / hit.normal[2].max(VEHICLE_WALKABLE_FLOOR_Z))
-                .clamp(0.0, VEHICLE_MAX_STEP_UP_UU);
+                let denom = hit.normal[2].max(VEHICLE_WALKABLE_FLOOR_Z);
+                let raw_ramp_dz = -(rem_x * hit.normal[0] + rem_y * hit.normal[1]) / denom;
+                let ramp_dz = if raw_ramp_dz.is_finite() {
+                    raw_ramp_dz.clamp(0.0, VEHICLE_MAX_STEP_UP_UU)
+                } else { 0.0 };
                 rem = [rem_x, rem_y, ramp_dz + 0.25];
                 continue;
             }
@@ -3259,7 +3264,9 @@ impl VehicleInstance {
             let dx = (local_x.abs() - hx).max(0.0);
             let dy = (local_y.abs() - hy).max(0.0);
             let reach = target.radius_uu + RAM_HULL_PADDING_UU;
-            if dx * dx + dy * dy > reach * reach {
+            let reach_sq = reach * reach;
+            let dist_sq = dx * dx + dy * dy;
+            if !reach.is_finite() || !reach_sq.is_finite() || !dist_sq.is_finite() || dist_sq > reach_sq {
                 continue;
             }
 
@@ -7655,17 +7662,35 @@ impl VehicleBoostFeelState {
         let max_trail = if cfg.max_exhaust_trail_uu.is_finite() && cfg.max_exhaust_trail_uu > 0.0 {
             cfg.max_exhaust_trail_uu
         } else { 115.0 };
-        let trail_len = max_trail * self.flame_intensity_01 * (0.45 + 0.55 * speed_ratio);
+        let flame = if self.flame_intensity_01.is_finite() {
+            self.flame_intensity_01.clamp(0.0, 1.0)
+        } else { 0.0 };
+        let trail_len = max_trail * flame * (0.45 + 0.55 * speed_ratio);
+        let fuel = if self.curve.fuel.is_finite() {
+            self.curve.fuel.clamp(0.0, 1.0)
+        } else { 0.0 };
+        let cooldown = if self.curve.cooldown_remaining_sec.is_finite() {
+            self.curve.cooldown_remaining_sec.max(0.0)
+        } else { 0.0 };
+        let fov_kick = if self.fov_kick_deg.is_finite() {
+            self.fov_kick_deg.clamp(0.0, MAX_BOOST_FOV_KICK_DEG)
+        } else { 0.0 };
+        let cam_lag = if self.camera_lag_offset_uu.is_finite() {
+            self.camera_lag_offset_uu.max(0.0)
+        } else { 0.0 };
+        let heat_tint = if self.exhaust_heat_tint_01.is_finite() {
+            self.exhaust_heat_tint_01.clamp(0.0, 1.0)
+        } else { 0.0 };
         VehicleBoostFeel {
             active: self.curve.active,
             burned_out: self.curve.burned_out,
-            fuel_01: self.curve.fuel.clamp(0.0, 1.0),
-            recharge_delay_remaining_sec: self.curve.cooldown_remaining_sec.max(0.0),
-            fov_kick_deg: self.fov_kick_deg.clamp(0.0, MAX_BOOST_FOV_KICK_DEG),
-            camera_lag_offset_uu: self.camera_lag_offset_uu.max(0.0),
-            flame_intensity_01: self.flame_intensity_01.clamp(0.0, 1.0),
+            fuel_01: fuel,
+            recharge_delay_remaining_sec: cooldown,
+            fov_kick_deg: fov_kick,
+            camera_lag_offset_uu: cam_lag,
+            flame_intensity_01: flame,
             exhaust_trail_length_uu: if trail_len.is_finite() { trail_len.max(0.0) } else { 0.0 },
-            exhaust_heat_tint_01: self.exhaust_heat_tint_01.clamp(0.0, 1.0),
+            exhaust_heat_tint_01: heat_tint,
         }
     }
 
@@ -7802,7 +7827,18 @@ impl VehicleTurretElevationLimits {
             }
             _ => raw_yaw,
         };
-        let clamped_pitch = raw_pitch.clamp(self.min_pitch_rad, self.max_pitch_rad);
+        let min_p = if self.min_pitch_rad.is_finite() {
+            self.min_pitch_rad
+        } else {
+            TURRET_MIN_PITCH_RAD
+        };
+        let max_p = if self.max_pitch_rad.is_finite() {
+            self.max_pitch_rad
+        } else {
+            TURRET_MAX_PITCH_RAD
+        };
+        let (lo, hi) = if min_p <= max_p { (min_p, max_p) } else { (max_p, min_p) };
+        let clamped_pitch = raw_pitch.clamp(lo, hi);
         (clamped_yaw, clamped_pitch)
     }
 }
@@ -8141,13 +8177,21 @@ pub fn evaluate_roadkill_splatter(
     } else {
         RAM_IMPACT_MIN_SPEED_UU
     };
-    let planar_sq = safe_vel[0] * safe_vel[0] + safe_vel[1] * safe_vel[1];
-    let speed_uu_s = if planar_sq.is_finite() && planar_sq > 0.0 {
-        sqrt_f64(planar_sq) as f32
+    let abs_max = safe_vel[0].abs().max(safe_vel[1].abs());
+    let speed_f64 = if abs_max > 0.0 {
+        let sx = safe_vel[0] / abs_max;
+        let sy = safe_vel[1] / abs_max;
+        let mag = abs_max * sqrt_f64(sx * sx + sy * sy);
+        if mag.is_finite() {
+            mag.min(MAX_VEHICLE_PLANAR_SPEED_UU)
+        } else {
+            MAX_VEHICLE_PLANAR_SPEED_UU
+        }
     } else { 0.0 };
+    let speed_uu_s = speed_f64 as f32;
     if !speed_uu_s.is_finite() || speed_uu_s < threshold {
         return VehicleRoadkillResult {
-            impact_speed_uu_s: speed_uu_s.max(0.0),
+            impact_speed_uu_s: if speed_uu_s.is_finite() { speed_uu_s.max(0.0) } else { 0.0 },
             ..VehicleRoadkillResult::default()
         };
     }
@@ -8164,13 +8208,18 @@ pub fn evaluate_roadkill_splatter(
     let damage = RAM_DAMAGE_BASE_AT_TOP_SPEED * speed_ratio * mass_mult * level_scale(level) * splatter_mult;
 
     let fwd = [cos_f64(safe_yaw), sin_f64(safe_yaw)];
-    let motion_dir = if f64::from(speed_uu_s) > 1e-3 {
-        [safe_vel[0] / f64::from(speed_uu_s), safe_vel[1] / f64::from(speed_uu_s)]
+    let motion_dir = if abs_max > 1e-3 {
+        let raw_len = abs_max * sqrt_f64((safe_vel[0] / abs_max) * (safe_vel[0] / abs_max) + (safe_vel[1] / abs_max) * (safe_vel[1] / abs_max));
+        if raw_len.is_finite() && raw_len > 1e-3 {
+            [safe_vel[0] / raw_len, safe_vel[1] / raw_len]
+        } else {
+            fwd
+        }
     } else {
         fwd
     };
     let off_len = sqrt_f64(safe_off[0] * safe_off[0] + safe_off[1] * safe_off[1]);
-    let radial = if off_len > 1e-3 {
+    let radial = if off_len.is_finite() && off_len > 1e-3 {
         [safe_off[0] / off_len, safe_off[1] / off_len]
     } else {
         motion_dir
@@ -8178,7 +8227,7 @@ pub fn evaluate_roadkill_splatter(
     let bx = motion_dir[0] * 0.72 + radial[0] * 0.28;
     let by = motion_dir[1] * 0.72 + radial[1] * 0.28;
     let bl = sqrt_f64(bx * bx + by * by);
-    let dir = if bl > 1e-6 { [bx / bl, by / bl] } else { motion_dir };
+    let dir = if bl.is_finite() && bl > 1e-6 { [bx / bl, by / bl] } else { motion_dir };
 
     let kb_horiz = RAM_KNOCKBACK_BASE_UU_S
         * (0.50 + 0.85 * f64::from(speed_ratio).min(2.0))
@@ -8199,7 +8248,7 @@ pub fn evaluate_roadkill_splatter(
         splatter,
         impact_speed_uu_s: speed_uu_s,
         damage: if damage.is_finite() { damage.max(0.0) } else { 0.0 },
-        knockback_impulse_uu: [dir[0] * kb_horiz, dir[1] * kb_horiz, kb_up],
+        knockback_impulse_uu: sanitize_vec3_f64([dir[0] * kb_horiz, dir[1] * kb_horiz, kb_up], [0.0; 3]),
         hitstop_sec,
         camera_shake_01,
     }
@@ -8236,15 +8285,14 @@ impl VehicleInstance {
         target_pos: [f64; 3],
         speed_threshold_uu_s: f32,
     ) -> VehicleRoadkillResult {
-        if self.destroyed {
+        if self.destroyed || !is_finite_vec3(target_pos) {
             return VehicleRoadkillResult::default();
         }
         let safe_pos = sanitize_vec3_f64(self.position, [0.0, 0.0, 0.0]);
-        let safe_target = sanitize_vec3_f64(target_pos, safe_pos);
         let offset = [
-            safe_target[0] - safe_pos[0],
-            safe_target[1] - safe_pos[1],
-            safe_target[2] - safe_pos[2],
+            target_pos[0] - safe_pos[0],
+            target_pos[1] - safe_pos[1],
+            target_pos[2] - safe_pos[2],
         ];
         evaluate_roadkill_splatter(
             self.chassis,
