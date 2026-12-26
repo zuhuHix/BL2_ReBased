@@ -99,6 +99,63 @@ thread_local! {
         const { RefCell::new(BTreeMap::new()) };
     static WAVE17_DRAWER_STATE_MAP: RefCell<BTreeMap<usize, DrawerWave17Entry>> =
         const { RefCell::new(BTreeMap::new()) };
+    static WAVE32_DRAWER_STATE_MAP: RefCell<BTreeMap<usize, DrawerWave32Entry>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+/// ABA-safe `Weak`-liveness-pruned per-[`PlayDrawer`] Wave 32 live camera feel & boss title-card
+/// camera blend state (`CameraFeelState`, `CombatCameraFeel`, `BossCardCameraBlend`; **UNVERIFIED**
+/// host camera tunings).
+pub(super) struct DrawerWave32Entry {
+    owner: std::rc::Weak<RefCell<PlayDrawReport>>,
+    pub(super) camera_feel: crate::camera::CameraFeelState,
+    pub(super) combat_feel: crate::camera::CombatCameraFeel,
+    pub(super) boss_card_blend: Option<crate::camera::BossCardCameraBlend>,
+    pub(super) active_boss_card_key: Option<String>,
+    pub(super) last_eye_z_uu: Option<f32>,
+    pub(super) prev_vz_uu_s: f32,
+    pub(super) last_damage_arc_count: usize,
+    pub(super) last_feel_sample: crate::camera::CameraFeelSample,
+    pub(super) last_impulse_sample: crate::camera::CameraImpulseSample,
+    pub(super) last_feel_fov_offset_deg: f32,
+}
+
+impl DrawerWave32Entry {
+    fn new(report: &Rc<RefCell<PlayDrawReport>>, base_fov_deg: f32) -> Self {
+        Self {
+            owner: Rc::downgrade(report),
+            camera_feel: crate::camera::CameraFeelState::new(base_fov_deg),
+            combat_feel: crate::camera::CombatCameraFeel::new(),
+            boss_card_blend: None,
+            active_boss_card_key: None,
+            last_eye_z_uu: None,
+            prev_vz_uu_s: 0.0,
+            last_damage_arc_count: 0,
+            last_feel_sample: crate::camera::CameraFeelSample::default(),
+            last_impulse_sample: crate::camera::CameraImpulseSample::default(),
+            last_feel_fov_offset_deg: 0.0,
+        }
+    }
+
+    fn is_live_for(&self, report: &Rc<RefCell<PlayDrawReport>>) -> bool {
+        self.owner.strong_count() > 0 && std::ptr::eq(self.owner.as_ptr(), Rc::as_ptr(report))
+    }
+
+    fn reset(&mut self) {
+        self.camera_feel.reset();
+        self.combat_feel.reset();
+        if let Some(ref mut blend) = self.boss_card_blend {
+            blend.cancel();
+        }
+        self.boss_card_blend = None;
+        self.active_boss_card_key = None;
+        self.last_eye_z_uu = None;
+        self.prev_vz_uu_s = 0.0;
+        self.last_damage_arc_count = 0;
+        self.last_feel_sample = self.camera_feel.sample();
+        self.last_impulse_sample = crate::camera::CameraImpulseSample::default();
+        self.last_feel_fov_offset_deg = 0.0;
+    }
 }
 
 /// ABA-safe `Weak`-liveness-pruned per-[`PlayDrawer`] Wave 17C–20C live state (`UNVERIFIED`).
@@ -1525,18 +1582,41 @@ impl PlayDrawer {
     /// `0.25 s` per frame to avoid tab-switch jumps) and updates `self.lighting` + `SceneRenderer`.
     /// When `Sanctuary_Light` extended curves are decoded on non-Glacial maps, evaluates
     /// `sample_day_night_extended` + `apply_daynight_extended_sample` while keeping `Glacial_P`'s
-    /// `0.36` twilight anchor path 100% invariant (**UNVERIFIED** live pacing).
+    /// `0.36` twilight anchor path 100% invariant. Also feeds NaN-sanitized night-sky aurora
+    /// borealis parameters into `SceneRenderer::set_aurora_sky` (strict `0.0` during daytime;
+    /// Wave 32, **UNVERIFIED** live pacing).
     pub(in crate::play) fn advance_day_night(&mut self, dt_sec: f32) -> bool {
         let live_tod = self.live_time_of_day.filter(|v| v.is_finite());
         let Some(dn) = self.day_night.as_mut() else {
             if let Some(tod) = live_tod {
-                let sky_strip = if tod <= 1.0 {
-                    tod.clamp(0.0, 1.0) * crate::daynight::SKY_STRIP_TIME_AXIS
+                let (phase_01, sky_strip) = if tod <= 1.0 {
+                    let p = tod.clamp(0.0, 1.0);
+                    (p, p * crate::daynight::SKY_STRIP_TIME_AXIS)
                 } else {
-                    tod.rem_euclid(crate::daynight::SKY_STRIP_TIME_AXIS)
+                    let wrapped = tod.rem_euclid(crate::daynight::SKY_STRIP_TIME_AXIS);
+                    (wrapped / crate::daynight::SKY_STRIP_TIME_AXIS, wrapped)
                 };
+                let preset = crate::daynight::PandoraSkyPreset::for_map(&self.map_name);
+                let hour = crate::daynight::cycle_fraction_to_hour(phase_01);
+                let atmo = crate::daynight::evaluate_pandora_lighting(preset, hour);
+                let celestial = crate::daynight::CelestialSkyState::from_atmosphere(
+                    &atmo,
+                    self.vfx_sim_time.as_secs_f64(),
+                );
+                let aurora = crate::render::AuroraSkyParams::from_celestial_sky(&celestial);
+                let gated_intensity = if aurora.intensity > 1e-4 {
+                    aurora.intensity
+                } else {
+                    0.0
+                };
+                self.lighting.fog.aurora_primary_rgb = aurora.primary_rgb;
+                self.lighting.fog.aurora_secondary_rgb = aurora.secondary_rgb;
+                self.lighting.fog.aurora_ribbon_phase = aurora.ribbon_phase;
+                self.lighting.fog.aurora_intensity = gated_intensity;
+                let resolved_aurora = super::draw_world::resolve_aurora_sky_params(&self.lighting);
                 if let Some(renderer) = self.renderer.as_mut() {
                     renderer.set_sky_time_of_day(Some(sky_strip));
+                    renderer.set_aurora_sky(resolved_aurora);
                 }
                 return true;
             }
@@ -1595,9 +1675,11 @@ impl PlayDrawer {
             let rim = self.lighting.rim_color();
             let next_lighting = Lighting::from_scene(&sampled_lights).with_rim_color(rim);
             self.lighting = next_lighting;
+            let aurora_params = super::draw_world::resolve_aurora_sky_params(&next_lighting);
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer.set_lighting(next_lighting);
                 renderer.set_sky_time_of_day(forced_sky_strip.or(ext_sample.base.sky_time_of_day));
+                renderer.set_aurora_sky(aurora_params);
             }
             return true;
         }
@@ -1645,13 +1727,53 @@ impl PlayDrawer {
                     renderer.set_sky_time_of_day(Some(sky_tod));
                 }
             }
+        } else {
+            // Core Day/Night cycle without extended curves: propagate ONLY the 4 sanitized
+            // night-sky aurora fields (strict 0.0 during daytime -> zero daytime regression;
+            // Wave 32, **UNVERIFIED**).
+            let (_, _, celestial) =
+                dn.cycle.sample_celestial_at(preset, dn.elapsed_sec, sim_elapsed);
+            let aurora = crate::render::AuroraSkyParams::from_celestial_sky(&celestial);
+            next_lighting.fog.aurora_primary_rgb = aurora.primary_rgb;
+            next_lighting.fog.aurora_secondary_rgb = aurora.secondary_rgb;
+            next_lighting.fog.aurora_ribbon_phase = aurora.ribbon_phase;
+            next_lighting.fog.aurora_intensity = if aurora.intensity > 1e-4 {
+                aurora.intensity
+            } else {
+                0.0
+            };
         }
         self.lighting = next_lighting;
+        let aurora_params = super::draw_world::resolve_aurora_sky_params(&next_lighting);
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.set_lighting(next_lighting);
             renderer.set_sky_time_of_day(forced_sky_strip.or(sample.sky_time_of_day));
+            renderer.set_aurora_sky(aurora_params);
         }
         true
+    }
+
+    /// Public entry point for advancing the live Pandora Day/Night & aurora sky state by `dt_sec`
+    /// (Wave 32, **UNVERIFIED**).
+    pub fn advance_day_night_live(&mut self, dt_sec: f32) -> bool {
+        self.advance_day_night(dt_sec)
+    }
+
+    /// Extracts NaN-sanitized [`crate::render::AuroraSkyParams`] from `lighting`, guaranteeing
+    /// strict `0.0` emission during daytime or when `aurora_intensity <= 1e-4` (Wave 32; **UNVERIFIED**).
+    pub fn resolve_aurora_sky_params(lighting: &Lighting) -> crate::render::AuroraSkyParams {
+        super::draw_world::resolve_aurora_sky_params(lighting)
+    }
+
+    /// Returns the active sanitized [`crate::render::AuroraSkyParams`] resolved from the attached
+    /// [`SceneRenderer`] (when present) or current [`Lighting`] (strict `0.0` during daytime;
+    /// Wave 32, **UNVERIFIED**).
+    pub fn active_aurora_sky_params(&self) -> crate::render::AuroraSkyParams {
+        if let Some(renderer) = self.renderer.as_ref() {
+            renderer.aurora_sky()
+        } else {
+            super::draw_world::resolve_aurora_sky_params(&self.lighting)
+        }
     }
 
     /// Sets or clears the Front-End Options menu state directly (also used by headless GPU proof
@@ -2410,6 +2532,7 @@ impl PlayDrawer {
         let next = map_name.into();
         if self.map_name != next {
             self.reset_camera_post_process_transition();
+            self.reset_wave32_camera_state();
         }
         self.map_name = next;
         self
@@ -3196,6 +3319,7 @@ impl PlayDrawer {
         self.vfx_state = VfxState::new();
         self.transient_lights = TransientLightPool::new();
         self.render_interp = RenderFrameInterpolator::new();
+        self.reset_wave32_camera_state();
         self.clear_transient_map_presentation_state(entering_front_end);
         if entering_front_end {
             match self.front_end_menu.as_mut() {
@@ -3711,6 +3835,358 @@ impl PlayDrawer {
                 )
             })
         })
+    }
+
+    pub(super) fn with_wave32_drawer_mut<R>(
+        &self,
+        f: impl FnOnce(&mut DrawerWave32Entry) -> R,
+    ) -> R {
+        let key = Rc::as_ptr(&self.report) as usize;
+        let base_fov = self.fov_deg as f32;
+        WAVE32_DRAWER_STATE_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, entry| entry.owner.strong_count() > 0);
+            let needs_fresh = guard
+                .get(&key)
+                .is_none_or(|entry| !entry.is_live_for(&self.report));
+            if needs_fresh {
+                guard.insert(key, DrawerWave32Entry::new(&self.report, base_fov));
+            }
+            if let Some(entry) = guard.get_mut(&key) {
+                f(entry)
+            } else {
+                let mut fallback = DrawerWave32Entry::new(&self.report, base_fov);
+                f(&mut fallback)
+            }
+        })
+    }
+
+    pub(super) fn with_wave32_drawer_ref<R>(
+        &self,
+        f: impl FnOnce(Option<&DrawerWave32Entry>) -> R,
+    ) -> R {
+        let key = Rc::as_ptr(&self.report) as usize;
+        WAVE32_DRAWER_STATE_MAP.with(|map| {
+            let guard = map.borrow();
+            let live = guard
+                .get(&key)
+                .filter(|entry| entry.is_live_for(&self.report));
+            f(live)
+        })
+    }
+
+    /// Cleanly resets live Wave 32 [`crate::camera::CameraFeelState`],
+    /// [`crate::camera::CombatCameraFeel`], and [`crate::camera::BossCardCameraBlend`] on map
+    /// load, Fast Travel, or return to Main Menu (**UNVERIFIED**).
+    pub fn reset_wave32_camera_state(&mut self) {
+        self.with_wave32_drawer_mut(DrawerWave32Entry::reset);
+    }
+
+    /// Cancels any active [`crate::camera::BossCardCameraBlend`] without disturbing player aim
+    /// (used when `view.fly`, Matinee director camera, or wake-up intro takes ownership; **UNVERIFIED**).
+    pub(super) fn cancel_wave32_boss_card_blend(&mut self) {
+        self.with_wave32_drawer_mut(|entry| {
+            if let Some(ref mut blend) = entry.boss_card_blend {
+                blend.cancel();
+            }
+            entry.boss_card_blend = None;
+            entry.active_boss_card_key = None;
+        });
+    }
+
+    /// Triggers a landing-impact camera dip directly on this drawer's live
+    /// [`crate::camera::CameraFeelState`] (**UNVERIFIED** host camera feel).
+    pub fn trigger_camera_landing_impact(&mut self, impact_speed_uu_s: f32) -> f32 {
+        self.with_wave32_drawer_mut(|entry| entry.camera_feel.trigger_landing_dip(impact_speed_uu_s))
+    }
+
+    /// Triggers a directional damage hit-flinch directly on this drawer's live
+    /// [`crate::camera::CameraFeelState`] (**UNVERIFIED** host camera feel).
+    pub fn trigger_camera_damage_flinch(&mut self, right: f32, forward: f32, intensity: f32) {
+        self.with_wave32_drawer_mut(|entry| {
+            entry
+                .camera_feel
+                .trigger_damage_flinch(right, forward, intensity);
+        });
+    }
+
+    /// Returns the latest finite [`crate::camera::CameraFeelSample`] evaluated by this drawer
+    /// (**UNVERIFIED**).
+    pub fn active_camera_feel_sample(&self) -> crate::camera::CameraFeelSample {
+        self.with_wave32_drawer_ref(|e| e.map_or_else(Default::default, |st| st.last_feel_sample))
+    }
+
+    /// Returns the latest finite [`crate::camera::CameraImpulseSample`] evaluated by this drawer
+    /// (**UNVERIFIED**).
+    pub fn active_camera_impulse_sample(&self) -> crate::camera::CameraImpulseSample {
+        self.with_wave32_drawer_ref(|e| {
+            e.map_or_else(Default::default, |st| st.last_impulse_sample)
+        })
+    }
+
+    /// Returns the latest finite additive FOV offset (degrees) produced by live
+    /// [`crate::camera::CameraFeelState`] / [`crate::camera::CombatCameraFeel`] (`0.0` when idle;
+    /// **UNVERIFIED**).
+    pub fn active_camera_feel_fov_offset_deg(&self) -> f32 {
+        self.with_wave32_drawer_ref(|e| e.map_or(0.0, |st| st.last_feel_fov_offset_deg))
+    }
+
+    /// True while a smooth [`crate::camera::BossCardCameraBlend`] transition is active on this
+    /// drawer (**UNVERIFIED**).
+    pub fn is_boss_card_camera_blend_active(&self) -> bool {
+        self.with_wave32_drawer_ref(|e| {
+            e.and_then(|st| st.boss_card_blend.as_ref())
+                .is_some_and(crate::camera::BossCardCameraBlend::is_active)
+        })
+    }
+
+    /// Returns the latest evaluated [`ViewPose`] stored on this drawer (for diagnostics/E2E tests).
+    pub fn current_view_pose(&self) -> Option<ViewPose> {
+        self.view
+    }
+
+    /// Returns the active boss title-card / Matinee camera FOV override in degrees, if any.
+    pub fn current_title_card_fov_deg(&self) -> Option<f64> {
+        self.title_card_fov_deg
+    }
+
+    /// Evaluates live Wave 32 [`crate::camera::BossCardCameraBlend`] + [`crate::camera::BossCameraPose`]
+    /// and [`crate::camera::CameraFeelState`] / [`crate::camera::CameraImpulseSample`] on top of
+    /// `base_view` with guaranteed finite, clamped angle & FOV offsets that never block manual
+    /// player aim (**UNVERIFIED** host camera feel).
+    pub(super) fn evaluate_wave32_live_camera(
+        &mut self,
+        base_view: ViewPose,
+        snapshot: &Snapshot,
+        dt_sec: f32,
+    ) -> (ViewPose, Option<f64>) {
+        let base_fov = snapshot
+            .effective_fov_deg
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .unwrap_or(self.fov_deg as f32);
+        let safe_dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.min(0.25)
+        } else {
+            0.0
+        };
+        let live_player_pose = crate::camera::BossCameraPose::from_eye_rotator_fov(
+            base_view.eye,
+            base_view.rotation,
+            base_fov,
+        );
+
+        // 1. Boss intro title-card smooth camera blend (`BossCardCameraBlend` + `BossCameraPose`).
+        let boss_actor = snapshot.boss_intro_card.as_ref().and_then(|_| {
+            snapshot
+                .story_actors
+                .iter()
+                .find(|a| {
+                    a.visible
+                        && a.anim_role == StoryAnimRole::TitleCard
+                        && a.archetype.is_boss()
+                })
+                .or_else(|| {
+                    snapshot
+                        .story_actors
+                        .iter()
+                        .find(|a| a.visible && a.anim_role == StoryAnimRole::TitleCard)
+                })
+        });
+
+        let boss_result = self.with_wave32_drawer_mut(|entry| {
+            if let (Some(card), Some(actor)) = (snapshot.boss_intro_card.as_ref(), boss_actor) {
+                let target_fov = title_card_fov_deg(card.progress);
+                let target_view = title_view(base_view, actor, target_fov);
+                let boss_pose = crate::camera::BossCameraPose::from_eye_rotator_fov(
+                    target_view.eye,
+                    target_view.rotation,
+                    target_fov as f32,
+                );
+                let card_key = if !card.boss_id.trim().is_empty() {
+                    card.boss_id.trim()
+                } else {
+                    card.title.trim()
+                };
+                let needs_start = entry.boss_card_blend.is_none()
+                    || entry.active_boss_card_key.as_deref() != Some(card_key);
+                if needs_start {
+                    entry.boss_card_blend = Some(crate::camera::BossCardCameraBlend::start(
+                        live_player_pose,
+                        boss_pose,
+                        0.35,
+                        1.60,
+                        0.40,
+                    ));
+                    entry.active_boss_card_key = Some(card_key.to_string());
+                }
+                if let Some(ref mut blend) = entry.boss_card_blend {
+                    let pose = blend.advance(safe_dt, live_player_pose);
+                    let (eye, rot, fov_f32) = pose.to_eye_rotator_fov();
+                    entry.last_feel_fov_offset_deg = 0.0;
+                    return Some((
+                        ViewPose {
+                            eye,
+                            rotation: rot,
+                            fly: base_view.fly,
+                        },
+                        Some(f64::from(fov_f32).clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG)),
+                    ));
+                }
+            } else if let Some(ref mut blend) = entry.boss_card_blend {
+                if blend.is_active() {
+                    let pose = blend.advance(safe_dt, live_player_pose);
+                    let (eye, rot, fov_f32) = pose.to_eye_rotator_fov();
+                    let still_active = blend.is_active();
+                    if !still_active {
+                        entry.boss_card_blend = None;
+                        entry.active_boss_card_key = None;
+                    }
+                    entry.last_feel_fov_offset_deg = 0.0;
+                    return Some((
+                        ViewPose {
+                            eye,
+                            rotation: rot,
+                            fly: base_view.fly,
+                        },
+                        still_active
+                            .then(|| f64::from(fov_f32).clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG)),
+                    ));
+                } else {
+                    entry.boss_card_blend = None;
+                    entry.active_boss_card_key = None;
+                }
+            }
+            None
+        });
+        if let Some(res) = boss_result {
+            return res;
+        }
+
+        // 2. Dynamic first-person camera feel (`CameraFeelState` + `CombatCameraFeel` + `CameraImpulseSample`).
+        let paused = snapshot.pause_menu.is_some()
+            || snapshot.front_end_menu.is_some()
+            || snapshot.inventory_ui.is_some()
+            || snapshot.vendor_ui.is_some()
+            || self.fast_travel_menu.is_some();
+        let is_ads = snapshot.active_ads_blend.is_finite() && snapshot.active_ads_blend > 0.05;
+        let feel_input = crate::camera::CameraFeelInput {
+            base_fov_deg: self.fov_deg as f32,
+            is_sprinting: !paused && snapshot.player_sprinting,
+            is_ads: !paused && is_ads,
+            ads_zoom_fov_deg: snapshot
+                .effective_fov_deg
+                .filter(|f| f.is_finite() && *f > 0.0)
+                .unwrap_or(50.0),
+        };
+
+        let impulse = self.with_wave32_drawer_mut(|entry| {
+            // Landing impact detection from vertical eye velocity settling onto ground.
+            if !paused && base_view.eye[2].is_finite() {
+                if let Some(prev_z) = entry.last_eye_z_uu
+                    && safe_dt > 1e-4
+                {
+                    let dz = base_view.eye[2] - prev_z;
+                    if dz.is_finite() && dz.abs() < 300.0 {
+                        let cur_vz = dz / safe_dt;
+                        if entry.prev_vz_uu_s <= -crate::camera::LANDING_DIP_MIN_IMPACT_SPEED_UU_S
+                            && cur_vz >= -40.0
+                        {
+                            let _ = entry.camera_feel.trigger_landing_dip(-entry.prev_vz_uu_s);
+                        }
+                        entry.prev_vz_uu_s = cur_vz;
+                    } else {
+                        entry.prev_vz_uu_s = 0.0;
+                    }
+                }
+                entry.last_eye_z_uu = Some(base_view.eye[2]);
+            }
+
+            if !paused {
+                // Fresh incoming directional damage arc -> directional hit-flinch impulse.
+                let arc_count = snapshot.directional_damage.len();
+                if arc_count > entry.last_damage_arc_count {
+                    for arc in snapshot
+                        .directional_damage
+                        .iter()
+                        .skip(entry.last_damage_arc_count)
+                    {
+                        if arc.relative_yaw_rad.is_finite() && arc.alpha.is_finite() {
+                            let right = ow_core::num::sin_f64(f64::from(arc.relative_yaw_rad)) as f32;
+                            let forward = ow_core::num::cos_f64(f64::from(arc.relative_yaw_rad)) as f32;
+                            let intensity = if arc.is_shield_hit { 0.55 } else { 0.85 };
+                            entry.camera_feel.trigger_damage_flinch(right, forward, intensity);
+                        }
+                    }
+                }
+                entry.last_damage_arc_count = arc_count;
+
+                // Weapon fire subtle upward recoil kick.
+                if snapshot.shot.is_some_and(|s| s.this_frame) {
+                    entry.camera_feel.trigger_damage_flinch(0.0, 1.0, 0.22);
+                }
+
+                // Melee punch / Phaselock cast camera impulses.
+                match snapshot.arms_action {
+                    Some(ArmsAction::Melee) => entry.combat_feel.trigger_melee_punch(true),
+                    Some(ArmsAction::PhaselockCast) => entry.combat_feel.trigger_phaselock_pulse(),
+                    _ => {}
+                }
+
+                // Nearby elemental/explosion bursts -> quadratic falloff camera trauma shake.
+                for &(center, _elem, radius) in &snapshot.elemental_bursts {
+                    if center.iter().all(|c| c.is_finite())
+                        && base_view.eye.iter().all(|c| c.is_finite())
+                    {
+                        let dx = f64::from(center[0]) - f64::from(base_view.eye[0]);
+                        let dy = f64::from(center[1]) - f64::from(base_view.eye[1]);
+                        let dz = f64::from(center[2]) - f64::from(base_view.eye[2]);
+                        let dist_sq = dx * dx + dy * dy + dz * dz;
+                        if dist_sq.is_finite() {
+                            let dist_uu = ow_core::num::sqrt_f64(dist_sq) as f32;
+                            let shake_radius = if radius.is_finite() && radius > 0.0 {
+                                (radius * 1.8).clamp(256.0, 1800.0)
+                            } else {
+                                600.0
+                            };
+                            let _ = entry
+                                .camera_feel
+                                .add_explosion_shake(dist_uu, shake_radius, 0.45);
+                        }
+                    }
+                }
+            }
+
+            let step_dt = if paused { 0.0 } else { safe_dt };
+            let feel_sample = entry.camera_feel.tick(&feel_input, step_dt);
+            let combat_sample = entry.combat_feel.tick(step_dt);
+            let combined = feel_sample.combine_with_combat_impulse(&combat_sample);
+            entry.last_feel_sample = feel_sample;
+            entry.last_impulse_sample = combined;
+            entry.last_feel_fov_offset_deg = if combined.fov_offset_deg.is_finite() {
+                combined.fov_offset_deg.clamp(-15.0, 15.0)
+            } else {
+                0.0
+            };
+            combined
+        });
+
+        let has_pose_offset = impulse.eye_height_offset_uu.abs() > 1e-4
+            || impulse.pitch_offset_deg.abs() > 1e-4
+            || impulse.yaw_offset_deg.abs() > 1e-4
+            || impulse.roll_offset_deg.abs() > 1e-4;
+        if has_pose_offset {
+            let (eye, rot) = impulse.apply_to_eye_and_rotator(base_view.eye, base_view.rotation);
+            (
+                ViewPose {
+                    eye,
+                    rotation: rot,
+                    fly: base_view.fly,
+                },
+                None,
+            )
+        } else {
+            (base_view, None)
+        }
     }
 
     pub(super) fn with_wave17_drawer_mut<R>(
