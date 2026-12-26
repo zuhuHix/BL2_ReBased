@@ -353,6 +353,22 @@ pub struct Door {
     pub attachments: Vec<DoorAttachment>,
 }
 
+/// Sanitizes a door progress value into `0.0..=1.0`, falling back cleanly on non-finite values.
+#[inline]
+fn sanitize_progress(p: f32, fallback: f32) -> f32 {
+    if p.is_finite() { p.clamp(0.0, 1.0) } else { fallback }
+}
+
+#[inline]
+fn finite_f32_or(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
+}
+
+#[inline]
+fn finite_f64_non_neg(v: f64) -> f64 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
 impl Door {
     /// Constructs a synthetic sliding door for integration tests and deterministic host fixtures.
     pub fn synthetic_sliding(
@@ -365,6 +381,13 @@ impl Door {
         story_tag: Option<String>,
         collision_source: Option<u32>,
     ) -> Self {
+        let pos = pos.map(|c| finite_f32_or(c, 0.0));
+        let delta_local = delta_local.map(|c| finite_f32_or(c, 0.0));
+        let travel_seconds = if travel_seconds.is_finite() && travel_seconds > 0.05 {
+            travel_seconds
+        } else {
+            DEFAULT_DOOR_TRAVEL_SECONDS
+        };
         let local_min = [-40.0, -40.0, 0.0];
         let local_max = [40.0, 40.0, 180.0];
         let world_min = [pos[0] + local_min[0], pos[1] + local_min[1], pos[2] + local_min[2]];
@@ -381,7 +404,7 @@ impl Door {
             local_min,
             local_max,
             motion: DoorMotion::Slide { delta_local },
-            travel_seconds: travel_seconds.max(0.05),
+            travel_seconds,
             phase: DoorPhase::Closed,
             progress: 0.0,
             collision_source,
@@ -410,9 +433,16 @@ impl Door {
         story_tag: Option<String>,
         collision_source: Option<u32>,
     ) -> Self {
-        let hx = half_extents_xy[0].abs().max(20.0);
-        let hy = half_extents_xy[1].abs().max(20.0);
-        let hz = deck_thickness_z.abs().max(4.0);
+        let pos = pos.map(|c| finite_f32_or(c, 0.0));
+        let hx = finite_f32_or(half_extents_xy[0], 20.0).abs().max(20.0);
+        let hy = finite_f32_or(half_extents_xy[1], 20.0).abs().max(20.0);
+        let hz = finite_f32_or(deck_thickness_z, 4.0).abs().max(4.0);
+        let travel_z = finite_f32_or(travel_z, 0.0);
+        let travel_seconds = if travel_seconds.is_finite() && travel_seconds > 0.05 {
+            travel_seconds
+        } else {
+            DEFAULT_DOOR_TRAVEL_SECONDS
+        };
         let local_min = [-hx, -hy, -hz];
         let local_max = [hx, hy, 0.0];
         let world_min = [pos[0] + local_min[0], pos[1] + local_min[1], pos[2] + local_min[2]];
@@ -431,7 +461,7 @@ impl Door {
             motion: DoorMotion::Slide {
                 delta_local: [0.0, 0.0, travel_z],
             },
-            travel_seconds: travel_seconds.max(0.05),
+            travel_seconds,
             phase: DoorPhase::Closed,
             progress: 0.0,
             collision_source,
@@ -477,17 +507,32 @@ impl Door {
                 pivot_local,
                 axis_local,
                 open_angle_rad,
-            } => rotation_around_pivot(pivot_local, axis_local, f64::from(open_angle_rad) * t),
-            DoorMotion::Slide { delta_local } => Affine {
-                rows: Affine::IDENTITY.rows,
-                translation: [
-                    f64::from(delta_local[0]) * t,
-                    f64::from(delta_local[1]) * t,
-                    f64::from(delta_local[2]) * t,
-                ],
-            },
+            } => {
+                let angle = if open_angle_rad.is_finite() {
+                    f64::from(open_angle_rad) * t
+                } else {
+                    0.0
+                };
+                rotation_around_pivot(pivot_local, axis_local, angle)
+            }
+            DoorMotion::Slide { delta_local } => {
+                let dx = if delta_local[0].is_finite() { f64::from(delta_local[0]) * t } else { 0.0 };
+                let dy = if delta_local[1].is_finite() { f64::from(delta_local[1]) * t } else { 0.0 };
+                let dz = if delta_local[2].is_finite() { f64::from(delta_local[2]) * t } else { 0.0 };
+                Affine {
+                    rows: Affine::IDENTITY.rows,
+                    translation: [dx, dy, dz],
+                }
+            }
         };
-        local_motion.then(&self.rest_affine)
+        let out = local_motion.then(&self.rest_affine);
+        if out.is_finite() {
+            out
+        } else if self.rest_affine.is_finite() {
+            self.rest_affine
+        } else {
+            Affine::IDENTITY
+        }
     }
 
     /// Evaluates the door's column-major 4x4 engine world matrix at eased progress `eased`.
@@ -534,14 +579,24 @@ impl Door {
                 axis_local,
                 open_angle_rad,
             } => {
-                let angle = f64::from(open_angle_rad) * t + f64::from(LOCKED_BOUNCE_ANGLE_RAD) * b;
+                let base_angle = if open_angle_rad.is_finite() {
+                    f64::from(open_angle_rad) * t
+                } else {
+                    0.0
+                };
+                let angle = base_angle + f64::from(LOCKED_BOUNCE_ANGLE_RAD) * b;
                 rotation_around_pivot(pivot_local, axis_local, angle)
             }
             DoorMotion::Slide { delta_local } => {
-                let dx = f64::from(delta_local[0]);
-                let dy = f64::from(delta_local[1]);
-                let dz = f64::from(delta_local[2]);
-                let len = sqrt_f64(dx * dx + dy * dy + dz * dz);
+                let dx = if delta_local[0].is_finite() { f64::from(delta_local[0]) } else { 0.0 };
+                let dy = if delta_local[1].is_finite() { f64::from(delta_local[1]) } else { 0.0 };
+                let dz = if delta_local[2].is_finite() { f64::from(delta_local[2]) } else { 0.0 };
+                let len_sq = dx * dx + dy * dy + dz * dz;
+                let len = if len_sq.is_finite() && len_sq > 0.0 {
+                    sqrt_f64(len_sq)
+                } else {
+                    0.0
+                };
                 let (nx, ny, nz) = if len.is_finite() && len > 1e-6 {
                     (dx / len, dy / len, dz / len)
                 } else {
@@ -554,7 +609,14 @@ impl Door {
                 }
             }
         };
-        local_motion.then(&self.rest_affine)
+        let out = local_motion.then(&self.rest_affine);
+        if out.is_finite() {
+            out
+        } else if self.rest_affine.is_finite() {
+            self.rest_affine
+        } else {
+            Affine::IDENTITY
+        }
     }
 
     /// Evaluates the world-space rigid/affine delta transform (`rest_affine^-1 * affine_at(eased)`)
@@ -726,9 +788,14 @@ impl Door {
     }
 
     fn refresh_world_bounds(&mut self, affine: &Affine) {
+        if !affine.is_finite() {
+            return;
+        }
         let (wmin, wmax) = transform_aabb(self.local_min, self.local_max, affine);
-        self.world_min = wmin;
-        self.world_max = wmax;
+        if wmin.iter().chain(&wmax).all(|c| c.is_finite()) {
+            self.world_min = wmin;
+            self.world_max = wmax;
+        }
     }
 }
 
@@ -1760,13 +1827,17 @@ impl DoorsState {
                 return None;
             }
             if matches!(door.phase, DoorPhase::Closed | DoorPhase::Closing(_)) {
-                door.phase = DoorPhase::Opening(door.progress);
+                let safe_p = sanitize_progress(door.progress, 0.0);
+                door.progress = safe_p;
+                door.phase = DoorPhase::Opening(safe_p);
                 Some(DoorAudioCue::Open)
             } else {
                 None
             }
         } else if matches!(door.phase, DoorPhase::Open | DoorPhase::Opening(_)) {
-            door.phase = DoorPhase::Closing(door.progress);
+            let safe_p = sanitize_progress(door.progress, 1.0);
+            door.progress = safe_p;
+            door.phase = DoorPhase::Closing(safe_p);
             Some(DoorAudioCue::Close)
         } else {
             None
@@ -1874,13 +1945,18 @@ impl DoorsState {
         }
         let mut count = 0usize;
         for idx in 0..self.doors.len() {
-            let matched = self.doors[idx]
+            let Some(door) = self.doors.get(idx) else {
+                continue;
+            };
+            let matched = door
                 .story_tag
                 .as_deref()
                 .is_some_and(|t| t.eq_ignore_ascii_case(tag));
-            if matched && self.doors[idx].is_locked() {
-                self.locked_bounces[idx] = LockedBounce::trigger();
-                let key = self.doors[idx].key;
+            if matched && door.is_locked() {
+                let key = door.key;
+                if let Some(bounce) = self.locked_bounces.get_mut(idx) {
+                    *bounce = LockedBounce::trigger();
+                }
                 self.push_edge_audio(key, DoorEdgeAudioEvent::LockedRattle);
                 count += 1;
             }
@@ -1929,6 +2005,11 @@ impl DoorsState {
             return None;
         }
         let [fwd, _, _] = rotator_axes(rotation);
+        if !fwd.iter().all(|c| c.is_finite()) {
+            self.aimed = None;
+            self.active_prompt = None;
+            return None;
+        }
         let mut best_ray: Option<(f64, usize)> = None;
         let mut best_cone: Option<(f64, usize)> = None;
 
@@ -2012,7 +2093,7 @@ impl DoorsState {
 
         let winner = best_ray.or(best_cone).map(|(_, idx)| idx);
         self.aimed = winner;
-        self.active_prompt = winner.map(|idx| self.doors[idx].prompt_text());
+        self.active_prompt = winner.and_then(|idx| self.doors.get(idx).map(Door::prompt_text));
         self.active_prompt.clone()
     }
 
@@ -2043,11 +2124,15 @@ impl DoorsState {
         }
         let outcome = match door.phase {
             DoorPhase::Closed | DoorPhase::Closing(_) => {
-                door.phase = DoorPhase::Opening(door.progress);
+                let safe_p = sanitize_progress(door.progress, 0.0);
+                door.progress = safe_p;
+                door.phase = DoorPhase::Opening(safe_p);
                 DoorToggleOutcome::Opened
             }
             DoorPhase::Open | DoorPhase::Opening(_) => {
-                door.phase = DoorPhase::Closing(door.progress);
+                let safe_p = sanitize_progress(door.progress, 1.0);
+                door.progress = safe_p;
+                door.phase = DoorPhase::Closing(safe_p);
                 DoorToggleOutcome::Closed
             }
         };
@@ -2172,7 +2257,9 @@ impl DoorsState {
         let mut cues = Vec::new();
         for idx in 0..self.doors.len() {
             let is_elevator = self.policy_at(idx).class == DoorInteractivityClass::Elevator;
-            let door = &mut self.doors[idx];
+            let Some(door) = self.doors.get_mut(idx) else {
+                continue;
+            };
             if !door.story_tag.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(tag)) {
                 continue;
             }
@@ -2182,7 +2269,9 @@ impl DoorsState {
                     continue;
                 }
                 if matches!(door.phase, DoorPhase::Closed | DoorPhase::Closing(_)) {
-                    door.phase = DoorPhase::Opening(door.progress);
+                    let safe_p = sanitize_progress(door.progress, 0.0);
+                    door.progress = safe_p;
+                    door.phase = DoorPhase::Opening(safe_p);
                     cues.push(DoorAudioCue::Open);
                     let edge = if is_elevator {
                         DoorEdgeAudioEvent::ElevatorStart
@@ -2192,7 +2281,9 @@ impl DoorsState {
                     self.push_edge_audio(key, edge);
                 }
             } else if matches!(door.phase, DoorPhase::Open | DoorPhase::Opening(_)) {
-                door.phase = DoorPhase::Closing(door.progress);
+                let safe_p = sanitize_progress(door.progress, 1.0);
+                door.progress = safe_p;
+                door.phase = DoorPhase::Closing(safe_p);
                 cues.push(DoorAudioCue::Close);
                 let edge = if is_elevator {
                     DoorEdgeAudioEvent::ElevatorStart
@@ -2227,7 +2318,9 @@ impl DoorsState {
         let mut cues = Vec::new();
         for idx in 0..self.doors.len() {
             let is_elevator = self.policy_at(idx).class == DoorInteractivityClass::Elevator;
-            let door = &mut self.doors[idx];
+            let Some(door) = self.doors.get_mut(idx) else {
+                continue;
+            };
             if !door
                 .story_tag
                 .as_deref()
@@ -2238,7 +2331,9 @@ impl DoorsState {
             let key = door.key;
             if target_open {
                 if matches!(door.phase, DoorPhase::Closed | DoorPhase::Closing(_)) {
-                    door.phase = DoorPhase::Opening(door.progress);
+                    let safe_p = sanitize_progress(door.progress, 0.0);
+                    door.progress = safe_p;
+                    door.phase = DoorPhase::Opening(safe_p);
                     cues.push(DoorAudioCue::Open);
                     let edge = if is_elevator {
                         DoorEdgeAudioEvent::ElevatorStart
@@ -2248,7 +2343,9 @@ impl DoorsState {
                     self.push_edge_audio(key, edge);
                 }
             } else if matches!(door.phase, DoorPhase::Open | DoorPhase::Opening(_)) {
-                door.phase = DoorPhase::Closing(door.progress);
+                let safe_p = sanitize_progress(door.progress, 1.0);
+                door.progress = safe_p;
+                door.phase = DoorPhase::Closing(safe_p);
                 cues.push(DoorAudioCue::Close);
                 let edge = if is_elevator {
                     DoorEdgeAudioEvent::ElevatorStart
@@ -2314,7 +2411,9 @@ impl DoorsState {
         let Some((idx, _)) = best else {
             return false;
         };
-        let door = &mut self.doors[idx];
+        let Some(door) = self.doors.get_mut(idx) else {
+            return false;
+        };
         door.story_tag = Some(trimmed.to_string());
         if !door.phase.is_open_or_opening() {
             door.lock_state = lock_state;
@@ -2350,6 +2449,49 @@ impl DoorsState {
             .updates
     }
 
+    /// Advances all animating doors and elevators by `dt` seconds after evaluating any supplied
+    /// [`DoorPassageHoldGuard`] anti-pinch sensors against `occupants` (player & companions).
+    ///
+    /// Whenever an occupant holds a non-elevator, unlocked doorway open while the door is closing,
+    /// the door immediately reverses to [`DoorPhase::Opening`] (emitting a single
+    /// [`DoorEdgeAudioEvent::DoorOpen`] edge cue) so closing panels never trap or pinch occupants
+    /// (**UNVERIFIED** host anti-pinch/clearance rule).
+    pub fn step_with_passage_guards(
+        &mut self,
+        dt: f32,
+        player_location: V3,
+        player_shape: &Shape,
+        occupants: &[DoorPassageOccupant],
+        guards: &mut [DoorPassageHoldGuard],
+    ) -> DoorStepResult {
+        for guard in guards.iter_mut() {
+            let decision = guard.evaluate(dt, occupants);
+            if !decision.hold_open {
+                continue;
+            }
+            let target_key = guard.door_key();
+            for idx in 0..self.doors.len() {
+                if self.policy_at(idx).class == DoorInteractivityClass::Elevator {
+                    continue;
+                }
+                let Some(door) = self.doors.get_mut(idx) else {
+                    continue;
+                };
+                if door.key != target_key || door.is_locked() {
+                    continue;
+                }
+                if matches!(door.phase, DoorPhase::Closing(_)) {
+                    let safe_p = sanitize_progress(door.progress, 0.0);
+                    door.progress = safe_p;
+                    door.phase = DoorPhase::Opening(safe_p);
+                    self.push_edge_audio(target_key, DoorEdgeAudioEvent::DoorOpen);
+                }
+                break;
+            }
+        }
+        self.step_with_rider_carry(dt, player_location, player_shape)
+    }
+
     /// Advances all animating doors and elevators by `dt` seconds, keeping elevator platform
     /// collision permanently enabled across `0.0..=1.0` travel and computing the exact
     /// `rider_carry_delta` for a player standing atop a moving elevator deck (`UNVERIFIED`).
@@ -2372,7 +2514,10 @@ impl DoorsState {
         }
         let (player_radius, player_half_height) = match *player_shape {
             Shape::Cylinder { radius, half_height }
-            | Shape::Capsule { radius, half_height } => (radius.max(0.0), half_height.max(0.0)),
+            | Shape::Capsule { radius, half_height } => (
+                finite_f64_non_neg(radius),
+                finite_f64_non_neg(half_height),
+            ),
             _ => (0.0, 0.0),
         };
         let player_feet_z = player_location[2] - player_half_height;
@@ -2381,7 +2526,9 @@ impl DoorsState {
         let mut updates = Vec::new();
         for idx in 0..self.doors.len() {
             let is_elevator = self.policy_at(idx).class == DoorInteractivityClass::Elevator;
-            let door = &mut self.doors[idx];
+            let Some(door) = self.doors.get_mut(idx) else {
+                continue;
+            };
             let prev_min = door.world_min;
             let prev_max = door.world_max;
             let duration = if door.travel_seconds.is_finite() && door.travel_seconds > 1e-4 {
@@ -2430,7 +2577,18 @@ impl DoorsState {
                     };
                     moved = true;
                 }
-                DoorPhase::Open | DoorPhase::Closed => {}
+                DoorPhase::Open => {
+                    if !door.progress.is_finite() || (door.progress - 1.0).abs() > 1e-6 {
+                        door.progress = 1.0;
+                        moved = true;
+                    }
+                }
+                DoorPhase::Closed => {
+                    if !door.progress.is_finite() || door.progress.abs() > 1e-6 {
+                        door.progress = 0.0;
+                        moved = true;
+                    }
+                }
             }
             if arrived_elevator {
                 Self::push_edge_audio_into(
@@ -2480,50 +2638,63 @@ impl DoorsState {
 
             if moved || collision_changed || bounce_changed {
                 let affine = door.affine_at_with_bounce(smoothstep(door.progress), bounce_factor);
-                if moved {
-                    door.refresh_world_bounds(&affine);
-                    if is_elevator && carried_door_index.is_none() {
-                        let prev_top = f64::from(prev_max[2]);
-                        let pad = player_radius + 4.0;
-                        let on_deck_xy = player_location[0] >= f64::from(prev_min[0]) - pad
-                            && player_location[0] <= f64::from(prev_max[0]) + pad
-                            && player_location[1] >= f64::from(prev_min[1]) - pad
-                            && player_location[1] <= f64::from(prev_max[1]) + pad;
-                        let dz_from_top = player_feet_z - prev_top;
-                        let new_top = f64::from(door.world_max[2]);
-                        let step_dz = new_top - prev_top;
-                        let downward_grace = if step_dz < 0.0 {
-                            step_dz.abs() + 24.0
-                        } else {
-                            24.0
-                        };
-                        if on_deck_xy && dz_from_top >= -12.0 && dz_from_top <= downward_grace {
-                            let prev_cx = 0.5 * (f64::from(prev_min[0]) + f64::from(prev_max[0]));
-                            let prev_cy = 0.5 * (f64::from(prev_min[1]) + f64::from(prev_max[1]));
-                            let new_cx =
-                                0.5 * (f64::from(door.world_min[0]) + f64::from(door.world_max[0]));
-                            let new_cy =
-                                0.5 * (f64::from(door.world_min[1]) + f64::from(door.world_max[1]));
-                            rider_carry_delta = [new_cx - prev_cx, new_cy - prev_cy, step_dz];
-                            carried_door_index = Some(idx);
+                if affine.is_finite() {
+                    if moved {
+                        door.refresh_world_bounds(&affine);
+                        if is_elevator
+                            && carried_door_index.is_none()
+                            && prev_min.iter().chain(&prev_max).all(|c| c.is_finite())
+                            && door.world_min.iter().chain(&door.world_max).all(|c| c.is_finite())
+                        {
+                            let prev_top = f64::from(prev_max[2]);
+                            let pad = player_radius + 4.0;
+                            let on_deck_xy = player_location[0] >= f64::from(prev_min[0]) - pad
+                                && player_location[0] <= f64::from(prev_max[0]) + pad
+                                && player_location[1] >= f64::from(prev_min[1]) - pad
+                                && player_location[1] <= f64::from(prev_max[1]) + pad;
+                            let dz_from_top = player_feet_z - prev_top;
+                            let new_top = f64::from(door.world_max[2]);
+                            let step_dz = new_top - prev_top;
+                            let downward_grace = step_dz.min(0.0).abs() + 24.0;
+                            if on_deck_xy
+                                && dz_from_top.is_finite()
+                                && step_dz.is_finite()
+                                && dz_from_top >= -12.0
+                                && dz_from_top <= downward_grace
+                            {
+                                let prev_cx =
+                                    0.5 * (f64::from(prev_min[0]) + f64::from(prev_max[0]));
+                                let prev_cy =
+                                    0.5 * (f64::from(prev_min[1]) + f64::from(prev_max[1]));
+                                let new_cx = 0.5
+                                    * (f64::from(door.world_min[0]) + f64::from(door.world_max[0]));
+                                let new_cy = 0.5
+                                    * (f64::from(door.world_min[1]) + f64::from(door.world_max[1]));
+                                let cdx = new_cx - prev_cx;
+                                let cdy = new_cy - prev_cy;
+                                if cdx.is_finite() && cdy.is_finite() && step_dz.is_finite() {
+                                    rider_carry_delta = [cdx, cdy, step_dz];
+                                    carried_door_index = Some(idx);
+                                }
+                            }
                         }
                     }
-                }
-                updates.push(DoorTransformUpdate {
-                    key: door.key,
-                    world_matrix: affine.to_engine().cols,
-                    collision_source: door.collision_source,
-                    collision_enabled: door.collision_enabled,
-                });
-                for att in &door.attachments {
-                    let att_affine = att.local_in_door.then(&affine);
-                    if att_affine.is_finite() {
-                        updates.push(DoorTransformUpdate {
-                            key: att.key,
-                            world_matrix: att_affine.to_engine().cols,
-                            collision_source: att.collision_source,
-                            collision_enabled: door.collision_enabled,
-                        });
+                    updates.push(DoorTransformUpdate {
+                        key: door.key,
+                        world_matrix: affine.to_engine().cols,
+                        collision_source: door.collision_source,
+                        collision_enabled: door.collision_enabled,
+                    });
+                    for att in &door.attachments {
+                        let att_affine = att.local_in_door.then(&affine);
+                        if att_affine.is_finite() {
+                            updates.push(DoorTransformUpdate {
+                                key: att.key,
+                                world_matrix: att_affine.to_engine().cols,
+                                collision_source: att.collision_source,
+                                collision_enabled: door.collision_enabled,
+                            });
+                        }
                     }
                 }
             }
@@ -2955,8 +3126,10 @@ fn attach_door_insets(scene: &Scene, collision: Option<&LevelCollision>, doors: 
                     }
                 }
             }
-            if let Some((_, door_idx, local_in_door)) = best {
-                doors[door_idx].attachments.push(DoorAttachment {
+            if let Some((_, door_idx, local_in_door)) = best
+                && let Some(door) = doors.get_mut(door_idx)
+            {
+                door.attachments.push(DoorAttachment {
                     key,
                     local_in_door,
                     collision_source: col_src,
@@ -3045,8 +3218,10 @@ fn attach_door_insets(scene: &Scene, collision: Option<&LevelCollision>, doors: 
             }
         }
 
-        if let Some((_, door_idx, local_in_door)) = best {
-            doors[door_idx].attachments.push(DoorAttachment {
+        if let Some((_, door_idx, local_in_door)) = best
+            && let Some(door) = doors.get_mut(door_idx)
+        {
+            door.attachments.push(DoorAttachment {
                 key,
                 local_in_door,
                 collision_source: collision.and_then(|c| c.placement_source(&key)),
@@ -3260,17 +3435,28 @@ pub fn mesh_local_bounds(scene: &Scene, mesh: &str) -> Option<([f32; 3], [f32; 3
 pub fn transform_aabb(local_min: [f32; 3], local_max: [f32; 3], affine: &Affine) -> ([f32; 3], [f32; 3]) {
     let mut wmin = [f64::INFINITY; 3];
     let mut wmax = [f64::NEG_INFINITY; 3];
+    let mut any_finite = false;
     for i in 0..8 {
         let p = [
             f64::from(if i & 1 == 0 { local_min[0] } else { local_max[0] }),
             f64::from(if i & 2 == 0 { local_min[1] } else { local_max[1] }),
             f64::from(if i & 4 == 0 { local_min[2] } else { local_max[2] }),
         ];
+        if !p.iter().all(|c| c.is_finite()) {
+            continue;
+        }
         let wp = affine.point(p);
+        if !wp.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        any_finite = true;
         for k in 0..3 {
             wmin[k] = wmin[k].min(wp[k]);
             wmax[k] = wmax[k].max(wp[k]);
         }
+    }
+    if !any_finite {
+        return ([0.0; 3], [0.0; 3]);
     }
     (
         [wmin[0] as f32, wmin[1] as f32, wmin[2] as f32],
@@ -3315,10 +3501,11 @@ fn rotation_around_pivot(pivot: [f32; 3], axis: [f32; 3], angle_rad: f64) -> Aff
         translation: [0.0; 3],
     };
     let rp = rot_only.direction(p);
-    Affine {
+    let out = Affine {
         rows,
         translation: [p[0] - rp[0], p[1] - rp[1], p[2] - rp[2]],
-    }
+    };
+    if out.is_finite() { out } else { Affine::IDENTITY }
 }
 
 /// True when a solid wall brush (not belonging to `door` or its inset attachments) blocks the ray from `eye` to `target`.
@@ -3347,6 +3534,11 @@ fn is_occluded_by_wall(
 
 /// Ray-vs-AABB slab intersection distance in `[0.0, max_dist]`.
 fn ray_aabb_distance(origin: V3, dir: V3, lo: V3, hi: V3, max_dist: f64) -> Option<f64> {
+    if !max_dist.is_finite() || max_dist.is_sign_negative()
+        || !origin.iter().chain(&dir).chain(&lo).chain(&hi).all(|c| c.is_finite())
+    {
+        return None;
+    }
     let mut t_min = 0.0f64;
     let mut t_max = max_dist;
     for k in 0..3 {
@@ -3374,11 +3566,19 @@ fn ray_aabb_distance(origin: V3, dir: V3, lo: V3, hi: V3, max_dist: f64) -> Opti
 /// True when the player's collision box (expanded by a small safety margin) overlaps `lo..hi`.
 fn player_overlaps_aabb(player_location: V3, shape: &Shape, lo: [f32; 3], hi: [f32; 3]) -> bool {
     let ext = shape.extent();
+    if !player_location.iter().chain(&ext).all(|c| c.is_finite())
+        || !lo.iter().chain(&hi).all(|c| c.is_finite())
+    {
+        return false;
+    }
     const MARGIN: f64 = 6.0;
     for k in 0..3 {
-        let p_lo = player_location[k] - ext[k] - MARGIN;
-        let p_hi = player_location[k] + ext[k] + MARGIN;
-        if p_hi < f64::from(lo[k]) || p_lo > f64::from(hi[k]) {
+        let e = ext[k].max(0.0);
+        let p_lo = player_location[k] - e - MARGIN;
+        let p_hi = player_location[k] + e + MARGIN;
+        let b_lo = f64::from(lo[k].min(hi[k]));
+        let b_hi = f64::from(lo[k].max(hi[k]));
+        if p_hi < b_lo || p_lo > b_hi {
             return false;
         }
     }
@@ -3893,6 +4093,11 @@ impl StoryInteractablesState {
         }
 
         let [fwd, _, _] = rotator_axes(rotation);
+        if !fwd.iter().all(|c| c.is_finite()) {
+            self.aimed = None;
+            self.active_prompt = None;
+            return None;
+        }
         let mut best_ray: Option<(f64, usize)> = None;
         let mut best_cone: Option<(f64, usize)> = None;
 
@@ -3947,7 +4152,7 @@ impl StoryInteractablesState {
 
         let winner = best_ray.or(best_cone).map(|(_, idx)| idx);
         self.aimed = winner;
-        self.active_prompt = winner.and_then(|idx| self.items[idx].prompt_text());
+        self.active_prompt = winner.and_then(|idx| self.items.get(idx).and_then(StoryInteractable::prompt_text));
         self.active_prompt.clone()
     }
 
@@ -4040,7 +4245,8 @@ impl StoryInteractablesState {
             return None;
         }
         let idx = self.items.iter().position(|it| it.id.eq_ignore_ascii_case(id))?;
-        let event = Self::damage_item(&mut self.items[idx], damage);
+        let item = self.items.get_mut(idx)?;
+        let event = Self::damage_item(item, damage);
         if event.is_some() && self.aimed == Some(idx) {
             self.aimed = None;
             self.active_prompt = None;
@@ -4389,6 +4595,12 @@ fn ray_sphere_distance(
     radius: f64,
     max_dist: f64,
 ) -> Option<f64> {
+    if !radius.is_finite() || radius.is_sign_negative()
+        || !max_dist.is_finite() || max_dist.is_sign_negative()
+        || !origin.iter().chain(&dir).chain(&center).all(|c| c.is_finite())
+    {
+        return None;
+    }
     let oc = [
         origin[0] - center[0],
         origin[1] - center[1],

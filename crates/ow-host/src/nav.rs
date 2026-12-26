@@ -367,7 +367,7 @@ impl NavPath {
             if !hit.blocked()
                 || hit.start_solid
                 || (hit.end[2] - p[2]).abs() > 1.0
-                || hit.normal[2] < 0.70
+                || hit.normal[2] < NAV_WALKABLE_FLOOR_Z
             {
                 Err(NavError::CollisionUnsupported(
                     "missing, non-walkable or mismatched floor",
@@ -376,8 +376,8 @@ impl NavPath {
                 Ok(())
             }
         };
-        check_floor(self.waypoints[0])?;
-        let first = self.waypoints[0];
+        let first = self.waypoints.first().copied().ok_or(NavError::InvalidInput)?;
+        check_floor(first)?;
         let first_z = first[2] + lift;
         if !first_z.is_finite() {
             return Err(NavError::InvalidInput);
@@ -641,7 +641,7 @@ impl NavMap {
 
     fn locate_on(&self, m: usize, p: V3, radius: f64) -> Option<Placed> {
         let (lo, hi, _, height) = self.run(m, radius)?;
-        let mesh = &self.meshes[m].1;
+        let mesh = &self.meshes.get(m)?.1;
         let g = &mesh.lookup;
         let (x_cells, y_cells) = (
             usize::try_from(g.x_cells).ok()?,
@@ -796,7 +796,9 @@ impl NavMap {
             let Some((lo, hi, run_radius, _)) = self.run(m, radius) else {
                 continue;
             };
-            let mesh = &self.meshes[m].1;
+            let Some((_, mesh)) = self.meshes.get(m) else {
+                continue;
+            };
             match Self::search_with_limits(
                 mesh,
                 lo,
@@ -962,9 +964,13 @@ impl NavMap {
         let mut expansions = 0usize;
         let mut pops = 0usize;
 
-        cost[from - lo] = 0.0;
-        if from_nz < lim.walkable_floor_z {
-            steep_origin[from - lo] = Some((start_floor_z, start_floor_z));
+        if let Some(c) = cost.get_mut(from - lo) {
+            *c = 0.0;
+        }
+        if from_nz < lim.walkable_floor_z
+            && let Some(so) = steep_origin.get_mut(from - lo)
+        {
+            *so = Some((start_floor_z, start_floor_z));
         }
         open.push(Reverse((Cost(start_h), from)));
 
@@ -973,17 +979,25 @@ impl NavMap {
             if pops > max_pops {
                 return Err(NavError::NoPath);
             }
-            if closed[t - lo] {
+            let Some(t_rel) = t.checked_sub(lo) else {
+                continue;
+            };
+            let Some(is_closed) = closed.get_mut(t_rel) else {
+                continue;
+            };
+            if *is_closed {
                 continue;
             }
-            closed[t - lo] = true;
+            *is_closed = true;
             expansions += 1;
             if t == to {
                 let mut path = vec![t];
                 let mut at = t;
                 let mut guard = 0usize;
                 while at != from && guard < n {
-                    let prev = came[at - lo];
+                    let Some(&prev) = at.checked_sub(lo).and_then(|rel| came.get(rel)) else {
+                        return Err(NavError::NoPath);
+                    };
                     if prev == usize::MAX || prev < lo || prev >= hi {
                         return Err(NavError::NoPath);
                     }
@@ -1002,10 +1016,20 @@ impl NavMap {
             }
 
             let here = Self::centroid(mesh, t);
-            let t_origin = steep_origin[t - lo];
-            for &nb in &mesh.polys[t].neighbours {
+            let t_origin = steep_origin.get(t_rel).copied().flatten();
+            let t_cost = cost.get(t_rel).copied().unwrap_or(f64::INFINITY);
+            let Some(t_poly) = mesh.polys.get(t) else {
+                continue;
+            };
+            for &nb in &t_poly.neighbours {
                 let u = usize::from(nb);
-                if nb == NONE || u < lo || u >= hi || u == t || closed[u - lo] {
+                if nb == NONE || u < lo || u >= hi || u == t {
+                    continue;
+                }
+                let Some(u_rel) = u.checked_sub(lo) else {
+                    continue;
+                };
+                if closed.get(u_rel).copied().unwrap_or(true) {
                     continue;
                 }
                 let Some((u_corners, u_nz)) = usable(u) else {
@@ -1058,12 +1082,19 @@ impl NavMap {
                 if !step_cost.is_finite() || !h.is_finite() {
                     continue;
                 }
-                let c = cost[t - lo] + step_cost;
+                let c = t_cost + step_cost;
                 let f = c + h;
-                if c.is_finite() && f.is_finite() && c < cost[u - lo] {
-                    cost[u - lo] = c;
-                    came[u - lo] = t;
-                    steep_origin[u - lo] = next_origin;
+                let prev_cost = cost.get(u_rel).copied().unwrap_or(f64::INFINITY);
+                if c.is_finite() && f.is_finite() && c < prev_cost {
+                    if let Some(slot) = cost.get_mut(u_rel) {
+                        *slot = c;
+                    }
+                    if let Some(slot) = came.get_mut(u_rel) {
+                        *slot = t;
+                    }
+                    if let Some(slot) = steep_origin.get_mut(u_rel) {
+                        *slot = next_origin;
+                    }
                     open.push(Reverse((Cost(f), u)));
                 }
             }
@@ -1627,15 +1658,22 @@ pub fn smooth_nav_path_waypoints(
     }
 
     let mut out = Vec::with_capacity(clean.len());
-    out.push(clean[0]);
+    let Some(&start_pt) = clean.first() else {
+        return out;
+    };
+    out.push(start_pt);
     let mut anchor = 0usize;
 
     while anchor + 1 < clean.len() {
         let mut furthest = anchor + 1;
         let max_cand = (anchor + MAX_SMOOTH_LOOKAHEAD).min(clean.len() - 1);
+        let Some(&a) = clean.get(anchor) else {
+            break;
+        };
         for cand in (anchor + 2)..=max_cand {
-            let a = clean[anchor];
-            let b = clean[cand];
+            let Some(&b) = clean.get(cand) else {
+                break;
+            };
             if !lim.allows_vertical_transition(a, b) {
                 break;
             }
@@ -1644,8 +1682,11 @@ pub fn smooth_nav_path_waypoints(
             if !ab_sq.is_finite() || ab_sq <= 1e-12 {
                 continue;
             }
+            let Some(mids) = clean.get((anchor + 1)..cand) else {
+                break;
+            };
             let mut chord_valid = true;
-            for mid in &clean[(anchor + 1)..cand] {
+            for mid in mids {
                 let ap = [mid[0] - a[0], mid[1] - a[1], mid[2] - a[2]];
                 let dot = ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2];
                 if !dot.is_finite() {
@@ -1673,7 +1714,9 @@ pub fn smooth_nav_path_waypoints(
                 break;
             }
         }
-        out.push(clean[furthest]);
+        if let Some(&pt) = clean.get(furthest) {
+            out.push(pt);
+        }
         anchor = furthest;
     }
 
@@ -2349,9 +2392,13 @@ impl AiMoveNodeGraph {
             .collect();
         for &(from, to) in edges {
             if from < len && to < len && from != to {
-                nodes[from].neighbors.push(to);
-                if bidirectional {
-                    nodes[to].neighbors.push(from);
+                if let Some(n) = nodes.get_mut(from) {
+                    n.neighbors.push(to);
+                }
+                if bidirectional
+                    && let Some(n) = nodes.get_mut(to)
+                {
+                    n.neighbors.push(from);
                 }
             }
         }
@@ -2638,7 +2685,10 @@ pub fn find_path_astar(
             continue;
         }
         expanded_nodes += 1;
-        let u_pos = graph.nodes[u].position;
+        let Some(u_node) = graph.nodes.get(u) else {
+            continue;
+        };
+        let u_pos = u_node.position;
         let u_g = g_score.get(&u).copied().unwrap_or(f64::INFINITY);
         let d_goal = dist(u_pos, goal_pos);
         if d_goal.is_finite() {
@@ -2672,11 +2722,13 @@ pub fn find_path_astar(
             break;
         }
 
-        for &nb in &graph.nodes[u].neighbors {
+        for &nb in &u_node.neighbors {
             if nb >= graph.nodes.len() || nb == u || closed.contains(&nb) {
                 continue;
             }
-            let nb_node = &graph.nodes[nb];
+            let Some(nb_node) = graph.nodes.get(nb) else {
+                continue;
+            };
             if !is_finite_v3(nb_node.position) {
                 continue;
             }
@@ -2825,7 +2877,7 @@ pub fn advance_patrol_cursor(
     }
 
     if len == 1 {
-        let wp = waypoints[0];
+        let wp = waypoints.first().copied().unwrap_or([0.0; 3]);
         if !closed_loop && (!is_finite_v3(wp) || dist_xy(position, wp) <= radius) {
             completed = true;
         }
@@ -2839,7 +2891,9 @@ pub fn advance_patrol_cursor(
     let max_advances = if closed_loop { len - 1 } else { len };
     let mut wrapped_this_call = false;
     for _ in 0..max_advances {
-        let wp = waypoints[idx];
+        let Some(&wp) = waypoints.get(idx) else {
+            break;
+        };
         let reached = !is_finite_v3(wp) || dist_xy(position, wp) <= radius;
         if !reached {
             break;
@@ -2886,7 +2940,7 @@ pub fn sample_path_lookahead(
     } else {
         cursor_index.min(len - 1)
     };
-    let first = sanitize_v3(waypoints[idx], pos);
+    let first = sanitize_v3(waypoints.get(idx).copied().unwrap_or(pos), pos);
     let lookahead = sanitize_pos(lookahead_uu, DEFAULT_STEER_LOOKAHEAD_UU, 1024.0);
     let d0 = dist_xy(pos, first);
     if d0 >= lookahead || len == 1 {
@@ -2905,7 +2959,7 @@ pub fn sample_path_lookahead(
         } else {
             break;
         };
-        let next_pt = sanitize_v3(waypoints[next_idx], prev_pt);
+        let next_pt = sanitize_v3(waypoints.get(next_idx).copied().unwrap_or(prev_pt), prev_pt);
         let seg_len = dist_xy(prev_pt, next_pt);
         if seg_len >= remaining && seg_len > 1e-6 {
             let t = (remaining / seg_len).clamp(0.0, 1.0);
@@ -3412,6 +3466,9 @@ pub enum StuckRecoveryAction {
 pub struct NavStuckDetector {
     anchor_pos: Option<V3>,
     elapsed_sec: f64,
+    osc_anchor_pos: Option<V3>,
+    osc_elapsed_sec: f64,
+    osc_latched: bool,
     nudge_attempts: u32,
     repath_attempts: u32,
     last_side_sign: f64,
@@ -3434,6 +3491,9 @@ impl NavStuckDetector {
         Self {
             anchor_pos: None,
             elapsed_sec: 0.0,
+            osc_anchor_pos: None,
+            osc_elapsed_sec: 0.0,
+            osc_latched: false,
             nudge_attempts: 0,
             repath_attempts: 0,
             last_side_sign: -1.0,
@@ -3549,6 +3609,9 @@ impl NavStuckDetector {
     pub fn reset(&mut self) {
         self.anchor_pos = None;
         self.elapsed_sec = 0.0;
+        self.osc_anchor_pos = None;
+        self.osc_elapsed_sec = 0.0;
+        self.osc_latched = false;
         self.nudge_attempts = 0;
         self.repath_attempts = 0;
         self.last_side_sign = -1.0;
@@ -3615,6 +3678,7 @@ impl NavStuckDetector {
         dt_sec: f64,
     ) -> StuckRecoveryAction {
         self.elapsed_sec = sanitize_non_neg(self.elapsed_sec, 0.0, 60.0);
+        self.osc_elapsed_sec = sanitize_non_neg(self.osc_elapsed_sec, 0.0, 180.0);
         self.replan_cooldown_sec = sanitize_non_neg(
             self.replan_cooldown_sec,
             DEFAULT_STUCK_REPLAN_COOLDOWN_SEC,
@@ -3638,7 +3702,10 @@ impl NavStuckDetector {
             } else {
                 None
             };
+            self.osc_anchor_pos = self.anchor_pos;
             self.elapsed_sec = 0.0;
+            self.osc_elapsed_sec = 0.0;
+            self.osc_latched = false;
             return StuckRecoveryAction::Clear;
         }
 
@@ -3652,26 +3719,67 @@ impl NavStuckDetector {
 
         let Some(anchor) = self.anchor_pos else {
             self.anchor_pos = Some(current_pos);
+            self.osc_anchor_pos = Some(current_pos);
             self.elapsed_sec = 0.0;
+            self.osc_elapsed_sec = 0.0;
+            self.osc_latched = false;
             return StuckRecoveryAction::Clear;
         };
 
-        if dist_xy(anchor, current_pos) >= min_progress {
-            self.anchor_pos = Some(current_pos);
-            self.elapsed_sec = 0.0;
-            self.nudge_attempts = 0;
-            self.repath_attempts = 0;
-            return StuckRecoveryAction::Clear;
+        // UNVERIFIED host-tuned oscillation pocket escape check: if an agent ping-pongs back and
+        // forth by `>= min_progress` without ever escaping a `2.5 * min_progress` radius for
+        // `3.0 * window` seconds, escalate through the same nudge -> repath -> abort pipeline.
+        let osc_escape_radius = min_progress * 2.5;
+        let osc_window = window * 3.0;
+        let mut oscillating_stall = false;
+        match self.osc_anchor_pos {
+            Some(osc_anchor) if dist_xy(osc_anchor, current_pos) >= osc_escape_radius => {
+                self.osc_anchor_pos = Some(current_pos);
+                self.osc_elapsed_sec = 0.0;
+                if self.osc_latched {
+                    self.osc_latched = false;
+                    self.nudge_attempts = 0;
+                    self.repath_attempts = 0;
+                }
+            }
+            Some(_) => {
+                self.osc_elapsed_sec += dt;
+                if self.osc_elapsed_sec >= osc_window {
+                    oscillating_stall = true;
+                    self.osc_latched = true;
+                }
+            }
+            None => {
+                self.osc_anchor_pos = Some(current_pos);
+                self.osc_elapsed_sec = 0.0;
+                self.osc_latched = false;
+            }
         }
 
-        self.elapsed_sec += dt;
-        if self.elapsed_sec < window {
-            return StuckRecoveryAction::Clear;
+        if !oscillating_stall {
+            if dist_xy(anchor, current_pos) >= min_progress {
+                self.anchor_pos = Some(current_pos);
+                self.elapsed_sec = 0.0;
+                if !self.osc_latched {
+                    self.nudge_attempts = 0;
+                    self.repath_attempts = 0;
+                }
+                return StuckRecoveryAction::Clear;
+            }
+
+            self.elapsed_sec += dt;
+            if self.elapsed_sec < window {
+                return StuckRecoveryAction::Clear;
+            }
         }
 
-        // Stall window expired without sufficient planar progress.
+        // Stall window (or oscillation pocket window) expired without sufficient progress.
         self.elapsed_sec = 0.0;
+        self.osc_elapsed_sec = 0.0;
         self.anchor_pos = Some(current_pos);
+        if oscillating_stall {
+            self.osc_anchor_pos = Some(current_pos);
+        }
 
         if self.nudge_attempts < cfg.max_nudges {
             self.nudge_attempts = self.nudge_attempts.saturating_add(1);
@@ -3813,6 +3921,9 @@ pub enum CompanionUnstuckAction {
 pub struct CompanionUnstuckWatchdog {
     anchor_pos: Option<V3>,
     last_valid_pos: Option<V3>,
+    osc_anchor_pos: Option<V3>,
+    osc_elapsed_sec: f64,
+    osc_latched: bool,
     stuck_elapsed_sec: f64,
     stage: CompanionStuckStage,
     nudge_attempts: u32,
@@ -3833,6 +3944,9 @@ impl CompanionUnstuckWatchdog {
         Self {
             anchor_pos: None,
             last_valid_pos: None,
+            osc_anchor_pos: None,
+            osc_elapsed_sec: 0.0,
+            osc_latched: false,
             stuck_elapsed_sec: 0.0,
             stage: CompanionStuckStage::Monitoring,
             nudge_attempts: 0,
@@ -3874,6 +3988,9 @@ impl CompanionUnstuckWatchdog {
     /// Resets transient stall tracking (e.g. when assigned a new mission waypoint goal).
     pub fn reset(&mut self) {
         self.anchor_pos = None;
+        self.osc_anchor_pos = None;
+        self.osc_elapsed_sec = 0.0;
+        self.osc_latched = false;
         self.stuck_elapsed_sec = 0.0;
         self.stage = CompanionStuckStage::Monitoring;
         self.nudge_attempts = 0;
@@ -3984,16 +4101,21 @@ impl CompanionUnstuckWatchdog {
         validator: impl Fn(V3) -> Option<V3>,
     ) -> CompanionUnstuckAction {
         self.stuck_elapsed_sec = sanitize_non_neg(self.stuck_elapsed_sec, 0.0, 60.0);
+        self.osc_elapsed_sec = sanitize_non_neg(self.osc_elapsed_sec, 0.0, 180.0);
         let dt = sanitize_patrol_dt(dt_sec);
 
         if !is_attempting_move || !is_finite_v3(current_pos) {
             if is_finite_v3(current_pos) {
                 self.anchor_pos = Some(current_pos);
                 self.last_valid_pos = Some(current_pos);
+                self.osc_anchor_pos = Some(current_pos);
             } else {
                 self.anchor_pos = None;
+                self.osc_anchor_pos = None;
             }
             self.stuck_elapsed_sec = 0.0;
+            self.osc_elapsed_sec = 0.0;
+            self.osc_latched = false;
             self.stage = CompanionStuckStage::Monitoring;
             return CompanionUnstuckAction::Clear;
         }
@@ -4021,30 +4143,73 @@ impl CompanionUnstuckWatchdog {
         let Some(anchor) = self.anchor_pos else {
             self.anchor_pos = Some(current_pos);
             self.last_valid_pos = Some(current_pos);
+            self.osc_anchor_pos = Some(current_pos);
             self.stuck_elapsed_sec = 0.0;
+            self.osc_elapsed_sec = 0.0;
+            self.osc_latched = false;
             self.stage = CompanionStuckStage::Monitoring;
             return CompanionUnstuckAction::Clear;
         };
 
-        if dist_xy(anchor, current_pos) >= min_progress {
-            self.anchor_pos = Some(current_pos);
-            self.last_valid_pos = Some(current_pos);
-            self.stuck_elapsed_sec = 0.0;
-            self.stage = CompanionStuckStage::Monitoring;
-            self.nudge_attempts = 0;
-            self.replan_attempts = 0;
-            self.snap_attempts = 0;
-            return CompanionUnstuckAction::Clear;
+        // UNVERIFIED host-tuned oscillation pocket check for companions ping-ponging across a
+        // doorway threshold or ramp edge without leaving a `2.5 * min_progress` radius for
+        // `3.0 * threshold` seconds.
+        let osc_escape_radius = min_progress * 2.5;
+        let osc_window = threshold * 3.0;
+        let mut oscillating_stall = false;
+        match self.osc_anchor_pos {
+            Some(osc_anchor) if dist_xy(osc_anchor, current_pos) >= osc_escape_radius => {
+                self.osc_anchor_pos = Some(current_pos);
+                self.osc_elapsed_sec = 0.0;
+                if self.osc_latched {
+                    self.osc_latched = false;
+                    self.nudge_attempts = 0;
+                    self.replan_attempts = 0;
+                    self.snap_attempts = 0;
+                    self.stage = CompanionStuckStage::Monitoring;
+                }
+            }
+            Some(_) => {
+                self.osc_elapsed_sec += dt;
+                if self.osc_elapsed_sec >= osc_window {
+                    oscillating_stall = true;
+                    self.osc_latched = true;
+                }
+            }
+            None => {
+                self.osc_anchor_pos = Some(current_pos);
+                self.osc_elapsed_sec = 0.0;
+                self.osc_latched = false;
+            }
         }
 
-        self.stuck_elapsed_sec += dt;
-        if self.stuck_elapsed_sec < threshold {
-            return CompanionUnstuckAction::Clear;
+        if !oscillating_stall {
+            if dist_xy(anchor, current_pos) >= min_progress {
+                self.anchor_pos = Some(current_pos);
+                self.last_valid_pos = Some(current_pos);
+                self.stuck_elapsed_sec = 0.0;
+                if !self.osc_latched {
+                    self.stage = CompanionStuckStage::Monitoring;
+                    self.nudge_attempts = 0;
+                    self.replan_attempts = 0;
+                    self.snap_attempts = 0;
+                }
+                return CompanionUnstuckAction::Clear;
+            }
+
+            self.stuck_elapsed_sec += dt;
+            if self.stuck_elapsed_sec < threshold {
+                return CompanionUnstuckAction::Clear;
+            }
         }
 
-        // Zero-progress threshold reached: advance escalation deterministically.
+        // Zero-progress threshold (or oscillation pocket window) reached: advance escalation.
         self.stuck_elapsed_sec = 0.0;
+        self.osc_elapsed_sec = 0.0;
         self.anchor_pos = Some(current_pos);
+        if oscillating_stall {
+            self.osc_anchor_pos = Some(current_pos);
+        }
 
         if self.nudge_attempts < cfg.max_nudges {
             self.nudge_attempts = self.nudge_attempts.saturating_add(1);
