@@ -808,11 +808,17 @@ impl OverlayCanvas {
             return;
         }
         let pad = 4i32;
-        let bx0 = (x0.floor() as i32 - pad).clamp(0, self.width as i32 - 1);
-        let bx1 = ((x0 + line_w).ceil() as i32 + pad).clamp(0, self.width as i32 - 1);
-        let by0 = ((baseline_y - face.ascent_em * size_px).floor() as i32 - pad)
+        let bx0 = (x0.floor() as i32)
+            .saturating_sub(pad)
+            .clamp(0, self.width as i32 - 1);
+        let bx1 = ((x0 + line_w).ceil() as i32)
+            .saturating_add(pad)
+            .clamp(0, self.width as i32 - 1);
+        let by0 = ((baseline_y - face.ascent_em * size_px).floor() as i32)
+            .saturating_sub(pad)
             .clamp(0, self.height as i32 - 1);
-        let by1 = ((baseline_y + face.descent_em * size_px).ceil() as i32 + pad)
+        let by1 = ((baseline_y + face.descent_em * size_px).ceil() as i32)
+            .saturating_add(pad)
             .clamp(0, self.height as i32 - 1);
         if bx0 >= bx1 || by0 >= by1 {
             return;
