@@ -1,6 +1,62 @@
 use super::*;
 
 
+/// Cosine of Bad Maw's frontal riot-shield deflection half-angle (~50 deg, `cos(50 deg) = 0.6428`).
+/// Host stand-in (`UNVERIFIED` against running `Borderlands2.exe`).
+pub const BAD_MAW_SHIELD_CONE_COS: f64 = 0.642_787_6;
+
+/// Minimum interval (seconds) between metallic riot-shield ricochet SFX events to prevent audio spam
+/// under rapid-fire weapons (`UNVERIFIED` host stand-in).
+pub const BAD_MAW_SHIELD_RICOCHET_SFX_COOLDOWN_SEC: f32 = 0.14;
+
+/// Maximum buffered [`RiotShieldBlockEvent`] records retained before draining (`UNVERIFIED`).
+pub const MAX_PENDING_SHIELD_BLOCKS: usize = 32;
+
+/// Host feedback cue tag emitted when Bad Maw's frontal riot shield deflects a direct hit (`UNVERIFIED`).
+pub const BAD_MAW_SHIELD_RICOCHET_SFX: &str = "bad_maw_shield_ricochet";
+
+/// Structured feedback for a frontal riot-shield deflection on Bad Maw (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RiotShieldBlockEvent {
+    pub entity_id: u64,
+    pub hit_origin_uu: [f64; 3],
+    pub facing_dot: f64,
+    pub blocked_raw_damage: f32,
+    pub cue_tag: &'static str,
+}
+
+/// Evaluates whether an incoming non-splash attack from `incoming_origin_uu` is blocked by an
+/// enemy's frontal riot shield (currently [`FirstHourEnemySubtype::BadMaw`] only).
+///
+/// Returns `Some(facing_dot)` when the shot is blocked/deflected:
+/// - enemy is alive, `subtype == BadMaw`, NOT phaselocked, NOT staggered;
+/// - `is_splash == false`;
+/// - `incoming_origin_uu` is finite and yields a valid 2D unit direction from the enemy;
+/// - `dot(facing_xy, to_attacker_xy) >= BAD_MAW_SHIELD_CONE_COS` (~50 deg half-angle, `UNVERIFIED`).
+pub fn bad_maw_riot_shield_blocks_hit(
+    enemy: &WorldEnemyInstance,
+    incoming_origin_uu: [f64; 3],
+    is_splash: bool,
+) -> Option<f64> {
+    if is_splash
+        || !enemy.is_alive()
+        || enemy.subtype != FirstHourEnemySubtype::BadMaw
+        || enemy.is_phaselocked()
+        || enemy.is_staggered()
+        || !enemy.yaw_deg.is_finite()
+        || !enemy.location.iter().all(|c| c.is_finite())
+        || !incoming_origin_uu.iter().all(|c| c.is_finite())
+    {
+        return None;
+    }
+    let (to_x, to_y) = unit_dir_2d(enemy.location, incoming_origin_uu)?;
+    let yaw_rad = f64::from(enemy.yaw_deg) * (std::f64::consts::PI / 180.0);
+    let fwd_x = cos_f64(yaw_rad);
+    let fwd_y = sin_f64(yaw_rad);
+    let facing_dot = fwd_x * to_x + fwd_y * to_y;
+    (facing_dot.is_finite() && facing_dot >= BAD_MAW_SHIELD_CONE_COS).then_some(facing_dot)
+}
+
 /// Deterministic encounter director that spawns world enemies from [`WorldEnemySpawnPoint`] dens as the player
 /// approaches, steps melee/ranged combat AI, ticks elemental DoTs & Slag multipliers, recharges shields, emits
 /// [`EnemyLootExplosion`] on death, and manages leash returns & timed den respawns (HOST STAND-IN, UNVERIFIED).
@@ -20,6 +76,8 @@ pub struct WorldEncounterDirector {
     total_kills: u64,
     total_xp_awarded: u64,
     pending_sfx_events: Vec<crate::early_campaign::StoryWorldSfxEvent>,
+    pending_shield_blocks: Vec<RiotShieldBlockEvent>,
+    shield_ricochet_cooldown_sec: f32,
     multi_wave_encounters: Vec<MultiWaveRuntimeState>,
     bark_coordinator: CombatBarkCoordinator,
 }
@@ -94,9 +152,21 @@ impl WorldEncounterDirector {
             total_kills: 0,
             total_xp_awarded: 0,
             pending_sfx_events: Vec::new(),
+            pending_shield_blocks: Vec::new(),
+            shield_ricochet_cooldown_sec: 0.0,
             multi_wave_encounters: Vec::new(),
             bark_coordinator: CombatBarkCoordinator::new(),
         }
+    }
+
+    /// Inspects queued Bad Maw frontal riot-shield deflection events not yet drained (`UNVERIFIED`).
+    pub fn pending_shield_blocks(&self) -> &[RiotShieldBlockEvent] {
+        &self.pending_shield_blocks
+    }
+
+    /// Drains all queued Bad Maw frontal riot-shield deflection events (`UNVERIFIED`).
+    pub fn drain_pending_shield_blocks(&mut self) -> Vec<RiotShieldBlockEvent> {
+        std::mem::take(&mut self.pending_shield_blocks)
     }
 
     /// Drains any pending 3D spatial combat SFX events emitted outside `step_with_collision`
@@ -1066,6 +1136,74 @@ impl WorldEncounterDirector {
         self.apply_damage_with_slag_and_impact(entity_id, raw_damage, element, is_slagged, impact)
     }
 
+    /// Applies direct or elemental damage arriving from `incoming_origin_uu`, enforcing Bad Maw's
+    /// frontal riot-shield deflection cone for non-splash attacks when alive, un-phaselocked, and
+    /// un-staggered (`UNVERIFIED` host stand-in).
+    ///
+    /// - Frontal non-splash hits inside [`BAD_MAW_SHIELD_CONE_COS`] deal `0` damage, provoke the
+    ///   boss, buffer a [`RiotShieldBlockEvent`], and emit a throttled [`BAD_MAW_SHIELD_RICOCHET_SFX`]
+    ///   event on `pending_sfx_events` (cooldown: [`BAD_MAW_SHIELD_RICOCHET_SFX_COOLDOWN_SEC`]).
+    /// - Flanking/rear hits, splash/explosive hits (`is_splash == true`), Phaselocked state, and
+    ///   stagger windows bypass the shield cleanly for full damage.
+    pub fn apply_damage_from_origin(
+        &mut self,
+        entity_id: u64,
+        raw_damage: f32,
+        element: Option<ElementalDotKind>,
+        impact: EnemyHitImpactKind,
+        incoming_origin_uu: [f64; 3],
+        is_splash: bool,
+    ) -> Option<WorldEnemyDamageOutcome> {
+        if !raw_damage.is_finite() || raw_damage <= 0.0 {
+            return None;
+        }
+        let blocked_dot = {
+            let enemy = self.enemies.get_mut(&entity_id)?;
+            if !enemy.is_alive() {
+                return None;
+            }
+            let dot = bad_maw_riot_shield_blocks_hit(enemy, incoming_origin_uu, is_splash);
+            if dot.is_some() {
+                enemy.provoked = true;
+            }
+            dot
+        };
+        if let Some(facing_dot) = blocked_dot {
+            if self.pending_shield_blocks.len() < MAX_PENDING_SHIELD_BLOCKS {
+                self.pending_shield_blocks.push(RiotShieldBlockEvent {
+                    entity_id,
+                    hit_origin_uu: incoming_origin_uu,
+                    facing_dot,
+                    blocked_raw_damage: raw_damage,
+                    cue_tag: BAD_MAW_SHIELD_RICOCHET_SFX,
+                });
+            }
+            if self.shield_ricochet_cooldown_sec <= 0.0
+                && let Some(enemy) = self.enemies.get(&entity_id)
+            {
+                self.shield_ricochet_cooldown_sec = BAD_MAW_SHIELD_RICOCHET_SFX_COOLDOWN_SEC;
+                self.pending_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
+                    event_name: BAD_MAW_SHIELD_RICOCHET_SFX,
+                    position_uu: [
+                        enemy.location[0] as f32,
+                        enemy.location[1] as f32,
+                        enemy.location[2] as f32,
+                    ],
+                    gain: 0.78,
+                    max_distance_uu: 2_600.0,
+                });
+            }
+            return Some(WorldEnemyDamageOutcome {
+                shield_damage: 0.0,
+                health_damage: 0.0,
+                total_damage: 0.0,
+                killed: false,
+                loot: None,
+            });
+        }
+        self.apply_damage_with_impact(entity_id, raw_damage, element, impact)
+    }
+
     fn apply_damage_with_slag(
         &mut self,
         entity_id: u64,
@@ -1799,6 +1937,9 @@ impl WorldEncounterDirector {
         }
         let dt_sec = dt_sec.min(MAX_ENCOUNTER_STEP_DT_SEC);
         self.bark_coordinator.tick(dt_sec);
+        if self.shield_ricochet_cooldown_sec > 0.0 {
+            self.shield_ricochet_cooldown_sec = (self.shield_ricochet_cooldown_sec - dt_sec).max(0.0);
+        }
         if !self.pending_sfx_events.is_empty() {
             report.world_sfx_events.extend(self.pending_sfx_events.drain(..));
         }

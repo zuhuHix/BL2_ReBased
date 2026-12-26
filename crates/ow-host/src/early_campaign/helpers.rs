@@ -433,3 +433,50 @@ pub(super) fn score_interact_target(
     Some(dist * (1.5 - 0.5 * dot.clamp(-1.0, 1.0)))
 }
 
+/// Returns `true` when `player_pos_uu` lies inside an axis-aligned burning deck-grate floor volume
+/// centered at `grate_center_uu` with half-extents `half_extents_xy_uu` and relative vertical floor
+/// band `floor_band_z_uu = [min_dz, max_dz]` (`UNVERIFIED` host bounds; rejects non-finite inputs).
+pub(super) fn is_point_inside_deck_grate_bounds(
+    player_pos_uu: [f32; 3],
+    grate_center_uu: [f32; 3],
+    half_extents_xy_uu: [f32; 2],
+    floor_band_z_uu: [f32; 2],
+) -> bool {
+    if !is_finite_vec3(player_pos_uu)
+        || !is_finite_vec3(grate_center_uu)
+        || !half_extents_xy_uu[0].is_finite()
+        || !half_extents_xy_uu[1].is_finite()
+        || half_extents_xy_uu[0] <= 0.0
+        || half_extents_xy_uu[1] <= 0.0
+        || !floor_band_z_uu[0].is_finite()
+        || !floor_band_z_uu[1].is_finite()
+        || floor_band_z_uu[0] > floor_band_z_uu[1]
+    {
+        return false;
+    }
+    let dx = (player_pos_uu[0] - grate_center_uu[0]).abs();
+    let dy = (player_pos_uu[1] - grate_center_uu[1]).abs();
+    let dz = player_pos_uu[2] - grate_center_uu[2];
+    dx <= half_extents_xy_uu[0]
+        && dy <= half_extents_xy_uu[1]
+        && dz >= floor_band_z_uu[0]
+        && dz <= floor_band_z_uu[1]
+}
+
+/// Maps Captain Flynt's live [`BossSignaturePhase`] and liveness flag to whether the deck-grate
+/// floor hazard is in telegraph windup, active burning, or inactive/cooldown (`UNVERIFIED`).
+pub(super) const fn classify_flynt_deck_grate_phase(
+    boss_phase: BossSignaturePhase,
+    boss_alive: bool,
+) -> (bool, bool, bool) {
+    if !boss_alive {
+        return (false, false, false);
+    }
+    match boss_phase {
+        BossSignaturePhase::FlyntDeckBurstTelegraph => (true, false, false),
+        BossSignaturePhase::FlyntFlameCloakEnraged => (false, true, false),
+        BossSignaturePhase::FlyntFlameCloakCooldown => (false, false, true),
+        _ => (false, false, false),
+    }
+}
+

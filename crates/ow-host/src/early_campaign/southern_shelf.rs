@@ -865,4 +865,204 @@ impl EarlyCampaignController {
         true
     }
 
+    /// Creates a fresh [`FlyntDeckGrateHazardState`] anchored to Captain Flynt's current arena
+    /// position (or `spawn_origin_uu` if not yet spawned; `UNVERIFIED` host bounds and DPS).
+    pub fn new_flynt_deck_grate_hazard_state(&self) -> FlyntDeckGrateHazardState {
+        let center_uu = self
+            .actors
+            .iter()
+            .find(|a| a.id == "captain_flynt")
+            .map(|a| a.feet_pos_uu)
+            .or(self.cooked_ch2_anchors.captain_flynt_arena)
+            .unwrap_or(self.spawn_origin_uu);
+        FlyntDeckGrateHazardState::new(center_uu)
+    }
+
+    /// Evaluates Captain Flynt's burning deck-grate floor hazard for one tick against
+    /// `player_pos_uu`, syncing phase state from the live `"captain_flynt"` boss actor
+    /// (`FlyntDeckBurstTelegraph` -> `FlyntFlameCloakEnraged` -> `FlyntFlameCloakCooldown`) and
+    /// emitting throttled Fire DoT hazard damage only while burning and the player stands grounded
+    /// inside the grate bounds (`UNVERIFIED` host bounds, DPS, and tick interval).
+    pub fn evaluate_flynt_deck_grate_hazard(
+        &self,
+        hazard: &mut FlyntDeckGrateHazardState,
+        player_pos_uu: [f32; 3],
+        dt_sec: f32,
+    ) -> FlyntDeckGrateHazardEval {
+        if self.mode != MapMode::Chapter2SouthernShelf {
+            return evaluate_flynt_deck_grate_hazard(
+                hazard,
+                BossSignaturePhase::Standard,
+                false,
+                player_pos_uu,
+                dt_sec,
+            );
+        }
+        let Some(flynt) = self.actors.iter().find(|a| a.id == "captain_flynt") else {
+            return evaluate_flynt_deck_grate_hazard(
+                hazard,
+                BossSignaturePhase::Standard,
+                false,
+                player_pos_uu,
+                dt_sec,
+            );
+        };
+        if is_finite_vec3(flynt.feet_pos_uu) {
+            hazard.grate_center_uu = flynt.feet_pos_uu;
+        }
+        evaluate_flynt_deck_grate_hazard(
+            hazard,
+            flynt.boss_signature_phase,
+            flynt.alive && flynt.visible,
+            player_pos_uu,
+            dt_sec,
+        )
+    }
+}
+
+/// Host stand-in half-extents `[dx, dy]` (uu) of Captain Flynt's ship deck-grate fire hazard
+/// (`UNVERIFIED` against running `Borderlands2.exe`).
+pub const FLYNT_DECK_GRATE_HALF_EXTENTS_XY_UU: [f32; 2] = [260.0, 220.0];
+
+/// Host stand-in vertical floor band `[min_dz, max_dz]` (uu relative to grate center Z) where a
+/// grounded player takes burning-grate Fire DoT; jumping clear above `+56 uu` avoids the fire
+/// (`UNVERIFIED` against running `Borderlands2.exe`).
+pub const FLYNT_DECK_GRATE_FLOOR_BAND_Z_UU: [f32; 2] = [-24.0, 56.0];
+
+/// Host stand-in Fire DoT DPS for Captain Flynt's active burning deck grates (`UNVERIFIED`).
+pub const FLYNT_DECK_GRATE_FIRE_DPS: f32 = 18.0;
+
+/// Host stand-in tick throttle interval (seconds) for burning deck-grate Fire DoT (`UNVERIFIED`).
+pub const FLYNT_DECK_GRATE_TICK_INTERVAL_SEC: f32 = 0.50;
+
+/// Deterministic phase state for Captain Flynt's burning deck-grate floor hazard (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FlyntDeckGratePhase {
+    #[default]
+    Inactive,
+    TelegraphWindup,
+    ActiveBurning,
+    Cooldown,
+}
+
+/// Stateful evaluator data for Captain Flynt's burning deck-grate floor hazard (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlyntDeckGrateHazardState {
+    pub grate_center_uu: [f32; 3],
+    pub half_extents_xy_uu: [f32; 2],
+    pub floor_band_z_uu: [f32; 2],
+    pub fire_dps: f32,
+    pub tick_interval_sec: f32,
+    pub tick_accum_sec: f32,
+    pub phase: FlyntDeckGratePhase,
+    pub total_ticks_emitted: u64,
+}
+
+impl FlyntDeckGrateHazardState {
+    /// Creates a new deck-grate hazard state centered at `grate_center_uu` (sanitizing non-finite
+    /// coordinates to origin; `UNVERIFIED` defaults).
+    pub fn new(grate_center_uu: [f32; 3]) -> Self {
+        Self {
+            grate_center_uu: sanitize_pos(grate_center_uu),
+            half_extents_xy_uu: FLYNT_DECK_GRATE_HALF_EXTENTS_XY_UU,
+            floor_band_z_uu: FLYNT_DECK_GRATE_FLOOR_BAND_Z_UU,
+            fire_dps: FLYNT_DECK_GRATE_FIRE_DPS,
+            tick_interval_sec: FLYNT_DECK_GRATE_TICK_INTERVAL_SEC,
+            tick_accum_sec: 0.0,
+            phase: FlyntDeckGratePhase::Inactive,
+            total_ticks_emitted: 0,
+        }
+    }
+}
+
+/// Per-tick evaluation output from [`evaluate_flynt_deck_grate_hazard`] with visual/audio hook
+/// flags for live HUD/VFX integration (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlyntDeckGrateHazardEval {
+    pub phase: FlyntDeckGratePhase,
+    pub is_telegraphing: bool,
+    pub is_burning: bool,
+    pub player_in_grate_bounds: bool,
+    pub fire_damage_this_tick: f32,
+    pub cue_tag: Option<&'static str>,
+    pub vfx_flame_active: bool,
+    pub audio_fire_loop_active: bool,
+}
+
+/// Advances and evaluates Captain Flynt's burning deck-grate floor hazard deterministically for
+/// one frame (`UNVERIFIED` host stand-in).
+///
+/// - Rejects NaN/Inf/non-positive `dt_sec` and non-finite `player_pos_uu` cleanly (0 damage).
+/// - Suppresses all hazard damage and VFX/audio immediately when `boss_alive == false`, during
+///   telegraph windup or cooldown, or when the player jumps above `floor_band_z_uu[1]` or steps
+///   outside `half_extents_xy_uu`.
+/// - Throttles active Fire DoT into discrete ticks of `fire_dps * tick_interval_sec` every
+///   `tick_interval_sec` seconds.
+pub fn evaluate_flynt_deck_grate_hazard(
+    hazard: &mut FlyntDeckGrateHazardState,
+    boss_phase: BossSignaturePhase,
+    boss_alive: bool,
+    player_pos_uu: [f32; 3],
+    dt_sec: f32,
+) -> FlyntDeckGrateHazardEval {
+    let (is_telegraphing, is_burning, is_cooldown) =
+        helpers::classify_flynt_deck_grate_phase(boss_phase, boss_alive);
+    let phase = if is_telegraphing {
+        FlyntDeckGratePhase::TelegraphWindup
+    } else if is_burning {
+        FlyntDeckGratePhase::ActiveBurning
+    } else if is_cooldown {
+        FlyntDeckGratePhase::Cooldown
+    } else {
+        FlyntDeckGratePhase::Inactive
+    };
+    hazard.phase = phase;
+
+    let cue_tag = match phase {
+        FlyntDeckGratePhase::TelegraphWindup => Some("flynt_deck_grate_telegraph"),
+        FlyntDeckGratePhase::ActiveBurning => Some("flynt_deck_grate_burning"),
+        FlyntDeckGratePhase::Cooldown => Some("flynt_deck_grate_cooldown"),
+        FlyntDeckGratePhase::Inactive => None,
+    };
+
+    let player_in_grate_bounds = helpers::is_point_inside_deck_grate_bounds(
+        player_pos_uu,
+        hazard.grate_center_uu,
+        hazard.half_extents_xy_uu,
+        hazard.floor_band_z_uu,
+    );
+
+    let dt = sanitize_dt(dt_sec);
+    let mut fire_damage_this_tick = 0.0f32;
+    let valid_tuning = hazard.fire_dps.is_finite()
+        && hazard.fire_dps > 0.0
+        && hazard.tick_interval_sec.is_finite()
+        && hazard.tick_interval_sec > 0.0;
+
+    if is_burning && player_in_grate_bounds && dt > 0.0 && valid_tuning {
+        if !hazard.tick_accum_sec.is_finite() || hazard.tick_accum_sec < 0.0 {
+            hazard.tick_accum_sec = 0.0;
+        }
+        hazard.tick_accum_sec += dt;
+        let interval = hazard.tick_interval_sec;
+        if hazard.tick_accum_sec + 1e-5 >= interval {
+            let ticks = ((hazard.tick_accum_sec + 1e-5) / interval).floor().clamp(1.0, 10.0);
+            hazard.tick_accum_sec = (hazard.tick_accum_sec - ticks * interval).max(0.0);
+            fire_damage_this_tick = hazard.fire_dps * interval * ticks;
+            hazard.total_ticks_emitted = hazard.total_ticks_emitted.saturating_add(ticks as u64);
+        }
+    } else if !is_burning {
+        hazard.tick_accum_sec = 0.0;
+    }
+
+    FlyntDeckGrateHazardEval {
+        phase,
+        is_telegraphing,
+        is_burning,
+        player_in_grate_bounds,
+        fire_damage_this_tick,
+        cue_tag,
+        vfx_flame_active: is_burning,
+        audio_fire_loop_active: is_telegraphing || is_burning,
+    }
 }
