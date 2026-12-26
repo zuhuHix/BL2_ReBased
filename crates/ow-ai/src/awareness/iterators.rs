@@ -36,8 +36,18 @@ pub fn calc_target_info(
 /// difference), `DotToTarget` (the AI pawn's facing with the direction to the target), `DotFromTarget` (the target's
 /// facing with the direction back) and `DotTargetFacing` (the two facings; UNVERIFIED reading). Live, L8: the
 /// distances equal the geometry. `LeftDotToTarget` and `LastKnownLocation` are not filled (their reading is open).
+fn record_target(c: &Component, index: usize) -> Result<ow_object::ids::ObjRef, VmError> {
+    c.records
+        .get(index)
+        .map(|r| r.target)
+        .ok_or_else(|| VmError::Script {
+            function: "ai awareness".to_string(),
+            message: format!("target record index {index} out of bounds (len {})", c.records.len()),
+        })
+}
+
 pub fn calc_distances(c: &mut Component, senses: &mut dyn Senses, index: usize) -> Result<(), VmError> {
-    let target = c.records[index].target;
+    let target = record_target(c, index)?;
     let me = senses.facts(c.pawn)?;
     let it = senses.facts(target)?;
     let to = sub(me.location, it.location);
@@ -62,7 +72,7 @@ pub fn calc_exposure(
     now: f32,
     index: usize,
 ) -> Result<(), VmError> {
-    let target = c.records[index].target;
+    let target = record_target(c, index)?;
     let fraction = senses.exposure(c.pawn, target)?;
     // A non-finite answer would read as full sight (NaN compares false with every threshold); the game shows 0 to 1
     // and -1, so anything not finite is the host's error.
@@ -86,7 +96,9 @@ pub fn calc_exposure(
 /// L8: the flag followed line of sight). `WeaponDotToTarget` (the weapon's aim at eye height) is not filled: its
 /// inputs are not read.
 pub fn calc_can_fire(c: &mut Component, index: usize) {
-    let r = &mut c.records[index];
+    let Some(r) = c.records.get_mut(index) else {
+        return;
+    };
     let some = r.exposure != Exposure::None;
     r.can_fire_at = some;
     r.can_see_or_hear = some;
@@ -113,7 +125,7 @@ pub fn calc_threat(
     now: f32,
     index: usize,
 ) -> Result<(), VmError> {
-    let target = c.records[index].target;
+    let target = record_target(c, index)?;
     let level = get_threat(c, senses, target)?;
     c.records[index].threat = level;
     if senses.opinion(c.pawn, target)? != Opinion::Enemy {
@@ -171,7 +183,7 @@ pub fn prioritize(
     senses: &mut dyn Senses,
     index: usize,
 ) -> Result<(), VmError> {
-    let target = c.records[index].target;
+    let target = record_target(c, index)?;
     let mut sum = 0.0f32;
     let mut weights = 0.0f32;
     let mut last = 0.0f32;

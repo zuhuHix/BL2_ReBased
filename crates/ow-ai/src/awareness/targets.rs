@@ -129,6 +129,10 @@ pub fn find_targets(c: &mut Component, senses: &mut dyn Senses, now: f32) -> Res
     no_parent(c)?;
     let me = senses.facts(c.pawn)?;
     let mut added = Vec::new();
+    let r = f64::from(c.settings.search_radius);
+    if !r.is_finite() || r < 0.0 {
+        return Ok(added);
+    }
     for entry in senses.targetables()? {
         let it = senses.facts(entry)?;
         if !it.can_be_targeted {
@@ -143,8 +147,8 @@ pub fn find_targets(c: &mut Component, senses: &mut dyn Senses, now: f32) -> Res
             f64::from(it.location[0]) - f64::from(me.location[0]),
             f64::from(it.location[1]) - f64::from(me.location[1]),
         );
-        let r = f64::from(c.settings.search_radius);
-        if dx * dx + dy * dy > r * r {
+        let d2 = dx * dx + dy * dy;
+        if !d2.is_finite() || d2 > r * r {
             continue;
         }
         if let Some((index, true)) = add_target(c, senses, now, entry)? {
@@ -196,7 +200,14 @@ pub fn remove_stale(c: &mut Component, senses: &mut dyn Senses) -> Result<Vec<Ob
 /// `bHidden` and `GetThreatLevel` is at least `ETL_SeenInThreatRadius` (G26; the threat gate is live, L9 section 10:
 /// no current target for minutes at level 1, set in the update that raised it to 2). The evaluators are `NotYet`.
 pub fn valid_current_target(c: &Component, senses: &mut dyn Senses, index: usize) -> Result<bool, VmError> {
-    let target = c.records[index].target;
+    let target = c
+        .records
+        .get(index)
+        .ok_or_else(|| VmError::Script {
+            function: "ai awareness".to_string(),
+            message: format!("target record index {index} out of bounds (len {})", c.records.len()),
+        })?
+        .target;
     if c.current == Some(target) {
         if c.settings.stop_targeting_if {
             return Err(NotYet::not_ported("ValidCurrentTarget with a StopTargetingIf evaluator", RECORD_MELEE).into());
