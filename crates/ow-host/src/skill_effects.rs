@@ -7249,7 +7249,514 @@ const _: fn() = || {
     is_send::<ElementalDotFxKind>();
     is_send::<ElementalDotTickFxOutput>();
     is_send::<ElementalDotFxThrottler>();
+    is_send::<ChainReactionRoll>();
+    is_send::<ReaperDamageBonus>();
+    is_send::<BlightPhoenixAuraState>();
+    is_send::<KineticReflectionState>();
+    is_send::<LifeTapHealCalc>();
+    fn is_sync<T: Sync>() {}
+    is_sync::<ChainReactionRoll>();
+    is_sync::<ReaperDamageBonus>();
+    is_sync::<BlightPhoenixAuraState>();
+    is_sync::<KineticReflectionState>();
+    is_sync::<LifeTapHealCalc>();
 };
+
+// ---------------------------------------------------------------------------------------------------------------
+// Wave 26 Maya Mid/Capstone Combat Skill Formulas (0..=11 Class Mod boosted ranks; ALL UNVERIFIED host curves)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Maximum `Chain Reaction` ricochet probability at `11/5` (`0.08 * 11 = 0.88`; `UNVERIFIED` host curve).
+pub const CHAIN_REACTION_MAX_RICOCHET_CHANCE: f32 = 0.88;
+/// Maximum ricochet hops allowed per bullet under `Chain Reaction` (`UNVERIFIED` host guardrail).
+pub const CHAIN_REACTION_MAX_HOPS: u8 = 1;
+/// `Reaper` gun-damage bonus fraction per effective rank when target HP ratio `> 0.50` (`UNVERIFIED`).
+pub const REAPER_BONUS_PER_RANK: f32 = 0.08;
+/// `Kinetic Reflection` incoming bullet damage reduction fraction per effective rank (`UNVERIFIED`).
+pub const KINETIC_REFLECTION_DR_PER_RANK: f32 = 0.10;
+/// `Kinetic Reflection` deflected bullet damage multiplier per effective rank (`UNVERIFIED`).
+pub const KINETIC_REFLECTION_DEFLECT_PER_RANK: f32 = 0.20;
+/// Maximum finite cap on `Kinetic Reflection` deflected bullet damage multiplier (`UNVERIFIED` host guard).
+pub const KINETIC_REFLECTION_MAX_DEFLECT_MULT: f32 = 4.0;
+/// `Life Tap` lifesteal fraction per effective rank during kill-skill window (`UNVERIFIED`).
+pub const LIFE_TAP_LIFESTEAL_PER_RANK: f32 = 0.012;
+
+/// Deterministic splitmix64 sample in `[0.0, 1.0)` for clean-room ricochet rolls (`UNVERIFIED`).
+fn deterministic_roll_unit(seed: u64) -> f32 {
+    let mut z = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    let unit = ((z >> 40) as f32) / ((1u32 << 24) as f32);
+    if unit.is_finite() { unit.clamp(0.0, 0.999_999_94) } else { 0.0 }
+}
+
+/// Deterministic `Chain Reaction` ricochet roll supporting Class Mod boosted ranks `0..=11`
+/// (capped at `<= 0.88`, strictly gated on `phaselock_active`, max 1 ricochet hop per bullet;
+/// **UNVERIFIED** host curve).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ChainReactionRoll {
+    pub effective_rank: u8,
+    pub phaselock_active: bool,
+    pub ricochet_chance: f32,
+    pub hops_used: u8,
+    pub max_hops: u8,
+    pub roll_u: f32,
+    pub triggered: bool,
+}
+
+impl ChainReactionRoll {
+    /// Returns the Phaselock-gated `Chain Reaction` ricochet chance in `0.0..=0.88` for ranks `0..=11`
+    /// (`0.0` when `!phaselock_active` or `rank == 0`; **UNVERIFIED** host curve).
+    pub fn chance_for_rank(rank: u8, phaselock_active: bool) -> f32 {
+        let clamped_rank = rank.min(MAX_BOOSTED_SKILL_RANK);
+        if !phaselock_active || clamped_rank == 0 {
+            return 0.0;
+        }
+        (f32::from(clamped_rank) * CHAIN_REACTION_CHANCE_PER_RANK)
+            .clamp(0.0, CHAIN_REACTION_MAX_RICOCHET_CHANCE)
+    }
+
+    /// Evaluates a single `Chain Reaction` ricochet roll using a caller-supplied sample `roll_u` in `[0.0, 1.0)`.
+    ///
+    /// Non-finite or out-of-range `roll_u` values fail closed (`triggered = false`), and bullets with
+    /// `hops_used >= CHAIN_REACTION_MAX_HOPS` (`1`) never ricochet again (**UNVERIFIED**).
+    pub fn evaluate(rank: u8, phaselock_active: bool, hops_used: u8, roll_u: f32) -> Self {
+        let effective_rank = rank.min(MAX_BOOSTED_SKILL_RANK);
+        let ricochet_chance = Self::chance_for_rank(effective_rank, phaselock_active);
+        let max_hops = CHAIN_REACTION_MAX_HOPS;
+        let roll_valid = roll_u.is_finite() && (0.0..1.0).contains(&roll_u);
+        let sanitized_roll = if roll_valid { roll_u } else { 1.0 };
+        let triggered = phaselock_active
+            && effective_rank > 0
+            && hops_used < max_hops
+            && roll_valid
+            && sanitized_roll < ricochet_chance;
+        Self {
+            effective_rank,
+            phaselock_active,
+            ricochet_chance,
+            hops_used,
+            max_hops,
+            roll_u: sanitized_roll,
+            triggered,
+        }
+    }
+
+    /// Evaluates a deterministic `Chain Reaction` ricochet roll seeded by `seed` (**UNVERIFIED**).
+    pub fn evaluate_deterministic(
+        rank: u8,
+        phaselock_active: bool,
+        hops_used: u8,
+        seed: u64,
+    ) -> Self {
+        let roll_u = deterministic_roll_unit(seed);
+        Self::evaluate(rank, phaselock_active, hops_used, roll_u)
+    }
+
+    /// Builds a [`ChainReactionRoll`] from [`LiveMayaSkillModifiers`] (**UNVERIFIED**).
+    pub fn from_modifiers(
+        mods: &LiveMayaSkillModifiers,
+        phaselock_active: bool,
+        hops_used: u8,
+        roll_u: f32,
+    ) -> Self {
+        Self::evaluate(
+            mods.effective_rank(MayaSkillId::ChainReaction),
+            phaselock_active,
+            hops_used,
+            roll_u,
+        )
+    }
+
+    /// Returns the updated hop count after applying this roll (never exceeds `max_hops`).
+    pub const fn next_hop_count(self) -> u8 {
+        if self.triggered {
+            let incremented = self.hops_used.saturating_add(1);
+            if incremented > self.max_hops {
+                self.max_hops
+            } else {
+                incremented
+            }
+        } else if self.hops_used > self.max_hops {
+            self.max_hops
+        } else {
+            self.hops_used
+        }
+    }
+
+    /// True if this roll triggered a valid single-hop ricochet.
+    pub const fn is_triggered(self) -> bool {
+        self.triggered
+    }
+}
+
+/// `Reaper` gun-damage bonus calculator supporting Class Mod boosted ranks `0..=11`
+/// (active strictly when `target_hp_ratio > 0.50`, finite-guarded; **UNVERIFIED** host curve).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ReaperDamageBonus {
+    pub effective_rank: u8,
+    pub target_hp_ratio: f32,
+    pub active: bool,
+    pub bonus_fraction: f32,
+    pub damage_multiplier: f32,
+}
+
+impl ReaperDamageBonus {
+    /// Evaluates `Reaper`'s gun-damage multiplier for `rank` (`0..=11`) and `target_hp_ratio`.
+    ///
+    /// Non-finite, negative, or `<= 0.50` ratios return inactive (`bonus_fraction = 0.0`,
+    /// `damage_multiplier = 1.0`). Ratios `> 1.0` are clamped to `1.0` for reporting while still
+    /// activating the bonus (**UNVERIFIED** host curve).
+    pub fn evaluate(rank: u8, target_hp_ratio: f32) -> Self {
+        let effective_rank = rank.min(MAX_BOOSTED_SKILL_RANK);
+        let ratio_finite = target_hp_ratio.is_finite();
+        let clamped_ratio = if ratio_finite { target_hp_ratio.clamp(0.0, 1.0) } else { 0.0 };
+        let active = effective_rank > 0 && ratio_finite && target_hp_ratio > REAPER_MIN_TARGET_HEALTH_FRAC;
+        let bonus_fraction = if active {
+            (f32::from(effective_rank) * REAPER_BONUS_PER_RANK).clamp(0.0, 9.0)
+        } else {
+            return Self { effective_rank, target_hp_ratio: clamped_ratio, active: false, bonus_fraction: 0.0, damage_multiplier: 1.0 };
+        };
+        let damage_multiplier = (1.0 + bonus_fraction).clamp(1.0, MAX_STAT_MULTIPLIER);
+        Self {
+            effective_rank,
+            target_hp_ratio: clamped_ratio,
+            active,
+            bonus_fraction,
+            damage_multiplier,
+        }
+    }
+
+    /// Evaluates `Reaper` directly from [`LiveMayaSkillModifiers`] (**UNVERIFIED**).
+    pub fn from_modifiers(mods: &LiveMayaSkillModifiers, target_hp_ratio: f32) -> Self {
+        Self::evaluate(mods.effective_rank(MayaSkillId::Reaper), target_hp_ratio)
+    }
+
+    /// Applies this `Reaper` multiplier to `base_damage`, returning `0.0` for non-finite or non-positive input.
+    pub fn apply_to_damage(self, base_damage: f64) -> f64 {
+        if !(base_damage.is_finite() && base_damage > 0.0) {
+            return 0.0;
+        }
+        let mult = f64::from(sanitize_f32(self.damage_multiplier, 1.0).clamp(1.0, MAX_STAT_MULTIPLIER));
+        let out = base_damage * mult;
+        if out.is_finite() && out >= 0.0 { out } else { 0.0 }
+    }
+}
+
+/// Kill-skill `Blight Phoenix` dual Fire + Corrosive close-range wing aura state machine
+/// supporting Class Mod boosted ranks `0..=11` (**UNVERIFIED** host curve).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlightPhoenixAuraState {
+    pub effective_rank: u8,
+    pub player_level: u8,
+    pub active: bool,
+    pub remaining_sec: f32,
+    pub tick_interval_sec: f32,
+    pub tick_accum_sec: f32,
+    pub radius_uu: f32,
+    pub fire_damage_per_tick: f32,
+    pub corrosive_damage_per_tick: f32,
+    pub fire_dps: f32,
+    pub corrosive_dps: f32,
+    pub status_chance: f32,
+    pub status_damage: f32,
+    pub ticks_emitted: u64,
+}
+
+impl Default for BlightPhoenixAuraState {
+    fn default() -> Self {
+        Self::new(0, 1)
+    }
+}
+
+impl BlightPhoenixAuraState {
+    /// Creates an inactive `Blight Phoenix` aura descriptor for `rank` (`0..=11`) and `player_level`.
+    pub fn new(rank: u8, player_level: u8) -> Self {
+        let effective_rank = rank.min(MAX_BOOSTED_SKILL_RANK);
+        let level = player_level.clamp(1, MAX_PLAYER_LEVEL);
+        let tick_interval_sec = BLIGHT_PHOENIX_TICK_INTERVAL_SEC;
+        let g = f32::from(effective_rank);
+        let melee = player_melee_damage(level, 0.0);
+        let per_elem = if effective_rank > 0 { (BLIGHT_PHOENIX_MELEE_SCALE_PER_RANK * g * melee).clamp(0.0, MAX_ACTION_SKILL_DAMAGE) } else { 0.0 };
+        let status_damage = if effective_rank > 0 { (0.5 * g * player_skill_status_damage(level)).clamp(0.0, MAX_ACTION_SKILL_DAMAGE) } else { 0.0 };
+        let dps_per_elem = if tick_interval_sec > 0.0 { (per_elem / tick_interval_sec).clamp(0.0, MAX_ACTION_SKILL_DAMAGE) } else { 0.0 };
+        Self {
+            effective_rank,
+            player_level: level,
+            active: false,
+            remaining_sec: 0.0,
+            tick_interval_sec,
+            tick_accum_sec: 0.0,
+            radius_uu: BLIGHT_PHOENIX_RADIUS_UU,
+            fire_damage_per_tick: per_elem,
+            corrosive_damage_per_tick: per_elem,
+            fire_dps: dps_per_elem,
+            corrosive_dps: dps_per_elem,
+            status_chance: if effective_rank > 0 { BLIGHT_PHOENIX_STATUS_CHANCE } else { 0.0 },
+            status_damage,
+            ticks_emitted: 0,
+        }
+    }
+
+    /// Creates an inactive [`BlightPhoenixAuraState`] from [`LiveMayaSkillModifiers`] (**UNVERIFIED**).
+    pub fn from_modifiers(mods: &LiveMayaSkillModifiers, player_level: u8) -> Self {
+        Self::new(mods.effective_rank(MayaSkillId::BlightPhoenix), player_level)
+    }
+
+    /// Activates or refreshes the kill-skill wing aura for `duration_sec` (ignores non-finite or `<= 0.0` durations,
+    /// and stays inactive when `effective_rank == 0`).
+    pub fn trigger_kill(&mut self, duration_sec: f32) {
+        if self.effective_rank == 0 || !(duration_sec.is_finite() && duration_sec > 0.0) {
+            return;
+        }
+        if !self.active {
+            self.tick_accum_sec = 0.0;
+        }
+        self.active = true;
+        self.remaining_sec = duration_sec.clamp(0.0, MAX_ACTION_DURATION_SEC);
+    }
+
+    /// Deactivates the aura and clears remaining time and tick accumulator.
+    pub fn clear(&mut self) {
+        self.active = false;
+        self.remaining_sec = 0.0;
+        self.tick_accum_sec = 0.0;
+    }
+
+    /// Advances the wing aura by `dt_sec`, returning the number of Fire + Corrosive pulses emitted this step.
+    ///
+    /// Non-finite or `<= 0.0` `dt_sec` values are safe no-ops; huge `dt_sec` values are clamped by
+    /// `MAX_TICK_DT_SEC` and `MAX_SUB_TICKS_PER_STEP`.
+    pub fn step(&mut self, dt_sec: f32) -> u32 {
+        if !self.active || self.effective_rank == 0 || !(dt_sec.is_finite() && dt_sec > 0.0) {
+            return 0;
+        }
+        let step_dt = dt_sec.min(MAX_TICK_DT_SEC);
+        let active_dt = step_dt.min(self.remaining_sec.max(0.0));
+        self.remaining_sec = (self.remaining_sec - step_dt).max(0.0);
+        self.tick_accum_sec += active_dt;
+
+        let mut emitted = 0u32;
+        if self.tick_interval_sec.is_finite() && self.tick_interval_sec > 0.0 {
+            while self.tick_accum_sec + 1e-5 >= self.tick_interval_sec
+                && (emitted as usize) < MAX_SUB_TICKS_PER_STEP
+            {
+                self.tick_accum_sec = (self.tick_accum_sec - self.tick_interval_sec).max(0.0);
+                emitted = emitted.saturating_add(1);
+                self.ticks_emitted = self.ticks_emitted.saturating_add(1);
+            }
+        }
+        if self.remaining_sec <= 1e-5 {
+            self.active = false;
+            self.remaining_sec = 0.0;
+            self.tick_accum_sec = 0.0;
+        }
+        emitted
+    }
+
+    /// Returns the combined Fire + Corrosive DPS while the aura is active (`0.0` when inactive).
+    pub fn total_active_dps(&self) -> f32 {
+        if !self.active || self.effective_rank == 0 {
+            return 0.0;
+        }
+        let sum = sanitize_f32(self.fire_dps, 0.0) + sanitize_f32(self.corrosive_dps, 0.0);
+        if sum.is_finite() { sum.clamp(0.0, MAX_ACTION_SKILL_DAMAGE) } else { 0.0 }
+    }
+
+    /// Returns a [`BlightPhoenixPulse`] descriptor when the aura is active and trained.
+    pub fn current_pulse(&self) -> Option<BlightPhoenixPulse> {
+        if !self.active || self.effective_rank == 0 {
+            return None;
+        }
+        Some(BlightPhoenixPulse {
+            radius_uu: self.radius_uu,
+            tick_interval_sec: self.tick_interval_sec,
+            corrosive_damage: self.corrosive_damage_per_tick,
+            incendiary_damage: self.fire_damage_per_tick,
+            status_damage: self.status_damage,
+            status_chance: self.status_chance,
+        })
+    }
+}
+
+/// Kill-skill `Kinetic Reflection` incoming bullet damage reduction & deflection state supporting
+/// Class Mod boosted ranks `0..=11` (damage reduction clamped strictly to `0.0..=1.0`; **UNVERIFIED**).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct KineticReflectionState {
+    pub effective_rank: u8,
+    pub active: bool,
+    pub on_foot: bool,
+    pub damage_reduction_fraction: f32,
+    pub incoming_damage_scale: f32,
+    pub deflection_damage_multiplier: f32,
+    pub reflect_chance: f32,
+    pub reflect_radius_uu: f32,
+    pub reflected_speed_scale: f32,
+}
+
+impl KineticReflectionState {
+    /// Evaluates `Kinetic Reflection` from rank `0..=11`, kill-skill state, and on-foot state.
+    ///
+    /// Damage reduction (`0.10 * rank`) is strictly clamped to `0.0..=1.0`, preventing negative
+    /// incoming damage at `10/5` (`100%`) and `11/5` (`110%` raw -> `100%` clamped; **UNVERIFIED**).
+    pub fn evaluate(rank: u8, kill_skill_active: bool, on_foot: bool) -> Self {
+        let clamped_rank = rank.min(MAX_BOOSTED_SKILL_RANK);
+        let g = f32::from(clamped_rank);
+        Self::evaluate_with_custom_dr(
+            clamped_rank,
+            kill_skill_active,
+            on_foot,
+            KINETIC_REFLECTION_DR_PER_RANK * g,
+            KINETIC_REFLECTION_DEFLECT_PER_RANK * g,
+        )
+    }
+
+    /// Evaluates `Kinetic Reflection` with caller-supplied DR/deflection values (sanitized and clamped
+    /// so `damage_reduction_fraction` never exceeds `1.0` or drops below `0.0`; **UNVERIFIED**).
+    pub fn evaluate_with_custom_dr(
+        rank: u8,
+        kill_skill_active: bool,
+        on_foot: bool,
+        raw_dr_fraction: f32,
+        raw_deflect_mult: f32,
+    ) -> Self {
+        let effective_rank = rank.min(MAX_BOOSTED_SKILL_RANK);
+        let active = kill_skill_active && on_foot && effective_rank > 0;
+        if !active {
+            return Self {
+                effective_rank,
+                active: false,
+                on_foot,
+                damage_reduction_fraction: 0.0,
+                incoming_damage_scale: 1.0,
+                deflection_damage_multiplier: 0.0,
+                reflect_chance: 0.0,
+                reflect_radius_uu: 0.0,
+                reflected_speed_scale: 0.0,
+            };
+        }
+        let dr = sanitize_f32(raw_dr_fraction, 0.0).clamp(0.0, 1.0);
+        let deflect = sanitize_f32(raw_deflect_mult, 0.0).clamp(0.0, KINETIC_REFLECTION_MAX_DEFLECT_MULT);
+        Self {
+            effective_rank,
+            active: true,
+            on_foot,
+            damage_reduction_fraction: dr,
+            incoming_damage_scale: (1.0 - dr).clamp(0.0, 1.0),
+            deflection_damage_multiplier: deflect,
+            reflect_chance: 1.0,
+            reflect_radius_uu: BULLET_REFLECTION_RADIUS_UU,
+            reflected_speed_scale: BULLET_REFLECTION_SPEED_SCALE,
+        }
+    }
+
+    /// Builds a [`KineticReflectionState`] from [`LiveMayaSkillModifiers`] (**UNVERIFIED**).
+    pub fn from_modifiers(
+        mods: &LiveMayaSkillModifiers,
+        kill_skill_active: bool,
+        on_foot: bool,
+    ) -> Self {
+        Self::evaluate_with_custom_dr(
+            mods.effective_rank(MayaSkillId::KineticReflection),
+            kill_skill_active,
+            on_foot,
+            mods.kinetic_reflection_damage_reduction_pct,
+            mods.kinetic_reflection_reflect_damage_scale,
+        )
+    }
+
+    /// Computes mitigated incoming bullet damage (guaranteed finite and within `0.0..=incoming_damage`).
+    pub fn mitigate_incoming_damage(self, incoming_damage: f32) -> f32 {
+        if !(incoming_damage.is_finite() && incoming_damage > 0.0) {
+            return 0.0;
+        }
+        let scale = sanitize_f32(self.incoming_damage_scale, 1.0).clamp(0.0, 1.0);
+        let out = incoming_damage * scale;
+        if out.is_finite() { out.clamp(0.0, incoming_damage) } else { 0.0 }
+    }
+
+    /// Computes deflected bullet damage returned to a nearby enemy (`0.0` when inactive or invalid input).
+    pub fn deflected_bullet_damage(self, incoming_damage: f32) -> f32 {
+        if !self.active || !(incoming_damage.is_finite() && incoming_damage > 0.0) {
+            return 0.0;
+        }
+        let mult = sanitize_f32(self.deflection_damage_multiplier, 0.0)
+            .clamp(0.0, KINETIC_REFLECTION_MAX_DEFLECT_MULT);
+        let out = incoming_damage * mult;
+        if out.is_finite() { out.clamp(0.0, MAX_ACTION_SKILL_DAMAGE) } else { 0.0 }
+    }
+
+    /// Converts this state to the existing [`KineticReflectionPayload`] struct.
+    pub const fn to_payload(self) -> KineticReflectionPayload {
+        KineticReflectionPayload {
+            active: self.active,
+            reflect_chance: self.reflect_chance,
+            incoming_damage_scale: self.incoming_damage_scale,
+            reflected_damage_scale: self.deflection_damage_multiplier,
+            reflect_radius_uu: self.reflect_radius_uu,
+            speed_scale: self.reflected_speed_scale,
+        }
+    }
+}
+
+/// Kill-skill `Life Tap` lifesteal calculation supporting Class Mod boosted ranks `0..=11`
+/// (guaranteed finite and non-negative; **UNVERIFIED** host curve).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LifeTapHealCalc {
+    pub effective_rank: u8,
+    pub kill_skill_active: bool,
+    pub lifesteal_fraction: f32,
+    pub dealt_damage: f32,
+    pub heal_amount: f32,
+}
+
+impl LifeTapHealCalc {
+    /// Computes finite, non-negative `Life Tap` lifesteal healing from `dealt_damage` for ranks `0..=11`.
+    pub fn compute(rank: u8, kill_skill_active: bool, dealt_damage: f32) -> Self {
+        let effective_rank = rank.min(MAX_BOOSTED_SKILL_RANK);
+        let clean_damage = if dealt_damage.is_finite() && dealt_damage > 0.0 { dealt_damage } else { 0.0 };
+        let lifesteal_fraction = if kill_skill_active && effective_rank > 0 { (f32::from(effective_rank) * LIFE_TAP_LIFESTEAL_PER_RANK).clamp(0.0, 1.0) } else { 0.0 };
+        let raw_heal = clean_damage * lifesteal_fraction;
+        let heal_amount = if raw_heal.is_finite() && raw_heal > 0.0 { raw_heal.clamp(0.0, MAX_BASE_HEALTH) } else { 0.0 };
+        Self {
+            effective_rank,
+            kill_skill_active,
+            lifesteal_fraction,
+            dealt_damage: clean_damage,
+            heal_amount,
+        }
+    }
+
+    /// Computes [`LifeTapHealCalc`] directly from [`LiveMayaSkillModifiers`] (**UNVERIFIED**).
+    pub fn from_modifiers(
+        mods: &LiveMayaSkillModifiers,
+        kill_skill_active: bool,
+        dealt_damage: f32,
+    ) -> Self {
+        Self::compute(
+            mods.effective_rank(MayaSkillId::LifeTap),
+            kill_skill_active,
+            dealt_damage,
+        )
+    }
+
+    /// Returns the non-negative heal amount capped by `missing_health` (prevents over-healing).
+    pub fn compute_capped(
+        rank: u8,
+        kill_skill_active: bool,
+        dealt_damage: f32,
+        missing_health: f32,
+    ) -> f32 {
+        if !(missing_health.is_finite() && missing_health > 0.0) {
+            return 0.0;
+        }
+        Self::compute(rank, kill_skill_active, dealt_damage)
+            .heal_amount
+            .min(missing_health)
+            .max(0.0)
+    }
+}
 
 #[cfg(test)]
 mod tests {

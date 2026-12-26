@@ -1299,6 +1299,173 @@ pub struct CombatShot {
     pub ammo_after: Option<AmmoState>,
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Wave 26 Maya Ballistics Telemetry Helper (`Reaper` + `Chain Reaction`; ALL UNVERIFIED host wiring)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Compact Maya ballistic modifier flags attached to a fired [`CombatShot`] (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MayaBallisticShotFlags {
+    pub phaselock_active: bool,
+    pub reaper_active: bool,
+    pub reaper_damage_mult: f64,
+    pub chain_reaction_chance: f32,
+    pub chain_reaction_triggered: bool,
+    pub ricochet_hops_used: u8,
+    pub max_ricochet_hops: u8,
+}
+
+impl Default for MayaBallisticShotFlags {
+    fn default() -> Self {
+        Self {
+            phaselock_active: false,
+            reaper_active: false,
+            reaper_damage_mult: 1.0,
+            chain_reaction_chance: 0.0,
+            chain_reaction_triggered: false,
+            ricochet_hops_used: 0,
+            max_ricochet_hops: crate::skill_effects::CHAIN_REACTION_MAX_HOPS,
+        }
+    }
+}
+
+/// Combined weapon firing telemetry + Maya `Reaper` / `Chain Reaction` / elemental splash summary
+/// (**UNVERIFIED** host helper).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CombatShotMayaSummary {
+    pub step: u64,
+    pub base_pellet_damage: f64,
+    pub effective_pellet_damage: f64,
+    pub pellet_count: usize,
+    pub hit_pawn_count: usize,
+    pub crit_hit_count: usize,
+    pub elemental_splash_damage: f64,
+    pub flags: MayaBallisticShotFlags,
+    pub ricochet_candidates_eligible: usize,
+}
+
+/// Builds sanitized [`MayaBallisticShotFlags`] from `Reaper` and `Chain Reaction` ranks (`0..=11`)
+/// using the shared `skill_effects` curves (**UNVERIFIED**).
+pub fn build_maya_ballistic_flags(
+    reaper_rank: u8,
+    target_hp_ratio: f32,
+    chain_reaction_rank: u8,
+    phaselock_active: bool,
+    hops_used: u8,
+    roll_u: f32,
+) -> MayaBallisticShotFlags {
+    let reaper = crate::skill_effects::ReaperDamageBonus::evaluate(reaper_rank, target_hp_ratio);
+    let chain = crate::skill_effects::ChainReactionRoll::evaluate(
+        chain_reaction_rank,
+        phaselock_active,
+        hops_used,
+        roll_u,
+    );
+    MayaBallisticShotFlags {
+        phaselock_active,
+        reaper_active: reaper.active,
+        reaper_damage_mult: f64::from(reaper.damage_multiplier),
+        chain_reaction_chance: chain.ricochet_chance,
+        chain_reaction_triggered: chain.triggered,
+        ricochet_hops_used: hops_used,
+        max_ricochet_hops: chain.max_hops,
+    }
+}
+
+/// Combines existing [`CombatShot`] telemetry with [`MayaBallisticShotFlags`] (`Reaper` + `Chain Reaction`)
+/// and optional elemental splash bounds without mutating weapon state (**UNVERIFIED**).
+pub fn evaluate_combat_shot_with_maya_flags(
+    shot: &CombatShot,
+    flags: MayaBallisticShotFlags,
+    elemental_splash: Option<SplashSpec>,
+) -> CombatShotMayaSummary {
+    let base_pellet_damage = match &shot.damage {
+        Ok(d) if d.is_finite() && *d > 0.0 => *d,
+        _ => 0.0,
+    };
+    let clean_mult = if flags.reaper_active
+        && flags.reaper_damage_mult.is_finite()
+        && flags.reaper_damage_mult >= 1.0
+    {
+        flags.reaper_damage_mult.min(10.0)
+    } else {
+        1.0
+    };
+    let effective_raw = base_pellet_damage * clean_mult;
+    let effective_pellet_damage = if effective_raw.is_finite() && effective_raw >= 0.0 {
+        effective_raw
+    } else {
+        0.0
+    };
+
+    let mut hit_pawn_count = 0usize;
+    let mut crit_hit_count = 0usize;
+    for pellet in &shot.pellets {
+        if let Some(TraceTarget::Pawn(ph)) = &pellet.target {
+            hit_pawn_count += 1;
+            if ph.is_crit {
+                crit_hit_count += 1;
+            }
+        }
+    }
+
+    let elemental_splash_damage = match elemental_splash.and_then(SplashSpec::sanitized) {
+        Some(spec) if spec.element.has_status_effect() => {
+            crate::projectiles::clamp_elemental_splash_damage(
+                effective_pellet_damage,
+                spec.radius,
+                0.0,
+                spec.damage_scale,
+                &spec.falloff,
+                spec.full_damage,
+            )
+        }
+        _ => 0.0,
+    };
+
+    let clean_flags = MayaBallisticShotFlags {
+        phaselock_active: flags.phaselock_active,
+        reaper_active: flags.reaper_active,
+        reaper_damage_mult: clean_mult,
+        chain_reaction_chance: if flags.chain_reaction_chance.is_finite() {
+            flags
+                .chain_reaction_chance
+                .clamp(0.0, crate::skill_effects::CHAIN_REACTION_MAX_RICOCHET_CHANCE)
+        } else {
+            0.0
+        },
+        chain_reaction_triggered: flags.phaselock_active
+            && flags.chain_reaction_triggered
+            && flags.ricochet_hops_used < flags.max_ricochet_hops,
+        ricochet_hops_used: flags.ricochet_hops_used,
+        max_ricochet_hops: flags.max_ricochet_hops,
+    };
+
+    let ricochet_candidates_eligible = if clean_flags.chain_reaction_triggered {
+        hit_pawn_count
+    } else {
+        0
+    };
+
+    CombatShotMayaSummary {
+        step: shot.step,
+        base_pellet_damage,
+        effective_pellet_damage,
+        pellet_count: shot.pellets.len(),
+        hit_pawn_count,
+        crit_hit_count,
+        elemental_splash_damage,
+        flags: clean_flags,
+        ricochet_candidates_eligible,
+    }
+}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<MayaBallisticShotFlags>();
+    assert_send_sync::<CombatShotMayaSummary>();
+};
+
 /// Applies a local aim offset (`ow_combat::firing::Offset`, in UE3 rotator units) onto `view`'s local frame
 /// (`[forward, right, up]` from [`rotator_axes`]). Uses `ow_core::num` trig helpers (rule N3).
 pub fn apply_spread_to_aim(view: Rotator, offset: Offset) -> V3 {

@@ -5594,6 +5594,143 @@ impl ElementalHazardField {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Wave 26 Single-Hop Ricochet Redirect & Elemental Splash Bounds (ALL UNVERIFIED host helpers)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Maximum ricochet hops allowed for single-hop ballistic redirection (`UNVERIFIED` host guardrail).
+pub const MAX_RICOCHET_HOPS: u8 = 1;
+/// Speed retention factor on redirected ricochet rounds (`0.70`, matching `skill_effects::BULLET_REFLECTION_SPEED_SCALE`;
+/// `UNVERIFIED` host curve).
+pub const RICOCHET_REFLECTION_SPEED_SCALE: f64 = 0.70;
+/// Minimum non-zero distance (uu) between impact origin and ricochet destination (`UNVERIFIED` numeric guard).
+const MIN_RICOCHET_DISTANCE_UU: f64 = 1e-3;
+
+/// Directed single-hop ricochet trajectory returned by [`compute_ricochet_redirect`] (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RicochetRedirect {
+    pub origin: V3,
+    pub target_pos: V3,
+    pub direction: V3,
+    pub velocity: V3,
+    pub speed_uu_s: f64,
+    pub distance_uu: f64,
+    pub hops_used: u8,
+}
+
+/// Computes a bounded single-hop ricochet redirect from `hit_pos` toward `target_pos` at `speed_uu_s`.
+///
+/// Returns `None` when any coordinate or speed is non-finite, `speed_uu_s <= 0.0`, or `hit_pos` and
+/// `target_pos` coincide (`distance <= 1e-3 uu`). Speed is capped at [`MAX_PROJECTILE_SPEED_UU_S`]
+/// (**UNVERIFIED** host helper).
+pub fn compute_ricochet_redirect(hit_pos: V3, target_pos: V3, speed_uu_s: f64) -> Option<RicochetRedirect> {
+    if !(is_finite(hit_pos) && is_finite(target_pos) && speed_uu_s.is_finite() && speed_uu_s > 0.0) {
+        return None;
+    }
+    let delta = sub(target_pos, hit_pos);
+    let dist = length(delta);
+    if !dist.is_finite() || dist <= MIN_RICOCHET_DISTANCE_UU {
+        return None;
+    }
+    let dir = normalize(delta)?;
+    let clamped_speed = speed_uu_s.min(MAX_PROJECTILE_SPEED_UU_S);
+    let velocity = scale(dir, clamped_speed);
+    if !is_finite(velocity) {
+        return None;
+    }
+    Some(RicochetRedirect {
+        origin: hit_pos,
+        target_pos,
+        direction: dir,
+        velocity,
+        speed_uu_s: clamped_speed,
+        distance_uu: dist,
+        hops_used: MAX_RICOCHET_HOPS,
+    })
+}
+
+/// Selects the nearest eligible ricochet victim excluding `victim`, enforcing the single-hop cap
+/// (`hops_used < MAX_RICOCHET_HOPS`), `max_radius_uu`, and finite/non-zero distance guards (**UNVERIFIED**).
+pub fn select_ricochet_redirect_excluding_victim(
+    hit_pos: V3,
+    victim: ObjRef,
+    candidates: &[(ObjRef, V3)],
+    speed_uu_s: f64,
+    max_radius_uu: f64,
+    hops_used: u8,
+) -> Option<(ObjRef, RicochetRedirect)> {
+    if hops_used >= MAX_RICOCHET_HOPS {
+        return None;
+    }
+    if !(is_finite(hit_pos)
+        && speed_uu_s.is_finite()
+        && speed_uu_s > 0.0
+        && max_radius_uu.is_finite()
+        && max_radius_uu > 0.0)
+    {
+        return None;
+    }
+    let radius_cap = max_radius_uu.min(100_000.0);
+    let mut best: Option<(ObjRef, RicochetRedirect)> = None;
+    for &(cand_id, cand_pos) in candidates {
+        if cand_id == victim || !is_finite(cand_pos) {
+            continue;
+        }
+        let Some(redirect) = compute_ricochet_redirect(hit_pos, cand_pos, speed_uu_s) else {
+            continue;
+        };
+        if redirect.distance_uu > radius_cap {
+            continue;
+        }
+        let replace = match best {
+            None => true,
+            Some((best_id, best_r)) => {
+                redirect.distance_uu < best_r.distance_uu
+                    || ((redirect.distance_uu - best_r.distance_uu).abs() <= 1e-6 && cand_id < best_id)
+            }
+        };
+        if replace {
+            best = Some((cand_id, redirect));
+        }
+    }
+    best
+}
+
+/// Computes bounded, finite, non-negative elemental splash damage at distance `dist_uu` from impact
+/// using `radius_uu` (clamped to [`MAX_SPLASH_RADIUS_UU`]) and `splash_scale` (**UNVERIFIED** host guard).
+pub fn clamp_elemental_splash_damage(
+    base_damage: f64,
+    radius_uu: f64,
+    dist_uu: f64,
+    splash_scale: f64,
+    falloff: &Falloff,
+    full_damage: bool,
+) -> f64 {
+    if !(base_damage.is_finite()
+        && base_damage > 0.0
+        && radius_uu.is_finite()
+        && radius_uu > 0.0
+        && dist_uu.is_finite()
+        && dist_uu >= 0.0
+        && splash_scale.is_finite()
+        && splash_scale > 0.0)
+    {
+        return 0.0;
+    }
+    let clamped_radius = radius_uu.min(MAX_SPLASH_RADIUS_UU);
+    let scale_factor = radius_damage_scale(dist_uu, clamped_radius, falloff, full_damage);
+    if !(scale_factor.is_finite() && scale_factor > 0.0) {
+        return 0.0;
+    }
+    let out = base_damage * splash_scale * scale_factor;
+    if out.is_finite() && out >= 0.0 { out } else { 0.0 }
+}
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<RicochetRedirect>();
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
