@@ -1100,27 +1100,37 @@ impl PlayWorld {
             } else {
                 (origin, container_yaw_deg, 0.0, None)
             };
+            let safe_origin = if origin.iter().all(|c| c.is_finite()) {
+                origin
+            } else {
+                container_pos
+            };
+            let safe_vel = if drop_spec.velocity.iter().all(|c| c.is_finite()) {
+                drop_spec.velocity
+            } else {
+                [0.0; 3]
+            };
             let drop_probe_up = 64.0;
             let drop_probe_down = 600.0;
             let floor_z_fallback = self
                 .probe_story_actor_floor_z(
                     [
-                        origin[0] + drop_spec.velocity[0] * 0.35,
-                        origin[1] + drop_spec.velocity[1] * 0.35,
-                        origin[2],
+                        safe_origin[0] + safe_vel[0] * 0.35,
+                        safe_origin[1] + safe_vel[1] * 0.35,
+                        safe_origin[2],
                     ],
                     drop_probe_up,
                     drop_probe_down,
                 )
                 .map(|z| z + crate::loot::LOOT_REST_Z_OFFSET_UU)
-                .unwrap_or(origin[2] - 28.0);
+                .unwrap_or(safe_origin[2] - 28.0);
             let spawn_ballistic_item =
                 |loot: &mut LootWorldState,
                  kind: LootPickupKind,
                  flavor: Option<crate::loot::StaticPickupFlavor>| {
                     let _ = loot.spawn_pickup_ballistic(
-                        origin,
-                        drop_spec.velocity,
+                        safe_origin,
+                        safe_vel,
                         floor_z_fallback,
                         kind,
                         flavor,
@@ -2513,6 +2523,48 @@ impl PlayWorld {
         }
     }
 
+    /// Spawns a collision-aware ballistic ground pickup using the active world collision floor
+    /// probe when available, falling back deterministically to `floor_z_hint` or
+    /// `spawn_pos[2] - 28.0` when headless/synthetic (**UNVERIFIED**).
+    pub(super) fn spawn_ground_pickup_ballistic(
+        &mut self,
+        spawn_pos: [f32; 3],
+        velocity_uu_s: [f32; 3],
+        floor_z_hint: Option<f32>,
+        kind: LootPickupKind,
+        flavor: Option<crate::loot::StaticPickupFlavor>,
+        source_container: Option<usize>,
+    ) -> u64 {
+        let safe_origin = if spawn_pos.iter().all(|c| c.is_finite()) {
+            spawn_pos
+        } else {
+            [0.0; 3]
+        };
+        let safe_vel = if velocity_uu_s.iter().all(|c| c.is_finite()) {
+            velocity_uu_s
+        } else {
+            [0.0; 3]
+        };
+        let probe_point = [
+            safe_origin[0] + safe_vel[0] * 0.35,
+            safe_origin[1] + safe_vel[1] * 0.35,
+            safe_origin[2],
+        ];
+        let floor_z_fallback = self
+            .probe_story_actor_floor_z(probe_point, 64.0, 600.0)
+            .map(|z| z + crate::loot::LOOT_REST_Z_OFFSET_UU)
+            .or_else(|| floor_z_hint.filter(|z| z.is_finite()))
+            .unwrap_or(safe_origin[2] - 28.0);
+        self.loot.spawn_pickup_ballistic(
+            safe_origin,
+            safe_vel,
+            floor_z_fallback,
+            kind,
+            flavor,
+            source_container,
+        )
+    }
+
     /// Spawns a rolled weapon ground pickup at `location` (uu) so Maya can `[E]` pick it up and equip it
     /// (lane SL3; **UNVERIFIED** host stand-in).
     pub(super) fn spawn_range_weapon_drop(&mut self, location: [f64; 3]) {
@@ -2548,9 +2600,14 @@ impl PlayWorld {
                 crate::loadout::GestaltParts::default(),
             )
         };
-        let _ = self
-            .loot
-            .spawn_pickup(pos, LootPickupKind::Weapon { slot: Box::new(drop_slot) }, None);
+        let _ = self.spawn_ground_pickup_ballistic(
+            [pos[0], pos[1], pos[2] + 18.0],
+            [0.0, 0.0, 120.0],
+            Some(pos[2]),
+            LootPickupKind::Weapon { slot: Box::new(drop_slot) },
+            None,
+            None,
+        );
     }
 
     pub(super) fn apply_host_second_wind(&mut self, health_fraction: f32, shield_fraction: f32) {

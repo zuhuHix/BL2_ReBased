@@ -134,6 +134,14 @@ pub const LOOT_LANDING_SEPARATION_UU: f32 = 18.0;
 /// Maximum airborne ballistic flight duration (seconds) before safety floor-snap & settle (**UNVERIFIED**).
 pub const LOOT_MAX_BALLISTIC_FLIGHT_SEC: f32 = 4.0;
 
+/// Maximum bounded number of active non-perched ground pickups tracked by [`LootWorldState`]
+/// (**UNVERIFIED** host safety bound preventing unbounded loot accumulation).
+pub const MAX_ACTIVE_GROUND_PICKUPS: usize = 128;
+
+/// Maximum vertical drop (uu) below `spawn_origin[2]` without hitting floor geometry before
+/// recovering the pickup back to its spawn origin so drops never fall into the void (**UNVERIFIED**).
+pub const LOOT_VOID_DROP_LIMIT_UU: f32 = 1200.0;
+
 /// Fixed substep cap (seconds) used during collision-aware ballistic loot integration (**UNVERIFIED**).
 const LOOT_BALLISTIC_SUBSTEP_SEC: f32 = 1.0 / 60.0;
 
@@ -903,6 +911,8 @@ pub struct PickupBallisticFlight {
     pub elapsed: f32,
     /// Fallback landing Z (uu) used when stepping without a [`CollisionWorld`].
     pub floor_z_fallback: f32,
+    /// Sanitized world-space spawn origin (uu) used for void-fall recovery when no floor is hit.
+    pub spawn_origin: [f32; 3],
     /// Number of wall/ceiling bounces experienced during this flight.
     pub wall_bounces: u8,
     /// Number of floor hops experienced before settling.
@@ -913,19 +923,27 @@ impl PickupBallisticFlight {
     /// Creates a sanitized ballistic flight state with default gravity ([`LOOT_FOUNTAIN_GRAVITY_UU_S2`])
     /// and damped wall restitution ([`LOOT_WALL_RESTITUTION`] `0.35`; **UNVERIFIED**).
     pub fn new(velocity: [f32; 3], floor_z_fallback: f32) -> Self {
+        let safe_floor_z = if floor_z_fallback.is_finite() {
+            floor_z_fallback
+        } else {
+            LOOT_REST_Z_OFFSET_UU
+        };
         Self {
             velocity: sanitize_scatter_velocity(velocity),
             gravity_uu_s2: LOOT_FOUNTAIN_GRAVITY_UU_S2,
             restitution: LOOT_WALL_RESTITUTION,
             elapsed: 0.0,
-            floor_z_fallback: if floor_z_fallback.is_finite() {
-                floor_z_fallback
-            } else {
-                LOOT_REST_Z_OFFSET_UU
-            },
+            floor_z_fallback: safe_floor_z,
+            spawn_origin: [0.0, 0.0, safe_floor_z],
             wall_bounces: 0,
             floor_bounces: 0,
         }
+    }
+
+    /// Sets the sanitized spawn origin used to recover drops that fall into a void without hitting floor geometry.
+    pub fn with_spawn_origin(mut self, origin: [f32; 3]) -> Self {
+        self.spawn_origin = sanitize_finite_vec3(origin, [0.0, 0.0, self.floor_z_fallback]);
+        self
     }
 }
 
@@ -1740,6 +1758,29 @@ impl LootWorldState {
             .collect()
     }
 
+    /// Evicts the oldest non-perched ground pickup when active ground pickups reach
+    /// [`MAX_ACTIVE_GROUND_PICKUPS`], preferring auto-pickup consumables first and never
+    /// evicting perched container items (**UNVERIFIED** host safety bound).
+    fn enforce_ground_pickup_cap(&mut self) {
+        let mut non_perched_count = self.pickups.iter().filter(|p| !p.perched).count();
+        while non_perched_count >= MAX_ACTIVE_GROUND_PICKUPS {
+            let evict_idx = self
+                .pickups
+                .iter()
+                .position(|p| !p.perched && p.is_auto_pickup())
+                .or_else(|| self.pickups.iter().position(|p| !p.perched));
+            let Some(idx) = evict_idx else {
+                break;
+            };
+            let removed = self.pickups.remove(idx);
+            if self.aimed == Some(LootAimTarget::Pickup(removed.id)) {
+                self.aimed = None;
+                self.active_prompt = None;
+            }
+            non_perched_count = non_perched_count.saturating_sub(1);
+        }
+    }
+
     /// Spawns a 3D world pickup launched with collision-aware ballistic flight (`velocity_uu_s`,
     /// gravity [`LOOT_FOUNTAIN_GRAVITY_UU_S2`], damped wall bounce [`LOOT_WALL_RESTITUTION`] `~0.35`,
     /// and floor landing; **UNVERIFIED** host stand-in).
@@ -1754,8 +1795,10 @@ impl LootWorldState {
         source_container: Option<usize>,
     ) -> u64 {
         let (kind, flavor) = self.sanitize_world_drop(kind, flavor);
+        self.enforce_ground_pickup_cap();
         let origin = sanitize_finite_vec3(spawn_pos, [0.0; 3]);
-        let flight = PickupBallisticFlight::new(velocity_uu_s, floor_z_fallback);
+        let flight = PickupBallisticFlight::new(velocity_uu_s, floor_z_fallback)
+            .with_spawn_origin(origin);
         let id = self.next_pickup_id;
         self.next_pickup_id = self.next_pickup_id.saturating_add(1);
         let yaw_deg = deterministic_pickup_yaw_deg(id);
@@ -2002,6 +2045,7 @@ impl LootWorldState {
         flavor: Option<StaticPickupFlavor>,
         source_container: Option<usize>,
     ) -> u64 {
+        self.enforce_ground_pickup_cap();
         let id = self.next_pickup_id;
         self.next_pickup_id = self.next_pickup_id.saturating_add(1);
         let yaw_deg = deterministic_pickup_yaw_deg(id);
@@ -4802,8 +4846,12 @@ fn step_ballistic_flight(
         LOOT_REST_Z_OFFSET_UU
     };
     flight.floor_z_fallback = safe_floor_z;
+    let fallback_x = if pickup.position[0].is_finite() { pickup.position[0] } else { 0.0 };
+    let fallback_y = if pickup.position[1].is_finite() { pickup.position[1] } else { 0.0 };
+    let safe_origin = sanitize_finite_vec3(flight.spawn_origin, [fallback_x, fallback_y, safe_floor_z]);
+    flight.spawn_origin = safe_origin;
     if !pickup.position.iter().all(|c| c.is_finite()) {
-        pickup.position = [0.0, 0.0, safe_floor_z];
+        pickup.position = [safe_origin[0], safe_origin[1], safe_floor_z];
         pickup.ballistic = None;
         return true;
     }
@@ -4845,6 +4893,11 @@ fn step_ballistic_flight(
                     start[2] + f64::from(flight.velocity[2]) * f64::from(rem_dt),
                 ];
                 let hit = world.trace(&LOOT_COLLISION_SHAPE, start, end);
+                if !hit.end.iter().all(|c| c.is_finite()) {
+                    pickup.position = [safe_origin[0], safe_origin[1], safe_floor_z];
+                    pickup.ballistic = None;
+                    return true;
+                }
                 if !hit.blocked() {
                     pickup.position = [hit.end[0] as f32, hit.end[1] as f32, hit.end[2] as f32];
                     break;
@@ -4905,6 +4958,32 @@ fn step_ballistic_flight(
             }
         }
 
+        if !pickup.position.iter().all(|c| c.is_finite()) {
+            pickup.position = [safe_origin[0], safe_origin[1], safe_floor_z];
+            pickup.ballistic = None;
+            return true;
+        }
+
+        // Void-fall recovery: if a drop falls far below its spawn origin without hitting floor
+        // geometry, recover back to the spawn origin at safe floor Z so loot never vanishes.
+        if pickup.position[2] < safe_origin[2] - LOOT_VOID_DROP_LIMIT_UU {
+            let snapped = collision.and_then(|world| {
+                trace_exact_floor_z(
+                    world,
+                    f64::from(pickup.position[0]),
+                    f64::from(pickup.position[1]),
+                    f64::from(pickup.position[2]),
+                )
+            });
+            if let Some(exact_z) = snapped {
+                pickup.position[2] = exact_z;
+            } else {
+                pickup.position = [safe_origin[0], safe_origin[1], safe_floor_z];
+            }
+            pickup.ballistic = None;
+            return true;
+        }
+
         if flight.elapsed >= LOOT_MAX_BALLISTIC_FLIGHT_SEC {
             let snapped = collision.and_then(|world| {
                 trace_exact_floor_z(
@@ -4916,6 +4995,8 @@ fn step_ballistic_flight(
             });
             if let Some(exact_z) = snapped {
                 pickup.position[2] = exact_z;
+            } else if collision.is_some() && pickup.position[2] < safe_floor_z {
+                pickup.position = [safe_origin[0], safe_origin[1], safe_floor_z];
             } else if pickup.position[2] < safe_floor_z {
                 pickup.position[2] = safe_floor_z;
             }
