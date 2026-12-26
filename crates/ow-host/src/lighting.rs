@@ -1761,6 +1761,37 @@ impl Sun {
     }
 }
 
+/// Default UE3 `LightmassDirectionalLightSettings.LightSourceAngle` in degrees when omitted
+/// (`basepass_fog_sky_spec.md` §1.5; **UNVERIFIED** fallback when omitted).
+pub const DEFAULT_SDF_LIGHT_SOURCE_ANGLE: f32 = 1.0;
+
+/// Default UE3 `LightmassSettings.ShadowExponent` (`P_z`, `basepass_fog_sky_spec.md` §1.5;
+/// confirmed `2.0` on `Sanctuary_P` when omitted vs cooked `8.0` on `Menumap`, `Glacial_P`,
+/// `SouthernShelf_P`, and `Ice_P`).
+pub const DEFAULT_SDF_SHADOW_EXPONENT: f32 = 2.0;
+
+/// Lower clamp on BL2's directional SDF shadow `PenumbraSize` (`basepass_fog_sky_spec.md` §1.5).
+pub const MIN_SDF_PENUMBRA_SIZE: f32 = 0.001;
+
+/// Upper clamp on BL2's directional SDF shadow `PenumbraSize` (`basepass_fog_sky_spec.md` §1.5).
+pub const MAX_SDF_PENUMBRA_SIZE: f32 = 1.0;
+
+/// Lower host safety clamp on SDF `DistanceFieldParameters.y` (`TransitionScale`; **UNVERIFIED**).
+pub const MIN_SDF_TRANSITION_SCALE: f32 = 1.0;
+
+/// Upper host safety clamp on SDF `DistanceFieldParameters.y` (`TransitionScale`; **UNVERIFIED**).
+pub const MAX_SDF_TRANSITION_SCALE: f32 = 100.0;
+
+/// Lower host safety clamp on SDF `DistanceFieldParameters.z` (`ShadowExponent`; **UNVERIFIED**).
+pub const MIN_SDF_SHADOW_EXPONENT: f32 = 0.25;
+
+/// Upper host safety clamp on SDF `DistanceFieldParameters.z` (`ShadowExponent`; **UNVERIFIED**).
+pub const MAX_SDF_SHADOW_EXPONENT: f32 = 16.0;
+
+/// Identity `DistanceFieldParameters` (`[0.0, 1.0, 1.0]`) for linear `bIsShadowFactorTexture = true`
+/// `ShadowMap2D` textures where `pow(saturate((d + 0) * 1), 1) = saturate(d)` (**UNVERIFIED**).
+pub const LINEAR_SHADOWMAP_SDF_PARAMS: [f32; 3] = [0.0, 1.0, 1.0];
+
 /// Time-of-Day lightmap and Lightmass SDF shadow parameters decoded from
 /// `DominantDirectionalLightComponent` (`basepass_fog_sky_spec.md` §1.3 & §1.5; stored on
 /// [`SceneLights`] so [`Sun`] struct literals remain 100% backwards-compatible).
@@ -1790,8 +1821,8 @@ impl Default for SunTodParams {
             tod_diffuse_brightness: 0.2,
             tod_specular_color: [1.0, 1.0, 1.0],
             tod_specular_brightness: 0.2,
-            light_source_angle: 1.0,
-            shadow_exponent: 2.0,
+            light_source_angle: DEFAULT_SDF_LIGHT_SOURCE_ANGLE,
+            shadow_exponent: DEFAULT_SDF_SHADOW_EXPONENT,
         }
     }
 }
@@ -1810,24 +1841,149 @@ impl SunTodParams {
         )
     }
 
-    /// Signed-distance-field `ShadowMap2D` parameters `(P_x, P_y, P_z)` derived from
-    /// `LightmassSettings.LightSourceAngle` and `ShadowExponent` (`basepass_fog_sky_spec.md` §1.5;
-    /// `TransitionScale` CPU mapping remains **UNVERIFIED**).
-    pub fn sdf_shadow_params(&self) -> [f32; 3] {
-        let angle = if self.light_source_angle.is_finite() && self.light_source_angle > 0.0 {
+    /// Finite, non-negative `LightmassSettings.LightSourceAngle` (degrees), falling back to
+    /// [`DEFAULT_SDF_LIGHT_SOURCE_ANGLE`] (`1.0`; **UNVERIFIED** fallback) on negative or
+    /// non-finite values. Zero (`0.0`) is preserved as a valid sharp directional sun angle
+    /// (matching [`crate::lightmap::SdfShadowParameters::from_directional_light`]).
+    pub fn sanitized_light_source_angle(&self) -> f32 {
+        if self.light_source_angle.is_finite() && self.light_source_angle >= 0.0 {
             self.light_source_angle
+        } else {
+            DEFAULT_SDF_LIGHT_SOURCE_ANGLE
+        }
+    }
+
+    /// Finite, safely clamped `LightmassSettings.ShadowExponent` (`P_z`) in
+    /// `[MIN_SDF_SHADOW_EXPONENT, MAX_SDF_SHADOW_EXPONENT]` (`0.25..=16.0`; **UNVERIFIED** host
+    /// clamp), falling back to [`DEFAULT_SDF_SHADOW_EXPONENT`] (`2.0`) when non-finite or `<= 0.0`.
+    pub fn sanitized_shadow_exponent(&self) -> f32 {
+        if self.shadow_exponent.is_finite() && self.shadow_exponent > 0.0 {
+            self.shadow_exponent
+                .clamp(MIN_SDF_SHADOW_EXPONENT, MAX_SDF_SHADOW_EXPONENT)
+        } else {
+            DEFAULT_SDF_SHADOW_EXPONENT
+        }
+    }
+
+    /// Directional SDF shadow `PenumbraSize = clamp(LightSourceAngle / 3.0, 0.001, 1.0)`
+    /// (`basepass_fog_sky_spec.md` §1.5; guaranteed strictly positive and finite).
+    pub fn penumbra_size(&self) -> f32 {
+        let angle = self.sanitized_light_source_angle();
+        let scaled = angle / 3.0;
+        if scaled.is_finite() {
+            scaled.clamp(MIN_SDF_PENUMBRA_SIZE, MAX_SDF_PENUMBRA_SIZE)
+        } else {
+            MAX_SDF_PENUMBRA_SIZE
+        }
+    }
+
+    /// Returns a finite, safely bounded copy of [`SunTodParams`] (scrubbing NaN/Inf/negatives
+    /// across all Time-of-Day and Lightmass SDF fields; **UNVERIFIED** host safety clamps).
+    pub fn sanitized(&self) -> Self {
+        let sanitize_rgb = |rgb: [f32; 3]| -> [f32; 3] {
+            if rgb.iter().all(|c| c.is_finite()) {
+                [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0)]
+            } else {
+                [1.0, 1.0, 1.0]
+            }
+        };
+        let dominant_lightmass_brightness = if self.dominant_lightmass_brightness.is_finite()
+            && self.dominant_lightmass_brightness.abs() > 1e-6
+        {
+            self.dominant_lightmass_brightness.abs()
         } else {
             1.0
         };
-        let penumbra = (angle / 3.0).clamp(0.001, 1.0);
-        let p_y = (1.0 / penumbra).clamp(1.0, 100.0);
-        let p_x = -0.5 + 0.5 / p_y;
-        let p_z = if self.shadow_exponent.is_finite() && self.shadow_exponent > 0.0 {
-            self.shadow_exponent.clamp(0.25, 16.0)
+        let tod_diffuse_brightness =
+            if self.tod_diffuse_brightness.is_finite() && self.tod_diffuse_brightness >= 0.0 {
+                self.tod_diffuse_brightness
+            } else {
+                0.2
+            };
+        let tod_specular_brightness =
+            if self.tod_specular_brightness.is_finite() && self.tod_specular_brightness >= 0.0 {
+                self.tod_specular_brightness
+            } else {
+                0.2
+            };
+        Self {
+            dominant_lightmass_brightness,
+            tod_diffuse_color: sanitize_rgb(self.tod_diffuse_color),
+            tod_diffuse_brightness,
+            tod_specular_color: sanitize_rgb(self.tod_specular_color),
+            tod_specular_brightness,
+            light_source_angle: self.sanitized_light_source_angle(),
+            shadow_exponent: self.sanitized_shadow_exponent(),
+        }
+    }
+
+    /// Signed-distance-field `ShadowMap2D` parameters `(P_x, P_y, P_z)` derived from cooked
+    /// `LightmassSettings.LightSourceAngle` and `ShadowExponent` (`basepass_fog_sky_spec.md` §1.5;
+    /// per-mesh `TransitionScale` CPU mapping and `[1.0, 100.0]` / `[0.25, 16.0]` safety clamps
+    /// remain **UNVERIFIED**).
+    ///
+    /// Strictly finite with zero-division guards: `P_x in [-0.5, 0.0]`, `P_y in [1.0, 100.0]`,
+    /// `P_z in [0.25, 16.0]`.
+    pub fn sdf_shadow_params(&self) -> [f32; 3] {
+        let penumbra = self.penumbra_size();
+        let raw_py = if penumbra.is_finite() && penumbra > 0.0 {
+            1.0 / penumbra
         } else {
-            2.0
+            3.0
         };
+        let p_y = if raw_py.is_finite() {
+            raw_py.clamp(MIN_SDF_TRANSITION_SCALE, MAX_SDF_TRANSITION_SCALE)
+        } else {
+            MAX_SDF_TRANSITION_SCALE
+        };
+        let raw_px = if p_y.is_finite() && p_y > 0.0 {
+            -0.5 + 0.5 / p_y
+        } else {
+            -0.5
+        };
+        let p_x = if raw_px.is_finite() {
+            raw_px.clamp(-0.5, 0.0)
+        } else {
+            -0.5
+        };
+        let p_z = self.sanitized_shadow_exponent();
         [p_x, p_y, p_z]
+    }
+
+    /// Returns [`LINEAR_SHADOWMAP_SDF_PARAMS`] (`[0.0, 1.0, 1.0]`) for linear
+    /// `bIsShadowFactorTexture = true` shadow maps or [`Self::sdf_shadow_params`] for signed
+    /// distance field shadow maps (**UNVERIFIED**).
+    pub fn sdf_shadow_params_for_mode(&self, is_linear_shadow_factor: bool) -> [f32; 3] {
+        if is_linear_shadow_factor {
+            LINEAR_SHADOWMAP_SDF_PARAMS
+        } else {
+            self.sdf_shadow_params()
+        }
+    }
+
+    /// Converts these cooked directional `LightmassSettings` fields into
+    /// [`crate::lightmap::SdfShadowParameters`] using sanitized finite inputs.
+    pub fn to_sdf_shadow_parameters(&self) -> crate::lightmap::SdfShadowParameters {
+        crate::lightmap::SdfShadowParameters::from_directional_light(
+            self.sanitized_light_source_angle(),
+            self.sanitized_shadow_exponent(),
+        )
+    }
+
+    /// Evaluates `pow(saturate((distance + P_x) * P_y), P_z)` for one SDF texel sample `distance`,
+    /// returning `1.0` for non-finite inputs and clamping the output to `[0.0, 1.0]`.
+    pub fn evaluate_sdf_shadow(&self, distance: f32) -> f32 {
+        if !distance.is_finite() {
+            return 1.0;
+        }
+        let [p_x, p_y, p_z] = self.sdf_shadow_params();
+        let remapped = ((distance + p_x) * p_y).clamp(0.0, 1.0);
+        let vis = ow_core::num::pow_f32(remapped, p_z);
+        if vis.is_finite() {
+            vis.clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
     }
 }
 
@@ -1909,8 +2065,8 @@ pub struct SceneLights {
     pub day_night_extended: Option<crate::daynight::DayNightExtendedCurves>,
     /// `true` once [`crate::daynight::apply_daynight_sample`] has applied dynamic Day/Night Matinee
     /// sun/sky colors onto this scene (used to tint baked static lightmaps coherently with the live
-    /// dynamic skylight/sun chromaticity while keeping static daytime maps like `Sanctuary_P`
-    /// bit-identical; **UNVERIFIED**).
+    /// dynamic skylight/sun chromaticity while leaving non-initial-apply static maps bit-identical;
+    /// **UNVERIFIED**).
     pub day_night_applied: bool,
     /// Latest evaluated Pandoran celestial & sky-layer state (scrolling cloud parallax UVs, Helios
     /// H-station orbital pose & pulsing Hyperion eye beacon, Elpis moon orbit/phasing & night
@@ -2041,6 +2197,7 @@ impl SceneLights {
     /// with).
     pub fn read(defs: &mut DefStore, space: &mut ObjectSpace, scene: &Scene) -> SceneLights {
         let mut lights = SceneLights::default();
+        let mut best_sun_is_light_level: Option<bool> = None;
         let mut best_sky_rank: Option<(bool, bool)> = None;
         let mut best_light_shaft_rank: Option<(bool, bool, bool)> = None;
         let mut world_info_pp: Option<PostProcessSettings> = None;
@@ -2102,13 +2259,14 @@ impl SceneLights {
                     "Engine.ShadowMap1D" => lights.lightmaps.shadow_maps_1d += 1,
                     "Engine.DominantDirectionalLight" => {
                         lights.suns += 1;
-                        if lights.sun.is_none() {
+                        let is_light_level =
+                            level.name.to_ascii_lowercase().ends_with("_light");
+                        if best_sun_is_light_level.is_none_or(|cur| is_light_level && !cur) {
                             match read_sun(defs, space, package, index) {
                                 Ok(sun_read) => {
+                                    best_sun_is_light_level = Some(is_light_level);
                                     if let Some(mut sun_shafts) = sun_read.light_shafts {
                                         sun_shafts.source = format!("{}:{path}", level.name);
-                                        let is_light_level =
-                                            level.name.to_ascii_lowercase().ends_with("_light");
                                         let rank = (sun_shafts.enabled, false, is_light_level);
                                         if best_light_shaft_rank.is_none_or(|cur| rank > cur) {
                                             best_light_shaft_rank = Some(rank);
@@ -2413,8 +2571,9 @@ impl SceneLights {
             if crate::daynight::should_apply_initial_on_load(&scene.map) {
                 crate::daynight::apply_daynight_extended_sample(&mut lights, &ext_sample);
             } else {
-                // Static daytime maps (e.g. Sanctuary_P) keep their static sun/sky/fog while still
-                // receiving Matinee TimeOfDay lightmap tint & Mat_SkyTimeOfDay_Master parameters.
+                // Maps not opted into initial Day/Night application keep their static sun/sky/fog
+                // while still receiving Matinee TimeOfDay lightmap tint & Mat_SkyTimeOfDay_Master
+                // parameters.
                 if let Some(rgb) = ext_sample.sun_tod_diffuse_color.filter(|c| c.iter().all(|v| v.is_finite() && *v >= 0.0)) {
                     lights.sun_tod.tod_diffuse_color = rgb;
                 }
@@ -2999,22 +3158,40 @@ fn read_sun(
             _ => None,
         })
         .unwrap_or(0.2);
-    let mut light_source_angle = 1.0f32;
-    let mut shadow_exponent = 2.0f32;
+    let mut light_source_angle = DEFAULT_SDF_LIGHT_SOURCE_ANGLE;
+    let mut shadow_exponent = DEFAULT_SDF_SHADOW_EXPONENT;
+    let mut explicit_angle = false;
+    let mut penumbra_fallback: Option<f32> = None;
     if let Some(lm_fields) = entries.iter().find_map(|e| match (e.name.as_str(), &e.value) {
         ("LightmassSettings", PropValue::Struct { fields, .. }) => Some(fields.as_slice()),
         _ => None,
     }) {
         for f in lm_fields {
             match (f.name.as_str(), &f.value) {
-                ("LightSourceAngle", PropValue::Float(v)) if v.is_finite() && *v > 0.0 => {
+                ("LightSourceAngle", PropValue::Float(v)) if v.is_finite() && *v >= 0.0 => {
                     light_source_angle = *v;
+                    explicit_angle = true;
                 }
                 ("ShadowExponent", PropValue::Float(v)) if v.is_finite() && *v > 0.0 => {
                     shadow_exponent = *v;
                 }
+                ("DistanceFieldPenumbraSize", PropValue::Float(v))
+                    if v.is_finite() && *v > 0.0 =>
+                {
+                    // Optional fallback if a package serializes penumbra size directly without
+                    // LightSourceAngle (**UNVERIFIED**).
+                    penumbra_fallback = Some(*v);
+                }
                 _ => {}
             }
+        }
+    }
+    if !explicit_angle
+        && let Some(p) = penumbra_fallback
+    {
+        let derived_angle = p.clamp(MIN_SDF_PENUMBRA_SIZE, MAX_SDF_PENUMBRA_SIZE) * 3.0;
+        if derived_angle.is_finite() && derived_angle >= 0.0 {
+            light_source_angle = derived_angle;
         }
     }
     let light_shafts = read_directional_light_shafts(&entries, rotation);

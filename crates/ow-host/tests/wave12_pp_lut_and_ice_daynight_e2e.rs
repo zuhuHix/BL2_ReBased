@@ -379,8 +379,14 @@ fn daynight_ice_p_initial_on_load_and_token_safety() {
         );
     }
 
-    // Existing initial-on-load maps stay enabled.
-    for existing in ["Glacial_P", "SouthernShelf_P", "Menumap", "menumap.upk"] {
+    // Existing initial-on-load First-Hour maps stay enabled.
+    for existing in [
+        "Glacial_P",
+        "SouthernShelf_P",
+        "Sanctuary_P",
+        "Menumap",
+        "menumap.upk",
+    ] {
         assert!(
             should_apply_initial_on_load(existing),
             "expected should_apply_initial_on_load({existing:?}) == true"
@@ -394,7 +400,7 @@ fn daynight_ice_p_initial_on_load_and_token_safety() {
     // Token safety: unrelated maps and prefix/suffix ice variants must not match `is_ice_map`
     // or accidentally opt into `should_apply_initial_on_load`.
     for non_matching in [
-        "Sanctuary_P",
+        "SanctuaryAir_P",
         "IceEast_P",
         "IceCanyon_P",
         "Cove_P_Ice",
