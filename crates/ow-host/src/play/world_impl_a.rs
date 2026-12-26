@@ -521,6 +521,7 @@ impl PlayWorld {
         self.loadout = Some(loadout);
         self.loadout_revision = self.loadout_revision.wrapping_add(1);
         self.sync_active_weapon_manufacturer_feel();
+        self.sync_muzzle_kick_spring_for_active_manufacturer();
     }
 
     /// Returns `true` when fast travel is unlocked for the current map/session (always `true`
@@ -3645,6 +3646,226 @@ impl PlayWorld {
             self.set_status_toast("Catch-A-Ride Online — Power Core Installed!");
         }
         unlocked
+    }
+
+    /// Exits the actively driven vehicle via `#1494`'s collision-validated
+    /// [`crate::vehicles::VehicleInstance::exit_driver_with_collision`] (avoiding walls/cliffs
+    /// with roof-top fallback), updates the player [`Mover`], and returns the resolved exit
+    /// telemetry (`None` when not driving; `UNVERIFIED` live).
+    pub fn exit_active_vehicle_with_collision(
+        &mut self,
+    ) -> Option<crate::vehicles::VehicleSafeExitResult> {
+        let idx = self.vehicles.active_vehicle_idx?;
+        let res = self
+            .vehicles
+            .vehicles
+            .get_mut(idx)?
+            .exit_driver_with_collision(Some(&self.world));
+        self.vehicles.active_vehicle_idx = None;
+        if res.position.iter().all(|c| c.is_finite()) {
+            self.mover.location = res.position;
+        }
+        self.mover.velocity = ZERO;
+        let _ = self.mover.lift_out_of_solid(&self.world);
+        self.prev_location = self.mover.location;
+        self.prev_eye = self.mover.eye();
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            bridge.clear_crouch_toggle();
+        }
+        self.set_status_toast("Exited Vehicle");
+        Some(res)
+    }
+
+    /// Applies damage to the actively driven vehicle via `#1494`'s
+    /// [`VehicleWorldManager::damage_active_vehicle_with_collision`]. When the hit destroys the
+    /// vehicle, performs collision-validated safe emergency eject, drains & applies explosion
+    /// VFX/audio/radial blast once, strips occupant shield + applies the cooked `40%` max-HP
+    /// eject penalty, and triggers the FFYL transition hook when lethal (`UNVERIFIED` live).
+    pub fn damage_active_vehicle_with_collision(
+        &mut self,
+        amount: f32,
+    ) -> Option<crate::vehicles::VehicleEmergencyEjectOutcome> {
+        if !amount.is_finite() || amount <= 0.0 {
+            return None;
+        }
+        let active_idx = self.vehicles.active_vehicle_idx?;
+        let mut outcome = self.vehicles.damage_active_vehicle_with_collision(
+            amount,
+            self.host_health,
+            self.host_shield,
+            Some(&self.world),
+        )?;
+
+        // Drain detonation events now so the next `PlayWorld::step` will not double-apply
+        // occupant blast penalties or explosion VFX.
+        let detonations = self.vehicles.drain_detonation_events();
+        let mut explosion_pos = outcome.safe_exit.position;
+        for (veh_idx, det) in detonations {
+            let pos = if det.position.iter().all(|c| c.is_finite()) {
+                det.position
+            } else {
+                self.mover.location
+            };
+            if veh_idx == active_idx {
+                explosion_pos = pos;
+            }
+            let radius_uu = if det.explosion_radius_uu.is_finite() && det.explosion_radius_uu > 0.0
+            {
+                det.explosion_radius_uu.clamp(0.0, 1_024.0)
+            } else {
+                crate::vehicles::COOKED_VEHICLE_EXPLOSION_RADIUS_UU
+            };
+            let exp_dmg = if det.explosion_damage.is_finite() && det.explosion_damage > 0.0 {
+                det.explosion_damage.clamp(0.0, 100_000.0)
+            } else {
+                0.0
+            };
+            let pos_f32 = [pos[0] as f32, pos[1] as f32, pos[2] as f32];
+            if self.pending_elemental_bursts.len() < combat::MAX_PENDING_ELEMENTAL_BURSTS {
+                self.pending_elemental_bursts
+                    .push((pos_f32, VfxElement::Explosive, radius_uu));
+            }
+            let _ = self.trigger_explosion_camera_shake(pos, (radius_uu * 3.0).max(1_500.0), 0.85);
+            self.push_audio_cue(PlayAudioCue::GrenadeExplosion);
+            if radius_uu > 0.0 && exp_dmg > 0.0 {
+                self.damage_enemies_in_radius(pos, f64::from(radius_uu), exp_dmg, None);
+            }
+        }
+
+        if outcome.occupant_ejected {
+            if outcome.safe_exit.position.iter().all(|c| c.is_finite()) {
+                self.mover.location = outcome.safe_exit.position;
+            }
+            self.mover.velocity = [0.0, 0.0, 140.0];
+            let _ = self.mover.lift_out_of_solid(&self.world);
+            self.prev_location = self.mover.location;
+            self.prev_eye = self.mover.eye();
+            if let Some(bridge) = self.action_bridge.as_ref() {
+                bridge.clear_crouch_toggle();
+                bridge.clear_ads_toggle();
+            }
+
+            let prev_shield = self.host_shield;
+            let remaining_shield = outcome
+                .occupant_penalty
+                .map_or(0.0, |p| p.remaining_shield)
+                .clamp(0.0, self.host_max_shield.max(0.0));
+            self.host_shield = remaining_shield;
+            self.host_shield_delay_timer = self.host_shield_recharge_delay;
+            self.on_player_shield_damaged(prev_shield);
+
+            if self.host_down.phase() == DownPhase::Alive
+                && !self.is_player_downed_by_vm()
+                && !self.is_in_respawn_cinematic()
+            {
+                let max_hp = if self.host_max_health.is_finite() && self.host_max_health > 0.0 {
+                    self.host_max_health
+                } else {
+                    100.0
+                };
+                let cur_hp = if self.host_health.is_finite() && self.host_health > 0.0 {
+                    self.host_health
+                } else {
+                    0.0
+                };
+                let max_hp_penalty = (max_hp
+                    * crate::vehicles::COOKED_PLAYER_HEALTH_DAMAGE_PCT_ON_VEHICLE_DEATH)
+                    .clamp(0.0, max_hp);
+                let penalty_dmg = outcome
+                    .occupant_penalty
+                    .map_or(max_hp_penalty, |p| p.health_damage_taken.max(max_hp_penalty))
+                    .clamp(0.0, max_hp);
+                let lethal_eject = outcome.triggers_ffyl || cur_hp <= penalty_dmg;
+                if lethal_eject {
+                    let lethal_amt = cur_hp.max(penalty_dmg).max(1.0);
+                    let ev = self.host_down.apply_incoming_damage(
+                        lethal_amt,
+                        &mut self.host_shield,
+                        &mut self.host_health,
+                        max_hp,
+                    );
+                    self.host_down_health_override = true;
+                    let _ = self.action_skill.on_player_damaged(lethal_amt);
+                    self.push_directional_damage_arc(explosion_pos, false);
+                    outcome.triggers_ffyl = outcome.triggers_ffyl || ev.entered_ffyl;
+                    if ev.entered_ffyl {
+                        if let Some(hud) = self.last_hud.as_mut() {
+                            hud.down_phase = DownPhase::Downed;
+                        }
+                        self.set_status_toast("FIGHT FOR YOUR LIFE!");
+                    } else {
+                        self.set_status_toast("VEHICLE DESTROYED!");
+                    }
+                } else if penalty_dmg > 0.0 {
+                    self.host_health = (cur_hp - penalty_dmg).clamp(1.0, max_hp);
+                    self.host_down_health_override = true;
+                    let _ = self.action_skill.on_player_damaged(penalty_dmg);
+                    self.push_directional_damage_arc(explosion_pos, false);
+                    self.set_status_toast("VEHICLE DESTROYED!");
+                } else {
+                    self.set_status_toast("VEHICLE DESTROYED!");
+                }
+                if let Some(hud) = self.last_hud.as_mut() {
+                    hud.health = Some(self.host_health);
+                    hud.max_health = Some(max_hp);
+                    hud.shield = Some(self.host_shield);
+                    hud.max_shield = Some(self.host_max_shield);
+                }
+            }
+        }
+        Some(outcome)
+    }
+
+    /// Safely teleports the player into deployed vehicle `vehicle_idx` via `#1494`'s
+    /// [`VehicleWorldManager::teleport_to_vehicle_checked`], rejecting out-of-bounds, destroyed,
+    /// or non-finite-position vehicles (`UNVERIFIED` live).
+    pub fn teleport_to_vehicle_checked(
+        &mut self,
+        vehicle_idx: usize,
+    ) -> Option<VehicleSeatTransition> {
+        let transition = self.vehicles.teleport_to_vehicle_checked(vehicle_idx)?;
+        if let VehicleSeatTransition::Entered(v_idx) = transition
+            && let Some(v) = self.vehicles.vehicles.get(v_idx)
+        {
+            if v.position.iter().all(|c| c.is_finite()) {
+                self.mover.location = v.position;
+            }
+            if v.velocity.iter().all(|c| c.is_finite()) {
+                self.mover.velocity = v.velocity;
+            }
+            self.prev_location = self.mover.location;
+            self.prev_eye = self.mover.eye();
+            if let Some(ec) = self.early_campaign.as_mut() {
+                ec.notify_vehicle_entered();
+            }
+            if let Some(bridge) = self.action_bridge.as_ref() {
+                bridge.clear_crouch_toggle();
+                bridge.clear_ads_toggle();
+            }
+            let label = v.chassis.label();
+            self.set_status_toast(format!("Teleported to {label}"));
+        }
+        Some(transition)
+    }
+
+    /// Reclaims destroyed vehicle wrecks whose linger/respawn timer has expired via `#1494`'s
+    /// [`VehicleWorldManager::reclaim_expired_wrecks`] (`UNVERIFIED` live).
+    pub fn reclaim_expired_vehicle_wrecks(&mut self) -> usize {
+        self.vehicles.reclaim_expired_wrecks()
+    }
+
+    /// Smoothly slews the actively driven vehicle's turret toward `(desired_yaw_rad,
+    /// desired_pitch_rad)` via `#1494`'s
+    /// [`crate::vehicles::VehicleInstance::slew_turret_aim_toward`] (`UNVERIFIED` live).
+    pub fn slew_active_vehicle_turret_toward(
+        &mut self,
+        desired_yaw_rad: f64,
+        desired_pitch_rad: f64,
+        dt_sec: f32,
+    ) -> Option<(f64, f64)> {
+        let veh = self.vehicles.active_vehicle_mut()?;
+        let seat = veh.active_seat().unwrap_or(VehicleSeatRole::Driver);
+        Some(veh.slew_turret_aim_toward(seat, desired_yaw_rad, desired_pitch_rad, dt_sec))
     }
 
     /// Executes **Refill All Ammo** on the currently open vending machine via
