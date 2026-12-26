@@ -118,6 +118,80 @@ pub const DIALOG_DUCK_ATTACK_SEC: f32 = 0.08;
 /// Release duration (seconds) for music/ambient ducking returning to `1.0` when dialogue ends (**UNVERIFIED** host tuning).
 pub const DIALOG_DUCK_RELEASE_SEC: f32 = 0.35;
 
+/// Target linear ducking gain (`-4.5 dB` ~= `0.5957`, rounded to `0.60x`) applied to Music,
+/// `WorldAmbient`, and `FootstepFoley` voices whenever any [`VoicePriority::Dialogue`] voice is
+/// active (**UNVERIFIED** host DSP tuning).
+pub const DIALOGUE_PRIORITY_DUCK_GAIN: f32 = 0.60;
+
+/// Fast attack duration (seconds) for [`DialogueDuckEnvelope`] when a [`VoicePriority::Dialogue`]
+/// voice begins (**UNVERIFIED** host DSP tuning).
+pub const DIALOGUE_PRIORITY_DUCK_ATTACK_SEC: f32 = 0.08;
+
+/// Smooth release duration (seconds) for [`DialogueDuckEnvelope`] returning to `1.0` after all
+/// [`VoicePriority::Dialogue`] voices finish (**UNVERIFIED** host DSP tuning).
+pub const DIALOGUE_PRIORITY_DUCK_RELEASE_SEC: f32 = 0.45;
+
+/// Zero-allocation, denormal-flushed, click-free per-sample ducking envelope for ECHO / Dialogue
+/// voice priority ducking (`-4.5 dB` / `0.60x`, `0.08 s` attack, `0.45 s` release; **UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DialogueDuckEnvelope {
+    gain: f32,
+}
+
+impl Default for DialogueDuckEnvelope {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DialogueDuckEnvelope {
+    /// Creates an idle envelope at unity gain (`1.0`).
+    pub const fn new() -> Self {
+        Self { gain: 1.0 }
+    }
+
+    /// Returns the current linear gain in `[DIALOGUE_PRIORITY_DUCK_GAIN, 1.0]`.
+    #[inline]
+    pub const fn gain(&self) -> f32 {
+        self.gain
+    }
+
+    /// Resets the envelope immediately to unity (`1.0`).
+    #[inline]
+    pub fn reset(&mut self) {
+        self.gain = 1.0;
+    }
+
+    /// Advances the envelope by `dt_sec` seconds with zero heap allocations, denormal flushing,
+    /// and strict NaN/Inf/non-positive `dt_sec` guards (**UNVERIFIED** linear dB-target ramp).
+    #[inline]
+    pub fn step(&mut self, dialogue_active: bool, dt_sec: f32) -> f32 {
+        let cur = if self.gain.is_finite() {
+            self.gain.clamp(DIALOGUE_PRIORITY_DUCK_GAIN, 1.0)
+        } else {
+            1.0
+        };
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            self.gain = cur;
+            return cur;
+        }
+        let span = 1.0 - DIALOGUE_PRIORITY_DUCK_GAIN;
+        let next = if dialogue_active {
+            let delta = flush_denormal((span / DIALOGUE_PRIORITY_DUCK_ATTACK_SEC) * dt_sec);
+            (cur - delta).max(DIALOGUE_PRIORITY_DUCK_GAIN)
+        } else {
+            let delta = flush_denormal((span / DIALOGUE_PRIORITY_DUCK_RELEASE_SEC) * dt_sec);
+            (cur + delta).min(1.0)
+        };
+        self.gain = if next.is_finite() {
+            next.clamp(DIALOGUE_PRIORITY_DUCK_GAIN, 1.0)
+        } else {
+            1.0
+        };
+        self.gain
+    }
+}
+
 /// Fallback dialogue display duration (seconds) when a request specifies a non-positive or non-finite fallback
 /// (**UNVERIFIED** host stand-in).
 pub const DEFAULT_DIALOG_FALLBACK_SEC: f32 = 2.5;
@@ -2042,6 +2116,8 @@ pub struct AudioMixer {
     oneshots: Vec<ActiveVoice>,
     loops: BTreeMap<String, ActiveVoice>,
     voice_over: VoiceOverBus,
+    dialogue_priority_duck: DialogueDuckEnvelope,
+    dialogue_oneshot_duck: DialogueDuckEnvelope,
     indoor_reverb: IndoorReverbProcessor,
     occlusion_ramp_alpha: f32,
     dropped_low_priority_voices: u64,
@@ -2063,6 +2139,8 @@ impl AudioMixer {
             oneshots: Vec::with_capacity(MAX_ONESHOT_VOICES),
             loops: BTreeMap::new(),
             voice_over: VoiceOverBus::new(),
+            dialogue_priority_duck: DialogueDuckEnvelope::new(),
+            dialogue_oneshot_duck: DialogueDuckEnvelope::new(),
             indoor_reverb: IndoorReverbProcessor::new(sr),
             occlusion_ramp_alpha,
             dropped_low_priority_voices: 0,
@@ -2410,6 +2488,26 @@ impl AudioMixer {
         self.voice_over.dialog_duck_factor()
     }
 
+    /// Returns the current zero-alloc [`VoicePriority::Dialogue`] ducking gain
+    /// (`DIALOGUE_PRIORITY_DUCK_GAIN` `0.60` while active, `1.0` when idle; **UNVERIFIED**).
+    pub fn dialogue_priority_duck_gain(&self) -> f32 {
+        self.dialogue_priority_duck.gain()
+    }
+
+    /// Returns `true` if any [`VoicePriority::Dialogue`] one-shot, loop, or [`VoiceOverBus`] voice
+    /// is currently active.
+    pub fn has_active_dialogue_voice(&self) -> bool {
+        self.voice_over.is_ducking_active()
+            || self
+                .oneshots
+                .iter()
+                .any(|v| v.priority == VoicePriority::Dialogue && v.frame_cursor < v.clip.frame_count())
+            || self
+                .loops
+                .values()
+                .any(|v| v.priority == VoicePriority::Dialogue && v.clip.frame_count() > 0)
+    }
+
     /// Returns a shared reference to the dedicated [`VoiceOverBus`].
     pub fn voice_over_bus(&self) -> &VoiceOverBus {
         &self.voice_over
@@ -2436,6 +2534,8 @@ impl AudioMixer {
         self.oneshots.clear();
         self.loops.clear();
         self.voice_over.stop();
+        self.dialogue_priority_duck.reset();
+        self.dialogue_oneshot_duck.reset();
         self.indoor_reverb.reset();
     }
 
@@ -2508,11 +2608,28 @@ impl AudioMixer {
         let music_bus = self.music_gain;
         let dialogue_bus = self.voice_over.bus_gain();
         let sample_rate = self.output_sample_rate;
+        let dt_frame = 1.0 / (sample_rate.max(1) as f32);
         let occ_ramp_alpha = self.occlusion_ramp_alpha;
 
         let mut vo_energy_sq: f64 = 0.0;
         for frame in 0..frames {
             let (vo_l, vo_r, duck_gain) = self.voice_over.next_frame(sample_rate);
+            let has_dialogue_oneshot_or_loop = self
+                .oneshots
+                .iter()
+                .any(|v| v.priority == VoicePriority::Dialogue && v.frame_cursor < v.clip.frame_count())
+                || self
+                    .loops
+                    .values()
+                    .any(|v| v.priority == VoicePriority::Dialogue && v.clip.frame_count() > 0);
+            let any_dialogue_active =
+                has_dialogue_oneshot_or_loop || self.voice_over.is_ducking_active();
+            let prio_duck = self
+                .dialogue_priority_duck
+                .step(any_dialogue_active, dt_frame);
+            let oneshot_dlg_duck = self
+                .dialogue_oneshot_duck
+                .step(has_dialogue_oneshot_or_loop, dt_frame);
             let vo_l_s = sanitize_sample(vo_l);
             let vo_r_s = sanitize_sample(vo_r);
             vo_energy_sq += f64::from(vo_l_s) * f64::from(vo_l_s)
@@ -2533,9 +2650,18 @@ impl AudioMixer {
                         AudioBus::Music => music_bus,
                         AudioBus::Dialogue => dialogue_bus,
                     };
+                    let oneshot_duck = if voice.bus == AudioBus::Music
+                        || matches!(
+                            voice.priority,
+                            VoicePriority::WorldAmbient | VoicePriority::FootstepFoley
+                        ) {
+                        prio_duck
+                    } else {
+                        1.0
+                    };
                     let (gl, gr) = match voice.stereo_gains {
-                        Some((gl, gr)) => (gl * bus_mult, gr * bus_mult),
-                        None => pan_gains(voice.gain * bus_mult, voice.pan),
+                        Some((gl, gr)) => (gl * bus_mult * oneshot_duck, gr * bus_mult * oneshot_duck),
+                        None => pan_gains(voice.gain * bus_mult * oneshot_duck, voice.pan),
                     };
                     left += l * gl;
                     right += r * gr;
@@ -2555,14 +2681,19 @@ impl AudioMixer {
                         AudioBus::Music => music_bus,
                         AudioBus::Dialogue => dialogue_bus,
                     };
-                    let duck = if voice.bus == AudioBus::Dialogue {
+                    let duck = if voice.bus == AudioBus::Dialogue
+                        || voice.priority == VoicePriority::Dialogue
+                    {
                         1.0
+                    } else if voice.bus == AudioBus::Music {
+                        duck_gain.min(prio_duck)
                     } else if is_ambience_loop_tag(tag) {
                         let span = (1.0 - DIALOG_DUCK_GAIN).max(1e-4);
                         let progress = ((1.0 - duck_gain) / span).clamp(0.0, 1.0);
-                        1.0 - progress * (1.0 - AMBIENCE_DIALOG_DUCK_GAIN)
+                        let vo_amb_duck = 1.0 - progress * (1.0 - AMBIENCE_DIALOG_DUCK_GAIN);
+                        vo_amb_duck.min(oneshot_dlg_duck)
                     } else {
-                        duck_gain
+                        duck_gain.min(prio_duck)
                     };
                     let (gl, gr) = pan_gains(voice.gain * bus_mult * duck, voice.pan);
                     if is_outdoor_ambient_loop_tag(tag) {
@@ -8309,6 +8440,12 @@ pub fn action_skill_cue_for_class(class_key: &str) -> cues::PlayAudioCue {
 }
 
 pub mod cues;
+
+pub use cues::{
+    DynamicMusicStateMachine, MUSIC_COMBAT_DECAY_COOLDOWN_SEC, MUSIC_CROSSFADE_FALL_SEC,
+    MUSIC_CROSSFADE_RISE_SEC, MUSIC_TENSION_DECAY_COOLDOWN_SEC, MUSIC_VICTORY_STINGER_DURATION_SEC,
+    MusicIntensitySignals, MusicIntensityState, MusicIntensityTransition,
+};
 
 #[cfg(test)]
 mod tests;
