@@ -2581,7 +2581,9 @@ impl Bl2ChallengesDriver {
             );
             let visible_count = entries.min(self.rows.len().saturating_sub(self.list_top));
             for slot in 0..visible_count {
-                let row = &self.rows[self.list_top + slot];
+                let Some(row) = self.rows.get(self.list_top.saturating_add(slot)) else {
+                    continue;
+                };
                 let (entry_text, entry_type) = match row {
                     ChallengeListRow::Category { name } => (
                         format!(
@@ -2591,7 +2593,9 @@ impl Bl2ChallengesDriver {
                         "divider",
                     ),
                     ChallengeListRow::Challenge { source_index } => {
-                        let ch = &view.challenges[*source_index];
+                        let Some(ch) = view.challenges.get(*source_index) else {
+                            continue;
+                        };
                         let pct = challenge_progress_percent(ch);
                         let rank = challenge_display_rank(ch);
                         // Escape `'%'` inside the Flash HTML title so AS2 `.split("%")` never splits titles.

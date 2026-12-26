@@ -1204,6 +1204,20 @@ pub const MAX_COM_SKILL_BONUS: u8 = 6;
 /// `+6` Blue Class Mod = `11/5`; **UNVERIFIED** host cap).
 pub const MAX_BOOSTED_SKILL_RANK: u8 = 11;
 
+/// Maximum buffered [`MayaCombatEvent`] items retained by [`ActionSkillRuntime`] when callers do not
+/// drain events every frame (prevents unbounded queue growth; **UNVERIFIED** host guardrail).
+const MAX_PENDING_MAYA_EVENTS: usize = 64;
+
+/// Maximum effective rank permitted for `skill` (`1` for one-point game-changers/capstones,
+/// [`MAX_BOOSTED_SKILL_RANK`] = `11` for 5-rank skills; **UNVERIFIED** host cap).
+pub const fn max_effective_rank_for_skill(skill: MayaSkillId) -> u8 {
+    if skill.spec().is_one_point_skill() {
+        1
+    } else {
+        MAX_BOOSTED_SKILL_RANK
+    }
+}
+
 /// Computes an effective skill rank in `0..=11` from `base_rank` (`0..=5`) and `com_bonus` (`0..=6`).
 ///
 /// Enforces the Borderlands 2 Class Mod gating rule (**UNVERIFIED** in live repo records): a Class Mod bonus
@@ -1267,9 +1281,6 @@ impl LiveMayaSkillModifiers {
                     continue;
                 }
                 let bonus = tree.skill_bonus(&node.id);
-                let effective_rank_u8 = effective_skill_rank_with_com(node.rank, bonus);
-                let effective_grade = usize::from(effective_rank_u8);
-
                 let id_lower = node.id.to_ascii_lowercase();
                 let name_lower = node.name.to_ascii_lowercase();
                 let recognized = MayaSkillId::from_node_id_or_name(&node.id, &node.name).or_else(|| {
@@ -1284,6 +1295,12 @@ impl LiveMayaSkillModifiers {
                         None
                     }
                 });
+                let effective_rank_u8 = match recognized {
+                    Some(skill_id) => clamp_maya_skill_rank_with_com(skill_id, node.rank, bonus)
+                        .min(max_effective_rank_for_skill(skill_id)),
+                    None => effective_skill_rank_with_com(node.rank, bonus),
+                };
+                let effective_grade = usize::from(effective_rank_u8);
                 if let Some(skill_id) = recognized {
                     out.record_skill_rank(skill_id, effective_rank_u8);
                 }
@@ -1430,8 +1447,15 @@ impl LiveMayaSkillModifiers {
             if rank == 0 {
                 continue;
             }
-            out.record_skill_rank(skill, rank);
-            apply_clean_room_skill_curve(&mut out, skill, rank);
+            let cap = max_effective_rank_for_skill(skill);
+            let prev = out.effective_rank(skill).min(cap);
+            let next = prev.saturating_add(rank.min(cap)).min(cap);
+            let delta = next.saturating_sub(prev);
+            if delta == 0 {
+                continue;
+            }
+            out.record_skill_rank(skill, next);
+            apply_clean_room_skill_curve(&mut out, skill, delta);
         }
         out.sanitize_fields();
         out
@@ -1466,83 +1490,97 @@ impl LiveMayaSkillModifiers {
                 })
                 .map(|(_, b)| *b)
                 .fold(0u8, u8::saturating_add);
+            // Backward-compatible with existing `#1368` / `wave15b` Class Mod contract:
+            // base_rank >= 1 enables COM bonus and clamps combined effective rank to `0..=11`.
             let effective_rank = effective_skill_rank_with_com(base_rank, bonus);
-            out.record_skill_rank(skill, effective_rank);
-            apply_clean_room_skill_curve(&mut out, skill, effective_rank);
+            let prev = out.effective_rank(skill).min(MAX_BOOSTED_SKILL_RANK);
+            let next = prev.saturating_add(effective_rank).min(MAX_BOOSTED_SKILL_RANK);
+            let delta = next.saturating_sub(prev);
+            if delta == 0 {
+                continue;
+            }
+            out.record_skill_rank_capped(skill, next, MAX_BOOSTED_SKILL_RANK);
+            apply_clean_room_skill_curve(&mut out, skill, delta);
         }
         out.sanitize_fields();
         out
     }
 
     fn record_skill_rank(&mut self, skill: MayaSkillId, effective_rank: u8) {
+        self.record_skill_rank_capped(skill, effective_rank, max_effective_rank_for_skill(skill));
+    }
+
+    fn record_skill_rank_capped(&mut self, skill: MayaSkillId, effective_rank: u8, cap: u8) {
+        let clamped = effective_rank.min(cap);
         let slot = &mut self.skill_ranks[skill.index()];
-        *slot = slot.saturating_add(effective_rank);
+        *slot = (*slot).max(clamped).min(cap);
         match skill {
             MayaSkillId::Helios => {
-                self.helios_rank = self.helios_rank.saturating_add(effective_rank);
+                self.helios_rank = self.helios_rank.max(clamped).min(cap);
             }
             MayaSkillId::Ruin => {
-                self.ruin_rank = self.ruin_rank.saturating_add(effective_rank);
+                self.ruin_rank = self.ruin_rank.max(clamped).min(cap);
             }
             MayaSkillId::Converge => {
-                self.converge_rank = self.converge_rank.saturating_add(effective_rank);
+                self.converge_rank = self.converge_rank.max(clamped).min(cap);
             }
             MayaSkillId::CloudKill => {
-                self.cloud_kill_rank = self.cloud_kill_rank.saturating_add(effective_rank);
+                self.cloud_kill_rank = self.cloud_kill_rank.max(clamped).min(cap);
             }
             MayaSkillId::ChainReaction => {
-                self.chain_reaction_rank = self.chain_reaction_rank.saturating_add(effective_rank);
+                self.chain_reaction_rank = self.chain_reaction_rank.max(clamped).min(cap);
             }
             MayaSkillId::Thoughtlock => {
-                self.thoughtlock_rank = self.thoughtlock_rank.saturating_add(effective_rank);
+                self.thoughtlock_rank = self.thoughtlock_rank.max(clamped).min(cap);
             }
             MayaSkillId::SubSequence => {
-                self.sub_sequence_rank = self.sub_sequence_rank.saturating_add(effective_rank);
+                self.sub_sequence_rank = self.sub_sequence_rank.max(clamped).min(cap);
             }
             MayaSkillId::SweetRelease => {
-                self.sweet_release_rank = self.sweet_release_rank.saturating_add(effective_rank);
+                self.sweet_release_rank = self.sweet_release_rank.max(clamped).min(cap);
             }
             MayaSkillId::Recompense => {
-                self.recompense_rank = self.recompense_rank.saturating_add(effective_rank);
+                self.recompense_rank = self.recompense_rank.max(clamped).min(cap);
             }
             MayaSkillId::Res => {
-                self.res_rank = self.res_rank.saturating_add(effective_rank);
+                self.res_rank = self.res_rank.max(clamped).min(cap);
             }
             MayaSkillId::Scorn => {
-                self.scorn_rank = self.scorn_rank.saturating_add(effective_rank);
+                self.scorn_rank = self.scorn_rank.max(clamped).min(cap);
             }
             MayaSkillId::Backdraft => {
-                self.backdraft_rank = self.backdraft_rank.saturating_add(effective_rank);
+                self.backdraft_rank = self.backdraft_rank.max(clamped).min(cap);
             }
             MayaSkillId::BlightPhoenix => {
-                self.blight_phoenix_rank = self.blight_phoenix_rank.saturating_add(effective_rank);
+                self.blight_phoenix_rank = self.blight_phoenix_rank.max(clamped).min(cap);
             }
             MayaSkillId::KineticReflection => {
-                self.kinetic_reflection_rank = self.kinetic_reflection_rank.saturating_add(effective_rank);
+                self.kinetic_reflection_rank = self.kinetic_reflection_rank.max(clamped).min(cap);
             }
             MayaSkillId::Inertia => {
-                self.inertia_rank = self.inertia_rank.saturating_add(effective_rank);
+                self.inertia_rank = self.inertia_rank.max(clamped).min(cap);
             }
             MayaSkillId::LifeTap => {
-                self.life_tap_rank = self.life_tap_rank.saturating_add(effective_rank);
+                self.life_tap_rank = self.life_tap_rank.max(clamped).min(cap);
             }
             MayaSkillId::Immolate => {
-                self.immolate_rank = self.immolate_rank.saturating_add(effective_rank);
+                self.immolate_rank = self.immolate_rank.max(clamped).min(cap);
             }
             MayaSkillId::Reaper => {
-                self.reaper_rank = self.reaper_rank.saturating_add(effective_rank);
+                self.reaper_rank = self.reaper_rank.max(clamped).min(cap);
             }
             MayaSkillId::Sustenance => {
-                self.sustenance_rank = self.sustenance_rank.saturating_add(effective_rank);
+                self.sustenance_rank = self.sustenance_rank.max(clamped).min(cap);
             }
             MayaSkillId::Restoration => {
-                self.restoration_rank = self.restoration_rank.saturating_add(effective_rank);
+                self.restoration_rank = self.restoration_rank.max(clamped).min(cap);
             }
             _ => {}
         }
     }
 
-    /// Returns the effective rank (`invested + class_mod_bonus`) recorded for `skill` (`0` if untrained).
+    /// Returns the effective rank (`invested + class_mod_bonus`) recorded for `skill` (`0` if untrained,
+    /// clamped to [`MAX_BOOSTED_SKILL_RANK`] = `11`).
     pub fn effective_rank(&self, skill: MayaSkillId) -> u8 {
         let from_table = self.skill_ranks[skill.index()];
         let from_named = match skill {
@@ -1568,7 +1606,7 @@ impl LiveMayaSkillModifiers {
             MayaSkillId::Restoration => self.restoration_rank,
             _ => 0,
         };
-        from_table.max(from_named)
+        from_table.max(from_named).min(MAX_BOOSTED_SKILL_RANK)
     }
 
     /// True if Maya has invested in at least one kill skill (`Kinetic Reflection`, `Inertia`,
@@ -1704,7 +1742,7 @@ impl LiveMayaSkillModifiers {
     /// Converge pull radius in Unreal units (`0.0` when `converge_rank == 0`, else bounded finite
     /// radius `650.0` uu; **UNVERIFIED** host stand-in).
     pub fn converge_pull_radius_uu(&self) -> f32 {
-        if self.converge_rank == 0 {
+        if self.effective_rank(MayaSkillId::Converge) == 0 {
             0.0
         } else {
             CONVERGE_PULL_RADIUS_UU
@@ -1714,11 +1752,12 @@ impl LiveMayaSkillModifiers {
     /// Level-scaled corrosive damage-per-second for Maya's Cloud Kill acid cloud (`0.0` when
     /// `cloud_kill_rank == 0`; **UNVERIFIED** host stand-in using `1.13^(level - 1)` scaling).
     pub fn cloud_kill_dps(&self, player_level: u8) -> f32 {
-        if self.cloud_kill_rank == 0 {
+        let rank = self.effective_rank(MayaSkillId::CloudKill);
+        if rank == 0 {
             return 0.0;
         }
         let base_scaled = level_scaled_skill_damage(CLOUD_KILL_BASE_DPS, player_level);
-        let rank_mult = 1.0 + 0.25 * f32::from(self.cloud_kill_rank.saturating_sub(1));
+        let rank_mult = 1.0 + 0.25 * f32::from(rank.saturating_sub(1));
         let dps = base_scaled * rank_mult;
         if dps.is_finite() {
             dps.clamp(0.0, MAX_ACTION_SKILL_DAMAGE)
@@ -1730,10 +1769,11 @@ impl LiveMayaSkillModifiers {
     /// Probability (`0.0..=0.80`) that a bullet ricochets via Chain Reaction while Phaselock is
     /// active (`0.0` when `!phaselock_active` or `chain_reaction_rank == 0`; **UNVERIFIED** host stand-in).
     pub fn chain_reaction_ricochet_chance(&self, phaselock_active: bool) -> f32 {
-        if !phaselock_active || self.chain_reaction_rank == 0 {
+        let rank = self.effective_rank(MayaSkillId::ChainReaction);
+        if !phaselock_active || rank == 0 {
             return 0.0;
         }
-        (f32::from(self.chain_reaction_rank) * CHAIN_REACTION_CHANCE_PER_RANK)
+        (f32::from(rank) * CHAIN_REACTION_CHANCE_PER_RANK)
             .clamp(0.0, CHAIN_REACTION_MAX_CHANCE)
     }
 
@@ -3349,6 +3389,13 @@ impl ActionSkillRuntime {
         std::mem::take(&mut self.pending_maya_events)
     }
 
+    fn push_maya_event(&mut self, event: MayaCombatEvent) {
+        if self.pending_maya_events.len() >= MAX_PENDING_MAYA_EVENTS {
+            self.pending_maya_events.remove(0);
+        }
+        self.pending_maya_events.push(event);
+    }
+
     /// Starts or refreshes Maya's kill-skill window (`7.0 s` solo, `8/9/10 s` for 2/3/4 players)
     /// when at least one kill skill (`Inertia`, `Kinetic Reflection`, `Life Tap`, `Blight Phoenix`)
     /// is trained (`NATIVE_SKILL_BEHAVIOURS.md` section 3.1; `UNVERIFIED`).
@@ -3359,8 +3406,7 @@ impl ActionSkillRuntime {
         let duration = kill_skill_duration_for_players(num_players);
         self.kill_skill_duration_sec = duration;
         self.kill_skill_remaining_sec = duration;
-        self.pending_maya_events
-            .push(MayaCombatEvent::KillSkillsTriggered { duration_sec: duration });
+        self.push_maya_event(MayaCombatEvent::KillSkillsTriggered { duration_sec: duration });
         true
     }
 
@@ -3370,7 +3416,7 @@ impl ActionSkillRuntime {
             self.kill_skill_remaining_sec = 0.0;
             self.blight_phoenix_tick_accum_sec = 0.0;
             self.pending_blight_phoenix_damage.clear();
-            self.pending_maya_events.push(MayaCombatEvent::KillSkillsExpired);
+            self.push_maya_event(MayaCombatEvent::KillSkillsExpired);
         }
     }
 
@@ -4245,7 +4291,10 @@ impl ActionSkillRuntime {
         mods: &LiveMayaSkillModifiers,
         player_level: u8,
     ) -> bool {
-        if mods.cloud_kill_rank == 0 || self.cloud_kill_cooldown_sec > 0.0 || !is_finite_pos(impact_pos) {
+        if mods.effective_rank(MayaSkillId::CloudKill) == 0
+            || self.cloud_kill_cooldown_sec > 0.0
+            || !is_finite_pos(impact_pos)
+        {
             return false;
         }
         let dps = mods.cloud_kill_dps(player_level);
@@ -4392,8 +4441,7 @@ impl ActionSkillRuntime {
                 if inertia_shield_ps > 0.0 {
                     let amt = (inertia_shield_ps * kill_dt).clamp(0.0, MAX_BASE_HEALTH);
                     if amt > 0.0 {
-                        self.pending_maya_events
-                            .push(MayaCombatEvent::InertiaShieldRegen { amount: amt });
+                        self.push_maya_event(MayaCombatEvent::InertiaShieldRegen { amount: amt });
                     }
                 }
                 if let Some(pulse) = self
@@ -4407,11 +4455,10 @@ impl ActionSkillRuntime {
                     {
                         self.blight_phoenix_tick_accum_sec -= BLIGHT_PHOENIX_TICK_INTERVAL_SEC;
                         bp_ticks += 1;
-                        self.pending_maya_events
-                            .push(MayaCombatEvent::BlightPhoenixAoE {
-                                origin: pos,
-                                payload: pulse,
-                            });
+                        self.push_maya_event(MayaCombatEvent::BlightPhoenixAoE {
+                            origin: pos,
+                            payload: pulse,
+                        });
                         if self.pending_blight_phoenix_damage.len() >= 16 {
                             self.pending_blight_phoenix_damage.remove(0);
                         }
@@ -4423,8 +4470,7 @@ impl ActionSkillRuntime {
             if self.kill_skill_remaining_sec <= 0.0 {
                 self.kill_skill_remaining_sec = 0.0;
                 self.blight_phoenix_tick_accum_sec = 0.0;
-                self.pending_maya_events
-                    .push(MayaCombatEvent::KillSkillsExpired);
+                self.push_maya_event(MayaCombatEvent::KillSkillsExpired);
             }
         }
         if let Some(zone) = self.cloud_kill_zone.as_mut() {
@@ -4469,10 +4515,13 @@ impl ActionSkillRuntime {
                 match self.profile.archetype {
                     ActionSkillArchetype::Phaselock => {
                         let mods = self.cached_maya_mods;
-                        let helios_burst = if !self.phaselock_initial_burst_emitted && mods.helios_rank > 0 {
+                        let helios_rank = mods.effective_rank(MayaSkillId::Helios);
+                        let ruin_rank = mods.effective_rank(MayaSkillId::Ruin);
+                        let elated_pct = sanitize_f32(mods.phaselock_health_regen_pct, 0.0).clamp(0.0, 1.0);
+                        let helios_burst = if !self.phaselock_initial_burst_emitted && helios_rank > 0 {
                             self.phaselock_initial_burst_emitted = true;
                             (level_scaled_skill_damage(HELIOS_BASE_BURST_DAMAGE, self.player_level)
-                                * f32::from(mods.helios_rank))
+                                * f32::from(helios_rank))
                             .clamp(0.0, MAX_ACTION_SKILL_DAMAGE)
                         } else {
                             0.0
@@ -4480,15 +4529,13 @@ impl ActionSkillRuntime {
                         events.push(ActionSkillEffectEvent::PhaselockHold {
                             target_id: self.phaselock_target_id,
                             converge_pull_radius_uu: mods.converge_pull_radius_uu(),
-                            ruin_slag_corrode_shock: mods.ruin_rank > 0,
+                            ruin_slag_corrode_shock: ruin_rank > 0,
                             helios_burst_damage: helios_burst,
                         });
-                        if mods.phaselock_health_regen_pct > 0.0 && active_dt > 0.0 {
-                            let heal = (self.player_max_health
-                                * mods.phaselock_health_regen_pct
-                                * active_dt)
+                        if elated_pct > 0.0 && active_dt > 0.0 {
+                            let heal = (self.player_max_health * elated_pct * active_dt)
                                 .clamp(0.0, MAX_BASE_HEALTH);
-                            if heal > 0.0 {
+                            if heal.is_finite() && heal > 0.0 {
                                 events.push(ActionSkillEffectEvent::HealPlayer { amount: heal });
                             }
                         }
@@ -4687,8 +4734,7 @@ impl ActionSkillRuntime {
         if self.phaselock_charmed
             && let Some(tid) = self.phaselock_target_id
         {
-            self.pending_maya_events
-                .push(MayaCombatEvent::ThoughtlockCharmEnded { target_id: tid });
+            self.push_maya_event(MayaCombatEvent::ThoughtlockCharmEnded { target_id: tid });
         }
         self.active_remaining_sec = 0.0;
         self.deployed_actor = None;
@@ -6142,7 +6188,7 @@ impl SubSequenceChainTracker {
 
     /// Returns `Sub-Sequence` chain probability by effective rank (`20%` per rank, `0.0..=1.0`; `UNVERIFIED`).
     pub fn chance_for_rank(rank: u8) -> f32 {
-        (f32::from(rank) * SUB_SEQUENCE_CHANCE_PER_RANK).clamp(0.0, 1.0)
+        (f32::from(rank.min(MAX_BOOSTED_SKILL_RANK)) * SUB_SEQUENCE_CHANCE_PER_RANK).clamp(0.0, 1.0)
     }
 
     /// Attempts to chain Phaselock on kill to the nearest alive liftable enemy within `1200 uu`,
