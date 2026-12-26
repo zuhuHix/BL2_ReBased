@@ -6101,7 +6101,7 @@ impl EquippedGearCombatStats {
         }
     }
 
-    /// Combines these equipped gear combat stats with a [`BadassRankProfile`] (`0.0` bonus across all 10 stats
+    /// Combines these equipped gear combat stats with a [`BadassRankProfile`] (`0.0` bonus across all 14 stats
     /// whenever `!bar.enabled`; host stand-in, **UNVERIFIED** in the running game).
     pub fn with_badass_rank(&self, bar: &BadassRankProfile) -> EquippedGearCombatStats {
         let mut out = self.sanitized();
@@ -6113,6 +6113,7 @@ impl EquippedGearCombatStats {
         out.reload_speed_bonus += bar.effective_bonus_fraction(BadassStat::ReloadSpeed);
         out.max_health_bonus += bar.effective_bonus_fraction(BadassStat::MaxHealth);
         out.elemental_effect_chance_bonus += bar.effective_bonus_fraction(BadassStat::ElementalEffectChance);
+        out.elemental_damage_bonus += bar.effective_bonus_fraction(BadassStat::ElementalEffectDamage);
         out.melee_damage_bonus += bar.effective_bonus_fraction(BadassStat::MeleeDamage);
         out.critical_damage_bonus += bar.effective_bonus_fraction(BadassStat::CriticalDamage);
 
@@ -6122,6 +6123,10 @@ impl EquippedGearCombatStats {
         let shield_rate_mult = 1.0 + bar.effective_bonus_fraction(BadassStat::ShieldRechargeRate);
         out.shield.recharge_rate =
             sanitize_non_neg_f32(out.shield.recharge_rate * shield_rate_mult, MAX_SHIELD_RECHARGE_RATE);
+
+        let shield_delay_mult = bar.shield_recharge_delay_multiplier();
+        out.shield.recharge_delay_s =
+            sanitize_non_neg_f32(out.shield.recharge_delay_s * shield_delay_mult, MAX_SHIELD_RECHARGE_DELAY_S);
 
         let grenade_dmg_mult = 1.0 + bar.effective_bonus_fraction(BadassStat::GrenadeDamage);
         out.grenade.damage = sanitize_non_neg_f32(out.grenade.damage * grenade_dmg_mult, MAX_GEAR_DAMAGE);
@@ -6151,8 +6156,8 @@ impl EquippedGearCombatStats {
     }
 }
 
-/// The 10 core Borderlands 2 Badass Rank combat stats modeled by [`BadassRankProfile`]
-/// (host stand-in subset, **UNVERIFIED** in the running game).
+/// All 14 Borderlands 2 Badass Rank stats modeled by [`BadassRankProfile`]
+/// (host stand-in curve, **UNVERIFIED** in the running game).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BadassStat {
@@ -6166,11 +6171,33 @@ pub enum BadassStat {
     MeleeDamage,
     GrenadeDamage,
     CriticalDamage,
+    ShieldRechargeDelay,
+    GunAccuracy,
+    RecoilReduction,
+    ElementalEffectDamage,
 }
 
 impl BadassStat {
-    /// All 10 core Badass Rank combat stats in canonical order.
-    pub const ALL: [BadassStat; 10] = [
+    /// All 14 Badass Rank stats in canonical profile order (first 10 match `ow_save::BADASS_STAT_COUNT`).
+    pub const ALL: [BadassStat; 14] = [
+        BadassStat::GunDamage,
+        BadassStat::FireRate,
+        BadassStat::ReloadSpeed,
+        BadassStat::ShieldCapacity,
+        BadassStat::ShieldRechargeRate,
+        BadassStat::MaxHealth,
+        BadassStat::ElementalEffectChance,
+        BadassStat::MeleeDamage,
+        BadassStat::GrenadeDamage,
+        BadassStat::CriticalDamage,
+        BadassStat::ShieldRechargeDelay,
+        BadassStat::GunAccuracy,
+        BadassStat::RecoilReduction,
+        BadassStat::ElementalEffectDamage,
+    ];
+
+    /// Legacy 10-stat subset matching `ow_save::model::BADASS_STAT_COUNT` wire order.
+    pub const LEGACY_ALL: [BadassStat; 10] = [
         BadassStat::GunDamage,
         BadassStat::FireRate,
         BadassStat::ReloadSpeed,
@@ -6196,11 +6223,15 @@ impl BadassStat {
             BadassStat::MeleeDamage => "Melee Damage",
             BadassStat::GrenadeDamage => "Grenade Damage",
             BadassStat::CriticalDamage => "Critical Hit Damage",
+            BadassStat::ShieldRechargeDelay => "Shield Recharge Delay",
+            BadassStat::GunAccuracy => "Gun Accuracy",
+            BadassStat::RecoilReduction => "Recoil Reduction",
+            BadassStat::ElementalEffectDamage => "Elemental Effect Damage",
         }
     }
 }
 
-/// Cumulative percentage bonuses (`0.0..=500.0`, where `1.0` means `+1.0%`) accrued across the 10 core
+/// Cumulative percentage bonuses (`0.0..=500.0`, where `1.0` means `+1.0%`) accrued across all 14
 /// Borderlands 2 Badass Rank stats via [`BadassRankProfile::spend_token`]
 /// (host stand-in curve, **UNVERIFIED** in the running game).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -6215,6 +6246,10 @@ pub struct BadassStatTokens {
     pub melee_damage_pct: f32,
     pub grenade_damage_pct: f32,
     pub critical_damage_pct: f32,
+    pub shield_recharge_delay_pct: f32,
+    pub gun_accuracy_pct: f32,
+    pub recoil_reduction_pct: f32,
+    pub elemental_effect_damage_pct: f32,
 }
 
 impl BadassStatTokens {
@@ -6231,6 +6266,10 @@ impl BadassStatTokens {
             BadassStat::MeleeDamage => self.melee_damage_pct,
             BadassStat::GrenadeDamage => self.grenade_damage_pct,
             BadassStat::CriticalDamage => self.critical_damage_pct,
+            BadassStat::ShieldRechargeDelay => self.shield_recharge_delay_pct,
+            BadassStat::GunAccuracy => self.gun_accuracy_pct,
+            BadassStat::RecoilReduction => self.recoil_reduction_pct,
+            BadassStat::ElementalEffectDamage => self.elemental_effect_damage_pct,
         }
     }
 
@@ -6247,6 +6286,10 @@ impl BadassStatTokens {
             BadassStat::MeleeDamage => &mut self.melee_damage_pct,
             BadassStat::GrenadeDamage => &mut self.grenade_damage_pct,
             BadassStat::CriticalDamage => &mut self.critical_damage_pct,
+            BadassStat::ShieldRechargeDelay => &mut self.shield_recharge_delay_pct,
+            BadassStat::GunAccuracy => &mut self.gun_accuracy_pct,
+            BadassStat::RecoilReduction => &mut self.recoil_reduction_pct,
+            BadassStat::ElementalEffectDamage => &mut self.elemental_effect_damage_pct,
         }
     }
 }
@@ -6317,6 +6360,58 @@ impl BadassRankProfile {
         let next_pct = Self::total_bonus_percent_for_tokens(next_tokens);
         *self.tokens_spent.get_pct_mut(stat) = next_pct;
         next_pct
+    }
+
+    /// Finite, clamped multiplier applied to shield recharge delay (`1.0 / (1.0 + frac)`,
+    /// clamped to `0.1..=1.0`, neutral `1.0` when disabled; host-tuned diminishing-returns curve,
+    /// **UNVERIFIED** in the running game).
+    pub fn shield_recharge_delay_multiplier(&self) -> f32 {
+        let frac = self.effective_bonus_fraction(BadassStat::ShieldRechargeDelay);
+        let mult = 1.0 / (1.0 + frac);
+        if mult.is_finite() {
+            mult.clamp(0.1, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// Finite, clamped spread multiplier applied to weapon accuracy (`1.0 / (1.0 + frac)`,
+    /// smaller = tighter cone, clamped to `0.1..=1.0`, neutral `1.0` when disabled; host-tuned
+    /// diminishing-returns curve, **UNVERIFIED** in the running game).
+    pub fn gun_accuracy_multiplier(&self) -> f32 {
+        let frac = self.effective_bonus_fraction(BadassStat::GunAccuracy);
+        let mult = 1.0 / (1.0 + frac);
+        if mult.is_finite() {
+            mult.clamp(0.1, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// Finite, clamped multiplier applied to weapon recoil kick (`1.0 / (1.0 + frac)`,
+    /// smaller = less kick, clamped to `0.1..=1.0`, neutral `1.0` when disabled; host-tuned
+    /// diminishing-returns curve, **UNVERIFIED** in the running game).
+    pub fn recoil_reduction_multiplier(&self) -> f32 {
+        let frac = self.effective_bonus_fraction(BadassStat::RecoilReduction);
+        let mult = 1.0 / (1.0 + frac);
+        if mult.is_finite() {
+            mult.clamp(0.1, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// Finite, clamped multiplier applied to elemental status-effect DoT damage (`1.0 + frac`,
+    /// clamped to `1.0..=6.0`, neutral `1.0` when disabled; host-tuned diminishing-returns curve,
+    /// **UNVERIFIED** in the running game).
+    pub fn elemental_effect_damage_multiplier(&self) -> f32 {
+        let frac = self.effective_bonus_fraction(BadassStat::ElementalEffectDamage);
+        let mult = 1.0 + frac;
+        if mult.is_finite() {
+            mult.clamp(1.0, 1.0 + MAX_BADASS_BONUS_FRACTION)
+        } else {
+            1.0
+        }
     }
 }
 
@@ -7783,6 +7878,10 @@ mod equipped_gear_and_badass_rank_tests {
                 melee_damage_pct: -10.0,
                 grenade_damage_pct: f32::NAN,
                 critical_damage_pct: 50_000.0,
+                shield_recharge_delay_pct: f32::NAN,
+                gun_accuracy_pct: f32::INFINITY,
+                recoil_reduction_pct: -5.0,
+                elemental_effect_damage_pct: 99_999.0,
             },
         };
         assert_eq!(bad_bar.effective_bonus_fraction(BadassStat::GunDamage), 0.0);

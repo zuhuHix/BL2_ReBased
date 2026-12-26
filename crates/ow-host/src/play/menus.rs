@@ -855,14 +855,19 @@ impl PlayWorld {
         };
         let view_bar_rank = self.badass_rank_view.as_ref().map_or(0, |v| v.badass_rank);
         let view_bar_tokens = self.badass_rank_view.as_ref().map_or(0, |v| v.badass_tokens);
+        // Persist the 10 legacy core stats into `ow-save`'s fixed `[f32; BADASS_STAT_COUNT]` slot
+        // array (the 4 newly wired stats stay in `BadassRankProfile` / `BadassRankTabView` until
+        // `ow-save` expands its wire array).
         let mut badass_stat_bonuses_pct = [0.0_f32; BADASS_STAT_COUNT];
-        for (i, stat) in BadassStat::ALL.iter().enumerate() {
-            let pct = self.badass_rank.tokens_spent.get_pct(*stat);
-            badass_stat_bonuses_pct[i] = if pct.is_finite() && pct >= 0.0 {
-                pct.clamp(0.0, 500.0)
-            } else {
-                0.0
-            };
+        for (i, stat) in BadassStat::LEGACY_ALL.iter().enumerate() {
+            if i < BADASS_STAT_COUNT {
+                let pct = self.badass_rank.tokens_spent.get_pct(*stat);
+                badass_stat_bonuses_pct[i] = if pct.is_finite() && pct >= 0.0 {
+                    pct.clamp(0.0, 500.0)
+                } else {
+                    0.0
+                };
+            }
         }
 
         save.world.last_map_name = truncate_save_str(&last_map_name, MAX_STR_LEN);
@@ -951,16 +956,20 @@ impl PlayWorld {
                     }
 
                     // Restore Badass Rank profile & Challenges tab counters before gear recompute.
+                    // `ow-save`'s wire array holds the 10 legacy core stats (`LEGACY_ALL`); the 4
+                    // extended stats remain live in `BadassRankProfile` / `BadassRankTabView`.
                     self.badass_rank.rank = normalized.world.badass_rank;
                     self.badass_rank.enabled = normalized.world.badass_bonuses_enabled;
-                    for (i, stat) in BadassStat::ALL.iter().enumerate() {
-                        let pct = normalized.world.badass_stat_bonuses_pct[i];
-                        *self.badass_rank.tokens_spent.get_pct_mut(*stat) =
-                            if pct.is_finite() && pct >= 0.0 {
-                                pct.clamp(0.0, 500.0)
-                            } else {
-                                0.0
-                            };
+                    for (i, stat) in BadassStat::LEGACY_ALL.iter().enumerate() {
+                        if i < BADASS_STAT_COUNT {
+                            let pct = normalized.world.badass_stat_bonuses_pct[i];
+                            *self.badass_rank.tokens_spent.get_pct_mut(*stat) =
+                                if pct.is_finite() && pct >= 0.0 {
+                                    pct.clamp(0.0, 500.0)
+                                } else {
+                                    0.0
+                                };
+                        }
                     }
                     if self.badass_rank_view.is_some()
                         || normalized.world.badass_rank > 0

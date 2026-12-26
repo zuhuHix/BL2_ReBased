@@ -407,35 +407,38 @@ impl BadassBonusStat {
         DEFAULT_BADASS_BONUS_STAT_NAMES[self.index()]
     }
 
-    /// Maps this 14-stat Badass Bonus entry onto the 10-stat [`crate::loadout::BadassStat`]
-    /// combat profile when applicable (`None` for the 4 non-combat stats not yet modeled in
-    /// `BadassRankProfile`; `UNVERIFIED`).
+    /// Maps all 14 Badass Bonus entries onto [`crate::loadout::BadassStat`] (`UNVERIFIED`).
     pub const fn to_loadout_stat(self) -> Option<crate::loadout::BadassStat> {
         match self {
             BadassBonusStat::MaximumHealth => Some(crate::loadout::BadassStat::MaxHealth),
             BadassBonusStat::ShieldCapacity => Some(crate::loadout::BadassStat::ShieldCapacity),
+            BadassBonusStat::ShieldRechargeDelay => {
+                Some(crate::loadout::BadassStat::ShieldRechargeDelay)
+            }
             BadassBonusStat::ShieldRechargeRate => {
                 Some(crate::loadout::BadassStat::ShieldRechargeRate)
             }
             BadassBonusStat::MeleeDamage => Some(crate::loadout::BadassStat::MeleeDamage),
             BadassBonusStat::GrenadeDamage => Some(crate::loadout::BadassStat::GrenadeDamage),
+            BadassBonusStat::GunAccuracy => Some(crate::loadout::BadassStat::GunAccuracy),
             BadassBonusStat::GunDamage => Some(crate::loadout::BadassStat::GunDamage),
             BadassBonusStat::FireRate => Some(crate::loadout::BadassStat::FireRate),
+            BadassBonusStat::RecoilReduction => Some(crate::loadout::BadassStat::RecoilReduction),
             BadassBonusStat::ReloadSpeed => Some(crate::loadout::BadassStat::ReloadSpeed),
             BadassBonusStat::ElementalEffectChance => {
                 Some(crate::loadout::BadassStat::ElementalEffectChance)
             }
+            BadassBonusStat::ElementalEffectDamage => {
+                Some(crate::loadout::BadassStat::ElementalEffectDamage)
+            }
             BadassBonusStat::CriticalHitDamage => {
                 Some(crate::loadout::BadassStat::CriticalDamage)
             }
-            BadassBonusStat::ShieldRechargeDelay
-            | BadassBonusStat::GunAccuracy
-            | BadassBonusStat::RecoilReduction
-            | BadassBonusStat::ElementalEffectDamage => None,
         }
     }
 
-    /// Converts a combat [`crate::loadout::BadassStat`] into its canonical [`BadassBonusStat`].
+    /// Converts any of the 14 [`crate::loadout::BadassStat`] entries into its canonical
+    /// [`BadassBonusStat`].
     pub const fn from_loadout_stat(stat: crate::loadout::BadassStat) -> Self {
         match stat {
             crate::loadout::BadassStat::GunDamage => BadassBonusStat::GunDamage,
@@ -450,6 +453,12 @@ impl BadassBonusStat {
             crate::loadout::BadassStat::MeleeDamage => BadassBonusStat::MeleeDamage,
             crate::loadout::BadassStat::GrenadeDamage => BadassBonusStat::GrenadeDamage,
             crate::loadout::BadassStat::CriticalDamage => BadassBonusStat::CriticalHitDamage,
+            crate::loadout::BadassStat::ShieldRechargeDelay => BadassBonusStat::ShieldRechargeDelay,
+            crate::loadout::BadassStat::GunAccuracy => BadassBonusStat::GunAccuracy,
+            crate::loadout::BadassStat::RecoilReduction => BadassBonusStat::RecoilReduction,
+            crate::loadout::BadassStat::ElementalEffectDamage => {
+                BadassBonusStat::ElementalEffectDamage
+            }
         }
     }
 }
