@@ -8068,6 +8068,7 @@ struct Wave14WorldEntry {
     camera_trauma: crate::camera::CameraTraumaState,
     fov_blend: crate::camera::FovBlendController,
     jump_assist: crate::movement::JumpAssistWindow,
+    jump_assist_coyote_primed: bool,
     footstep_cadence: crate::movement::FootstepCadenceTracker,
     last_footstep_impulse: Option<crate::movement::FootstepImpulse>,
     first_hour_boss_first_kill_awarded: Vec<crate::loot::FirstHourBossId>,
@@ -8125,6 +8126,7 @@ impl Wave14WorldEntry {
             camera_trauma: crate::camera::CameraTraumaState::new(),
             fov_blend: crate::camera::FovBlendController::new(base_fov),
             jump_assist: crate::movement::JumpAssistWindow::new(),
+            jump_assist_coyote_primed: false,
             footstep_cadence: crate::movement::FootstepCadenceTracker::new(),
             last_footstep_impulse: None,
             first_hour_boss_first_kill_awarded: Vec::new(),
@@ -8155,6 +8157,8 @@ impl Wave14WorldEntry {
         self.last_titlecard_boss_key = None;
         self.pending_titlecard_trigger = None;
         self.boss_titlecard_timeline.reset();
+        self.jump_assist = crate::movement::JumpAssistWindow::new();
+        self.jump_assist_coyote_primed = false;
     }
 }
 
@@ -9672,19 +9676,37 @@ impl PlayWorld {
 
     /// Evaluates [`crate::movement::JumpAssistWindow`] (coyote-time + jump buffer with
     /// anti-double-jump proof) for interactive play (`UNVERIFIED`).
+    ///
+    /// Coyote-time is only armed once the player has actually been grounded (`Physics::Walking`)
+    /// at least once since spawn/reset so a mover initialized directly in `Physics::Falling`
+    /// arms the pre-landing jump buffer instead of firing a spurious mid-air coyote jump.
     pub(super) fn update_wave14_jump_assist(
         &mut self,
         grounded: bool,
         jump_pressed: bool,
         dt_sec: f64,
     ) -> bool {
-        self.with_wave14_state_mut(|entry| entry.jump_assist.update(grounded, jump_pressed, dt_sec))
+        self.with_wave14_state_mut(|entry| {
+            if grounded {
+                entry.jump_assist_coyote_primed = true;
+            } else if !entry.jump_assist_coyote_primed
+                && entry.jump_assist.coyote_remaining_sec() > 0.0
+            {
+                let _ = entry.jump_assist.update(
+                    false,
+                    false,
+                    crate::movement::JUMP_ASSIST_COYOTE_SEC + 0.05,
+                );
+            }
+            entry.jump_assist.update(grounded, jump_pressed, dt_sec)
+        })
     }
 
     /// Resets [`crate::movement::JumpAssistWindow`] cleanly (e.g. while modals/fly/downed).
     pub(super) fn reset_wave14_jump_assist(&mut self) {
         self.with_wave14_state_mut(|entry| {
             entry.jump_assist = crate::movement::JumpAssistWindow::new();
+            entry.jump_assist_coyote_primed = false;
         });
     }
 
@@ -9724,16 +9746,17 @@ impl PlayWorld {
         self.with_wave14_state_ref(|e| e.and_then(|st| st.last_footstep_impulse))
     }
 
-    /// Rolls and spawns a First-Hour boss dedicated drop via
-    /// [`crate::loot::roll_first_hour_boss_dedicated_drop_with_story_flag`] (guaranteeing
-    /// Captain Flynt's Tinderbox on first story kill, plus Hornet / Bonus Package / KerBlaster /
-    /// Unkempt Harold / Fastball / Infinity for all 7 first-hour bosses; `UNVERIFIED`).
+    /// Idempotently rolls and spawns a First-Hour boss dedicated drop via
+    /// [`crate::loot::roll_first_hour_boss_dedicated_drop_with_story_flag`] once per boss per
+    /// session (guaranteeing Captain Flynt's Tinderbox on first story kill, plus Hornet /
+    /// Bonus Package / KerBlaster / Unkempt Harold / Fastball / Infinity for all 7 first-hour
+    /// bosses, without double-dropping on duplicate kills; `UNVERIFIED`).
     pub(super) fn spawn_first_hour_boss_dedicated_drop_live(
         &mut self,
         boss_id: crate::loot::FirstHourBossId,
         feet_pos: [f32; 3],
         enemy_level: u32,
-    ) -> crate::loot::FirstHourDedicatedDrop {
+    ) -> Option<crate::loot::FirstHourDedicatedDrop> {
         let is_first_kill = self.with_wave14_state_mut(|entry| {
             if entry.first_hour_boss_first_kill_awarded.contains(&boss_id) {
                 false
@@ -9742,6 +9765,9 @@ impl PlayWorld {
                 true
             }
         });
+        if !is_first_kill {
+            return None;
+        }
         let seed = self
             .stats
             .borrow()
@@ -9752,7 +9778,7 @@ impl PlayWorld {
         let rolled = crate::loot::roll_first_hour_boss_dedicated_drop_with_story_flag(
             boss_id,
             enemy_level.clamp(1, 80),
-            is_first_kill,
+            true,
             seed,
         );
         if feet_pos.iter().all(|c| c.is_finite()) {
@@ -9767,7 +9793,7 @@ impl PlayWorld {
         self.with_wave14_state_mut(|entry| {
             entry.last_boss_dedicated_drop = Some(rolled.clone());
         });
-        rolled
+        Some(rolled)
     }
 
     /// Returns the most recently rolled First-Hour boss dedicated drop (`UNVERIFIED`).
