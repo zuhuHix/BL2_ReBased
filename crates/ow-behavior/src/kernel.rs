@@ -191,7 +191,12 @@ impl PayloadSchema {
                         continue;
                     };
                     for &v in vars {
-                        payload_binding(&element.var_type, &sequence.variable_types[v])
+                        let var_type = sequence.variable_types.get(v).ok_or_else(|| {
+                            BehaviorError::Data(format!(
+                                "variable index {v} out of range for event {event}"
+                            ))
+                        })?;
+                        payload_binding(&element.var_type, var_type)
                             .map_err(|n| BehaviorError::Vm(n.into()))?;
                     }
                 }
@@ -223,6 +228,10 @@ pub const THREAD_BEHAVIOR_CAP: usize = 60;
 
 /// Behaviors one outermost public call may run (the C++ runaway guard).
 pub const CALL_BUDGET: usize = 10_000;
+
+/// Maximum nested re-entrant calls into a single [`Provider`] in `ParityMode::Off` (guards against stack overflow
+/// from cyclic mutex sequence toggles or re-entrant event dispatch before [`CALL_BUDGET`] runs out). UNVERIFIED.
+pub const MAX_CALL_DEPTH: u32 = 64;
 
 /// The selector `BehaviorContextData.BehaviorContext` is set to for a bound input (`UseContextObject`).
 pub const USE_CONTEXT_OBJECT: u8 = 4;
@@ -768,6 +777,14 @@ impl Provider {
         vm: &mut Vm,
         body: impl FnOnce(&mut Self, &mut Vm) -> Result<T, BehaviorError>,
     ) -> Result<T, BehaviorError> {
+        // In ParityMode::Off, cap re-entrant provider calls before CALL_BUDGET so cyclic mutex toggles or nested
+        // event dispatch fail cleanly instead of overflowing the host stack (UNVERIFIED).
+        if vm.parity == ow_core::ParityMode::Off && self.depth >= MAX_CALL_DEPTH {
+            return Err(BehaviorError::Data(format!(
+                "behavior call depth limit exceeded in {}",
+                self.data.path
+            )));
+        }
         // RAII guard: unwinds restore `depth` and `run` on panic as well as normal return (review r1 of #826).
         struct CallGuard<'a> {
             provider: &'a mut Provider,
@@ -1308,9 +1325,11 @@ impl Provider {
             return true;
         }
         let entry = &self.data.sequences[s].events[e];
-        self.data.sequences[s].links[entry.start..entry.start + entry.length]
-            .iter()
-            .any(|l| l.id == link_id)
+        entry
+            .start
+            .checked_add(entry.length)
+            .and_then(|end| self.data.sequences[s].links.get(entry.start..end))
+            .is_some_and(|links| links.iter().any(|l| l.id == link_id))
     }
 
     /// Write-free payload preflight restricted to event entries matching both `event` and `link_id` (enabled or
@@ -1332,7 +1351,13 @@ impl Provider {
                         continue;
                     };
                     for &v in &link.variables {
-                        payload_binding(&element.var_type, &sequence.variables[v].var_type)
+                        let variable = sequence.variables.get(v).ok_or_else(|| {
+                            BehaviorError::Data(format!(
+                                "variable index {v} out of range for event {event} in {}",
+                                self.data.path
+                            ))
+                        })?;
+                        payload_binding(&element.var_type, &variable.var_type)
                             .map_err(|n| BehaviorError::Vm(n.into()))?;
                     }
                 }
@@ -1386,7 +1411,19 @@ impl Provider {
                         };
                         let path = &resolved_paths[conn];
                         for &v in &link.variables {
-                            let var_type = p.data.sequences[s].variables[v].var_type.clone();
+                            let var_type = p
+                                .data
+                                .sequences[s]
+                                .variables
+                                .get(v)
+                                .ok_or_else(|| {
+                                    BehaviorError::Data(format!(
+                                        "variable index {v} out of range for event {event} in {}",
+                                        p.data.path
+                                    ))
+                                })?
+                                .var_type
+                                .clone();
                             let binds = payload_binding(&element.var_type, &var_type)
                                 .map_err(|n| BehaviorError::Vm(n.after_partial_writes().into()))?;
                             if binds {
@@ -1396,10 +1433,14 @@ impl Provider {
                             }
                         }
                     }
-                    for i in start..start + length {
-                        let link = p.data.sequences[s].links[i];
-                        if link_id == -1 || link.id == link_id {
-                            p.start(vm, s, link.behavior, link.delay, event)?;
+                    if let Some(end) = start.checked_add(length)
+                        && let Some(links) = p.data.sequences[s].links.get(start..end)
+                    {
+                        let links: Vec<_> = links.to_vec();
+                        for link in links {
+                            if link_id == -1 || link.id == link_id {
+                                p.start(vm, s, link.behavior, link.delay, event)?;
+                            }
                         }
                     }
                 }
@@ -1424,7 +1465,13 @@ impl Provider {
                         continue;
                     };
                     for &v in &link.variables {
-                        payload_binding(&element.var_type, &sequence.variables[v].var_type)
+                        let variable = sequence.variables.get(v).ok_or_else(|| {
+                            BehaviorError::Data(format!(
+                                "variable index {v} out of range for event {event} in {}",
+                                self.data.path
+                            ))
+                        })?;
+                        payload_binding(&element.var_type, &variable.var_type)
                             .map_err(|n| BehaviorError::Vm(n.into()))?;
                     }
                 }
@@ -1530,7 +1577,19 @@ impl Provider {
                         _ => String::new(),
                     };
                     for &v in &link.variables {
-                        let var_type = self.data.sequences[s].variables[v].var_type.clone();
+                        let var_type = self
+                            .data
+                            .sequences[s]
+                            .variables
+                            .get(v)
+                            .ok_or_else(|| {
+                                BehaviorError::Data(format!(
+                                    "variable index {v} out of range for event {event} in {}",
+                                    self.data.path
+                                ))
+                            })?
+                            .var_type
+                            .clone();
                         let binds = if typed {
                             payload_binding(&element.var_type, &var_type)
                                 .map_err(|n| BehaviorError::Vm(n.after_partial_writes().into()))?
@@ -1547,17 +1606,26 @@ impl Provider {
                 }
                 let value = outputs.get(&link.property).cloned().unwrap_or_default();
                 for &v in &link.variables {
-                    let variable = &mut self.data.sequences[s].variables[v];
+                    let variable = self.data.sequences[s].variables.get_mut(v).ok_or_else(|| {
+                        BehaviorError::Data(format!(
+                            "variable index {v} out of range for event {event} in {}",
+                            self.data.path
+                        ))
+                    })?;
                     if variable.var_type == "BVAR_Object" {
                         variable.object = value.clone();
                         variable.live = None;
                     }
                 }
             }
-            for i in start..start + length {
-                let link = self.data.sequences[s].links[i];
-                if link_id == -1 || link.id == link_id {
-                    self.start(vm, s, link.behavior, link.delay, event)?;
+            if let Some(end) = start.checked_add(length)
+                && let Some(links) = self.data.sequences[s].links.get(start..end)
+            {
+                let links: Vec<_> = links.to_vec();
+                for link in links {
+                    if link_id == -1 || link.id == link_id {
+                        self.start(vm, s, link.behavior, link.delay, event)?;
+                    }
                 }
             }
         }
@@ -1607,9 +1675,16 @@ impl Provider {
     }
 
     /// Advances the kernel's time by `seconds`, running the threads that fall due in due-time order (module
-    /// documentation).
+    /// documentation). In `ParityMode::Off`, non-finite or negative `seconds` and non-finite target times are refused
+    /// before mutating state so kernel time stays monotonic and finite (UNVERIFIED).
     pub fn tick(&mut self, vm: &mut Vm, seconds: f64) -> Result<(), BehaviorError> {
         let target = self.now + seconds;
+        if vm.parity == ow_core::ParityMode::Off && (!seconds.is_finite() || seconds < 0.0 || !target.is_finite()) {
+            return Err(BehaviorError::Data(format!(
+                "invalid behavior tick delta {seconds} in {}",
+                self.data.path
+            )));
+        }
         self.call(vm, |p, vm| {
             let horizon = p.order;
             loop {
@@ -1679,7 +1754,9 @@ impl Provider {
         }
         let guard = WorkGuard { provider: self, base };
         while guard.provider.work.len() > base {
-            let item = guard.provider.work.pop().expect("work above base");
+            let Some(item) = guard.provider.work.pop() else {
+                break;
+            };
             guard.provider.step(vm, item)?;
         }
         Ok(())
@@ -1690,7 +1767,14 @@ impl Provider {
         match item {
             Work::Start { s, b, delay, event } => {
                 if !starts_now(delay) {
-                    self.park(self.now + delay, s, b, &event, false, None);
+                    let due = self.now + delay;
+                    if vm.parity == ow_core::ParityMode::Off && !due.is_finite() {
+                        return Err(BehaviorError::Data(format!(
+                            "non-finite behavior link delay {delay} in {}",
+                            self.data.path
+                        )));
+                    }
+                    self.park(due, s, b, &event, false, None);
                 } else {
                     self.work.push(Work::Run {
                         s,
@@ -1704,7 +1788,14 @@ impl Provider {
                 Ok(())
             }
             Work::ParkAfter { delay, s, b, event } => {
-                self.park(self.now + delay, s, b, &event, false, None);
+                let due = self.now + delay;
+                if vm.parity == ow_core::ParityMode::Off && !due.is_finite() {
+                    return Err(BehaviorError::Data(format!(
+                        "non-finite behavior link delay {delay} in {}",
+                        self.data.path
+                    )));
+                }
+                self.park(due, s, b, &event, false, None);
                 Ok(())
             }
             Work::Wait {
@@ -1716,6 +1807,12 @@ impl Provider {
             } => {
                 // Pushed only for a wait that is not negative; the due time is taken now, after the links ran.
                 if let Some(due) = kernel_resume_at(self.now, wait) {
+                    if vm.parity == ow_core::ParityMode::Off && !due.is_finite() {
+                        return Err(BehaviorError::Data(format!(
+                            "non-finite behavior latent wait {wait} in {}",
+                            self.data.path
+                        )));
+                    }
                     self.park(due, s, b, &event, true, state);
                 }
                 Ok(())
@@ -1898,7 +1995,7 @@ impl Provider {
             return Ok(());
         };
         // The first selected link continues this thread once the others have started (each depth-first).
-        if first.delay > 0.0 {
+        if !starts_now(first.delay) {
             self.work.push(Work::ParkAfter {
                 delay: first.delay,
                 s,

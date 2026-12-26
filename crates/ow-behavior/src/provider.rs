@@ -611,7 +611,7 @@ fn decode_sequence(
             variables: Vec::new(),
         };
         let (first, count) = unpack(space, field(space, value, "LinkedVariables"));
-        if first + count > linked.len() {
+        if first.checked_add(count).is_none_or(|end| end > linked.len()) {
             *links_usable = false;
         } else {
             for &v in &linked[first..first + count] {
@@ -625,7 +625,7 @@ fn decode_sequence(
     }
     let mut slice = |packed: Option<&Value>| -> Vec<VariableLink> {
         let (first, count) = unpack(space, packed);
-        if first + count > all_links.len() {
+        if first.checked_add(count).is_none_or(|end| end > all_links.len()) {
             *links_usable = false;
             return Vec::new();
         }
@@ -642,7 +642,9 @@ fn decode_sequence(
             .and_then(|u| field(space, u, "EventName"))
             .map(|v| text(space, v))
             .ok_or_else(|| data(format!("event without an EventName in {}", out.path)))?;
-        let user = user.expect("EventName was found in UserData");
+        let Some(user) = user else {
+            return Err(data(format!("event without an EventName in {}", out.path)));
+        };
         // Event gates (NATIVE_MISSION_DISPATCH.md A1 step 3, UNVERIFIED); an undeclared field keeps the default.
         let (start, length) = unpack(space, field(space, event, "OutputLinks"));
         events.push(Event {
@@ -750,7 +752,7 @@ fn decode_values(vm: &Vm, out: &mut ProviderData) {
                 ));
                 return;
             };
-            if at + size > end {
+            if at.checked_add(size).is_none_or(|next| next > end) {
                 out.diagnostics.push(format!(
                     "variable value block shorter than its variables in {}",
                     out.path
@@ -907,8 +909,8 @@ pub(crate) fn decode_payload_schema(
                         field(space, value, "ConnectionIndex").map_or(0, |v| integer(v) as i32);
                     let (first, count) = unpack(space, field(space, value, "LinkedVariables"));
                     let mut vars = Vec::new();
-                    if first + count <= linked.len() {
-                        for &v in &linked[first..first + count] {
+                    if let Some(end) = first.checked_add(count).filter(|&end| end <= linked.len()) {
+                        for &v in &linked[first..end] {
                             if let Ok(idx) = usize::try_from(v)
                                 && idx < seq_vars.len()
                             {
@@ -929,8 +931,8 @@ pub(crate) fn decode_payload_schema(
                         .map(|v| text(space, v))
                         .ok_or_else(|| data(format!("event without an EventName in {path}")))?;
                     let (first, count) = unpack(space, field(space, event, "OutputVariables"));
-                    let output_links = if first + count <= all_links.len() {
-                        all_links[first..first + count]
+                    let output_links = if let Some(end) = first.checked_add(count).filter(|&end| end <= all_links.len()) {
+                        all_links[first..end]
                             .iter()
                             .filter(|(lt, _, _)| lt == "BVARLINK_Output")
                             .map(|(_, conn, vars)| (*conn, vars.clone()))

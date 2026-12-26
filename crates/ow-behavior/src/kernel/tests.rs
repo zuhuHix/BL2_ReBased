@@ -4,9 +4,11 @@
 use std::cell::{Cell, RefCell};
 
 use ow_core::Missing;
+use ow_object::heap::{ObjectSpace, Origin};
 
 use super::fixtures::{Env, Ev, Seq, Spec, Tag, VLink, Word, beh, ev, rules, toy_provider};
 use super::*;
+use crate::provider::{Event, Link, Sequence};
 use crate::registry::Handler;
 
 const FIRE: &str = "Things.DamageType.ToyFire";
@@ -1308,6 +1310,350 @@ fn parameters_that_bind_nothing_keep_the_variables() {
     // No Parameters: the port's existing route clears the object outputs (out of scope, the hub's ruling).
     fire_with(&mut p, &mut env, None);
     assert_eq!(p.variables("S")[0].live, None);
+}
+
+// ------------------------------------------------------------------------- Wave 19 #2 defensive Off-mode guards
+
+#[test]
+fn wave19_off_mode_tick_rejects_non_finite_and_negative_while_reference_is_unchanged() {
+    let mut env = Env::of(&Spec::new(
+        "W19Tick",
+        vec![Seq {
+            name: "S0",
+            enabled_on_spawn: Some(true),
+            events: vec![ev("Go", (0, 1))],
+            behaviors: vec![beh("B0", "Behavior_ToySame", (0, 0))],
+            links: vec![(0, -1, 0.5)],
+            ..Seq::default()
+        }],
+        vec![],
+    ));
+    let mut p = env.provider("W19Tick");
+    event(&mut env, &mut p, "Go");
+
+    p.tick(&mut env.vm, 0.25).expect("valid tick 0.25");
+    assert_eq!(p.now(), 0.25);
+    assert!(p.trace.is_empty());
+
+    p.tick(&mut env.vm, 0.0).expect("valid tick 0.0");
+    p.tick(&mut env.vm, -0.0).expect("valid tick -0.0");
+    assert_eq!(p.now(), 0.25);
+
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1] {
+        let err = p.tick(&mut env.vm, bad).expect_err("Off tick must reject bad delta");
+        assert!(matches!(err, BehaviorError::Data(_)), "unexpected error: {err:?}");
+        assert_eq!(p.now(), 0.25, "time must not change for delta {bad}");
+        assert!(p.trace.is_empty(), "thread must not fire for delta {bad}");
+    }
+
+    p.tick(&mut env.vm, 0.5).expect("advance to 0.75");
+    assert_eq!(p.now(), 0.75);
+    assert_eq!(p.trace, vec!["Go -> B0"]);
+
+    // Overflowing target (self.now + seconds == inf) is also refused without mutating self.now.
+    let mut big_p = env.provider("W19Tick");
+    big_p.tick(&mut env.vm, f64::MAX * 0.75).expect("first large finite tick");
+    let before_overflow = big_p.now();
+    let overflow_err = big_p
+        .tick(&mut env.vm, f64::MAX * 0.75)
+        .expect_err("overflowing target must fail");
+    assert!(matches!(overflow_err, BehaviorError::Data(_)));
+    assert_eq!(big_p.now(), before_overflow);
+
+    // Reference mode preserves legacy behavior without Off's negative-delta guard.
+    let mut ref_space = ObjectSpace::new();
+    let base = ref_space.classes.define("Core.Object", None, Vec::new()).unwrap();
+    let def = ref_space.alloc(base, "FakeDef", None, Origin::Runtime).unwrap();
+    let mut ref_vm = Vm::new(
+        ref_space,
+        ow_defs::DefStore::new_empty(),
+        std::rc::Rc::new(ow_attr::registry::AttributeSystem::new_empty()),
+        ow_core::ParityMode::Reference,
+    );
+    let mut ref_p = Provider::from_data(ProviderData {
+        path: "Ref.P".to_string(),
+        definition: def,
+        sequences: Vec::new(),
+        values_decoded: true,
+        diagnostics: Vec::new(),
+    });
+    ref_p.tick(&mut ref_vm, 1.0).unwrap();
+    ref_p.tick(&mut ref_vm, -0.25).unwrap();
+    assert_eq!(ref_p.now(), 0.75);
+}
+
+#[test]
+fn wave19_off_mode_rejects_non_finite_delays_and_latent_waits() {
+    let mut space = ObjectSpace::new();
+    let base = space.classes.define("Core.Object", None, Vec::new()).unwrap();
+    let def = space.alloc(base, "FakeDef", None, Origin::Runtime).unwrap();
+    let b0 = space.alloc(base, "B0", None, Origin::Runtime).unwrap();
+    let b1 = space.alloc(base, "B1", None, Origin::Runtime).unwrap();
+    let mut vm = Vm::new(
+        space,
+        ow_defs::DefStore::new_empty(),
+        std::rc::Rc::new(ow_attr::registry::AttributeSystem::new_empty()),
+        ow_core::ParityMode::Off,
+    );
+
+    let make_seq = |behaviors: Vec<Behavior>, links: Vec<Link>| Sequence {
+        name: "S".to_string(),
+        enabled_on_spawn: true,
+        mutex: false,
+        condition: None,
+        events: vec![Event {
+            name: "Go".to_string(),
+            start: 0,
+            length: 1,
+            variables: Vec::new(),
+            enabled: true,
+            max_trigger_count: 0,
+            re_trigger_delay: 0.0,
+        }],
+        behaviors,
+        links,
+        variables: Vec::new(),
+    };
+    let make_beh = |object: ObjRef, class: &str, name: &str, start: usize, length: usize| Behavior {
+        object,
+        class: class.to_string(),
+        name: name.to_string(),
+        start,
+        length,
+        sequence: 0,
+        default_output: false,
+        variables: Vec::new(),
+    };
+
+    // Infinite Start delay fails cleanly in Off.
+    let mut p_inf = Provider::from_data(ProviderData {
+        path: "Inf.Start".to_string(),
+        definition: def,
+        sequences: vec![make_seq(
+            vec![make_beh(b0, "T.Noop", "B0", 0, 0)],
+            vec![Link { behavior: 0, id: 0, delay: f64::INFINITY }],
+        )],
+        values_decoded: true,
+        diagnostics: Vec::new(),
+    });
+    p_inf.handle("T.Noop", Handler::run(|_, _, _, _| Ok(Vec::new())));
+    let err = p_inf.fire_event(&mut vm, "Go", &DetMap::new(), -1, &[]).unwrap_err();
+    assert!(err.to_string().contains("non-finite behavior link delay"), "{err}");
+
+    // Infinite ParkAfter delay fails cleanly in Off.
+    let mut p_park = Provider::from_data(ProviderData {
+        path: "Inf.Park".to_string(),
+        definition: def,
+        sequences: vec![make_seq(
+            vec![
+                make_beh(b0, "T.Select0", "B0", 1, 1),
+                make_beh(b1, "T.Noop", "B1", 0, 0),
+            ],
+            vec![
+                Link { behavior: 0, id: 0, delay: 0.0 },
+                Link { behavior: 1, id: 0, delay: f64::INFINITY },
+            ],
+        )],
+        values_decoded: true,
+        diagnostics: Vec::new(),
+    });
+    p_park.handle("T.Select0", Handler::run(|_, _, _, _| Ok(vec![0])));
+    p_park.handle("T.Noop", Handler::run(|_, _, _, _| Ok(Vec::new())));
+    let err = p_park.fire_event(&mut vm, "Go", &DetMap::new(), -1, &[]).unwrap_err();
+    assert!(err.to_string().contains("non-finite behavior link delay"), "{err}");
+
+    // Infinite latent wait fails cleanly in Off.
+    let mut p_wait = Provider::from_data(ProviderData {
+        path: "Inf.Wait".to_string(),
+        definition: def,
+        sequences: vec![make_seq(
+            vec![make_beh(b0, "T.InfWait", "B0", 0, 0)],
+            vec![Link { behavior: 0, id: 0, delay: 0.0 }],
+        )],
+        values_decoded: true,
+        diagnostics: Vec::new(),
+    });
+    p_wait.handle(
+        "T.InfWait",
+        Handler::run(|_, p, _, _| {
+            p.run_info().wait = f64::INFINITY;
+            Ok(Vec::new())
+        }),
+    );
+    let err = p_wait.fire_event(&mut vm, "Go", &DetMap::new(), -1, &[]).unwrap_err();
+    assert!(err.to_string().contains("non-finite behavior latent wait"), "{err}");
+}
+
+#[test]
+fn wave19_off_mode_call_depth_guard_stops_cyclic_mutex_toggles() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let mut space = ObjectSpace::new();
+    let base = space.classes.define("Core.Object", None, Vec::new()).unwrap();
+    let def = space.alloc(base, "FakeDef", None, Origin::Runtime).unwrap();
+    let b0 = space.alloc(base, "B0", None, Origin::Runtime).unwrap();
+    let b1 = space.alloc(base, "B1", None, Origin::Runtime).unwrap();
+    let mut vm = Vm::new(
+        space,
+        ow_defs::DefStore::new_empty(),
+        Rc::new(ow_attr::registry::AttributeSystem::new_empty()),
+        ow_core::ParityMode::Off,
+    );
+
+    let seq_a = Sequence {
+        name: "SeqA".to_string(),
+        enabled_on_spawn: true,
+        mutex: true,
+        condition: None,
+        events: vec![Event {
+            name: SEQUENCE_DISABLED_EVENT.to_string(),
+            start: 0,
+            length: 1,
+            variables: Vec::new(),
+            enabled: true,
+            max_trigger_count: 0,
+            re_trigger_delay: 0.0,
+        }],
+        behaviors: vec![Behavior {
+            object: b0,
+            class: "T.EnableA".to_string(),
+            name: "EnableA".to_string(),
+            start: 0,
+            length: 0,
+            sequence: 0,
+            default_output: false,
+            variables: Vec::new(),
+        }],
+        links: vec![Link { behavior: 0, id: 0, delay: 0.0 }],
+        variables: Vec::new(),
+    };
+    let seq_b = Sequence {
+        name: "SeqB".to_string(),
+        enabled_on_spawn: false,
+        mutex: true,
+        condition: None,
+        events: vec![Event {
+            name: SEQUENCE_DISABLED_EVENT.to_string(),
+            start: 0,
+            length: 1,
+            variables: Vec::new(),
+            enabled: true,
+            max_trigger_count: 0,
+            re_trigger_delay: 0.0,
+        }],
+        behaviors: vec![Behavior {
+            object: b1,
+            class: "T.EnableB".to_string(),
+            name: "EnableB".to_string(),
+            start: 0,
+            length: 0,
+            sequence: 1,
+            default_output: false,
+            variables: Vec::new(),
+        }],
+        links: vec![Link { behavior: 0, id: 0, delay: 0.0 }],
+        variables: Vec::new(),
+    };
+    let steps = Rc::new(Cell::new(0u32));
+    let steps_a = Rc::clone(&steps);
+    let steps_b = Rc::clone(&steps);
+
+    let mut provider = Provider::from_data(ProviderData {
+        path: "Mutex.Cycle".to_string(),
+        definition: def,
+        sequences: vec![seq_a, seq_b],
+        values_decoded: true,
+        diagnostics: Vec::new(),
+    });
+    provider.handle(
+        "T.EnableA",
+        Handler::run(move |vm, p, _, _| {
+            steps_a.set(steps_a.get() + 1);
+            p.set_sequence_enabled(vm, "SeqB", true)?;
+            Ok(Vec::new())
+        }),
+    );
+    provider.handle(
+        "T.EnableB",
+        Handler::run(move |vm, p, _, _| {
+            steps_b.set(steps_b.get() + 1);
+            p.set_sequence_enabled(vm, "SeqA", true)?;
+            Ok(Vec::new())
+        }),
+    );
+
+    let err = provider
+        .set_sequence_enabled(&mut vm, "SeqB", true)
+        .expect_err("cyclic mutex toggle must hit call depth guard");
+    assert!(err.to_string().contains("behavior call depth limit exceeded"), "{err}");
+    assert!(steps.get() <= MAX_CALL_DEPTH);
+}
+
+#[test]
+fn wave19_payload_and_link_bounds_checks_handle_corrupt_indices_without_panicking() {
+    let mut space = ObjectSpace::new();
+    let base = space.classes.define("Core.Object", None, Vec::new()).unwrap();
+    let def = space.alloc(base, "FakeDef", None, Origin::Runtime).unwrap();
+    let obj = space.alloc(base, "Obj", None, Origin::Runtime).unwrap();
+    let mut vm = Vm::new(
+        space,
+        ow_defs::DefStore::new_empty(),
+        std::rc::Rc::new(ow_attr::registry::AttributeSystem::new_empty()),
+        ow_core::ParityMode::Off,
+    );
+    let seq = Sequence {
+        name: "CorruptSeq".to_string(),
+        enabled_on_spawn: true,
+        mutex: false,
+        condition: None,
+        events: vec![Event {
+            name: "Hit".to_string(),
+            start: usize::MAX - 2,
+            length: 10,
+            variables: vec![VariableLink {
+                property: "Target".to_string(),
+                link_type: "BVARLINK_Output".to_string(),
+                connection: 0,
+                variables: vec![99],
+            }],
+            enabled: true,
+            max_trigger_count: 0,
+            re_trigger_delay: 0.0,
+        }],
+        behaviors: Vec::new(),
+        links: Vec::new(),
+        variables: vec![Variable {
+            name: "V0".to_string(),
+            var_type: "BVAR_Object".to_string(),
+            object: String::new(),
+            word: 0,
+            live: None,
+        }],
+    };
+    let mut provider = Provider::from_data(ProviderData {
+        path: "Corrupt.P".to_string(),
+        definition: def,
+        sequences: vec![seq],
+        values_decoded: true,
+        diagnostics: Vec::new(),
+    });
+    let payload = [PayloadElement::object(Some(obj))];
+
+    assert!(matches!(
+        provider.check_payload("Hit", &payload),
+        Err(BehaviorError::Data(_))
+    ));
+    assert!(matches!(
+        provider.payload_schema().check_payload("Hit", &payload),
+        Err(BehaviorError::Data(_))
+    ));
+    provider.check_payload_for_link("Hit", 5, &payload).unwrap();
+    provider.fire_event_for_link(&mut vm, "Hit", 5, &payload).unwrap();
+    assert!(matches!(
+        provider.fire_event(&mut vm, "Hit", &DetMap::new(), 5, &[]),
+        Err(BehaviorError::Data(_))
+    ));
 }
 
 /// The preflight refuses the bindings the port does not do, before anything fires: a same-typed Int (`NotPorted`),

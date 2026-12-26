@@ -1652,7 +1652,9 @@ impl Loader<'_, '_> {
             let made = cdo::instantiate_export(self.cx, package, index, prefix)?;
             (made.object, made.tags_end)
         } else {
-            let base = self.archetype_slots(package, index, &mut Vec::new())?;
+            let self_target = (self.cx.code.filed_id(package), index);
+            let mut chain = vec![self_target];
+            let base = self.archetype_slots(package, index, &mut chain)?;
             match base {
                 None => {
                     let made = cdo::instantiate_export(self.cx, package, index, prefix)?;
@@ -1712,15 +1714,16 @@ impl Loader<'_, '_> {
         let Some(target) = self.linker.holder_of(self.cx, &path, &key)? else {
             return Err(not_yet("no package holds it".into()));
         };
-        if chain.contains(&target) {
+        let filed_target = (self.cx.code.filed_id(target.0), target.1);
+        if chain.contains(&filed_target) {
             return Err(not_yet("its archetype chain is a cycle".into()));
         }
-        if chain.len() >= MAX_ARCHETYPE_DEPTH {
+        if chain.len() > MAX_ARCHETYPE_DEPTH {
             return Err(not_yet(format!(
                 "more than {MAX_ARCHETYPE_DEPTH} archetypes deep"
             )));
         }
-        chain.push(target);
+        chain.push(filed_target);
         let arch_pkg = self.cx.store.shared(target.0);
         let arch_entry = arch_pkg.object(target.1).map_err(package_error)?.clone();
         let Some(arch_class) = self
@@ -1836,13 +1839,15 @@ impl Loader<'_, '_> {
     }
 
     /// Whether the export chain of outers from `outer` (an export reference of `package`) reaches a class default
-    /// object (an export named `Default__...`). Bounded as [`Loader::outer_chain_reaches_level`].
+    /// object (an export named `Default__...`). Stops immediately on a cycle and never exceeds `pkg.exports.len()`.
     fn outer_chain_reaches_class_default(&self, pkg: &Package, outer: i32) -> bool {
         let mut at = outer;
+        let mut seen = Vec::new();
         for _ in 0..pkg.exports.len() {
-            if at <= 0 {
+            if at <= 0 || seen.contains(&at) {
                 return false;
             }
+            seen.push(at);
             match pkg.object(at) {
                 Ok(e) if e.name.starts_with("Default__") => return true,
                 Ok(e) => at = e.outer,
@@ -1853,14 +1858,16 @@ impl Loader<'_, '_> {
     }
 
     /// Whether the export chain of outers from `outer` (an export reference of `package`) reaches an export of class
-    /// `Level`. The walk follows exports only (an import or 0 ends it) and stops after as many steps as the package
-    /// has exports, so a cyclic or broken chain ends as "no level".
+    /// `Level`. The walk follows exports only (an import or 0 ends it), stops immediately on a cycle, and never
+    /// exceeds `pkg.exports.len()`, so a cyclic or broken chain ends as "no level".
     fn outer_chain_reaches_level(&mut self, pkg: &Package, package: PackageId, outer: i32) -> bool {
         let mut at = outer;
+        let mut seen = Vec::new();
         for _ in 0..pkg.exports.len() {
-            if at <= 0 {
+            if at <= 0 || seen.contains(&at) {
                 return false;
             }
+            seen.push(at);
             if self.cx.code.class_name(self.cx.store, package, at) == "Level" {
                 return true;
             }

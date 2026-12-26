@@ -1025,7 +1025,8 @@ pub(super) fn check_waypoint_for_condition(
 }
 
 /// Preflight waypoint check across a top-level condition (including `BehaviorSequenceEnableByMultipleConditions`
-/// children) when a sequence transitions or stays enabled.
+/// children) when a sequence transitions or stays enabled. Uses both an active-ancestor stack (immediate cycle
+/// detection) and a seen set (O(V+E) over DAGs) alongside `MAX_CONDITION_DEPTH`.
 pub(super) fn check_waypoint_tree(
     vm: &Vm,
     condition: ObjRef,
@@ -1035,20 +1036,49 @@ pub(super) fn check_waypoint_tree(
     if !would_trigger {
         return Ok(());
     }
-    if depth > MAX_CONDITION_DEPTH {
+    let mut active = Vec::new();
+    let mut seen = Vec::new();
+    check_waypoint_tree_inner(vm, condition, depth, &mut active, &mut seen)
+}
+
+fn check_waypoint_tree_inner(
+    vm: &Vm,
+    condition: ObjRef,
+    depth: usize,
+    active: &mut Vec<ObjRef>,
+    seen: &mut Vec<ObjRef>,
+) -> Result<(), VmError> {
+    if active.contains(&condition) || depth > MAX_CONDITION_DEPTH {
         return Err(script("cyclic CustomEnableCondition hierarchy".to_string()));
+    }
+    if seen.contains(&condition) {
+        return Ok(());
     }
     if !resident(vm, condition)? {
         return Err(not_read(naming(vm, CONDITION_NOT_LOADED, condition)));
     }
     match classify_condition(vm, condition)? {
-        ConditionKind::Base => Ok(()),
-        ConditionKind::Mission => check_waypoint_for_condition(vm, condition, true),
+        ConditionKind::Base => {
+            seen.push(condition);
+            Ok(())
+        }
+        ConditionKind::Mission => {
+            check_waypoint_for_condition(vm, condition, true)?;
+            seen.push(condition);
+            Ok(())
+        }
         ConditionKind::Multiple => {
             let (children, _) = multi_declarations(vm, condition)?;
-            for child in children.into_iter().flatten() {
-                check_waypoint_tree(vm, child, true, depth + 1)?;
-            }
+            active.push(condition);
+            let res: Result<(), VmError> = (|| {
+                for child in children.into_iter().flatten() {
+                    check_waypoint_tree_inner(vm, child, depth + 1, active, seen)?;
+                }
+                Ok(())
+            })();
+            active.pop();
+            res?;
+            seen.push(condition);
             Ok(())
         }
     }
@@ -1187,7 +1217,8 @@ pub(super) fn before_enable(
     seq: usize,
     condition: ObjRef,
 ) -> Result<bool, VmError> {
-    before_enable_inner(vm, pid, path, seq, condition, 0)
+    let mut visited = Vec::new();
+    before_enable_inner(vm, pid, path, seq, condition, &mut visited)
 }
 
 fn before_enable_inner(
@@ -1196,9 +1227,9 @@ fn before_enable_inner(
     path: &str,
     seq: usize,
     condition: ObjRef,
-    depth: usize,
+    visited: &mut Vec<ObjRef>,
 ) -> Result<bool, VmError> {
-    if depth > MAX_CONDITION_DEPTH {
+    if visited.contains(&condition) || visited.len() >= MAX_CONDITION_DEPTH {
         return Err(script("cyclic CustomEnableCondition hierarchy".to_string()));
     }
     if !resident(vm, condition)? {
@@ -1221,12 +1252,17 @@ fn before_enable_inner(
                     }
                 }
             }
-            for child in children.into_iter().flatten() {
-                if is_linked_to(vm, child, pid, path, seq)? {
-                    let _ = before_enable_inner(vm, pid, path, seq, child, depth + 1)?;
+            visited.push(condition);
+            let res: Result<bool, VmError> = (|| {
+                for child in children.into_iter().flatten() {
+                    if is_linked_to(vm, child, pid, path, seq)? {
+                        let _ = before_enable_inner(vm, pid, path, seq, child, visited)?;
+                    }
                 }
-            }
-            Ok(false)
+                Ok(false)
+            })();
+            visited.pop();
+            res
         }
     }
 }
@@ -1240,7 +1276,8 @@ pub(super) fn before_disable(
     seq: usize,
     condition: ObjRef,
 ) -> Result<bool, VmError> {
-    before_disable_inner(vm, pid, path, seq, condition, 0)
+    let mut visited = Vec::new();
+    before_disable_inner(vm, pid, path, seq, condition, &mut visited)
 }
 
 fn before_disable_inner(
@@ -1249,9 +1286,9 @@ fn before_disable_inner(
     path: &str,
     seq: usize,
     condition: ObjRef,
-    depth: usize,
+    visited: &mut Vec<ObjRef>,
 ) -> Result<bool, VmError> {
-    if depth > MAX_CONDITION_DEPTH {
+    if visited.contains(&condition) || visited.len() >= MAX_CONDITION_DEPTH {
         return Err(script("cyclic CustomEnableCondition hierarchy".to_string()));
     }
     if !resident(vm, condition)? {
@@ -1274,12 +1311,17 @@ fn before_disable_inner(
                     }
                 }
             }
-            for child in children.into_iter().flatten() {
-                if is_linked_to(vm, child, pid, path, seq)? {
-                    let _ = before_disable_inner(vm, pid, path, seq, child, depth + 1)?;
+            visited.push(condition);
+            let res: Result<bool, VmError> = (|| {
+                for child in children.into_iter().flatten() {
+                    if is_linked_to(vm, child, pid, path, seq)? {
+                        let _ = before_disable_inner(vm, pid, path, seq, child, visited)?;
+                    }
                 }
-            }
-            Ok(false)
+                Ok(false)
+            })();
+            visited.pop();
+            res
         }
     }
 }
@@ -1780,5 +1822,74 @@ mod array_dim_tests {
             other => panic!("expected VmError::Script for static-array BehaviorSequences, got {other:?}"),
         }
         assert_eq!(vm.space.heap.committed_writes(), before, "static-array refusal must be write-free");
+    }
+
+    #[test]
+    fn check_waypoint_tree_rejects_cycles_and_dedups_diamond_dags() {
+        let mut space = ObjectSpace::new();
+        let obj_cls = space.classes.define("Core.Object", None, vec![]).unwrap();
+        let base_cond_cls = space
+            .classes
+            .define(BASE_CONDITION_CLASS, Some(obj_cls), vec![])
+            .unwrap();
+        let enable_decl = PropertyDecl::new(
+            space.names.intern("EnableConditions"),
+            PropKind::Array(Box::new(PropKind::Object { class: base_cond_cls })),
+        );
+        let op_enum = space
+            .classes
+            .define_enum("GearboxFramework.EMultipleConditionLogic", vec![
+                space.names.intern("EMCL_OR"),
+                space.names.intern("EMCL_AND"),
+            ])
+            .unwrap();
+        let op_decl = PropertyDecl::new(
+            space.names.intern("Operator"),
+            PropKind::Byte { enum_: Some(op_enum) },
+        );
+        let multi_cls = space
+            .classes
+            .define(MULTI_CONDITION_CLASS, Some(base_cond_cls), vec![enable_decl, op_decl])
+            .unwrap();
+
+        let leaf = space.alloc(base_cond_cls, "Leaf", None, Origin::Runtime).unwrap();
+        let mid_a = space.alloc(multi_cls, "MidA", None, Origin::Runtime).unwrap();
+        let mid_b = space.alloc(multi_cls, "MidB", None, Origin::Runtime).unwrap();
+        let root = space.alloc(multi_cls, "Root", None, Origin::Runtime).unwrap();
+        let ec = space.prop(multi_cls, "EnableConditions").unwrap();
+
+        // Diamond DAG: root -> [mid_a, mid_b], mid_a -> [leaf], mid_b -> [leaf].
+        space
+            .write(mid_a, PropAddr::scalar(ec), Value::Array(Rc::new(vec![Value::Object(Some(leaf))])))
+            .unwrap();
+        space
+            .write(mid_b, PropAddr::scalar(ec), Value::Array(Rc::new(vec![Value::Object(Some(leaf))])))
+            .unwrap();
+        space
+            .write(
+                root,
+                PropAddr::scalar(ec),
+                Value::Array(Rc::new(vec![Value::Object(Some(mid_a)), Value::Object(Some(mid_b))])),
+            )
+            .unwrap();
+        let vm = Vm::new(
+            space,
+            DefStore::new_empty(),
+            Rc::new(AttributeSystem::new_empty()),
+            ParityMode::Off,
+        );
+        check_waypoint_tree(&vm, root, true, 0).expect("diamond DAG must succeed");
+
+        // Now introduce a cycle: root -> mid_a -> root.
+        let mut vm = vm;
+        vm.space
+            .write(mid_a, PropAddr::scalar(ec), Value::Array(Rc::new(vec![Value::Object(Some(root))])))
+            .unwrap();
+        match check_waypoint_tree(&vm, root, true, 0) {
+            Err(VmError::Script { message, .. }) => {
+                assert!(message.contains("cyclic CustomEnableCondition"), "{message}");
+            }
+            other => panic!("expected cyclic error, got {other:?}"),
+        }
     }
 }
