@@ -327,17 +327,27 @@ pub fn expand(
                 continue;
             };
             let spawn = grade.at("spawn_probability");
-            let min_mod = value(spawn.at("min"))?.unwrap_or(1.0) as f32;
+            let raw_min = value(spawn.at("min"))?.unwrap_or(1.0) as f32;
+            let min_mod = if raw_min.is_finite() { raw_min } else { 0.0 };
             let max_mod = match value(spawn.at("max"))? {
-                Some(v) => v as f32,
+                Some(v) => {
+                    let m = v as f32;
+                    if m.is_finite() { m } else { min_mod }
+                }
                 None => min_mod,
             };
             let (low, high) = window(grade);
             let span = (high - low) as f32;
-            let weight = if span > 0.0 {
+            let raw_weight = if span.is_finite() && span > 0.0 {
                 min_mod + (s as f32 - low as f32) / span * (max_mod - min_mod)
             } else {
                 min_mod
+            };
+            // Off mode finite guard: never propagate NaN/Inf into pool candidate weights (UNVERIFIED edge case).
+            let weight = if raw_weight.is_finite() {
+                raw_weight
+            } else {
+                0.0
             };
             found.push(PoolCandidate {
                 step: step.clone(),
@@ -651,6 +661,22 @@ mod tests {
             None
         );
         assert_eq!(rng, ow_core::rand::CrtRand::new(1));
+        // Non-finite candidate weights (NaN, +/-Inf) are excluded without advancing RNG when nothing valid remains.
+        let poisoned = [
+            candidate("Test.NaN", f32::NAN),
+            candidate("Test.Inf", f32::INFINITY),
+            candidate("Test.NegInf", f32::NEG_INFINITY),
+            candidate("Test.Ok", 1.5),
+        ];
+        let picked = pick_candidate(&poisoned, &mut ow_core::rand::CrtRand::new(7));
+        assert_eq!(picked.choice, Some(3));
+        assert_eq!(picked.candidates.len(), 1);
+        let mut rng = ow_core::rand::CrtRand::new(9);
+        assert_eq!(
+            pick_candidate(&poisoned[..3], &mut rng).choice,
+            None
+        );
+        assert_eq!(rng, ow_core::rand::CrtRand::new(9));
     }
 
     #[test]

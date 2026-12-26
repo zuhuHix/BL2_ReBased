@@ -42,13 +42,20 @@ pub fn sale_value_cap(currency: Option<&str>, known_currencies: &[&str]) -> i64 
     }
 }
 
-/// The part value total (module documentation): `None` when a modifier has no constant.
+/// The part value total (module documentation): `None` when a modifier has no constant or the running total becomes
+/// non-finite.
 pub fn part_value_total(data: &RollData, definition: &str, sources: &[&str]) -> Option<f32> {
     let base = data
         .get(definition)
         .and_then(|p| p.at("BaseMonetaryValueModifier").number())
         .unwrap_or(0.0);
+    if !base.is_finite() {
+        return None;
+    }
     let mut total = f32r(base);
+    if !total.is_finite() {
+        return None;
+    }
     for path in sources {
         let modifier = data
             .get(path)
@@ -58,7 +65,13 @@ pub fn part_value_total(data: &RollData, definition: &str, sources: &[&str]) -> 
             continue;
         }
         let factor = data.attribute_constant(&modifier)?;
+        if !factor.is_finite() {
+            return None;
+        }
         total = f32r(total * factor);
+        if !total.is_finite() {
+            return None;
+        }
     }
     Some(total as f32)
 }

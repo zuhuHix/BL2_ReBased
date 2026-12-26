@@ -181,6 +181,112 @@ pub fn weapon_ready_max(space: &ObjectSpace, manager: ObjRef) -> Result<i32, VmE
     int_prop(space, manager, "WeaponReadyMax", "GetWeaponReadyMax")
 }
 
+// ---- Pure First-Hour backpack capacity, equip/swap & ammo helpers (ParityMode::Off, UNVERIFIED in game) ----
+
+/// Outcome of equipping or swapping an item into a weapon or gear slot (`UNVERIFIED` in game).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SwapOutcome<T> {
+    /// The incoming item was placed in the slot, returning any previously equipped item.
+    Equipped { replaced: Option<T> },
+    /// The slot index is outside the array bounds or disabled by `max_ready`.
+    RejectedSlot,
+    /// Moving the displaced item into the backpack would exceed capacity.
+    RejectedFull,
+}
+
+/// Number of free unreadied backpack slots, saturating at `0` for full or negative sizes (`UNVERIFIED` in game).
+pub fn free_backpack_slots(count: i32, max_size: i32) -> i32 {
+    max_size.max(0).saturating_sub(count.max(0)).max(0)
+}
+
+/// Whether another unreadied item fits in the backpack (`UNVERIFIED` in game).
+pub fn can_add_unreadied(count: i32, max_size: i32) -> bool {
+    free_backpack_slots(count, max_size) > 0
+}
+
+/// Plans how many items from `count_to_add` fit in the backpack, returning `(accepted, rejected)` with saturating
+/// arithmetic (`UNVERIFIED` in game).
+pub fn plan_backpack_pickup(backpack_count: i32, backpack_max: i32, count_to_add: i32) -> (i32, i32) {
+    if count_to_add <= 0 {
+        return (0, 0);
+    }
+    let free = free_backpack_slots(backpack_count, backpack_max);
+    let accepted = count_to_add.min(free);
+    let rejected = count_to_add.saturating_sub(accepted);
+    (accepted, rejected)
+}
+
+/// Consumes `requested` rounds from `current` ammo, returning `(new_current, consumed)` with saturating arithmetic
+/// (`UNVERIFIED` in game). When `allow_partial` is `false`, an insufficient reserve consumes nothing.
+pub fn consume_ammo(current: i32, requested: i32, allow_partial: bool) -> (i32, i32) {
+    let have = current.max(0);
+    if requested <= 0 {
+        return (have, 0);
+    }
+    if have >= requested {
+        (have.saturating_sub(requested), requested)
+    } else if allow_partial {
+        (0, have)
+    } else {
+        (have, 0)
+    }
+}
+
+/// Equips or swaps `item` into weapon slot `slot` when `slot < slots.len()` and `(slot as i32) < max_ready`
+/// (`UNVERIFIED` in game). Swapping in place succeeds even when the backpack is full because the net unreadied count
+/// does not increase.
+pub fn equip_or_swap_weapon_slot<T, const N: usize>(
+    slots: &mut [Option<T>; N],
+    slot: usize,
+    max_ready: i32,
+    item: T,
+) -> SwapOutcome<T> {
+    if max_ready <= 0 || slot >= N || (slot as i32) >= max_ready {
+        return SwapOutcome::RejectedSlot;
+    }
+    let replaced = slots[slot].replace(item);
+    SwapOutcome::Equipped { replaced }
+}
+
+/// Unequips the weapon at `slot` into the backpack if capacity permits (`UNVERIFIED` in game).
+/// Returns `SwapOutcome::Equipped { replaced: Some(item) }` and increments `backpack_count` (saturating) on success,
+/// `SwapOutcome::Equipped { replaced: None }` when the slot was already empty, `SwapOutcome::RejectedSlot` for an
+/// out-of-range slot, or `SwapOutcome::RejectedFull` when the backpack has no free slot.
+pub fn unequip_weapon_slot<T, const N: usize>(
+    slots: &mut [Option<T>; N],
+    slot: usize,
+    backpack_count: &mut i32,
+    backpack_max: i32,
+) -> SwapOutcome<T> {
+    if slot >= N {
+        return SwapOutcome::RejectedSlot;
+    }
+    if slots[slot].is_none() {
+        return SwapOutcome::Equipped { replaced: None };
+    }
+    if !can_add_unreadied(*backpack_count, backpack_max) {
+        return SwapOutcome::RejectedFull;
+    }
+    let removed = slots[slot].take();
+    *backpack_count = (*backpack_count).max(0).saturating_add(1);
+    SwapOutcome::Equipped { replaced: removed }
+}
+
+/// Equips or swaps `item` into a gear slot (`0` shield, `1` grenade mod, `2` class mod, `3` relic; `UNVERIFIED` in
+/// game). Any `location >= EQUIPMENT_SLOTS` returns `SwapOutcome::RejectedSlot`.
+pub fn equip_or_swap_gear_slot<T>(
+    slots: &mut [Option<T>; EQUIPMENT_SLOTS as usize],
+    location: u8,
+    item: T,
+) -> SwapOutcome<T> {
+    let idx = usize::from(location);
+    if idx >= slots.len() {
+        return SwapOutcome::RejectedSlot;
+    }
+    let replaced = slots[idx].replace(item);
+    SwapOutcome::Equipped { replaced }
+}
+
 fn native(vm: &mut Vm, key: &str, f: impl Fn(&mut NativeCall<'_>) -> Result<Value, VmError> + 'static) -> Result<(), VmError> {
     let f: NativeFn = Rc::new(f);
     vm.register_native(key, f)
