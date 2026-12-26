@@ -1345,9 +1345,12 @@ fn compute_framing_for_points_with_fill(
         let shift_r = mid_nx * dist * tan_x;
         let shift_u = mid_ny * dist * tan_y;
         if shift_r.is_finite() && shift_u.is_finite() {
-            target[0] += cam_right[0] * shift_r + cam_up[0] * shift_u;
-            target[1] += cam_right[1] * shift_r + cam_up[1] * shift_u;
-            target[2] += cam_right[2] * shift_r + cam_up[2] * shift_u;
+            let nt0 = target[0] + cam_right[0] * shift_r + cam_up[0] * shift_u;
+            let nt1 = target[1] + cam_right[1] * shift_r + cam_up[1] * shift_u;
+            let nt2 = target[2] + cam_right[2] * shift_r + cam_up[2] * shift_u;
+            if nt0.is_finite() && nt1.is_finite() && nt2.is_finite() {
+                target = [nt0, nt1, nt2];
+            }
         }
     }
 
@@ -4142,15 +4145,22 @@ fn sd_rounded_box(px: f64, py: f64, x0: f64, y0: f64, x1: f64, y1: f64, radius: 
 /// Exact signed distance to a simple closed polygon (`< 0` inside, `> 0` outside).
 fn sd_polygon(px: f64, py: f64, pts: &[(f64, f64)]) -> f64 {
     let n = pts.len();
-    if n < 3 {
+    if n < 3 || !px.is_finite() || !py.is_finite() {
         return 1e6;
     }
     let mut d2 = f64::INFINITY;
     let mut inside = false;
     let mut j = n - 1;
     for i in 0..n {
-        let (ax, ay) = pts[i];
-        let (bx, by) = pts[j];
+        let Some(&(ax, ay)) = pts.get(i) else { break };
+        let Some(&(bx, by)) = pts.get(j) else {
+            j = i;
+            continue;
+        };
+        if !(ax.is_finite() && ay.is_finite() && bx.is_finite() && by.is_finite()) {
+            j = i;
+            continue;
+        }
         let ex = bx - ax;
         let ey = by - ay;
         let wx = px - ax;
@@ -4262,6 +4272,9 @@ fn sanitize_rarity_srgb(rgb: [f32; 3]) -> [f64; 3] {
 }
 
 fn smoothstep_f64(edge0: f64, edge1: f64, x: f64) -> f64 {
+    if !edge0.is_finite() || !edge1.is_finite() || !x.is_finite() {
+        return 0.0;
+    }
     if (edge1 - edge0).abs() <= 1e-12 {
         return if x >= edge1 { 1.0 } else { 0.0 };
     }
@@ -4270,7 +4283,7 @@ fn smoothstep_f64(edge0: f64, edge1: f64, x: f64) -> f64 {
 }
 
 fn lerp3(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
-    let s = t.clamp(0.0, 1.0);
+    let s = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
     [
         a[0] + (b[0] - a[0]) * s,
         a[1] + (b[1] - a[1]) * s,
@@ -4279,6 +4292,9 @@ fn lerp3(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
 }
 
 fn to_u8_srgb(v: f64) -> u8 {
+    if !v.is_finite() {
+        return 0;
+    }
     trunc_i32_f64(v.clamp(0.0, 1.0) * 255.0 + 0.5).clamp(0, 255) as u8
 }
 
