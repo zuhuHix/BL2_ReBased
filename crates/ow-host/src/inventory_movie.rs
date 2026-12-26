@@ -578,6 +578,123 @@ const MAX_OPEN_SETTLE_TICKS: u32 = 16;
 /// Consecutive identical layout ticks required to declare the opening tween settled.
 const REQUIRED_SETTLE_STREAK: u32 = 2;
 
+/// Host-side boot frame budget for `StatusMenu.swf` `"inventory"` diagnostics (`UNVERIFIED`
+/// threshold used for boot-stalled telemetry; does not reject slow mocks prematurely).
+pub const INVENTORY_BOOT_TIMEOUT_FRAMES: u32 = 64;
+
+/// Diagnostic summary of clips and boot stages observed during [`Bl2InventoryDriver::try_boot`]
+/// (`UNVERIFIED` host-side telemetry).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InventoryBootReport {
+    pub has_storage_panel: bool,
+    pub has_equipped_panel: bool,
+    pub has_main_card: bool,
+    pub has_compare_card: bool,
+    pub has_ammo: bool,
+    pub has_storage_count: bool,
+    pub has_currency_panel: bool,
+    pub has_real_layout: bool,
+    pub entered_inventory: bool,
+    pub movie_configured: bool,
+    pub composition_applied: bool,
+}
+
+impl InventoryBootReport {
+    /// True when any critical inventory panel required for non-blank rendering is absent.
+    pub const fn has_missing_critical_clips(&self) -> bool {
+        !self.has_storage_panel
+            || !self.has_equipped_panel
+            || !self.has_main_card
+            || !self.has_compare_card
+    }
+
+    /// Names of missing expected Scaleform clips observed during boot.
+    pub fn missing_clip_names(&self) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        if !self.has_storage_panel {
+            missing.push("inventory.storagePanel");
+        }
+        if !self.has_equipped_panel {
+            missing.push("inventory.equippedPanel.cell1");
+        }
+        if !self.has_main_card {
+            missing.push("inventory.mainCard");
+        }
+        if !self.has_compare_card {
+            missing.push("inventory.compareCard");
+        }
+        if !self.has_ammo {
+            missing.push("inventory.ammo");
+        }
+        if !self.has_storage_count {
+            missing.push("inventory.storageCount");
+        }
+        if !self.has_currency_panel {
+            missing.push("inventory.currencyPanel");
+        }
+        missing
+    }
+
+    /// Human-readable diagnostic summary describing missing clips or `"ok"` when complete.
+    pub fn fallback_summary(&self) -> String {
+        let missing = self.missing_clip_names();
+        if missing.is_empty() {
+            "ok".to_string()
+        } else {
+            format!("missing clips: {}", missing.join(", "))
+        }
+    }
+}
+
+/// Strictly additive boot and fallback telemetry snapshot for [`Bl2InventoryDriver`]
+/// (`UNVERIFIED` host-side budget thresholds and diagnostics).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InventoryBootDiagnostics {
+    pub boot_ticks: u32,
+    pub boot_budget_frames: u32,
+    pub boot_budget_exceeded: bool,
+    pub settle_ticks: u32,
+    pub settle_streak: u32,
+    pub settle_budget_ticks: u32,
+    pub hit_settle_cap: bool,
+    pub settle_frames_remaining: u8,
+    pub avm_calls_total: u64,
+    pub boot_report: InventoryBootReport,
+}
+
+impl InventoryBootDiagnostics {
+    /// True when the boot budget elapsed before completing or any critical clip is missing.
+    pub const fn has_missing_critical_clips(&self) -> bool {
+        self.boot_budget_exceeded || self.boot_report.has_missing_critical_clips()
+    }
+
+    /// Human-readable boot/fallback diagnostic line (`"ok"` when booted cleanly with all clips).
+    pub fn fallback_summary(&self) -> String {
+        let mut notes = Vec::new();
+        if self.boot_budget_exceeded {
+            notes.push(format!(
+                "boot budget exceeded ({}/{})",
+                self.boot_ticks, self.boot_budget_frames
+            ));
+        }
+        if self.hit_settle_cap {
+            notes.push(format!(
+                "settle cap reached ({}/{})",
+                self.settle_ticks, self.settle_budget_ticks
+            ));
+        }
+        let missing = self.boot_report.missing_clip_names();
+        if !missing.is_empty() {
+            notes.push(format!("missing clips: {}", missing.join(", ")));
+        }
+        if notes.is_empty() {
+            "ok".to_string()
+        } else {
+            notes.join("; ")
+        }
+    }
+}
+
 /// Controls whether native Scaleform interior sub-panels (cells, cards, ammo, currency, tooltips)
 /// are driven directly or hidden for chrome-only diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1739,13 +1856,16 @@ impl StatCompareDelta {
 
 fn is_non_finite_card_token(token: &str) -> bool {
     let lower = token.to_ascii_lowercase();
-    if matches!(lower.as_str(), "nan" | "inf" | "infinity" | "nans" | "infs") {
+    if matches!(
+        lower.as_str(),
+        "nan" | "inf" | "infinity" | "nans" | "infs" | "qnan" | "snan"
+    ) {
         return true;
     }
     if let Some((left, right)) = lower.split_once('x')
         && (!left.is_empty() || !right.is_empty())
-        && (matches!(left, "nan" | "inf" | "infinity")
-            || matches!(right, "nan" | "inf" | "infinity"))
+        && (matches!(left, "nan" | "inf" | "infinity" | "qnan" | "snan")
+            || matches!(right, "nan" | "inf" | "infinity" | "qnan" | "snan"))
     {
         return true;
     }
@@ -1792,10 +1912,16 @@ pub fn scrub_card_stat_value_text(
     decimals: u8,
 ) -> String {
     let trimmed = raw.trim();
-    let has_bad_token = trimmed
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|tok| !tok.is_empty())
-        .any(is_non_finite_card_token);
+    let lower = trimmed.to_ascii_lowercase();
+    let has_legacy_msvc = lower.contains("#ind")
+        || lower.contains("#inf")
+        || lower.contains("#qnan")
+        || lower.contains("#snan");
+    let has_bad_token = has_legacy_msvc
+        || trimmed
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|tok| !tok.is_empty())
+            .any(is_non_finite_card_token);
     if !trimmed.is_empty() && !has_bad_token {
         return trimmed.to_string();
     }
@@ -2364,6 +2490,9 @@ pub struct Bl2InventoryDriver {
     tab_panel_visible: bool,
     cached_skill_hit_rects: Vec<(usize, usize, [f32; 4])>,
     booted: bool,
+    boot_ticks: u32,
+    boot_budget_exceeded: bool,
+    boot_report: InventoryBootReport,
     entered_inventory: bool,
     movie_configured: bool,
     composition_applied: bool,
@@ -2436,6 +2565,9 @@ impl Bl2InventoryDriver {
             tab_panel_visible: false,
             cached_skill_hit_rects: Vec::new(),
             booted: false,
+            boot_ticks: 0,
+            boot_budget_exceeded: false,
+            boot_report: InventoryBootReport::default(),
             entered_inventory: false,
             movie_configured: false,
             composition_applied: false,
@@ -2585,6 +2717,33 @@ impl Bl2InventoryDriver {
     /// `inventory` sub-clips have initialized, and composition scale has been applied.
     pub fn is_booted(&self) -> bool {
         self.booted
+    }
+
+    /// Snapshot of inventory clip availability observed during [`Self::try_boot`].
+    pub const fn boot_report(&self) -> InventoryBootReport {
+        self.boot_report
+    }
+
+    /// Strictly additive boot and fallback telemetry snapshot (`UNVERIFIED` host thresholds).
+    pub const fn boot_diagnostics(&self) -> InventoryBootDiagnostics {
+        InventoryBootDiagnostics {
+            boot_ticks: self.boot_ticks,
+            boot_budget_frames: INVENTORY_BOOT_TIMEOUT_FRAMES,
+            boot_budget_exceeded: self.boot_budget_exceeded,
+            settle_ticks: self.open_settle_ticks,
+            settle_streak: self.open_settle_streak,
+            settle_budget_ticks: MAX_OPEN_SETTLE_TICKS,
+            hit_settle_cap: self.open_settle_ticks >= MAX_OPEN_SETTLE_TICKS
+                && self.open_settle_streak < REQUIRED_SETTLE_STREAK,
+            settle_frames_remaining: self.settle_frames_remaining,
+            avm_calls_total: self.avm_calls_total,
+            boot_report: self.boot_report,
+        }
+    }
+
+    /// Human-readable boot/fallback diagnostic summary (`"ok"` when booted cleanly with all clips).
+    pub fn boot_fallback_summary(&self) -> String {
+        self.boot_diagnostics().fallback_summary()
     }
 
     /// Current `1280x720` projected visual layout (3D tilt, equipped/backpack cell rects, scroll
@@ -2889,6 +3048,10 @@ impl Bl2InventoryDriver {
         if self.booted {
             return Ok(true);
         }
+        self.boot_ticks = self.boot_ticks.saturating_add(1);
+        if self.boot_ticks >= INVENTORY_BOOT_TIMEOUT_FRAMES {
+            self.boot_budget_exceeded = true;
+        }
         let total = self.get_number(player, "_totalframes")?;
         let loaded = self.get_number(player, "_framesloaded")?;
         if !total.is_finite() || total <= 0.0 || !loaded.is_finite() || loaded < total {
@@ -2899,6 +3062,7 @@ impl Bl2InventoryDriver {
             let _ = self.set_bool(player, "bMissionLogEnabled", true);
             self.goto_and_stop_label(player, None, "inventory")?;
             self.entered_inventory = true;
+            self.boot_report.entered_inventory = true;
         }
 
         if !self.movie_configured {
@@ -2908,25 +3072,32 @@ impl Bl2InventoryDriver {
             if multi_frame_inv && (!inv_cf.is_finite() || inv_cf < inv_tf) {
                 return Ok(false);
             }
-            if !self.clip_ready(player, "inventory.storagePanel")?
-                || !self.clip_ready(player, "inventory.equippedPanel.cell1")?
-                || !self.clip_ready(player, "inventory.mainCard")?
-                || !self.clip_ready(player, "inventory.compareCard")?
-            {
+            let has_storage_panel = self.clip_ready(player, "inventory.storagePanel")?;
+            let has_equipped_panel = self.clip_ready(player, "inventory.equippedPanel.cell1")?;
+            let has_main_card = self.clip_ready(player, "inventory.mainCard")?;
+            let has_compare_card = self.clip_ready(player, "inventory.compareCard")?;
+            self.boot_report.has_storage_panel = has_storage_panel;
+            self.boot_report.has_equipped_panel = has_equipped_panel;
+            self.boot_report.has_main_card = has_main_card;
+            self.boot_report.has_compare_card = has_compare_card;
+            if !has_storage_panel || !has_equipped_panel || !has_main_card || !has_compare_card {
                 return Ok(false);
             }
             // On real multi-frame StatusMenu.swf, wait until `ammo`, `storageCount`, and
             // `currencyPanel` MovieClips are placed on the stage (frame 9/9) BEFORE setting any
             // properties on them, so AVM1 `do_set` can never shadow a not-yet-placed MovieClip with `{}`.
-            if multi_frame_inv
-                && (!self.clip_ready(player, "inventory.ammo")?
-                    || !self.clip_ready(player, "inventory.storageCount")?
-                    || !self.clip_ready(player, "inventory.currencyPanel")?)
-            {
+            let has_ammo = self.clip_ready(player, "inventory.ammo")?;
+            let has_storage_count = self.clip_ready(player, "inventory.storageCount")?;
+            let has_currency_panel = self.clip_ready(player, "inventory.currencyPanel")?;
+            self.boot_report.has_ammo = has_ammo;
+            self.boot_report.has_storage_count = has_storage_count;
+            self.boot_report.has_currency_panel = has_currency_panel;
+            if multi_frame_inv && (!has_ammo || !has_storage_count || !has_currency_panel) {
                 return Ok(false);
             }
             self.configure_movie_once(player)?;
             self.movie_configured = true;
+            self.boot_report.movie_configured = true;
         }
 
         // Check whether this movie reports real stage bounds (real StatusMenu.swf vs synthetic mock).
@@ -2960,6 +3131,8 @@ impl Bl2InventoryDriver {
                 self.update_3d_tilt(player)?;
             }
             self.composition_applied = true;
+            self.boot_report.composition_applied = true;
+            self.boot_report.has_real_layout = self.has_real_layout;
         }
 
         if self.presentation == StatusMenuPresentation::EchoChromeWithOverlay {
@@ -4005,7 +4178,7 @@ impl Bl2InventoryDriver {
             if b.width() <= 0.0 || b.height() <= 0.0 {
                 return Ok(String::new());
             }
-            let q = |v: f64| (v * 10.0).round() as i64;
+            let q = |v: f64| if v.is_finite() { (v * 10.0).round() as i64 } else { 0 };
             out.push_str(&format!(
                 "{},{},{},{};",
                 q(b.x_min),
@@ -6523,7 +6696,7 @@ fn compute_first_entry(
     }
     let orig_start = start;
     let mut height = 0.0;
-    for e in &entries[start..=sel_idx] {
+    for e in entries.get(start..=sel_idx).unwrap_or(&[]) {
         height += entry_height(e, row_pitch);
     }
     while height > view_height && start < sel_idx {

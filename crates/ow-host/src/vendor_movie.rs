@@ -1060,6 +1060,97 @@ pub struct VendorBootReport {
     pub has_item_card: bool,
 }
 
+impl VendorBootReport {
+    /// True when any critical clip required to avoid blank rendering is absent (`UNVERIFIED`
+    /// host-side diagnostic check).
+    pub const fn has_missing_critical_clips(&self) -> bool {
+        !self.has_vending_machine
+            || !self.has_two_panel_interface
+            || !self.has_header
+            || !self.has_item_card
+    }
+
+    /// Names of missing expected Scaleform clips discovered during boot (`UNVERIFIED` telemetry).
+    pub fn missing_clip_names(&self) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        if !self.has_vending_machine {
+            missing.push("vendingMachine");
+        }
+        if !self.has_two_panel_interface {
+            missing.push("twoPanelInterface");
+        }
+        if !self.has_iotd {
+            missing.push("vendingMachine.iotd");
+        }
+        if !self.has_header {
+            missing.push("twoPanelInterface.header");
+        }
+        if !self.has_currency {
+            missing.push("vendingMachine.credits/eridium");
+        }
+        if !self.has_item_card {
+            missing.push("twoPanelInterface.mainCard");
+        }
+        missing
+    }
+
+    /// Human-readable diagnostic summary describing missing clips or `"ok"` when complete.
+    pub fn fallback_summary(&self) -> String {
+        let missing = self.missing_clip_names();
+        if missing.is_empty() {
+            "ok".to_string()
+        } else {
+            format!("missing clips: {}", missing.join(", "))
+        }
+    }
+}
+
+/// Strictly additive boot and fallback telemetry snapshot for [`Bl2VendorMovieDriver`]
+/// (`UNVERIFIED` host-side budget thresholds and diagnostics).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VendorBootDiagnostics {
+    pub boot_ticks: u32,
+    pub boot_budget_frames: u32,
+    pub boot_budget_exceeded: bool,
+    pub used_external_tpi: bool,
+    pub used_fallback_tpi: bool,
+    pub icons_ready: bool,
+    pub using_dynamic_rows: bool,
+    pub settle_frames_remaining: u8,
+    pub avm_calls_total: u64,
+    pub boot_report: VendorBootReport,
+}
+
+impl VendorBootDiagnostics {
+    /// True when the boot budget was exceeded or any critical clip is missing.
+    pub const fn has_missing_critical_clips(&self) -> bool {
+        self.boot_budget_exceeded || self.boot_report.has_missing_critical_clips()
+    }
+
+    /// Human-readable boot/fallback diagnostic line (`"ok"` when booted cleanly with all clips).
+    pub fn fallback_summary(&self) -> String {
+        let mut notes = Vec::new();
+        if self.boot_budget_exceeded {
+            notes.push(format!(
+                "boot budget exceeded ({}/{})",
+                self.boot_ticks, self.boot_budget_frames
+            ));
+        }
+        if self.used_fallback_tpi {
+            notes.push("fallback twoPanelInterface stub".to_string());
+        }
+        let missing = self.boot_report.missing_clip_names();
+        if !missing.is_empty() {
+            notes.push(format!("missing clips: {}", missing.join(", ")));
+        }
+        if notes.is_empty() {
+            "ok".to_string()
+        } else {
+            notes.join("; ")
+        }
+    }
+}
+
 /// One grouped entry rendered inside `storagePanel.owRows`: either a centered white uppercase
 /// section header (`AMMO`, `GRENADES`, `GRENADE MODS`, `WEAPONS`, `HEALTH`, `SHIELDS`, `CLASS MODS`)
 /// or an item cell pointing back to its index in `VendorOverlayView::rows`.
@@ -3442,11 +3533,13 @@ pub fn format_vendor_tooltip_html_with_ammo_refill(
         "<font face=\"$WillowBody\" size=\"{TOOLTIP_SIZE}\" color=\"{color}\">   {}</font>",
         escape_flash_html(&cue.label)
     );
-    if let Some(idx) = base.rfind("</p>") {
+    if let Some(idx) = base.rfind("</p>")
+        && let (Some(head), Some(tail)) = (base.get(..idx), base.get(idx..))
+    {
         let mut out = String::with_capacity(base.len() + refill_span.len());
-        out.push_str(&base[..idx]);
+        out.push_str(head);
         out.push_str(&refill_span);
-        out.push_str(&base[idx..]);
+        out.push_str(tail);
         out
     } else {
         base
@@ -3576,17 +3669,61 @@ fn format_card_font(html_body: &str, size: u32, tint: u32) -> String {
     )
 }
 
+fn is_non_finite_vendor_stat_token(token: &str) -> bool {
+    let lower = token.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "nan" | "inf" | "infinity" | "nans" | "infs" | "qnan" | "snan"
+    ) {
+        return true;
+    }
+    if let Some((left, right)) = lower.split_once('x')
+        && (!left.is_empty() || !right.is_empty())
+        && (matches!(left, "nan" | "inf" | "infinity" | "qnan" | "snan")
+            || matches!(right, "nan" | "inf" | "infinity" | "qnan" | "snan"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Scrubs non-finite float tokens (`"NaN"`, `"inf"`, `"-inf"`, `"Infinity"`, `"-nan(ind)"`,
+/// `"1.#IND"`, `"NaNx7"`, etc.) out of vendor item card stat display strings so cards never print
+/// raw non-finite text. Falls back to `"--"` (`UNVERIFIED` host guard).
+pub fn scrub_vendor_stat_value_text(raw: &str, _pellets: Option<u32>) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "--".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let has_legacy_msvc = lower.contains("#ind")
+        || lower.contains("#inf")
+        || lower.contains("#qnan")
+        || lower.contains("#snan");
+    let has_bad_token = has_legacy_msvc
+        || trimmed
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|tok| !tok.is_empty())
+            .any(is_non_finite_vendor_stat_token);
+    if has_bad_token {
+        "--".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn format_vendor_stat_main_html(stat: &VendorCardStat) -> String {
+    let clean_display = scrub_vendor_stat_value_text(&stat.display, stat.pellets);
     if let Some(pellets) = stat.pellets.filter(|&p| p > 1) {
         let suffix = format!("x{pellets}");
-        if let Some(prefix) = stat.display.strip_suffix(&suffix) {
+        if let Some(prefix) = clean_display.strip_suffix(&suffix) {
             return format!(
                 "{}<font size=\"{VENDOR_CARD_PROJECTILE_SIZE}\" color=\"#{VENDOR_CARD_PROJECTILE_COLOR:06x}\">{suffix}</font>",
                 escape_flash_html(prefix),
             );
         }
     }
-    if let Some((left, right)) = stat.display.split_once('x')
+    if let Some((left, right)) = clean_display.split_once('x')
         && !left.is_empty()
         && !right.is_empty()
         && left.chars().all(|c| c.is_ascii_digit() || c == '.')
@@ -3597,7 +3734,7 @@ fn format_vendor_stat_main_html(stat: &VendorCardStat) -> String {
             escape_flash_html(left),
         );
     }
-    escape_flash_html(&stat.display)
+    escape_flash_html(&clean_display)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3903,6 +4040,10 @@ fn hash_movie_state(state: &VendorMovieState) -> u64 {
 pub struct Bl2VendorMovieDriver {
     movie: MovieHandle,
     booted: bool,
+    boot_ticks: u32,
+    boot_budget_exceeded: bool,
+    used_external_tpi: bool,
+    used_fallback_tpi: bool,
     boot_report: VendorBootReport,
     tpi_prefix: Option<String>,
     icons_ready: bool,
@@ -3941,6 +4082,10 @@ impl Bl2VendorMovieDriver {
         Self {
             movie,
             booted: false,
+            boot_ticks: 0,
+            boot_budget_exceeded: false,
+            used_external_tpi: false,
+            used_fallback_tpi: false,
             boot_report: VendorBootReport::default(),
             tpi_prefix: None,
             icons_ready: false,
@@ -3990,6 +4135,27 @@ impl Bl2VendorMovieDriver {
     /// Clip availability detected during [`Self::boot`].
     pub const fn boot_report(&self) -> VendorBootReport {
         self.boot_report
+    }
+
+    /// Strictly additive boot and fallback telemetry snapshot (`UNVERIFIED` host thresholds).
+    pub const fn boot_diagnostics(&self) -> VendorBootDiagnostics {
+        VendorBootDiagnostics {
+            boot_ticks: self.boot_ticks,
+            boot_budget_frames: VENDOR_PREWARM_FRAMES,
+            boot_budget_exceeded: self.boot_budget_exceeded,
+            used_external_tpi: self.used_external_tpi,
+            used_fallback_tpi: self.used_fallback_tpi,
+            icons_ready: self.icons_ready,
+            using_dynamic_rows: self.using_dynamic_rows,
+            settle_frames_remaining: self.settle_frames_remaining,
+            avm_calls_total: self.avm_calls_total,
+            boot_report: self.boot_report,
+        }
+    }
+
+    /// Human-readable boot/fallback diagnostic summary (`"ok"` when all critical clips loaded).
+    pub fn boot_fallback_summary(&self) -> String {
+        self.boot_diagnostics().fallback_summary()
     }
 
     /// Resolved `TwoPanelInterface` clip path prefix (`"owTPI.main"` on real BL2 SWFs,
@@ -4208,7 +4374,10 @@ impl Bl2VendorMovieDriver {
         }
 
         let mut loaded_ok = false;
+        self.boot_ticks = 0;
+        self.boot_budget_exceeded = false;
         for _ in 0..VENDOR_PREWARM_FRAMES {
+            self.boot_ticks = self.boot_ticks.saturating_add(1);
             let total = self.get_number(player, "_totalframes")?;
             let loaded = self.get_number(player, "_framesloaded")?;
             if total.is_finite() && total > 0.0 && loaded.is_finite() && loaded >= total {
@@ -4218,6 +4387,7 @@ impl Bl2VendorMovieDriver {
             let _ = player.advance(self.movie, 1.0 / 24.0)?;
         }
         if !loaded_ok {
+            self.boot_budget_exceeded = true;
             return Err(MovieError::Backend(
                 "VendingMachineInterface movie did not finish loading frames within boot budget"
                     .to_string(),
@@ -4246,6 +4416,8 @@ impl Bl2VendorMovieDriver {
         // load `../UI_TwoPanelInterface/TwoPanelInterface.swf` standalone into `owTPI`
         // (`tools/hud_overlay/vending_movie.js:213-227`).
         let mut tpi_prefix: Option<String> = None;
+        let mut used_external_tpi = false;
+        let mut used_fallback_tpi = false;
         if self.clip_exists(player, "twoPanelInterface.storagePanel.list")?
             && self.clip_exists(player, "twoPanelInterface.mainCard.titleLine")?
         {
@@ -4254,6 +4426,7 @@ impl Bl2VendorMovieDriver {
             && self.clip_exists(player, "owTPI.main.mainCard.titleLine")?
         {
             tpi_prefix = Some("owTPI.main".to_string());
+            used_external_tpi = true;
         } else if self.clip_exists(player, "twoPanelInterface")? {
             let _ = self.set_bool(player, "twoPanelInterface._visible", false);
             let _ = self.invoke_raw(
@@ -4280,6 +4453,7 @@ impl Bl2VendorMovieDriver {
                         || (main_cf.is_finite() && main_cf >= main_tf);
                     if main_settled {
                         tpi_prefix = Some("owTPI.main".to_string());
+                        used_external_tpi = true;
                         break;
                     }
                 }
@@ -4289,6 +4463,7 @@ impl Bl2VendorMovieDriver {
                 && self.clip_exists(player, "owTPI.main.mainCard.titleLine")?
             {
                 tpi_prefix = Some("owTPI.main".to_string());
+                used_external_tpi = true;
             }
             if tpi_prefix.is_none() {
                 // Synthetic mock without external `TwoPanelInterface.swf`: restore placed clip.
@@ -4299,6 +4474,7 @@ impl Bl2VendorMovieDriver {
                     || self.clip_exists(player, "twoPanelInterface.mainCard")?
                 {
                     tpi_prefix = Some("twoPanelInterface".to_string());
+                    used_fallback_tpi = true;
                 }
             }
         }
@@ -4413,6 +4589,8 @@ impl Bl2VendorMovieDriver {
         }
 
         self.tpi_prefix = tpi_prefix;
+        self.used_external_tpi = used_external_tpi;
+        self.used_fallback_tpi = used_fallback_tpi;
         self.boot_report = VendorBootReport {
             has_vending_machine: has_vm,
             has_two_panel_interface: self.tpi_prefix.is_some(),
@@ -5276,8 +5454,19 @@ impl Bl2VendorMovieDriver {
             {
                 let scale = list_w / cell.width();
                 let pitch = cell.height() * scale + VENDOR_ROW_GAP;
-                if scale.is_finite() && scale > 0.01 && pitch.is_finite() && pitch > 1.0 {
-                    let fits = (((list_h + VENDOR_ROW_GAP) / pitch).floor() as usize).max(1);
+                if scale.is_finite()
+                    && scale > 0.01
+                    && pitch.is_finite()
+                    && pitch > 1.0
+                    && list_h.is_finite()
+                    && list_h >= 0.0
+                {
+                    let ratio = (list_h + VENDOR_ROW_GAP) / pitch;
+                    let fits = if ratio.is_finite() && ratio > 0.0 {
+                        (ratio.floor() as usize).max(1)
+                    } else {
+                        1
+                    };
                     cell_layout = Some((cell, scale, pitch, fits));
                 }
             }
@@ -5986,13 +6175,14 @@ impl Bl2VendorMovieDriver {
                 } else {
                     stat.icon.clone()
                 };
+                let clean_stat_display = scrub_vendor_stat_value_text(&stat.display, stat.pellets);
                 let _ = self.invoke_raw(
                     player,
                     &format!("{card}.SetTopStat"),
                     &[
                         AsValue::Number(idx as f64),
                         AsValue::String(stat.label.clone()),
-                        AsValue::String(stat.display.clone()),
+                        AsValue::String(clean_stat_display),
                         AsValue::String(arrow.to_string()),
                         AsValue::String(String::new()),
                         AsValue::String(icon),
