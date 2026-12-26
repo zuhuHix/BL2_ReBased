@@ -56,6 +56,14 @@ const MAX_COORD_UU: f32 = 1_048_576.0;
 /// Maximum finite attenuation or bounding radius accepted on extracted sound actors/volumes (uu).
 const MAX_RADIUS_UU: f32 = 1_048_576.0;
 
+/// Default occlusion factor (`0.0..=1.0`) when one endpoint (listener or emitter) is inside a
+/// `WwiseSoundVolume` interior zone and the other is outdoors (**UNVERIFIED** host tuning).
+pub const DEFAULT_INDOOR_OUTDOOR_OCCLUSION: f32 = 0.72;
+
+/// Default occlusion factor (`0.0..=1.0`) when listener and emitter occupy two distinct,
+/// non-overlapping interior `WwiseSoundVolume` zones (**UNVERIFIED** host tuning).
+pub const DEFAULT_DIFFERENT_ROOM_OCCLUSION: f32 = 0.65;
+
 /// Array schema for `AkAudio.WwiseSoundVolume` properties observed in `AkAudio.upk`.
 const WWISE_SOUND_VOLUME_ARRAYS: &str = "\
 EnvironmentalEffects=StructProperty:EnvironmentalEffectSetting\n\
@@ -289,6 +297,121 @@ impl WwiseSoundVolumeZone {
 pub struct MapSoundscapeExtraction {
     pub replicated_ambient_sounds: Vec<ReplicatedAmbientSoundPlacement>,
     pub sound_volumes: Vec<WwiseSoundVolumeZone>,
+}
+
+impl MapSoundscapeExtraction {
+    /// Computes wall/doorway occlusion in `0.0..=1.0` between `listener_pos` and `emitter_pos`
+    /// using this map's extracted `WwiseSoundVolume` zones (**UNVERIFIED** host heuristic).
+    pub fn compute_occlusion(&self, listener_pos: [f64; 3], emitter_pos: [f64; 3]) -> f32 {
+        compute_sound_volume_occlusion(&self.sound_volumes, listener_pos, emitter_pos)
+    }
+}
+
+fn innermost_interior_zone<'a>(
+    volumes: &'a [WwiseSoundVolumeZone],
+    indices: &[usize],
+) -> Option<&'a WwiseSoundVolumeZone> {
+    indices
+        .iter()
+        .filter_map(|&idx| volumes.get(idx))
+        .filter(|z| z.is_interior_zone())
+        .min_by(|a, b| {
+            let ra = if a.radius_uu.is_finite() { a.radius_uu } else { f32::MAX };
+            let rb = if b.radius_uu.is_finite() { b.radius_uu } else { f32::MAX };
+            ra.total_cmp(&rb).then_with(|| a.actor_path.cmp(&b.actor_path))
+        })
+}
+
+/// Computes wall/doorway occlusion in `0.0..=1.0` between `listener_pos` and `emitter_pos` (world-space
+/// Unreal Units) from cooked `WwiseSoundVolume` zones (**UNVERIFIED** host acoustic heuristic):
+///
+/// - Returns `0.0` when `volumes` is empty or any coordinate is non-finite (`NaN`/`Inf`).
+/// - Evaluates explicit `SuppressedEnvironments` (`1.0`) and `OccludedVolumes` (`max_occlusion`)
+///   between zones containing only one endpoint and zones containing the other.
+/// - Applies [`DEFAULT_INDOOR_OUTDOOR_OCCLUSION`] (`0.72`) when one endpoint is inside an interior
+///   `WwiseSoundVolume` and the other is outdoors, and [`DEFAULT_DIFFERENT_ROOM_OCCLUSION`] (`0.65`)
+///   when they occupy different non-overlapping interior rooms.
+/// - Returns `0.0` when both endpoints are outdoors or share the same interior zone (with no
+///   explicit cross-volume occlusion).
+pub fn compute_sound_volume_occlusion(
+    volumes: &[WwiseSoundVolumeZone],
+    listener_pos: [f64; 3],
+    emitter_pos: [f64; 3],
+) -> f32 {
+    if volumes.is_empty()
+        || !listener_pos.iter().all(|c| c.is_finite())
+        || !emitter_pos.iter().all(|c| c.is_finite())
+    {
+        return 0.0;
+    }
+
+    let mut listener_zones: Vec<usize> = Vec::new();
+    let mut emitter_zones: Vec<usize> = Vec::new();
+    for (idx, zone) in volumes.iter().enumerate() {
+        if zone.contains_point(listener_pos) {
+            listener_zones.push(idx);
+        }
+        if zone.contains_point(emitter_pos) {
+            emitter_zones.push(idx);
+        }
+    }
+
+    let mut max_occ: f32 = 0.0;
+
+    // 1. Explicit WwiseSoundVolume SuppressedEnvironments / OccludedVolumes between non-shared zones.
+    for &li in &listener_zones {
+        if emitter_zones.contains(&li) {
+            continue;
+        }
+        let lz = &volumes[li];
+        for &ei in &emitter_zones {
+            if let Some(occ) = lz.occlusion_for_volume(&volumes[ei].actor_path) {
+                max_occ = max_occ.max(occ);
+            }
+        }
+    }
+    for &ei in &emitter_zones {
+        if listener_zones.contains(&ei) {
+            continue;
+        }
+        let ez = &volumes[ei];
+        for &li in &listener_zones {
+            if let Some(occ) = ez.occlusion_for_volume(&volumes[li].actor_path) {
+                max_occ = max_occ.max(occ);
+            }
+        }
+    }
+
+    // 2. Indoor/outdoor or different-room mismatch heuristic.
+    let listener_interior = innermost_interior_zone(volumes, &listener_zones);
+    let emitter_interior = innermost_interior_zone(volumes, &emitter_zones);
+    match (listener_interior, emitter_interior) {
+        (Some(lz), None) => {
+            if !lz.contains_point(emitter_pos) {
+                max_occ = max_occ.max(DEFAULT_INDOOR_OUTDOOR_OCCLUSION);
+            }
+        }
+        (None, Some(ez)) => {
+            if !ez.contains_point(listener_pos) {
+                max_occ = max_occ.max(DEFAULT_INDOOR_OUTDOOR_OCCLUSION);
+            }
+        }
+        (Some(lz), Some(ez)) => {
+            if !lz.actor_path.eq_ignore_ascii_case(&ez.actor_path)
+                && !lz.contains_point(emitter_pos)
+                && !ez.contains_point(listener_pos)
+            {
+                max_occ = max_occ.max(DEFAULT_DIFFERENT_ROOM_OCCLUSION);
+            }
+        }
+        (None, None) => {}
+    }
+
+    if max_occ.is_finite() {
+        max_occ.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 /// Extracts `WillowReplicatedAmbientSound` placements and `WwiseSoundVolume` zones from a single loaded
@@ -1014,5 +1137,89 @@ mod tests {
             ..large_zone
         };
         assert!(!capped_zone.contains_point([0.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn compute_sound_volume_occlusion_handles_indoor_outdoor_rooms_and_explicit_occlusion() {
+        let exterior = WwiseSoundVolumeZone {
+            level: "Synth_Audio".into(),
+            actor_path: "TheWorld.PersistentLevel.WwiseSoundVolume_Exterior".into(),
+            name: "WwiseSoundVolume_Exterior".into(),
+            location: [0.0, 0.0, 0.0],
+            midpoint_uu: [0.0, 0.0, 0.0],
+            radius_uu: 5_000.0,
+            bounds_min: None,
+            bounds_max: None,
+            convex_hulls: Vec::new(),
+            ambient_sound_event: Some("Ak_Play_Synth_Wind_Loop".into()),
+            ambient_sound_event_path: None,
+            reverb_effect: None,
+            effect_sound_bank: None,
+            auto_play: true,
+            occluded_volumes: Vec::new(),
+            suppressed_environments: Vec::new(),
+        };
+        let room_a = WwiseSoundVolumeZone {
+            level: "Synth_Audio".into(),
+            actor_path: "TheWorld.PersistentLevel.WwiseSoundVolume_RoomA".into(),
+            name: "WwiseSoundVolume_RoomA".into(),
+            location: [500.0, 0.0, 0.0],
+            midpoint_uu: [500.0, 0.0, 0.0],
+            radius_uu: 200.0,
+            bounds_min: None,
+            bounds_max: None,
+            convex_hulls: Vec::new(),
+            ambient_sound_event: Some("Ak_Play_Synth_Interior_RoomA".into()),
+            ambient_sound_event_path: None,
+            reverb_effect: Some("Reverb_Small_Room".into()),
+            effect_sound_bank: None,
+            auto_play: true,
+            occluded_volumes: vec![SoundVolumeOcclusion {
+                sound_volume_path: Some(exterior.actor_path.clone()),
+                max_occlusion: 0.85,
+                fade_distance: 100.0,
+                fade_in: true,
+                external_fade: false,
+            }],
+            suppressed_environments: Vec::new(),
+        };
+        let room_b = WwiseSoundVolumeZone {
+            level: "Synth_Audio".into(),
+            actor_path: "TheWorld.PersistentLevel.WwiseSoundVolume_RoomB".into(),
+            name: "WwiseSoundVolume_RoomB".into(),
+            location: [-500.0, 0.0, 0.0],
+            midpoint_uu: [-500.0, 0.0, 0.0],
+            radius_uu: 200.0,
+            bounds_min: None,
+            bounds_max: None,
+            convex_hulls: Vec::new(),
+            ambient_sound_event: Some("Ak_Play_Synth_Interior_RoomB".into()),
+            ambient_sound_event_path: None,
+            reverb_effect: Some("Reverb_Small_Room".into()),
+            effect_sound_bank: None,
+            auto_play: true,
+            occluded_volumes: Vec::new(),
+            suppressed_environments: Vec::new(),
+        };
+        let zones = vec![exterior, room_a, room_b];
+
+        // Both outdoors -> 0.0
+        assert_eq!(compute_sound_volume_occlusion(&zones, [0.0, 1000.0, 0.0], [100.0, 1200.0, 0.0]), 0.0);
+        // Both inside Room A -> 0.0
+        assert_eq!(compute_sound_volume_occlusion(&zones, [500.0, 0.0, 0.0], [550.0, 20.0, 0.0]), 0.0);
+        // Listener in Room A, emitter outdoors (in exterior volume) -> explicit 0.85 wins over 0.72
+        assert!((compute_sound_volume_occlusion(&zones, [500.0, 0.0, 0.0], [0.0, 1000.0, 0.0]) - 0.85).abs() < 1e-6);
+        // Listener outdoors, emitter in Room B (no explicit occlusion) -> default indoor/outdoor 0.72
+        assert!(
+            (compute_sound_volume_occlusion(&zones, [0.0, 1000.0, 0.0], [-500.0, 0.0, 0.0])
+                - DEFAULT_INDOOR_OUTDOOR_OCCLUSION)
+                .abs()
+                < 1e-6
+        );
+        // Listener in Room A, emitter in Room B -> different room 0.65 (plus Room A explicitly occludes exterior containing Room B -> 0.85)
+        assert!(compute_sound_volume_occlusion(&zones, [500.0, 0.0, 0.0], [-500.0, 0.0, 0.0]) >= DEFAULT_DIFFERENT_ROOM_OCCLUSION);
+        // Non-finite coords -> 0.0
+        assert_eq!(compute_sound_volume_occlusion(&zones, [f64::NAN, 0.0, 0.0], [0.0, 0.0, 0.0]), 0.0);
+        assert_eq!(compute_sound_volume_occlusion(&zones, [0.0, 0.0, 0.0], [f64::INFINITY, 0.0, 0.0]), 0.0);
     }
 }
