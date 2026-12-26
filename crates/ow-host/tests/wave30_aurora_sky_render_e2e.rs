@@ -370,8 +370,9 @@ fn scene_wgsl_compiles_cleanly_and_has_zero_math_hazards() {
             && !src.contains("select((1.0 - exp2(-x)) / x,"),
         "found eager 0/0 select((1.0 - exp(-x)) / x, ...) hazard in scene shader"
     );
-    assert!(src.contains("aurora_primary: vec4<f32>"));
-    assert!(src.contains("aurora_secondary: vec4<f32>"));
+    assert!(src.contains("fn unpack_aurora_rgb10("));
+    assert!(src.contains("dynamic_lights.count.y"));
+    assert!(src.contains("dynamic_lights.count.z"));
     assert!(src.contains("fn eval_glacial_aurora("));
 
     // 4. Live wgpu / naga WGSL compilation check serialized under GPU_LOCK.

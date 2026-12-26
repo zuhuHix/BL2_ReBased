@@ -405,6 +405,19 @@ impl AuroraSkyParams {
     }
 }
 
+/// Packs a linear RGB aurora ribbon tint (`[0.0, 2.0]` per channel) into 30 bits (`10:10:10`)
+/// plus bit 31 = `1u` ("explicit palette present") for `LightBuffer.count.yz` (**UNVERIFIED**).
+pub(super) fn pack_aurora_rgb10(rgb: [f32; 3]) -> u32 {
+    let ch = |v: f32| -> u32 {
+        if v.is_finite() && v > 0.0 {
+            ((v.clamp(0.0, 2.0) * (1023.0 / 2.0)).round() as u32).min(1023)
+        } else {
+            0
+        }
+    };
+    0x8000_0000u32 | ch(rgb[0]) | (ch(rgb[1]) << 10) | (ch(rgb[2]) << 20)
+}
+
 /// Optional per-frame live visual tuning overrides for `--live-tune` and runtime diagnostics.
 /// Every `None` field leaves the scene's cooked/computed lighting untouched (**UNVERIFIED**).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1149,18 +1162,6 @@ pub(super) fn globals_bytes_full(
     let (raw_u, raw_l) = fog.raw_sky.unwrap_or((lighting.sky_upper, lighting.sky_lower));
     let raw_sky_upper_row = [raw_u[0], raw_u[1], raw_u[2], raw_ue3_exp];
     let raw_sky_lower_row = [raw_l[0], raw_l[1], raw_l[2], 0.0];
-    let aurora_primary_row = [
-        fog.aurora_primary_rgb[0],
-        fog.aurora_primary_rgb[1],
-        fog.aurora_primary_rgb[2],
-        0.0,
-    ];
-    let aurora_secondary_row = [
-        fog.aurora_secondary_rgb[0],
-        fog.aurora_secondary_rgb[1],
-        fog.aurora_secondary_rgb[2],
-        0.0,
-    ];
     let mut out = [0u8; GLOBALS_BYTES as usize];
     let mut pos = 0usize;
     write_mat4_bytes(view_proj, &mut out, &mut pos);
@@ -1180,7 +1181,7 @@ pub(super) fn globals_bytes_full(
     ];
     write_rows_bytes(&rows, &mut out, &mut pos);
     write_mat4_bytes(shadow_view_proj, &mut out, &mut pos);
-    let tail_rows: [[f32; 4]; 12] = [
+    let tail_rows: [[f32; 4]; 10] = [
         shadow_params,
         celestial_a,
         celestial_b,
@@ -1191,8 +1192,6 @@ pub(super) fn globals_bytes_full(
         cam_fwd_ctrl,
         raw_sky_upper_row,
         raw_sky_lower_row,
-        aurora_primary_row,
-        aurora_secondary_row,
     ];
     write_rows_bytes(&tail_rows, &mut out, &mut pos);
     debug_assert_eq!(pos, GLOBALS_BYTES as usize);

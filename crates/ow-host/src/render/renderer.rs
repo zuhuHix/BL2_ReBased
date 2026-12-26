@@ -2105,6 +2105,7 @@ impl SceneRenderer {
             encode_bind_group_rebuilds: 0,
             live_overrides: LiveRenderOverrides::default(),
             aurora_sky_override: None,
+            last_aurora_palette_words: None,
             dynamic_light_count: AtomicUsize::new(0),
             light_cache: Mutex::new(DynamicLightCache::new(DEFAULT_SCENE_MAX_DYNAMIC_LIGHTS)),
             dynamic_light_cull_distance_uu: DEFAULT_DYNAMIC_LIGHT_CULL_DISTANCE_UU,
@@ -2859,6 +2860,24 @@ impl SceneRenderer {
         params.sanitized()
     }
 
+    /// Uploads packed 10-bit-per-channel aurora primary/secondary RGB tint words into
+    /// `LightBuffer.count.yz` (bytes `4..12` of `self.lights_buffer`), skipping redundant writes
+    /// on steady-state frames while keeping `Globals` strictly `480` bytes (**UNVERIFIED**).
+    fn sync_aurora_palette_uniform(&mut self, queue: &wgpu::Queue, lighting: &Lighting) {
+        let fog = lighting.fog.sanitized();
+        let words = [
+            pack_aurora_rgb10(fog.aurora_primary_rgb),
+            pack_aurora_rgb10(fog.aurora_secondary_rgb),
+        ];
+        if self.last_aurora_palette_words != Some(words) {
+            let mut bytes = [0u8; 8];
+            bytes[0..4].copy_from_slice(&words[0].to_le_bytes());
+            bytes[4..8].copy_from_slice(&words[1].to_le_bytes());
+            queue.write_buffer(&self.lights_buffer, 4, &bytes);
+            self.last_aurora_palette_words = Some(words);
+        }
+    }
+
     /// Enables or disables HDR post-processing (bloom, reverse-Z SSAO, filmic tone mapping, grading).
     /// When disabled, the HDR scene pass resolves linearly into `target` (preserving comic ink if enabled).
     pub fn set_hdr_post_process(&mut self, enabled: bool) {
@@ -3521,6 +3540,7 @@ impl SceneRenderer {
             pack_scratch,
         );
         queue.write_buffer(&self.lights_buffer, 0, pack_scratch);
+        self.last_aurora_palette_words = None;
         self.dynamic_light_count.store(active, Ordering::Relaxed);
         if let Some(terrain) = &mut self.terrain {
             terrain.write_dynamic_lights_packed(queue, pack_scratch, active);
@@ -3552,6 +3572,7 @@ impl SceneRenderer {
                         &mut cache.pack_scratch,
                     );
                     queue.write_buffer(&self.lights_buffer, 0, &cache.pack_scratch);
+                    self.last_aurora_palette_words = None;
                     self.dynamic_light_count.store(active, Ordering::Relaxed);
                     if let Some(terrain) = &mut self.terrain {
                         terrain.write_dynamic_lights_packed(queue, &cache.pack_scratch, active);
@@ -4197,6 +4218,7 @@ impl SceneRenderer {
         }
         let frustum = Frustum::from_view_proj(view_proj);
         self.sync_dynamic_lights_for_frame(queue, &frustum, view_proj, eye);
+        self.sync_aurora_palette_uniform(queue, &eff_lighting);
         // Scale down detail culling threshold when strongly zoomed in (ADS sniper scopes, focal > 2.0)
         // so scoped-in distant detail meshes stay crisp (**UNVERIFIED** host heuristic).
         let effective_detail_tan = match cam_orient {
@@ -5898,6 +5920,7 @@ impl SceneRenderer {
             queue.write_buffer(&self.globals, 0, &next_globals_bytes);
             self.last_globals_bytes = Some(next_globals_bytes);
         }
+        self.sync_aurora_palette_uniform(queue, &eff_lighting);
 
         let target = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("hdr capture rgba16f"),

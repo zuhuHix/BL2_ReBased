@@ -30,8 +30,8 @@ pub(super) const VERTEX_LIGHT_BYTES: u64 = 16;
 /// (a host choice: the game's penumbra scale is not read; UNVERIFIED).
 pub const DISTANCE_FIELD_HALF_WIDTH: f32 = 0.05;
 /// Bytes of the per-frame uniforms: view-projection (64) + 12 core vec4 rows (192) +
-/// directional shadow view-projection (64) + 12 shadow/celestial/ToD-specular/SDF/sky/camera/raw-sky/aurora vec4 rows (192) = 512 bytes.
-pub(super) const GLOBALS_BYTES: u64 = 512;
+/// directional shadow view-projection (64) + 10 shadow/celestial/ToD-specular/SDF/sky/camera/raw-sky vec4 rows (160) = 480 bytes.
+pub(super) const GLOBALS_BYTES: u64 = 480;
 /// Bytes of the pre-fog `EdgeApply` uniform buffer (`2 x vec4<f32>` = 32 bytes).
 pub const EDGE_APPLY_UNIFORM_BYTES: u64 = 32;
 /// Bytes of the fullscreen `HeightFog` uniform buffer (`mat4x4` + `9 x vec4<f32>` = 208 bytes).
@@ -894,10 +894,6 @@ struct Globals {
     raw_sky_upper: vec4<f32>,
     // xyz = raw cooked SkyLight lower hemisphere (unboosted, for exact lightmapped BasePass), w = unused
     raw_sky_lower: vec4<f32>,
-    // xyz = aurora borealis primary ribbon linear RGB tint (e.g. emerald-cyan), w = unused (UNVERIFIED)
-    aurora_primary: vec4<f32>,
-    // xyz = aurora borealis secondary ribbon linear RGB tint (e.g. violet-magenta), w = unused (UNVERIFIED)
-    aurora_secondary: vec4<f32>,
 };
 
 struct GpuLight {
@@ -913,6 +909,9 @@ struct GpuLight {
 
 struct LightBuffer {
     // x = active dynamic light count (0..=128)
+    // y = packed RGB10 aurora primary linear RGB tint (bit 31 = explicit palette valid; UNVERIFIED)
+    // z = packed RGB10 aurora secondary linear RGB tint (bit 31 = explicit palette valid; UNVERIFIED)
+    // w = reserved (0u)
     count: vec4<u32>,
     lights: array<GpuLight, 128>,
 };
@@ -1164,6 +1163,19 @@ fn sample_directional_shadow(world_pos: vec3<f32>, geom_n: vec3<f32>, sun_dir: v
     let edge_d = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
     let edge_fade = smoothstep(0.002, 0.06, edge_d);
     return mix(1.0, pcf, edge_fade);
+}
+
+// Decodes a 10-bit-per-channel packed linear RGB tint in `[0.0, 2.0]` (bit 31 = explicit palette flag),
+// falling back cleanly when legacy harnesses leave `dynamic_lights.count.yz == 0u` (UNVERIFIED).
+fn unpack_aurora_rgb10(packed: u32, fallback: vec3<f32>) -> vec3<f32> {
+    if ((packed & 0x80000000u) == 0u) {
+        return fallback;
+    }
+    let scale = 2.0 / 1023.0;
+    let r = f32(packed & 1023u) * scale;
+    let g = f32((packed >> 10u) & 1023u) * scale;
+    let b = f32((packed >> 20u) & 1023u) * scale;
+    return vec3<f32>(r, g, b);
 }
 
 // Smooth, physically-bounded Pandoran / Arctic-Glacial night-sky aurora borealis ribbons across
@@ -1611,13 +1623,15 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         }
         let has_borealis = globals.cam_fwd_ctrl.w > 0.5;
         if (!has_borealis && globals.celestial_a.x > 1e-5) {
+            let aurora_pri = unpack_aurora_rgb10(dynamic_lights.count.y, vec3<f32>(0.18, 0.92, 0.72));
+            let aurora_sec = unpack_aurora_rgb10(dynamic_lights.count.z, vec3<f32>(0.46, 0.34, 0.96));
             sky_rgb = min(
                 sky_rgb + eval_glacial_aurora(
                     ray_dir,
                     globals.celestial_a.x,
                     globals.celestial_a.y,
-                    globals.aurora_primary.rgb,
-                    globals.aurora_secondary.rgb,
+                    aurora_pri,
+                    aurora_sec,
                 ),
                 vec3<f32>(4.0),
             );
