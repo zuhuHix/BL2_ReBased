@@ -525,6 +525,314 @@ where
     (turn_in, new_count, in_progress)
 }
 
+/// Relative difficulty tier & badge color comparing a Fast Travel destination's recommended level
+/// range against Maya's current level (`UNVERIFIED` host thresholds and palette).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FastTravelDifficultyTier {
+    /// Player is well above the zone's max recommended level (`player >= max + 3`).
+    Trivial,
+    /// Destination sits comfortably around the player's level.
+    Normal,
+    /// Destination's min recommended level is `2..=3` levels above the player.
+    Tough,
+    /// Destination's min recommended level is `4+` levels above the player.
+    Skull,
+}
+
+impl FastTravelDifficultyTier {
+    /// Human-readable difficulty label (`UNVERIFIED` host wording).
+    pub const fn label(self) -> &'static str {
+        match self {
+            FastTravelDifficultyTier::Trivial => "Trivial",
+            FastTravelDifficultyTier::Normal => "Normal",
+            FastTravelDifficultyTier::Tough => "Tough",
+            FastTravelDifficultyTier::Skull => "Skull",
+        }
+    }
+
+    /// Uppercase compact badge tag (`UNVERIFIED` host wording).
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            FastTravelDifficultyTier::Trivial => "TRIVIAL",
+            FastTravelDifficultyTier::Normal => "NORMAL",
+            FastTravelDifficultyTier::Tough => "TOUGH",
+            FastTravelDifficultyTier::Skull => "SKULL",
+        }
+    }
+
+    /// Distinct presentation tint (`0xRRGGBB`; `UNVERIFIED` host palette).
+    pub const fn color_hex(self) -> u32 {
+        match self {
+            FastTravelDifficultyTier::Trivial => 0x8FA3B0,
+            FastTravelDifficultyTier::Normal => 0xE6F2FA,
+            FastTravelDifficultyTier::Tough => 0xFF9F1C,
+            FastTravelDifficultyTier::Skull => 0xFF3333,
+        }
+    }
+
+    /// Normalized linear-range RGBA color (`[0.0, 1.0]`; `UNVERIFIED` host palette).
+    pub const fn color_rgba_f32(self) -> [f32; 4] {
+        let hex = self.color_hex();
+        [
+            ((hex >> 16) & 0xFF) as f32 / 255.0,
+            ((hex >> 8) & 0xFF) as f32 / 255.0,
+            (hex & 0xFF) as f32 / 255.0,
+            1.0,
+        ]
+    }
+
+    /// Classifies a destination level range (`min_level..=max_level`) relative to `player_level`
+    /// using saturating arithmetic (`UNVERIFIED` host thresholds).
+    pub const fn from_level_range(player_level: u8, min_level: u8, max_level: u8) -> Self {
+        let p = if player_level == 0 { 1 } else { player_level };
+        let lo = if min_level <= max_level {
+            min_level
+        } else {
+            max_level
+        };
+        let hi = if min_level <= max_level {
+            max_level
+        } else {
+            min_level
+        };
+        let lo = if lo == 0 { 1 } else { lo };
+        let hi = if hi == 0 { 1 } else { hi };
+
+        if lo.saturating_sub(p) >= 4 {
+            FastTravelDifficultyTier::Skull
+        } else if lo.saturating_sub(p) >= 2 {
+            FastTravelDifficultyTier::Tough
+        } else if p.saturating_sub(hi) >= 3 {
+            FastTravelDifficultyTier::Trivial
+        } else {
+            FastTravelDifficultyTier::Normal
+        }
+    }
+
+    /// Evaluates the difficulty tier for a zone key relative to Maya's level (`UNVERIFIED`).
+    pub fn for_zone_key(zone_key: &str, player_level: u8) -> Self {
+        let badge = fast_travel_zone_badge_for_key(zone_key, &[]);
+        Self::from_level_range(player_level, badge.min_level, badge.max_level)
+    }
+
+    /// Evaluates the difficulty tier for a [`FastTravelLocationEntry`] relative to Maya's level
+    /// (`UNVERIFIED`).
+    pub fn for_location(loc: &FastTravelLocationEntry, player_level: u8) -> Self {
+        let badge = fast_travel_zone_badge_for_location(loc);
+        Self::from_level_range(player_level, badge.min_level, badge.max_level)
+    }
+
+    /// Evaluates the difficulty tier for a [`FastTravelStationMeta`] relative to Maya's level
+    /// (`UNVERIFIED`).
+    pub fn for_station(station: &FastTravelStationMeta, player_level: u8) -> Self {
+        Self::for_location(&station.entry, player_level)
+    }
+}
+
+/// Level-recommendation badge computed relative to Maya's current level (`UNVERIFIED` host
+/// projection).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FastTravelLevelBadge {
+    pub tier: FastTravelDifficultyTier,
+    pub min_level: u8,
+    pub max_level: u8,
+    pub player_level: u8,
+    pub color_hex: u32,
+    pub tag: &'static str,
+}
+
+impl FastTravelLevelBadge {
+    /// Compact plain-text badge (`"Lv 7-10 [TOUGH]"`).
+    pub fn format_plain(&self) -> String {
+        if self.min_level == self.max_level {
+            format!("Lv {} [{}]", self.min_level, self.tag)
+        } else {
+            format!("Lv {}-{} [{}]", self.min_level, self.max_level, self.tag)
+        }
+    }
+
+    /// Scaleform-safe HTML badge carrying the difficulty tier color (`UNVERIFIED`).
+    pub fn format_html(&self) -> String {
+        format!(
+            "<font color=\"#{:06X}\">{}</font>",
+            self.color_hex,
+            escape_flash_html(&self.format_plain())
+        )
+    }
+}
+
+/// Computes a [`FastTravelLevelBadge`] for `loc` relative to `player_level` (`UNVERIFIED`).
+pub fn fast_travel_level_badge_for_location(
+    loc: &FastTravelLocationEntry,
+    player_level: u8,
+) -> FastTravelLevelBadge {
+    let zone = fast_travel_zone_badge_for_location(loc);
+    let safe_player = player_level.max(1);
+    let tier = FastTravelDifficultyTier::from_level_range(
+        safe_player,
+        zone.min_level,
+        zone.max_level,
+    );
+    FastTravelLevelBadge {
+        tier,
+        min_level: zone.min_level,
+        max_level: zone.max_level,
+        player_level: safe_player,
+        color_hex: tier.color_hex(),
+        tag: tier.short_tag(),
+    }
+}
+
+/// Returns `true` if `station` belongs to the First-Hour vertical-slice region set
+/// (`Glacial_P`, `SouthernShelf_P`, `Ice_P`, `Sanctuary_P`; `UNVERIFIED`).
+pub fn is_first_hour_station(station: &FastTravelStationMeta) -> bool {
+    first_hour_zone_badge_spec(&station.entry.outpost_name).is_some()
+        || first_hour_zone_badge_spec(&station.entry.id).is_some()
+        || first_hour_zone_badge_spec(&station.entry.display_name).is_some()
+}
+
+/// Filters and searches First-Hour stations (`Glacial_P`, `SouthernShelf_P`, `Ice_P`,
+/// `Sanctuary_P`) by case-insensitive substring across display name, outpost stem, station id,
+/// category, region name, and biome tag, returning indices in deterministic story order
+/// (`UNVERIFIED`).
+pub fn filter_first_hour_stations(
+    stations: &[FastTravelStationMeta],
+    query: &str,
+    include_locked: bool,
+) -> Vec<usize> {
+    let needle = query.trim().to_ascii_lowercase();
+    let mut matched: Vec<usize> = stations
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, st)| {
+            if !is_first_hour_station(st) {
+                return None;
+            }
+            if !include_locked && st.destination_status() == FastTravelDestinationStatus::Locked {
+                return None;
+            }
+            if needle.is_empty() {
+                return Some(idx);
+            }
+            let spec_info = first_hour_zone_badge_spec(&st.entry.outpost_name)
+                .or_else(|| first_hour_zone_badge_spec(&st.entry.id))
+                .or_else(|| first_hour_zone_badge_spec(&st.entry.display_name));
+            let matches_spec = spec_info.is_some_and(|(_, _, biome, region_name)| {
+                biome.to_ascii_lowercase().contains(&needle)
+                    || region_name.to_ascii_lowercase().contains(&needle)
+            });
+            let matches_entry = st.entry.display_name.to_ascii_lowercase().contains(&needle)
+                || st.entry.outpost_name.to_ascii_lowercase().contains(&needle)
+                || st.entry.id.to_ascii_lowercase().contains(&needle)
+                || st.entry.category.to_ascii_lowercase().contains(&needle)
+                || st.entry.biome().label().to_ascii_lowercase().contains(&needle);
+            (matches_spec || matches_entry).then_some(idx)
+        })
+        .collect();
+
+    matched.sort_by(|&a, &b| {
+        let la = &stations[a].entry;
+        let lb = &stations[b].entry;
+        la.story_order_rank()
+            .cmp(&lb.story_order_rank())
+            .then_with(|| {
+                la.display_name
+                    .to_ascii_lowercase()
+                    .cmp(&lb.display_name.to_ascii_lowercase())
+            })
+            .then_with(|| a.cmp(&b))
+    });
+    matched
+}
+
+/// Guard evaluation result returned by [`guard_station_travel`] preventing redundant self-travel
+/// and surfacing a clean status tag (`UNVERIFIED` host wording).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FastTravelGuardDecision {
+    pub allowed: bool,
+    pub status: FastTravelDestinationStatus,
+    pub refusal: Option<FastTravelTravelRefusal>,
+    pub status_tag: &'static str,
+    pub status_message: String,
+}
+
+fn station_matches_map_hint(station: &FastTravelStationMeta, map_hint: &str) -> bool {
+    let hint_key = normalize_map_key(map_hint);
+    if hint_key.is_empty() {
+        return false;
+    }
+    normalize_map_key(&station.entry.outpost_name) == hint_key
+        || normalize_map_key(&station.entry.id) == hint_key
+        || normalize_map_key(&station.entry.display_name) == hint_key
+}
+
+/// Evaluates whether traveling to `station` should proceed, blocking redundant self-travel
+/// (matching either `station.entry.is_current` or `current_map_hint`), one-way outbound stations,
+/// and undiscovered stations with clean status tags (`UNVERIFIED`).
+pub fn guard_station_travel(
+    station: &FastTravelStationMeta,
+    current_map_hint: Option<&str>,
+) -> FastTravelGuardDecision {
+    let is_same_map = station.entry.is_current
+        || current_map_hint.is_some_and(|hint| station_matches_map_hint(station, hint));
+    if is_same_map {
+        return FastTravelGuardDecision {
+            allowed: false,
+            status: FastTravelDestinationStatus::CurrentLocation,
+            refusal: Some(FastTravelTravelRefusal::CurrentLocation),
+            status_tag: FastTravelDestinationStatus::CurrentLocation.badge_tag(),
+            status_message: format!(
+                "Already at {} — self-travel disabled.",
+                station.entry.display_name
+            ),
+        };
+    }
+    if station.send_only {
+        return FastTravelGuardDecision {
+            allowed: false,
+            status: FastTravelDestinationStatus::Locked,
+            refusal: Some(FastTravelTravelRefusal::SendOnly),
+            status_tag: "ONE-WAY ONLY",
+            status_message: format_locked_destination_hint(station),
+        };
+    }
+    if !station.discovered {
+        return FastTravelGuardDecision {
+            allowed: false,
+            status: FastTravelDestinationStatus::Locked,
+            refusal: Some(FastTravelTravelRefusal::Locked),
+            status_tag: FastTravelDestinationStatus::Locked.badge_tag(),
+            status_message: format_locked_destination_hint(station),
+        };
+    }
+    FastTravelGuardDecision {
+        allowed: true,
+        status: FastTravelDestinationStatus::Discovered,
+        refusal: None,
+        status_tag: "READY TO TRAVEL",
+        status_message: format!("Ready to travel to {}.", station.entry.display_name),
+    }
+}
+
+/// Bounds-safe indexed variant of [`guard_station_travel`] returning a clean `"LOCKED"` refusal
+/// if `index` is out of range (`UNVERIFIED`).
+pub fn guard_station_travel_by_index(
+    stations: &[FastTravelStationMeta],
+    index: usize,
+    current_map_hint: Option<&str>,
+) -> FastTravelGuardDecision {
+    let Some(station) = stations.get(index) else {
+        return FastTravelGuardDecision {
+            allowed: false,
+            status: FastTravelDestinationStatus::Locked,
+            refusal: Some(FastTravelTravelRefusal::Locked),
+            status_tag: FastTravelDestinationStatus::Locked.badge_tag(),
+            status_message: "Destination unavailable.".to_string(),
+        };
+    };
+    guard_station_travel(station, current_map_hint)
+}
+
 /// Builds a [`FastTravelZoneBadge`] for `zone_key` and `missions`, using the First-Hour badge
 /// table when matched and falling back to [`map_zone_profile_for`] otherwise (`UNVERIFIED`).
 pub fn fast_travel_zone_badge_for_key(

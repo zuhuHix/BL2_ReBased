@@ -97,10 +97,23 @@ impl DecodedRgbaTexture {
     pub fn count_blue_mask_pixels(&self, y0: u32, y1: u32, min_b: u8) -> usize {
         let row_start = y0.min(self.height) as usize;
         let row_end = y1.min(self.height) as usize;
-        let w = self.width as usize;
+        let Some(row_bytes) = (self.width as usize).checked_mul(4) else {
+            return 0;
+        };
+        if row_bytes == 0 || row_start >= row_end {
+            return 0;
+        }
         let mut count = 0usize;
         for y in row_start..row_end {
-            let row = &self.rgba[y * w * 4..(y + 1) * w * 4];
+            let Some(byte_start) = y.checked_mul(row_bytes) else {
+                break;
+            };
+            let Some(byte_end) = byte_start.checked_add(row_bytes) else {
+                break;
+            };
+            let Some(row) = self.rgba.get(byte_start..byte_end) else {
+                break;
+            };
             for px in row.chunks_exact(4) {
                 if px[2] > min_b {
                     count += 1;
@@ -119,12 +132,28 @@ impl DecodedRgbaTexture {
         params: &TcTextOverlayParams,
         min_alpha: f32,
     ) -> usize {
+        if !min_alpha.is_finite() {
+            return 0;
+        }
         let row_start = y0.min(self.height) as usize;
         let row_end = y1.min(self.height) as usize;
-        let w = self.width as usize;
+        let Some(row_bytes) = (self.width as usize).checked_mul(4) else {
+            return 0;
+        };
+        if row_bytes == 0 || row_start >= row_end {
+            return 0;
+        }
         let mut count = 0usize;
         for y in row_start..row_end {
-            let row = &self.rgba[y * w * 4..(y + 1) * w * 4];
+            let Some(byte_start) = y.checked_mul(row_bytes) else {
+                break;
+            };
+            let Some(byte_end) = byte_start.checked_add(row_bytes) else {
+                break;
+            };
+            let Some(row) = self.rgba.get(byte_start..byte_end) else {
+                break;
+            };
             for px in row.chunks_exact(4) {
                 let decoded = decode_tctext_pixel([px[0], px[1], px[2]], params);
                 if decoded[3] > min_alpha {
@@ -690,6 +719,59 @@ pub const FIRST_HOUR_BOSS_DESCRIPTORS: &[BossDescriptor] = &[
     },
 ];
 
+/// Clean-room first-hour character title-card descriptor table (`UNVERIFIED` host descriptors;
+/// zero verbatim Gearbox flavor text, `AGENTS.md` rule 1).
+pub const FIRST_HOUR_CHARACTER_DESCRIPTORS: &[BossDescriptor] = &[
+    BossDescriptor {
+        slug: "sir_hammerlock",
+        display_name: "Sir Hammerlock",
+        neutral_subtitle: "Frontier naturalist and field scholar",
+        cooked_names_texture: "Tex_TCNames_Hammerlockr",
+        cooked_bg_texture: "Tex_TCBackgrounds_Hammerlockr",
+        region_map: "SouthernShelf_P",
+    },
+    BossDescriptor {
+        slug: "claptrap",
+        display_name: "Claptrap",
+        neutral_subtitle: "Windshear steward unit",
+        cooked_names_texture: "Tex_TCNames_Claptrap",
+        cooked_bg_texture: "Tex_TCBackgrounds_Claptrap",
+        region_map: "Glacial_P",
+    },
+    BossDescriptor {
+        slug: "moxxi",
+        display_name: "Moxxi",
+        neutral_subtitle: "Sanctuary lounge proprietor",
+        cooked_names_texture: "Tex_TCNames_Moxxi",
+        cooked_bg_texture: "Tex_TCBackgrounds_Moxxi",
+        region_map: "Sanctuary_P",
+    },
+    BossDescriptor {
+        slug: "marcus",
+        display_name: "Marcus",
+        neutral_subtitle: "Sanctuary munitions merchant",
+        cooked_names_texture: "Tex_TCNames_Marcus",
+        cooked_bg_texture: "Tex_TCBackgrounds_Marcus",
+        region_map: "Sanctuary_P",
+    },
+    BossDescriptor {
+        slug: "zed",
+        display_name: "Dr. Zed",
+        neutral_subtitle: "Sanctuary field clinic medic",
+        cooked_names_texture: "Tex_TCNames_DrZed",
+        cooked_bg_texture: "Tex_TCBackgrounds_DrZed",
+        region_map: "Sanctuary_P",
+    },
+    BossDescriptor {
+        slug: "scooter",
+        display_name: "Scooter",
+        neutral_subtitle: "Sanctuary garage mechanic",
+        cooked_names_texture: "Tex_TCNames_Scooter",
+        cooked_bg_texture: "Tex_TCBackgrounds_Scooter",
+        region_map: "Sanctuary_P",
+    },
+];
+
 /// Looks up a first-hour [`BossDescriptor`] by boss name, alias, or cooked asset stem.
 pub fn lookup_boss_descriptor(raw: &str) -> Option<&'static BossDescriptor> {
     let slug = normalize_boss_slug(raw);
@@ -699,6 +781,291 @@ pub fn lookup_boss_descriptor(raw: &str) -> Option<&'static BossDescriptor> {
     FIRST_HOUR_BOSS_DESCRIPTORS
         .iter()
         .find(|d| d.slug == slug)
+}
+
+/// Looks up a first-hour character [`BossDescriptor`] (Sir Hammerlock, Claptrap, Moxxi, Marcus,
+/// Dr. Zed, Scooter) by name, alias, or cooked asset stem (`UNVERIFIED`).
+pub fn lookup_character_descriptor(raw: &str) -> Option<&'static BossDescriptor> {
+    let slug = normalize_boss_slug(raw);
+    if slug.is_empty() {
+        return None;
+    }
+    FIRST_HOUR_CHARACTER_DESCRIPTORS
+        .iter()
+        .find(|d| d.slug == slug)
+}
+
+/// Looks up any first-hour title-card descriptor across both [`FIRST_HOUR_BOSS_DESCRIPTORS`] and
+/// [`FIRST_HOUR_CHARACTER_DESCRIPTORS`] (`UNVERIFIED`).
+pub fn lookup_first_hour_titlecard_descriptor(raw: &str) -> Option<&'static BossDescriptor> {
+    lookup_boss_descriptor(raw).or_else(|| lookup_character_descriptor(raw))
+}
+
+/// Minimum/maximum finite texture aspect ratio accepted by [`sanitize_titlecard_aspect`]
+/// (`UNVERIFIED` host crop guard).
+pub const TITLECARD_MIN_ASPECT: f32 = 0.25;
+pub const TITLECARD_MAX_ASPECT: f32 = 4.0;
+pub const TITLECARD_DEFAULT_ASPECT: f32 = 2.0;
+
+/// Strict right-edge normalized screen X limit keeping left-column title-card art clear of the
+/// right-half 3D boss/character silhouette (`UNVERIFIED` host framing).
+pub const TITLECARD_LEFT_COLUMN_MAX_X_NORM: f32 = 0.48;
+
+/// Sanitizes an arbitrary texture aspect ratio into `[0.25, 4.0]`, replacing `NaN`, `±Inf`, or
+/// non-positive inputs with [`TITLECARD_DEFAULT_ASPECT`] (`UNVERIFIED`).
+pub fn sanitize_titlecard_aspect(raw_aspect: f32) -> f32 {
+    if raw_aspect.is_finite() && raw_aspect > 0.0 {
+        raw_aspect.clamp(TITLECARD_MIN_ASPECT, TITLECARD_MAX_ASPECT)
+    } else {
+        TITLECARD_DEFAULT_ASPECT
+    }
+}
+
+/// Bounded screen-space quad rect and UV crop range computed by [`compute_titlecard_layout`]
+/// (`UNVERIFIED` host framing).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TitleCardQuadRect {
+    pub center_x_px: f32,
+    pub center_y_px: f32,
+    pub half_w_px: f32,
+    pub half_h_px: f32,
+    pub uv_u0: f32,
+    pub uv_v0: f32,
+    pub uv_u1: f32,
+    pub uv_v1: f32,
+    pub slant_deg: f32,
+    pub alpha: f32,
+    pub visible: bool,
+}
+
+impl TitleCardQuadRect {
+    /// Axis-aligned horizontal screen bounds `(min_x_px, max_x_px)` accounting for `slant_deg`.
+    pub fn rotated_x_bounds(&self) -> (f32, f32) {
+        let rad = f64::from(if self.slant_deg.is_finite() {
+            self.slant_deg
+        } else {
+            0.0
+        })
+        .to_radians();
+        let c = cos_f64(rad).abs() as f32;
+        let s = sin_f64(rad).abs() as f32;
+        let ext_x = self.half_w_px * c + self.half_h_px * s;
+        (self.center_x_px - ext_x, self.center_x_px + ext_x)
+    }
+}
+
+/// Finite-guarded viewport layout for one boss/character title-card frame (`UNVERIFIED` host
+/// framing calibration).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TitleCardLayout {
+    pub viewport_w: u32,
+    pub viewport_h: u32,
+    pub bar_height_px: f32,
+    pub backdrop: TitleCardQuadRect,
+    pub title: TitleCardQuadRect,
+    pub flavor: TitleCardQuadRect,
+}
+
+/// Computes a finite-guarded, aspect-clamped, left-column-bounded title-card layout for the given
+/// viewport and normalized choreography progress (`UNVERIFIED` host framing). Returns `None` for
+/// zero-sized viewports.
+pub fn compute_titlecard_layout(
+    viewport_w: u32,
+    viewport_h: u32,
+    progress: f32,
+    names_aspect: f32,
+    backdrop_aspect: f32,
+) -> Option<TitleCardLayout> {
+    if viewport_w == 0 || viewport_h == 0 {
+        return None;
+    }
+    let w = viewport_w as f32;
+    let h = viewport_h as f32;
+    let choreo = compute_choreography(progress);
+    let safe_names_aspect = sanitize_titlecard_aspect(names_aspect);
+    let safe_bg_aspect = sanitize_titlecard_aspect(backdrop_aspect);
+    let max_left_x = w * TITLECARD_LEFT_COLUMN_MAX_X_NORM;
+
+    // Backdrop quad with bounded aspect height and clamped UV crop `[0.0, 1.0]`.
+    let bg_hw = (0.30 * w).min(max_left_x);
+    let bg_hh = ((bg_hw * 2.0) / safe_bg_aspect * 0.5).min(0.28 * h);
+    let bg_cx = (0.28 + choreo.backdrop_offset_x) * w;
+    let bg_cy = 0.62 * h;
+    let backdrop = TitleCardQuadRect {
+        center_x_px: bg_cx.clamp(-w, max_left_x),
+        center_y_px: bg_cy.clamp(0.0, h),
+        half_w_px: bg_hw.max(1.0),
+        half_h_px: bg_hh.max(1.0),
+        uv_u0: 0.0,
+        uv_v0: 0.0,
+        uv_u1: 1.0,
+        uv_v1: 1.0,
+        slant_deg: 0.0,
+        alpha: choreo.backdrop_alpha.clamp(0.0, 1.0),
+        visible: choreo.backdrop_alpha > 0.002,
+    };
+
+    // Helper clamping rotated left-column title/flavor quads so their right edge never crosses
+    // `TITLECARD_LEFT_COLUMN_MAX_X_NORM` at steady hold.
+    let fit_text_quad = |base_w: f32,
+                         max_h: f32,
+                         cx_raw: f32,
+                         cy_raw: f32,
+                         v0: f32,
+                         v1: f32,
+                         slant_deg: f32,
+                         alpha: f32,
+                         visible: bool| {
+        let safe_w = base_w.max(1.0).min(w * 0.44);
+        let safe_h = (safe_w / safe_names_aspect).clamp(1.0, max_h.max(1.0));
+        let mut rect = TitleCardQuadRect {
+            center_x_px: cx_raw.clamp(-w, max_left_x),
+            center_y_px: cy_raw.clamp(0.0, h),
+            half_w_px: safe_w * 0.5,
+            half_h_px: safe_h * 0.5,
+            uv_u0: 0.0,
+            uv_v0: v0.clamp(0.0, 1.0),
+            uv_u1: 1.0,
+            uv_v1: v1.clamp(0.0, 1.0),
+            slant_deg,
+            alpha: alpha.clamp(0.0, 1.0),
+            visible,
+        };
+        let (_, max_x) = rect.rotated_x_bounds();
+        if max_x > max_left_x {
+            rect.center_x_px -= max_x - max_left_x;
+        }
+        rect
+    };
+
+    let title = fit_text_quad(
+        0.39 * w,
+        0.42 * h,
+        (0.205 + choreo.title_offset_x) * w,
+        0.525 * h,
+        0.0,
+        0.5,
+        choreo.title_slant_deg,
+        choreo.title_alpha,
+        choreo.title_visible,
+    );
+    let safe_flavor_scale = if choreo.flavor_scale.is_finite() {
+        choreo.flavor_scale.clamp(0.5, 1.5)
+    } else {
+        1.0
+    };
+    let flavor = fit_text_quad(
+        0.35 * safe_flavor_scale * w,
+        0.36 * h,
+        (0.235 + choreo.flavor_offset_x) * w,
+        0.705 * h,
+        0.5,
+        1.0,
+        choreo.flavor_slant_deg,
+        choreo.flavor_alpha,
+        choreo.flavor_visible,
+    );
+    let bar_height_px = (choreo.bar_height_frac * h).clamp(0.0, h * 0.25);
+
+    Some(TitleCardLayout {
+        viewport_w,
+        viewport_h,
+        bar_height_px,
+        backdrop,
+        title,
+        flavor,
+    })
+}
+
+/// Deterministic fallback banner metadata used when cooked `Prop_TitleCard_02` textures are not
+/// present (e.g. synthetic runs or missing optional UPKs; **UNVERIFIED** host fallback, zero
+/// verbatim Gearbox flavor text).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TitleCardFallbackBanner {
+    pub slug: String,
+    pub display_name: String,
+    pub neutral_subtitle: String,
+    pub is_boss: bool,
+    pub cooked_names_texture: String,
+    pub cooked_bg_texture: String,
+    pub region_map: String,
+    pub accent_rgba: [f32; 4],
+    pub uses_fallback: bool,
+}
+
+/// Resolves deterministic [`TitleCardFallbackBanner`] metadata for any boss, character, or
+/// arbitrary synthetic identifier without panicking on empty or non-ASCII inputs (`UNVERIFIED`).
+pub fn resolve_titlecard_fallback_banner(raw: &str) -> TitleCardFallbackBanner {
+    let slug = normalize_boss_slug(raw);
+    if let Some(desc) = FIRST_HOUR_BOSS_DESCRIPTORS.iter().find(|d| d.slug == slug) {
+        return TitleCardFallbackBanner {
+            slug: desc.slug.to_string(),
+            display_name: desc.display_name.to_string(),
+            neutral_subtitle: desc.neutral_subtitle.to_string(),
+            is_boss: true,
+            cooked_names_texture: desc.cooked_names_texture.to_string(),
+            cooked_bg_texture: desc.cooked_bg_texture.to_string(),
+            region_map: desc.region_map.to_string(),
+            accent_rgba: [1.0, 0.42, 0.12, 1.0],
+            uses_fallback: true,
+        };
+    }
+    if let Some(desc) = FIRST_HOUR_CHARACTER_DESCRIPTORS
+        .iter()
+        .find(|d| d.slug == slug)
+    {
+        return TitleCardFallbackBanner {
+            slug: desc.slug.to_string(),
+            display_name: desc.display_name.to_string(),
+            neutral_subtitle: desc.neutral_subtitle.to_string(),
+            is_boss: false,
+            cooked_names_texture: desc.cooked_names_texture.to_string(),
+            cooked_bg_texture: desc.cooked_bg_texture.to_string(),
+            region_map: desc.region_map.to_string(),
+            accent_rgba: [0.28, 0.72, 0.96, 1.0],
+            uses_fallback: true,
+        };
+    }
+
+    let safe_slug = if slug.is_empty() {
+        "unknown_encounter".to_string()
+    } else {
+        slug
+    };
+    let display_name = if raw.trim().is_empty() {
+        "Unknown Encounter".to_string()
+    } else {
+        raw.trim().chars().take(64).collect()
+    };
+    TitleCardFallbackBanner {
+        slug: safe_slug,
+        display_name,
+        neutral_subtitle: "Fallback title-card banner (cooked texture unavailable)".to_string(),
+        is_boss: false,
+        cooked_names_texture: String::new(),
+        cooked_bg_texture: String::new(),
+        region_map: "Glacial_P".to_string(),
+        accent_rgba: [0.85, 0.85, 0.88, 1.0],
+        uses_fallback: true,
+    }
+}
+
+fn sanitize_non_neg_finite(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
+fn sanitize_finite_color4(c: [f32; 4], max_ch: f32) -> [f32; 4] {
+    let lim = if max_ch.is_finite() && max_ch > 0.0 {
+        max_ch
+    } else {
+        1.0
+    };
+    [
+        sanitize_non_neg_finite(c[0]).min(lim),
+        sanitize_non_neg_finite(c[1]).min(lim),
+        sanitize_non_neg_finite(c[2]).min(lim),
+        sanitize_non_neg_finite(c[3]).min(1.0),
+    ]
 }
 
 /// Evaluates the anti-aliased DXT1 silhouette mask alpha ramp
@@ -781,14 +1148,18 @@ pub fn decode_tctext_pixel(raw_rgb: [u8; 3], params: &TcTextOverlayParams) -> [f
 
     let mut out = [0.0f32; 3];
     for i in 0..3 {
-        let ca = params.color_a[i].max(0.0);
-        let cb = params.color_b[i].max(0.0);
-        let cc = params.color_c[i].max(0.0);
-        let pc = params.patch_color[i].max(0.0);
+        let ca = sanitize_non_neg_finite(params.color_a[i]);
+        let cb = sanitize_non_neg_finite(params.color_b[i]);
+        let cc = sanitize_non_neg_finite(params.color_c[i]);
+        let pc = sanitize_non_neg_finite(params.patch_color[i]);
         let ab = ca + (cb - ca) * mr;
         let base = (mr * cc) + (ab - mr * cc) * mg;
         let emissive = base + (pc - base) * patch_w;
-        out[i] = emissive.clamp(0.0, 4.0);
+        out[i] = if emissive.is_finite() {
+            emissive.clamp(0.0, 4.0)
+        } else {
+            0.0
+        };
     }
 
     [out[0], out[1], out[2], opacity]
@@ -845,6 +1216,10 @@ pub fn normalize_boss_slug(raw: &str) -> String {
         "claptrap" | "cl4ptp" | "cl4ptr4p" | "interplanetaryninjassassinclaptrap" => {
             return "claptrap".to_string();
         }
+        "moxxi" | "madmoxxi" => return "moxxi".to_string(),
+        "marcus" | "marcuskincaid" => return "marcus".to_string(),
+        "zed" | "drzed" | "doctorzed" => return "zed".to_string(),
+        "scooter" => return "scooter".to_string(),
         "maya" | "siren" => return "maya".to_string(),
         "badmaw" | "badmaw2" => return "bad_maw".to_string(),
         "midgemong" => return "midge_mong".to_string(),
@@ -952,6 +1327,7 @@ fn preferred_dynamic_packages_for_boss(boss_slug: &str) -> &'static [&'static st
         "warden" => &["DamTop_Dynamic.upk", "Dam_Dynamic.upk"],
         "wilhelm" => &["TundraTrain_Dynamic.upk"],
         "marcus" => &["Glacial_Dynamic.upk", "Sanctuary_Dynamic.upk"],
+        "moxxi" | "zed" | "scooter" => &["Sanctuary_Dynamic.upk"],
         _ => &[],
     }
 }
@@ -2377,6 +2753,12 @@ impl TitleCardTextureRenderer {
             let cy = 0.62 * h;
             let hw = 0.30 * w;
             let hh = 0.25 * h;
+            let safe_splat = sanitize_finite_color4(gpu_boss.bg_params.splat_color, 4.0);
+            let safe_fade = if gpu_boss.bg_params.fade.is_finite() {
+                gpu_boss.bg_params.fade.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
             let bytes = pack_vec4_array([
                 [cx, cy, hw, hh],
                 [
@@ -2385,12 +2767,7 @@ impl TitleCardTextureRenderer {
                     choreo.backdrop_alpha,
                     if gpu_boss.has_grunge { 1.0 } else { 0.0 },
                 ],
-                [
-                    gpu_boss.bg_params.splat_color[0],
-                    gpu_boss.bg_params.splat_color[1],
-                    gpu_boss.bg_params.splat_color[2],
-                    gpu_boss.bg_params.fade,
-                ],
+                [safe_splat[0], safe_splat[1], safe_splat[2], safe_fade],
             ]);
             queue.write_buffer(&self.backdrop_uniform, 0, &bytes);
         }
@@ -2410,10 +2787,10 @@ impl TitleCardTextureRenderer {
                 [cx, cy, quad_w * 0.5, quad_h * 0.5],
                 [inv_w, inv_h, cos_a, sin_a],
                 [0.0, 0.5, choreo.title_alpha, 0.0],
-                gpu_boss.title_params.color_a,
-                gpu_boss.title_params.color_b,
-                gpu_boss.title_params.color_c,
-                gpu_boss.title_params.patch_color,
+                sanitize_finite_color4(gpu_boss.title_params.color_a, 4.0),
+                sanitize_finite_color4(gpu_boss.title_params.color_b, 4.0),
+                sanitize_finite_color4(gpu_boss.title_params.color_c, 4.0),
+                sanitize_finite_color4(gpu_boss.title_params.patch_color, 4.0),
             ]);
             queue.write_buffer(&self.title_uniform, 0, &bytes);
         }
@@ -2432,10 +2809,10 @@ impl TitleCardTextureRenderer {
                 [cx, cy, quad_w * 0.5, quad_h * 0.5],
                 [inv_w, inv_h, cos_a, sin_a],
                 [0.5, 1.0, choreo.flavor_alpha, 0.0],
-                gpu_boss.flavor_params.color_a,
-                gpu_boss.flavor_params.color_b,
-                gpu_boss.flavor_params.color_c,
-                gpu_boss.flavor_params.patch_color,
+                sanitize_finite_color4(gpu_boss.flavor_params.color_a, 4.0),
+                sanitize_finite_color4(gpu_boss.flavor_params.color_b, 4.0),
+                sanitize_finite_color4(gpu_boss.flavor_params.color_c, 4.0),
+                sanitize_finite_color4(gpu_boss.flavor_params.patch_color, 4.0),
             ]);
             queue.write_buffer(&self.flavor_uniform, 0, &bytes);
         }
@@ -2450,10 +2827,11 @@ impl TitleCardTextureRenderer {
                 srgb_u8_to_linear(10),
                 1.0,
             ];
+            let safe_splat = sanitize_finite_color4(gpu_boss.bg_params.splat_color, 1.0);
             let rule_lin = [
-                gpu_boss.bg_params.splat_color[0].clamp(0.0, 1.0),
-                gpu_boss.bg_params.splat_color[1].clamp(0.0, 1.0),
-                gpu_boss.bg_params.splat_color[2].clamp(0.0, 1.0),
+                safe_splat[0],
+                safe_splat[1],
+                safe_splat[2],
                 0.85 * choreo.backdrop_alpha,
             ];
             let rule_h = (h * 0.003).clamp(1.5, 3.0);
