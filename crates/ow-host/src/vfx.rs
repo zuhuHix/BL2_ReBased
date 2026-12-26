@@ -8366,7 +8366,8 @@ pub fn build_screen_splat_vertices_into(
             16.0 / 9.0
         };
         let color = [0.84_f32, 0.91, 0.98, s.alpha.clamp(0.0, 0.36)];
-        let packed_style_y = f32::from(s.subuv_tile % 16) + s.melt.clamp(0.0, 1.0) * 0.98;
+        let melt = if s.melt.is_finite() { s.melt.clamp(0.0, 1.0) } else { 0.0 };
+        let packed_style_y = f32::from(s.subuv_tile % 16) + melt * 0.98;
         let style = [mode, packed_style_y];
         let corners = [(-1.0_f64, -1.0_f64), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
         for (u, v) in corners {
