@@ -2983,18 +2983,21 @@ impl PlayWorld {
                 } else {
                     scaled_damage
                 };
+                let was_staggered_before = director
+                    .enemy(entity_id)
+                    .is_some_and(crate::ai::WorldEnemyInstance::is_staggered);
+                let hit_impact = if incoming_origin.is_some_and(|(_, is_splash)| is_splash) {
+                    crate::ai::EnemyHitImpactKind::ExplosiveHeavy
+                } else if is_crit {
+                    crate::ai::EnemyHitImpactKind::CriticalHit
+                } else {
+                    crate::ai::EnemyHitImpactKind::BodyHit
+                };
                 let (outcome, was_shield_blocked) =
                     if let Some((shooter_origin, is_splash)) = incoming_origin
                         && !pre_multiplied_dot
                     {
                         let blocks_before = director.pending_shield_blocks().len();
-                        let impact = if is_splash {
-                            crate::ai::EnemyHitImpactKind::ExplosiveHeavy
-                        } else if is_crit {
-                            crate::ai::EnemyHitImpactKind::CriticalHit
-                        } else {
-                            crate::ai::EnemyHitImpactKind::BodyHit
-                        };
                         let shield_hit_zone = if is_crit {
                             crate::ai::EnemyShieldHitZone::Head
                         } else if let Some(hp) = hit_pos
@@ -3010,7 +3013,7 @@ impl PlayWorld {
                             entity_id,
                             director_damage,
                             element,
-                            impact,
+                            hit_impact,
                             shooter_origin,
                             is_splash || host_phaselocked,
                             shield_hit_zone,
@@ -3029,16 +3032,38 @@ impl PlayWorld {
                 if outcome.killed {
                     let _ = director.trigger_death_collapse(entity_id);
                 } else if !pre_multiplied_dot && !was_shield_blocked {
-                    // Trigger hit-flinch / stagger and knockback impulse away from the player on crits or heavy hits.
-                    let max_hp = director.enemy(entity_id).map_or(100.0, |e| e.max_hp.max(1.0));
-                    if is_crit || outcome.total_damage >= max_hp * 0.12 {
-                        let dir_xy = [
-                            enemy_loc[0] - self.mover.location[0],
-                            enemy_loc[1] - self.mover.location[1],
-                        ];
-                        let impulse_spd = if is_crit { 220.0 } else { 145.0 };
-                        let flinch_sec = if is_crit { 0.45 } else { 0.25 };
-                        let _ = director.trigger_hit_flinch(entity_id, dir_xy, impulse_spd, flinch_sec);
+                    // Wave 36 (#1501): route live hit-stagger & crit-flinch cleanly through
+                    // `resolve_stagger_window` -> `trigger_hit_flinch` / `apply_stagger` so every
+                    // archetype (Bullymongs, Bandits, Psychos, Skags, Bruisers, Nomads, Bad Maw)
+                    // honors its poise threshold and post-stagger immunity window (`UNVERIFIED`).
+                    let src_xy = incoming_origin
+                        .map(|(orig, _)| [orig[0], orig[1]])
+                        .filter(|xy| xy[0].is_finite() && xy[1].is_finite())
+                        .unwrap_or([self.mover.location[0], self.mover.location[1]]);
+                    let dir_xy = [enemy_loc[0] - src_xy[0], enemy_loc[1] - src_xy[1]];
+                    let impulse_spd = match hit_impact {
+                        crate::ai::EnemyHitImpactKind::ExplosiveHeavy => 240.0,
+                        crate::ai::EnemyHitImpactKind::CriticalHit => 220.0,
+                        crate::ai::EnemyHitImpactKind::ShotgunBlast
+                        | crate::ai::EnemyHitImpactKind::MeleeImpact => 165.0,
+                        crate::ai::EnemyHitImpactKind::BodyHit => 145.0,
+                    };
+                    if let Some(stagger_sec) =
+                        director.resolve_stagger_window(entity_id, outcome.total_damage, hit_impact)
+                    {
+                        if !director.trigger_hit_flinch(entity_id, dir_xy, impulse_spd, stagger_sec)
+                        {
+                            let _ = director.apply_stagger(entity_id, stagger_sec);
+                        }
+                    } else if !was_staggered_before
+                        && director
+                            .enemy(entity_id)
+                            .is_some_and(crate::ai::WorldEnemyInstance::is_staggered)
+                    {
+                        // `apply_damage_from_origin_with_zone` just staggered this enemy on this
+                        // hit; apply horizontal knockback impulse without altering its stagger
+                        // duration or immunity window (`UNVERIFIED`).
+                        let _ = director.trigger_hit_flinch(entity_id, dir_xy, impulse_spd, 0.0);
                     }
                 }
                 let pending_sfx = director.drain_pending_sfx_events();
@@ -3167,12 +3192,17 @@ impl PlayWorld {
                     impact_pos,
                     1_800.0,
                 );
+                self.with_wave36_juice_mut(|st| {
+                    st.inline_shield_blocks_this_tick =
+                        st.inline_shield_blocks_this_tick.saturating_add(1);
+                });
             }
             self.trigger_hitmarker_with_kind(
                 crate::overlay::HitmarkerKind::Blocked,
                 false,
                 None,
             );
+            self.flush_live_combat_juice();
             return Some(outcome);
         }
         if let Some((ref bid, ref mid, cur_hp, cur_max_hp)) = boss_sync
@@ -3435,6 +3465,7 @@ impl PlayWorld {
             );
             self.handle_world_enemy_kill(entity_id, archetype, enemy_loc, outcome.loot.clone());
         }
+        self.flush_live_combat_juice();
         Some(outcome)
     }
 
@@ -4116,6 +4147,52 @@ impl PlayWorld {
                 let _ = d.trigger_death_collapse(entity_id);
             }
             self.handle_world_enemy_kill(entity_id, archetype, loc, loot);
+        }
+
+        // Wave 36 (#1501): drain `LiveCombatJuiceFrame` (throttled Wwise combat barks, bounded
+        // frontal riot-shield deflection feedback, spatial SFX, and overflow telemetry) alongside
+        // any barks drained into `report.combat_barks` during `step_with_collision` (`UNVERIFIED`).
+        let mut juice_frame = self
+            .world_encounters
+            .as_mut()
+            .map(crate::ai::WorldEncounterDirector::drain_live_combat_juice_frame)
+            .unwrap_or_default();
+        if !report.combat_barks.is_empty() {
+            let mut merged_barks: Vec<crate::ai::LiveCombatBarkDispatch> = report
+                .combat_barks
+                .into_iter()
+                .map(|event| crate::ai::LiveCombatBarkDispatch {
+                    wwise: event.wwise_route(),
+                    event,
+                })
+                .collect();
+            for extra in juice_frame.barks {
+                if merged_barks.len() < crate::ai::MAX_PENDING_BARKS {
+                    merged_barks.push(extra);
+                } else if let Some((lowest_idx, lowest_prio)) = merged_barks
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|&(_, existing)| existing.event.priority)
+                    .map(|(idx, existing)| (idx, existing.event.priority))
+                    && extra.event.priority > lowest_prio
+                {
+                    merged_barks.remove(lowest_idx);
+                    merged_barks.push(extra);
+                    juice_frame.evicted_barks_priority =
+                        juice_frame.evicted_barks_priority.saturating_add(1);
+                } else {
+                    juice_frame.dropped_barks_queue_cap =
+                        juice_frame.dropped_barks_queue_cap.saturating_add(1);
+                }
+            }
+            juice_frame.barks = merged_barks;
+        }
+        if !juice_frame.is_empty() {
+            self.route_live_combat_juice_frame(juice_frame, Some(frame_visuals));
+        } else {
+            self.with_wave36_juice_mut(|st| {
+                st.inline_shield_blocks_this_tick = 0;
+            });
         }
 
         // Process boss & elite windup telegraphs (Big Bertha cannon, Bewm MIRV grenade, Flynt Flame Cloak;
@@ -6694,6 +6771,14 @@ impl PlayWorld {
                         0.0,
                         Some(hit_pt),
                     );
+                    // Wave 36 (#1501): Phaselock BossInstantBlast also staggers & exposes Bad Maw's
+                    // frontal riot shield cleanly (honoring stagger immunity; `UNVERIFIED`).
+                    if let Some(director) = self.world_encounters.as_mut() {
+                        let _ = director.apply_stagger(
+                            u64::from(plan.target_id),
+                            crate::ai::BL2_STAGGER_REST_TIME_MIN_SEC,
+                        );
+                    }
                 }
                 self.set_status_toast("Phaselock: Boss Blast!");
                 self.trigger_maya_phaselock_capstones_at(
@@ -7682,6 +7767,436 @@ impl PlayWorld {
             let _ = self.assign_squad_cover_for_enemy(id, pos, role);
         }
     }
+
+    // ---------------------------------------------------------------------------------------------
+    // Wave 36 (#1501): Live Combat Barks, Riot Shield Ricochet Feedback, Bad Maw Gatekeeper
+    // Encounter & Archetype Stagger Live Hooks (`UNVERIFIED` host stand-in tunings)
+    // ---------------------------------------------------------------------------------------------
+
+    fn wave36_juice_key(&self) -> usize {
+        std::rc::Rc::as_ptr(&self.stats) as usize
+    }
+
+    fn with_wave36_juice_mut<R>(&self, f: impl FnOnce(&mut Wave36CombatJuiceState) -> R) -> R {
+        let key = self.wave36_juice_key();
+        let weak = std::rc::Rc::downgrade(&self.stats);
+        WAVE36_COMBAT_JUICE_STATE.with(|cell| {
+            let mut map = cell.borrow_mut();
+            map.retain(|_, v| v.stats_weak.upgrade().is_some());
+            if !map.contains_key(&key) && map.len() >= MAX_WAVE36_COMBAT_WORLDS {
+                if let Some(first_key) = map.keys().next().copied() {
+                    map.remove(&first_key);
+                }
+            }
+            let entry = map
+                .entry(key)
+                .or_insert_with(|| Wave36CombatJuiceState::new(weak.clone()));
+            if !entry.stats_weak.ptr_eq(&weak) {
+                *entry = Wave36CombatJuiceState::new(weak);
+            }
+            f(entry)
+        })
+    }
+
+    fn with_wave36_juice_ref<R>(&self, f: impl FnOnce(Option<&Wave36CombatJuiceState>) -> R) -> R {
+        let key = self.wave36_juice_key();
+        let weak = std::rc::Rc::downgrade(&self.stats);
+        WAVE36_COMBAT_JUICE_STATE.with(|cell| {
+            let map = cell.borrow();
+            let entry = map.get(&key).filter(|e| e.stats_weak.ptr_eq(&weak));
+            f(entry)
+        })
+    }
+
+    /// Routes one drained [`crate::ai::LiveCombatJuiceFrame`] into `PlayWorld`'s audio/cue bridge,
+    /// metallic riot-shield ricochet VFX/SFX pipelines, and bounded Wave 36 telemetry queues
+    /// (`UNVERIFIED` host stand-in).
+    fn route_live_combat_juice_frame(
+        &mut self,
+        juice: crate::ai::LiveCombatJuiceFrame,
+        mut frame_visuals: Option<&mut ProjectileVisualFrame>,
+    ) {
+        // 1. Forward finite spatial SFX events emitted inside the frame bundle (capped).
+        for sfx in juice.sfx_events {
+            if !sfx.position_uu.iter().all(|c| c.is_finite())
+                || !sfx.gain.is_finite()
+                || !sfx.max_distance_uu.is_finite()
+                || sfx.max_distance_uu <= 0.0
+            {
+                continue;
+            }
+            if self.pending_world_sfx_events.len() < MAX_PENDING_WORLD_SFX_EVENTS {
+                self.pending_world_sfx_events.push(sfx);
+            }
+        }
+
+        // 2. Route throttled `LiveCombatBarkDispatch` entries into `PlayWorld`'s spatial audio/cue
+        //    bridge with strict finite-position guards and a per-tick audio cap (`UNVERIFIED`).
+        let mut audio_barks_emitted_this_tick: usize = 0;
+        let mut valid_barks: Vec<crate::ai::LiveCombatBarkDispatch> = Vec::new();
+        let mut dropped_non_finite: u64 = 0;
+        for bark in juice.barks {
+            if !bark.event.position_uu.iter().all(|c| c.is_finite())
+                || !bark.event.emitted_at_sim_sec.is_finite()
+                || !bark.event.max_audible_distance_uu.is_finite()
+                || bark.event.max_audible_distance_uu <= 0.0
+                || !bark.wwise.max_audible_distance_uu.is_finite()
+                || bark.wwise.max_audible_distance_uu <= 0.0
+            {
+                dropped_non_finite = dropped_non_finite.saturating_add(1);
+                continue;
+            }
+            if audio_barks_emitted_this_tick < MAX_WAVE36_AUDIO_BARKS_PER_TICK {
+                let gain = match bark.wwise.priority {
+                    crate::ai::EnemyBarkPriority::Boss => 0.95,
+                    crate::ai::EnemyBarkPriority::Urgent => 0.88,
+                    crate::ai::EnemyBarkPriority::Tactical => 0.80,
+                    crate::ai::EnemyBarkPriority::Ambient => 0.72,
+                };
+                let max_dist = bark.wwise.max_audible_distance_uu.clamp(600.0, 6_000.0);
+                if self.pending_world_sfx_events.len() < MAX_PENDING_WORLD_SFX_EVENTS {
+                    self.pending_world_sfx_events.push(
+                        crate::early_campaign::StoryWorldSfxEvent {
+                            event_name: bark.wwise.voice_bank_tag,
+                            position_uu: bark.event.position_uu,
+                            gain,
+                            max_distance_uu: max_dist,
+                        },
+                    );
+                }
+                match bark.event.kind {
+                    crate::ai::EnemyCombatBarkKind::BossPhaseShift => {
+                        self.push_wave14_spatial_audio_cue(
+                            PlayAudioCue::BadassEnemySpawnHorn,
+                            bark.event.position_uu,
+                            max_dist,
+                        );
+                    }
+                    crate::ai::EnemyCombatBarkKind::DeathCry => {
+                        self.push_wave14_spatial_audio_cue(
+                            PlayAudioCue::EnemyDeath,
+                            bark.event.position_uu,
+                            max_dist,
+                        );
+                    }
+                    crate::ai::EnemyCombatBarkKind::ThrowingGrenade => {
+                        self.push_wave14_spatial_audio_cue(
+                            PlayAudioCue::GrenadeThrow,
+                            bark.event.position_uu,
+                            max_dist,
+                        );
+                    }
+                    _ => {}
+                }
+                audio_barks_emitted_this_tick = audio_barks_emitted_this_tick.saturating_add(1);
+            }
+            valid_barks.push(bark);
+        }
+
+        // 3. Route `LiveShieldBlockFeedback` into metallic ricochet spark VFX + clang audio cue
+        //    (avoiding duplicate Wave 13 VFX / audio when `damage_world_enemy_inner` already
+        //    emitted inline cues on this same tick; `UNVERIFIED`).
+        let mut inline_budget = self.with_wave36_juice_mut(|st| {
+            let prev = st.inline_shield_blocks_this_tick;
+            st.inline_shield_blocks_this_tick = 0;
+            prev
+        });
+        let eye = self.mover.eye();
+        let mut valid_blocks: Vec<crate::ai::LiveShieldBlockFeedback> = Vec::new();
+        for block in juice.shield_blocks {
+            if !block.event.hit_origin_uu.iter().all(|c| c.is_finite())
+                || !block.event.facing_dot.is_finite()
+                || !block.max_audible_distance_uu.is_finite()
+                || block.max_audible_distance_uu <= 0.0
+            {
+                continue;
+            }
+            let shield_anchor = self
+                .world_encounters
+                .as_ref()
+                .and_then(|d| d.enemy(block.event.entity_id))
+                .map(|e| e.location)
+                .filter(|loc| loc.iter().all(|c| c.is_finite()))
+                .unwrap_or([
+                    f64::from(block.event.hit_origin_uu[0]),
+                    f64::from(block.event.hit_origin_uu[1]),
+                    f64::from(block.event.hit_origin_uu[2]),
+                ]);
+            let hit_pos = [
+                shield_anchor[0] as f32,
+                shield_anchor[1] as f32,
+                (shield_anchor[2] + 44.0) as f32,
+            ];
+            if !hit_pos.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            let src_pos = [
+                f64::from(block.event.hit_origin_uu[0]),
+                f64::from(block.event.hit_origin_uu[1]),
+                f64::from(block.event.hit_origin_uu[2]),
+            ];
+            let ref_origin = if src_pos.iter().all(|c| c.is_finite()) {
+                src_pos
+            } else {
+                eye
+            };
+            let shield_normal = if ref_origin.iter().all(|c| c.is_finite()) {
+                let dx = ref_origin[0] - shield_anchor[0];
+                let dy = ref_origin[1] - shield_anchor[1];
+                let dz = (ref_origin[2] - shield_anchor[2]) * 0.25;
+                let len = sqrt_f64(dx * dx + dy * dy + dz * dz);
+                if len.is_finite() && len > 1e-4 {
+                    [(dx / len) as f32, (dy / len) as f32, (dz / len) as f32]
+                } else {
+                    [0.0, 0.0, 1.0]
+                }
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+            if let Some(vis) = frame_visuals.as_deref_mut() {
+                vis.impacts
+                    .push((hit_pos, shield_normal, DamageElement::Normal));
+            }
+            if inline_budget > 0 {
+                inline_budget -= 1;
+            } else {
+                let max_dist = block.max_audible_distance_uu.clamp(800.0, 4_200.0);
+                self.push_wave13_vfx_event(super::world_impl_b::Wave13VfxEvent::RiotShieldDeflect {
+                    hit_pos,
+                    shield_normal,
+                });
+                self.push_audio_cue(PlayAudioCue::BulletImpactMetal);
+                self.push_audio_cue(PlayAudioCue::RiotShieldRicochet);
+                self.push_wave14_spatial_audio_cue(
+                    PlayAudioCue::RiotShieldRicochet,
+                    hit_pos,
+                    max_dist,
+                );
+                if self.pending_world_sfx_events.len() < MAX_PENDING_WORLD_SFX_EVENTS {
+                    self.pending_world_sfx_events.push(
+                        crate::early_campaign::StoryWorldSfxEvent {
+                            event_name: block.suggested_sfx_event,
+                            position_uu: hit_pos,
+                            gain: if block.is_boss_shield { 0.94 } else { 0.85 },
+                            max_distance_uu: max_dist,
+                        },
+                    );
+                }
+            }
+            valid_blocks.push(block);
+        }
+
+        // 4. Record bounded telemetry & drained dispatches in per-world Wave 36 side-state.
+        self.with_wave36_juice_mut(|st| {
+            st.total_barks_dropped_non_finite = st
+                .total_barks_dropped_non_finite
+                .saturating_add(dropped_non_finite);
+            st.dropped_shield_blocks = st
+                .dropped_shield_blocks
+                .saturating_add(juice.dropped_shield_blocks);
+            st.dropped_barks_cooldown = st
+                .dropped_barks_cooldown
+                .saturating_add(juice.dropped_barks_cooldown);
+            st.dropped_barks_queue_cap = st
+                .dropped_barks_queue_cap
+                .saturating_add(juice.dropped_barks_queue_cap);
+            st.evicted_barks_priority = st
+                .evicted_barks_priority
+                .saturating_add(juice.evicted_barks_priority);
+            for b in valid_barks {
+                if st.dispatched_barks.len() >= MAX_RETAINED_WAVE36_BARKS {
+                    st.dispatched_barks.pop_front();
+                }
+                st.dispatched_barks.push_back(b);
+                st.total_barks_dispatched = st.total_barks_dispatched.saturating_add(1);
+            }
+            for sb in valid_blocks {
+                if st.dispatched_shield_blocks.len() >= MAX_RETAINED_WAVE36_SHIELD_BLOCKS {
+                    st.dispatched_shield_blocks.pop_front();
+                }
+                st.dispatched_shield_blocks.push_back(sb);
+                st.total_shield_blocks_routed = st.total_shield_blocks_routed.saturating_add(1);
+            }
+        });
+    }
+
+    /// Drains any pending [`crate::ai::LiveCombatJuiceFrame`] from [`PlayWorld::world_encounters`]
+    /// and routes barks, riot-shield deflections, spatial SFX, and overflow telemetry immediately
+    /// into `PlayWorld`'s audio/VFX bridges (Wave 36 `#1501`; `UNVERIFIED` host stand-in).
+    pub fn flush_live_combat_juice(&mut self) {
+        let Some(juice) = self
+            .world_encounters
+            .as_mut()
+            .map(crate::ai::WorldEncounterDirector::drain_live_combat_juice_frame)
+        else {
+            return;
+        };
+        if !juice.is_empty() {
+            self.route_live_combat_juice_frame(juice, None);
+        }
+    }
+
+    /// Drains all routed [`crate::ai::LiveCombatBarkDispatch`] entries collected by `PlayWorld`
+    /// during live encounter ticks (Wave 36 `#1501`; `UNVERIFIED` host stand-in).
+    pub fn drain_live_combat_barks(&mut self) -> Vec<crate::ai::LiveCombatBarkDispatch> {
+        self.with_wave36_juice_mut(|st| st.dispatched_barks.drain(..).collect())
+    }
+
+    /// Drains all routed [`crate::ai::LiveShieldBlockFeedback`] entries collected by `PlayWorld`
+    /// during live encounter ticks (Wave 36 `#1501`; `UNVERIFIED` host stand-in).
+    pub fn drain_live_shield_block_feedback(&mut self) -> Vec<crate::ai::LiveShieldBlockFeedback> {
+        self.with_wave36_juice_mut(|st| st.dispatched_shield_blocks.drain(..).collect())
+    }
+
+    /// Returns cumulative Wave 36 live combat juice telemetry
+    /// `(total_barks_dispatched, total_barks_dropped_non_finite, total_shield_blocks_routed,
+    /// dropped_barks_cooldown, dropped_barks_queue_cap, evicted_barks_priority)` (`UNVERIFIED`).
+    pub fn live_combat_juice_counts(&self) -> (u64, u64, u64, u64, u64, u64) {
+        self.with_wave36_juice_ref(|st| {
+            st.map_or((0, 0, 0, 0, 0, 0), |s| {
+                (
+                    s.total_barks_dispatched,
+                    s.total_barks_dropped_non_finite,
+                    s.total_shield_blocks_routed,
+                    s.dropped_barks_cooldown,
+                    s.dropped_barks_queue_cap,
+                    s.evicted_barks_priority,
+                )
+            })
+        })
+    }
+
+    /// Returns cumulative count of overflowed frontal riot-shield deflection events dropped at
+    /// `MAX_PENDING_SHIELD_BLOCKS` (`UNVERIFIED`).
+    pub fn live_combat_dropped_shield_blocks(&self) -> u64 {
+        self.with_wave36_juice_ref(|st| st.map_or(0, |s| s.dropped_shield_blocks))
+    }
+
+    /// Spawns `#1501`'s Three Horns Divide (`Ice_P`) Bad Maw Gatekeeper & Merry Midgets multi-wave
+    /// encounter into [`PlayWorld::world_encounters`] (lazily initializing a director if absent),
+    /// synchronizes snapshots and `HostTargetRegistry`, and returns the spawned initial-wave
+    /// entity IDs (Bad Maw + 3 Merry Midgets; `UNVERIFIED` host stand-in).
+    ///
+    /// Rejects non-finite `anchor` coordinates cleanly (returns empty `Vec`).
+    pub fn spawn_bad_maw_gatekeeper_encounter_live(
+        &mut self,
+        anchor: [f64; 3],
+        enemy_level: u32,
+    ) -> Vec<u64> {
+        if !anchor.iter().all(|c| c.is_finite()) {
+            return Vec::new();
+        }
+        let lvl = enemy_level.max(1);
+        let spec = crate::ai::bad_maw_gatekeeper_encounter_spec(anchor, lvl);
+        let director = self
+            .world_encounters
+            .get_or_insert_with(|| WorldEncounterDirector::new(Vec::new(), 0xBAD0_0036).with_enemy_level(lvl));
+        let ids = director.register_multi_wave_encounter(spec, Some(&self.world));
+        self.sync_world_encounters_snapshots_and_registry();
+        ids
+    }
+
+    /// Evaluates `#1501`'s [`crate::ai::bad_maw_riot_shield_blocks_hit`] live against `entity_id`
+    /// in `PlayWorld`, automatically bypassing the shield when the enemy is currently Maya-Phaselocked
+    /// (`UNVERIFIED` host stand-in).
+    pub fn check_bad_maw_riot_shield_deflect_live(
+        &self,
+        entity_id: u64,
+        shooter_origin: [f64; 3],
+        is_splash: bool,
+    ) -> Option<f64> {
+        if self.is_locked_phaselock_target(&world_enemy_target_name(entity_id)) {
+            return None;
+        }
+        let enemy = self.world_encounters.as_ref()?.enemy(entity_id)?;
+        crate::ai::bad_maw_riot_shield_blocks_hit(enemy, shooter_origin, is_splash)
+    }
+
+    /// Routes a live combat hit impact (`BodyHit`, `CriticalHit`, `ShotgunBlast`, `ExplosiveHeavy`,
+    /// `MeleeImpact`) through `#1501`'s `resolve_stagger_window` -> `trigger_hit_flinch` /
+    /// `apply_stagger` so Bullymongs, Bandits, Psychos, Skags, Bruisers, Nomads, and Bad Maw
+    /// stagger cleanly according to their archetype poise & immunity windows (`UNVERIFIED`).
+    ///
+    /// Returns `Some(stagger_duration_sec)` when stagger was applied, or `None` when the enemy
+    /// powered through the hit, is stagger-immune, phaselocked, dead, or inputs are non-finite.
+    pub fn apply_live_archetype_stagger(
+        &mut self,
+        entity_id: u64,
+        total_damage: f32,
+        impact: crate::ai::EnemyHitImpactKind,
+        impulse_origin: Option<[f64; 3]>,
+    ) -> Option<f32> {
+        if !total_damage.is_finite() || total_damage <= 0.0 {
+            return None;
+        }
+        let director = self.world_encounters.as_mut()?;
+        let stagger_sec = director.resolve_stagger_window(entity_id, total_damage, impact)?;
+        let enemy_loc = director.enemy(entity_id)?.location;
+        let src = impulse_origin
+            .filter(|o| o.iter().all(|c| c.is_finite()))
+            .unwrap_or(self.mover.location);
+        let dir_xy = [enemy_loc[0] - src[0], enemy_loc[1] - src[1]];
+        let impulse_spd = match impact {
+            crate::ai::EnemyHitImpactKind::ExplosiveHeavy => 240.0,
+            crate::ai::EnemyHitImpactKind::CriticalHit => 220.0,
+            crate::ai::EnemyHitImpactKind::ShotgunBlast
+            | crate::ai::EnemyHitImpactKind::MeleeImpact => 165.0,
+            crate::ai::EnemyHitImpactKind::BodyHit => 145.0,
+        };
+        if !director.trigger_hit_flinch(entity_id, dir_xy, impulse_spd, stagger_sec)
+            && !director.apply_stagger(entity_id, stagger_sec)
+        {
+            return None;
+        }
+        Some(stagger_sec)
+    }
+}
+
+/// Hard upper bound on live `PlayWorld` entries tracked in `WAVE36_COMBAT_JUICE_STATE` (`UNVERIFIED`).
+const MAX_WAVE36_COMBAT_WORLDS: usize = 128;
+/// Hard upper bound on retained `LiveCombatBarkDispatch` entries per `PlayWorld` (`UNVERIFIED`).
+const MAX_RETAINED_WAVE36_BARKS: usize = 64;
+/// Hard upper bound on retained `LiveShieldBlockFeedback` entries per `PlayWorld` (`UNVERIFIED`).
+const MAX_RETAINED_WAVE36_SHIELD_BLOCKS: usize = 64;
+/// Maximum number of combat barks forwarded into `PlayWorld`'s audio/SFX bridge in a single tick
+/// so zero voice spam can occur even under zero-cooldown swarm tests (`UNVERIFIED`).
+const MAX_WAVE36_AUDIO_BARKS_PER_TICK: usize = 4;
+
+struct Wave36CombatJuiceState {
+    stats_weak: std::rc::Weak<RefCell<PlayStats>>,
+    dispatched_barks: std::collections::VecDeque<crate::ai::LiveCombatBarkDispatch>,
+    dispatched_shield_blocks: std::collections::VecDeque<crate::ai::LiveShieldBlockFeedback>,
+    total_barks_dispatched: u64,
+    total_barks_dropped_non_finite: u64,
+    total_shield_blocks_routed: u64,
+    dropped_shield_blocks: u64,
+    dropped_barks_cooldown: u64,
+    dropped_barks_queue_cap: u64,
+    evicted_barks_priority: u64,
+    inline_shield_blocks_this_tick: usize,
+}
+
+impl Wave36CombatJuiceState {
+    fn new(stats_weak: std::rc::Weak<RefCell<PlayStats>>) -> Self {
+        Self {
+            stats_weak,
+            dispatched_barks: std::collections::VecDeque::new(),
+            dispatched_shield_blocks: std::collections::VecDeque::new(),
+            total_barks_dispatched: 0,
+            total_barks_dropped_non_finite: 0,
+            total_shield_blocks_routed: 0,
+            dropped_shield_blocks: 0,
+            dropped_barks_cooldown: 0,
+            dropped_barks_queue_cap: 0,
+            evicted_barks_priority: 0,
+            inline_shield_blocks_this_tick: 0,
+        }
+    }
+}
+
+thread_local! {
+    static WAVE36_COMBAT_JUICE_STATE: RefCell<BTreeMap<usize, Wave36CombatJuiceState>> =
+        const { RefCell::new(BTreeMap::new()) };
 }
 
 #[cfg(test)]
