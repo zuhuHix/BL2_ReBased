@@ -6698,6 +6698,1326 @@ impl BanditTechnicalAiController {
     }
 }
 
+// =================================================================================================
+// Wave 21B #1: Ice_P Outrunner & Bandit Technical Driving Feel, Suspension, Drift, Turbo-Boost,
+// Seat-Swap Cooldown, Turret Heat/Lead & Roadkill Splatter Parity
+// AI-assisted (Antigravity / Gemini Helium).
+//
+// Status: UNVERIFIED in the running game (AGENTS.md rules 4 & 7).
+// All suspension pitch/roll weight-transfer scales, landing shock impulses, drift slip curves,
+// surface grip multipliers, boost FOV kick caps (0..=14 deg), camera lag, exhaust flame metrics,
+// seat-swap cooldowns, turret heat curves, roadkill splatter thresholds, and chassis damage state
+// bands below are clean-room host stand-ins (`UNVERIFIED`). Existing APIs, structs, and cooked
+// constants above are preserved unchanged.
+// =================================================================================================
+
+/// Maximum suspension-driven body pitch tilt in radians (`~13.8` deg; `UNVERIFIED` host stand-in).
+pub const MAX_SUSPENSION_BODY_PITCH_RAD: f64 = 0.24;
+/// Maximum suspension-driven body roll tilt in radians (`~12.6` deg; `UNVERIFIED` host stand-in).
+pub const MAX_SUSPENSION_BODY_ROLL_RAD: f64 = 0.22;
+/// Downward landing impact velocity scale converting uu/s into spring compression velocity (`UNVERIFIED`).
+pub const DEFAULT_LANDING_SHOCK_SCALE: f64 = 0.085;
+/// Landing impact speed (uu/s) yielding normalized shock intensity `1.0` (`UNVERIFIED`).
+pub const FULL_LANDING_SHOCK_SPEED_UU_S: f64 = 1200.0;
+
+/// Maximum turbo-boost FOV kick target in degrees (`0.0..=14.0`; `UNVERIFIED` host stand-in).
+pub const MAX_BOOST_FOV_KICK_DEG: f32 = 14.0;
+/// Default smooth turbo-boost exhaust camera lag offset in uu (`UNVERIFIED` host stand-in).
+pub const DEFAULT_BOOST_CAMERA_LAG_UU: f64 = 48.0;
+
+/// Default `[C]` driver/gunner seat-swap cooldown duration in seconds (`UNVERIFIED` host stand-in).
+pub const DEFAULT_SEAT_SWAP_COOLDOWN_SEC: f32 = 0.45;
+/// Default heat added per machine-gun shot (`UNVERIFIED` host stand-in).
+pub const DEFAULT_TURRET_HEAT_PER_SHOT_MG: f32 = 0.075;
+/// Default heat added per rocket-pod shot (`UNVERIFIED` host stand-in).
+pub const DEFAULT_TURRET_HEAT_PER_SHOT_ROCKET: f32 = 0.24;
+/// Default passive barrel heat cooling rate per second (`UNVERIFIED` host stand-in).
+pub const DEFAULT_TURRET_COOL_RATE_PER_SEC: f32 = 0.28;
+/// Barrel heat fraction below which overheat lockout clears (`UNVERIFIED` host stand-in).
+pub const DEFAULT_TURRET_OVERHEAT_RESET_THRESHOLD: f32 = 0.25;
+
+/// Planar speed threshold (uu/s) awarding high-speed roadkill splatter bonus (`UNVERIFIED`).
+pub const ROADKILL_SPLATTER_SPEED_THRESHOLD_UU: f32 = 950.0;
+/// Damage multiplier applied to high-speed roadkill splatter hits (`UNVERIFIED`).
+pub const ROADKILL_SPLATTER_DAMAGE_BONUS_MULT: f32 = 1.65;
+/// Base upward knockback lift (uu/s) added on a bonus roadkill splatter (`UNVERIFIED`).
+pub const ROADKILL_SPLATTER_EXTRA_UP_UU_S: f64 = 180.0;
+
+/// Chassis health fraction at or below which `Smoking` state activates (`<= 50%`; `UNVERIFIED`).
+pub const CHASSIS_SMOKING_THRESHOLD: f32 = 0.50;
+/// Chassis health fraction at or below which `Burning` state activates (`<= 20%`; `UNVERIFIED`).
+pub const CHASSIS_BURNING_THRESHOLD: f32 = 0.20;
+/// Chassis health fraction at or below which `CriticalEject` activates (`<= 5%`; `UNVERIFIED`).
+pub const CHASSIS_CRITICAL_EJECT_THRESHOLD: f32 = 0.05;
+
+/// Per-tick physical inputs driving 4-wheel suspension pitch/roll weight transfer, terrain normal
+/// alignment, and jump landing shock compression (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct VehicleSuspensionFeelInput {
+    /// Forward/backward chassis acceleration in uu/s^2 (`+` squats rear, `-` dives nose).
+    pub longitudinal_accel_uu_s2: f64,
+    /// Left/right lateral acceleration in uu/s^2 (`+` rolls weight onto left tires).
+    pub lateral_accel_uu_s2: f64,
+    /// Optional world-space terrain surface normal for chassis slope alignment.
+    pub ground_normal: Option<[f64; 3]>,
+    /// Current vehicle heading yaw in radians.
+    pub yaw_rad: f64,
+    /// Non-negative downward vertical impact speed on landing (uu/s; `0.0` when not landing).
+    pub landing_impact_speed_uu_s: f64,
+    /// Target per-wheel ground height offsets `[FL, FR, RL, RR]` in uu.
+    pub wheel_ground_offsets_uu: [f64; 4],
+}
+
+/// Finite, `Send + Sync` suspension feel telemetry emitted by
+/// [`VehicleSuspensionState::step_with_feel`] (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct VehicleSuspensionTelemetry {
+    /// Per-wheel spring compression offsets `[FL, FR, RL, RR]` in uu.
+    pub wheel_compression_uu: [f64; 4],
+    /// Per-wheel spring compression velocities `[FL, FR, RL, RR]` in uu/s.
+    pub wheel_compression_vel_uu: [f64; 4],
+    /// Spring-derived body pitch offset in radians (clamped to `±MAX_SUSPENSION_BODY_PITCH_RAD`).
+    pub body_pitch_rad: f64,
+    /// Spring-derived body roll offset in radians (clamped to `±MAX_SUSPENSION_BODY_ROLL_RAD`).
+    pub body_roll_rad: f64,
+    /// Terrain-normal target pitch angle in radians (`±MAX_SLOPE_TILT_RAD`).
+    pub terrain_pitch_rad: f64,
+    /// Terrain-normal target roll angle in radians (`±MAX_SLOPE_TILT_RAD`).
+    pub terrain_roll_rad: f64,
+    /// Normalized landing shock compression intensity in `0.0..=1.0`.
+    pub landing_shock_01: f32,
+    /// Bitmask of wheels `[FL=1, FR=2, RL=4, RR=8]` currently at their bump-stop limit.
+    pub bottomed_out_mask: u8,
+}
+
+impl VehicleSuspensionState {
+    /// Creates a suspension spring-damper tuned for `chassis` (`LightRunner` softer & snappier,
+    /// `BanditTechnical` heavier & stiffer; `UNVERIFIED` host stand-in).
+    pub const fn for_chassis(chassis: VehicleChassisKind) -> Self {
+        match chassis {
+            VehicleChassisKind::LightRunner => Self {
+                compression_uu: [0.0; 4],
+                compression_vel_uu: [0.0; 4],
+                stiffness: 42.0,
+                damping: 12.0,
+            },
+            VehicleChassisKind::BanditTechnical => Self {
+                compression_uu: [0.0; 4],
+                compression_vel_uu: [0.0; 4],
+                stiffness: 56.0,
+                damping: 15.0,
+            },
+        }
+    }
+
+    /// Injects a symmetric jump-landing compression shock across all four wheels from a
+    /// downward landing impact speed in uu/s. Returns normalized shock intensity in `0.0..=1.0`
+    /// (`UNVERIFIED` host stand-in).
+    pub fn apply_landing_shock(&mut self, impact_speed_uu_s: f64) -> f32 {
+        let _ = self.sanitize();
+        if !impact_speed_uu_s.is_finite() || impact_speed_uu_s <= 0.0 {
+            return 0.0;
+        }
+        let clamped_speed = impact_speed_uu_s.min(MAX_VEHICLE_VERTICAL_SPEED_UU);
+        let vel_kick =
+            (clamped_speed * DEFAULT_LANDING_SHOCK_SCALE).clamp(0.0, MAX_SUSPENSION_VELOCITY_UU_PER_SEC);
+        for v in &mut self.compression_vel_uu {
+            *v = (*v + vel_kick).clamp(
+                -MAX_SUSPENSION_VELOCITY_UU_PER_SEC,
+                MAX_SUSPENSION_VELOCITY_UU_PER_SEC,
+            );
+        }
+        (clamped_speed / FULL_LANDING_SHOCK_SPEED_UU_S).clamp(0.0, 1.0) as f32
+    }
+
+    /// Steps the 4-wheel spring-damper with acceleration squat, braking dive, cornering roll,
+    /// terrain normal alignment, and jump landing shock compression (`UNVERIFIED` host stand-in).
+    pub fn step_with_feel(
+        &mut self,
+        input: VehicleSuspensionFeelInput,
+        chassis: VehicleChassisKind,
+        dt_sec: f32,
+    ) -> VehicleSuspensionTelemetry {
+        let _ = self.sanitize();
+        let yaw = sanitize_angle_rad(input.yaw_rad, 0.0);
+        let (terrain_pitch_rad, terrain_roll_rad) =
+            target_slope_angles(yaw, input.ground_normal);
+
+        let long_accel = sanitize_clamped_f64(input.longitudinal_accel_uu_s2, -4000.0, 4000.0);
+        let lat_accel = sanitize_clamped_f64(input.lateral_accel_uu_s2, -4000.0, 4000.0);
+
+        // Positive longitudinal accel squats rear (+comp) and lifts nose (-comp).
+        // Positive lateral accel transfers load onto outer left wheels (+comp on FL/RL).
+        let (pitch_gain, roll_gain) = match chassis {
+            VehicleChassisKind::LightRunner => (0.0065, 0.0058),
+            VehicleChassisKind::BanditTechnical => (0.0080, 0.0074),
+        };
+        let pitch_transfer = (long_accel * pitch_gain).clamp(
+            -MAX_SUSPENSION_TRAVEL_UU * 0.65,
+            MAX_SUSPENSION_TRAVEL_UU * 0.65,
+        );
+        let roll_transfer = (lat_accel * roll_gain).clamp(
+            -MAX_SUSPENSION_TRAVEL_UU * 0.65,
+            MAX_SUSPENSION_TRAVEL_UU * 0.65,
+        );
+
+        let landing_shock_01 = if input.landing_impact_speed_uu_s.is_finite()
+            && input.landing_impact_speed_uu_s > 0.0
+        {
+            self.apply_landing_shock(input.landing_impact_speed_uu_s)
+        } else { 0.0 };
+
+        let weight_offsets = [
+            -pitch_transfer + roll_transfer, // FL
+            -pitch_transfer - roll_transfer, // FR
+            pitch_transfer + roll_transfer,  // RL
+            pitch_transfer - roll_transfer,  // RR
+        ];
+        let mut combined_targets = [0.0f64; 4];
+        for i in 0..4 {
+            let base = sanitize_clamped_f64(
+                input.wheel_ground_offsets_uu[i],
+                -MAX_SUSPENSION_TRAVEL_UU,
+                MAX_SUSPENSION_TRAVEL_UU,
+            );
+            combined_targets[i] =
+                (base + weight_offsets[i]).clamp(-MAX_SUSPENSION_TRAVEL_UU, MAX_SUSPENSION_TRAVEL_UU);
+        }
+
+        let _ = self.step(combined_targets, dt_sec);
+
+        let wheel_locals = chassis.wheel_offsets_local_uu();
+        let wheelbase = (wheel_locals[0][0] - wheel_locals[2][0]).abs().max(1.0);
+        let track = (wheel_locals[1][1] - wheel_locals[0][1]).abs().max(1.0);
+
+        let front_avg = 0.5 * (self.compression_uu[0] + self.compression_uu[1]);
+        let rear_avg = 0.5 * (self.compression_uu[2] + self.compression_uu[3]);
+        let left_avg = 0.5 * (self.compression_uu[0] + self.compression_uu[2]);
+        let right_avg = 0.5 * (self.compression_uu[1] + self.compression_uu[3]);
+
+        // Nose dips negative when front compresses more than rear; body rolls positive right
+        // when right wheels compress more than left wheels (UE3 left-handed pitch/roll sign).
+        let body_pitch_rad = atan2_f64(rear_avg - front_avg, wheelbase)
+            .clamp(-MAX_SUSPENSION_BODY_PITCH_RAD, MAX_SUSPENSION_BODY_PITCH_RAD);
+        let body_roll_rad = atan2_f64(right_avg - left_avg, track)
+            .clamp(-MAX_SUSPENSION_BODY_ROLL_RAD, MAX_SUSPENSION_BODY_ROLL_RAD);
+
+        let mut bottomed_out_mask = 0u8;
+        for (i, &c) in self.compression_uu.iter().enumerate() {
+            if c.abs() >= MAX_SUSPENSION_TRAVEL_UU - 0.5 {
+                bottomed_out_mask |= 1u8 << i;
+            }
+        }
+
+        VehicleSuspensionTelemetry {
+            wheel_compression_uu: self.compression_uu,
+            wheel_compression_vel_uu: self.compression_vel_uu,
+            body_pitch_rad,
+            body_roll_rad,
+            terrain_pitch_rad,
+            terrain_roll_rad,
+            landing_shock_01,
+            bottomed_out_mask,
+        }
+    }
+}
+
+/// Drive surface grip profile for handbrake drift feel across `Ice_P` snow/ice roads and dry
+/// wasteland terrain (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum VehicleSurfaceGrip {
+    #[default]
+    DryRoad,
+    Snow,
+    Ice,
+}
+
+impl VehicleSurfaceGrip {
+    /// Lateral tire grip multiplier relative to dry ground (`UNVERIFIED` host stand-in).
+    pub const fn grip_multiplier(self) -> f64 {
+        match self {
+            Self::DryRoad => 1.0,
+            Self::Snow => 0.72,
+            Self::Ice => 0.46,
+        }
+    }
+}
+
+/// Tuning parameters for progressive handbrake powerslide drift and counter-steer stabilization
+/// (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleDriftConfig {
+    /// Maximum progressive rear slip angle magnitude in radians (`~41` deg).
+    pub max_slip_angle_rad: f64,
+    /// Minimum planar speed (uu/s) before handbrake initiates powerslide drift.
+    pub drift_min_speed_uu: f64,
+    /// Minimum lateral traction multiplier while handbrake drifting on dry road.
+    pub handbrake_grip_floor: f64,
+    /// Slip buildup rate (1/s) during active handbrake turning.
+    pub slip_build_rate_per_sec: f64,
+    /// Slip angle recovery rate (1/s) when handbrake is released.
+    pub slip_recover_rate_per_sec: f64,
+    /// Recovery multiplier applied while the driver actively counter-steers against the slide.
+    pub counter_steer_stab_gain: f64,
+    /// Extra yaw authority factor applied smoothly while drifting.
+    pub drift_yaw_boost: f64,
+}
+
+impl Default for VehicleDriftConfig {
+    fn default() -> Self {
+        Self::for_chassis(VehicleChassisKind::LightRunner)
+    }
+}
+
+impl VehicleDriftConfig {
+    /// Creates chassis-appropriate drift tuning (`LightRunner` snappier on `Ice_P`,
+    /// `BanditTechnical` heavier and slower to break loose; `UNVERIFIED` host stand-in).
+    pub const fn for_chassis(chassis: VehicleChassisKind) -> Self {
+        match chassis {
+            VehicleChassisKind::LightRunner => Self {
+                max_slip_angle_rad: 0.72,
+                drift_min_speed_uu: 220.0,
+                handbrake_grip_floor: 0.22,
+                slip_build_rate_per_sec: 6.5,
+                slip_recover_rate_per_sec: 8.0,
+                counter_steer_stab_gain: 1.45,
+                drift_yaw_boost: 1.40,
+            },
+            VehicleChassisKind::BanditTechnical => Self {
+                max_slip_angle_rad: 0.56,
+                drift_min_speed_uu: 260.0,
+                handbrake_grip_floor: 0.30,
+                slip_build_rate_per_sec: 4.8,
+                slip_recover_rate_per_sec: 6.0,
+                counter_steer_stab_gain: 1.25,
+                drift_yaw_boost: 1.22,
+            },
+        }
+    }
+}
+
+/// Finite, `Send + Sync` telemetry snapshot produced by [`VehicleDriftState::step`] (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct VehicleDriftTelemetry {
+    /// Signed rear-end slip angle in radians (`+` tail kicked left, `-` tail kicked right).
+    pub slip_angle_rad: f64,
+    /// Deterministic skid-mark / tire-screech / snow-rooster intensity in `0.0..=1.0`.
+    pub skid_intensity_01: f32,
+    /// Effective normalized lateral tire traction in `0.0..=1.0`.
+    pub lateral_traction: f64,
+    /// True while the vehicle is actively sliding beyond the drift threshold.
+    pub drifting: bool,
+    /// True while the driver steers opposite the current slip angle to stabilize the slide.
+    pub counter_steering: bool,
+    /// Recommended yaw-rate multiplier derived from current drift state (`>= 1.0`).
+    pub yaw_rate_scale: f64,
+    /// Active surface grip profile.
+    pub surface: VehicleSurfaceGrip,
+}
+
+/// Stateful handbrake drift, lateral traction curve, and counter-steer stabilizer designed for
+/// snappy Outrunner handling on `Ice_P` snow/ice roads (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleDriftState {
+    pub slip_angle_rad: f64,
+    pub skid_intensity_01: f32,
+    pub lateral_traction: f64,
+    pub drifting: bool,
+    pub counter_steering: bool,
+    pub surface: VehicleSurfaceGrip,
+}
+
+impl Default for VehicleDriftState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VehicleDriftState {
+    /// Creates a settled, zero-slip drift state on [`VehicleSurfaceGrip::DryRoad`].
+    pub const fn new() -> Self {
+        Self {
+            slip_angle_rad: 0.0,
+            skid_intensity_01: 0.0,
+            lateral_traction: 1.0,
+            drifting: false,
+            counter_steering: false,
+            surface: VehicleSurfaceGrip::DryRoad,
+        }
+    }
+
+    /// Creates a settled drift state initialized for `surface` (`UNVERIFIED`).
+    pub const fn with_surface(surface: VehicleSurfaceGrip) -> Self {
+        Self {
+            slip_angle_rad: 0.0,
+            skid_intensity_01: 0.0,
+            lateral_traction: surface.grip_multiplier(),
+            drifting: false,
+            counter_steering: false,
+            surface,
+        }
+    }
+
+    /// Updates the active drive surface (`DryRoad`, `Snow`, or `Ice`).
+    pub fn set_surface(&mut self, surface: VehicleSurfaceGrip) {
+        self.surface = surface;
+    }
+
+    /// Returns `true` when all drift scalar outputs are finite.
+    pub fn is_all_finite(&self) -> bool {
+        self.slip_angle_rad.is_finite()
+            && self.skid_intensity_01.is_finite()
+            && self.lateral_traction.is_finite()
+    }
+
+    /// Clamps non-finite or out-of-range drift values in place.
+    pub fn sanitize(&mut self) {
+        self.slip_angle_rad = sanitize_clamped_f64(self.slip_angle_rad, -FRAC_PI_2, FRAC_PI_2);
+        self.skid_intensity_01 = if self.skid_intensity_01.is_finite() {
+            self.skid_intensity_01.clamp(0.0, 1.0)
+        } else { 0.0 };
+        self.lateral_traction = sanitize_clamped_f64(self.lateral_traction, 0.05, 1.0);
+    }
+
+    /// Advances rear-slip angle, lateral traction, skid intensity, and counter-steer stabilization
+    /// by `dt_sec` (`UNVERIFIED` host stand-in).
+    pub fn step(
+        &mut self,
+        forward_speed_uu: f64,
+        lateral_speed_uu: f64,
+        steer_input: f32,
+        handbrake: bool,
+        chassis: VehicleChassisKind,
+        dt_sec: f32,
+    ) -> VehicleDriftTelemetry {
+        self.sanitize();
+        let cfg = VehicleDriftConfig::for_chassis(chassis);
+        let dt = sanitize_dt(dt_sec);
+        let fwd = if forward_speed_uu.is_finite() { forward_speed_uu } else { 0.0 };
+        let lat = if lateral_speed_uu.is_finite() { lateral_speed_uu } else { 0.0 };
+        let steer = sanitize_unit_f32(steer_input);
+        let planar_sq = fwd * fwd + lat * lat;
+        let planar = if planar_sq.is_finite() && planar_sq > 0.0 {
+            sqrt_f64(planar_sq)
+        } else { 0.0 };
+        let surf_grip = self.surface.grip_multiplier();
+        let max_slip = if cfg.max_slip_angle_rad.is_finite() && cfg.max_slip_angle_rad > 0.0 {
+            cfg.max_slip_angle_rad.min(FRAC_PI_2)
+        } else { 0.72 };
+
+        if dt <= 0.0 {
+            let yaw_rate_scale = if self.drifting {
+                1.0 + (cfg.drift_yaw_boost - 1.0) * f64::from(self.skid_intensity_01)
+            } else { 1.0 };
+            return VehicleDriftTelemetry {
+                slip_angle_rad: self.slip_angle_rad,
+                skid_intensity_01: self.skid_intensity_01,
+                lateral_traction: self.lateral_traction,
+                drifting: self.drifting,
+                counter_steering: self.counter_steering,
+                yaw_rate_scale,
+                surface: self.surface,
+            };
+        }
+
+        let speed_factor = ((planar - cfg.drift_min_speed_uu) / 650.0).clamp(0.0, 1.0);
+        let initiating_drift = handbrake && planar >= cfg.drift_min_speed_uu && steer.abs() > 0.05;
+        let active_slide = self.slip_angle_rad.abs() > 0.05 && planar >= cfg.drift_min_speed_uu;
+        let counter_steering = active_slide && steer.abs() > 0.05 && (steer * self.slip_angle_rad) < 0.0;
+
+        // Lateral traction drops during handbrake slides and lower-grip surfaces (Snow / Ice).
+        let target_traction = if handbrake && planar >= cfg.drift_min_speed_uu {
+            (surf_grip * cfg.handbrake_grip_floor).clamp(0.08, 1.0)
+        } else {
+            surf_grip.clamp(0.08, 1.0)
+        };
+        let trac_rate = if handbrake { 9.0 } else { 5.5 };
+        let trac_alpha = 1.0 - exp_f64(-trac_rate * dt);
+        self.lateral_traction =
+            (self.lateral_traction + (target_traction - self.lateral_traction) * trac_alpha)
+                .clamp(0.08, 1.0);
+
+        // Velocity-derived physical slip angle blended smoothly with handbrake rear-kick target.
+        let vel_slip = if planar > 40.0 {
+            atan2_f64(lat, fwd.abs().max(40.0)).clamp(-max_slip, max_slip)
+        } else { 0.0 };
+        let target_slip = if initiating_drift {
+            let ice_bonus = (1.0 + (1.0 - surf_grip) * 0.45).clamp(1.0, 1.35);
+            (steer * max_slip * speed_factor * ice_bonus).clamp(-max_slip, max_slip)
+        } else if handbrake && planar >= cfg.drift_min_speed_uu {
+            (vel_slip * 0.85).clamp(-max_slip, max_slip)
+        } else { 0.0 };
+
+        let mut slip_rate = if handbrake && speed_factor > 0.0 {
+            cfg.slip_build_rate_per_sec
+        } else {
+            cfg.slip_recover_rate_per_sec
+        };
+        if counter_steering {
+            slip_rate *= cfg.counter_steer_stab_gain;
+        }
+        let slip_alpha = 1.0 - exp_f64(-slip_rate * dt);
+        self.slip_angle_rad = (self.slip_angle_rad + (target_slip - self.slip_angle_rad) * slip_alpha)
+            .clamp(-max_slip, max_slip);
+        if !handbrake && self.slip_angle_rad.abs() < 0.002 && steer.abs() < 0.05 {
+            self.slip_angle_rad = 0.0;
+        }
+
+        let slip_norm = (self.slip_angle_rad.abs() / max_slip).clamp(0.0, 1.0);
+        let handbrake_skid = if handbrake && speed_factor > 0.0 {
+            0.35 * speed_factor
+        } else { 0.0 };
+        let target_skid = (slip_norm * 0.85 + handbrake_skid).clamp(0.0, 1.0);
+        let skid_alpha = 1.0 - exp_f64(-10.0 * dt);
+        self.skid_intensity_01 =
+            (f64::from(self.skid_intensity_01) + (target_skid - f64::from(self.skid_intensity_01)) * skid_alpha)
+                .clamp(0.0, 1.0) as f32;
+        if !handbrake && self.skid_intensity_01 < 0.005 {
+            self.skid_intensity_01 = 0.0;
+        }
+
+        self.drifting = self.slip_angle_rad.abs() >= 0.08 || (handbrake && speed_factor >= 0.25);
+        self.counter_steering = counter_steering;
+        let yaw_rate_scale = if self.drifting {
+            1.0 + (cfg.drift_yaw_boost - 1.0) * f64::from(self.skid_intensity_01)
+        } else { 1.0 };
+
+        VehicleDriftTelemetry {
+            slip_angle_rad: self.slip_angle_rad,
+            skid_intensity_01: self.skid_intensity_01,
+            lateral_traction: self.lateral_traction,
+            drifting: self.drifting,
+            counter_steering: self.counter_steering,
+            yaw_rate_scale,
+            surface: self.surface,
+        }
+    }
+}
+
+/// Tuning parameters for [`VehicleBoostFeelState`] (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleBoostFeelConfig {
+    pub curve: BoostCurveConfig,
+    /// Peak speed-proportional FOV kick in degrees (clamped to `0.0..=MAX_BOOST_FOV_KICK_DEG`).
+    pub max_fov_kick_deg: f32,
+    /// Exponential ramp rate (1/s) for FOV kick transitions.
+    pub fov_ramp_rate_per_sec: f64,
+    /// Peak trailing camera lag offset (uu) during full afterburner boost.
+    pub max_camera_lag_uu: f64,
+    /// Exponential ramp rate (1/s) for camera lag offset.
+    pub camera_lag_rate_per_sec: f64,
+    /// Peak exhaust trail flame length (uu) at full boost and top speed.
+    pub max_exhaust_trail_uu: f32,
+}
+
+impl Default for VehicleBoostFeelConfig {
+    fn default() -> Self {
+        Self::for_chassis(VehicleChassisKind::LightRunner)
+    }
+}
+
+impl VehicleBoostFeelConfig {
+    /// Creates chassis-tuned turbo-boost feel parameters (`UNVERIFIED` host stand-in).
+    pub const fn for_chassis(chassis: VehicleChassisKind) -> Self {
+        match chassis {
+            VehicleChassisKind::LightRunner => Self {
+                curve: BoostCurveConfig {
+                    drain_rate_per_sec: BOOST_DRAIN_RATE_PER_SEC,
+                    recharge_delay_sec: BOOST_RECHARGE_DELAY_SEC,
+                    burnout_penalty_delay_sec: 0.75,
+                    base_recharge_rate_per_sec: BOOST_RECHARGE_RATE_PER_SEC,
+                    full_ramp_multiplier: 1.45,
+                    min_reengage_fuel: 0.15,
+                },
+                max_fov_kick_deg: MAX_BOOST_FOV_KICK_DEG,
+                fov_ramp_rate_per_sec: 6.5,
+                max_camera_lag_uu: DEFAULT_BOOST_CAMERA_LAG_UU,
+                camera_lag_rate_per_sec: 5.5,
+                max_exhaust_trail_uu: 115.0,
+            },
+            VehicleChassisKind::BanditTechnical => Self {
+                curve: BoostCurveConfig {
+                    drain_rate_per_sec: 0.34,
+                    recharge_delay_sec: 1.35,
+                    burnout_penalty_delay_sec: 0.85,
+                    base_recharge_rate_per_sec: 0.24,
+                    full_ramp_multiplier: 1.30,
+                    min_reengage_fuel: 0.15,
+                },
+                max_fov_kick_deg: 11.5,
+                fov_ramp_rate_per_sec: 5.2,
+                max_camera_lag_uu: 40.0,
+                camera_lag_rate_per_sec: 4.8,
+                max_exhaust_trail_uu: 132.0,
+            },
+        }
+    }
+}
+
+/// Finite, `Send + Sync` turbo-boost feel, FOV kick, camera lag, and exhaust trail descriptor
+/// (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct VehicleBoostFeel {
+    pub active: bool,
+    pub burned_out: bool,
+    pub fuel_01: f32,
+    pub recharge_delay_remaining_sec: f32,
+    /// Speed-proportional FOV kick target in `0.0..=14.0` degrees.
+    pub fov_kick_deg: f32,
+    /// Smooth trailing camera lag offset (uu) along `-forward`.
+    pub camera_lag_offset_uu: f64,
+    /// Turbo exhaust flame intensity in `0.0..=1.0`.
+    pub flame_intensity_01: f32,
+    /// Exhaust flame/trail visual length in uu.
+    pub exhaust_trail_length_uu: f32,
+    /// Afterburner tint blend (`0.0` = amber idle glow, `1.0` = hot cyan-white turbo flame).
+    pub exhaust_heat_tint_01: f32,
+}
+
+/// Stateful turbo-boost cadence, FOV kick, camera lag, and exhaust trail controller wrapping
+/// [`BoostCurveState`] (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleBoostFeelState {
+    pub curve: BoostCurveState,
+    pub fov_kick_deg: f32,
+    pub camera_lag_offset_uu: f64,
+    pub flame_intensity_01: f32,
+    pub exhaust_heat_tint_01: f32,
+}
+
+impl Default for VehicleBoostFeelState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VehicleBoostFeelState {
+    /// Initializes a full-fuel, idle boost feel controller.
+    pub const fn new() -> Self {
+        Self {
+            curve: BoostCurveState::new(),
+            fov_kick_deg: 0.0,
+            camera_lag_offset_uu: 0.0,
+            flame_intensity_01: 0.0,
+            exhaust_heat_tint_01: 0.0,
+        }
+    }
+
+    /// Initializes boost feel state from an existing [`VehicleInstance`].
+    pub fn from_vehicle(vehicle: &VehicleInstance) -> Self {
+        Self {
+            curve: BoostCurveState::from_vehicle(vehicle),
+            fov_kick_deg: 0.0,
+            camera_lag_offset_uu: 0.0,
+            flame_intensity_01: if vehicle.boost_glow.is_finite() {
+                vehicle.boost_glow.clamp(0.0, 1.0)
+            } else { 0.0 },
+            exhaust_heat_tint_01: 0.0,
+        }
+    }
+
+    /// Clamps non-finite or out-of-range boost feel fields in place.
+    pub fn sanitize(&mut self) {
+        self.curve.sanitize();
+        self.fov_kick_deg = if self.fov_kick_deg.is_finite() {
+            self.fov_kick_deg.clamp(0.0, MAX_BOOST_FOV_KICK_DEG)
+        } else { 0.0 };
+        self.camera_lag_offset_uu = sanitize_clamped_f64(self.camera_lag_offset_uu, 0.0, 160.0);
+        self.flame_intensity_01 = if self.flame_intensity_01.is_finite() {
+            self.flame_intensity_01.clamp(0.0, 1.0)
+        } else { 0.0 };
+        self.exhaust_heat_tint_01 = if self.exhaust_heat_tint_01.is_finite() {
+            self.exhaust_heat_tint_01.clamp(0.0, 1.0)
+        } else { 0.0 };
+    }
+
+    /// Builds a [`VehicleBoostFeel`] descriptor from current state without advancing timers.
+    pub fn snapshot(&self, speed_uu: f32, cfg: &VehicleBoostFeelConfig) -> VehicleBoostFeel {
+        let spd = if speed_uu.is_finite() && speed_uu > 0.0 {
+            speed_uu
+        } else { 0.0 };
+        let speed_ratio = (spd / 2200.0).clamp(0.0, 1.0);
+        let max_trail = if cfg.max_exhaust_trail_uu.is_finite() && cfg.max_exhaust_trail_uu > 0.0 {
+            cfg.max_exhaust_trail_uu
+        } else { 115.0 };
+        let trail_len = max_trail * self.flame_intensity_01 * (0.45 + 0.55 * speed_ratio);
+        VehicleBoostFeel {
+            active: self.curve.active,
+            burned_out: self.curve.burned_out,
+            fuel_01: self.curve.fuel.clamp(0.0, 1.0),
+            recharge_delay_remaining_sec: self.curve.cooldown_remaining_sec.max(0.0),
+            fov_kick_deg: self.fov_kick_deg.clamp(0.0, MAX_BOOST_FOV_KICK_DEG),
+            camera_lag_offset_uu: self.camera_lag_offset_uu.max(0.0),
+            flame_intensity_01: self.flame_intensity_01.clamp(0.0, 1.0),
+            exhaust_trail_length_uu: if trail_len.is_finite() { trail_len.max(0.0) } else { 0.0 },
+            exhaust_heat_tint_01: self.exhaust_heat_tint_01.clamp(0.0, 1.0),
+        }
+    }
+
+    /// Advances boost fuel recharge delay/fill, speed-proportional FOV kick (`0.0..=14.0 deg`),
+    /// camera lag offset, and exhaust trail descriptor by `dt_sec` (`UNVERIFIED` host stand-in).
+    pub fn step(
+        &mut self,
+        wants_boost: bool,
+        speed_uu: f32,
+        boost_top_speed_uu: f32,
+        dt_sec: f32,
+        cfg: &VehicleBoostFeelConfig,
+    ) -> VehicleBoostFeel {
+        self.sanitize();
+        let dt = sanitize_dt(dt_sec);
+        let snap = self.curve.step(wants_boost, true, dt_sec, &cfg.curve);
+        let spd = if speed_uu.is_finite() && speed_uu > 0.0 { speed_uu } else { 0.0 };
+        let top = if boost_top_speed_uu.is_finite() && boost_top_speed_uu > 1.0 {
+            boost_top_speed_uu
+        } else {
+            VehicleChassisKind::LightRunner.boost_speed_uu()
+        };
+        let speed_ratio = f64::from((spd / top).clamp(0.0, 1.0));
+
+        if dt > 0.0 {
+            let max_fov = if cfg.max_fov_kick_deg.is_finite() && cfg.max_fov_kick_deg > 0.0 {
+                f64::from(cfg.max_fov_kick_deg.min(MAX_BOOST_FOV_KICK_DEG))
+            } else {
+                f64::from(MAX_BOOST_FOV_KICK_DEG)
+            };
+            let target_fov = if snap.active {
+                max_fov * (0.25 + 0.75 * speed_ratio)
+            } else { 0.0 };
+            let fov_rate = if cfg.fov_ramp_rate_per_sec.is_finite() && cfg.fov_ramp_rate_per_sec > 0.0 {
+                cfg.fov_ramp_rate_per_sec.min(40.0)
+            } else { 6.5 };
+            let fov_alpha = 1.0 - exp_f64(-fov_rate * dt);
+            self.fov_kick_deg = (f64::from(self.fov_kick_deg)
+                + (target_fov - f64::from(self.fov_kick_deg)) * fov_alpha)
+                .clamp(0.0, f64::from(MAX_BOOST_FOV_KICK_DEG)) as f32;
+
+            let max_lag = if cfg.max_camera_lag_uu.is_finite() && cfg.max_camera_lag_uu >= 0.0 {
+                cfg.max_camera_lag_uu.min(160.0)
+            } else {
+                DEFAULT_BOOST_CAMERA_LAG_UU
+            };
+            let target_lag = if snap.active {
+                max_lag * (0.35 + 0.65 * speed_ratio)
+            } else { 0.0 };
+            let lag_rate =
+                if cfg.camera_lag_rate_per_sec.is_finite() && cfg.camera_lag_rate_per_sec > 0.0 {
+                    cfg.camera_lag_rate_per_sec.min(40.0)
+                } else { 5.5 };
+            let lag_alpha = 1.0 - exp_f64(-lag_rate * dt);
+            self.camera_lag_offset_uu =
+                (self.camera_lag_offset_uu + (target_lag - self.camera_lag_offset_uu) * lag_alpha)
+                    .clamp(0.0, max_lag);
+
+            let target_flame = if snap.active {
+                (0.55 + 0.45 * speed_ratio).clamp(0.0, 1.0)
+            } else { 0.0 };
+            let flame_alpha = 1.0 - exp_f64(-BOOST_GLOW_RATE_PER_SEC * dt);
+            self.flame_intensity_01 = (f64::from(self.flame_intensity_01)
+                + (target_flame - f64::from(self.flame_intensity_01)) * flame_alpha)
+                .clamp(0.0, 1.0) as f32;
+
+            let target_tint = if snap.active { 1.0 } else { 0.0 };
+            let tint_alpha = 1.0 - exp_f64(-9.0 * dt);
+            self.exhaust_heat_tint_01 = (f64::from(self.exhaust_heat_tint_01)
+                + (target_tint - f64::from(self.exhaust_heat_tint_01)) * tint_alpha)
+                .clamp(0.0, 1.0) as f32;
+        }
+
+        self.snapshot(spd, cfg)
+    }
+}
+
+/// Anti-clipping turret pitch elevation and yaw cone limits for a specific chassis + seat role
+/// (`UNVERIFIED` in live game).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleTurretElevationLimits {
+    pub min_pitch_rad: f64,
+    pub max_pitch_rad: f64,
+    /// `Some(half_cone)` for limited-arc mounts (`coax_mg`), `None` for full `360°` roof turrets.
+    pub yaw_half_cone_rad: Option<f64>,
+}
+
+impl VehicleTurretElevationLimits {
+    /// Returns turret aim clamps matching the chassis and seat so barrels never clip the hull
+    /// (`UNVERIFIED` in live game).
+    pub const fn for_seat(chassis: VehicleChassisKind, seat: VehicleSeatRole) -> Self {
+        match seat {
+            VehicleSeatRole::Driver => Self {
+                min_pitch_rad: -COOKED_COAX_AIM_LIMIT_RAD,
+                max_pitch_rad: COOKED_COAX_AIM_LIMIT_RAD,
+                yaw_half_cone_rad: Some(COOKED_COAX_AIM_LIMIT_RAD),
+            },
+            VehicleSeatRole::Gunner => match chassis {
+                VehicleChassisKind::LightRunner => Self {
+                    min_pitch_rad: COOKED_RUNNER_TURRET_MIN_PITCH_RAD,
+                    max_pitch_rad: COOKED_RUNNER_TURRET_MAX_PITCH_RAD,
+                    yaw_half_cone_rad: None,
+                },
+                VehicleChassisKind::BanditTechnical => Self {
+                    min_pitch_rad: TURRET_MIN_PITCH_RAD,
+                    max_pitch_rad: TURRET_MAX_PITCH_RAD,
+                    yaw_half_cone_rad: None,
+                },
+            },
+            VehicleSeatRole::RearPassengerLeft | VehicleSeatRole::RearPassengerRight => Self {
+                min_pitch_rad: TURRET_MIN_PITCH_RAD,
+                max_pitch_rad: TURRET_MAX_PITCH_RAD,
+                yaw_half_cone_rad: None,
+            },
+        }
+    }
+
+    /// Clamps `(desired_yaw_rad, desired_pitch_rad)` safely inside this mount's envelope.
+    pub fn clamp_aim(
+        &self,
+        chassis_yaw_rad: f64,
+        desired_yaw_rad: f64,
+        desired_pitch_rad: f64,
+    ) -> (f64, f64) {
+        let base_yaw = sanitize_angle_rad(chassis_yaw_rad, 0.0);
+        let raw_yaw = sanitize_angle_rad(desired_yaw_rad, base_yaw);
+        let raw_pitch = if desired_pitch_rad.is_finite() {
+            desired_pitch_rad
+        } else { 0.0 };
+        let clamped_yaw = match self.yaw_half_cone_rad {
+            Some(half_cone) if half_cone.is_finite() && half_cone >= 0.0 => {
+                let rel = wrap_angle_rad(raw_yaw - base_yaw).clamp(-half_cone, half_cone);
+                wrap_angle_rad(base_yaw + rel)
+            }
+            _ => raw_yaw,
+        };
+        let clamped_pitch = raw_pitch.clamp(self.min_pitch_rad, self.max_pitch_rad);
+        (clamped_yaw, clamped_pitch)
+    }
+}
+
+/// Smooth `[C]` Driver/Gunner seat-switch cooldown and camera blend state (`UNVERIFIED` stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleSeatSwitchState {
+    pub active_seat: VehicleSeatRole,
+    pub cooldown_remaining_sec: f32,
+    pub cooldown_duration_sec: f32,
+    /// Seat camera transition progress in `0.0..=1.0` (`1.0` = fully settled in `active_seat`).
+    pub transition_progress_01: f32,
+    pub swap_count: u64,
+}
+
+impl Default for VehicleSeatSwitchState {
+    fn default() -> Self {
+        Self::new(VehicleSeatRole::Driver)
+    }
+}
+
+impl VehicleSeatSwitchState {
+    /// Creates a settled seat-switch tracker starting in `initial_seat`.
+    pub const fn new(initial_seat: VehicleSeatRole) -> Self {
+        Self {
+            active_seat: initial_seat,
+            cooldown_remaining_sec: 0.0,
+            cooldown_duration_sec: DEFAULT_SEAT_SWAP_COOLDOWN_SEC,
+            transition_progress_01: 1.0,
+            swap_count: 0,
+        }
+    }
+
+    /// True when the seat-swap cooldown has elapsed.
+    pub const fn can_swap(&self) -> bool {
+        self.cooldown_remaining_sec <= 0.0
+    }
+
+    /// Swaps cleanly between `Driver` and `Gunner` if cooldown is ready (`UNVERIFIED` stand-in).
+    pub fn try_swap_driver_gunner(&mut self) -> Option<VehicleSeatRole> {
+        if !self.can_swap() {
+            return None;
+        }
+        let next = match self.active_seat {
+            VehicleSeatRole::Driver => VehicleSeatRole::Gunner,
+            _ => VehicleSeatRole::Driver,
+        };
+        self.active_seat = next;
+        let cd = if self.cooldown_duration_sec.is_finite() && self.cooldown_duration_sec > 0.0 {
+            self.cooldown_duration_sec
+        } else {
+            DEFAULT_SEAT_SWAP_COOLDOWN_SEC
+        };
+        self.cooldown_remaining_sec = cd;
+        self.transition_progress_01 = 0.0;
+        self.swap_count = self.swap_count.saturating_add(1);
+        Some(next)
+    }
+
+    /// Advances cooldown timer and seat-camera blend progress by `dt_sec`.
+    pub fn step(&mut self, dt_sec: f32) {
+        let dt = sanitize_dt(dt_sec) as f32;
+        if dt <= 0.0 {
+            return;
+        }
+        if !self.cooldown_remaining_sec.is_finite() || self.cooldown_remaining_sec < 0.0 {
+            self.cooldown_remaining_sec = 0.0;
+        }
+        let dur = if self.cooldown_duration_sec.is_finite() && self.cooldown_duration_sec > 0.0 {
+            self.cooldown_duration_sec
+        } else {
+            DEFAULT_SEAT_SWAP_COOLDOWN_SEC
+        };
+        if self.cooldown_remaining_sec > 0.0 {
+            self.cooldown_remaining_sec = (self.cooldown_remaining_sec - dt).max(0.0);
+        }
+        if !self.transition_progress_01.is_finite() {
+            self.transition_progress_01 = 1.0;
+        }
+        self.transition_progress_01 = (self.transition_progress_01 + dt / dur).clamp(0.0, 1.0);
+    }
+}
+
+/// Standalone rocket/MG turret barrel heat buildup & cooldown helper (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleTurretHeatState {
+    /// Normalized barrel heat in `0.0..=1.0`.
+    pub heat_01: f32,
+    pub heat_per_shot: f32,
+    pub cool_rate_per_sec: f32,
+    pub overheat_reset_threshold: f32,
+    pub overheated: bool,
+}
+
+impl Default for VehicleTurretHeatState {
+    fn default() -> Self {
+        Self::for_turret(VehicleTurretKind::MachineGun)
+    }
+}
+
+impl VehicleTurretHeatState {
+    /// Initializes barrel heat tuning for a mounted turret kind (`UNVERIFIED` host stand-in).
+    pub const fn for_turret(turret: VehicleTurretKind) -> Self {
+        let heat_per_shot = match turret {
+            VehicleTurretKind::MachineGun => DEFAULT_TURRET_HEAT_PER_SHOT_MG,
+            VehicleTurretKind::RocketLauncher => DEFAULT_TURRET_HEAT_PER_SHOT_ROCKET,
+            VehicleTurretKind::SawbladeLauncher => 0.18,
+            VehicleTurretKind::BarrelCatapult => 0.28,
+        };
+        Self {
+            heat_01: 0.0,
+            heat_per_shot,
+            cool_rate_per_sec: DEFAULT_TURRET_COOL_RATE_PER_SEC,
+            overheat_reset_threshold: DEFAULT_TURRET_OVERHEAT_RESET_THRESHOLD,
+            overheated: false,
+        }
+    }
+
+    /// True when the turret barrel is not locked out by overheat.
+    pub const fn can_fire(&self) -> bool {
+        !self.overheated
+    }
+
+    /// Registers one fired shot and adds barrel heat; returns `false` if already overheated.
+    pub fn register_shot(&mut self) -> bool {
+        if !self.heat_01.is_finite() {
+            self.heat_01 = 0.0;
+        }
+        if self.overheated {
+            return false;
+        }
+        let delta = if self.heat_per_shot.is_finite() && self.heat_per_shot > 0.0 {
+            self.heat_per_shot
+        } else {
+            DEFAULT_TURRET_HEAT_PER_SHOT_MG
+        };
+        self.heat_01 = (self.heat_01 + delta).clamp(0.0, 1.0);
+        if self.heat_01 >= 1.0 {
+            self.overheated = true;
+        }
+        true
+    }
+
+    /// Cools barrel heat over `dt_sec` and clears overheat lockout below threshold.
+    pub fn step(&mut self, dt_sec: f32) {
+        let dt = sanitize_dt(dt_sec) as f32;
+        if dt <= 0.0 {
+            return;
+        }
+        if !self.heat_01.is_finite() {
+            self.heat_01 = 0.0;
+            self.overheated = false;
+            return;
+        }
+        let cool = if self.cool_rate_per_sec.is_finite() && self.cool_rate_per_sec > 0.0 {
+            self.cool_rate_per_sec
+        } else {
+            DEFAULT_TURRET_COOL_RATE_PER_SEC
+        };
+        let reset = if self.overheat_reset_threshold.is_finite() {
+            self.overheat_reset_threshold.clamp(0.0, 0.95)
+        } else {
+            DEFAULT_TURRET_OVERHEAT_RESET_THRESHOLD
+        };
+        self.heat_01 = (self.heat_01 - cool * dt).clamp(0.0, 1.0);
+        if self.overheated && self.heat_01 <= reset {
+            self.overheated = false;
+        }
+    }
+}
+
+/// Result of a seat-clamped predictive turret lead query wrapping [`compute_turret_lead_point`]
+/// (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleTurretLeadSolution {
+    pub aim_point: [f64; 3],
+    pub aim_yaw_rad: f64,
+    pub aim_pitch_rad: f64,
+    pub time_of_flight_sec: f64,
+    pub was_clamped: bool,
+}
+
+/// Computes a predictive turret lead solution and clamps resulting aim angles against `limits`
+/// so barrels never clip the vehicle chassis (`UNVERIFIED` host stand-in).
+pub fn turret_lead_solution(
+    shooter_pos: [f64; 3],
+    target_pos: [f64; 3],
+    target_vel: [f64; 3],
+    projectile_speed_uu: f64,
+    chassis_yaw_rad: f64,
+    limits: VehicleTurretElevationLimits,
+    max_lead_time_sec: f64,
+) -> VehicleTurretLeadSolution {
+    let lead = compute_turret_lead_point(
+        shooter_pos,
+        target_pos,
+        target_vel,
+        projectile_speed_uu,
+        max_lead_time_sec,
+    );
+    let safe_shooter = sanitize_vec3_f64(shooter_pos, [0.0, 0.0, 0.0]);
+    let dx = lead[0] - safe_shooter[0];
+    let dy = lead[1] - safe_shooter[1];
+    let dz = lead[2] - safe_shooter[2];
+    let planar = sqrt_f64(dx * dx + dy * dy);
+    let raw_yaw = if planar > 1e-6 {
+        atan2_f64(dy, dx)
+    } else {
+        sanitize_angle_rad(chassis_yaw_rad, 0.0)
+    };
+    let raw_pitch = if planar > 1e-6 || dz.abs() > 1e-6 {
+        atan2_f64(dz, planar.max(1e-6))
+    } else { 0.0 };
+    let (clamped_yaw, clamped_pitch) = limits.clamp_aim(chassis_yaw_rad, raw_yaw, raw_pitch);
+    let was_clamped =
+        wrap_angle_rad(clamped_yaw - raw_yaw).abs() > 1e-6 || (clamped_pitch - raw_pitch).abs() > 1e-6;
+    let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+    let tof = if projectile_speed_uu.is_finite() && projectile_speed_uu > 1e-3 {
+        let raw_t = dist / projectile_speed_uu;
+        if raw_t.is_finite() && raw_t >= 0.0 { raw_t } else { 0.0 }
+    } else { 0.0 };
+    VehicleTurretLeadSolution {
+        aim_point: lead,
+        aim_yaw_rad: clamped_yaw,
+        aim_pitch_rad: clamped_pitch,
+        time_of_flight_sec: tof,
+        was_clamped,
+    }
+}
+
+/// High-level low-HP chassis damage band (`Healthy`, `Smoking <= 50%`, `Burning <= 20%`,
+/// `CriticalEject`; `UNVERIFIED` host stand-in complementing cooked [`VehicleDamageStage`]).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum VehicleChassisDamageState {
+    #[default]
+    Healthy,
+    /// Health `<= 50%` and `> 20%`.
+    Smoking,
+    /// Health `<= 20%` and `> 5%`.
+    Burning,
+    /// Health `<= 5%` or vehicle destroyed — eject immediately!
+    CriticalEject,
+}
+
+impl VehicleChassisDamageState {
+    /// Classifies a normalized health fraction (`0.0..=1.0`) and destroyed flag into a chassis
+    /// damage state (`UNVERIFIED` host stand-in).
+    pub fn from_health_fraction(health_fraction: f32, destroyed: bool) -> Self {
+        if destroyed || !health_fraction.is_finite() || health_fraction <= 0.0 {
+            return Self::CriticalEject;
+        }
+        let frac = health_fraction.clamp(0.0, 1.0);
+        if frac <= CHASSIS_CRITICAL_EJECT_THRESHOLD {
+            Self::CriticalEject
+        } else if frac <= CHASSIS_BURNING_THRESHOLD {
+            Self::Burning
+        } else if frac <= CHASSIS_SMOKING_THRESHOLD {
+            Self::Smoking
+        } else {
+            Self::Healthy
+        }
+    }
+
+    /// Smoke VFX intensity in `0.0..=1.0` for `health_fraction` (`UNVERIFIED`).
+    pub fn smoke_intensity_01(health_fraction: f32) -> f32 {
+        let frac = if health_fraction.is_finite() {
+            health_fraction.clamp(0.0, 1.0)
+        } else { 0.0 };
+        if frac > CHASSIS_SMOKING_THRESHOLD { 0.0 } else {
+            ((CHASSIS_SMOKING_THRESHOLD - frac) / CHASSIS_SMOKING_THRESHOLD).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Fire VFX intensity in `0.0..=1.0` for `health_fraction` (`UNVERIFIED`).
+    pub fn fire_intensity_01(health_fraction: f32) -> f32 {
+        let frac = if health_fraction.is_finite() {
+            health_fraction.clamp(0.0, 1.0)
+        } else { 0.0 };
+        if frac > CHASSIS_BURNING_THRESHOLD { 0.0 } else {
+            ((CHASSIS_BURNING_THRESHOLD - frac) / CHASSIS_BURNING_THRESHOLD).clamp(0.0, 1.0)
+        }
+    }
+
+    /// True when the HUD should prompt urgent eject (`CriticalEject`).
+    pub const fn should_warn_eject(self) -> bool {
+        matches!(self, Self::CriticalEject)
+    }
+
+    /// Human-readable label for diagnostics and telemetry.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Healthy => "Healthy",
+            Self::Smoking => "Smoking",
+            Self::Burning => "Burning",
+            Self::CriticalEject => "CriticalEject",
+        }
+    }
+}
+
+/// Finite, `Send + Sync` result of a speed-threshold roadkill splatter evaluation (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct VehicleRoadkillResult {
+    /// True when planar speed met or exceeded the requested impact threshold.
+    pub triggered: bool,
+    /// True when planar speed met or exceeded [`ROADKILL_SPLATTER_SPEED_THRESHOLD_UU`] for bonus
+    /// splatter damage, upward launch, and hitstop.
+    pub splatter: bool,
+    /// Evaluated planar speed in uu/s.
+    pub impact_speed_uu_s: f32,
+    /// Computed ramming damage (`0.0` when `triggered == false`).
+    pub damage: f32,
+    /// World-space knockback velocity impulse `[kx, ky, kz]` in uu/s.
+    pub knockback_impulse_uu: [f64; 3],
+    /// Recommended brief impact hitstop duration in seconds (`UNVERIFIED`).
+    pub hitstop_sec: f32,
+    /// Recommended camera impact shake intensity in `0.0..=1.0` (`UNVERIFIED`).
+    pub camera_shake_01: f32,
+}
+
+/// Evaluates speed-threshold roadkill impact damage, impulse, and high-speed bonus splatter flag
+/// (`UNVERIFIED` host stand-in).
+pub fn evaluate_roadkill_splatter(
+    chassis: VehicleChassisKind,
+    level: u8,
+    velocity_uu: [f64; 3],
+    vehicle_yaw_rad: f64,
+    target_offset_uu: [f64; 3],
+    speed_threshold_uu_s: f32,
+) -> VehicleRoadkillResult {
+    let safe_vel = sanitize_vec3_f64(velocity_uu, [0.0, 0.0, 0.0]);
+    let safe_yaw = sanitize_angle_rad(vehicle_yaw_rad, 0.0);
+    let safe_off = sanitize_vec3_f64(target_offset_uu, [1.0, 0.0, 0.0]);
+    let threshold = if speed_threshold_uu_s.is_finite() && speed_threshold_uu_s > 0.0 {
+        speed_threshold_uu_s
+    } else {
+        RAM_IMPACT_MIN_SPEED_UU
+    };
+    let planar_sq = safe_vel[0] * safe_vel[0] + safe_vel[1] * safe_vel[1];
+    let speed_uu_s = if planar_sq.is_finite() && planar_sq > 0.0 {
+        sqrt_f64(planar_sq) as f32
+    } else { 0.0 };
+    if !speed_uu_s.is_finite() || speed_uu_s < threshold {
+        return VehicleRoadkillResult {
+            impact_speed_uu_s: speed_uu_s.max(0.0),
+            ..VehicleRoadkillResult::default()
+        };
+    }
+
+    let splatter_threshold = ROADKILL_SPLATTER_SPEED_THRESHOLD_UU.max(threshold);
+    let splatter = speed_uu_s >= splatter_threshold;
+    let excess = speed_uu_s - threshold;
+    let span = (chassis.top_speed_uu() - threshold).max(1.0);
+    let speed_ratio = (excess / span).max(0.10);
+    let mass_mult = chassis.ram_damage_mult();
+    let splatter_mult = if splatter {
+        ROADKILL_SPLATTER_DAMAGE_BONUS_MULT
+    } else { 1.0 };
+    let damage = RAM_DAMAGE_BASE_AT_TOP_SPEED * speed_ratio * mass_mult * level_scale(level) * splatter_mult;
+
+    let fwd = [cos_f64(safe_yaw), sin_f64(safe_yaw)];
+    let motion_dir = if f64::from(speed_uu_s) > 1e-3 {
+        [safe_vel[0] / f64::from(speed_uu_s), safe_vel[1] / f64::from(speed_uu_s)]
+    } else {
+        fwd
+    };
+    let off_len = sqrt_f64(safe_off[0] * safe_off[0] + safe_off[1] * safe_off[1]);
+    let radial = if off_len > 1e-3 {
+        [safe_off[0] / off_len, safe_off[1] / off_len]
+    } else {
+        motion_dir
+    };
+    let bx = motion_dir[0] * 0.72 + radial[0] * 0.28;
+    let by = motion_dir[1] * 0.72 + radial[1] * 0.28;
+    let bl = sqrt_f64(bx * bx + by * by);
+    let dir = if bl > 1e-6 { [bx / bl, by / bl] } else { motion_dir };
+
+    let kb_horiz = RAM_KNOCKBACK_BASE_UU_S
+        * (0.50 + 0.85 * f64::from(speed_ratio).min(2.0))
+        * f64::from(mass_mult)
+        * if splatter { 1.35 } else { 1.0 };
+    let kb_up = RAM_KNOCKBACK_UP_UU_S
+        * (0.55 + 0.55 * f64::from(speed_ratio).min(1.5))
+        + if splatter { ROADKILL_SPLATTER_EXTRA_UP_UU_S } else { 0.0 };
+    let hitstop_sec = if splatter { 0.045 } else { 0.018 };
+    let camera_shake_01 = if splatter {
+        (0.55 + 0.35 * speed_ratio.min(1.0)).clamp(0.0, 1.0)
+    } else {
+        (0.18 + 0.32 * speed_ratio.min(1.0)).clamp(0.0, 1.0)
+    };
+
+    VehicleRoadkillResult {
+        triggered: true,
+        splatter,
+        impact_speed_uu_s: speed_uu_s,
+        damage: if damage.is_finite() { damage.max(0.0) } else { 0.0 },
+        knockback_impulse_uu: [dir[0] * kb_horiz, dir[1] * kb_horiz, kb_up],
+        hitstop_sec,
+        camera_shake_01,
+    }
+}
+
+/// Unified, `Send + Sync` driving feel telemetry snapshot covering suspension, drift, turbo-boost,
+/// seat role, and low-HP chassis damage states (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct VehicleChassisTelemetry {
+    pub damage_state: VehicleChassisDamageState,
+    pub health_fraction: f32,
+    pub smoke_intensity_01: f32,
+    pub fire_intensity_01: f32,
+    pub eject_warning: bool,
+    pub speed_uu_s: f32,
+    pub speed_kmh: f32,
+    pub active_seat: Option<VehicleSeatRole>,
+    pub suspension: VehicleSuspensionTelemetry,
+    pub drift: VehicleDriftTelemetry,
+    pub boost_feel: VehicleBoostFeel,
+}
+
+impl VehicleInstance {
+    /// Returns this vehicle's Wave 21B chassis damage state (`Healthy`, `Smoking <= 50%`,
+    /// `Burning <= 20%`, `CriticalEject`; `UNVERIFIED` host stand-in).
+    pub fn chassis_damage_state(&self) -> VehicleChassisDamageState {
+        VehicleChassisDamageState::from_health_fraction(self.health_fraction(), self.destroyed)
+    }
+
+    /// Evaluates speed-threshold roadkill splatter for this vehicle against `target_pos`
+    /// (`UNVERIFIED` host stand-in).
+    pub fn evaluate_roadkill_splatter_against(
+        &self,
+        target_pos: [f64; 3],
+        speed_threshold_uu_s: f32,
+    ) -> VehicleRoadkillResult {
+        if self.destroyed {
+            return VehicleRoadkillResult::default();
+        }
+        let safe_pos = sanitize_vec3_f64(self.position, [0.0, 0.0, 0.0]);
+        let safe_target = sanitize_vec3_f64(target_pos, safe_pos);
+        let offset = [
+            safe_target[0] - safe_pos[0],
+            safe_target[1] - safe_pos[1],
+            safe_target[2] - safe_pos[2],
+        ];
+        evaluate_roadkill_splatter(
+            self.chassis,
+            self.level,
+            self.velocity,
+            self.yaw_rad,
+            offset,
+            speed_threshold_uu_s,
+        )
+    }
+
+    /// Swaps between `Driver` and `Gunner` seats while enforcing `state`'s cooldown (`[C]`;
+    /// `UNVERIFIED` host stand-in).
+    pub fn swap_driver_gunner_with_cooldown(
+        &mut self,
+        state: &mut VehicleSeatSwitchState,
+    ) -> Option<VehicleSeatRole> {
+        if self.destroyed || !self.driver_seated || self.seat_swap_disabled || !state.can_swap() {
+            return None;
+        }
+        let next = self.swap_driver_gunner()?;
+        state.active_seat = next;
+        let cd = if state.cooldown_duration_sec.is_finite() && state.cooldown_duration_sec > 0.0 {
+            state.cooldown_duration_sec
+        } else {
+            DEFAULT_SEAT_SWAP_COOLDOWN_SEC
+        };
+        state.cooldown_remaining_sec = cd;
+        state.transition_progress_01 = 0.0;
+        state.swap_count = state.swap_count.saturating_add(1);
+        Some(next)
+    }
+
+    /// Computes a seat-clamped predictive turret lead solution from this vehicle's turret pivot
+    /// (`UNVERIFIED` host stand-in).
+    pub fn compute_seat_turret_lead(
+        &self,
+        seat: VehicleSeatRole,
+        target_pos: [f64; 3],
+        target_vel: [f64; 3],
+    ) -> VehicleTurretLeadSolution {
+        let muzzle = self.turret_muzzle_pose();
+        let proj_speed = f64::from(match seat {
+            VehicleSeatRole::Driver => VehicleTurretKind::cooked_driver_coax_spec().projectile_speed_uu,
+            _ => self.turret.projectile_speed_uu(),
+        });
+        let limits = VehicleTurretElevationLimits::for_seat(self.chassis, seat);
+        turret_lead_solution(
+            muzzle.pivot_pos,
+            target_pos,
+            target_vel,
+            proj_speed,
+            self.yaw_rad,
+            limits,
+            BANDIT_TECH_DEFAULT_MAX_LEAD_TIME_SEC,
+        )
+    }
+
+    /// Packages a unified `Send + Sync` [`VehicleChassisTelemetry`] snapshot (`UNVERIFIED`).
+    pub fn build_chassis_telemetry(
+        &self,
+        suspension: VehicleSuspensionTelemetry,
+        drift: VehicleDriftTelemetry,
+        boost_feel: VehicleBoostFeel,
+    ) -> VehicleChassisTelemetry {
+        let health_fraction = self.health_fraction();
+        let damage_state =
+            VehicleChassisDamageState::from_health_fraction(health_fraction, self.destroyed);
+        let speed_uu_s = if !self.destroyed && self.speed_uu.is_finite() && self.speed_uu > 0.0 {
+            self.speed_uu
+        } else { 0.0 };
+        VehicleChassisTelemetry {
+            damage_state,
+            health_fraction,
+            smoke_intensity_01: VehicleChassisDamageState::smoke_intensity_01(health_fraction),
+            fire_intensity_01: VehicleChassisDamageState::fire_intensity_01(health_fraction),
+            eject_warning: damage_state.should_warn_eject(),
+            speed_uu_s,
+            speed_kmh: speed_uu_s * UU_PER_SEC_TO_KMH,
+            active_seat: self.active_seat(),
+            suspension,
+            drift,
+            boost_feel,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
