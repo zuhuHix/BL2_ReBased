@@ -2360,6 +2360,306 @@ impl PostProcessConfig {
     }
 }
 
+/// Default framerate-independent exponential crossfade time constant (seconds) used by
+/// [`PostProcessVolumeBlender`] when walking between outdoor Pandora snow/sunlight and indoor
+/// `PostProcessVolume` interiors (e.g. Claptrap's Shack, Liar's Berg, Moxxi's; **UNVERIFIED** host
+/// blend curve).
+pub const DEFAULT_PP_VOLUME_BLEND_DURATION_SECS: f32 = 0.35;
+
+/// Maximum finite crossfade time constant (seconds) accepted by [`PostProcessVolumeBlender`]
+/// (**UNVERIFIED** safety clamp).
+pub const MAX_PP_VOLUME_BLEND_DURATION_SECS: f32 = 60.0;
+
+/// Target `PostProcessVolume` parameter bundle crossfaded by [`PostProcessVolumeBlender`] across
+/// outdoor/indoor transitions (`Scene_HighLights`, `Scene_MidTones`, `Scene_Shadows`, `Bloom_Scale`,
+/// `DOF_FocusDistance`, `Vignette_Intensity`, and `LutWeight`).
+///
+/// Strictly additive CPU-side blend state with zero WGSL uniform struct changes (`ResolveParams`
+/// stays 352 bytes and `#1408` dual-octave bloom defaults stay bit-identical).
+/// **Status: UNVERIFIED** host blend curve (AGENTS.md rule 7).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PostProcessVolumeTarget {
+    /// UE3 `Scene_HighLights` linear gain (clamped `0.1..=4.0`, default `[1.0, 1.0, 1.0]`).
+    pub scene_highlights: [f32; 3],
+    /// UE3 `Scene_MidTones` gamma curve (clamped `0.25..=4.0`, default `[1.0, 1.0, 1.0]`).
+    pub scene_midtones: [f32; 3],
+    /// UE3 `Scene_Shadows` lift offset (clamped `-1.0..=1.0`, default `[0.0, 0.0, 0.0]`).
+    pub scene_shadows: [f32; 3],
+    /// UE3 `Bloom_Scale` intensity (clamped `0.0..=4.0`, default `1.0`).
+    pub bloom_scale: f32,
+    /// UE3 `DOF_FocusDistance` in uu (clamped `0.0..=WORLD_DOF_MAX_DEPTH_UU`, default `0.0`).
+    pub dof_focus_distance: f32,
+    /// Vignette intensity weight in `0.0..=1.0` (`1.0` = full cooked `Vignette_Gray` darkening at
+    /// `BL2_VIGNETTE_BRIGHTNESS = 0.3`, `0.0` = no darkening; **UNVERIFIED** host blend parameter).
+    pub vignette_intensity: f32,
+    /// Active colour-grading LUT weight in `0.0..=1.0` (`0.0` = bypass/identity, `1.0` = full LUT;
+    /// **UNVERIFIED** host blend parameter).
+    pub lut_weight: f32,
+}
+
+impl Default for PostProcessVolumeTarget {
+    fn default() -> Self {
+        Self {
+            scene_highlights: [1.0, 1.0, 1.0],
+            scene_midtones: [1.0, 1.0, 1.0],
+            scene_shadows: [0.0, 0.0, 0.0],
+            bloom_scale: 1.0,
+            dof_focus_distance: 0.0,
+            vignette_intensity: 1.0,
+            lut_weight: 1.0,
+        }
+    }
+}
+
+impl PostProcessVolumeTarget {
+    /// Extracts a sanitized [`PostProcessVolumeTarget`] from cooked [`PostProcessSettings`] with
+    /// explicit `vignette_intensity` and `lut_weight` overrides (**UNVERIFIED** host blend helper).
+    pub fn from_settings(
+        settings: &PostProcessSettings,
+        vignette_intensity: f32,
+        lut_weight: f32,
+    ) -> Self {
+        let s = settings.sanitized();
+        Self {
+            scene_highlights: s.high_lights,
+            scene_midtones: s.mid_tones,
+            scene_shadows: s.shadows,
+            bloom_scale: s.bloom_scale,
+            dof_focus_distance: s.dof_focus_distance,
+            vignette_intensity,
+            lut_weight,
+        }
+        .sanitized()
+    }
+
+    /// Extracts a sanitized [`PostProcessVolumeTarget`] from cooked [`PostProcessSettings`] using
+    /// default vignette intensity (`1.0`) and LUT weight (`1.0` when `color_grading_lut` is set,
+    /// `0.0` otherwise; **UNVERIFIED** host blend helper).
+    pub fn from_post_process_settings(settings: &PostProcessSettings) -> Self {
+        let lut_w = if settings.color_grading_lut.is_some() {
+            1.0
+        } else {
+            0.0
+        };
+        Self::from_settings(settings, 1.0, lut_w)
+    }
+
+    /// Returns a finite, safely clamped copy suitable for crossfading and GPU uniform upload.
+    pub fn sanitized(self) -> Self {
+        let clean = |v: f32, lo: f32, hi: f32, fallback: f32| -> f32 {
+            if v.is_finite() {
+                v.clamp(lo, hi)
+            } else {
+                fallback
+            }
+        };
+        let clean3 = |rgb: [f32; 3], lo: f32, hi: f32, fallback: [f32; 3]| -> [f32; 3] {
+            [
+                clean(rgb[0], lo, hi, fallback[0]),
+                clean(rgb[1], lo, hi, fallback[1]),
+                clean(rgb[2], lo, hi, fallback[2]),
+            ]
+        };
+        Self {
+            scene_highlights: clean3(self.scene_highlights, 0.1, 4.0, [1.0, 1.0, 1.0]),
+            scene_midtones: clean3(self.scene_midtones, 0.25, 4.0, [1.0, 1.0, 1.0]),
+            scene_shadows: clean3(self.scene_shadows, -1.0, 1.0, [0.0, 0.0, 0.0]),
+            bloom_scale: clean(self.bloom_scale, 0.0, 4.0, 1.0),
+            dof_focus_distance: clean(self.dof_focus_distance, 0.0, WORLD_DOF_MAX_DEPTH_UU, 0.0),
+            vignette_intensity: clean(self.vignette_intensity, 0.0, 1.0, 1.0),
+            lut_weight: clean(self.lut_weight, 0.0, 1.0, 1.0),
+        }
+    }
+
+    /// Linearly interpolates every blended field between sanitized `a` and `b` at `alpha` in `[0, 1]`
+    /// (computed in `f64` for framerate-independent stability; non-finite `alpha` falls back to `0.0`).
+    pub fn lerp(a: Self, b: Self, alpha: f32) -> Self {
+        let a = a.sanitized();
+        let b = b.sanitized();
+        let t = if alpha.is_finite() {
+            f64::from(alpha.clamp(0.0, 1.0))
+        } else {
+            0.0
+        };
+        if t <= 0.0 {
+            return a;
+        }
+        if t >= 1.0 {
+            return b;
+        }
+        let mix = |x: f32, y: f32| -> f32 { (f64::from(x) + (f64::from(y) - f64::from(x)) * t) as f32 };
+        let mix3 = |x: [f32; 3], y: [f32; 3]| -> [f32; 3] {
+            [mix(x[0], y[0]), mix(x[1], y[1]), mix(x[2], y[2])]
+        };
+        Self {
+            scene_highlights: mix3(a.scene_highlights, b.scene_highlights),
+            scene_midtones: mix3(a.scene_midtones, b.scene_midtones),
+            scene_shadows: mix3(a.scene_shadows, b.scene_shadows),
+            bloom_scale: mix(a.bloom_scale, b.bloom_scale),
+            dof_focus_distance: mix(a.dof_focus_distance, b.dof_focus_distance),
+            vignette_intensity: mix(a.vignette_intensity, b.vignette_intensity),
+            lut_weight: mix(a.lut_weight, b.lut_weight),
+        }
+        .sanitized()
+    }
+
+    /// Maximum absolute component-wise difference between sanitized `self` and `other`
+    /// (with `dof_focus_distance` included directly in uu).
+    pub fn max_delta(&self, other: &Self) -> f32 {
+        let a = self.sanitized();
+        let b = other.sanitized();
+        let mut d = 0.0f32;
+        for i in 0..3 {
+            d = d.max((a.scene_highlights[i] - b.scene_highlights[i]).abs());
+            d = d.max((a.scene_midtones[i] - b.scene_midtones[i]).abs());
+            d = d.max((a.scene_shadows[i] - b.scene_shadows[i]).abs());
+        }
+        d = d.max((a.bloom_scale - b.bloom_scale).abs());
+        d = d.max((a.dof_focus_distance - b.dof_focus_distance).abs());
+        d = d.max((a.vignette_intensity - b.vignette_intensity).abs());
+        d = d.max((a.lut_weight - b.lut_weight).abs());
+        d
+    }
+
+    /// Writes the blended colour-grading, bloom-scale, and DOF focus fields into `settings`.
+    pub fn apply_to_settings(&self, settings: &mut PostProcessSettings) {
+        let s = self.sanitized();
+        settings.high_lights = s.scene_highlights;
+        settings.mid_tones = s.scene_midtones;
+        settings.shadows = s.scene_shadows;
+        settings.bloom_scale = s.bloom_scale;
+        settings.dof_focus_distance = s.dof_focus_distance;
+    }
+
+    /// Applies this target onto `config` without altering `ResolveParams` layout or `#1408` bloom
+    /// defaults: writes `Scene_HighLights`, `Scene_MidTones`, `Scene_Shadows`, `Bloom_Scale`, and
+    /// `DOF_FocusDistance`, and modulates `vignette_brightness` smoothly (`1.0` intensity preserves
+    /// exact `BL2_VIGNETTE_BRIGHTNESS = 0.3`; `0.0` intensity lifts `vignette_brightness` to `1.0`).
+    pub fn apply_to_config(&self, config: &mut PostProcessConfig) {
+        let s = self.sanitized();
+        s.apply_to_settings(&mut config.settings);
+        config.vignette_brightness =
+            (1.0 - (1.0 - BL2_VIGNETTE_BRIGHTNESS) * s.vignette_intensity).clamp(0.0, 1.0);
+    }
+}
+
+/// Framerate-independent exponential crossfade blender (`alpha = 1 - exp(-dt / duration)`) for
+/// smooth indoor/outdoor `PostProcessVolume` transitions (default `0.35 s` time constant;
+/// `Send + Sync`, full `NaN`/`Inf`/zero-dt guards).
+///
+/// **Status: UNVERIFIED** host blend curve (AGENTS.md rule 7).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PostProcessVolumeBlender {
+    current: PostProcessVolumeTarget,
+    target: PostProcessVolumeTarget,
+    blend_duration_secs: f32,
+}
+
+impl Default for PostProcessVolumeBlender {
+    fn default() -> Self {
+        Self::new(PostProcessVolumeTarget::default())
+    }
+}
+
+impl PostProcessVolumeBlender {
+    /// Creates a blender settled at `initial` with the default `0.35 s` exponential time constant
+    /// (**UNVERIFIED** host blend curve).
+    pub fn new(initial: PostProcessVolumeTarget) -> Self {
+        Self::with_blend_duration(initial, DEFAULT_PP_VOLUME_BLEND_DURATION_SECS)
+    }
+
+    /// Creates a blender settled at `initial` with a custom finite `blend_duration_secs`
+    /// (`0.0` snaps on the next positive `dt`; non-finite values fall back to `0.35 s`;
+    /// **UNVERIFIED** host blend curve).
+    pub fn with_blend_duration(initial: PostProcessVolumeTarget, blend_duration_secs: f32) -> Self {
+        let clean_initial = initial.sanitized();
+        Self {
+            current: clean_initial,
+            target: clean_initial,
+            blend_duration_secs: Self::sanitize_duration(blend_duration_secs),
+        }
+    }
+
+    fn sanitize_duration(duration_secs: f32) -> f32 {
+        if !duration_secs.is_finite() {
+            return DEFAULT_PP_VOLUME_BLEND_DURATION_SECS;
+        }
+        duration_secs.clamp(0.0, MAX_PP_VOLUME_BLEND_DURATION_SECS)
+    }
+
+    /// Active exponential crossfade time constant in seconds.
+    pub const fn blend_duration_secs(&self) -> f32 {
+        self.blend_duration_secs
+    }
+
+    /// Updates the exponential crossfade time constant in seconds (sanitized; non-finite falls back
+    /// to [`DEFAULT_PP_VOLUME_BLEND_DURATION_SECS`]).
+    pub fn set_blend_duration(&mut self, blend_duration_secs: f32) {
+        self.blend_duration_secs = Self::sanitize_duration(blend_duration_secs);
+    }
+
+    /// Current blended post-process state.
+    pub const fn current(&self) -> PostProcessVolumeTarget {
+        self.current
+    }
+
+    /// Active destination post-process target.
+    pub const fn target(&self) -> PostProcessVolumeTarget {
+        self.target
+    }
+
+    /// Re-targets the blender smoothly from its current state toward `target` (sanitized).
+    pub fn set_target(&mut self, target: PostProcessVolumeTarget) {
+        self.target = target.sanitized();
+    }
+
+    /// Immediately snaps both `current` and `target` to `target` (sanitized; e.g. on level load,
+    /// fast travel, or respawn).
+    pub fn snap_to(&mut self, target: PostProcessVolumeTarget) {
+        let clean = target.sanitized();
+        self.current = clean;
+        self.target = clean;
+    }
+
+    /// Advances the exponential crossfade by `dt_secs` and returns the updated blended state.
+    ///
+    /// Non-finite or `<= 0.0` deltas are a strict no-op, preserving `current` bit-identically with
+    /// zero `NaN`/`Inf` propagation.
+    pub fn update(&mut self, dt_secs: f32) -> PostProcessVolumeTarget {
+        if !dt_secs.is_finite() || dt_secs <= 0.0 {
+            return self.current;
+        }
+        if self.blend_duration_secs <= 1e-6 {
+            self.current = self.target;
+            return self.current;
+        }
+        let exponent = -(f64::from(dt_secs) / f64::from(self.blend_duration_secs)).min(80.0);
+        let alpha = (1.0 - exp_f64(exponent)).clamp(0.0, 1.0) as f32;
+        if alpha >= 1.0 - 1e-7 {
+            self.current = self.target;
+        } else {
+            self.current = PostProcessVolumeTarget::lerp(self.current, self.target, alpha);
+        }
+        self.current
+    }
+
+    /// Returns `true` when every blended channel of `current` is within `tolerance` of `target`
+    /// (`tolerance <= 0.0` or non-finite defaults to `1e-4`).
+    pub fn is_settled(&self, tolerance: f32) -> bool {
+        let eps = if tolerance.is_finite() && tolerance > 0.0 {
+            tolerance
+        } else {
+            1e-4
+        };
+        self.current.max_delta(&self.target) <= eps
+    }
+
+    /// Applies [`Self::current`] onto `config`.
+    pub fn apply_current_to_config(&self, config: &mut PostProcessConfig) {
+        self.current.apply_to_config(config);
+    }
+}
+
 /// Host-fitted far-field Depth-of-Field transition span in UE3 uu (**UNVERIFIED** against the
 /// running game; scales with `DOF_FocusDistance` and `DOF_FocusInnerRadius` so far geometry blends
 /// smoothly into `dof_tex` across `focus_distance + inner_radius .. + span`).

@@ -274,6 +274,44 @@ const MAX_CHAIN: usize = 32;
 /// Upper bound on linear RGB tint/colour vector components accepted from cooked `VectorParameterValues`
 /// (`prepare_level.py` uses `0 <= value[c] <= 64`).
 const MAX_COLOR_COMPONENT: f32 = 64.0;
+/// Maximum finite UV scale magnitude accepted by [`sanitize_uv_scale`] (matches
+/// `MasterGunGpuParams::sanitized`; **UNVERIFIED** host safety bound).
+pub const MAX_SAFE_UV_SCALE: f32 = 256.0;
+
+/// Sanitizes a 2D material UV scale against `NaN`, `±Inf`, near-zero collapse (`|s| <= 1e-4`),
+/// and extreme magnitudes (`|s| > MAX_SAFE_UV_SCALE`), preserving normal finite non-zero UV scales
+/// bit-identically (**UNVERIFIED** defensive host guard).
+pub fn sanitize_uv_scale(scale: [f32; 2], fallback: [f32; 2]) -> [f32; 2] {
+    let clean_fb = |v: f32| -> f32 {
+        if v.is_finite() && v.abs() > 1e-4 {
+            v.clamp(-MAX_SAFE_UV_SCALE, MAX_SAFE_UV_SCALE)
+        } else {
+            1.0
+        }
+    };
+    let clean = |v: f32, fb: f32| -> f32 {
+        if v.is_finite() && v.abs() > 1e-4 {
+            v.clamp(-MAX_SAFE_UV_SCALE, MAX_SAFE_UV_SCALE)
+        } else {
+            clean_fb(fb)
+        }
+    };
+    [clean(scale[0], fallback[0]), clean(scale[1], fallback[1])]
+}
+
+/// Sanitizes a linear RGB emissive colour against `NaN`, `±Inf`, negative values, and unbounded
+/// HDR spikes (`> MAX_COLOR_COMPONENT`), preserving normal non-negative finite emissive drives
+/// bit-identically (**UNVERIFIED** defensive host guard).
+pub fn sanitize_emissive_rgb(rgb: [f32; 3]) -> [f32; 3] {
+    let clean = |c: f32| -> f32 {
+        if c.is_finite() && c > 0.0 {
+            c.min(MAX_COLOR_COMPONENT)
+        } else {
+            0.0
+        }
+    };
+    [clean(rgb[0]), clean(rgb[1]), clean(rgb[2])]
+}
 
 /// Strips an optional `<Package>:` prefix from a material or texture identity.
 fn strip_package_prefix(path: &str) -> &str {
@@ -1046,9 +1084,32 @@ pub struct SkyInputs {
 }
 
 impl SkyInputs {
-    /// The strip column the time of day selects (`Time_of_Day / 256`).
+    /// Constructs a synthetic [`SkyInputs`] bundle (useful for unit and integration tests).
+    pub fn new(
+        strip: String,
+        clouds: String,
+        time_of_day: f32,
+        sky_brightness: f32,
+        cloud_brightness: f32,
+        cloud_cap_opacity: f32,
+    ) -> Self {
+        Self {
+            strip,
+            clouds,
+            time_of_day,
+            sky_brightness,
+            cloud_brightness,
+            cloud_cap_opacity,
+        }
+    }
+
+    /// The strip column the time of day selects (`Time_of_Day / 256`; returns `0.0` on non-finite input).
     pub fn column(&self) -> f32 {
-        self.time_of_day / SKY_TIME_AXIS
+        if self.time_of_day.is_finite() {
+            self.time_of_day / SKY_TIME_AXIS
+        } else {
+            0.0
+        }
     }
 
     /// Calibrated cloud-cap opacity for GPU sky shading (`cloud_cap_opacity * SKY_CLOUD_CAP_SCALE`, clamped to
@@ -1367,23 +1428,45 @@ pub struct MasterWorldColorizeParams {
 
 impl MasterWorldColorizeParams {
     /// Evaluates the exact compiled 3-zone stacked `p_Masks` colorizer multiplier `T_3` for upper-half
-    /// sample `m_top` and lower-half sample `m_bot` (`basepass_fog_sky_spec.md` §2.2.4).
+    /// sample `m_top` and lower-half sample `m_bot` (`basepass_fog_sky_spec.md` §2.2.4; guards
+    /// non-finite mask or parameter components cleanly without altering finite results).
     pub fn evaluate(&self, m_top: [f32; 3], m_bot: [f32; 3]) -> [f32; 3] {
+        let fin = |v: f32, fb: f32| -> f32 { if v.is_finite() { v } else { fb } };
+        let fin3 = |c: [f32; 3], fb: [f32; 3]| -> [f32; 3] {
+            [fin(c[0], fb[0]), fin(c[1], fb[1]), fin(c[2], fb[2])]
+        };
         let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
             [
-                a[0] + (b[0] - a[0]) * t,
-                a[1] + (b[1] - a[1]) * t,
-                a[2] + (b[2] - a[2]) * t,
+                fin(a[0] + (b[0] - a[0]) * t, a[0]),
+                fin(a[1] + (b[1] - a[1]) * t, a[1]),
+                fin(a[2] + (b[2] - a[2]) * t, a[2]),
             ]
         };
-        let w_hi = (m_top[0] * self.highlights_intensity).clamp(0.0, 1.0);
-        let w_sh = (m_top[1] * self.shadows_intensity).clamp(0.0, 1.0);
-        let zone_a = lerp3(lerp3(self.midtone_a, self.hilight_a, w_hi), self.shadow_a, w_sh);
-        let zone_b = lerp3(lerp3(self.midtone_b, self.hilight_b, w_hi), self.shadow_b, w_sh);
-        let zone_c = lerp3(lerp3(self.midtone_c, self.hilight_c, w_hi), self.shadow_c, w_sh);
-        let t1 = lerp3([1.0, 1.0, 1.0], zone_a, m_bot[0].clamp(0.0, 1.0));
-        let t2 = lerp3(t1, zone_b, m_bot[1].clamp(0.0, 1.0));
-        lerp3(t2, zone_c, m_bot[2].clamp(0.0, 1.0))
+        let hi_int = fin(self.highlights_intensity, MASTER_WORLD_DEFAULT_HIGHLIGHTS_INTENSITY);
+        let sh_int = fin(self.shadows_intensity, MASTER_WORLD_DEFAULT_SHADOWS_INTENSITY);
+        let w_hi = fin(fin(m_top[0], 0.0) * hi_int, 0.0).clamp(0.0, 1.0);
+        let w_sh = fin(fin(m_top[1], 0.0) * sh_int, 0.0).clamp(0.0, 1.0);
+        let mid_a = fin3(self.midtone_a, [1.0, 1.0, 1.0]);
+        let mid_b = fin3(self.midtone_b, [1.0, 1.0, 1.0]);
+        let mid_c = fin3(self.midtone_c, [1.0, 1.0, 1.0]);
+        let zone_a = lerp3(
+            lerp3(mid_a, fin3(self.hilight_a, mid_a), w_hi),
+            fin3(self.shadow_a, mid_a),
+            w_sh,
+        );
+        let zone_b = lerp3(
+            lerp3(mid_b, fin3(self.hilight_b, mid_b), w_hi),
+            fin3(self.shadow_b, mid_b),
+            w_sh,
+        );
+        let zone_c = lerp3(
+            lerp3(mid_c, fin3(self.hilight_c, mid_c), w_hi),
+            fin3(self.shadow_c, mid_c),
+            w_sh,
+        );
+        let t1 = lerp3([1.0, 1.0, 1.0], zone_a, fin(m_bot[0], 0.0).clamp(0.0, 1.0));
+        let t2 = lerp3(t1, zone_b, fin(m_bot[1], 0.0).clamp(0.0, 1.0));
+        lerp3(t2, zone_c, fin(m_bot[2], 0.0).clamp(0.0, 1.0))
     }
 }
 
@@ -1435,43 +1518,90 @@ pub struct MasterRocksParams {
 }
 
 impl MasterRocksParams {
-    /// World-space planar snow diffuse UV: `world_xy * snow_uv_scale * 0.0003`.
+    /// World-space planar snow diffuse UV: `world_xy * snow_uv_scale * 0.0003` (guards non-finite
+    /// coordinates/scales to `0.0` without changing finite outputs).
     pub fn snow_world_uv(&self, world_xy: [f32; 2]) -> [f32; 2] {
+        if !self.snow_uv_scale.is_finite() {
+            return [0.0, 0.0];
+        }
         let s = self.snow_uv_scale * MASTER_ROCKS_SNOW_UV_BASE_SCALE;
-        [world_xy[0] * s, world_xy[1] * s]
+        let u = if world_xy[0].is_finite() { world_xy[0] * s } else { 0.0 };
+        let v = if world_xy[1].is_finite() { world_xy[1] * s } else { 0.0 };
+        [if u.is_finite() { u } else { 0.0 }, if v.is_finite() { v } else { 0.0 }]
     }
 
-    /// World-space planar snow noise UV: `world_xy * snow_noise_uv_scale * 0.003`.
+    /// World-space planar snow noise UV: `world_xy * snow_noise_uv_scale * 0.003` (guards non-finite
+    /// coordinates/scales to `0.0` without changing finite outputs).
     pub fn noise_world_uv(&self, world_xy: [f32; 2]) -> [f32; 2] {
+        if !self.snow_noise_uv_scale.is_finite() {
+            return [0.0, 0.0];
+        }
         let s = self.snow_noise_uv_scale * MASTER_ROCKS_NOISE_UV_BASE_SCALE;
-        [world_xy[0] * s, world_xy[1] * s]
+        let u = if world_xy[0].is_finite() { world_xy[0] * s } else { 0.0 };
+        let v = if world_xy[1].is_finite() { world_xy[1] * s } else { 0.0 };
+        [if u.is_finite() { u } else { 0.0 }, if v.is_finite() { v } else { 0.0 }]
     }
 
     /// Evaluates the exact `Master_Rocks` upward snow-cap mask `m_snow` with sharp `pow(d_up, 25)*100`
-    /// threshold and triangle-wave edge noise breakup (`basepass_fog_sky_spec.md` §2.1.3).
+    /// threshold and triangle-wave edge noise breakup (`basepass_fog_sky_spec.md` §2.1.3; guarded
+    /// against `NaN`/`Inf` inputs).
     pub fn snow_mask(&self, d_up: f32, noise_val: f32) -> f32 {
-        let d = d_up.clamp(0.0, 1.0);
+        let d = if d_up.is_finite() { d_up.clamp(0.0, 1.0) } else { 0.0 };
+        let exp = if self.slope_exponent.is_finite() && self.slope_exponent >= 0.0 {
+            self.slope_exponent
+        } else {
+            MASTER_ROCKS_SLOPE_EXPONENT
+        };
+        let scale = if self.slope_scale.is_finite() && self.slope_scale >= 0.0 {
+            self.slope_scale
+        } else {
+            MASTER_ROCKS_SLOPE_SCALE
+        };
         let m_base = if d > 1e-6 {
-            (ow_core::num::pow_f32(d, self.slope_exponent) * self.slope_scale).clamp(0.0, 1.0)
+            let raw = ow_core::num::pow_f32(d, exp) * scale;
+            if raw.is_finite() { raw.clamp(0.0, 1.0) } else { 0.0 }
         } else {
             0.0
         };
         let b_edge = 1.0 - (2.0 * m_base - 1.0).abs();
-        (m_base + b_edge * (noise_val * self.snow_noise_mod[0] + self.snow_noise_mod[1]))
-            .clamp(0.0, 1.0)
+        let n = if noise_val.is_finite() { noise_val } else { 0.0 };
+        let nm0 = if self.snow_noise_mod[0].is_finite() {
+            self.snow_noise_mod[0]
+        } else {
+            MASTER_ROCKS_DEFAULT_SNOW_NOISE_MOD[0]
+        };
+        let nm1 = if self.snow_noise_mod[1].is_finite() {
+            self.snow_noise_mod[1]
+        } else {
+            MASTER_ROCKS_DEFAULT_SNOW_NOISE_MOD[1]
+        };
+        let out = m_base + b_edge * (n * nm0 + nm1);
+        if out.is_finite() { out.clamp(0.0, 1.0) } else { m_base }
     }
 
     /// Evaluates the exact `Master_Rocks` `sw_VertexPaint` mask `m_vp` driven by `vc.r` and
-    /// triangle-wave edge noise breakup (`basepass_fog_sky_spec.md` §2.1.4).
+    /// triangle-wave edge noise breakup (`basepass_fog_sky_spec.md` §2.1.4; guarded against
+    /// `NaN`/`Inf` inputs).
     pub fn vertex_paint_mask(&self, vc_r: f32, noise_val: f32) -> f32 {
-        let r = vc_r.clamp(0.0, 1.0);
+        let r = if vc_r.is_finite() { vc_r.clamp(0.0, 1.0) } else { 0.0 };
         let b_vp = 1.0 - (2.0 * r - 1.0).abs();
-        (r + b_vp * (noise_val * self.vertex_paint_noise_mod[0] + self.vertex_paint_noise_mod[1]))
-            .clamp(0.0, 1.0)
+        let n = if noise_val.is_finite() { noise_val } else { 0.0 };
+        let nm0 = if self.vertex_paint_noise_mod[0].is_finite() {
+            self.vertex_paint_noise_mod[0]
+        } else {
+            MASTER_ROCKS_DEFAULT_VP_NOISE_MOD[0]
+        };
+        let nm1 = if self.vertex_paint_noise_mod[1].is_finite() {
+            self.vertex_paint_noise_mod[1]
+        } else {
+            MASTER_ROCKS_DEFAULT_VP_NOISE_MOD[1]
+        };
+        let out = r + b_vp * (n * nm0 + nm1);
+        if out.is_finite() { out.clamp(0.0, 1.0) } else { r }
     }
 
     /// Evaluates `sw_VertexPaint` dual diffuse + normal blend prior to `p_DiffMod` / `p_NormalMod`
-    /// (`basepass_fog_sky_spec.md` §2.1.4).
+    /// (`basepass_fog_sky_spec.md` §2.1.4; guarded against `NaN`/`Inf` inputs).
     pub fn blend_vertex_paint(
         &self,
         diff_a: [f32; 3],
@@ -1481,26 +1611,36 @@ impl MasterRocksParams {
         vc_r: f32,
         noise_val: f32,
     ) -> ([f32; 3], [f32; 3]) {
+        let fin = |v: f32, fb: f32| -> f32 { if v.is_finite() { v } else { fb } };
+        let fin3 = |c: [f32; 3], fb: [f32; 3]| -> [f32; 3] {
+            [fin(c[0], fb[0]), fin(c[1], fb[1]), fin(c[2], fb[2])]
+        };
         let m = self.vertex_paint_mask(vc_r, noise_val);
         let lerp3 = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] {
             [
-                a[0] + (b[0] - a[0]) * m,
-                a[1] + (b[1] - a[1]) * m,
-                a[2] + (b[2] - a[2]) * m,
+                fin(a[0] + (b[0] - a[0]) * m, a[0]),
+                fin(a[1] + (b[1] - a[1]) * m, a[1]),
+                fin(a[2] + (b[2] - a[2]) * m, a[2]),
             ]
         };
+        let da = fin3(diff_a, [0.0, 0.0, 0.0]);
+        let db = fin3(diff_b, [0.0, 0.0, 0.0]);
+        let vp_mod = fin3(self.vertex_paint_dif_mod, [1.0, 1.0, 1.0]);
+        let d_mod = fin3(self.diff_mod, [1.0, 1.0, 1.0]);
         let diff_b_mod = [
-            diff_b[0] * self.vertex_paint_dif_mod[0],
-            diff_b[1] * self.vertex_paint_dif_mod[1],
-            diff_b[2] * self.vertex_paint_dif_mod[2],
+            fin(db[0] * vp_mod[0], 0.0),
+            fin(db[1] * vp_mod[1], 0.0),
+            fin(db[2] * vp_mod[2], 0.0),
         ];
-        let blended_diff = lerp3(diff_a, diff_b_mod);
+        let blended_diff = lerp3(da, diff_b_mod);
         let rock_diff = [
-            blended_diff[0] * self.diff_mod[0],
-            blended_diff[1] * self.diff_mod[1],
-            blended_diff[2] * self.diff_mod[2],
+            fin(blended_diff[0] * d_mod[0], 0.0),
+            fin(blended_diff[1] * d_mod[1], 0.0),
+            fin(blended_diff[2] * d_mod[2], 0.0),
         ];
-        let blended_norm = lerp3(norm_a, norm_b);
+        let na = fin3(norm_a, [0.0, 0.0, 1.0]);
+        let nb = fin3(norm_b, [0.0, 0.0, 1.0]);
+        let blended_norm = lerp3(na, nb);
         (rock_diff, blended_norm)
     }
 }
@@ -1531,17 +1671,25 @@ pub struct MasterIglooWallsParams {
 
 impl MasterIglooWallsParams {
     /// Exact compiled `Master_IglooWalls` diffuse:
-    /// `(3.0 * IceBlocks_Dif(uv0)) * Snow_Dif(uv0 * p_DiffuseUVScale) * p_DiffuseColor` (§2.3.2).
+    /// `(3.0 * IceBlocks_Dif(uv0)) * Snow_Dif(uv0 * p_DiffuseUVScale) * p_DiffuseColor` (§2.3.2;
+    /// guards non-finite inputs to `0.0` without changing finite outputs).
     pub fn evaluate_diffuse(&self, ice_blocks_rgb: [f32; 3], snow_rgb: [f32; 3]) -> [f32; 3] {
-        [
-            self.diffuse_multiplier * ice_blocks_rgb[0] * snow_rgb[0] * self.diffuse_color[0],
-            self.diffuse_multiplier * ice_blocks_rgb[1] * snow_rgb[1] * self.diffuse_color[1],
-            self.diffuse_multiplier * ice_blocks_rgb[2] * snow_rgb[2] * self.diffuse_color[2],
-        ]
+        let fin = |v: f32| -> f32 { if v.is_finite() { v } else { 0.0 } };
+        let mul = if self.diffuse_multiplier.is_finite() {
+            self.diffuse_multiplier
+        } else {
+            MASTER_IGLOO_WALLS_DIFFUSE_MULTIPLIER
+        };
+        let ch = |i: usize| -> f32 {
+            let v = mul * fin(ice_blocks_rgb[i]) * fin(snow_rgb[i]) * fin(self.diffuse_color[i]);
+            if v.is_finite() { v } else { 0.0 }
+        };
+        [ch(0), ch(1), ch(2)]
     }
 
     /// Exact compiled `Master_IglooWalls` emissive: radial internal `Ice_Dif` glow + cubic spark reflection,
-    /// modulated by `TimeOfDayLightColor.rgb * TimeOfDayLightColor.a / 3.0` and clamped to `4.0` (§2.3.3).
+    /// modulated by `TimeOfDayLightColor.rgb * TimeOfDayLightColor.a / 3.0` and clamped to `4.0` (§2.3.3;
+    /// guards `Inf / Inf` and `NaN` inputs cleanly without altering finite results).
     pub fn evaluate_emissive(
         &self,
         ice_dif_rgb: [f32; 3],
@@ -1551,38 +1699,66 @@ impl MasterIglooWallsParams {
         object_radius: f32,
         tod_light_rgba: [f32; 4],
     ) -> [f32; 3] {
-        let denom = (object_radius * self.internal_glow_radius_scale).max(1e-4);
-        let ratio = dist_from_center.max(0.0) / denom;
-        let r_base = (1.0 - ratio * ratio).max(0.0);
+        let fin = |v: f32| -> f32 { if v.is_finite() { v } else { 0.0 } };
+        let fin3 = |c: [f32; 3]| -> [f32; 3] { [fin(c[0]), fin(c[1]), fin(c[2])] };
+        let rad = if object_radius.is_finite() { object_radius } else { 0.0 };
+        let r_scale = if self.internal_glow_radius_scale.is_finite() {
+            self.internal_glow_radius_scale
+        } else {
+            MASTER_IGLOO_WALLS_DEFAULT_GLOW_RADIUS_SCALE
+        };
+        let raw_denom = rad * r_scale;
+        let denom = if raw_denom.is_finite() {
+            raw_denom.max(1e-4)
+        } else {
+            1e-4
+        };
+        let dist = if dist_from_center.is_finite() {
+            dist_from_center.max(0.0)
+        } else {
+            denom
+        };
+        let raw_ratio = dist / denom;
+        let ratio = if raw_ratio.is_finite() { raw_ratio } else { 1.0 };
+        let r_base = if ratio.is_finite() {
+            (1.0 - ratio * ratio).max(0.0)
+        } else {
+            0.0
+        };
         let r2 = r_base * r_base;
         let g_rad = r2 * r2 * r2;
+        let ice_dif = fin3(ice_dif_rgb);
+        let glow_col = fin3(self.internal_glow_color);
         let e_int = if self.has_internal_glow {
             [
-                ice_dif_rgb[0] * self.internal_glow_color[0] * g_rad,
-                ice_dif_rgb[1] * self.internal_glow_color[1] * g_rad,
-                ice_dif_rgb[2] * self.internal_glow_color[2] * g_rad,
+                fin(ice_dif[0] * glow_col[0] * g_rad),
+                fin(ice_dif[1] * glow_col[1] * g_rad),
+                fin(ice_dif[2] * glow_col[2] * g_rad),
             ]
         } else {
             [0.0; 3]
         };
-        let spark_base = ice_blocks_rgb[0] * ice_blocks_rgb[2] * 3.4;
-        let spark2 = spark_base * spark_base;
-        let m_spark = spark2 * spark2;
+        let ice_blk = fin3(ice_blocks_rgb);
+        let spark_base = fin(ice_blk[0] * ice_blk[2] * 3.4);
+        let spark2 = fin(spark_base * spark_base);
+        let m_spark = fin(spark2 * spark2);
+        let refl = fin3(simple_reflect_rgb);
         let e_refl = [
-            0.02 * simple_reflect_rgb[0] * m_spark,
-            0.02 * simple_reflect_rgb[1] * m_spark,
-            0.02 * simple_reflect_rgb[2] * m_spark,
+            fin(0.02 * refl[0] * m_spark),
+            fin(0.02 * refl[1] * m_spark),
+            fin(0.02 * refl[2] * m_spark),
         ];
+        let tod_a = fin(tod_light_rgba[3]);
         let tod_scale = [
-            tod_light_rgba[0] * tod_light_rgba[3] / 3.0,
-            tod_light_rgba[1] * tod_light_rgba[3] / 3.0,
-            tod_light_rgba[2] * tod_light_rgba[3] / 3.0,
+            fin(fin(tod_light_rgba[0]) * tod_a / 3.0),
+            fin(fin(tod_light_rgba[1]) * tod_a / 3.0),
+            fin(fin(tod_light_rgba[2]) * tod_a / 3.0),
         ];
-        [
-            ((e_int[0] + e_refl[0]) * tod_scale[0]).clamp(0.0, 4.0),
-            ((e_int[1] + e_refl[1]) * tod_scale[1]).clamp(0.0, 4.0),
-            ((e_int[2] + e_refl[2]) * tod_scale[2]).clamp(0.0, 4.0),
-        ]
+        let out_ch = |i: usize| -> f32 {
+            let v = (e_int[i] + e_refl[i]) * tod_scale[i];
+            if v.is_finite() { v.clamp(0.0, 4.0) } else { 0.0 }
+        };
+        [out_ch(0), out_ch(1), out_ch(2)]
     }
 }
 
@@ -4807,7 +4983,11 @@ impl MaterialLibrary {
             emissive_color,
         );
 
-        let alpha_clip = (info.blend == Blend::Masked).then_some(info.opacity_mask_clip.clamp(0.0, 1.0));
+        let alpha_clip = (info.blend == Blend::Masked).then_some(if info.opacity_mask_clip.is_finite() {
+            info.opacity_mask_clip.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_CLIP
+        });
         let constant_color = info.diffuse.constant_color();
 
         SkinnedMaterialResolved {
@@ -5491,7 +5671,9 @@ pub fn extract_master_gun_params_with_masks(
         find_scalar(&["p_specpower", "p_specularpower", "p_gloss"]).unwrap_or(24.0);
 
     // Master_Gun's p_EmissiveColor uses p_NormalScopesEmissive's blue channel mask when non-zero.
-    let mg_emissive = if emissive_color.iter().any(|&c| c > 0.0) {
+    let mg_emissive = if emissive_color.iter().all(|c| c.is_finite() && *c >= 0.0)
+        && emissive_color.iter().any(|&c| c > 0.0)
+    {
         emissive_color
     } else if let Some(ec) = find_vec4(&["p_emissivecolor"]).and_then(valid_rgb)
         && ec.iter().any(|&c| c > 0.001)
@@ -8001,16 +8183,19 @@ pub fn resolve_master_rocks_params(
     let diffuse_fade_texture =
         resolve_chain_texture_param(material, info, &["p_DiffuseFade"], &[]);
     Some(MasterRocksParams {
-        diff_uv_mod: vec2_or("p_Diff_UVMod", [1.0, 1.0]),
-        normal_uv_mod: vec2_or("p_Normal_UVMod", [1.0, 1.0]),
+        diff_uv_mod: sanitize_uv_scale(vec2_or("p_Diff_UVMod", [1.0, 1.0]), [1.0, 1.0]),
+        normal_uv_mod: sanitize_uv_scale(vec2_or("p_Normal_UVMod", [1.0, 1.0]), [1.0, 1.0]),
         normal_mod: vec3_or("p_NormalMod", [1.0, 1.0, 1.0]),
         diff_mod: vec3_or("p_DiffMod", [1.0, 1.0, 1.0]),
         enable_snow_on_top,
         snow_diffuse_texture,
         snow_color: vec3_or("p_SnowColor", [1.0, 1.0, 1.0]),
         snow_amount: vec3_or("p_SnowAmount", [1.0, 1.0, 1.0]),
-        snow_uv_scale: scalar_or(&["p_SnowUVScale"], 1.0),
-        snow_noise_uv_scale: scalar_or(&["p_SnowNoiseUVScale"], 1.0),
+        snow_uv_scale: sanitize_uv_scale([scalar_or(&["p_SnowUVScale"], 1.0), 1.0], [1.0, 1.0])[0],
+        snow_noise_uv_scale: sanitize_uv_scale(
+            [scalar_or(&["p_SnowNoiseUVScale"], 1.0), 1.0],
+            [1.0, 1.0],
+        )[0],
         slope_exponent: MASTER_ROCKS_SLOPE_EXPONENT,
         slope_scale: MASTER_ROCKS_SLOPE_SCALE,
         noise_texture,
@@ -8020,10 +8205,16 @@ pub fn resolve_master_rocks_params(
         vertex_paint_diffuse_texture,
         vertex_paint_normal_texture,
         vertex_paint_dif_mod: vec3_or("p_VertexPaintDifMod", [1.0, 1.0, 1.0]),
-        vertex_noise_uv_mod: scalar_or(
-            &["p_VertexNoiseUVMod", "p_VertexNoiseMod"],
-            MASTER_ROCKS_DEFAULT_VP_NOISE_UV_MOD,
-        ),
+        vertex_noise_uv_mod: sanitize_uv_scale(
+            [
+                scalar_or(
+                    &["p_VertexNoiseUVMod", "p_VertexNoiseMod"],
+                    MASTER_ROCKS_DEFAULT_VP_NOISE_UV_MOD,
+                ),
+                1.0,
+            ],
+            [MASTER_ROCKS_DEFAULT_VP_NOISE_UV_MOD, 1.0],
+        )[0],
         vertex_paint_noise_mod: cooked_noise_mod.unwrap_or(MASTER_ROCKS_DEFAULT_VP_NOISE_MOD),
         enable_height_fade,
         fade_width: scalar_or(&["p_FadeWidth"], 0.0003),
@@ -8051,12 +8242,12 @@ pub fn resolve_master_igloo_walls_params(
         .vector("p_DiffuseUVScale")
         .filter(|v| v[0].is_finite() && v[1].is_finite() && v[0].abs() > 1e-4 && v[1].abs() > 1e-4)
     {
-        [v[0], v[1]]
+        sanitize_uv_scale([v[0], v[1]], [1.0, 1.0])
     } else if let Some(s) = info
         .scalar("p_DiffuseUVScale")
         .filter(|s| s.is_finite() && s.abs() > 1e-4)
     {
-        [s, s]
+        sanitize_uv_scale([s, s], [1.0, 1.0])
     } else {
         [1.0, 1.0]
     };
