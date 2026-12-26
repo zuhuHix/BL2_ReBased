@@ -2079,3 +2079,490 @@ mod tests {
         assert!(rot.pitch <= PITCH_LIMIT as i32 && rot.pitch >= -(PITCH_LIMIT as i32));
     }
 }
+
+// =================================================================================================
+// Wave 15B #3: Camera Trauma/Shake State & Frame-Rate-Independent FOV Blend Controller
+// AI-assisted (Antigravity / Gemini Helium).
+//
+// Status: UNVERIFIED in the running game (AGENTS.md rules 4 & 7).
+// All trauma decay rates, max angular amplitudes, boss slam weights, damage flinch angles,
+// sprint/boost FOV offsets, and ADS zoom smoothing rates are host feel stand-ins.
+// =================================================================================================
+
+/// Exponential trauma decay rate (1/s) for [`CameraTraumaState`] (**UNVERIFIED** host feel).
+pub const TRAUMA_EXP_DECAY_RATE: f32 = 3.2;
+/// Maximum pitch shake amplitude in degrees for [`CameraTraumaState`] at trauma `1.0` (**UNVERIFIED**).
+pub const TRAUMA_MAX_PITCH_DEG: f32 = 3.0;
+/// Maximum yaw shake amplitude in degrees for [`CameraTraumaState`] at trauma `1.0` (**UNVERIFIED**).
+pub const TRAUMA_MAX_YAW_DEG: f32 = 2.4;
+/// Maximum roll shake amplitude in degrees for [`CameraTraumaState`] at trauma `1.0` (**UNVERIFIED**).
+pub const TRAUMA_MAX_ROLL_DEG: f32 = 3.6;
+/// Maximum directional damage-flinch angular kick in degrees for [`CameraTraumaState`] (**UNVERIFIED**).
+pub const TRAUMA_FLINCH_MAX_DEG: f32 = 2.8;
+/// Exponential decay rate (1/s) for directional damage-flinch kick in [`CameraTraumaState`] (**UNVERIFIED**).
+pub const TRAUMA_FLINCH_DECAY_RATE: f32 = 14.0;
+/// Minimum clamped effective FOV in degrees for [`FovBlendController`] (**UNVERIFIED** host safety bound).
+pub const FOV_BLEND_MIN_DEG: f32 = 12.0;
+/// Maximum clamped effective FOV in degrees for [`FovBlendController`] (**UNVERIFIED** host safety bound).
+pub const FOV_BLEND_MAX_DEG: f32 = 130.0;
+/// Minimum supported ADS scope zoom factor (`1.0x` = hipfire; **UNVERIFIED** host range).
+pub const FOV_ADS_ZOOM_MIN: f32 = 1.0;
+/// Maximum supported ADS scope zoom factor (`8.0x` = sniper scope; **UNVERIFIED** host range).
+pub const FOV_ADS_ZOOM_MAX: f32 = 8.0;
+/// Maximum vehicle boost additive FOV kick in degrees (`0..=12 deg`; **UNVERIFIED** host feel).
+pub const FOV_VEHICLE_BOOST_MAX_DEG: f32 = 12.0;
+/// Default exponential smoothing rate (1/s) for [`FovBlendController`] widen transitions (**UNVERIFIED**).
+pub const FOV_BLEND_WIDEN_RATE: f32 = 10.0;
+/// Default exponential smoothing rate (1/s) for [`FovBlendController`] zoom-in transitions (**UNVERIFIED**).
+pub const FOV_BLEND_ZOOM_RATE: f32 = 16.0;
+
+/// Instantaneous angular offsets sampled from [`CameraTraumaState`] (**UNVERIFIED** host feel).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CameraTraumaSample {
+    /// Additive pitch offset in degrees (shake + damage flinch, scaled by `shake_scale`).
+    pub pitch_offset_deg: f32,
+    /// Additive yaw offset in degrees (shake, scaled by `shake_scale`).
+    pub yaw_offset_deg: f32,
+    /// Additive roll offset in degrees (shake + damage flinch, scaled by `shake_scale`).
+    pub roll_offset_deg: f32,
+    /// Remaining normalized trauma level in `0.0..=1.0`.
+    pub trauma: f32,
+    /// Quadratic shake intensity (`trauma * trauma`) in `0.0..=1.0`.
+    pub intensity: f32,
+}
+
+impl CameraTraumaSample {
+    /// True when every field is finite.
+    pub fn is_finite(&self) -> bool {
+        self.pitch_offset_deg.is_finite()
+            && self.yaw_offset_deg.is_finite()
+            && self.roll_offset_deg.is_finite()
+            && self.trauma.is_finite()
+            && self.intensity.is_finite()
+    }
+
+    /// Applies pitch, yaw, and roll offsets onto `base`, clamping pitch to `[-PITCH_LIMIT, PITCH_LIMIT]`
+    /// and roll to `[-ROLL_LIMIT, ROLL_LIMIT]` (**UNVERIFIED**).
+    pub fn apply_to_rotator(&self, base: Rotator) -> Rotator {
+        let norm = frame::normalize(base);
+        let pitch_limit = PITCH_LIMIT as i32;
+        let pitch = norm
+            .pitch
+            .saturating_add(deg_to_rotator_units_i32(self.pitch_offset_deg))
+            .clamp(-pitch_limit, pitch_limit);
+        let yaw = frame::normalize_axis(
+            norm.yaw
+                .wrapping_add(deg_to_rotator_units_i32(self.yaw_offset_deg)),
+        );
+        let roll_limit = ROLL_LIMIT as i32;
+        let roll = norm
+            .roll
+            .saturating_add(deg_to_rotator_units_i32(self.roll_offset_deg))
+            .clamp(-roll_limit, roll_limit);
+        Rotator::new(pitch, yaw, roll)
+    }
+}
+
+/// Bounded, deterministic camera trauma, explosion/boss-slam shake, and directional damage-flinch
+/// controller with accessibility `shake_scale` (`0.0..=1.0`), quadratic intensity (`trauma^2`),
+/// continuous deterministic noise/sinusoid offsets, and exponential decay with NaN/Inf/zero-dt
+/// guards (**UNVERIFIED** host feel; AI-assisted (Antigravity / Gemini Helium)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraTraumaState {
+    trauma: f32,
+    trauma_time: f32,
+    shake_scale: f32,
+    max_pitch_deg: f32,
+    max_yaw_deg: f32,
+    max_roll_deg: f32,
+    decay_rate: f32,
+    flinch_pitch_deg: f32,
+    flinch_roll_deg: f32,
+    yaw_bias_sign: f32,
+}
+
+impl Default for CameraTraumaState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CameraTraumaState {
+    /// Creates an idle trauma controller with full shake scale (`1.0`).
+    pub fn new() -> Self {
+        Self {
+            trauma: 0.0,
+            trauma_time: 0.0,
+            shake_scale: 1.0,
+            max_pitch_deg: TRAUMA_MAX_PITCH_DEG,
+            max_yaw_deg: TRAUMA_MAX_YAW_DEG,
+            max_roll_deg: TRAUMA_MAX_ROLL_DEG,
+            decay_rate: TRAUMA_EXP_DECAY_RATE,
+            flinch_pitch_deg: 0.0,
+            flinch_roll_deg: 0.0,
+            yaw_bias_sign: 1.0,
+        }
+    }
+
+    /// Creates a trauma controller with an initial accessibility `shake_scale` clamped to `0.0..=1.0`.
+    pub fn with_shake_scale(shake_scale: f32) -> Self {
+        let mut s = Self::new();
+        s.set_shake_scale(shake_scale);
+        s
+    }
+
+    /// Accessibility shake multiplier in `0.0..=1.0` (`0.0` disables all camera shake and flinch).
+    pub fn shake_scale(&self) -> f32 {
+        self.shake_scale
+    }
+
+    /// Sets the accessibility shake multiplier, clamped to `0.0..=1.0`. Non-finite values are ignored.
+    pub fn set_shake_scale(&mut self, scale: f32) {
+        if scale.is_finite() {
+            self.shake_scale = scale.clamp(0.0, 1.0);
+        }
+    }
+
+    /// Overrides maximum angular shake amplitudes in degrees (clamped to `0.0..=15.0`).
+    /// Non-finite inputs are ignored.
+    pub fn set_max_angles_deg(&mut self, max_pitch: f32, max_yaw: f32, max_roll: f32) {
+        if max_pitch.is_finite() {
+            self.max_pitch_deg = max_pitch.clamp(0.0, 15.0);
+        }
+        if max_yaw.is_finite() {
+            self.max_yaw_deg = max_yaw.clamp(0.0, 15.0);
+        }
+        if max_roll.is_finite() {
+            self.max_roll_deg = max_roll.clamp(0.0, 15.0);
+        }
+    }
+
+    /// Current normalized trauma in `0.0..=1.0`.
+    pub fn trauma(&self) -> f32 {
+        self.trauma
+    }
+
+    /// Current quadratic shake intensity (`trauma * trauma`) in `0.0..=1.0`.
+    pub fn intensity(&self) -> f32 {
+        let t = sanitize_finite(self.trauma, 0.0).clamp(0.0, 1.0);
+        t * t
+    }
+
+    /// True when trauma or directional damage flinch is still active.
+    pub fn is_active(&self) -> bool {
+        self.trauma > 0.0
+            || self.flinch_pitch_deg.abs() > 1e-4
+            || self.flinch_roll_deg.abs() > 1e-4
+    }
+
+    /// Clears all active trauma and damage flinch while preserving `shake_scale` and limits.
+    pub fn reset(&mut self) {
+        self.trauma = 0.0;
+        self.trauma_time = 0.0;
+        self.flinch_pitch_deg = 0.0;
+        self.flinch_roll_deg = 0.0;
+    }
+
+    /// Adds bounded trauma in `0.0..=1.0` and returns the finite delta added.
+    pub fn add_trauma(&mut self, amount: f32) -> f32 {
+        if !amount.is_finite() || amount <= 0.0 {
+            return 0.0;
+        }
+        let prev = sanitize_finite(self.trauma, 0.0).clamp(0.0, 1.0);
+        let next = (prev + amount.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        self.trauma = next;
+        next - prev
+    }
+
+    /// Adds quadratic-falloff explosion shake trauma (**UNVERIFIED** host feel).
+    ///
+    /// Rejects non-finite, negative `distance_uu`, non-positive `radius_uu`/`intensity`, or
+    /// `distance_uu >= radius_uu` cleanly with `0.0`.
+    pub fn add_explosion_shake(&mut self, distance_uu: f32, radius_uu: f32, intensity: f32) -> f32 {
+        let added = compute_explosion_shake_trauma(distance_uu, radius_uu, intensity);
+        if added > 0.0 {
+            self.add_trauma(added)
+        } else {
+            0.0
+        }
+    }
+
+    /// Adds heavier boss-slam shake trauma with a subtle downward pitch impulse (**UNVERIFIED**).
+    ///
+    /// Uses quadratic distance falloff weighted by `1.2` (still strictly clamped to `0.0..=1.0`).
+    pub fn add_boss_slam_shake(&mut self, distance_uu: f32, radius_uu: f32, intensity: f32) -> f32 {
+        let base = compute_explosion_shake_trauma(distance_uu, radius_uu, intensity);
+        if base <= 0.0 {
+            return 0.0;
+        }
+        let boosted = (base * 1.2).clamp(0.0, 1.0);
+        let added = self.add_trauma(boosted);
+        // Subtle downward jolt proportional to slam falloff.
+        let pitch_jolt = -boosted * (TRAUMA_FLINCH_MAX_DEG * 0.65);
+        self.flinch_pitch_deg =
+            (sanitize_finite(self.flinch_pitch_deg, 0.0) + pitch_jolt)
+                .clamp(-TRAUMA_FLINCH_MAX_DEG, TRAUMA_FLINCH_MAX_DEG);
+        added
+    }
+
+    /// Applies a directional damage-flinch kick from `local_hit_dir` (`[forward, right, up]` in
+    /// UE3 local space) scaled by `severity` in `0.0..=1.0` (**UNVERIFIED** host feel).
+    ///
+    /// - Hit from the right (`local_hit_dir[1] > 0`) rolls negative (counter-clockwise).
+    /// - Hit from the left (`local_hit_dir[1] < 0`) rolls positive (clockwise).
+    /// - Hit from ahead (`local_hit_dir[0] > 0`) pitches upward; from behind pitches downward.
+    /// - Zero or non-finite directions apply a mild upward nudge with zero roll.
+    pub fn add_damage_flinch(&mut self, local_hit_dir: Vec3, severity: f32) {
+        if !severity.is_finite() || severity <= 0.0 {
+            return;
+        }
+        let sev = severity.clamp(0.0, 1.0);
+        let fx = f64::from(sanitize_finite(local_hit_dir[0], 0.0));
+        let fy = f64::from(sanitize_finite(local_hit_dir[1], 0.0));
+        let norm_sq = fx * fx + fy * fy;
+        let (pitch_dir, roll_dir) = if norm_sq.is_finite() && norm_sq > 1e-10 {
+            let inv = 1.0 / sqrt_f64(norm_sq);
+            if fy.abs() > 1e-4 {
+                self.yaw_bias_sign = if fy >= 0.0 { 1.0 } else { -1.0 };
+            }
+            (fx * inv, -fy * inv)
+        } else {
+            (0.5, 0.0)
+        };
+        let mag = f64::from(sev) * f64::from(TRAUMA_FLINCH_MAX_DEG);
+        let next_p = f64::from(sanitize_finite(self.flinch_pitch_deg, 0.0)) + pitch_dir * mag;
+        let next_r = f64::from(sanitize_finite(self.flinch_roll_deg, 0.0)) + roll_dir * mag;
+        let vec_sq = next_p * next_p + next_r * next_r;
+        let limit = f64::from(TRAUMA_FLINCH_MAX_DEG);
+        if vec_sq.is_finite() && vec_sq > limit * limit {
+            let scale = limit / sqrt_f64(vec_sq);
+            self.flinch_pitch_deg = (next_p * scale) as f32;
+            self.flinch_roll_deg = (next_r * scale) as f32;
+        } else if vec_sq.is_finite() {
+            self.flinch_pitch_deg = next_p as f32;
+            self.flinch_roll_deg = next_r as f32;
+        }
+        let _ = self.add_trauma(sev * 0.35);
+    }
+
+    /// Evaluates current camera trauma and flinch offsets without advancing decay (**UNVERIFIED**).
+    pub fn sample(&self) -> CameraTraumaSample {
+        let trauma = sanitize_finite(self.trauma, 0.0).clamp(0.0, 1.0);
+        let intensity = trauma * trauma;
+        let scale = sanitize_finite(self.shake_scale, 1.0).clamp(0.0, 1.0);
+        if scale == 0.0 {
+            return CameraTraumaSample {
+                pitch_offset_deg: 0.0,
+                yaw_offset_deg: 0.0,
+                roll_offset_deg: 0.0,
+                trauma,
+                intensity,
+            };
+        }
+
+        let (shake_p, shake_y, shake_r) = if intensity > 0.0 {
+            let t = f64::from(sanitize_finite(self.trauma_time, 0.0));
+            let np = (sin_f64(t * 37.0) * 0.65 + cos_f64(t * 23.0) * 0.35) as f32;
+            let ny = (cos_f64(t * 31.0) * 0.65 + sin_f64(t * 19.0) * 0.35) as f32;
+            let nr = (sin_f64(t * 29.0 + 0.7) * 0.70 + cos_f64(t * 17.0) * 0.30) as f32;
+            (
+                np * self.max_pitch_deg * intensity,
+                ny * self.max_yaw_deg * intensity * self.yaw_bias_sign,
+                nr * self.max_roll_deg * intensity * self.yaw_bias_sign,
+            )
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+
+        let fp = sanitize_finite(self.flinch_pitch_deg, 0.0)
+            .clamp(-TRAUMA_FLINCH_MAX_DEG, TRAUMA_FLINCH_MAX_DEG);
+        let fr = sanitize_finite(self.flinch_roll_deg, 0.0)
+            .clamp(-TRAUMA_FLINCH_MAX_DEG, TRAUMA_FLINCH_MAX_DEG);
+
+        let pitch_cap = self.max_pitch_deg + TRAUMA_FLINCH_MAX_DEG;
+        let roll_cap = self.max_roll_deg + TRAUMA_FLINCH_MAX_DEG;
+        CameraTraumaSample {
+            pitch_offset_deg: sanitize_finite((shake_p + fp) * scale, 0.0)
+                .clamp(-pitch_cap, pitch_cap),
+            yaw_offset_deg: sanitize_finite(shake_y * scale, 0.0)
+                .clamp(-self.max_yaw_deg, self.max_yaw_deg),
+            roll_offset_deg: sanitize_finite((shake_r + fr) * scale, 0.0)
+                .clamp(-roll_cap, roll_cap),
+            trauma,
+            intensity,
+        }
+    }
+
+    /// Advances exponential trauma and flinch decay by `dt_sec` and returns the sampled offsets.
+    /// Non-finite or non-positive `dt_sec` leaves state unchanged (**UNVERIFIED**).
+    pub fn tick(&mut self, dt_sec: f32) -> CameraTraumaSample {
+        if dt_sec.is_finite() && dt_sec > 0.0 {
+            let dt = f64::from(dt_sec).min(10.0);
+            if self.trauma > 0.0 {
+                self.trauma_time = (sanitize_finite(self.trauma_time, 0.0) + (dt as f32).min(MAX_IMPULSE_DT_SEC)) % 1024.0;
+                let decay_prod = (f64::from(self.decay_rate) * dt).min(40.0);
+                let keep = exp_f64(-decay_prod);
+                let next_trauma = f64::from(self.trauma) * keep;
+                if !next_trauma.is_finite() || next_trauma < 1e-4 {
+                    self.trauma = 0.0;
+                    self.trauma_time = 0.0;
+                } else {
+                    self.trauma = (next_trauma as f32).clamp(0.0, 1.0);
+                }
+            }
+            if self.flinch_pitch_deg.abs() > 0.0 || self.flinch_roll_deg.abs() > 0.0 {
+                let flinch_prod = (f64::from(TRAUMA_FLINCH_DECAY_RATE) * dt).min(40.0);
+                let keep = exp_f64(-flinch_prod);
+                let np = f64::from(sanitize_finite(self.flinch_pitch_deg, 0.0)) * keep;
+                let nr = f64::from(sanitize_finite(self.flinch_roll_deg, 0.0)) * keep;
+                self.flinch_pitch_deg = if !np.is_finite() || np.abs() < 1e-4 {
+                    0.0
+                } else {
+                    (np as f32).clamp(-TRAUMA_FLINCH_MAX_DEG, TRAUMA_FLINCH_MAX_DEG)
+                };
+                self.flinch_roll_deg = if !nr.is_finite() || nr.abs() < 1e-4 {
+                    0.0
+                } else {
+                    (nr as f32).clamp(-TRAUMA_FLINCH_MAX_DEG, TRAUMA_FLINCH_MAX_DEG)
+                };
+            }
+        }
+        self.sample()
+    }
+}
+
+/// Inputs feeding [`FovBlendController::tick`] (**UNVERIFIED** host feel stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FovBlendInput {
+    /// Configured base world FOV in degrees (clamped to `70.0..=110.0`).
+    pub base_fov_deg: f32,
+    /// True while sprinting (`+5.0 deg` widen when not scoped in ADS).
+    pub is_sprinting: bool,
+    /// ADS scope zoom divisor in `1.0..=8.0` (`1.0` = hipfire, `> 1.0` divides FOV).
+    pub ads_zoom_factor: f32,
+    /// Additive vehicle boost FOV kick in degrees (clamped to `0.0..=12.0`).
+    pub vehicle_boost_deg: f32,
+}
+
+impl Default for FovBlendInput {
+    fn default() -> Self {
+        Self {
+            base_fov_deg: DEFAULT_USER_BASE_FOV_DEG,
+            is_sprinting: false,
+            ads_zoom_factor: FOV_ADS_ZOOM_MIN,
+            vehicle_boost_deg: 0.0,
+        }
+    }
+}
+
+/// Frame-rate-independent exponential FOV smoothing controller combining base world FOV
+/// (`70..=110 deg`), sprint widen (`+5 deg`), ADS scope zoom division (`1.0..=8.0x`), and
+/// vehicle boost kick (`0..=12 deg`) with strict clamping (`12.0..=130.0 deg`) and zero overshoot
+/// (**UNVERIFIED** host feel; AI-assisted (Antigravity / Gemini Helium)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FovBlendController {
+    current_fov_deg: f32,
+    target_fov_deg: f32,
+    widen_rate: f32,
+    zoom_rate: f32,
+}
+
+impl Default for FovBlendController {
+    fn default() -> Self {
+        Self::new(DEFAULT_USER_BASE_FOV_DEG)
+    }
+}
+
+impl FovBlendController {
+    /// Creates a FOV controller initialized at `base_fov_deg` (clamped to `70.0..=110.0`).
+    pub fn new(base_fov_deg: f32) -> Self {
+        let base = sanitize_user_base_fov_deg(base_fov_deg);
+        Self {
+            current_fov_deg: base,
+            target_fov_deg: base,
+            widen_rate: FOV_BLEND_WIDEN_RATE,
+            zoom_rate: FOV_BLEND_ZOOM_RATE,
+        }
+    }
+
+    /// Current smoothed effective FOV in degrees (`12.0..=130.0`).
+    pub fn current_fov_deg(&self) -> f32 {
+        self.current_fov_deg
+    }
+
+    /// Most recently computed target FOV in degrees (`12.0..=130.0`).
+    pub fn target_fov_deg(&self) -> f32 {
+        self.target_fov_deg
+    }
+
+    /// Immediately resets both current and target FOV to `base_fov_deg` (clamped to `70.0..=110.0`).
+    pub fn reset(&mut self, base_fov_deg: f32) {
+        let base = sanitize_user_base_fov_deg(base_fov_deg);
+        self.current_fov_deg = base;
+        self.target_fov_deg = base;
+    }
+
+    /// Updates exponential smoothing rates (1/s, clamped to `0.5..=100.0`). Non-finite values ignored.
+    pub fn set_rates(&mut self, widen_rate: f32, zoom_rate: f32) {
+        if widen_rate.is_finite() {
+            self.widen_rate = widen_rate.clamp(0.5, 100.0);
+        }
+        if zoom_rate.is_finite() {
+            self.zoom_rate = zoom_rate.clamp(0.5, 100.0);
+        }
+    }
+
+    /// Computes the clamped target FOV in degrees for `input` (**UNVERIFIED**).
+    pub fn target_for_input(input: &FovBlendInput) -> f32 {
+        let base = sanitize_user_base_fov_deg(input.base_fov_deg);
+        let zoom = sanitize_finite(input.ads_zoom_factor, FOV_ADS_ZOOM_MIN)
+            .clamp(FOV_ADS_ZOOM_MIN, FOV_ADS_ZOOM_MAX);
+        let boost = sanitize_finite(input.vehicle_boost_deg, 0.0)
+            .clamp(0.0, FOV_VEHICLE_BOOST_MAX_DEG);
+        let is_ads = zoom > FOV_ADS_ZOOM_MIN + 1e-4;
+        let sprint_kick = if input.is_sprinting && !is_ads {
+            SPRINT_FOV_KICK_DEG
+        } else {
+            0.0
+        };
+        let raw = if is_ads {
+            (base / zoom) + boost
+        } else {
+            base + sprint_kick + boost
+        };
+        sanitize_finite(raw, base).clamp(FOV_BLEND_MIN_DEG, FOV_BLEND_MAX_DEG)
+    }
+
+    /// Advances FOV smoothing by `dt_sec` using exact exponential interpolation
+    /// (`1 - exp(-rate * dt)`), guaranteeing zero overshoot and strict `12.0..=130.0` clamping.
+    /// Non-finite or non-positive `dt_sec` returns the current FOV unchanged (**UNVERIFIED**).
+    pub fn tick(&mut self, input: &FovBlendInput, dt_sec: f32) -> f32 {
+        let target = Self::target_for_input(input);
+        self.target_fov_deg = target;
+        let cur = sanitize_finite(self.current_fov_deg, target)
+            .clamp(FOV_BLEND_MIN_DEG, FOV_BLEND_MAX_DEG);
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            self.current_fov_deg = cur;
+            return cur;
+        }
+        let dt = f64::from(dt_sec).min(10.0);
+        let rate = f64::from(if target < cur {
+            self.zoom_rate
+        } else {
+            self.widen_rate
+        });
+        let prod = (rate * dt).min(40.0);
+        let alpha = (1.0 - exp_f64(-prod)).clamp(0.0, 1.0);
+        let next = f64::from(cur) + (f64::from(target) - f64::from(cur)) * alpha;
+        let clamped = if !next.is_finite() || (next - f64::from(target)).abs() < 1e-4 {
+            target
+        } else if target < cur {
+            (next as f32).clamp(target, cur)
+        } else {
+            (next as f32).clamp(cur, target)
+        }
+        .clamp(FOV_BLEND_MIN_DEG, FOV_BLEND_MAX_DEG);
+        self.current_fov_deg = clamped;
+        clamped
+    }
+}
