@@ -42,9 +42,9 @@ use std::time::Duration;
 
 use ow_assets::localization::{IntFile, find_localization_int_dir, unquote_int_value};
 use ow_assets::skeletal_lods::{
-    LoadedVaultHunterPodiumMesh, NativeSkeletalMesh, SKELETAL_MESH_PROPERTY_OFFSET,
-    composite_player_skin_paint, extract_skin_mati_from_package, load_vault_hunter_podium_mesh,
-    lod0_to_skeletal_mesh,
+    LoadedVaultHunterPodiumMesh, NativeSkeletalMesh, PlayerSkinPaintParams,
+    SKELETAL_MESH_PROPERTY_OFFSET, composite_player_skin_paint, extract_skin_mati_from_package,
+    load_vault_hunter_podium_mesh, lod0_to_skeletal_mesh,
 };
 use ow_assets::skill_tree::VaultHunterId;
 use ow_assets::swf_movie::{convert_package_movie, extract_exported_fonts, load_localization};
@@ -254,16 +254,38 @@ pub fn char_select_customize_rect(entry: CustomizeMenuEntry) -> [f32; 4] {
     [x0, y0, x1, y0 + 56.0_f32]
 }
 
+/// Maximum number of simultaneously visible rows in the Head/Skin scrolling customization picker
+/// (`UNVERIFIED` host layout constant matching fallback row geometry).
+pub const CHAR_SELECT_OPTION_VISIBLE_ROWS: usize = 10;
+
 /// Returns the non-overlapping `1280x720` stage hitbox `[x0, y0, x1, y1]` for one visible row
-/// (`0..10`) in the Head/Skin scrolling customization picker (`UNVERIFIED` host hitbox layout).
-pub fn char_select_option_row_rect(index: usize) -> Option<[f32; 4]> {
-    if index >= 10 {
+/// slot (`0..CHAR_SELECT_OPTION_VISIBLE_ROWS`) in the Head/Skin scrolling customization picker
+/// (`UNVERIFIED` host hitbox layout; use [`char_select_option_row_rect_scrolled`] to map an
+/// absolute option index with a scroll offset).
+pub fn char_select_option_row_rect(visible_row: usize) -> Option<[f32; 4]> {
+    if visible_row >= CHAR_SELECT_OPTION_VISIBLE_ROWS {
         return None;
     }
     let x0 = 84.0_f32;
     let x1 = 524.0_f32;
-    let y0 = 152.0_f32 + (index as f32) * 46.0_f32;
+    let y0 = 152.0_f32 + (visible_row as f32) * 46.0_f32;
     Some([x0, y0, x1, y0 + 38.0_f32])
+}
+
+/// Returns the non-overlapping `1280x720` stage hitbox `[x0, y0, x1, y1]` for absolute option
+/// `index` in a scrolling list of `total_count` items starting at `scroll_offset` (`UNVERIFIED`
+/// host fallback layout; returns `None` when `index` is out of bounds or scrolled outside the
+/// visible window of [`CHAR_SELECT_OPTION_VISIBLE_ROWS`] rows).
+pub fn char_select_option_row_rect_scrolled(
+    index: usize,
+    scroll_offset: usize,
+    total_count: usize,
+) -> Option<[f32; 4]> {
+    if index >= total_count || index < scroll_offset {
+        return None;
+    }
+    let visible_row = index - scroll_offset;
+    char_select_option_row_rect(visible_row)
 }
 
 /// Right-hand 3D Vault Hunter turntable showcase hitbox in `1280x720` stage space (`UNVERIFIED`).
@@ -319,8 +341,11 @@ pub fn hit_test_char_select(
                     CustomizationSlot::Head => entry.heads.len(),
                     CustomizationSlot::Skin => entry.skins.len(),
                 };
-                for idx in 0..len.min(10) {
-                    if let Some(rect) = char_select_option_row_rect(idx)
+                let max_scroll = len.saturating_sub(CHAR_SELECT_OPTION_VISIBLE_ROWS);
+                let scroll = state.option_scroll_offset.min(max_scroll);
+                let end = (scroll + CHAR_SELECT_OPTION_VISIBLE_ROWS).min(len);
+                for idx in scroll..end {
+                    if let Some(rect) = char_select_option_row_rect_scrolled(idx, scroll, len)
                         && stage_point_in_rect(stage_x, stage_y, rect)
                     {
                         return Some(CharSelectHitTarget::CustomizationOptionRow(idx));
@@ -1711,6 +1736,7 @@ pub struct CharacterSelectState {
     pub skin_index: usize,
     pub preview_head_index: usize,
     pub preview_skin_index: usize,
+    pub option_scroll_offset: usize,
     pub player_name: String,
     pub name_edited_by_user: bool,
     pub turntable_yaw_offset_deg: f32,
@@ -1744,6 +1770,7 @@ impl CharacterSelectState {
             skin_index: 0,
             preview_head_index: 0,
             preview_skin_index: 0,
+            option_scroll_offset: 0,
             player_name: default_name,
             name_edited_by_user: false,
             turntable_yaw_offset_deg: 0.0,
@@ -1880,6 +1907,7 @@ impl CharacterSelectState {
         self.skin_index = 0;
         self.preview_head_index = 0;
         self.preview_skin_index = 0;
+        self.option_scroll_offset = 0;
         self.player_name = default_name;
         self.name_edited_by_user = false;
         self.turntable_yaw_offset_deg = 0.0;
@@ -1948,6 +1976,7 @@ impl CharacterSelectState {
         self.skin_index = 0;
         self.preview_head_index = 0;
         self.preview_skin_index = 0;
+        self.option_scroll_offset = 0;
         if !self.name_edited_by_user
             && let Some(entry) = self.characters.get(clamped)
         {
@@ -1995,6 +2024,50 @@ impl CharacterSelectState {
         true
     }
 
+    /// Maximum valid scroll offset for a customization option list of `total_count` rows.
+    pub const fn max_option_scroll_offset(&self, total_count: usize) -> usize {
+        total_count.saturating_sub(CHAR_SELECT_OPTION_VISIBLE_ROWS)
+    }
+
+    /// Adjusts `option_scroll_offset` minimally so `index` is inside the visible window.
+    pub fn ensure_option_visible(&mut self, index: usize, total_count: usize) {
+        let max_scroll = self.max_option_scroll_offset(total_count);
+        let mut scroll = self.option_scroll_offset.min(max_scroll);
+        if index < scroll {
+            scroll = index;
+        } else if index >= scroll + CHAR_SELECT_OPTION_VISIBLE_ROWS {
+            scroll = (index + 1).saturating_sub(CHAR_SELECT_OPTION_VISIBLE_ROWS);
+        }
+        self.option_scroll_offset = scroll.min(max_scroll);
+    }
+
+    /// Scrolls the active Head/Skin customization option picker by `delta` rows.
+    /// Returns `true` when `option_scroll_offset` changed.
+    pub fn scroll_option_list(&mut self, delta: i32) -> bool {
+        if self.cancelled || delta == 0 {
+            return false;
+        }
+        let len = match self.ui_state {
+            CharacterSelectUiState::ChooseCustomization(CustomizationSlot::Head) => {
+                self.current_entry().map_or(0, |e| e.heads.len())
+            }
+            CharacterSelectUiState::ChooseCustomization(CustomizationSlot::Skin) => {
+                self.current_entry().map_or(0, |e| e.skins.len())
+            }
+            _ => return false,
+        };
+        let max_scroll = self.max_option_scroll_offset(len);
+        let current = self.option_scroll_offset.min(max_scroll);
+        let next = if delta > 0 {
+            current.saturating_add(delta as usize).min(max_scroll)
+        } else {
+            current.saturating_sub(delta.unsigned_abs() as usize)
+        };
+        let changed = next != self.option_scroll_offset;
+        self.option_scroll_offset = next;
+        changed
+    }
+
     /// Cycles the active Head customization by `delta` (wrapping) and updates live preview.
     pub fn cycle_head(&mut self, delta: i32) -> bool {
         if self.cancelled {
@@ -2006,7 +2079,8 @@ impl CharacterSelectState {
         if entry.heads.len() <= 1 {
             return false;
         }
-        let len = entry.heads.len() as i32;
+        let total = entry.heads.len();
+        let len = total as i32;
         match self.ui_state {
             CharacterSelectUiState::CustomizeCharacter => {
                 self.head_index = ((self.head_index as i32 + delta).rem_euclid(len)) as usize;
@@ -2016,6 +2090,8 @@ impl CharacterSelectState {
             CharacterSelectUiState::ChooseCustomization(CustomizationSlot::Head) => {
                 self.preview_head_index =
                     ((self.preview_head_index as i32 + delta).rem_euclid(len)) as usize;
+                let preview = self.preview_head_index;
+                self.ensure_option_visible(preview, total);
                 true
             }
             _ => false,
@@ -2033,7 +2109,8 @@ impl CharacterSelectState {
         if entry.skins.len() <= 1 {
             return false;
         }
-        let len = entry.skins.len() as i32;
+        let total = entry.skins.len();
+        let len = total as i32;
         match self.ui_state {
             CharacterSelectUiState::CustomizeCharacter => {
                 self.skin_index = ((self.skin_index as i32 + delta).rem_euclid(len)) as usize;
@@ -2043,6 +2120,8 @@ impl CharacterSelectState {
             CharacterSelectUiState::ChooseCustomization(CustomizationSlot::Skin) => {
                 self.preview_skin_index =
                     ((self.preview_skin_index as i32 + delta).rem_euclid(len)) as usize;
+                let preview = self.preview_skin_index;
+                self.ensure_option_visible(preview, total);
                 true
             }
             _ => false,
@@ -2056,6 +2135,14 @@ impl CharacterSelectState {
         }
         self.preview_head_index = self.head_index;
         self.preview_skin_index = self.skin_index;
+        self.option_scroll_offset = 0;
+        if let Some(entry) = self.current_entry() {
+            let (idx, len) = match slot {
+                CustomizationSlot::Head => (self.preview_head_index, entry.heads.len()),
+                CustomizationSlot::Skin => (self.preview_skin_index, entry.skins.len()),
+            };
+            self.ensure_option_visible(idx, len);
+        }
         self.ui_state = CharacterSelectUiState::ChooseCustomization(slot);
         true
     }
@@ -2069,11 +2156,13 @@ impl CharacterSelectState {
         match self.ui_state {
             CharacterSelectUiState::ChooseCustomization(CustomizationSlot::Head) => {
                 self.head_index = self.preview_head_index;
+                self.option_scroll_offset = 0;
                 self.ui_state = CharacterSelectUiState::CustomizeCharacter;
                 true
             }
             CharacterSelectUiState::ChooseCustomization(CustomizationSlot::Skin) => {
                 self.skin_index = self.preview_skin_index;
+                self.option_scroll_offset = 0;
                 self.ui_state = CharacterSelectUiState::CustomizeCharacter;
                 true
             }
@@ -2186,6 +2275,7 @@ impl CharacterSelectState {
             CharacterSelectUiState::ChooseCustomization(_) => {
                 self.preview_head_index = self.head_index;
                 self.preview_skin_index = self.skin_index;
+                self.option_scroll_offset = 0;
                 self.ui_state = CharacterSelectUiState::CustomizeCharacter;
                 true
             }
@@ -2481,6 +2571,68 @@ fn find_first_texture_matching(pkg: &Package, needles: &[&str]) -> Option<i32> {
     None
 }
 
+const MAX_DECOMPRESSED_SKIN_BYTES: usize = 512 * 1024 * 1024;
+
+/// Applies `Master_Player` 3-zone paint parameters onto a [`GpuTexture`] diffuse map.
+///
+/// Decompresses `GpuTexture::Compressed` (BC1/BC3) mips into RGBA8 via
+/// [`ow_assets::texture::CompressedTextureAsset::to_rgba`] before running
+/// [`composite_player_skin_paint`], fixing the silent NO-OP when installed BL2 textures decode as
+/// block-compressed textures. Returns `true` when painting ran; leaves `diffuse` unchanged and
+/// returns `false` on missing, empty, zero-size, or malformed payloads (zero panics).
+pub fn apply_skin_paint_to_gpu_texture(
+    diffuse: &mut Option<GpuTexture>,
+    mask: &TextureAsset,
+    paint_params: &PlayerSkinPaintParams,
+) -> bool {
+    match diffuse.as_mut() {
+        None => false,
+        Some(GpuTexture::Rgba(tex)) => {
+            if tex.mips.is_empty() {
+                return false;
+            }
+            composite_player_skin_paint(tex, mask, paint_params);
+            true
+        }
+        Some(GpuTexture::Compressed(compressed)) => {
+            if compressed.mips.is_empty() {
+                return false;
+            }
+            let mut total_decoded = 0usize;
+            for mip in &compressed.mips {
+                if mip.width == 0 || mip.height == 0 {
+                    return false;
+                }
+                let Ok(expected) = compressed.format.expected_bytes(mip.width, mip.height) else {
+                    return false;
+                };
+                if mip.data.len() != expected {
+                    return false;
+                }
+                let Some(rgba_bytes) = (mip.width as usize)
+                    .checked_mul(mip.height as usize)
+                    .and_then(|px| px.checked_mul(4))
+                else {
+                    return false;
+                };
+                if rgba_bytes > MAX_DECOMPRESSED_SKIN_BYTES
+                    || total_decoded > MAX_DECOMPRESSED_SKIN_BYTES - rgba_bytes
+                {
+                    return false;
+                }
+                total_decoded += rgba_bytes;
+            }
+            let Ok(mut rgba_asset) = compressed.clone().to_rgba() else {
+                return false;
+            };
+            composite_player_skin_paint(&mut rgba_asset, mask, paint_params);
+            *diffuse = Some(GpuTexture::Rgba(rgba_asset));
+            true
+        }
+        Some(_) => false,
+    }
+}
+
 fn apply_skin_package_to_gpu_texture(
     diffuse: &mut Option<GpuTexture>,
     skin_pkg: &Package,
@@ -2505,9 +2657,7 @@ fn apply_skin_package_to_gpu_texture(
     let Some(mask) = mask_tex else {
         return;
     };
-    if let Some(GpuTexture::Rgba(ref mut tex)) = *diffuse {
-        composite_player_skin_paint(tex, &mask, &mati.paint_params);
-    }
+    let _ = apply_skin_paint_to_gpu_texture(diffuse, &mask, &mati.paint_params);
 }
 
 /// Loads a Vault Hunter 3D stand-in mesh with optional Head mesh override and Skin `Master_Player`
@@ -3087,15 +3237,16 @@ impl ForegroundVaultHunterPass {
                 ];
                 let lighting = Lighting {
                     sun_direction: key_dir,
-                    sun: [1.55, 1.50, 1.46],
+                    sun: [1.15, 1.12, 1.10],
                     sky_upper: [0.34, 0.46, 0.64],
                     sky_lower: [0.16, 0.22, 0.30],
-                    exposure: 1.05,
+                    exposure: 1.0,
                     ..Lighting::viewer()
                 };
 
                 // Point key light near `CharacterSelectCameraActor_0` + cool glacier rim behind
-                // `PlayerStandIn_0` (`UNVERIFIED` host lighting calibration).
+                // `PlayerStandIn_0` (`UNVERIFIED` host lighting calibration tuned to avoid
+                // overblowing Maya's face and chest under stacked directional + point keys).
                 let point_key_pos = [
                     cam_eye[0] + (cam_right[0] * 45.0 + cam_up[0] * 48.0) as f32,
                     cam_eye[1] + (cam_right[1] * 45.0 + cam_up[1] * 48.0) as f32,
@@ -3117,9 +3268,9 @@ impl ForegroundVaultHunterPass {
                         position: point_key_pos,
                         direction: [0.0, 0.0, -1.0],
                         color: [1.0, 0.95, 0.88],
-                        brightness: 3.2,
+                        brightness: 1.65,
                         radius: 640.0,
-                        falloff_exponent: 1.6,
+                        falloff_exponent: 1.8,
                         inner_cone_deg: 0.0,
                         outer_cone_deg: 44.0,
                         is_static_baked: false,
@@ -3131,9 +3282,9 @@ impl ForegroundVaultHunterPass {
                         position: rim_pos,
                         direction: [0.0, 0.0, -1.0],
                         color: [0.48, 0.78, 1.0],
-                        brightness: 4.0,
+                        brightness: 2.2,
                         radius: 520.0,
-                        falloff_exponent: 1.5,
+                        falloff_exponent: 1.6,
                         inner_cone_deg: 0.0,
                         outer_cone_deg: 44.0,
                         is_static_baked: false,
@@ -3778,6 +3929,18 @@ impl CharacterSelectStage {
                             .hover_at_viewport((position.x, position.y), self.render_size);
                         dirty |= hover_dirty;
                         standin_dirty |= hover_standin;
+                    }
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if matches!(self.state.ui_state, CharacterSelectUiState::ChooseCustomization(_)) {
+                    let dy = match delta {
+                        winit::event::MouseScrollDelta::LineDelta(_, y) => *y,
+                        winit::event::MouseScrollDelta::PixelDelta(pos) => (pos.y / 32.0) as f32,
+                    };
+                    if dy.is_finite() && dy != 0.0 {
+                        let step = if dy > 0.0 { -1 } else { 1 };
+                        dirty |= self.state.scroll_option_list(step);
                     }
                 }
             }
