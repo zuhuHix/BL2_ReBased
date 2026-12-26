@@ -83,6 +83,405 @@ pub const FALLBACK_ENEMY_SHAPE: Shape = Shape::Cylinder {
 /// Sentinel `ShotHit::brush` value when the primary combat pellet struck a world pawn rather than a map brush.
 pub const PAWN_HIT_BRUSH_SENTINEL: u32 = u32::MAX;
 
+/// Default bounded detach record capacity for [`ow_world::actors::NetworkPcDestroyDetach`] installed by
+/// [`install_first_hour_off_mode_services`] (`ParityMode::Off` only; **UNVERIFIED**).
+pub const DEFAULT_NETWORK_PC_DETACH_RECORDS: usize = 64;
+
+/// Default initial Golden Key balance seeded into [`ow_vm::api::GoldenKeyBalance`] during
+/// [`GameplayWorld::new`] (`ParityMode::Off` only; **UNVERIFIED**).
+pub const DEFAULT_INITIAL_GOLDEN_KEYS: u32 = 1;
+
+/// Summary returned by [`install_first_hour_off_mode_services`] reporting which opt-in
+/// `ParityMode::Off` core VM services were newly installed, already present, or failed to install
+/// (**UNVERIFIED** in the running game).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FirstHourOffServiceReport {
+    /// Count of opt-in `ParityMode::Off` services newly installed during this call
+    /// (always `0` when `vm.parity != ParityMode::Off` or on an idempotent repeat call).
+    pub installed_count: usize,
+    /// Count of opt-in `ParityMode::Off` services already present on `vm` before this call.
+    pub already_installed_count: usize,
+    /// Total number of opt-in `ParityMode::Off` services covered by the installer when `vm.parity == ParityMode::Off`.
+    pub total_services: usize,
+    /// Names of services newly installed during this call.
+    pub installed: Vec<&'static str>,
+    /// Names of services skipped because they were already present.
+    pub already_installed: Vec<&'static str>,
+    /// Non-fatal `(service_name, error_message)` entries for any service that failed to register.
+    pub errors: Vec<(&'static str, String)>,
+}
+
+fn clamp_golden_keys_i32(keys: u32) -> i32 {
+    i32::try_from(keys).unwrap_or(i32::MAX)
+}
+
+/// Deterministic `ParityMode::Off` fallback roll for `ShieldPenetrationRollHookOff` when
+/// `0.001 < chance < 100.0` (**UNVERIFIED** in the running game; zero-panic, non-finite-safe).
+fn off_shield_penetration_roll_fallback(
+    _source: Option<ow_object::ids::ClassId>,
+    _instigator: Option<ObjRef>,
+    chance: f32,
+) -> Result<bool, VmError> {
+    Ok(chance.is_finite() && chance >= 50.0)
+}
+
+/// Headless `ParityMode::Off` no-op receiver for `OffShieldSkillEventHook` during `OnShieldDepleted`
+/// (**UNVERIFIED** in the running game).
+fn off_shield_skill_event_noop(
+    _entry: ObjRef,
+    _skill_def: ObjRef,
+    _damage_type: u8,
+    _notified_after_full: bool,
+) -> Result<(), VmError> {
+    Ok(())
+}
+
+fn install_off_service<T: 'static>(
+    vm: &mut Vm,
+    report: &mut FirstHourOffServiceReport,
+    name: &'static str,
+    installer: impl FnOnce(&mut Vm) -> Result<(), VmError>,
+) {
+    report.total_services += 1;
+    if vm.service::<T>().is_some() {
+        report.already_installed_count += 1;
+        report.already_installed.push(name);
+        return;
+    }
+    match installer(vm) {
+        Ok(()) => {
+            report.installed_count += 1;
+            report.installed.push(name);
+        }
+        Err(e) => report.errors.push((name, e.to_string())),
+    }
+}
+
+fn install_toggleable_off_service<T: 'static>(
+    vm: &mut Vm,
+    report: &mut FirstHourOffServiceReport,
+    name: &'static str,
+    is_enabled: impl FnOnce(&T) -> bool,
+    installer: impl FnOnce(&mut Vm) -> Result<bool, VmError>,
+) {
+    report.total_services += 1;
+    let already = vm
+        .service::<T>()
+        .is_some_and(|cell| cell.try_borrow().is_ok_and(|g| is_enabled(&g)));
+    if already {
+        report.already_installed_count += 1;
+        report.already_installed.push(name);
+        return;
+    }
+    match installer(vm) {
+        Ok(true) => {
+            report.installed_count += 1;
+            report.installed.push(name);
+        }
+        Ok(false) => {
+            report.already_installed_count += 1;
+            report.already_installed.push(name);
+        }
+        Err(e) => report.errors.push((name, e.to_string())),
+    }
+}
+
+/// Idempotently installs all available opt-in `ParityMode::Off` First-Hour core fallback services
+/// across `ow-vm`, `ow-world`, `ow-combat`, `ow-inventory`, `ow-mission`, `ow-behavior`, and
+/// `ow-skills` (**UNVERIFIED** in the running game).
+///
+/// **`ParityMode::Reference` invariance:** returns immediately with `installed_count == 0` and
+/// zero writes or log mutations whenever `vm.parity != ParityMode::Off`.
+///
+/// **Idempotency:** repeat calls skip already-installed services without panicking or erroring.
+pub fn install_first_hour_off_mode_services(
+    vm: &mut Vm,
+    initial_golden_keys: u32,
+) -> FirstHourOffServiceReport {
+    let mut report = FirstHourOffServiceReport::default();
+    if vm.parity != ParityMode::Off {
+        return report;
+    }
+
+    // ow-vm (#1457) — Golden Keys, outerless Object.PathName, read-only QueryInterface fallback (UNVERIFIED).
+    let keys_i32 = clamp_golden_keys_i32(initial_golden_keys);
+    install_off_service::<ow_vm::api::GoldenKeyBalance>(
+        vm,
+        &mut report,
+        "ow_vm::GoldenKeyBalance",
+        |v| ow_vm::api::enable_golden_key_balance(v, keys_i32).map(|_| ()),
+    );
+    install_off_service::<ow_vm::path_name::UnouteredPathNameFallback>(
+        vm,
+        &mut report,
+        "ow_vm::UnouteredPathNameFallback",
+        ow_vm::path_name::enable_unoutered_path_name_fallback,
+    );
+    install_off_service::<ow_vm::api::ReadOnlyInterfaceFallback>(
+        vm,
+        &mut report,
+        "ow_vm::ReadOnlyInterfaceFallback",
+        ow_vm::api::enable_read_only_interface_fallback,
+    );
+
+    // ow-world (#1457 + Hub Ruling R1) — network PC destroy detach & headless destroy presentation (UNVERIFIED).
+    install_off_service::<ow_world::actors::NetworkPcDestroyDetach>(
+        vm,
+        &mut report,
+        "ow_world::NetworkPcDestroyDetach",
+        |v| ow_world::actors::enable_network_pc_destroy_detach(v, DEFAULT_NETWORK_PC_DETACH_RECORDS).map(|_| ()),
+    );
+    install_off_service::<ow_world::actors::HeadlessDestroyPresentation>(
+        vm,
+        &mut report,
+        "ow_world::HeadlessDestroyPresentation",
+        ow_world::actors::enable_headless_destroy_presentation,
+    );
+
+    // ow-combat (#1467 + headless presentation stand-ins) — shield depletion, Phaselock socket fallback,
+    // injured overlay duration midpoint, XP player-count clamp, and headless combat presentation (UNVERIFIED).
+    install_off_service::<ow_combat::shield_depleted::HeadlessLostShieldAnim>(
+        vm,
+        &mut report,
+        "ow_combat::HeadlessLostShieldAnim",
+        ow_combat::shield_depleted::enable_headless_lost_shield_anim,
+    );
+    install_off_service::<ow_combat::shield_depleted::ShieldPenetrationRollHookOff>(
+        vm,
+        &mut report,
+        "ow_combat::ShieldPenetrationRollHookOff",
+        |v| {
+            ow_combat::shield_depleted::install_shield_penetration_roll_hook_off(
+                v,
+                off_shield_penetration_roll_fallback,
+            )
+        },
+    );
+    install_off_service::<ow_combat::shield_depleted::OffShieldSkillEventHook>(
+        vm,
+        &mut report,
+        "ow_combat::OffShieldSkillEventHook",
+        |v| {
+            ow_combat::shield_depleted::install_off_shield_skill_event_hook(
+                v,
+                off_shield_skill_event_noop,
+            )
+        },
+    );
+    install_off_service::<ow_combat::phaselock_target::HeadlessSocketTargetFallback>(
+        vm,
+        &mut report,
+        "ow_combat::HeadlessSocketTargetFallback",
+        ow_combat::phaselock_target::enable_headless_socket_target_fallback,
+    );
+    install_off_service::<ow_combat::l13_injured_tail::HeadlessOverlayDurationFallback>(
+        vm,
+        &mut report,
+        "ow_combat::HeadlessOverlayDurationFallback",
+        ow_combat::l13_injured_tail::enable_headless_overlay_duration_fallback,
+    );
+    install_off_service::<ow_combat::xp::HeadlessXpPlayerCountClamp>(
+        vm,
+        &mut report,
+        "ow_combat::HeadlessXpPlayerCountClamp",
+        ow_combat::xp::enable_headless_xp_player_count_clamp,
+    );
+    install_off_service::<ow_combat::bleed_natives::HeadlessDyingScream>(
+        vm,
+        &mut report,
+        "ow_combat::HeadlessDyingScream",
+        ow_combat::bleed_natives::enable_headless_dying_scream,
+    );
+    install_off_service::<ow_combat::dialog_templates::HeadlessTemplateDialogChatter>(
+        vm,
+        &mut report,
+        "ow_combat::HeadlessTemplateDialogChatter",
+        ow_combat::dialog_templates::enable_headless_template_dialog_chatter,
+    );
+    install_off_service::<ow_combat::recent_damage::HeadlessRecentDamageHudNoOp>(
+        vm,
+        &mut report,
+        "ow_combat::HeadlessRecentDamageHudNoOp",
+        ow_combat::recent_damage::enable_headless_recent_damage_hud_no_op,
+    );
+    install_off_service::<ow_combat::second_wind::HeadlessSecondWindPresentationNoOp>(
+        vm,
+        &mut report,
+        "ow_combat::HeadlessSecondWindPresentationNoOp",
+        ow_combat::second_wind::enable_headless_second_wind_presentation_no_op,
+    );
+    install_off_service::<ow_combat::status_effects::HeadlessStatusEffectPresentation>(
+        vm,
+        &mut report,
+        "ow_combat::HeadlessStatusEffectPresentation",
+        ow_combat::status_effects::enable_headless_status_effect_presentation,
+    );
+    install_off_service::<ow_combat::l5_pickup_spawn::HeadlessWeaponPresentationNoOp>(
+        vm,
+        &mut report,
+        "ow_combat::HeadlessWeaponPresentationNoOp",
+        ow_combat::l5_pickup_spawn::enable_headless_weapon_presentation_no_op,
+    );
+
+    // ow-inventory (#1468 + First-Hour policies) — pickup, HUD harness, attach-mesh, equip, globals,
+    // anim-tree, and gestalt Off fallback policies (UNVERIFIED).
+    install_off_service::<ow_inventory::pickup::PickupFallbackPolicy>(
+        vm,
+        &mut report,
+        "ow_inventory::PickupFallbackPolicy",
+        ow_inventory::pickup::enable_pickup_fallback,
+    );
+    install_off_service::<ow_inventory::hud_harness::HudHarnessFallbackPolicy>(
+        vm,
+        &mut report,
+        "ow_inventory::HudHarnessFallbackPolicy",
+        ow_inventory::hud_harness::enable_hud_harness_fallback,
+    );
+    install_off_service::<ow_inventory::attach_mesh::AttachMeshFallbackPolicy>(
+        vm,
+        &mut report,
+        "ow_inventory::AttachMeshFallbackPolicy",
+        ow_inventory::attach_mesh::enable_attach_mesh_fallback,
+    );
+    install_off_service::<ow_inventory::equip::EquipFallbackPolicy>(
+        vm,
+        &mut report,
+        "ow_inventory::EquipFallbackPolicy",
+        ow_inventory::equip::enable_equip_fallback,
+    );
+    install_off_service::<ow_inventory::globals::GlobalsFallbackPolicy>(
+        vm,
+        &mut report,
+        "ow_inventory::GlobalsFallbackPolicy",
+        ow_inventory::globals::enable_globals_fallback,
+    );
+    install_off_service::<ow_inventory::anim_tree::AnimTreeFallbackPolicy>(
+        vm,
+        &mut report,
+        "ow_inventory::AnimTreeFallbackPolicy",
+        ow_inventory::anim_tree::enable_anim_tree_fallback,
+    );
+    install_off_service::<ow_inventory::gestalt::GestaltFallbackPolicy>(
+        vm,
+        &mut report,
+        "ow_inventory::GestaltFallbackPolicy",
+        ow_inventory::gestalt::enable_gestalt_fallback,
+    );
+
+    // ow-mission (#1469 + bounded balance refresh) — optional rewards, behavior, mission list, balance refresh,
+    // dialog ancestor match, interactive usability, dummy damage, unknown objective set, kill credit (UNVERIFIED).
+    install_off_service::<ow_mission::bridge::OptionalRewardsFallbackOff>(
+        vm,
+        &mut report,
+        "ow_mission::OptionalRewardsFallbackOff",
+        ow_mission::bridge::enable_optional_rewards_fallback_off,
+    );
+    install_off_service::<ow_mission::bridge::BehaviorFallbackOff>(
+        vm,
+        &mut report,
+        "ow_mission::BehaviorFallbackOff",
+        ow_mission::bridge::enable_behavior_fallback_off,
+    );
+    install_off_service::<ow_mission::bridge::MissionListFallbackOff>(
+        vm,
+        &mut report,
+        "ow_mission::MissionListFallbackOff",
+        ow_mission::bridge::enable_mission_list_fallback_off,
+    );
+    install_off_service::<ow_mission::bridge::BoundedBalanceRefreshOff>(
+        vm,
+        &mut report,
+        "ow_mission::BoundedBalanceRefreshOff",
+        ow_mission::bridge::enable_bounded_balance_refresh_off,
+    );
+    install_off_service::<ow_mission::dialog::DialogAncestorMatchOff>(
+        vm,
+        &mut report,
+        "ow_mission::DialogAncestorMatchOff",
+        ow_mission::dialog::enable_dialog_ancestor_match_off,
+    );
+    install_off_service::<ow_mission::interactive::InteractiveFallbackOff>(
+        vm,
+        &mut report,
+        "ow_mission::InteractiveFallbackOff",
+        ow_mission::interactive::enable_interactive_fallback_off,
+    );
+    install_off_service::<ow_mission::slice::DummyDamageFallbackOff>(
+        vm,
+        &mut report,
+        "ow_mission::DummyDamageFallbackOff",
+        ow_mission::slice::enable_dummy_damage_fallback_off,
+    );
+    install_off_service::<ow_mission::tracker::UnknownObjectiveSetFallbackOff>(
+        vm,
+        &mut report,
+        "ow_mission::UnknownObjectiveSetFallbackOff",
+        ow_mission::tracker::enable_unknown_objective_set_fallback_off,
+    );
+    install_off_service::<ow_mission::tracker::kill_credit::KillCreditFallbackOff>(
+        vm,
+        &mut report,
+        "ow_mission::KillCreditFallbackOff",
+        ow_mission::tracker::kill_credit::enable_kill_credit_fallback_off,
+    );
+
+    // ow-behavior & ow-skills (#1450) — unregistered behavior boundary, scalar payload skip, player skill proxies (UNVERIFIED).
+    install_toggleable_off_service::<ow_behavior::registry::UnregisteredBehaviorFallbackOff>(
+        vm,
+        &mut report,
+        "ow_behavior::UnregisteredBehaviorFallbackOff",
+        ow_behavior::registry::UnregisteredBehaviorFallbackOff::is_enabled,
+        ow_behavior::registry::enable_unregistered_fallback_off,
+    );
+    install_toggleable_off_service::<ow_behavior::kernel::ScalarPayloadFallbackOff>(
+        vm,
+        &mut report,
+        "ow_behavior::ScalarPayloadFallbackOff",
+        ow_behavior::kernel::ScalarPayloadFallbackOff::is_enabled,
+        ow_behavior::kernel::enable_scalar_payload_fallback_off,
+    );
+    install_toggleable_off_service::<ow_skills::tree::PlayerSkillProxyTable>(
+        vm,
+        &mut report,
+        "ow_skills::PlayerSkillProxyTable",
+        ow_skills::tree::PlayerSkillProxyTable::is_enabled,
+        ow_skills::tree::enable_player_skill_proxy_off,
+    );
+
+    report
+}
+
+/// Synchronizes a live Golden Key count into the VM's [`ow_vm::api::GoldenKeyBalance`] service when
+/// running in `ParityMode::Off` and the service is installed (**UNVERIFIED** in the running game).
+///
+/// Returns `true` when the balance was updated cleanly, or `false` in `ParityMode::Reference`, when
+/// `GoldenKeyBalance` is absent, or if the service is currently borrowed (never panics).
+pub fn sync_golden_key_balance(vm: &Vm, count: u32) -> bool {
+    if vm.parity != ParityMode::Off {
+        return false;
+    }
+    let Some(service) = vm.service::<ow_vm::api::GoldenKeyBalance>() else {
+        return false;
+    };
+    let Ok(mut balance) = service.try_borrow_mut() else {
+        return false;
+    };
+    balance.set(clamp_golden_keys_i32(count));
+    true
+}
+
+/// Reads the current Golden Key count from the VM's [`ow_vm::api::GoldenKeyBalance`] service in
+/// `ParityMode::Off` (**UNVERIFIED** in the running game). Returns `None` in `ParityMode::Reference`,
+/// when absent, or if currently borrowed.
+pub fn read_golden_key_balance(vm: &Vm) -> Option<u32> {
+    if vm.parity != ParityMode::Off {
+        return None;
+    }
+    let service = vm.service::<ow_vm::api::GoldenKeyBalance>()?;
+    let balance = service.try_borrow().ok()?;
+    u32::try_from(balance.count().max(0)).ok()
+}
+
 /// One host-resolved projectile, splash, Tediore throw, or elemental DOT damage event bridged from
 /// [`crate::play::PlayWorld`] into [`GameplayWorld`] so live VM enemy pawns take real damage, die, trigger
 /// Second Wind recovery, drop loot, and advance Fire Mission kill counters (lane A1/A3; **UNVERIFIED**).
@@ -130,6 +529,9 @@ pub enum GameplayStepCmd {
     },
     /// Fire a named event on a registered actor's `BehaviorProviderDefinition` in [`WorldMissionBridge`].
     FireBehaviorEvent { actor_path: String, event_name: String },
+    /// Synchronize the live Golden Key count into the VM's [`ow_vm::api::GoldenKeyBalance`] service
+    /// (`ParityMode::Off` only; **UNVERIFIED**).
+    SetGoldenKeys { count: u32 },
 }
 
 /// Per-fixed-tick request sent from `PlayWorld` to [`GameplayStep`] (strictly `Send`).
@@ -294,6 +696,7 @@ impl Default for GameplayStepReply {
 const _: fn() = || {
     fn is_send<T: Send>() {}
     is_send::<HostProjectileDamage>();
+    is_send::<FirstHourOffServiceReport>();
     is_send::<GameplayStepCmd>();
     is_send::<GameplayStepRequest>();
     is_send::<GameplayStepReply>();
@@ -342,6 +745,9 @@ pub trait GameplayStep {
     /// Queues a structured [`GameplayStepCmd`] to execute at the start of the next gameplay step
     /// (Wave A3; **UNVERIFIED**).
     fn queue_command(&mut self, _cmd: GameplayStepCmd) {}
+    /// Synchronizes a live Golden Key balance update into the backend VM's [`ow_vm::api::GoldenKeyBalance`]
+    /// service when installed (`ParityMode::Off` only; **UNVERIFIED**).
+    fn sync_golden_keys(&mut self, _count: u32) {}
     /// Queues a batch of structured [`GameplayStepCmd`]s and immediately steps `req` (Wave A3; **UNVERIFIED**).
     fn step_gameplay_with_commands(
         &mut self,
@@ -449,6 +855,20 @@ impl GameplayWorld {
 
         if let Err(e) = register_gameplay_presentation_natives(&mut world.vm) {
             startup_diagnostics.push(vm_stop(0, "presentation_natives", &e));
+        }
+
+        // Install all opt-in `ParityMode::Off` First-Hour core fallback services across
+        // `ow-vm`, `ow-world`, `ow-combat`, `ow-inventory`, `ow-mission`, `ow-behavior`, and `ow-skills`
+        // (idempotent; Reference already refused above; UNVERIFIED).
+        let off_services = install_first_hour_off_mode_services(&mut world.vm, DEFAULT_INITIAL_GOLDEN_KEYS);
+        for (service_name, err_msg) in off_services.errors {
+            startup_diagnostics.push(GameplayStop {
+                step: 0,
+                subsystem: "off_services_install".into(),
+                not_yet: false,
+                partial_writes: false,
+                message: format!("{service_name}: {err_msg}"),
+            });
         }
 
         let mission_bridge = match world_mission_bridge(&world.vm) {
@@ -758,6 +1178,18 @@ impl GameplayWorld {
 
     pub fn gun(&self) -> &Gun {
         &self.gun
+    }
+
+    /// Synchronizes a live Golden Key balance into the VM's [`ow_vm::api::GoldenKeyBalance`] service
+    /// (`ParityMode::Off` only; **UNVERIFIED**).
+    pub fn sync_golden_keys(&self, count: u32) -> bool {
+        sync_golden_key_balance(&self.world.vm, count)
+    }
+
+    /// Reads the current Golden Key balance from the VM's [`ow_vm::api::GoldenKeyBalance`] service
+    /// (`ParityMode::Off` only; **UNVERIFIED**).
+    pub fn golden_key_balance(&self) -> Option<u32> {
+        read_golden_key_balance(&self.world.vm)
     }
 
     /// Seeds a full-screen white camera fade alpha (`0.0..=1.0`, e.g. `1.0` on new-game `Glacial_P` entry)
@@ -1102,6 +1534,9 @@ impl GameplayWorld {
                         message: msg,
                     });
                 }
+            }
+            GameplayStepCmd::SetGoldenKeys { count } => {
+                let _ = sync_golden_key_balance(&self.world.vm, count);
             }
         }
     }
@@ -2465,6 +2900,10 @@ impl GameplayStep for GameplayWorld {
     fn queue_command(&mut self, cmd: GameplayStepCmd) {
         GameplayWorld::queue_command(self, cmd);
     }
+
+    fn sync_golden_keys(&mut self, count: u32) {
+        let _ = GameplayWorld::sync_golden_keys(self, count);
+    }
 }
 
 // ------------------------------------------------------------------------------------------------------ threaded link
@@ -2478,6 +2917,7 @@ enum LinkRequest {
     FireKismetTouch(String),
     FireKismetUsed(String),
     Command(GameplayStepCmd),
+    SyncGoldenKeys(u32),
 }
 
 /// Threaded host link owning a [`GameplayWorld`] on a deep-stack `ow-world` worker thread and serving
@@ -2684,6 +3124,12 @@ impl GameplayStep for GameplayWorldLink {
             let _ = tx.send(LinkRequest::Command(cmd));
         }
     }
+
+    fn sync_golden_keys(&mut self, count: u32) {
+        if let Some(tx) = self.requests.as_ref() {
+            let _ = tx.send(LinkRequest::SyncGoldenKeys(count));
+        }
+    }
 }
 
 impl Drop for GameplayWorldLink {
@@ -2731,6 +3177,9 @@ fn serve_gameplay(
             }
             LinkRequest::Command(cmd) => {
                 GameplayStep::queue_command(&mut gw, cmd);
+            }
+            LinkRequest::SyncGoldenKeys(count) => {
+                GameplayStep::sync_golden_keys(&mut gw, count);
             }
         }
     }
@@ -3412,4 +3861,60 @@ fn read_world_pawns(vm: &Vm) -> Result<(Vec<PawnActor>, Vec<String>), VmError> {
         }
     }
     Ok((out, unplaced))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ow_attr::AttributeSystem;
+    use ow_defs::DefStore;
+    use ow_vm::api::StubPolicy;
+
+    fn synthetic_vm(parity: ParityMode) -> Vm {
+        Vm::new(
+            ObjectSpace::new(),
+            DefStore::new_empty(),
+            Rc::new(AttributeSystem::new_empty()),
+            parity,
+        )
+        .with_stub_policy(StubPolicy::refuse_all())
+    }
+
+    #[test]
+    fn reference_vm_receives_zero_off_mode_services_and_rejects_golden_key_sync() {
+        let mut vm = synthetic_vm(ParityMode::Reference);
+        let report = install_first_hour_off_mode_services(&mut vm, 5);
+        assert_eq!(report.installed_count, 0);
+        assert_eq!(report.already_installed_count, 0);
+        assert_eq!(report.total_services, 0);
+        assert!(report.installed.is_empty());
+        assert!(report.errors.is_empty());
+        assert!(vm.log.is_empty());
+        assert!(vm.service::<ow_vm::api::GoldenKeyBalance>().is_none());
+        assert!(!sync_golden_key_balance(&vm, 9));
+        assert_eq!(read_golden_key_balance(&vm), None);
+    }
+
+    #[test]
+    fn off_vm_install_is_complete_idempotent_and_syncs_golden_keys() {
+        let mut vm = synthetic_vm(ParityMode::Off);
+        let first = install_first_hour_off_mode_services(&mut vm, 3);
+        assert!(first.errors.is_empty(), "unexpected errors: {:?}", first.errors);
+        assert_eq!(first.installed_count, first.total_services);
+        assert!(first.installed_count >= 30);
+        assert_eq!(first.already_installed_count, 0);
+        assert_eq!(read_golden_key_balance(&vm), Some(3));
+
+        // Repeat installation is 100% idempotent with zero new installs or errors.
+        let second = install_first_hour_off_mode_services(&mut vm, 99);
+        assert!(second.errors.is_empty(), "unexpected errors: {:?}", second.errors);
+        assert_eq!(second.installed_count, 0);
+        assert_eq!(second.already_installed_count, first.total_services);
+        // Existing balance is preserved across idempotent re-install; explicit sync updates it cleanly.
+        assert_eq!(read_golden_key_balance(&vm), Some(3));
+        assert!(sync_golden_key_balance(&vm, 12));
+        assert_eq!(read_golden_key_balance(&vm), Some(12));
+        assert!(sync_golden_key_balance(&vm, u32::MAX));
+        assert_eq!(read_golden_key_balance(&vm), Some(i32::MAX as u32));
+    }
 }
