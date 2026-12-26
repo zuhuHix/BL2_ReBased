@@ -3385,11 +3385,7 @@ pub fn class_sprint_lower_offset(
         return ([0.0; 3], [0.0; 3]);
     }
     let f = viewmodel_class_framing(class);
-    let phase = if stride_phase_rad.is_finite() {
-        f64::from(stride_phase_rad)
-    } else {
-        0.0
-    };
+    let phase = if stride_phase_rad.is_finite() { f64::from(stride_phase_rad) } else { 0.0 };
     let stride_y = (sin_f64(phase) as f32) * 0.75 * w;
     let stride_z = (cos_f64(phase * 2.0) as f32) * 0.50 * w;
     let stride_roll = (sin_f64(phase) as f32) * 0.012 * w;
@@ -3563,10 +3559,21 @@ impl MuzzleKickSpring {
 
     /// Advances kick recovery over `dt` seconds and returns near-plane-safe camera-space
     /// `(pos_uu, [pitch, yaw, roll]_rad)` muzzle-kick offset (`UNVERIFIED`).
+    ///
+    /// Clamps `kick_x <= 0.0` (strictly rearward) and `kick_pitch >= 0.0` (never dips below rest)
+    /// so rapid SMG/AR/Jakobs shots never jitter or overshoot below the resting sight line.
     pub fn step(&mut self, dt: f32) -> ([f32; 3], [f32; 3]) {
-        let x = self.kick_x.step(0.0, dt);
-        let pitch = self.kick_pitch.step(0.0, dt);
+        let mut x = self.kick_x.step(0.0, dt);
+        let mut pitch = self.kick_pitch.step(0.0, dt);
         let roll = self.kick_roll.step(0.0, dt);
+        if !x.is_finite() || x > 0.0 {
+            x = 0.0;
+            self.kick_x.reset(0.0);
+        }
+        if !pitch.is_finite() || pitch < 0.0 {
+            pitch = 0.0;
+            self.kick_pitch.reset(0.0);
+        }
         clamp_viewmodel_offset_near_plane_safe([x, 0.0, pitch * 1.4], [pitch, 0.0, roll])
     }
 
@@ -3577,10 +3584,550 @@ impl MuzzleKickSpring {
         )
     }
 
+    /// Weapon class driving this spring's stiffness and recoil scaling.
+    pub const fn class(&self) -> WeaponViewmodelClass {
+        self.class
+    }
+
+    /// Manufacturer feel driving this spring's recoil cadence and ADS floor.
+    pub const fn manufacturer(&self) -> WeaponManufacturerFeel {
+        self.manufacturer
+    }
+
+    /// True once all recoil spring axes have returned to rest (`value == 0.0` and `velocity == 0.0`).
+    pub fn has_settled(&self) -> bool {
+        self.kick_x.value == 0.0
+            && self.kick_x.velocity == 0.0
+            && self.kick_pitch.value == 0.0
+            && self.kick_pitch.velocity == 0.0
+            && self.kick_roll.value == 0.0
+            && self.kick_roll.velocity == 0.0
+    }
+
     pub fn reset(&mut self) {
         self.kick_x.reset(0.0);
         self.kick_pitch.reset(0.0);
         self.kick_roll.reset(0.0);
+    }
+}
+
+/// Frame-rate-independent stow and raise speed profile (exponential decay rate in `1/s`) for a
+/// [`WeaponViewmodelClass`] (`UNVERIFIED` host gun-feel tuning: snappy Pistol/SMG, medium AR/Shotgun,
+/// weighty Sniper/RocketLauncher).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeaponDrawSpeedProfile {
+    /// Exponential rate (`1/s`) lowering the outgoing weapon to `draw_raise_blend = 0.0`.
+    pub stow_rate_per_s: f32,
+    /// Exponential rate (`1/s`) raising the incoming weapon to `draw_raise_blend = 1.0`.
+    pub raise_rate_per_s: f32,
+}
+
+/// Per-weapon-class draw/stow exponential rate profile (`UNVERIFIED` host tuning).
+pub const fn weapon_draw_speed_profile(class: WeaponViewmodelClass) -> WeaponDrawSpeedProfile {
+    let (stow, raise) = match class {
+        WeaponViewmodelClass::Pistol => (12.0, 9.5),
+        WeaponViewmodelClass::Smg => (10.5, 8.5),
+        WeaponViewmodelClass::AssaultRifle => (8.0, 6.2),
+        WeaponViewmodelClass::Shotgun => (7.4, 5.6),
+        WeaponViewmodelClass::SniperRifle => (5.8, 4.4),
+        WeaponViewmodelClass::RocketLauncher => (4.8, 3.6),
+    };
+    WeaponDrawSpeedProfile { stow_rate_per_s: stow, raise_rate_per_s: raise }
+}
+
+/// Phase of a first-person weapon draw/stow switch transition (`UNVERIFIED` host state machine).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum WeaponDrawTransition {
+    Stowed,
+    Stowing,
+    Raising,
+    #[default]
+    Ready,
+}
+
+/// Frame-rate-independent first-person weapon draw/stow state machine (`UNVERIFIED` host curve):
+/// - `draw_raise_blend` is always finite in `0.0..=1.0` (`0.0 = stowed low/pitched down`, `1.0 = ready`).
+/// - [`Self::request_switch`] drives `Ready/Raising -> Stowing -> swap active_class -> Raising -> Ready`.
+/// - Uses analytical `exp(-rate * dt)` convergence clamped to [`VIEWMODEL_MAX_DT_S`] with full NaN/zero-dt guards.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeaponDrawState {
+    active_class: WeaponViewmodelClass,
+    pending_class: Option<WeaponViewmodelClass>,
+    draw_raise_blend: f32,
+    phase: WeaponDrawTransition,
+}
+
+impl WeaponDrawState {
+    /// Blend threshold where `Stowing` swaps to `pending_class` and flips to `Raising` (`UNVERIFIED`).
+    const STOW_SWAP_EPS: f64 = 0.02;
+    /// Blend threshold where `Raising` snaps cleanly to exact `1.0` (`Ready`, `UNVERIFIED`).
+    const RAISE_READY_EPS: f64 = 0.005;
+
+    /// Creates a newly equipped weapon state starting stowed (`draw_raise_blend = 0.0`) and raising.
+    pub const fn new(class: WeaponViewmodelClass) -> Self {
+        Self {
+            active_class: class,
+            pending_class: None,
+            draw_raise_blend: 0.0,
+            phase: WeaponDrawTransition::Raising,
+        }
+    }
+
+    /// Creates a weapon state already fully raised at rest (`draw_raise_blend = 1.0`, `Ready`).
+    pub const fn ready(class: WeaponViewmodelClass) -> Self {
+        Self {
+            active_class: class,
+            pending_class: None,
+            draw_raise_blend: 1.0,
+            phase: WeaponDrawTransition::Ready,
+        }
+    }
+
+    /// Requests a smooth switch (`stow -> swap -> raise`) to `target_class`.
+    /// Requesting the already-active class cancels any pending swap and resumes raising.
+    pub fn request_switch(&mut self, target_class: WeaponViewmodelClass) {
+        if target_class == self.active_class {
+            self.pending_class = None;
+            if self.draw_raise_blend >= 1.0 - (Self::RAISE_READY_EPS as f32) {
+                self.draw_raise_blend = 1.0;
+                self.phase = WeaponDrawTransition::Ready;
+            } else {
+                self.phase = WeaponDrawTransition::Raising;
+            }
+            return;
+        }
+        self.pending_class = Some(target_class);
+        if self.draw_raise_blend <= (Self::STOW_SWAP_EPS as f32) {
+            self.active_class = target_class;
+            self.pending_class = None;
+            self.draw_raise_blend = 0.0;
+            self.phase = WeaponDrawTransition::Raising;
+        } else {
+            self.phase = WeaponDrawTransition::Stowing;
+        }
+    }
+
+    /// Advances the draw/stow transition by `dt` seconds (frame-rate-independent exponential curve;
+    /// NaN/Inf/zero/negative `dt` is ignored safely). Returns the sanitized `draw_raise_blend` in `0.0..=1.0`.
+    pub fn step(&mut self, dt: f32) -> f32 {
+        if !self.draw_raise_blend.is_finite() {
+            self.draw_raise_blend = 1.0;
+            self.phase = WeaponDrawTransition::Ready;
+            self.pending_class = None;
+        } else {
+            self.draw_raise_blend = self.draw_raise_blend.clamp(0.0, 1.0);
+        }
+        if !(dt.is_finite() && dt > 0.0) {
+            return self.draw_raise_blend;
+        }
+        let dt_f = f64::from(dt).min(VIEWMODEL_MAX_DT_S);
+        let profile = weapon_draw_speed_profile(self.active_class);
+        match self.phase {
+            WeaponDrawTransition::Ready => {
+                self.draw_raise_blend = 1.0;
+            }
+            WeaponDrawTransition::Stowed => {
+                if let Some(next) = self.pending_class.take() {
+                    self.active_class = next;
+                    self.draw_raise_blend = 0.0;
+                    self.phase = WeaponDrawTransition::Raising;
+                } else {
+                    self.draw_raise_blend = 0.0;
+                }
+            }
+            WeaponDrawTransition::Stowing => {
+                let rate = f64::from(profile.stow_rate_per_s.max(0.5));
+                let next = f64::from(self.draw_raise_blend) * exp_f64(-rate * dt_f);
+                if !next.is_finite() || next <= Self::STOW_SWAP_EPS {
+                    self.draw_raise_blend = 0.0;
+                    if let Some(swap) = self.pending_class.take() {
+                        self.active_class = swap;
+                        self.phase = WeaponDrawTransition::Raising;
+                    } else {
+                        self.phase = WeaponDrawTransition::Stowed;
+                    }
+                } else {
+                    self.draw_raise_blend = (next as f32).clamp(0.0, 1.0);
+                }
+            }
+            WeaponDrawTransition::Raising => {
+                let rate = f64::from(profile.raise_rate_per_s.max(0.5));
+                let rem = (1.0 - f64::from(self.draw_raise_blend)).max(0.0) * exp_f64(-rate * dt_f);
+                if !rem.is_finite() || rem <= Self::RAISE_READY_EPS {
+                    self.draw_raise_blend = 1.0;
+                    self.phase = WeaponDrawTransition::Ready;
+                } else {
+                    self.draw_raise_blend = ((1.0 - rem) as f32).clamp(0.0, 1.0);
+                }
+            }
+        }
+        self.draw_raise_blend
+    }
+
+    /// Evaluates the current near-plane-safe `(pos_uu, [pitch, yaw, roll]_rad)` draw/stow pose offset
+    /// (`[0.0; 3]` at `draw_raise_blend == 1.0`; `UNVERIFIED`).
+    pub fn pose_offset(&self) -> ([f32; 3], [f32; 3]) {
+        evaluate_equip_holster_pose(self.active_class, self.draw_raise_blend, false)
+    }
+
+    /// Immediately resets to `class` fully ready (`draw_raise_blend = 1.0`).
+    pub fn reset_ready(&mut self, class: WeaponViewmodelClass) {
+        self.active_class = class;
+        self.pending_class = None;
+        self.draw_raise_blend = 1.0;
+        self.phase = WeaponDrawTransition::Ready;
+    }
+
+    pub const fn active_class(&self) -> WeaponViewmodelClass {
+        self.active_class
+    }
+
+    pub const fn pending_class(&self) -> Option<WeaponViewmodelClass> {
+        self.pending_class
+    }
+
+    pub const fn draw_raise_blend(&self) -> f32 {
+        self.draw_raise_blend
+    }
+
+    pub const fn phase(&self) -> WeaponDrawTransition {
+        self.phase
+    }
+
+    pub const fn is_ready(&self) -> bool {
+        matches!(self.phase, WeaponDrawTransition::Ready)
+    }
+
+    pub const fn is_stowing(&self) -> bool {
+        matches!(self.phase, WeaponDrawTransition::Stowing)
+    }
+}
+
+/// ADS sway damping floor for `(class, is_scoped)` (`UNVERIFIED` host tuning).
+/// Scoped Sniper Rifles and Assault Rifles receive the strongest damping of walk-bob and look-lag
+/// while preserving subtle organic breathing sway.
+pub const fn scoped_ads_sway_damp_floor(class: WeaponViewmodelClass, is_scoped: bool) -> f32 {
+    if is_scoped {
+        match class {
+            WeaponViewmodelClass::SniperRifle => 0.03,
+            WeaponViewmodelClass::AssaultRifle => 0.05,
+            WeaponViewmodelClass::Shotgun
+            | WeaponViewmodelClass::RocketLauncher
+            | WeaponViewmodelClass::Smg
+            | WeaponViewmodelClass::Pistol => 0.07,
+        }
+    } else {
+        match class {
+            WeaponViewmodelClass::SniperRifle => 0.08,
+            WeaponViewmodelClass::AssaultRifle
+            | WeaponViewmodelClass::Shotgun
+            | WeaponViewmodelClass::RocketLauncher => VIEW_MODEL_LEADING_ZOOMED_SCALE,
+            WeaponViewmodelClass::Pistol | WeaponViewmodelClass::Smg => 0.14,
+        }
+    }
+}
+
+/// Damped look-lag, walk-bob, and organic breathing sway sample returned by
+/// [`evaluate_ads_sway_and_breathing`] (`UNVERIFIED` host feel).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdsSwayDampingSample {
+    /// Multiplier in `0.03..=1.0` applied to mouse-turn viewmodel lag.
+    pub look_lag_scale: f32,
+    /// Damped walk-bob intensity after smooth ADS attenuation.
+    pub walk_bob_scale: f32,
+    /// Subtle organic breathing translation `[dx_fwd, dy_right, dz_up]` uu.
+    pub breath_pos_uu: [f32; 3],
+    /// Subtle organic breathing rotation `[pitch, yaw, roll]` rad.
+    pub breath_rot_rad: [f32; 3],
+}
+
+/// Smoothly dampens procedural weapon walk-bob and mouse-turn lag as `ads_blend` approaches `1.0`,
+/// with strongest damping on scoped Sniper/AR while keeping subtle organic breathing sway (`UNVERIFIED`).
+pub fn evaluate_ads_sway_and_breathing(
+    class: WeaponViewmodelClass,
+    is_scoped: bool,
+    ads_blend: f32,
+    walk_bob_scale: f32,
+    breath_time_s: f32,
+) -> AdsSwayDampingSample {
+    let smooth_ads = combat_smoothstep(ads_blend);
+    let floor = scoped_ads_sway_damp_floor(class, is_scoped);
+    let look_lag_scale = (1.0 - (1.0 - floor) * smooth_ads).clamp(floor, 1.0);
+    let clean_walk = if walk_bob_scale.is_finite() { walk_bob_scale.clamp(0.0, 2.0) } else { 0.0 };
+    let damped_walk_bob = (clean_walk * look_lag_scale).clamp(0.0, 2.0);
+    let t = if breath_time_s.is_finite() { f64::from(breath_time_s) } else { 0.0 };
+    // Slow organic breathing cycle (~0.27 Hz vertical, ~0.135 Hz lateral sway; UNVERIFIED).
+    let breath_amp = if is_scoped {
+        0.55 + 0.45 * (1.0 - smooth_ads)
+    } else {
+        0.40 + 0.60 * (1.0 - smooth_ads)
+    };
+    let v_wave = sin_f64(t * 1.7) as f32;
+    let h_wave = sin_f64(t * 0.85) as f32;
+    let (breath_pos_uu, breath_rot_rad) = clamp_viewmodel_offset_near_plane_safe(
+        [0.0, h_wave * 0.08 * breath_amp, v_wave * 0.14 * breath_amp],
+        [
+            v_wave * 0.0032 * breath_amp,
+            h_wave * 0.0020 * breath_amp,
+            h_wave * 0.0012 * breath_amp,
+        ],
+    );
+    AdsSwayDampingSample {
+        look_lag_scale,
+        walk_bob_scale: damped_walk_bob,
+        breath_pos_uu,
+        breath_rot_rad,
+    }
+}
+
+/// Per-weapon-class sprint tilt/cant roll and pitch dip profile (`UNVERIFIED` host tuning).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SprintTiltProfile {
+    /// Camera-space carry shift `[dx_fwd, dy_right, dz_up]` uu at full sprint tilt.
+    pub pos_uu: [f32; 3],
+    /// Downward pitch dip (rad, negative) at full sprint tilt.
+    pub pitch_dip_rad: f32,
+    /// Inward cant roll (rad, positive) at full sprint tilt.
+    pub cant_roll_rad: f32,
+    /// Slight yaw tuck (rad, negative) across the chest at full sprint tilt.
+    pub yaw_tuck_rad: f32,
+}
+
+/// Returns per-weapon-class sprint tilt/cant roll and pitch dip tuning (`UNVERIFIED` host feel).
+pub const fn sprint_tilt_profile(class: WeaponViewmodelClass) -> SprintTiltProfile {
+    let (pos_uu, pitch_dip_rad, cant_roll_rad, yaw_tuck_rad) = match class {
+        WeaponViewmodelClass::Pistol => ([0.8, -0.8, -2.6], -0.18, 0.16, -0.06),
+        WeaponViewmodelClass::Smg => ([1.0, -1.0, -3.0], -0.20, 0.20, -0.08),
+        WeaponViewmodelClass::AssaultRifle => ([1.2, -1.2, -3.4], -0.22, 0.24, -0.10),
+        WeaponViewmodelClass::Shotgun => ([1.4, -1.4, -3.6], -0.24, 0.26, -0.11),
+        WeaponViewmodelClass::SniperRifle => ([1.6, -1.5, -4.0], -0.26, 0.22, -0.12),
+        WeaponViewmodelClass::RocketLauncher => ([1.8, -1.2, -4.4], -0.28, 0.18, -0.09),
+    };
+    SprintTiltProfile { pos_uu, pitch_dip_rad, cant_roll_rad, yaw_tuck_rad }
+}
+
+/// Evaluates near-plane-safe per-family sprint tilt/cant roll & pitch dip `(pos_uu, [pitch, yaw, roll]_rad)`,
+/// smoothly attenuated by `ads_blend` and suppressed when `is_firing` (`UNVERIFIED` host feel).
+pub fn evaluate_sprint_tilt_pose(
+    class: WeaponViewmodelClass,
+    sprint_blend: f32,
+    ads_blend: f32,
+    is_firing: bool,
+    stride_phase_rad: f32,
+) -> ([f32; 3], [f32; 3]) {
+    if is_firing {
+        return ([0.0; 3], [0.0; 3]);
+    }
+    let ads_gate = 1.0 - combat_smoothstep(ads_blend);
+    let w = (combat_smoothstep(sprint_blend) * ads_gate).clamp(0.0, 1.0);
+    if w <= 1e-6 {
+        return ([0.0; 3], [0.0; 3]);
+    }
+    let prof = sprint_tilt_profile(class);
+    let phase = if stride_phase_rad.is_finite() { f64::from(stride_phase_rad) } else { 0.0 };
+    let stride_y = (sin_f64(phase) as f32) * 0.55 * w;
+    let stride_z = (cos_f64(phase * 2.0) as f32) * 0.35 * w;
+    let stride_roll = (sin_f64(phase) as f32) * 0.025 * w;
+    clamp_viewmodel_offset_near_plane_safe(
+        [
+            prof.pos_uu[0] * w,
+            prof.pos_uu[1] * w + stride_y,
+            prof.pos_uu[2] * w + stride_z,
+        ],
+        [
+            prof.pitch_dip_rad * w,
+            prof.yaw_tuck_rad * w,
+            prof.cant_roll_rad * w + stride_roll,
+        ],
+    )
+}
+
+/// Frame-rate-independent sprint tilt blend controller ensuring smooth exit when firing or ADSing
+/// and smooth re-entry when resuming sprint (`UNVERIFIED` host gun-feel primitive).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SprintTiltController {
+    sprint_blend: f32,
+}
+
+impl SprintTiltController {
+    /// Exponential blend-in rate (`1/s`) when entering sprint (`UNVERIFIED`).
+    const ENTER_RATE_PER_S: f64 = 7.5;
+    /// Faster exponential blend-out rate (`1/s`) when exiting sprint to fire or ADS (`UNVERIFIED`).
+    const EXIT_RATE_PER_S: f64 = 16.0;
+
+    pub const fn new() -> Self {
+        Self { sprint_blend: 0.0 }
+    }
+
+    pub const fn blend(&self) -> f32 {
+        self.sprint_blend
+    }
+
+    pub fn reset(&mut self) {
+        self.sprint_blend = 0.0;
+    }
+
+    /// Steps `sprint_blend` toward `1.0` only when `sprinting && !is_firing && ads_blend < 0.05`,
+    /// otherwise exits smoothly toward `0.0` at a faster rate so firing/ADS feel responsive.
+    pub fn step(&mut self, dt: f32, sprinting: bool, ads_blend: f32, is_firing: bool) -> f32 {
+        if !self.sprint_blend.is_finite() {
+            self.sprint_blend = 0.0;
+        } else {
+            self.sprint_blend = self.sprint_blend.clamp(0.0, 1.0);
+        }
+        if !(dt.is_finite() && dt > 0.0) {
+            return self.sprint_blend;
+        }
+        let ads = if ads_blend.is_finite() { ads_blend.clamp(0.0, 1.0) } else { 0.0 };
+        let target = if sprinting && !is_firing && ads < 0.05 { 1.0 } else { 0.0 };
+        let rate = if target > self.sprint_blend {
+            Self::ENTER_RATE_PER_S
+        } else {
+            Self::EXIT_RATE_PER_S
+        };
+        let dt_f = f64::from(dt).min(VIEWMODEL_MAX_DT_S);
+        let alpha = 1.0 - exp_f64(-rate * dt_f);
+        let next = f64::from(self.sprint_blend) + (f64::from(target) - f64::from(self.sprint_blend)) * alpha;
+        self.sprint_blend = if next.is_finite() {
+            if (next - f64::from(target)).abs() < 1e-4 {
+                target
+            } else {
+                (next as f32).clamp(0.0, 1.0)
+            }
+        } else {
+            target
+        };
+        self.sprint_blend
+    }
+
+    /// Evaluates the current near-plane-safe sprint tilt `(pos_uu, rot_rad)` using this controller's blend.
+    pub fn pose(&self, class: WeaponViewmodelClass, stride_phase_rad: f32) -> ([f32; 3], [f32; 3]) {
+        evaluate_sprint_tilt_pose(class, self.sprint_blend, 0.0, false, stride_phase_rad)
+    }
+}
+
+/// Four-beat procedural reload cadence phase (`dip -> mag-out/pump -> seat -> return`; `UNVERIFIED`
+/// host fallback animation feel when a weapon lacks cooked reload anims).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReloadCadencePhase {
+    Dip,
+    MagOutOrPump,
+    Seat,
+    Return,
+}
+
+/// Evaluated procedural reload cadence pose returned by [`evaluate_reload_cadence_pose`] (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReloadCadencePose {
+    pub phase: ReloadCadencePhase,
+    pub pos_offset_uu: [f32; 3],
+    pub rot_offset_rad: [f32; 3],
+}
+
+/// Evaluates a clean, non-clipping four-beat procedural reload cadence curve
+/// (`Dip -> MagOutOrPump -> Seat -> Return`) across `progress_0_to_1 in 0.0..=1.0`, guaranteed zero
+/// at both endpoints (`0.0` and `1.0`), safe for non-finite inputs, and clamped strictly near-plane-safe
+/// (`UNVERIFIED` host gun-feel fallback).
+pub fn evaluate_reload_cadence_pose(
+    class: WeaponViewmodelClass,
+    progress_0_to_1: f32,
+) -> ReloadCadencePose {
+    let p = if progress_0_to_1.is_finite() { progress_0_to_1.clamp(0.0, 1.0) } else { 0.0 };
+    if p <= 1e-6 {
+        return ReloadCadencePose {
+            phase: ReloadCadencePhase::Dip,
+            pos_offset_uu: [0.0; 3],
+            rot_offset_rad: [0.0; 3],
+        };
+    }
+    if p >= 1.0 - 1e-6 {
+        return ReloadCadencePose {
+            phase: ReloadCadencePhase::Return,
+            pos_offset_uu: [0.0; 3],
+            rot_offset_rad: [0.0; 3],
+        };
+    }
+    let framing = viewmodel_class_framing(class);
+    let is_shotgun = class == WeaponViewmodelClass::Shotgun;
+    let (phase, raw_pos, raw_rot) = if p < 0.22 {
+        // Beat 1: Dip smoothly into reload pocket.
+        let u = combat_smoothstep(p / 0.22);
+        (
+            ReloadCadencePhase::Dip,
+            [
+                framing.reload_dip_pos_uu[0] * u,
+                framing.reload_dip_pos_uu[1] * u,
+                framing.reload_dip_pos_uu[2] * u,
+            ],
+            [
+                framing.reload_dip_rot_rad[0] * u,
+                framing.reload_dip_rot_rad[1] * u,
+                framing.reload_dip_rot_rad[2] * u,
+            ],
+        )
+    } else if p < 0.56 {
+        // Beat 2: Mag-out drop & lateral pull (or tactile pump fore-and-aft cycle on Shotgun).
+        let u = ((p - 0.22) / 0.34).clamp(0.0, 1.0);
+        let wave = (sin_f64(std::f64::consts::PI * f64::from(u)) as f32).clamp(0.0, 1.0);
+        let (dx, dy, dz, dpitch) = if is_shotgun {
+            (-1.6 * wave, 0.35 * wave, 0.75 * wave, 0.09 * wave)
+        } else {
+            (-0.4 * wave, -0.85 * wave, -0.95 * wave, -0.06 * wave)
+        };
+        (
+            ReloadCadencePhase::MagOutOrPump,
+            [
+                framing.reload_dip_pos_uu[0] + dx,
+                framing.reload_dip_pos_uu[1] + dy,
+                framing.reload_dip_pos_uu[2] + dz,
+            ],
+            [
+                framing.reload_dip_rot_rad[0] + dpitch,
+                framing.reload_dip_rot_rad[1],
+                framing.reload_dip_rot_rad[2] + 0.06 * wave,
+            ],
+        )
+    } else if p < 0.76 {
+        // Beat 3: Firm upward seat tap locking the magazine/shell tube home.
+        let u = ((p - 0.56) / 0.20).clamp(0.0, 1.0);
+        let tap = (sin_f64(std::f64::consts::PI * f64::from(u)) as f32).clamp(0.0, 1.0);
+        (
+            ReloadCadencePhase::Seat,
+            [
+                framing.reload_dip_pos_uu[0] + 0.35 * tap,
+                framing.reload_dip_pos_uu[1],
+                framing.reload_dip_pos_uu[2] + 1.5 * tap,
+            ],
+            [
+                framing.reload_dip_rot_rad[0] + 0.11 * tap,
+                framing.reload_dip_rot_rad[1],
+                framing.reload_dip_rot_rad[2] - 0.05 * tap,
+            ],
+        )
+    } else {
+        // Beat 4: Clean ease return back to ready sight picture (exact zero at p == 1.0).
+        let u = combat_smoothstep((p - 0.76) / 0.24);
+        let inv = 1.0 - u;
+        let settle = (sin_f64(std::f64::consts::PI * f64::from(u)) as f32).clamp(0.0, 1.0);
+        (
+            ReloadCadencePhase::Return,
+            [
+                framing.reload_dip_pos_uu[0] * inv - 0.55 * settle,
+                framing.reload_dip_pos_uu[1] * inv,
+                framing.reload_dip_pos_uu[2] * inv + 0.35 * settle,
+            ],
+            [
+                framing.reload_dip_rot_rad[0] * inv + 0.04 * settle,
+                framing.reload_dip_rot_rad[1] * inv,
+                framing.reload_dip_rot_rad[2] * inv,
+            ],
+        )
+    };
+    let (pos_offset_uu, rot_offset_rad) = clamp_viewmodel_offset_near_plane_safe(raw_pos, raw_rot);
+    ReloadCadencePose {
+        phase,
+        pos_offset_uu,
+        rot_offset_rad,
     }
 }
 
@@ -3593,11 +4140,7 @@ pub fn evaluate_equip_holster_pose(
     progress_0_to_1: f32,
     is_holster: bool,
 ) -> ([f32; 3], [f32; 3]) {
-    let p = if progress_0_to_1.is_finite() {
-        progress_0_to_1.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    let p = if progress_0_to_1.is_finite() { progress_0_to_1.clamp(0.0, 1.0) } else { 0.0 };
     let w = if is_holster {
         combat_smoothstep(p)
     } else {
@@ -3644,11 +4187,7 @@ pub fn evaluate_reload_phase_pose(
     refill_pct: f32,
     is_tediore_throw: bool,
 ) -> ReloadPhasePose {
-    let p = if progress_0_to_1.is_finite() {
-        progress_0_to_1.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
+    let p = if progress_0_to_1.is_finite() { progress_0_to_1.clamp(0.0, 1.0) } else { 0.0 };
     let refill = if refill_pct.is_finite() {
         refill_pct.clamp(0.35, 0.90)
     } else {
