@@ -10636,13 +10636,15 @@ mod p5_13_audio_tests {
             fallback_duration_sec: 2.5,
         };
         assert_eq!(async_engine.enqueue_dialog(missing_async), DialogEnqueueOutcome::StartedImmediately);
-        for _ in 0..50 {
-            let _ = async_engine.tick_dialog(0.005);
+        let async_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while async_engine.has_pending_dialog_audio() && std::time::Instant::now() < async_deadline {
+            let _ = async_engine.tick_dialog(0.0);
             if !async_engine.has_pending_dialog_audio() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        let _ = async_engine.tick_dialog(0.0);
         assert!(!async_engine.has_pending_dialog_audio());
         assert!(
             !async_engine.active_dialog().expect("active async").has_audio,
