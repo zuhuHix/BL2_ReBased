@@ -4530,3 +4530,295 @@ fn build_ammo_pool_views(
         })
         .collect()
 }
+
+// =================================================================================================
+// Wave 25B #1: Backpack Quick-Filter Categories, Saturating Sell-Value Totals & Level-Lock Badge
+// AI-assisted (Antigravity / Gemini Helium).
+//
+// Status: UNVERIFIED host gameplay/UI helpers (`AGENTS.md` rules 4 & 7).
+// =================================================================================================
+
+/// Quick-filter category tabs for Maya's backpack (`UNVERIFIED` host UI preset).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BackpackFilterCategory {
+    #[default]
+    All,
+    Weapons,
+    Shields,
+    Grenades,
+    ClassMods,
+    Relics,
+}
+
+impl BackpackFilterCategory {
+    /// All six quick-filter categories in deterministic tab order.
+    pub const ALL: [BackpackFilterCategory; 6] = [
+        BackpackFilterCategory::All,
+        BackpackFilterCategory::Weapons,
+        BackpackFilterCategory::Shields,
+        BackpackFilterCategory::Grenades,
+        BackpackFilterCategory::ClassMods,
+        BackpackFilterCategory::Relics,
+    ];
+
+    /// Zero-based index into [`Self::ALL`].
+    pub const fn index(self) -> usize {
+        match self {
+            BackpackFilterCategory::All => 0,
+            BackpackFilterCategory::Weapons => 1,
+            BackpackFilterCategory::Shields => 2,
+            BackpackFilterCategory::Grenades => 3,
+            BackpackFilterCategory::ClassMods => 4,
+            BackpackFilterCategory::Relics => 5,
+        }
+    }
+
+    /// Maps an arbitrary index modulo `6` back to a [`BackpackFilterCategory`].
+    pub const fn from_index(idx: usize) -> Self {
+        match idx % 6 {
+            0 => BackpackFilterCategory::All,
+            1 => BackpackFilterCategory::Weapons,
+            2 => BackpackFilterCategory::Shields,
+            3 => BackpackFilterCategory::Grenades,
+            4 => BackpackFilterCategory::ClassMods,
+            _ => BackpackFilterCategory::Relics,
+        }
+    }
+
+    /// Cycles forward to the next quick-filter category.
+    pub const fn next(self) -> Self {
+        Self::from_index((self.index() + 1) % 6)
+    }
+
+    /// Cycles backward to the previous quick-filter category.
+    pub const fn prev(self) -> Self {
+        Self::from_index((self.index() + 5) % 6)
+    }
+
+    /// Uppercase display label for quick-filter headers (`UNVERIFIED`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            BackpackFilterCategory::All => "ALL",
+            BackpackFilterCategory::Weapons => "WEAPONS",
+            BackpackFilterCategory::Shields => "SHIELDS",
+            BackpackFilterCategory::Grenades => "GRENADES",
+            BackpackFilterCategory::ClassMods => "CLASS MODS",
+            BackpackFilterCategory::Relics => "RELICS",
+        }
+    }
+
+    /// Returns `true` when `item` belongs to this quick-filter category.
+    pub const fn matches_item(self, item: &BackpackItem) -> bool {
+        match self {
+            BackpackFilterCategory::All => true,
+            BackpackFilterCategory::Weapons => matches!(item, BackpackItem::Weapon { .. }),
+            BackpackFilterCategory::Shields => {
+                matches!(item, BackpackItem::Gear(g) if matches!(g.slot, GearSlotKind::Shield))
+            }
+            BackpackFilterCategory::Grenades => {
+                matches!(item, BackpackItem::Gear(g) if matches!(g.slot, GearSlotKind::GrenadeMod))
+            }
+            BackpackFilterCategory::ClassMods => {
+                matches!(item, BackpackItem::Gear(g) if matches!(g.slot, GearSlotKind::ClassMod))
+            }
+            BackpackFilterCategory::Relics => {
+                matches!(item, BackpackItem::Gear(g) if matches!(g.slot, GearSlotKind::Relic))
+            }
+        }
+    }
+
+    /// Returns `true` when plain-data `card` belongs to this quick-filter category.
+    pub const fn matches_card(self, card: &InventoryItemCardView) -> bool {
+        match self {
+            BackpackFilterCategory::All => true,
+            BackpackFilterCategory::Weapons => card.is_weapon,
+            BackpackFilterCategory::Shields => {
+                !card.is_weapon && matches!(card.gear_slot, Some(GearSlotKind::Shield))
+            }
+            BackpackFilterCategory::Grenades => {
+                !card.is_weapon && matches!(card.gear_slot, Some(GearSlotKind::GrenadeMod))
+            }
+            BackpackFilterCategory::ClassMods => {
+                !card.is_weapon && matches!(card.gear_slot, Some(GearSlotKind::ClassMod))
+            }
+            BackpackFilterCategory::Relics => {
+                !card.is_weapon && matches!(card.gear_slot, Some(GearSlotKind::Relic))
+            }
+        }
+    }
+}
+
+/// Returns indices of `items` matching `category`, preserving slice order (`UNVERIFIED`).
+pub fn filter_backpack_indices(
+    items: &[BackpackItem],
+    category: BackpackFilterCategory,
+) -> Vec<usize> {
+    items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| category.matches_item(item).then_some(idx))
+        .collect()
+}
+
+/// Returns indices of `cards` matching `category`, preserving slice order (`UNVERIFIED`).
+pub fn filter_backpack_cards(
+    cards: &[InventoryItemCardView],
+    category: BackpackFilterCategory,
+) -> Vec<usize> {
+    cards
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, card)| category.matches_card(card).then_some(idx))
+        .collect()
+}
+
+/// Saturating sum of monetary sell value for all [`ItemMark::Junk`] items in `items`
+/// (`UNVERIFIED` host helper; ignores negative values and never wraps).
+pub fn total_trash_sell_value(items: &[BackpackItem]) -> u64 {
+    let mut sum = 0u64;
+    for item in items {
+        if item.mark() == ItemMark::Junk {
+            let val = u64::try_from(item.monetary_value().max(0)).unwrap_or(0);
+            sum = sum.saturating_add(val);
+        }
+    }
+    sum
+}
+
+/// Saturating sum of monetary value for every item in `items` (`UNVERIFIED` host helper).
+pub fn total_backpack_value(items: &[BackpackItem]) -> u64 {
+    let mut sum = 0u64;
+    for item in items {
+        let val = u64::try_from(item.monetary_value().max(0)).unwrap_or(0);
+        sum = sum.saturating_add(val);
+    }
+    sum
+}
+
+/// Saturating sum of monetary sell value for unequipped [`ItemMark::Junk`] cards (`UNVERIFIED`).
+pub fn total_trash_sell_value_from_cards(cards: &[InventoryItemCardView]) -> u64 {
+    let mut sum = 0u64;
+    for card in cards {
+        if !card.equipped && card.mark == ItemMark::Junk {
+            let val = u64::try_from(card.monetary_value.max(0)).unwrap_or(0);
+            sum = sum.saturating_add(val);
+        }
+    }
+    sum
+}
+
+/// Saturating sum of monetary value across all cards in `cards` (`UNVERIFIED`).
+pub fn total_backpack_value_from_cards(cards: &[InventoryItemCardView]) -> u64 {
+    let mut sum = 0u64;
+    for card in cards {
+        let val = u64::try_from(card.monetary_value.max(0)).unwrap_or(0);
+        sum = sum.saturating_add(val);
+    }
+    sum
+}
+
+/// Level-requirement lock badge computed from an item's required level and the player's current
+/// level (`UNVERIFIED` host UI/gating helper; never clamps high item levels down to bypass locks).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EquipLevelLockBadge {
+    pub locked: bool,
+    pub required_level: u32,
+    pub player_level: u32,
+    pub levels_missing: u32,
+    /// Human-readable lock badge text (`Some("requires Lv X")` when locked, `None` when equippable).
+    pub label: Option<String>,
+}
+
+/// Returns `true` strictly when `item_level <= player_level` (zero equip bypass).
+pub const fn can_equip_at_level(item_level: u32, player_level: u32) -> bool {
+    item_level <= player_level
+}
+
+/// Computes an [`EquipLevelLockBadge`] cleanly flagging over-leveled drops (`requires Lv X`)
+/// without ever permitting equip bypass (`UNVERIFIED`).
+pub fn equip_level_lock_badge(item_level: u32, player_level: u32) -> EquipLevelLockBadge {
+    let locked = !can_equip_at_level(item_level, player_level);
+    let levels_missing = item_level.saturating_sub(player_level);
+    let label = locked.then(|| format!("requires Lv {item_level}"));
+    EquipLevelLockBadge {
+        locked,
+        required_level: item_level,
+        player_level,
+        levels_missing,
+        label,
+    }
+}
+
+impl InventoryState {
+    /// Saturating total sell value of all [`ItemMark::Junk`] items currently in the backpack
+    /// (`UNVERIFIED`).
+    pub fn total_trash_sell_value(&self) -> u64 {
+        total_trash_sell_value(&self.backpack)
+    }
+
+    /// Saturating total monetary value of all items currently in the backpack (`UNVERIFIED`).
+    pub fn total_backpack_value(&self) -> u64 {
+        total_backpack_value(&self.backpack)
+    }
+
+    /// Returns backpack raw indices matching `category` in storage order (`UNVERIFIED`).
+    pub fn filtered_backpack_indices(&self, category: BackpackFilterCategory) -> Vec<usize> {
+        filter_backpack_indices(&self.backpack, category)
+    }
+
+    /// Looks up the [`EquipLevelLockBadge`] for backpack item `item_id` against `player_level`.
+    pub fn equip_level_lock_for_backpack_item(
+        &self,
+        item_id: u64,
+        player_level: u32,
+    ) -> Option<EquipLevelLockBadge> {
+        self.backpack
+            .iter()
+            .find(|item| item.id() == item_id)
+            .map(|item| equip_level_lock_badge(item.level(), player_level))
+    }
+
+    /// Level-gated wrapper around [`Self::confirm_action`]: blocks equipping any over-leveled
+    /// backpack item (`item.level() > player_level`) with a `requires Lv X` error toast and
+    /// `VendorDenied` audio cue so callers can never bypass level requirements (`UNVERIFIED`).
+    pub fn confirm_action_for_level(
+        &mut self,
+        loadout: &mut Option<PlayLoadout>,
+        player_level: u32,
+    ) -> InventoryActionOutcome {
+        if !self.open || self.inspect_open {
+            return InventoryActionOutcome::default();
+        }
+        let locked_item_level = if let Some(source_id) = self.pending_equip_source_id {
+            self.backpack
+                .iter()
+                .find(|i| i.id() == source_id)
+                .map(BackpackItem::level)
+        } else if self.pending_equip_target_slot.is_some()
+            || self.pending_equip_gear_slot.is_some()
+            || self.focus == InventoryPanelFocus::Backpack
+        {
+            self.selected_backpack_raw_index()
+                .map(|idx| self.backpack[idx].level())
+        } else {
+            None
+        };
+        if let Some(req_level) = locked_item_level {
+            let badge = equip_level_lock_badge(req_level, player_level);
+            if badge.locked {
+                let msg = badge
+                    .label
+                    .unwrap_or_else(|| format!("requires Lv {req_level}"));
+                self.set_toast(&msg, true);
+                return InventoryActionOutcome {
+                    audio_cue: Some(WorldAudioCue::VendorDenied),
+                    toast: Some(msg),
+                    is_error: true,
+                    ..InventoryActionOutcome::default()
+                };
+            }
+        }
+        self.confirm_action(loadout)
+    }
+}
