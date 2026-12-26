@@ -3027,4 +3027,61 @@ fn lighting_with_daynight_sample_matches_apply_and_preserves_kismet_fog_and_rim(
     assert_eq!(safe, base);
 }
 
+#[test]
+fn wave33_globals_layout_and_hdr_fog_sky_shader_invariants() {
+    // 1. Critical uniform layout invariants remain strictly unchanged.
+    assert_eq!(GLOBALS_BYTES, 480);
+    assert_eq!(globals_uniform_bytes(), 480);
+    assert_eq!(HEIGHT_FOG_UNIFORM_BYTES, 208);
+    assert_eq!(height_fog_uniform_bytes_len(), 208);
+
+    // 2. HDR ceiling constants: BasePass stays 4.0; additive / sky / fog safety ceiling is 16.0 (>= 14.0).
+    assert_eq!(BASEPASS_HDR_CEILING, 4.0);
+    assert_eq!(SCENE_HDR_SAFETY_CEILING, 16.0);
+    assert!(SCENE_HDR_SAFETY_CEILING >= 14.0);
+
+    // 3. WGSL structural contracts in SHADER and HEIGHT_FOG_SHADER.
+    let scene_src = scene_wgsl_source();
+    let fog_src = height_fog_wgsl_source();
+    assert!(scene_src.contains("const BASEPASS_HDR_CEILING: f32 = 4.0;"));
+    assert!(scene_src.contains("const SCENE_HDR_SAFETY_CEILING: f32 = 16.0;"));
+    assert!(scene_src.contains("fn sanitize_hdr_rgb("));
+    assert!(scene_src.contains("let cooked_spot_gate = 1.0 - smoothstep(0.05, 0.45, max(s_spot, 0.0));"));
+    assert!(scene_src.contains("let indoor_sky_atten = select("));
+    assert!(scene_src.contains("let sky_keep = select(1.0 - indoor_sky_atten, 0.0, sun_occluded);"));
+    assert!(fog_src.contains("const HEIGHT_FOG_HDR_SAFETY_CEILING: f32 = 16.0;"));
+    assert!(fog_src.contains("fn apply_fog_sun_inscatter("));
+    assert!(fog_src.contains("fog_u.sun_info"));
+
+    // 4. Zero bare normalize() or unguarded pow() in either shader.
+    for (name, src) in [("SHADER", scene_src), ("HEIGHT_FOG_SHADER", fog_src)] {
+        for (idx, line) in src.lines().enumerate() {
+            let code = line.split("//").next().unwrap_or("");
+            let mut cur = code;
+            while let Some(pos) = cur.find("pow(") {
+                let after = &cur[pos + 4..];
+                assert!(
+                    after.starts_with("max(") || after.starts_with("cos_safe"),
+                    "unguarded pow() in {name} line {}: {}",
+                    idx + 1,
+                    line.trim()
+                );
+                cur = after;
+            }
+            let mut ncur = code;
+            while let Some(pos) = ncur.find("normalize(") {
+                let prev = if pos > 0 { ncur.as_bytes()[pos - 1] } else { b' ' };
+                assert!(
+                    prev.is_ascii_alphanumeric() || prev == b'_',
+                    "bare normalize() in {name} line {}: {}",
+                    idx + 1,
+                    line.trim()
+                );
+                ncur = &ncur[pos + 10..];
+            }
+        }
+    }
+}
+
+
 
