@@ -2638,6 +2638,15 @@ impl Drawer for PlayDrawer {
             if self.pending_visibility_reset {
                 renderer.reset_actor_visibility();
                 self.story_actors.reset_actor_visibility_overrides();
+                if let Some(vfx) = self.vfx_renderer.as_mut() {
+                    super::draw_world::sync_vfx_renderer_atmosphere_and_decal_lighting(
+                        vfx,
+                        crate::vfx::VfxAtmosphereFog::default(),
+                        crate::vfx::VfxDecalLighting::default(),
+                        0.0,
+                        0.0,
+                    );
+                }
                 self.pending_visibility_reset = false;
             }
             if !self.pending_visibility_overrides.is_empty() {
@@ -2884,6 +2893,43 @@ impl Drawer for PlayDrawer {
                 st.apply_death_impulses_to_draw_instances(&mut self.interp_story_actors_scratch);
             }
         });
+        // Wave 40 (#1531 live wire-up): push finite-guarded HeightFog, persistent surface decal
+        // sun/sky/shadow lighting, and weather soft-particle feathering into `VfxRenderer` right
+        // before `draw_world` encodes world VFX, decals, blizzard weather, and Maya's Phaselock.
+        if let Some(vfx) = self.vfx_renderer.as_mut() {
+            let active_lights = self
+                .bounded_pp_lights
+                .as_deref()
+                .or_else(|| self.day_night.as_ref().map(|dn| dn.base_lights.as_ref()));
+            let weather_exposure = self
+                .ambient_vfx
+                .as_ref()
+                .map_or(1.0, AmbientVfxState::effective_outdoor_exposure);
+            let fog = super::draw_world::build_live_vfx_atmosphere_fog(
+                &self.map_name,
+                &lighting,
+                active_lights,
+                view.eye,
+            );
+            let decal = super::draw_world::build_live_vfx_decal_lighting(
+                &self.map_name,
+                &lighting,
+                active_lights,
+                weather_exposure,
+            );
+            let (soft_range_uu, near_fade_start_uu) =
+                super::draw_world::build_live_vfx_soft_particle_params(
+                    &self.map_name,
+                    self.ambient_vfx.as_ref(),
+                );
+            super::draw_world::sync_vfx_renderer_atmosphere_and_decal_lighting(
+                vfx,
+                fog,
+                decal,
+                soft_range_uu,
+                near_fade_start_uu,
+            );
+        }
         draw_world(
             device,
             queue,
