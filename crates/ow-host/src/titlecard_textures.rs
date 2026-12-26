@@ -388,6 +388,319 @@ pub fn compute_choreography(progress: f32) -> TitleCardChoreography {
     }
 }
 
+/// Maximum accepted per-frame step for [`BossTitleCardTimeline::advance`] (seconds).
+const MAX_TIMELINE_DT_SEC: f32 = 0.25;
+
+/// Bounded state machine phase for boss intro splash title cards (`UNVERIFIED` host timing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BossTitleCardPhase {
+    Idle,
+    SlideIn,
+    Hold,
+    SlideOut,
+    Done,
+}
+
+/// Evaluated visual & pacing snapshot from [`BossTitleCardTimeline::snapshot`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BossTitleCardTimelineSnapshot {
+    pub phase: BossTitleCardPhase,
+    /// Normalized progress across the full active sequence (`0.0..=1.0`).
+    pub progress_01: f32,
+    /// Horizontal slide offset in normalized screen width units (`0.0` = settled center-left).
+    pub slide_offset_x: f32,
+    /// Opacity of the comic ink frame & letterbox bars (`0.0..=1.0`).
+    pub ink_frame_alpha: f32,
+    /// Overall card/text opacity (`0.0..=1.0`).
+    pub card_alpha: f32,
+    /// Slight freeze-frame slow-motion weight (`0.0..=1.0`, `UNVERIFIED` host pacing).
+    pub slow_mo_weight: f32,
+    /// True while the timeline is actively animating (`SlideIn`, `Hold`, or `SlideOut`).
+    pub is_active: bool,
+}
+
+/// Bounded `Idle -> SlideIn -> Hold -> SlideOut -> Done` state machine for boss intro splash
+/// title cards (`UNVERIFIED` host durations and easing curves).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BossTitleCardTimeline {
+    phase: BossTitleCardPhase,
+    elapsed_sec: f32,
+    slide_in_sec: f32,
+    hold_sec: f32,
+    slide_out_sec: f32,
+    boss_slug: String,
+    peak_slow_mo_weight: f32,
+}
+
+impl Default for BossTitleCardTimeline {
+    fn default() -> Self {
+        Self::new(0.35, 3.80, 0.35)
+    }
+}
+
+impl BossTitleCardTimeline {
+    /// Constructs a timeline with bounded positive phase durations (`UNVERIFIED` host defaults).
+    pub fn new(slide_in_sec: f32, hold_sec: f32, slide_out_sec: f32) -> Self {
+        let clamp_dur = |d: f32, fallback: f32| {
+            if d.is_finite() && d >= 0.05 {
+                d.min(10.0)
+            } else {
+                fallback
+            }
+        };
+        Self {
+            phase: BossTitleCardPhase::Idle,
+            elapsed_sec: 0.0,
+            slide_in_sec: clamp_dur(slide_in_sec, 0.35),
+            hold_sec: clamp_dur(hold_sec, 3.80),
+            slide_out_sec: clamp_dur(slide_out_sec, 0.35),
+            boss_slug: String::new(),
+            peak_slow_mo_weight: 0.82,
+        }
+    }
+
+    /// Triggers the timeline from `SlideIn` for the given boss identifier or cooked asset stem.
+    pub fn trigger(&mut self, boss_key: &str) {
+        self.boss_slug = normalize_boss_slug(boss_key);
+        self.elapsed_sec = 0.0;
+        self.phase = BossTitleCardPhase::SlideIn;
+    }
+
+    /// Resets the timeline back to `Idle` and clears elapsed time and boss slug.
+    pub fn reset(&mut self) {
+        self.phase = BossTitleCardPhase::Idle;
+        self.elapsed_sec = 0.0;
+        self.boss_slug.clear();
+    }
+
+    /// Immediately finishes an active sequence, landing in `Done`.
+    pub fn skip_to_done(&mut self) {
+        self.elapsed_sec = self.total_duration_sec();
+        self.phase = BossTitleCardPhase::Done;
+    }
+
+    /// Total duration of `SlideIn + Hold + SlideOut` in seconds.
+    pub fn total_duration_sec(&self) -> f32 {
+        self.slide_in_sec + self.hold_sec + self.slide_out_sec
+    }
+
+    pub fn phase(&self) -> BossTitleCardPhase {
+        self.phase
+    }
+
+    pub fn elapsed_sec(&self) -> f32 {
+        self.elapsed_sec
+    }
+
+    pub fn boss_slug(&self) -> &str {
+        &self.boss_slug
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.phase,
+            BossTitleCardPhase::SlideIn
+                | BossTitleCardPhase::Hold
+                | BossTitleCardPhase::SlideOut
+        )
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.phase == BossTitleCardPhase::Done
+    }
+
+    /// Advances the timeline by a bounded, NaN/Inf/negative-guarded `dt_sec`.
+    pub fn advance(&mut self, dt_sec: f32) -> BossTitleCardTimelineSnapshot {
+        if !self.is_active() {
+            return self.snapshot();
+        }
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return self.snapshot();
+        }
+        let step = dt_sec.min(MAX_TIMELINE_DT_SEC);
+        let total = self.total_duration_sec();
+        self.elapsed_sec = (self.elapsed_sec + step).min(total);
+        self.phase = if self.elapsed_sec < self.slide_in_sec {
+            BossTitleCardPhase::SlideIn
+        } else if self.elapsed_sec < self.slide_in_sec + self.hold_sec {
+            BossTitleCardPhase::Hold
+        } else if self.elapsed_sec < total {
+            BossTitleCardPhase::SlideOut
+        } else {
+            BossTitleCardPhase::Done
+        };
+        self.snapshot()
+    }
+
+    /// Evaluates the current frame's slide offset, ink-frame alpha, card alpha, and slow-mo weight.
+    pub fn snapshot(&self) -> BossTitleCardTimelineSnapshot {
+        let total = self.total_duration_sec().max(0.001);
+        let progress_01 = (self.elapsed_sec / total).clamp(0.0, 1.0);
+        let hold_end = self.slide_in_sec + self.hold_sec;
+
+        match self.phase {
+            BossTitleCardPhase::Idle => BossTitleCardTimelineSnapshot {
+                phase: BossTitleCardPhase::Idle,
+                progress_01: 0.0,
+                slide_offset_x: -0.60,
+                ink_frame_alpha: 0.0,
+                card_alpha: 0.0,
+                slow_mo_weight: 0.0,
+                is_active: false,
+            },
+            BossTitleCardPhase::SlideIn => {
+                let u = (self.elapsed_sec / self.slide_in_sec).clamp(0.0, 1.0);
+                let ease = ease_out_cubic(u);
+                BossTitleCardTimelineSnapshot {
+                    phase: BossTitleCardPhase::SlideIn,
+                    progress_01,
+                    slide_offset_x: -0.60 * (1.0 - ease),
+                    ink_frame_alpha: smoothstep(0.0, 1.0, u),
+                    card_alpha: ease,
+                    slow_mo_weight: (self.peak_slow_mo_weight * ease).clamp(0.0, 1.0),
+                    is_active: true,
+                }
+            }
+            BossTitleCardPhase::Hold => {
+                let u = ((self.elapsed_sec - self.slide_in_sec) / self.hold_sec).clamp(0.0, 1.0);
+                // Slight forward creep during hold (`UNVERIFIED` host pacing).
+                let creep = 0.04 * u;
+                // Keep strong freeze-frame weight early, easing gently near the end of Hold.
+                let slow_taper = 1.0 - 0.15 * smoothstep(0.75, 1.0, u);
+                BossTitleCardTimelineSnapshot {
+                    phase: BossTitleCardPhase::Hold,
+                    progress_01,
+                    slide_offset_x: creep,
+                    ink_frame_alpha: 1.0,
+                    card_alpha: 1.0,
+                    slow_mo_weight: (self.peak_slow_mo_weight * slow_taper).clamp(0.0, 1.0),
+                    is_active: true,
+                }
+            }
+            BossTitleCardPhase::SlideOut => {
+                let u = ((self.elapsed_sec - hold_end) / self.slide_out_sec).clamp(0.0, 1.0);
+                let exit = ease_in_quad(u);
+                let keep = (1.0 - exit).clamp(0.0, 1.0);
+                BossTitleCardTimelineSnapshot {
+                    phase: BossTitleCardPhase::SlideOut,
+                    progress_01,
+                    slide_offset_x: 0.04 + 0.52 * exit,
+                    ink_frame_alpha: keep,
+                    card_alpha: keep,
+                    slow_mo_weight: (self.peak_slow_mo_weight * 0.85 * keep).clamp(0.0, 1.0),
+                    is_active: true,
+                }
+            }
+            BossTitleCardPhase::Done => BossTitleCardTimelineSnapshot {
+                phase: BossTitleCardPhase::Done,
+                progress_01: 1.0,
+                slide_offset_x: 0.56,
+                ink_frame_alpha: 0.0,
+                card_alpha: 0.0,
+                slow_mo_weight: 0.0,
+                is_active: false,
+            },
+        }
+    }
+}
+
+/// Own-words clean-room descriptor entry for a first-hour boss title card (`UNVERIFIED`).
+///
+/// Aligns canonical slug with cooked `Prop_TitleCard_02` texture stems while holding zero
+/// verbatim Gearbox flavor taglines (`AGENTS.md` rule 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BossDescriptor {
+    pub slug: &'static str,
+    pub display_name: &'static str,
+    /// Neutral own-words subtitle (NOT a copied game tagline).
+    pub neutral_subtitle: &'static str,
+    /// Expected cooked `Tex_TCNames_*` texture stem inside `Prop_TitleCard_02.Textures`.
+    pub cooked_names_texture: &'static str,
+    /// Expected cooked `Tex_TCBackgrounds_*` texture stem inside `Prop_TitleCard_02.Textures`.
+    pub cooked_bg_texture: &'static str,
+    /// Primary map package where this encounter appears.
+    pub region_map: &'static str,
+}
+
+/// Clean-room first-hour boss descriptor table (`UNVERIFIED` host descriptors).
+pub const FIRST_HOUR_BOSS_DESCRIPTORS: &[BossDescriptor] = &[
+    BossDescriptor {
+        slug: "knuckle_dragger",
+        display_name: "Knuckle Dragger",
+        neutral_subtitle: "Glacial ridge bullymong encounter",
+        cooked_names_texture: "Tex_TCNames_Knuckledragger",
+        cooked_bg_texture: "Tex_TCBackgrounds_Knuckledragger",
+        region_map: "Glacial_P",
+    },
+    BossDescriptor {
+        slug: "boom_bewm",
+        display_name: "Boom & Bewm",
+        neutral_subtitle: "Southern Shelf artillery duo",
+        cooked_names_texture: "Tex_TCNames_BoomBoom",
+        cooked_bg_texture: "Tex_TCBackgrounds_BoomBoom",
+        region_map: "SouthernShelf_P",
+    },
+    BossDescriptor {
+        slug: "captain_flynt",
+        display_name: "Captain Flynt",
+        neutral_subtitle: "Ship deck bandit commander",
+        cooked_names_texture: "Tex_TCNames_CaptainFlint",
+        cooked_bg_texture: "Tex_TCBackgrounds_CaptainFlint",
+        region_map: "SouthernShelf_P",
+    },
+    BossDescriptor {
+        slug: "bad_maw",
+        display_name: "Bad Maw",
+        neutral_subtitle: "Bloodshot gatekeeper encounter",
+        cooked_names_texture: "Tex_TCNames_BadMaw",
+        cooked_bg_texture: "Tex_TCBackgrounds_BadMaw",
+        region_map: "Ice_P",
+    },
+    BossDescriptor {
+        slug: "savage_lee",
+        display_name: "Savage Lee",
+        neutral_subtitle: "Marrowfield raider encounter",
+        cooked_names_texture: "Tex_TCNames_SavageLee",
+        cooked_bg_texture: "Tex_TCBackgrounds_SavageLee",
+        region_map: "Ice_P",
+    },
+    BossDescriptor {
+        slug: "boll",
+        display_name: "Boll",
+        neutral_subtitle: "Divide canyon skirmisher",
+        cooked_names_texture: "Tex_TCNames_Boll",
+        cooked_bg_texture: "Tex_TCBackgrounds_Boll",
+        region_map: "Ice_P",
+    },
+    BossDescriptor {
+        slug: "midge_mong",
+        display_name: "Midgemong",
+        neutral_subtitle: "Frozen bay bullymong pair",
+        cooked_names_texture: "Tex_TCNames_Midgemong",
+        cooked_bg_texture: "Tex_TCBackgrounds_Midgemong",
+        region_map: "SouthernShelfBoss_P",
+    },
+    BossDescriptor {
+        slug: "doc_mercy",
+        display_name: "Doc Mercy",
+        neutral_subtitle: "Canyon cavern nomad encounter",
+        cooked_names_texture: "Tex_TCNames_DocMercy",
+        cooked_bg_texture: "Tex_TCBackgrounds_DocMercy",
+        region_map: "Ice_P",
+    },
+];
+
+/// Looks up a first-hour [`BossDescriptor`] by boss name, alias, or cooked asset stem.
+pub fn lookup_boss_descriptor(raw: &str) -> Option<&'static BossDescriptor> {
+    let slug = normalize_boss_slug(raw);
+    if slug.is_empty() {
+        return None;
+    }
+    FIRST_HOUR_BOSS_DESCRIPTORS
+        .iter()
+        .find(|d| d.slug == slug)
+}
+
 /// Evaluates the anti-aliased DXT1 silhouette mask alpha ramp
 /// (`smoothstep(0.14, 0.32, mask_channel)`; **UNVERIFIED** host calibration, Flaw #26a):
 /// - `<= 0.14` (or non-finite): strictly `0.0` (suppresses DXT1 block-compression dark-grey bleed)
