@@ -2104,6 +2104,7 @@ impl SceneRenderer {
             cached_vm_edge_bg: None,
             encode_bind_group_rebuilds: 0,
             live_overrides: LiveRenderOverrides::default(),
+            aurora_sky_override: None,
             dynamic_light_count: AtomicUsize::new(0),
             light_cache: Mutex::new(DynamicLightCache::new(DEFAULT_SCENE_MAX_DYNAMIC_LIGHTS)),
             dynamic_light_cull_distance_uu: DEFAULT_DYNAMIC_LIGHT_CULL_DISTANCE_UU,
@@ -2756,6 +2757,13 @@ impl SceneRenderer {
                 sec.color = fc;
             }
         }
+        if let Some(aurora) = self.aurora_sky_override {
+            let safe = aurora.sanitized();
+            lit.fog.aurora_primary_rgb = safe.primary_rgb;
+            lit.fog.aurora_secondary_rgb = safe.secondary_rgb;
+            lit.fog.aurora_ribbon_phase = safe.ribbon_phase;
+            lit.fog.aurora_intensity = safe.intensity;
+        }
         if let Some(a) = ov.aurora_intensity
             && a.is_finite()
         {
@@ -2814,6 +2822,41 @@ impl SceneRenderer {
     /// Returns the active sanitized world animation clock (`sky_time_sec`, defaulting to `0.0`).
     pub fn world_time_sec(&self) -> f32 {
         sanitize_world_time_sec(self.lighting.fog.sky_time_sec)
+    }
+
+    /// Sets live night-sky aurora borealis ribbon parameters (`primary_rgb`, `secondary_rgb`,
+    /// `ribbon_phase`, `intensity`; sanitized with zero GPU allocation; **UNVERIFIED**).
+    ///
+    /// When `intensity <= 1e-5`, the sky shader early-skips aurora emission for bit-identical
+    /// daytime output.
+    pub fn set_aurora_sky(&mut self, params: AuroraSkyParams) {
+        self.aurora_sky_override = Some(params.sanitized());
+    }
+
+    /// Backwards-compatible alias for [`Self::set_aurora_sky`] (**UNVERIFIED**).
+    pub fn set_aurora_params(&mut self, params: AuroraSkyParams) {
+        self.set_aurora_sky(params);
+    }
+
+    /// Returns the active sanitized [`AuroraSkyParams`] driving the sky-dome shader
+    /// (defaulting to `intensity = 0.0` when unset; **UNVERIFIED**).
+    pub fn aurora_sky(&self) -> AuroraSkyParams {
+        let mut params = if let Some(ov) = self.aurora_sky_override {
+            ov
+        } else {
+            AuroraSkyParams {
+                primary_rgb: self.lighting.fog.aurora_primary_rgb,
+                secondary_rgb: self.lighting.fog.aurora_secondary_rgb,
+                ribbon_phase: self.lighting.fog.aurora_ribbon_phase,
+                intensity: self.lighting.fog.aurora_intensity,
+            }
+        };
+        if let Some(a) = self.live_overrides.aurora_intensity
+            && a.is_finite()
+        {
+            params.intensity = a;
+        }
+        params.sanitized()
     }
 
     /// Enables or disables HDR post-processing (bloom, reverse-Z SSAO, filmic tone mapping, grading).
@@ -3977,8 +4020,9 @@ impl SceneRenderer {
         let inv_vp_opt = invert_mat4_f64(view_proj);
         let use_fullscreen_fog = has_active_fog && inv_vp_opt.is_some();
         let opaque_inline_fog = has_active_fog && !use_fullscreen_fog;
-        let has_borealis_effective =
-            self.has_borealis_mesh && self.live_overrides.aurora_intensity.is_none();
+        let has_borealis_effective = self.has_borealis_mesh
+            && self.live_overrides.aurora_intensity.is_none()
+            && self.aurora_sky_override.is_none();
         let next_globals_bytes = globals_bytes_full(
             view_proj,
             eye,
@@ -5805,6 +5849,267 @@ impl SceneRenderer {
         readback.unmap();
         Ok(out)
     }
+
+    /// Renders the scene's sky and opaque/masked batches directly into an offscreen
+    /// [`SCENE_HDR_FORMAT`] (`Rgba16Float`) target and reads back linear HDR `[r, g, b, a]`
+    /// pixels (rows top-first) with zero post-process/sRGB quantization (**UNVERIFIED**).
+    pub fn capture_hdr_rgba16f(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: (u32, u32),
+        view_proj: &Mat4,
+        eye: [f32; 3],
+    ) -> Result<Vec<[f32; 4]>, String> {
+        let (width, height) = size;
+        if width == 0 || height == 0 {
+            return Ok(Vec::new());
+        }
+        let (eff_lighting, _, _, sky_tint_rgb) = self.effective_frame_lighting();
+        let sky_tod = self
+            .sky_time_of_day
+            .or_else(|| eff_lighting.sky_time_of_day());
+        let cam_fwd_f32 = extract_camera_orientation(view_proj, eye)
+            .map(|c| [c.forward[0] as f32, c.forward[1] as f32, c.forward[2] as f32])
+            .unwrap_or([1.0, 0.0, 0.0]);
+        let shadow_params = [
+            0.0_f32,
+            DEFAULT_DIRECTIONAL_SHADOW_BIAS,
+            1.0 / (self.shadow_map_dim.max(1) as f32),
+            0.0_f32,
+        ];
+        let has_borealis_effective = self.has_borealis_mesh
+            && self.live_overrides.aurora_intensity.is_none()
+            && self.aurora_sky_override.is_none();
+        let next_globals_bytes = globals_bytes_full(
+            view_proj,
+            eye,
+            cam_fwd_f32,
+            &eff_lighting,
+            sky_tod,
+            &Mat4::IDENTITY,
+            shadow_params,
+            sky_tint_rgb,
+            false,
+            false,
+            has_borealis_effective,
+        );
+        if self.last_globals_bytes.as_ref() != Some(&next_globals_bytes) {
+            queue.write_buffer(&self.globals, 0, &next_globals_bytes);
+            self.last_globals_bytes = Some(next_globals_bytes);
+        }
+
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hdr capture rgba16f"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SCENE_HDR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = target.create_view(&Default::default());
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hdr capture depth"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&Default::default());
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("hdr capture encoder"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("hdr_capture_scene"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(CLEAR),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            if let Some(instances) = &self.instances {
+                pass.set_bind_group(0, &self.globals_group, &[]);
+                pass.set_vertex_buffer(1, instances.slice(..));
+                for &batch_idx in self
+                    .sky_batches
+                    .iter()
+                    .chain(self.opaque_batches.iter())
+                    .chain(self.masked_batches.iter())
+                {
+                    let Some(b) = self.batches.get(batch_idx) else {
+                        continue;
+                    };
+                    let (Some(mesh), Some(pipeline)) = (
+                        self.meshes.get(b.key.mesh as usize),
+                        self.pipelines
+                            .get(&(b.pass, b.key.two_sided, b.key.mirrored)),
+                    ) else {
+                        continue;
+                    };
+                    pass.set_pipeline(pipeline);
+                    let mat_group = b
+                        .resolved_material
+                        .and_then(|m| self.material_groups.get(m as usize))
+                        .unwrap_or(&self.default_group);
+                    pass.set_bind_group(1, mat_group, &[]);
+                    let light_group = b
+                        .resolved_lighting
+                        .and_then(|gid| self.lighting_groups.get(gid as usize))
+                        .unwrap_or(&self.default_lighting);
+                    pass.set_bind_group(2, light_group, &[]);
+                    match b
+                        .resolved_vertex_light
+                        .and_then(|l| self.vertex_lights.get(l as usize))
+                        .and_then(Option::as_ref)
+                    {
+                        Some(slice) => {
+                            let vl = self.vertex_light_arenas[slice.arena]
+                                .slice(slice.range.clone());
+                            pass.set_vertex_buffer(2, vl);
+                        }
+                        None => {
+                            pass.set_vertex_buffer(2, self.zero_light.slice(..));
+                        }
+                    }
+                    let vslice = self.vertex_arenas[mesh.vertices.arena]
+                        .slice(mesh.vertices.range.clone());
+                    let islice = self.index_arenas[mesh.indices.arena]
+                        .slice(mesh.indices.range.clone());
+                    pass.set_vertex_buffer(0, vslice);
+                    pass.set_index_buffer(islice, wgpu::IndexFormat::Uint32);
+                    let base = b.base_instance;
+                    let first = b.first_index;
+                    pass.draw_indexed(
+                        first..first + b.index_count,
+                        0,
+                        base..base + b.instances,
+                    );
+                }
+            }
+        }
+
+        let row = u64::from(width) * 8; // Rgba16Float = 8 bytes/pixel
+        let align = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let padded = row.div_ceil(align) * align;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("hdr capture readback"),
+            size: padded * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(u32::try_from(padded).map_err(|e| e.to_string())?),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        let slice = readback.slice(..);
+        let mapped = Arc::new(Mutex::new(None));
+        let done = Arc::clone(&mapped);
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            if let Ok(mut slot) = done.lock() {
+                *slot = Some(r);
+            }
+        });
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| e.to_string())?;
+        let outcome = mapped
+            .lock()
+            .map_err(|_| "the hdr capture callback panicked")?
+            .take();
+        match outcome {
+            Some(Ok(())) => {}
+            Some(Err(e)) => return Err(e.to_string()),
+            None => return Err("the hdr capture buffer was not mapped".into()),
+        }
+        let data = slice.get_mapped_range().map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity((width as usize) * (height as usize));
+        for y in 0..u64::from(height) {
+            let start = (y * padded) as usize;
+            let row_slice = &data[start..start + row as usize];
+            for px in row_slice.chunks_exact(8) {
+                let r = f16_bits_to_f32(u16::from_le_bytes([px[0], px[1]]));
+                let g = f16_bits_to_f32(u16::from_le_bytes([px[2], px[3]]));
+                let b = f16_bits_to_f32(u16::from_le_bytes([px[4], px[5]]));
+                let a = f16_bits_to_f32(u16::from_le_bytes([px[6], px[7]]));
+                out.push([r, g, b, a]);
+            }
+        }
+        drop(data);
+        readback.unmap();
+        Ok(out)
+    }
+}
+
+/// Decodes an IEEE 754 binary16 (`Rgba16Float`) bit pattern into `f32` in pure safe Rust.
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits >> 15) << 31;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let mant = u32::from(bits & 0x03FF);
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut m = mant;
+        let mut e: i32 = -14;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x03FF;
+        let f32_exp = ((e + 127) as u32) << 23;
+        return f32::from_bits(sign | f32_exp | (m << 13));
+    }
+    if exp == 0x1F {
+        return f32::from_bits(sign | 0x7F80_0000 | (mant << 13));
+    }
+    let f32_exp = (exp + (127 - 15)) << 23;
+    f32::from_bits(sign | f32_exp | (mant << 13))
 }
 
 /// Optional per-frame pass callbacks supplied to [`SceneRenderer::encode_with_hooks`]
