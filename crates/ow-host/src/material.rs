@@ -43,7 +43,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use ow_core::{DetMap, ObjectPath, OrderedMap};
 use ow_defs::DefStore;
@@ -2408,7 +2408,7 @@ fn is_water_short_name(short: &str) -> bool {
     }
     const WATER_TOKENS: &[&str] = &[
         "water", "puddle", "puddles", "river", "stream", "creek", "ocean", "sea",
-        "pond", "lake", "pool", "waterfall", "ripple", "liquid", "sewer", "sludge",
+        "pond", "lake", "pool", "waterfall", "falls", "ripple", "liquid", "sewer", "sludge",
         "wet", "canal",
     ];
     has_any_token(&tokens, WATER_TOKENS)
@@ -3584,6 +3584,22 @@ impl MaterialLibrary {
         library.decals = decals;
         library.decal_specs = decal_specs;
         populate_library_sm3_texture_metadata(defs, scene, &mut library);
+        // Resolve and register cooked `Sm3MaterialData` for every unique decal material so
+        // `Sm3RuntimeScene` can bind real BL2 decal SM3 pixel shaders (`UNVERIFIED`).
+        let mut unique_decal_mats: Vec<String> = Vec::new();
+        for d in &library.decals {
+            if !unique_decal_mats
+                .iter()
+                .any(|u| u.eq_ignore_ascii_case(&d.material))
+            {
+                unique_decal_mats.push(d.material.clone());
+            }
+        }
+        for mp in unique_decal_mats {
+            if let Some(sm3) = library.resolve_material_sm3_data(defs, space, scene, &mp) {
+                register_decal_sm3_data(&mp, sm3);
+            }
+        }
         library
     }
 
@@ -8519,6 +8535,7 @@ pub fn is_non_diffuse_parameter(name: &str) -> bool {
         "shadowmap",
         "occlusion",
         "displace",
+        "transition_track",
     ]
     .iter()
     .any(|sub| lower.contains(sub))
@@ -8531,7 +8548,7 @@ pub fn is_non_diffuse_parameter(name: &str) -> bool {
         "roughness", "metal", "metallic", "mask", "masks", "msk", "alpha", "opacity",
         "emis", "emi", "emissive", "glow", "illum", "height", "disp", "ao", "cavity",
         "cube", "env", "envmap", "refl", "noise", "shadow", "splat", "weight", "decal",
-        "pattern", "camo",
+        "pattern", "camo", "lut",
     ];
     has_any_token(&tokens, BANNED_PARAM_TOKENS)
 }
@@ -8865,11 +8882,35 @@ fn diffuse_source_for_with_chain(
     }
     // `cooked_diffuse_candidate` over the base's cooked list, extended for opaque/masked materials with multiple
     // `_Dif`/`_Diff` or plain textures by deterministic primary selection (UNVERIFIED host approximation).
+    // Exclude cooked textures that are bound exclusively to non-diffuse parameters in the chain (for example,
+    // `Transition_Track` -> `Sky_TransitionBL2Default_Dif` on `Master_Water` or `P_SimpleReflectSpec` ->
+    // `FakeSpec_Dif` on `Mat_RiverSmall`), so procedural translucent water shaders never misbind an opaque
+    // LUT/reflection map as diffuse albedo.
+    let bound_only_non_diffuse = |tex: &str| -> bool {
+        let tex_short = strip_package_prefix(tex);
+        let mut saw_named = false;
+        for mt in &effective_material.textures {
+            let Some(param) = mt.parameter.as_deref() else {
+                continue;
+            };
+            if strip_package_prefix(&mt.path).eq_ignore_ascii_case(tex_short) {
+                saw_named = true;
+                if !is_non_diffuse_parameter(param) {
+                    return false;
+                }
+            }
+        }
+        saw_named
+    };
     let planar: Vec<&str> = info
         .cooked_textures
         .iter()
         .map(String::as_str)
-        .filter(|t| is_texture2d_class(class_of(t).as_deref()) && !is_stub_texture(t))
+        .filter(|t| {
+            is_texture2d_class(class_of(t).as_deref())
+                && !is_stub_texture(t)
+                && !bound_only_non_diffuse(t)
+        })
         .collect();
     let named = dedup_preserve_order(
         planar
@@ -8899,6 +8940,43 @@ fn diffuse_source_for_with_chain(
             && let Some(primary) = pick_primary_cooked(path, &plain)
         {
             return DiffuseSource::CookedSole(primary.to_string());
+        }
+    }
+    // Procedural translucent water shaders (`Master_Water`, `Mat_RiverSmall`) have no diffuse albedo
+    // texture (their cooked textures are normal/reflection/sky-LUT maps); bind their real cooked
+    // water color vector parameter (`p_DeepWaterColor` / `p_ShadowColor` / `p_FoamColor_ReflScale`)
+    // as `VectorColor` so `DrawPlan` preserves their batches for SM3 shader execution and Wave 8
+    // `TranslucentWater` fallback (`UNVERIFIED` host approximation).
+    if info.blend == Blend::Translucent {
+        let base_short = info
+            .base
+            .as_deref()
+            .map(strip_package_prefix)
+            .unwrap_or_else(|| strip_package_prefix(path));
+        let is_procedural_water = base_short.eq_ignore_ascii_case("Common_Materials.Environment.Master_Water")
+            || base_short.eq_ignore_ascii_case("Prop_Water.Materials.Mat_RiverSmall");
+        if is_procedural_water {
+            const WATER_COLOR_PARAMS: &[&str] = &[
+                "p_DeepWaterColor",
+                "p_ShadowColor",
+                "p_FoamColor_ReflScale",
+            ];
+            for &param in WATER_COLOR_PARAMS {
+                if let Some(v) = info.vector(param)
+                    && v[0].is_finite()
+                    && v[1].is_finite()
+                    && v[2].is_finite()
+                    && (0.0..=MAX_COLOR_COMPONENT).contains(&v[0])
+                    && (0.0..=MAX_COLOR_COMPONENT).contains(&v[1])
+                    && (0.0..=MAX_COLOR_COMPONENT).contains(&v[2])
+                {
+                    return DiffuseSource::VectorColor([
+                        v[0].clamp(0.0, 1.0),
+                        v[1].clamp(0.0, 1.0),
+                        v[2].clamp(0.0, 1.0),
+                    ]);
+                }
+            }
         }
     }
     DiffuseSource::None
@@ -9485,6 +9563,44 @@ fn pick_primary_decal_texture(
 
 fn is_normal_like_name(path: &str) -> bool {
     ends_with_suffix(path, &["_n", "_nm", "_nrm", "_norm", "normal", "_normalmap", "_bumpmap"])
+}
+
+const MAX_DECAL_SM3_REGISTRY_ENTRIES: usize = 4096;
+
+fn decal_sm3_registry() -> &'static Mutex<BTreeMap<String, crate::draw::Sm3MaterialData>> {
+    static REG: OnceLock<Mutex<BTreeMap<String, crate::draw::Sm3MaterialData>>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+fn decal_sm3_registry_key(mat_path: &str) -> String {
+    strip_package_prefix(mat_path).to_ascii_lowercase()
+}
+
+/// Registers resolved cooked [`crate::draw::Sm3MaterialData`] for a decal material path so
+/// [`crate::sm3_runtime::Sm3RuntimeScene`] can bind compiled BL2 SM3 decal shaders (`UNVERIFIED`).
+pub fn register_decal_sm3_data(mat_path: &str, data: crate::draw::Sm3MaterialData) {
+    let key = decal_sm3_registry_key(mat_path);
+    if key.is_empty() {
+        return;
+    }
+    if let Ok(mut reg) = decal_sm3_registry().lock() {
+        if reg.len() >= MAX_DECAL_SM3_REGISTRY_ENTRIES && !reg.contains_key(&key) {
+            reg.clear();
+        }
+        reg.insert(key, data);
+    }
+}
+
+/// Looks up previously registered cooked [`crate::draw::Sm3MaterialData`] for a decal material path.
+pub fn lookup_decal_sm3_data(mat_path: &str) -> Option<crate::draw::Sm3MaterialData> {
+    let key = decal_sm3_registry_key(mat_path);
+    if key.is_empty() {
+        return None;
+    }
+    decal_sm3_registry()
+        .lock()
+        .ok()
+        .and_then(|reg| reg.get(&key).cloned())
 }
 
 /// Extracts ALL valid `DecalActor` / `DecalComponent` projection quads and their exact
