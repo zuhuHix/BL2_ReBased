@@ -64,14 +64,14 @@ impl<K> Picked<K> {
     }
 }
 
-/// The candidate list of `entries` as the pick builds it (module documentation): a weight of `None` or at or below
-/// [`MIN_WEIGHT`] is left out, a repeated key keeps its first position and takes the later weight.
+/// The candidate list of `entries` as the pick builds it (module documentation): a weight of `None`, non-finite, or
+/// at or below [`MIN_WEIGHT`] is left out, a repeated key keeps its first position and takes the later weight.
 pub fn candidates<K: PartialEq>(
     entries: impl IntoIterator<Item = (K, Option<f64>)>,
 ) -> Vec<(K, f64)> {
     let mut out: Vec<(K, f64)> = Vec::new();
     for (key, weight) in entries {
-        let Some(weight) = weight.filter(|w| *w > MIN_WEIGHT) else {
+        let Some(weight) = weight.filter(|w| w.is_finite() && *w > MIN_WEIGHT) else {
             continue;
         };
         match out.iter_mut().find(|(k, _)| *k == key) {
