@@ -251,6 +251,8 @@ pub fn classify_world_enemy_hints(hints: &[String], level_name: &str, is_den: bo
         || combined.contains("nomad")
         || combined.contains("bruiser")
         || combined.contains("midget")
+        || combined.contains("badmaw")
+        || combined.contains("bad_maw")
     {
         return Some(WorldEnemyKind::MarauderRanged);
     }

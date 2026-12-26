@@ -1897,12 +1897,14 @@ pub const BL2_PHASELOCK_BOB_FREQ_RAD_PER_SEC: f64 = std::f64::consts::FRAC_PI_2;
 pub const BL2_PHASELOCK_BOB_INTERP_SPEED: f64 = 1.0;
 
 mod blueprint;
+mod combat_juice;
 mod director;
 mod encounter_types;
 mod physics;
 mod population;
 
 pub use blueprint::*;
+pub use combat_juice::*;
 pub use director::*;
 pub use encounter_types::*;
 pub use physics::*;
@@ -1912,6 +1914,7 @@ pub use population::*;
 mod world_enemy_tests;
 
 use blueprint::{MultiPackageExportResolver, extract_enemy_blueprint_with_resolver};
+use combat_juice::interrupt_enemy_for_stagger;
 use encounter_types::{DenRuntimeState, MultiWaveRuntimeState, canonical_boss_id_for_archetype, encounter_matches_tag_or_id};
 use physics::{
     clamp_leap_arc_to_physical_bounds, dist_3d, ensure_enemy_floor_clearance,
