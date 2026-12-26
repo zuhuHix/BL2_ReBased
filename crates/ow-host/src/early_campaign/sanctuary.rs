@@ -1382,8 +1382,37 @@ impl EarlyCampaignController {
             crate::overlay::WorldMissionMarkerKind::OptionalObjective,
             "Claptrap",
         );
+        // Prefer a cooked/resolved Bounty Board interactable or actor position before falling
+        // back to the UNVERIFIED spawn-relative offset.
+        let bounty_board_pos = self
+            .interactables
+            .items()
+            .iter()
+            .find(|it| {
+                let id_low = it.id.to_ascii_lowercase();
+                let name_low = it.display_name.to_ascii_lowercase();
+                (id_low.contains("bounty_board")
+                    || id_low.contains("bountyboard")
+                    || name_low.contains("bounty board"))
+                    && is_finite_vec3(it.position_uu)
+            })
+            .map(|it| it.position_uu)
+            .or_else(|| {
+                self.actors
+                    .iter()
+                    .find(|a| {
+                        let id_low = a.id.to_ascii_lowercase();
+                        let name_low = a.display_name.to_ascii_lowercase();
+                        (id_low.contains("bounty_board")
+                            || id_low.contains("bountyboard")
+                            || name_low.contains("bounty board"))
+                            && is_finite_vec3(a.feet_pos_uu)
+                    })
+                    .map(|a| a.feet_pos_uu)
+            })
+            .unwrap_or_else(|| anchor_yaw(self.spawn_origin_uu, self.spawn_yaw_rad, [410.0, -40.0, 0.0]));
         push_marker(
-            anchor_yaw(self.spawn_origin_uu, self.spawn_yaw_rad, [410.0, -40.0, 0.0]),
+            bounty_board_pos,
             if free_roam {
                 crate::overlay::WorldMissionMarkerKind::AvailableGiver
             } else {
@@ -2054,6 +2083,66 @@ mod wave23_sanctuary_unit_tests {
         assert_eq!(
             tour.next_objective_summary(),
             "Sanctuary hub onboarding complete"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave42_sanctuary_bounty_board_prefers_resolved_interactable_and_actor_over_fallback() {
+        let origin = [10.0_f32, 20.0, 30.0];
+        let mut ctrl = EarlyCampaignController::for_map_with_yaw(
+            "Sanctuary_P",
+            origin,
+            0.0,
+            CampaignSaveState::default(),
+            LevelTravelPortalSet::empty(),
+        );
+        let fallback_expected = [origin[0] + 410.0, origin[1] - 40.0, origin[2] + 95.0];
+        let base_markers = ctrl.sanctuary_world_mission_markers(origin, 0.0);
+        assert_eq!(
+            base_markers
+                .iter()
+                .find(|m| m.label.as_deref() == Some("Sanctuary Bounty Board"))
+                .expect("fallback Sanctuary Bounty Board marker")
+                .world_pos,
+            fallback_expected
+        );
+
+        // Non-finite Bounty Board interactable is skipped cleanly.
+        ctrl.interactables.push(StoryInteractable::power_switch(
+            "sanctuary_bounty_board_inf",
+            "Sanctuary Bounty Board",
+            [f32::INFINITY, 0.0, 0.0],
+            None,
+        ));
+        assert_eq!(
+            ctrl.sanctuary_world_mission_markers(origin, 0.0)
+                .iter()
+                .find(|m| m.label.as_deref() == Some("Sanctuary Bounty Board"))
+                .unwrap()
+                .world_pos,
+            fallback_expected
+        );
+
+        // Finite resolved Bounty Board interactable overrides the UNVERIFIED offset.
+        let cooked_pos = [-3120.0_f32, -8450.0, 2910.0];
+        ctrl.interactables.push(StoryInteractable::power_switch(
+            "sanctuary_bounty_board",
+            "Sanctuary Bounty Board",
+            cooked_pos,
+            None,
+        ));
+        assert_eq!(
+            ctrl.sanctuary_world_mission_markers(origin, 0.0)
+                .iter()
+                .find(|m| m.label.as_deref() == Some("Sanctuary Bounty Board"))
+                .unwrap()
+                .world_pos,
+            [cooked_pos[0], cooked_pos[1], cooked_pos[2] + 95.0]
         );
     }
 }

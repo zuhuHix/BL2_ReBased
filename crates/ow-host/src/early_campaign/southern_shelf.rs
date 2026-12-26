@@ -640,24 +640,31 @@ impl EarlyCampaignController {
         if self.mode != MapMode::Chapter2SouthernShelf {
             return 0;
         }
-        if self.chapter2_ship_exit_unlocked() {
-            return 5;
-        }
-        if self.save.is_boss_defeated(BOSS_ID_BOOM_BEWM)
-            || self.save.has_story_flag(FLAG_BOOM_BEWM_DEFEATED)
-        {
-            return 4;
-        }
-        if self.save.has_story_flag(FLAG_LIARS_BERG_POWER_ON) {
-            return 3;
-        }
         let berg = self.save.mission_status(MISSION_CLEANING_UP_THE_BERG);
-        if matches!(berg, MissionSaveStatus::ReadyToTurnIn | MissionSaveStatus::Completed)
-            || self.save.has_story_flag(FLAG_LIARS_BERG_CLEARED)
-        {
+        let berg_cleared = matches!(
+            berg,
+            MissionSaveStatus::ReadyToTurnIn | MissionSaveStatus::Completed
+        ) || self.save.has_story_flag(FLAG_LIARS_BERG_CLEARED);
+        let power_on = self.save.has_story_flag(FLAG_LIARS_BERG_POWER_ON);
+        let boom_done = self.save.is_boss_defeated(BOSS_ID_BOOM_BEWM)
+            || self.save.has_story_flag(FLAG_BOOM_BEWM_DEFEATED);
+        let ship_exit = self.chapter2_ship_exit_unlocked();
+
+        // Enforce strict live monotonicity (matching `sanitize_chapter2_for_reload`) so an
+        // out-of-order boss flag cannot skip ahead while an earlier mandatory gate is still unset.
+        if !berg_cleared {
+            return 1;
+        }
+        if !power_on {
             return 2;
         }
-        1
+        if !boom_done {
+            return 3;
+        }
+        if !ship_exit {
+            return 4;
+        }
+        5
     }
 
     /// Returns `true` once Beat 2's Sir Hammerlock eye-repair / Liar's Berg clear unlocks the
@@ -972,7 +979,42 @@ impl EarlyCampaignController {
             || self.save.has_story_flag(FLAG_BOOM_BEWM_DEFEATED);
         let flynt_done = self.chapter2_ship_exit_unlocked();
 
+        // Prefer a cooked/resolved Bounty Board interactable or actor position before falling
+        // back to the UNVERIFIED relative offset near Hammerlock.
+        let cooked_board_pos = self
+            .interactables
+            .items()
+            .iter()
+            .find(|it| {
+                let id_low = it.id.to_ascii_lowercase();
+                let name_low = it.display_name.to_ascii_lowercase();
+                (id_low.contains("bounty_board")
+                    || id_low.contains("bountyboard")
+                    || name_low.contains("bounty board"))
+                    && is_finite_vec3(it.position_uu)
+            })
+            .map(|it| it.position_uu)
+            .or_else(|| {
+                self.actors
+                    .iter()
+                    .find(|a| {
+                        let id_low = a.id.to_ascii_lowercase();
+                        let name_low = a.display_name.to_ascii_lowercase();
+                        (id_low.contains("bounty_board")
+                            || id_low.contains("bountyboard")
+                            || name_low.contains("bounty board"))
+                            && is_finite_vec3(a.feet_pos_uu)
+                    })
+                    .map(|a| a.feet_pos_uu)
+            });
+        let board_kind = if self.save.has_story_flag(FLAG_HAMMERLOCK_MET) {
+            crate::overlay::WorldMissionMarkerKind::AvailableGiver
+        } else {
+            crate::overlay::WorldMissionMarkerKind::OptionalObjective
+        };
+
         // Sir Hammerlock (`!` / `?` / hub marker).
+        let mut board_emitted = false;
         if let Some(hl) = self.actors.iter().find(|a| a.id == "sir_hammerlock") {
             let kind = if berg_status == MissionSaveStatus::ReadyToTurnIn {
                 crate::overlay::WorldMissionMarkerKind::ReadyTurnIn
@@ -985,14 +1027,14 @@ impl EarlyCampaignController {
             };
             push_marker(hl.feet_pos_uu, kind, "Sir Hammerlock");
 
-            // Liar's Berg Bounty Board anchor near Hammerlock (synthetic fallback when no cooked
-            // bounty board actor is spawned; UNVERIFIED offset).
-            let board_pos = anchor_yaw(hl.feet_pos_uu, self.spawn_yaw_rad, [90.0, 120.0, 0.0]);
-            let board_kind = if self.save.has_story_flag(FLAG_HAMMERLOCK_MET) {
-                crate::overlay::WorldMissionMarkerKind::AvailableGiver
-            } else {
-                crate::overlay::WorldMissionMarkerKind::OptionalObjective
-            };
+            let board_pos = cooked_board_pos
+                .unwrap_or_else(|| anchor_yaw(hl.feet_pos_uu, self.spawn_yaw_rad, [90.0, 120.0, 0.0]));
+            push_marker(board_pos, board_kind, "Liar's Berg Bounty Board");
+            board_emitted = true;
+        }
+        if !board_emitted
+            && let Some(board_pos) = cooked_board_pos
+        {
             push_marker(board_pos, board_kind, "Liar's Berg Bounty Board");
         }
 
@@ -1109,15 +1151,23 @@ impl EarlyCampaignController {
         if berg_cleared && self.save.mark_story_flag(FLAG_LIARS_BERG_CLEARED) {
             repairs += 1;
         }
-        if fuse_destroyed {
-            if self.save.mark_story_flag(FLAG_LIARS_BERG_POWER_ON) {
-                repairs += 1;
-            }
+        let hammerlock_met = fuse_destroyed
+            || self.save.has_story_flag(FLAG_HAMMERLOCK_MET)
+            || self.save.mission_status(MISSION_CLEANING_UP_THE_BERG)
+                == MissionSaveStatus::Completed;
+        if berg_cleared || hammerlock_met {
+            self.save.unlock_fast_travel("Station_LiarsBerg");
+        }
+        if hammerlock_met {
             if self.save.mark_story_flag(FLAG_HAMMERLOCK_MET) {
                 repairs += 1;
             }
             self.save.record_boss_intro_shown(BOSS_ID_SIR_HAMMERLOCK);
-            self.save.unlock_fast_travel("Station_LiarsBerg");
+        }
+        if fuse_destroyed {
+            if self.save.mark_story_flag(FLAG_LIARS_BERG_POWER_ON) {
+                repairs += 1;
+            }
             if let Some(fb) = self
                 .interactables
                 .items_mut()
@@ -2134,5 +2184,113 @@ mod wave23_southern_shelf_unit_tests {
         );
         assert!(opt.record_midgemong_defeat());
         assert!(!opt.record_midgemong_defeat());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wave42_chapter2_bounty_board_prefers_resolved_interactable_and_actor_over_fallback() {
+        let origin = [100.0_f32, 200.0, 50.0];
+        let mut ctrl = EarlyCampaignController::for_map_with_yaw(
+            "SouthernShelf_P",
+            origin,
+            0.0,
+            CampaignSaveState::default(),
+            LevelTravelPortalSet::empty(),
+        );
+        let hl_pos = ctrl
+            .actor_position("sir_hammerlock")
+            .expect("Sir Hammerlock spawned");
+        let fallback_expected = [hl_pos[0] + 90.0, hl_pos[1] + 120.0, hl_pos[2] + 95.0];
+        let fallback_markers = ctrl.chapter2_world_mission_markers(origin, 0.0);
+        let fallback_board = fallback_markers
+            .iter()
+            .find(|m| m.label.as_deref() == Some("Liar's Berg Bounty Board"))
+            .expect("fallback Bounty Board marker");
+        assert_eq!(fallback_board.world_pos, fallback_expected);
+
+        // Non-finite Bounty Board interactable is ignored cleanly in favor of fallback.
+        ctrl.interactables.push(StoryInteractable::power_switch(
+            "liars_berg_bounty_board_nan",
+            "Liar's Berg Bounty Board",
+            [f32::NAN, 0.0, 0.0],
+            None,
+        ));
+        let after_nan = ctrl.chapter2_world_mission_markers(origin, 0.0);
+        assert_eq!(
+            after_nan
+                .iter()
+                .find(|m| m.label.as_deref() == Some("Liar's Berg Bounty Board"))
+                .unwrap()
+                .world_pos,
+            fallback_expected
+        );
+
+        // Finite resolved Bounty Board interactable wins over the UNVERIFIED offset.
+        let cooked_pos = [1234.0_f32, -567.0, 89.0];
+        ctrl.interactables.push(StoryInteractable::power_switch(
+            "liars_berg_bounty_board",
+            "Liar's Berg Bounty Board",
+            cooked_pos,
+            None,
+        ));
+        let with_cooked = ctrl.chapter2_world_mission_markers(origin, 0.0);
+        let cooked_board = with_cooked
+            .iter()
+            .find(|m| m.label.as_deref() == Some("Liar's Berg Bounty Board"))
+            .expect("cooked Bounty Board marker");
+        assert_eq!(
+            cooked_board.world_pos,
+            [cooked_pos[0], cooked_pos[1], cooked_pos[2] + 95.0]
+        );
+
+        // Cooked Bounty Board marker is emitted even if Sir Hammerlock is absent.
+        ctrl.actors.retain(|a| a.id != "sir_hammerlock");
+        let without_hl = ctrl.chapter2_world_mission_markers(origin, 0.0);
+        let orphan_board = without_hl
+            .iter()
+            .find(|m| m.label.as_deref() == Some("Liar's Berg Bounty Board"))
+            .expect("cooked Bounty Board marker emitted without Hammerlock");
+        assert_eq!(
+            orphan_board.world_pos,
+            [cooked_pos[0], cooked_pos[1], cooked_pos[2] + 95.0]
+        );
+    }
+
+    #[test]
+    fn wave42_chapter2_beat_index_stays_monotonic_on_live_out_of_order_flags() {
+        let origin = [0.0_f32, 0.0, 0.0];
+        let mut ctrl = EarlyCampaignController::for_map_with_yaw(
+            "SouthernShelf_P",
+            origin,
+            0.0,
+            CampaignSaveState::default(),
+            LevelTravelPortalSet::empty(),
+        );
+        assert_eq!(ctrl.chapter2_beat_index(), 1);
+
+        // Even if `FLAG_BOOM_BEWM_DEFEATED` is set live before Liar's Berg is cleared or power is
+        // on, `chapter2_beat_index()` must NOT skip ahead to beat 4 until earlier gates are set.
+        ctrl.save.mark_story_flag(FLAG_BOOM_BEWM_DEFEATED);
+        assert_eq!(ctrl.chapter2_beat_index(), 1);
+
+        ctrl.save.mark_story_flag(FLAG_LIARS_BERG_CLEARED);
+        assert_eq!(ctrl.chapter2_beat_index(), 2);
+
+        ctrl.save.mark_story_flag(FLAG_LIARS_BERG_POWER_ON);
+        assert_eq!(ctrl.chapter2_beat_index(), 4);
+
+        // Running reload sanitization on an out-of-order save backfills earlier flags cleanly.
+        ctrl.save
+            .story_flags
+            .retain(|f| !f.eq_ignore_ascii_case(FLAG_LIARS_BERG_POWER_ON));
+        assert_eq!(ctrl.chapter2_beat_index(), 2);
+        let mut doors = DoorsState::from_doors(Vec::new());
+        let _ = ctrl.sanitize_chapter2_for_reload(&mut doors);
+        assert_eq!(ctrl.chapter2_beat_index(), 4);
+        assert!(ctrl.save.is_fast_travel_unlocked("Station_LiarsBerg"));
     }
 }

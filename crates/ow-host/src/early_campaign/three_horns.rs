@@ -469,8 +469,7 @@ impl EarlyCampaignController {
             4
         } else if self.has_chapter3_power_core_collected() {
             3
-        } else if self.save.has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED)
-            || self.save.has_story_flag(FLAG_REISS_BANDITS_DEFEATED)
+        } else if self.save.has_story_flag(FLAG_REISS_BANDITS_DEFEATED)
             || self
                 .emitted_one_shot_vo_events
                 .contains(VO_EP3_REISS_DISTRESS)
@@ -524,18 +523,26 @@ impl EarlyCampaignController {
                 "Catch-A-Ride offline: recover Power Core from Corporal Reiss",
             );
             // UNVERIFIED: Catch-A-Ride offline until Corporal Reiss's Power Core is recovered.
-            self.save.mark_story_flag("ep3_arrival_vo_played");
-            self.queue_dialog_with_event(
-                "Scooter",
-                "Echo-Scooter",
-                "",
-                DialogDelivery {
-                    is_echo: true,
-                    priority: 86,
-                    duration_sec: constants::VO_EP3_ARRIVAL_SCOOTER_DURATION_SEC,
-                },
-                Some(VO_EP3_ARRIVAL_SCOOTER),
-            );
+            // One-shot guard prevents repeated `[E]` presses (or reloads) from spamming Scooter's
+            // offline Catch-A-Ride prompt (`UNVERIFIED` host pacing).
+            if !self.emitted_one_shot_vo_events.contains(VO_EP3_ARRIVAL_SCOOTER)
+                && self
+                    .save
+                    .mark_story_flag("ep3_vo_catch_a_ride_offline_scooter")
+            {
+                self.save.mark_story_flag("ep3_arrival_vo_played");
+                self.queue_dialog_with_event(
+                    "Scooter",
+                    "Echo-Scooter",
+                    "",
+                    DialogDelivery {
+                        is_echo: true,
+                        priority: 86,
+                        duration_sec: constants::VO_EP3_ARRIVAL_SCOOTER_DURATION_SEC,
+                    },
+                    Some(VO_EP3_ARRIVAL_SCOOTER),
+                );
+            }
             return 0;
         }
 
@@ -703,6 +710,12 @@ impl EarlyCampaignController {
         self.save.mark_story_flag(FLAG_SANCTUARY_GATE_POWERED);
         self.save.mark_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED);
         self.save.mark_story_flag(FLAG_ICE_SANCTUARY_GATE_UNLOCKED);
+        // NOTE (Wave 42): `MISSION_ROAD_TO_SANCTUARY` still completes here on `Ice_P` gate power
+        // to preserve the locked contract across `controller.rs:4103`, `early_campaign/tests.rs`
+        // (`:290`, `:5377`), `tests/three_horns_first_hour_e2e.rs:489`,
+        // `tests/first_hour_full_campaign_e2e.rs:889`, and
+        // `tests/wave16_campaign_pacing_continuity_e2e.rs:305`; flipping it to `ReadyToTurnIn`
+        // until `Sanctuary_P` arrival requires a coordinated multi-file update.
         self.save.complete_mission(MISSION_ROAD_TO_SANCTUARY);
         self.save.unlock_fast_travel("Station_ThreeHornsDivide");
 

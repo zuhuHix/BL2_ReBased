@@ -4061,10 +4061,10 @@ pub fn build_southern_shelf_kismet_graph_with_anchors(
         tag: "boom_bewm_gate".to_string(),
         open: true,
     }), None);
-    b.node(55, "Shelf_OnBoomBewmWaveDefeated", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+    b.node_with_edges(55, "Shelf_OnBoomBewmWaveDefeated", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
         event_name: "enemy_defeated:boom_bewm_wave".to_string(),
         once_only: false,
-    }, Some(53));
+    }, vec![KismetOutputEdge::to(53), KismetOutputEdge::to(18)]);
     b.node(56, "Shelf_OnBoomBewmGateRemote", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
         event_name: "boom_bewm_gate_open".to_string(),
         once_only: false,
@@ -4093,7 +4093,17 @@ pub fn build_southern_shelf_kismet_graph_with_anchors(
     b.node(62, "Shelf_OnCaptainFlyntWaveDefeated", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
         event_name: "enemy_defeated:captain_flynt_wave".to_string(),
         once_only: false,
-    }, Some(36));
+    }, Some(35));
+    // Live combat/interact tag aliases aligned with `southern_shelf.rs` / `controller.rs`
+    // while keeping legacy stand-in event names above wired (`UNVERIFIED`).
+    b.node(63, "Shelf_OnBergRaiderWaveDefeated", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "enemy_defeated:liars_berg_wave".to_string(),
+        once_only: false,
+    }, Some(8));
+    b.node(64, "Shelf_OnFuseBoxMissionChain", "Engine.SeqEvent_RemoteEvent", KismetNodeKind::RemoteEvent {
+        event_name: "interact:liars_berg_fuse_box".to_string(),
+        once_only: true,
+    }, Some(11));
 
     b.finish()
 }
@@ -4422,7 +4432,9 @@ pub fn build_three_horns_kismet_graph_with_anchors(
         None,
     );
 
-    // Beat 2: Catch-A-Ride station trigger -> Scooter ECHO + unlock console
+    // Beat 2: Catch-A-Ride station trigger -> Scooter ECHO + find Power Core objective
+    // (keep `catch_a_ride_console` locked until `ep3_catch_a_ride_power_core_socketed`,
+    // matching `sync_chapter3_catch_a_ride_lock`; UNVERIFIED host rule).
     b.trigger(4, "Ice_TouchCatchARide", "catch_a_ride_station", a.catch_a_ride_station, [400.0, 400.0, 250.0], true, Some(5));
     b.node(
         5,
@@ -4435,7 +4447,7 @@ pub fn build_three_horns_kismet_graph_with_anchors(
             portrait_hint: "scooter".to_string(),
             is_echo: true,
         }),
-        Some(6),
+        Some(7),
     );
     b.node(
         6,
@@ -4444,7 +4456,7 @@ pub fn build_three_horns_kismet_graph_with_anchors(
         KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
             tag: "catch_a_ride_console".to_string(),
         }),
-        Some(7),
+        None,
     );
     b.node(
         7,
@@ -4464,7 +4476,7 @@ pub fn build_three_horns_kismet_graph_with_anchors(
         "Ice_SpawnReissBandits",
         "WillowGame.WillowSeqAct_SpawnWave",
         KismetNodeKind::EmitCommand(StoryKismetCommand::SpawnEncounterWave {
-            wave_tag: "reiss_bandits".to_string(),
+            wave_tag: "reiss_bandit_wave".to_string(),
             enemy_kind: "PsychoMelee".to_string(),
             count: 2,
             origin: a.reiss_ambush_site,
@@ -4476,7 +4488,7 @@ pub fn build_three_horns_kismet_graph_with_anchors(
         "Ice_OnReissBanditDefeated",
         "Engine.SeqEvent_RemoteEvent",
         KismetNodeKind::RemoteEvent {
-            event_name: "enemy_defeated:reiss_bandits".to_string(),
+            event_name: "enemy_defeated:reiss_bandit_wave".to_string(),
             once_only: false,
         },
         Some(11),
@@ -4551,6 +4563,39 @@ pub fn build_three_horns_kismet_graph_with_anchors(
     b.remote_event(18, "Ice_OnSanctuaryOuterGateOpen", "sanctuary_outer_gate_open", Some(19));
     b.unlock_and_open_door(19, 20, "Ice_SanctuaryOuterGate", "sanctuary_outer_gate", Some(14));
     b.remote_event(21, "Ice_OnEp3OpenSanctuaryGate", "Ep3_OpenSanctuaryGate", Some(19));
+
+    // Backwards-compatible legacy Reiss tag alias, live power socket tag alias, and gated
+    // Catch-A-Ride unlock after Power Core socketing (`UNVERIFIED` host wiring).
+    b.node(
+        22,
+        "Ice_OnReissBanditDefeatedLegacy",
+        "Engine.SeqEvent_RemoteEvent",
+        KismetNodeKind::RemoteEvent {
+            event_name: "enemy_defeated:reiss_bandits".to_string(),
+            once_only: false,
+        },
+        Some(11),
+    );
+    b.node(
+        23,
+        "Ice_OnSanctuaryPowerSocket",
+        "Engine.SeqEvent_RemoteEvent",
+        KismetNodeKind::RemoteEvent {
+            event_name: "interact:sanctuary_power_socket".to_string(),
+            once_only: true,
+        },
+        Some(14),
+    );
+    b.node(
+        24,
+        "Ice_OnCatchARidePowerCoreSocketed",
+        "Engine.SeqEvent_RemoteEvent",
+        KismetNodeKind::RemoteEvent {
+            event_name: "ep3_catch_a_ride_power_core_socketed".to_string(),
+            once_only: true,
+        },
+        Some(6),
+    );
 
     b.finish()
 }
@@ -6049,7 +6094,26 @@ mod tests {
             c,
             StoryKismetCommand::ShowWorldDiscovery { area_name, .. } if area_name == "Three Horns - Divide"
         )));
+        assert!(
+            !i_boot.iter().any(|c| matches!(
+                c,
+                StoryKismetCommand::UnlockDoor { tag } if tag == "catch_a_ride_console"
+            )),
+            "Catch-A-Ride console must stay locked until Power Core is socketed: {i_boot:?}"
+        );
         assert!(i_boot.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::AdvanceMission { objective_id, .. }
+            if objective_id == "locate_reiss_power_core"
+        )));
+        let i_car_unlock = runner.step(
+            0.1,
+            [800.0, 40.0, 0.0],
+            &[StoryKismetSignal::RemoteEvent(
+                "ep3_catch_a_ride_power_core_socketed".to_string(),
+            )],
+        );
+        assert!(i_car_unlock.iter().any(|c| matches!(
             c,
             StoryKismetCommand::UnlockDoor { tag } if tag == "catch_a_ride_console"
         )));
