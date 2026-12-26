@@ -256,6 +256,23 @@ pub const PHASELOCK_HAND_FX_SCALE: f32 = 0.35;
 /// Stock `Phaselock_TatooGlow` coordinated effect duration (`1.0 s`, rising to ~`0.8` near midpoint and back
 /// to `0.0`; `docs/verification/PHASELOCK_STOCK_DATA.md`, **UNVERIFIED** live).
 pub const PHASELOCK_TATTOO_GLOW_DURATION_SECS: f64 = 1.0;
+/// Host emissive gain scaling Maya's `Phaselock_TatooGlow` (`0.0..=0.8`) into `SkinnedMesh::set_emissive_scale`
+/// (`1.0 + tattoo_glow * GAIN`, peaking at `3.8` for `0.8`; **UNVERIFIED** live).
+pub const PHASELOCK_TATTOO_EMISSIVE_GAIN: f32 = 3.5;
+/// Safe upper clamp on Maya's first-person arms `SkinnedMesh::set_emissive_scale` (**UNVERIFIED** live).
+pub const PHASELOCK_TATTOO_EMISSIVE_MAX: f32 = 8.0;
+
+/// Maps Maya's `Phaselock_TatooGlow` scalar (`0.0..=0.8`) to a finite, clamped GPU emissive scale
+/// multiplier (`1.0` when idle, non-finite, or `<= 0.0`; up to [`PHASELOCK_TATTOO_EMISSIVE_MAX`];
+/// **UNVERIFIED** live).
+pub fn phaselock_arms_emissive_scale(tattoo_glow: f32) -> f32 {
+    if tattoo_glow.is_finite() && tattoo_glow > 0.0 {
+        (1.0 + tattoo_glow * PHASELOCK_TATTOO_EMISSIVE_GAIN)
+            .clamp(0.0, PHASELOCK_TATTOO_EMISSIVE_MAX)
+    } else {
+        1.0
+    }
+}
 /// Short cross-fade duration when Phaselock interrupts an active weapon action (e.g. manual reload;
 /// **UNVERIFIED** host smoothing to prevent frame-0 popping).
 const PHASELOCK_INTERRUPT_CROSSFADE_SECS: f64 = 0.06;
@@ -3289,6 +3306,8 @@ pub struct ArmsLayer {
     directional_shadow: (Mat4, [f32; 4]),
     /// True once a live directional sun shadow map has been bound on `self.gpu`.
     directional_shadow_map_bound: bool,
+    /// Last GPU emissive scale multiplier uploaded onto Maya's first-person arms `SkinnedMesh`.
+    last_emissive_scale: f32,
     view: Option<ViewPose>,
     /// The simulation time of the last snapshot, and of the last frame drawn.
     sim_time: Duration,
@@ -3315,6 +3334,7 @@ impl ArmsLayer {
             gpu: None,
             directional_shadow: (Mat4::IDENTITY, [0.0; 4]),
             directional_shadow_map_bound: false,
+            last_emissive_scale: 1.0,
             view: None,
             sim_time: Duration::ZERO,
             drawn_at: Duration::ZERO,
@@ -3747,6 +3767,21 @@ impl ArmsLayer {
         self.arms.phaselock_hand_fx_state()
     }
 
+    /// Computes the current GPU emissive scale multiplier for Maya's first-person arms from her
+    /// active `Phaselock_TatooGlow` state (`1.0` when idle or on miss; **UNVERIFIED** live).
+    pub fn current_arms_emissive_scale(&self) -> f32 {
+        let glow = self
+            .phaselock_hand_fx_state()
+            .map_or(0.0, |fx| fx.tattoo_glow);
+        phaselock_arms_emissive_scale(glow)
+    }
+
+    /// Last GPU emissive scale multiplier uploaded onto Maya's first-person arms `SkinnedMesh`
+    /// inside [`ArmsLayer::encode`] (baseline `1.0`; **UNVERIFIED** live).
+    pub fn last_emissive_scale(&self) -> f32 {
+        self.last_emissive_scale
+    }
+
     /// World-space [`Affine`] of Maya's first-person left-hand Phaselock FX socket (`LilithMeleeFX` on
     /// `L_Weapon_Bone`, fallback `L_Hand`) with stock `FirstPersonTranslation` `(3.5, -4.0, -0.5)` uu and
     /// `FirstPersonScale` `0.35` (`docs/verification/NATIVE_PHASELOCK_PRESENTATION.md` section 3, **UNVERIFIED**).
@@ -4155,7 +4190,10 @@ impl ArmsLayer {
         self.last_pose = Some(pose);
         self.last_placement = Some(placement);
         self.last_view_proj = Some(view_proj);
+        let emissive_scale = self.current_arms_emissive_scale();
+        self.last_emissive_scale = emissive_scale;
         let gpu = self.gpu.as_mut().ok_or("the arms are not attached")?;
+        gpu.set_emissive_scale(emissive_scale);
         gpu.skin(queue, encoder, &self.palette, &placement.to_engine())?;
         gpu.draw(device, queue, encoder, target, size, &view_proj, lighting);
         Ok(())
