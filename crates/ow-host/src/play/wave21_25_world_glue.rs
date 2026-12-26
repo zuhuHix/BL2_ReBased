@@ -1358,16 +1358,11 @@ impl PlayWorld {
         for idx in doors_to_reopen {
             let _ = self.doors.set_open_index(idx, true);
         }
-        for (_, phase_cue) in emitted_audio {
-            match phase_cue {
-                DoorAudioPhase::UnlockClick | DoorAudioPhase::HydraulicSlide => {
-                    self.push_audio_cue(PlayAudioCue::DoorOpen);
-                }
-                DoorAudioPhase::LatchThud => {
-                    self.push_audio_cue(PlayAudioCue::DoorClose);
-                }
-            }
-        }
+        // Note: 3-phase `DoorAudioPhase` cues (`UnlockClick`, `HydraulicSlide`, `LatchThud`) are
+        // recorded in `st.last_door_audio_phases` for fine-grained audio consumers without
+        // double-pushing `PlayAudioCue::DoorOpen` / `DoorClose` already emitted by Wave 8C's
+        // `doors.drain_edge_audio_events()` in `simulation.rs`.
+        let _ = emitted_audio;
         if let Some(toast) = new_u_discovery_toast {
             self.enqueue_wave24_milestone_banner(MilestoneBannerEntry::new(
                 MilestoneBannerKind::AreaDiscovered,
