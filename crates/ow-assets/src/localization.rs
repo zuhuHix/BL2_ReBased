@@ -462,11 +462,9 @@ impl<'a> LocBinReader<'a> {
     }
 
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-        if self.remaining() < n {
-            return None;
-        }
-        let slice = &self.data[self.pos..self.pos + n];
-        self.pos += n;
+        let end = self.pos.checked_add(n)?;
+        let slice = self.data.get(self.pos..end)?;
+        self.pos = end;
         Some(slice)
     }
 
@@ -1178,12 +1176,12 @@ pub fn unquote_int_value(raw: &str) -> String {
 /// Parses the `Text="..."` payload from a UE3 `Subtitles[N]=(Text="...",Time=...)` entry.
 pub fn parse_subtitle_entry(raw: &str) -> Option<String> {
     let key_pos = find_ascii_ci(raw, b"text=")?;
-    let after_eq = &raw[key_pos + 5..];
+    let after_eq = raw.get(key_pos.checked_add(5)?..)?;
     let after_eq = after_eq.trim_start();
     if !after_eq.starts_with('"') {
         return None;
     }
-    let body = &after_eq[1..];
+    let body = after_eq.get(1..)?;
     let mut out = String::with_capacity(body.len());
     let mut chars = body.chars();
     let mut closed = false;
@@ -1439,11 +1437,18 @@ impl SubtitleCatalog {
             std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(worker_count);
                 for chunk in paths.chunks(chunk_size) {
-                    handles.push(scope.spawn(move || {
-                        chunk.iter().map(|p| probe_loc_file_key(p)).collect::<Vec<_>>()
-                    }));
+                    let chunk_len = chunk.len();
+                    handles.push((
+                        chunk_len,
+                        scope.spawn(move || {
+                            chunk.iter().map(|p| probe_loc_file_key(p)).collect::<Vec<_>>()
+                        }),
+                    ));
                 }
-                handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+                handles
+                    .into_iter()
+                    .flat_map(|(chunk_len, h)| h.join().unwrap_or_else(|_| vec![None; chunk_len]))
+                    .collect()
             })
         } else {
             paths.iter().map(|p| probe_loc_file_key(p)).collect()
@@ -1493,7 +1498,7 @@ impl SubtitleCatalog {
                         local
                     }));
                 }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
             });
             let mut iter = partials.into_iter();
             let mut merged = iter.next().unwrap_or_default();

@@ -154,23 +154,38 @@ impl AnimSet {
             let bone = *by_name
                 .get(name.as_str())
                 .ok_or_else(|| ActorXError::UnknownTrackBone(name.clone()))?;
-            if tracks[bone].is_some() {
+            let slot = tracks
+                .get(bone)
+                .ok_or(ActorXError::DuplicateBone(name.clone()))?;
+            if slot.is_some() {
                 return Err(ActorXError::DuplicateBone(name.clone()));
             }
-            let mut keys = Vec::with_capacity(seq.frame_count);
+            let mesh_bone = mesh
+                .bones
+                .get(bone)
+                .ok_or_else(|| ActorXError::UnknownTrackBone(name.clone()))?;
+            let mut keys = Vec::new();
+            keys.try_reserve_exact(seq.frame_count)
+                .map_err(|_| ActorXError::BadSequence { sequence: index })?;
+            let expected_keys = seq
+                .frame_count
+                .checked_mul(tracks_n)
+                .unwrap_or(usize::MAX);
             for frame in 0..seq.frame_count {
                 let k = seq.key(frame, t, tracks_n).ok_or(ActorXError::KeyCount {
-                    expected: seq.frame_count * tracks_n,
+                    expected: expected_keys,
                     found: seq.keys.len(),
                 })?;
-                let rotation = if mesh.bones[bone].parent.is_some() {
+                let rotation = if mesh_bone.parent.is_some() {
                     conjugate(k.rotation)
                 } else {
                     k.rotation
                 };
                 keys.push(BoneTransform::new(rotation, k.translation));
             }
-            tracks[bone] = Some(keys);
+            if let Some(target) = tracks.get_mut(bone) {
+                *target = Some(keys);
+            }
         }
         Ok(BoundClip::new(
             seq.name.clone(),
@@ -226,7 +241,10 @@ pub fn read_psa(data: &[u8]) -> Result<AnimSet, ActorXError> {
 
     let info_chunk = actorx::require(&chunks, "ANIMINFO")?;
     info_chunk.expect_size(168)?;
-    let mut infos = Vec::with_capacity(info_chunk.count);
+    let mut infos = Vec::new();
+    infos
+        .try_reserve_exact(info_chunk.count)
+        .map_err(|_| ActorXError::BadHeader { at: 0 })?;
     let mut frames_so_far = 0usize;
     for i in 0..info_chunk.count {
         let r = info_chunk.record(i);
@@ -293,11 +311,35 @@ pub fn read_psa(data: &[u8]) -> Result<AnimSet, ActorXError> {
         });
     }
     let mut next = 0usize;
-    let mut sequences = Vec::with_capacity(infos.len());
-    for info in infos {
-        let n = info.frame_count * track_bones.len();
-        let mut keys = Vec::with_capacity(n);
-        for k in next..next + n {
+    let mut sequences = Vec::new();
+    sequences
+        .try_reserve_exact(infos.len())
+        .map_err(|_| ActorXError::KeyCount {
+            expected: infos.len(),
+            found: key_chunk.count,
+        })?;
+    for (seq_idx, info) in infos.into_iter().enumerate() {
+        let n = info
+            .frame_count
+            .checked_mul(track_bones.len())
+            .ok_or(ActorXError::KeyCount {
+                expected: usize::MAX,
+                found: key_chunk.count,
+            })?;
+        let end = next.checked_add(n).ok_or(ActorXError::KeyCount {
+            expected: usize::MAX,
+            found: key_chunk.count,
+        })?;
+        if end > key_chunk.count {
+            return Err(ActorXError::KeyCount {
+                expected: end,
+                found: key_chunk.count,
+            });
+        }
+        let mut keys = Vec::new();
+        keys.try_reserve_exact(n)
+            .map_err(|_| ActorXError::BadSequence { sequence: seq_idx })?;
+        for k in next..end {
             let r = key_chunk.record(k);
             let t = vec3_at(r, 0);
             let q = quat_at(r, 12);
@@ -318,7 +360,7 @@ pub fn read_psa(data: &[u8]) -> Result<AnimSet, ActorXError> {
                 rotation: unmirror_quat(q),
             });
         }
-        next += n;
+        next = end;
         sequences.push(AnimSequence {
             name: info.name,
             group: info.group,

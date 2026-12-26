@@ -159,7 +159,7 @@ impl SkillTreeBundle {
             .get(..10)
             .is_some_and(|p| p.eq_ignore_ascii_case(b"/ package/"))
         {
-            let trimmed = normalized[10..].trim_start_matches('/');
+            let trimmed = normalized.get(10..)?.trim_start_matches('/');
             if trimmed.is_empty() || trimmed.split('/').any(|seg| seg == "..") {
                 return None;
             }
@@ -612,7 +612,7 @@ impl PackageExportIndex {
     fn class_of_path(&self, path: &str) -> Option<&str> {
         self.index
             .get(path)
-            .map(|&(_, class_id)| self.class_names[class_id].as_str())
+            .and_then(|&(_, class_id)| self.class_names.get(class_id).map(String::as_str))
     }
 
     /// Returns the lexicographically first export path starting with `prefix` in `O(log E)` time.
@@ -1629,7 +1629,14 @@ fn compute_skill_lines(
         })
         .collect::<Result<Vec<_>, _>>()?;
 
-    let mut lines: Vec<Vec<SkillStatLine>> = vec![Vec::new(); max_grade_plus_bonus + 1];
+    let slot_count = max_grade_plus_bonus
+        .checked_add(1)
+        .ok_or(SwfMovieError::Asset(crate::texture::AssetError::ArrayPastPayload))?;
+    let mut lines: Vec<Vec<SkillStatLine>> = Vec::new();
+    lines
+        .try_reserve_exact(slot_count)
+        .map_err(|_| SwfMovieError::Asset(crate::texture::AssetError::ArrayPastPayload))?;
+    lines.resize_with(slot_count, Vec::new);
     let mut used: BTreeSet<usize> = BTreeSet::new();
 
     for pres_val in props.get_array("SkillEffectPresentations") {

@@ -1628,9 +1628,13 @@ fn absorb_animated_root_into_children(
                 folded.push(bone_c.bind);
             }
         }
-        clip.tracks[c] = Some(folded);
+        if let Some(slot) = clip.tracks.get_mut(c) {
+            *slot = Some(folded);
+        }
     }
-    clip.tracks[0] = Some(vec![root_bone.bind; n_frames]);
+    if let Some(root_slot) = clip.tracks.get_mut(0) {
+        *root_slot = Some(vec![root_bone.bind; n_frames]);
+    }
     true
 }
 
@@ -4336,8 +4340,10 @@ fn separable_morph_1d(
     horizontal: bool,
     dilate: bool,
 ) {
-    if radius == 0 || w == 0 || h == 0 {
-        dst.copy_from_slice(src);
+    if radius == 0 || w == 0 || h == 0 || dst.len() != src.len() {
+        if dst.len() == src.len() {
+            dst.copy_from_slice(src);
+        }
         return;
     }
     if horizontal {
@@ -4412,8 +4418,8 @@ pub fn composite_linear_masked_material_diffuse(
     skull_color_a_linear: [f32; 3],
     skull_color_b_linear: [f32; 3],
 ) -> Option<(u32, u32, Vec<u8>)> {
-    let w = mask_w as usize;
-    let h = mask_h as usize;
+    let w = usize::try_from(mask_w).ok()?;
+    let h = usize::try_from(mask_h).ok()?;
     let pixel_count = w.checked_mul(h)?;
     let byte_len = pixel_count.checked_mul(4)?;
     if pixel_count == 0 || mask_rgba.len() != byte_len {
@@ -4444,20 +4450,28 @@ pub fn composite_linear_masked_material_diffuse(
     // 2. Build a crisp localized bone/skull mask from `|G - g_mode| > 10` using morphological closing
     //    (dilate then erode) so mid-tone bone bands crossing `g_mode` stay filled without bleeding
     //    onto flat `G == g_mode` ice surfaces.
-    let mut bone_seed = vec![0u8; pixel_count];
+    let mut bone_seed: Vec<u8> = Vec::new();
+    bone_seed.try_reserve_exact(pixel_count).ok()?;
+    bone_seed.resize(pixel_count, 0);
     let mut any_bone = false;
     for (i, px) in mask_rgba.chunks_exact(4).enumerate() {
         let dev = px[1].abs_diff(g_mode);
         if dev > 10 {
-            bone_seed[i] = 255;
+            if let Some(slot) = bone_seed.get_mut(i) {
+                *slot = 255;
+            }
             any_bone = true;
         }
     }
     let bone_mask = if any_bone {
         let dilate_r = (w.max(h) / 96).clamp(1, 10);
         let erode_r = dilate_r.saturating_sub(1);
-        let mut tmp_a = vec![0u8; pixel_count];
-        let mut tmp_b = vec![0u8; pixel_count];
+        let mut tmp_a: Vec<u8> = Vec::new();
+        tmp_a.try_reserve_exact(pixel_count).ok()?;
+        tmp_a.resize(pixel_count, 0);
+        let mut tmp_b: Vec<u8> = Vec::new();
+        tmp_b.try_reserve_exact(pixel_count).ok()?;
+        tmp_b.resize(pixel_count, 0);
         separable_morph_1d(&bone_seed, &mut tmp_a, w, h, dilate_r, true, true);
         separable_morph_1d(&tmp_a, &mut tmp_b, w, h, dilate_r, false, true);
         if erode_r > 0 {
@@ -4494,7 +4508,8 @@ pub fn composite_linear_masked_material_diffuse(
     let r_mode_f = f64::from(r_mode);
     let r_hi_span = f64::from(255u8.saturating_sub(r_mode).max(1));
 
-    let mut out = Vec::with_capacity(byte_len);
+    let mut out = Vec::new();
+    out.try_reserve_exact(byte_len).ok()?;
     for y in 0..h {
         let v = (y as f64 + 0.5) / hf;
         let vt = v * SURFACE_TILE_REPEAT;
@@ -5736,7 +5751,10 @@ pub fn static_mesh_lod0_to_rigid_skeletal_mesh(
             slot
         };
         let out_first = indices.len();
-        for &vi in &lod.indices[first_idx..end_idx] {
+        let Some(face_slice) = lod.indices.get(first_idx..end_idx) else {
+            continue;
+        };
+        for &vi in face_slice {
             if usize::try_from(vi).ok().is_none_or(|u| u >= vert_count) {
                 return None;
             }
@@ -5750,8 +5768,11 @@ pub fn static_mesh_lod0_to_rigid_skeletal_mesh(
         if tri_count == 0 {
             return None;
         }
-        let usable = tri_count * 3;
-        for &vi in &lod.indices[..usable] {
+        let usable = tri_count.checked_mul(3)?;
+        let Some(usable_slice) = lod.indices.get(..usable) else {
+            return None;
+        };
+        for &vi in usable_slice {
             if usize::try_from(vi).ok().is_none_or(|u| u >= vert_count) {
                 return None;
             }

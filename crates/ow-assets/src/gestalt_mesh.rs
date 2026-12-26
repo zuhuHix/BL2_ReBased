@@ -612,8 +612,21 @@ pub fn filter_gestalt_mesh(
                 index_buffer_len: base_index_count,
             });
         }
-        for &vi in &base.mesh.indices[part.first_index..end_index] {
-            if (vi as usize) >= base_vertex_count {
+        let Some(span) = base.mesh.indices.get(part.first_index..end_index) else {
+            return Err(GestaltMeshError::IndexRangeOutOfBounds {
+                fragment: part.fragment_name.clone(),
+                first_index: part.first_index,
+                num_primitives: part.num_primitives,
+                index_buffer_len: base_index_count,
+            });
+        };
+        for &vi in span {
+            let vi_usize = usize::try_from(vi).map_err(|_| GestaltMeshError::VertexIndexOutOfBounds {
+                fragment: part.fragment_name.clone(),
+                vertex_index: vi,
+                vertex_count: base_vertex_count,
+            })?;
+            if vi_usize >= base_vertex_count {
                 return Err(GestaltMeshError::VertexIndexOutOfBounds {
                     fragment: part.fragment_name.clone(),
                     vertex_index: vi,
@@ -649,7 +662,11 @@ pub fn filter_gestalt_mesh(
     }
 
     // Compact vertices and remap triangle indices per material section.
-    let mut old_to_new: Vec<u32> = vec![u32::MAX; base_vertex_count];
+    let mut old_to_new: Vec<u32> = Vec::new();
+    old_to_new
+        .try_reserve_exact(base_vertex_count)
+        .map_err(|_| GestaltMeshError::VertexIndexOverflow)?;
+    old_to_new.resize(base_vertex_count, u32::MAX);
     let mut vertices: Vec<SkinVertex> = Vec::new();
     let mut normals: Vec<[f32; 3]> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
@@ -662,24 +679,72 @@ pub fn filter_gestalt_mesh(
             if part.num_primitives == 0 {
                 continue;
             }
-            let end_index = part.first_index + part.num_primitives * 3;
-            for &old_vi in &base.mesh.indices[part.first_index..end_index] {
-                let old_idx = old_vi as usize;
-                let mapped = if old_to_new[old_idx] == u32::MAX {
+            let span_indices = part.num_primitives.checked_mul(3).ok_or_else(|| {
+                GestaltMeshError::IndexRangeOverflow {
+                    fragment: part.fragment_name.clone(),
+                    first_index: part.first_index,
+                    num_primitives: part.num_primitives,
+                }
+            })?;
+            let end_index = part.first_index.checked_add(span_indices).ok_or_else(|| {
+                GestaltMeshError::IndexRangeOverflow {
+                    fragment: part.fragment_name.clone(),
+                    first_index: part.first_index,
+                    num_primitives: part.num_primitives,
+                }
+            })?;
+            let Some(span) = base.mesh.indices.get(part.first_index..end_index) else {
+                return Err(GestaltMeshError::IndexRangeOutOfBounds {
+                    fragment: part.fragment_name.clone(),
+                    first_index: part.first_index,
+                    num_primitives: part.num_primitives,
+                    index_buffer_len: base_index_count,
+                });
+            };
+            for &old_vi in span {
+                let old_idx =
+                    usize::try_from(old_vi).map_err(|_| GestaltMeshError::VertexIndexOutOfBounds {
+                        fragment: part.fragment_name.clone(),
+                        vertex_index: old_vi,
+                        vertex_count: base_vertex_count,
+                    })?;
+                let slot = old_to_new
+                    .get_mut(old_idx)
+                    .ok_or_else(|| GestaltMeshError::VertexIndexOutOfBounds {
+                        fragment: part.fragment_name.clone(),
+                        vertex_index: old_vi,
+                        vertex_count: base_vertex_count,
+                    })?;
+                let mapped = if *slot == u32::MAX {
                     let next_idx = u32::try_from(vertices.len())
                         .map_err(|_| GestaltMeshError::VertexIndexOverflow)?;
-                    let mut v = base.mesh.vertices[old_idx].clone();
-                    v.point = next_idx as usize;
+                    let src_v = base.mesh.vertices.get(old_idx).ok_or_else(|| {
+                        GestaltMeshError::VertexIndexOutOfBounds {
+                            fragment: part.fragment_name.clone(),
+                            vertex_index: old_vi,
+                            vertex_count: base_vertex_count,
+                        }
+                    })?;
+                    let src_n = base.normals.get(old_idx).copied().ok_or_else(|| {
+                        GestaltMeshError::VertexIndexOutOfBounds {
+                            fragment: part.fragment_name.clone(),
+                            vertex_index: old_vi,
+                            vertex_count: base_vertex_count,
+                        }
+                    })?;
+                    let mut v = src_v.clone();
+                    v.point = usize::try_from(next_idx)
+                        .map_err(|_| GestaltMeshError::VertexIndexOverflow)?;
                     vertices.push(v);
-                    normals.push(base.normals[old_idx]);
-                    old_to_new[old_idx] = next_idx;
+                    normals.push(src_n);
+                    *slot = next_idx;
                     next_idx
                 } else {
-                    old_to_new[old_idx]
+                    *slot
                 };
                 indices.push(mapped);
             }
-            section_tris += part.num_primitives;
+            section_tris = section_tris.saturating_add(part.num_primitives);
         }
         if section_tris > 0 {
             sections.push(SkinSection::new(material_index, section_first_index, section_tris));

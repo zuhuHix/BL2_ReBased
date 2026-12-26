@@ -1110,7 +1110,11 @@ impl CollisionWorld {
         if file_len < COLLISION_PARALLEL_FILE_LOAD_BYTES {
             let mut file = std::fs::File::open(cache_path)
                 .map_err(|e| CollisionCacheError::Io(e.to_string()))?;
-            let mut bytes = vec![0u8; file_len];
+            let mut bytes = Vec::new();
+            bytes
+                .try_reserve_exact(file_len)
+                .map_err(|_| CollisionCacheError::CorruptData("cache file allocation failed".into()))?;
+            bytes.resize(file_len, 0);
             file.read_exact(&mut bytes)
                 .map_err(|e| CollisionCacheError::Io(e.to_string()))?;
             return Self::deserialize_binary(&bytes, expected_fingerprint);
@@ -1128,7 +1132,11 @@ impl CollisionWorld {
         let layout = parse_collision_section_layout(&prefix[COLLISION_CACHE_HEADER_BYTES..], header.payload_len)?;
 
         // Demand-zeroed buffer (instant on Windows/Linux via `alloc_zeroed`; pages faulted in parallel by workers).
-        let mut payload = vec![0u8; header.payload_len];
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(header.payload_len)
+            .map_err(|_| CollisionCacheError::CorruptData("cache payload allocation failed".into()))?;
+        payload.resize(header.payload_len, 0);
         let stripe_ranges = collision_stripe_ranges(header.payload_len);
         let plane_count = layout.plane_count;
 
@@ -1143,8 +1151,10 @@ impl CollisionWorld {
                     let mut rest = payload.as_mut_slice();
                     let mut read_handles = Vec::with_capacity(COLLISION_CHECKSUM_STRIPES);
                     for &(lo, hi) in &stripe_ranges {
-                        let len = hi - lo;
-                        let (dst, tail) = rest.split_at_mut(len);
+                        let len = hi.saturating_sub(lo);
+                        let (dst, tail) = rest
+                            .split_at_mut_checked(len)
+                            .ok_or_else(|| CollisionCacheError::CorruptData("stripe range out of bounds".into()))?;
                         rest = tail;
                         let file_offset = (COLLISION_CACHE_HEADER_BYTES + lo) as u64;
                         read_handles.push(read_scope.spawn(move || -> Result<u64, CollisionCacheError> {
@@ -1180,7 +1190,7 @@ impl CollisionWorld {
                 ));
             }
 
-            let sections = layout.slices(&payload);
+            let sections = layout.slices(&payload)?;
             let brush_slice = sections.brushes;
             let brush_count = layout.brush_count;
             let (brushes, bvh_nodes, bvh_indices) = std::thread::scope(|decode_scope| {
@@ -1302,27 +1312,54 @@ struct CollisionSectionSlices<'a> {
 }
 
 impl CollisionSectionLayout {
-    fn slices<'a>(&self, payload: &'a [u8]) -> CollisionSectionSlices<'a> {
+    fn slices<'a>(&self, payload: &'a [u8]) -> Result<CollisionSectionSlices<'a>, CollisionCacheError> {
         let mut cursor = COLLISION_CACHE_COUNTS_BYTES;
-        let brushes = &payload[cursor..cursor + self.brush_bytes];
-        cursor += self.brush_bytes;
+        let brushes_end = cursor
+            .checked_add(self.brush_bytes)
+            .ok_or(CollisionCacheError::Truncated)?;
+        let brushes = payload
+            .get(cursor..brushes_end)
+            .ok_or(CollisionCacheError::Truncated)?;
+        cursor = brushes_end;
         let mut plane_chunks = [&[][..]; COLLISION_PLANE_CHUNKS];
         for (i, &(_, c_bytes)) in self.chunk_meta.iter().enumerate() {
-            plane_chunks[i] = &payload[cursor..cursor + c_bytes];
-            cursor += c_bytes;
+            let chunk_end = cursor
+                .checked_add(c_bytes)
+                .ok_or(CollisionCacheError::Truncated)?;
+            if let Some(slot) = plane_chunks.get_mut(i) {
+                *slot = payload
+                    .get(cursor..chunk_end)
+                    .ok_or(CollisionCacheError::Truncated)?;
+            }
+            cursor = chunk_end;
         }
-        let bvh_nodes = &payload[cursor..cursor + self.node_bytes];
-        cursor += self.node_bytes;
-        let bvh_indices = &payload[cursor..cursor + self.index_bytes];
-        cursor += self.index_bytes;
-        let disabled = &payload[cursor..cursor + self.disabled_bytes];
-        CollisionSectionSlices {
+        let nodes_end = cursor
+            .checked_add(self.node_bytes)
+            .ok_or(CollisionCacheError::Truncated)?;
+        let bvh_nodes = payload
+            .get(cursor..nodes_end)
+            .ok_or(CollisionCacheError::Truncated)?;
+        cursor = nodes_end;
+        let indices_end = cursor
+            .checked_add(self.index_bytes)
+            .ok_or(CollisionCacheError::Truncated)?;
+        let bvh_indices = payload
+            .get(cursor..indices_end)
+            .ok_or(CollisionCacheError::Truncated)?;
+        cursor = indices_end;
+        let disabled_end = cursor
+            .checked_add(self.disabled_bytes)
+            .ok_or(CollisionCacheError::Truncated)?;
+        let disabled = payload
+            .get(cursor..disabled_end)
+            .ok_or(CollisionCacheError::Truncated)?;
+        Ok(CollisionSectionSlices {
             brushes,
             plane_chunks,
             bvh_nodes,
             bvh_indices,
             disabled,
-        }
+        })
     }
 }
 
@@ -1615,7 +1652,9 @@ fn decode_plane_chunks_parallel(
             let mut handles = Vec::with_capacity(COLLISION_PLANE_CHUNKS);
             for i in 0..COLLISION_PLANE_CHUNKS {
                 let (c_planes, _) = chunk_meta[i];
-                let (dst, tail) = rest.split_at_mut(c_planes);
+                let (dst, tail) = rest
+                    .split_at_mut_checked(c_planes)
+                    .ok_or_else(|| CollisionCacheError::CorruptData("plane chunk exceeds arena".into()))?;
                 rest = tail;
                 let src = plane_chunk_slices[i];
                 if c_planes > 0 {
@@ -1628,7 +1667,9 @@ fn decode_plane_chunks_parallel(
             }
             let mut all_finite = true;
             for h in handles {
-                all_finite &= h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+                all_finite &= h
+                    .join()
+                    .map_err(|_| CollisionCacheError::CorruptData("plane decode worker panicked".into()))??;
             }
             Ok(all_finite)
         })
@@ -1637,7 +1678,9 @@ fn decode_plane_chunks_parallel(
         let mut all_finite = true;
         for i in 0..COLLISION_PLANE_CHUNKS {
             let (c_planes, _) = chunk_meta[i];
-            let (dst, tail) = rest.split_at_mut(c_planes);
+            let (dst, tail) = rest
+                .split_at_mut_checked(c_planes)
+                .ok_or_else(|| CollisionCacheError::CorruptData("plane chunk exceeds arena".into()))?;
             rest = tail;
             all_finite &= decode_plane_chunk_into(plane_chunk_slices[i], dst)?;
         }
@@ -1660,8 +1703,13 @@ fn finish_collision_world(
         for b in &brushes {
             if b.in_bounds {
                 let s = b.plane_start as usize;
-                let e = s + b.plane_len as usize;
-                for p in &planes[s..e] {
+                let e = s
+                    .checked_add(b.plane_len as usize)
+                    .ok_or_else(|| CollisionCacheError::CorruptData("brush plane range overflow".into()))?;
+                let slice = planes
+                    .get(s..e)
+                    .ok_or_else(|| CollisionCacheError::CorruptData("brush plane range out of bounds".into()))?;
+                for p in slice {
                     if !is_finite(p.n) || !p.d.is_finite() {
                         return Err(CollisionCacheError::CorruptData(
                             "indexed brush contains non-finite plane".into(),
@@ -1695,7 +1743,7 @@ fn decode_validated_collision_payload(
     layout: &CollisionSectionLayout,
     preallocated_planes: Option<Vec<Plane>>,
 ) -> Result<CollisionWorld, CollisionCacheError> {
-    let sections = layout.slices(payload);
+    let sections = layout.slices(payload)?;
     let mut planes = preallocated_planes
         .unwrap_or_else(|| vec![Plane { n: [0.0; 3], d: 0.0 }; layout.plane_count]);
     let (brushes, bvh_nodes, bvh_indices, all_planes_finite) = if layout.plane_count >= 8_192 {
@@ -1704,7 +1752,9 @@ fn decode_validated_collision_payload(
             let mut plane_handles = Vec::with_capacity(COLLISION_PLANE_CHUNKS);
             for i in 0..COLLISION_PLANE_CHUNKS {
                 let (c_planes, _) = layout.chunk_meta[i];
-                let (dst, tail) = rest.split_at_mut(c_planes);
+                let (dst, tail) = rest
+                    .split_at_mut_checked(c_planes)
+                    .ok_or_else(|| CollisionCacheError::CorruptData("plane chunk exceeds arena".into()))?;
                 rest = tail;
                 let src = sections.plane_chunks[i];
                 if c_planes > 0 {
@@ -1727,11 +1777,13 @@ fn decode_validated_collision_payload(
             );
             let brushes = brush_handle
                 .join()
-                .unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+                .map_err(|_| CollisionCacheError::CorruptData("brush decode worker panicked".into()))??;
             validate_cached_bvh(&brushes, &bvh_nodes, &bvh_indices)?;
             let mut all_finite = true;
             for h in plane_handles {
-                all_finite &= h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))?;
+                all_finite &= h
+                    .join()
+                    .map_err(|_| CollisionCacheError::CorruptData("plane decode worker panicked".into()))??;
             }
             Ok::<_, CollisionCacheError>((brushes, bvh_nodes, bvh_indices, all_finite))
         })?
@@ -1848,7 +1900,9 @@ fn decode_plane_chunk_into(src: &[u8], dst: &mut [Plane]) -> Result<bool, Collis
     if src.len() < dst.len() {
         return Err(CollisionCacheError::Truncated);
     }
-    let (tags, mut data) = src.split_at(dst.len());
+    let (tags, mut data) = src
+        .split_at_checked(dst.len())
+        .ok_or(CollisionCacheError::Truncated)?;
     let mut prev: Option<Plane> = None;
     let mut all_finite = true;
     for (slot, &tag) in dst.iter_mut().zip(tags) {
@@ -2256,8 +2310,13 @@ fn build_sah_bvh(brushes: &[PackedBrush], indices: &mut [u32]) -> Vec<BvhNode> {
 
     while let Some(task) = build_stack.pop() {
         let node_idx = nodes.len();
-        if let Some(parent) = task.parent_for_right {
-            nodes[parent].first_or_right = u32::try_from(node_idx).expect("BVH node count fits u32");
+        let Ok(node_idx_u32) = u32::try_from(node_idx) else {
+            break;
+        };
+        if let Some(parent) = task.parent_for_right
+            && let Some(parent_node) = nodes.get_mut(parent)
+        {
+            parent_node.first_or_right = node_idx_u32;
         }
 
         let mut lo = [f64::INFINITY; 3];
@@ -2265,7 +2324,9 @@ fn build_sah_bvh(brushes: &[PackedBrush], indices: &mut [u32]) -> Vec<BvhNode> {
         let mut c_lo = [f64::INFINITY; 3];
         let mut c_hi = [f64::NEG_INFINITY; 3];
         for &idx in &indices[task.start..task.end] {
-            let b = &brushes[idx as usize];
+            let Some(b) = brushes.get(idx as usize) else {
+                continue;
+            };
             for axis in 0..3 {
                 lo[axis] = lo[axis].min(b.lo[axis]);
                 hi[axis] = hi[axis].max(b.hi[axis]);
@@ -2276,7 +2337,7 @@ fn build_sah_bvh(brushes: &[PackedBrush], indices: &mut [u32]) -> Vec<BvhNode> {
         }
 
         let count = task.end - task.start;
-        if count <= BVH_LEAF_MAX || task.depth >= BVH_MAX_DEPTH {
+        if count <= BVH_LEAF_MAX || task.depth >= BVH_MAX_DEPTH || node_idx >= (u32::MAX as usize).saturating_sub(2) {
             indices[task.start..task.end].sort_unstable();
             nodes.push(BvhNode {
                 lo,
