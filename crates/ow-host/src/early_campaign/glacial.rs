@@ -6613,4 +6613,325 @@ impl EarlyCampaignController {
             && self.is_ready_to_return_claptrap_eye()
     }
 
+    /// Exports bounded 3D floating mission marker descriptors for Chapter 1 (`Glacial_P`)
+    /// matching Wave 14's [`crate::overlay::WorldMissionMarker`] contract (**UNVERIFIED** host
+    /// HUD anchors; zero verbatim Gearbox dialogue).
+    pub fn chapter1_world_mission_markers(
+        &self,
+        player_pos_uu: [f32; 3],
+        bob_phase_sec: f32,
+    ) -> Vec<crate::overlay::WorldMissionMarker> {
+        if self.mode != MapMode::Chapter1Glacial {
+            return Vec::new();
+        }
+        let origin = if is_finite_vec3(player_pos_uu) {
+            player_pos_uu
+        } else {
+            self.spawn_origin_uu
+        };
+        let phase = if bob_phase_sec.is_finite() {
+            bob_phase_sec
+        } else {
+            0.0
+        };
+        let mut out = Vec::new();
+        let mut push_marker = |pos: [f32; 3],
+                               kind: crate::overlay::WorldMissionMarkerKind,
+                               label: &str| {
+            if out.len() >= crate::overlay::MAX_WORLD_MISSION_MARKERS || !is_finite_vec3(pos) {
+                return;
+            }
+            let dist = dist_sq_f64(origin, pos).map(sqrt_f64).unwrap_or(0.0) as f32;
+            let safe_dist = if dist.is_finite() && dist >= 0.0 {
+                dist
+            } else {
+                0.0
+            };
+            out.push(crate::overlay::WorldMissionMarker::new(
+                [pos[0], pos[1], pos[2] + 95.0],
+                kind,
+                safe_dist,
+                Some(label.to_string()),
+                phase,
+            ));
+        };
+
+        let got_gun = self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
+            || self.save.has_story_flag(FLAG_FIRST_GUN_LOOTED);
+        let eye_picked_up = self.save.has_story_flag(FLAG_CLAPTRAP_EYE_PICKED_UP);
+        let eye_returned = self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
+            || self.save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED)
+            || self.save.mission_status(MISSION_BLINDSIDED) == MissionSaveStatus::Completed;
+        let kd_defeated = self.save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER)
+            || self.save.has_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED)
+            || eye_picked_up
+            || eye_returned;
+        let gate_flipped = self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+
+        // Claptrap giver / turn-in / escort anchor.
+        if let Some(ct) = self.actors.iter().find(|a| a.id == "claptrap") {
+            let (kind, label) = if eye_picked_up && !eye_returned {
+                (
+                    crate::overlay::WorldMissionMarkerKind::ReadyTurnIn,
+                    "Claptrap (Return Eye)",
+                )
+            } else if self.save.mission_status(MISSION_MY_FIRST_GUN)
+                == MissionSaveStatus::NotStarted
+            {
+                (
+                    crate::overlay::WorldMissionMarkerKind::AvailableGiver,
+                    "Claptrap",
+                )
+            } else {
+                (
+                    crate::overlay::WorldMissionMarkerKind::ActiveObjective,
+                    "Claptrap",
+                )
+            };
+            push_marker(ct.feet_pos_uu, kind, label);
+        }
+
+        // Pistol cabinet objective anchor.
+        if !got_gun
+            && let Some(cab) = self
+                .interactables
+                .get_by_id(INTERACTABLE_PISTOL_CABINET)
+                .filter(|it| it.state != StoryInteractableState::Collected)
+        {
+            push_marker(
+                cab.position_uu,
+                crate::overlay::WorldMissionMarkerKind::ActiveObjective,
+                "Pistol Cabinet",
+            );
+        }
+
+        // Power switch breaker anchor.
+        if got_gun
+            && !gate_flipped
+            && let Some(sw) = self
+                .interactables
+                .get_by_id(INTERACTABLE_CLAPTRAP_POWER_SWITCH)
+                .filter(|it| it.state != StoryInteractableState::Activated)
+        {
+            push_marker(
+                sw.position_uu,
+                crate::overlay::WorldMissionMarkerKind::ActiveObjective,
+                "Power Switch",
+            );
+        }
+
+        // Knuckle Dragger boss objective anchor.
+        if !kd_defeated
+            && let Some(kd) = self.actors.iter().find(|a| a.id == "knuckle_dragger" && a.alive)
+        {
+            let kind = if gate_flipped {
+                crate::overlay::WorldMissionMarkerKind::ActiveObjective
+            } else {
+                crate::overlay::WorldMissionMarkerKind::OptionalObjective
+            };
+            push_marker(kd.feet_pos_uu, kind, "Knuckle Dragger");
+        }
+
+        // Claptrap's Eye pickup objective anchor.
+        if kd_defeated
+            && !eye_picked_up
+            && !eye_returned
+            && let Some(eye) = self
+                .interactables
+                .get_by_id(INTERACTABLE_CLAPTRAP_EYE)
+                .filter(|it| it.state != StoryInteractableState::Collected)
+        {
+            push_marker(
+                eye.position_uu,
+                crate::overlay::WorldMissionMarkerKind::ActiveObjective,
+                "Claptrap's Eye",
+            );
+        }
+
+        // Exit gate / barge portal to SouthernShelf_P.
+        if let Some(exit_pos) = self
+            .portal_position_for_destination("SouthernShelf_P")
+            .filter(|p| is_finite_vec3(*p))
+        {
+            let kind = if self.save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED) || eye_returned {
+                crate::overlay::WorldMissionMarkerKind::ActiveObjective
+            } else {
+                crate::overlay::WorldMissionMarkerKind::OptionalObjective
+            };
+            push_marker(exit_pos, kind, "Southern Shelf Exit");
+        }
+
+        out
+    }
+
+    /// Idempotent Chapter 1 (`Glacial_P`) reload & anti-softlock invariant repair.
+    /// Ensures monotonic mission flags, door unlocks, dead/hidden defeated bosses, and finite
+    /// actor positions after save/reload or out-of-order kills. Returns the number of repairs
+    /// applied (`0` when already consistent; **UNVERIFIED** host invariants).
+    pub fn sanitize_chapter1_for_reload(&mut self, doors: &mut DoorsState) -> usize {
+        if self.mode != MapMode::Chapter1Glacial {
+            return 0;
+        }
+        let mut repairs = 0usize;
+        let fallback_origin = if is_finite_vec3(self.spawn_origin_uu) {
+            self.spawn_origin_uu
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+
+        for actor in &mut self.actors {
+            if !is_finite_vec3(actor.feet_pos_uu) {
+                actor.feet_pos_uu = fallback_origin;
+                repairs += 1;
+            }
+        }
+
+        if self.save.mission_status(MISSION_MY_FIRST_GUN) == MissionSaveStatus::NotStarted {
+            self.save.start_mission(MISSION_MY_FIRST_GUN, true);
+            repairs += 1;
+        }
+
+        let got_gun = self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
+            || self.save.has_story_flag(FLAG_FIRST_GUN_LOOTED);
+        let eye_returned = self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
+            || self.save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED)
+            || self.save.mission_status(MISSION_BLINDSIDED) == MissionSaveStatus::Completed;
+        let eye_picked_up = eye_returned || self.save.has_story_flag(FLAG_CLAPTRAP_EYE_PICKED_UP);
+        let kd_defeated = eye_picked_up
+            || self.save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER)
+            || self.save.has_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED);
+        let gate_flipped = kd_defeated || self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+
+        if got_gun || gate_flipped || kd_defeated || eye_returned {
+            if self.save.mark_story_flag(FLAG_HUD_BOOTED) {
+                repairs += 1;
+            }
+            if self.save.mark_story_flag(FLAG_GOT_FIRST_GUN) {
+                repairs += 1;
+            }
+            if self.save.mark_story_flag(FLAG_FIRST_GUN_LOOTED) {
+                repairs += 1;
+            }
+            if self.save.mark_story_flag(FLAG_EYE_RIP_COMPLETED) {
+                repairs += 1;
+            }
+            if self.save.mission_status(MISSION_MY_FIRST_GUN) != MissionSaveStatus::Completed {
+                self.save.complete_mission(MISSION_MY_FIRST_GUN);
+                repairs += 1;
+            }
+            if self.save.mission_status(MISSION_BLINDSIDED) == MissionSaveStatus::NotStarted {
+                self.save.start_mission(MISSION_BLINDSIDED, true);
+                repairs += 1;
+            }
+            if let Some(cab) = self
+                .interactables
+                .items_mut()
+                .iter_mut()
+                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_PISTOL_CABINET))
+                && cab.state != StoryInteractableState::Collected
+            {
+                cab.state = StoryInteractableState::Collected;
+                repairs += 1;
+            }
+        }
+
+        if gate_flipped {
+            if self.save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED) {
+                repairs += 1;
+            }
+            if let Some(sw) = self
+                .interactables
+                .items_mut()
+                .iter_mut()
+                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_CLAPTRAP_POWER_SWITCH))
+                && sw.state != StoryInteractableState::Activated
+            {
+                sw.state = StoryInteractableState::Activated;
+                repairs += 1;
+            }
+            doors.unlock_by_tag(DOOR_TAG_GLACIAL_GATE);
+            let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_GATE, true);
+        }
+
+        if kd_defeated {
+            self.save.record_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER);
+            if self.save.mark_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED) {
+                repairs += 1;
+            }
+            let mut kd_pos = self
+                .cooked_ch1_anchors
+                .knuckle_dragger
+                .filter(|p| is_finite_vec3(*p))
+                .unwrap_or_else(|| anchor_yaw(fallback_origin, self.spawn_yaw_rad, [1800.0, 0.0, 0.0]));
+            for actor in &mut self.actors {
+                if actor.id == "knuckle_dragger" {
+                    kd_pos = actor.feet_pos_uu;
+                }
+                if matches!(
+                    actor.id.as_str(),
+                    "knuckle_dragger" | "glacial_monglet_1" | "glacial_monglet_2"
+                ) && (actor.alive || actor.visible)
+                {
+                    actor.alive = false;
+                    actor.visible = false;
+                    actor.health = 0.0;
+                    actor.shield = 0.0;
+                    repairs += 1;
+                }
+            }
+            if self.interactables.get_by_id(INTERACTABLE_CLAPTRAP_EYE).is_none() {
+                self.ensure_claptrap_eye_spawned(kd_pos);
+                repairs += 1;
+            }
+        }
+
+        if eye_picked_up && !eye_returned {
+            if self.save.mark_story_flag(FLAG_CLAPTRAP_EYE_PICKED_UP) {
+                repairs += 1;
+            }
+            if self.save.mission_status(MISSION_BLINDSIDED) != MissionSaveStatus::ReadyToTurnIn {
+                self.save.mark_mission_ready_to_turn_in(MISSION_BLINDSIDED);
+                repairs += 1;
+            }
+        }
+
+        if eye_picked_up
+            && let Some(eye) = self
+                .interactables
+                .items_mut()
+                .iter_mut()
+                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_CLAPTRAP_EYE))
+            && eye.state != StoryInteractableState::Collected
+        {
+            eye.state = StoryInteractableState::Collected;
+            repairs += 1;
+        }
+
+        if eye_returned {
+            if self.save.mark_story_flag(FLAG_CLAPTRAP_EYE_PICKED_UP) {
+                repairs += 1;
+            }
+            if self.save.mark_story_flag(FLAG_CLAPTRAP_EYE_RETURNED) {
+                repairs += 1;
+            }
+            if self.save.mark_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED) {
+                repairs += 1;
+            }
+            if self.save.mission_status(MISSION_BLINDSIDED) != MissionSaveStatus::Completed {
+                self.save.complete_mission(MISSION_BLINDSIDED);
+                repairs += 1;
+            }
+            if !matches!(self.barge_gate_hack_state, BargeGateHackState::Opened) {
+                self.barge_gate_hack_state = BargeGateHackState::Opened;
+                repairs += 1;
+            }
+            doors.unlock_by_tag("windshear_exit_gate");
+            let _ = doors.set_open_by_tag("windshear_exit_gate", true);
+            doors.unlock_by_tag(DOOR_TAG_GLACIAL_CREVASSE_CONTAINER);
+            let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_CREVASSE_CONTAINER, true);
+        }
+
+        repairs
+    }
+
 }

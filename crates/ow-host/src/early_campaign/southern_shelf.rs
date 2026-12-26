@@ -918,6 +918,302 @@ impl EarlyCampaignController {
             dt_sec,
         )
     }
+
+    /// Exports bounded 3D floating mission marker descriptors for Chapter 2 (`SouthernShelf_P`)
+    /// matching Wave 14's [`crate::overlay::WorldMissionMarker`] contract (**UNVERIFIED** host
+    /// HUD anchors; zero verbatim Gearbox dialogue).
+    pub fn chapter2_world_mission_markers(
+        &self,
+        player_pos_uu: [f32; 3],
+        bob_phase_sec: f32,
+    ) -> Vec<crate::overlay::WorldMissionMarker> {
+        if self.mode != MapMode::Chapter2SouthernShelf {
+            return Vec::new();
+        }
+        let origin = if is_finite_vec3(player_pos_uu) {
+            player_pos_uu
+        } else {
+            self.spawn_origin_uu
+        };
+        let phase = if bob_phase_sec.is_finite() {
+            bob_phase_sec
+        } else {
+            0.0
+        };
+        let mut out = Vec::new();
+        let mut push_marker = |pos: [f32; 3],
+                               kind: crate::overlay::WorldMissionMarkerKind,
+                               label: &str| {
+            if out.len() >= crate::overlay::MAX_WORLD_MISSION_MARKERS || !is_finite_vec3(pos) {
+                return;
+            }
+            let dist = dist_sq_f64(origin, pos).map(sqrt_f64).unwrap_or(0.0) as f32;
+            let safe_dist = if dist.is_finite() && dist >= 0.0 {
+                dist
+            } else {
+                0.0
+            };
+            out.push(crate::overlay::WorldMissionMarker::new(
+                [pos[0], pos[1], pos[2] + 95.0],
+                kind,
+                safe_dist,
+                Some(label.to_string()),
+                phase,
+            ));
+        };
+
+        let beat = self.chapter2_beat_index();
+        let berg_status = self.save.mission_status(MISSION_CLEANING_UP_THE_BERG);
+        let boom_done = self.save.is_boss_defeated(BOSS_ID_BOOM_BEWM)
+            || self.save.has_story_flag(FLAG_BOOM_BEWM_DEFEATED);
+        let flynt_done = self.chapter2_ship_exit_unlocked();
+
+        // Sir Hammerlock (`!` / `?` / hub marker).
+        if let Some(hl) = self.actors.iter().find(|a| a.id == "sir_hammerlock") {
+            let kind = if berg_status == MissionSaveStatus::ReadyToTurnIn {
+                crate::overlay::WorldMissionMarkerKind::ReadyTurnIn
+            } else if berg_status == MissionSaveStatus::NotStarted
+                || !self.save.has_story_flag(FLAG_HAMMERLOCK_MET)
+            {
+                crate::overlay::WorldMissionMarkerKind::AvailableGiver
+            } else {
+                crate::overlay::WorldMissionMarkerKind::OptionalObjective
+            };
+            push_marker(hl.feet_pos_uu, kind, "Sir Hammerlock");
+
+            // Liar's Berg Bounty Board anchor near Hammerlock (synthetic fallback when no cooked
+            // bounty board actor is spawned; UNVERIFIED offset).
+            let board_pos = anchor_yaw(hl.feet_pos_uu, self.spawn_yaw_rad, [90.0, 120.0, 0.0]);
+            let board_kind = if self.save.has_story_flag(FLAG_HAMMERLOCK_MET) {
+                crate::overlay::WorldMissionMarkerKind::AvailableGiver
+            } else {
+                crate::overlay::WorldMissionMarkerKind::OptionalObjective
+            };
+            push_marker(board_pos, board_kind, "Liar's Berg Bounty Board");
+        }
+
+        // Claptrap anchor.
+        if let Some(ct) = self.actors.iter().find(|a| a.id == "claptrap") {
+            let kind = if flynt_done {
+                crate::overlay::WorldMissionMarkerKind::ActiveObjective
+            } else {
+                crate::overlay::WorldMissionMarkerKind::OptionalObjective
+            };
+            push_marker(ct.feet_pos_uu, kind, "Claptrap");
+        }
+
+        // Liar's Berg fuse box objective when cleared and power still off.
+        if beat == 2
+            && !self.save.has_story_flag(FLAG_LIARS_BERG_POWER_ON)
+            && let Some(fb) = self
+                .interactables
+                .get_by_id(INTERACTABLE_LIARS_BERG_FUSE_BOX)
+                .filter(|it| it.state != StoryInteractableState::Destroyed)
+        {
+            push_marker(
+                fb.position_uu,
+                crate::overlay::WorldMissionMarkerKind::ActiveObjective,
+                "Electric Fence Fuse Box",
+            );
+        }
+
+        // Boom & Bewm arena marker.
+        if !boom_done
+            && let Some(boom) = self
+                .actors
+                .iter()
+                .find(|a| a.id == "boom" || a.id == "bewm")
+        {
+            let kind = if beat == 3 {
+                crate::overlay::WorldMissionMarkerKind::ActiveObjective
+            } else {
+                crate::overlay::WorldMissionMarkerKind::OptionalObjective
+            };
+            push_marker(boom.feet_pos_uu, kind, "Boom Bewm");
+        }
+
+        // Captain Flynt boss marker.
+        if !flynt_done
+            && let Some(flynt) = self.actors.iter().find(|a| a.id == "captain_flynt")
+        {
+            let kind = if beat == 4 {
+                crate::overlay::WorldMissionMarkerKind::ActiveObjective
+            } else {
+                crate::overlay::WorldMissionMarkerKind::OptionalObjective
+            };
+            push_marker(flynt.feet_pos_uu, kind, "Captain Flynt");
+        }
+
+        // Claptrap's barge / exit to Three Horns Divide (`Ice_P`).
+        let barge_pos = self
+            .portal_position_for_destination("Ice_P")
+            .filter(|p| is_finite_vec3(*p))
+            .unwrap_or_else(|| anchor_yaw(self.spawn_origin_uu, self.spawn_yaw_rad, [3400.0, 0.0, 0.0]));
+        let barge_kind = if flynt_done {
+            crate::overlay::WorldMissionMarkerKind::ActiveObjective
+        } else {
+            crate::overlay::WorldMissionMarkerKind::OptionalObjective
+        };
+        push_marker(barge_pos, barge_kind, "Claptrap's Barge");
+
+        out
+    }
+
+    /// Idempotent Chapter 2 (`SouthernShelf_P`) reload & anti-softlock invariant repair.
+    /// Ensures monotonic progression from Captain Flynt -> Boom & Bewm -> Fuse Box -> Liar's Berg,
+    /// unlocks matching doors, hides/kills defeated bosses, and sanitizes non-finite coordinates.
+    /// Returns the number of repairs applied (`0` when already consistent; **UNVERIFIED**).
+    pub fn sanitize_chapter2_for_reload(&mut self, doors: &mut DoorsState) -> usize {
+        if self.mode != MapMode::Chapter2SouthernShelf {
+            return 0;
+        }
+        let mut repairs = 0usize;
+        let fallback_origin = if is_finite_vec3(self.spawn_origin_uu) {
+            self.spawn_origin_uu
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+
+        for actor in &mut self.actors {
+            if !is_finite_vec3(actor.feet_pos_uu) {
+                actor.feet_pos_uu = fallback_origin;
+                repairs += 1;
+            }
+        }
+
+        if self.save.mission_status(MISSION_CLEANING_UP_THE_BERG) == MissionSaveStatus::NotStarted {
+            self.save.start_mission(MISSION_CLEANING_UP_THE_BERG, true);
+            repairs += 1;
+        }
+
+        let flynt_done = self.save.is_boss_defeated(BOSS_ID_CAPTAIN_FLYNT)
+            || self.save.has_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED)
+            || self.save.has_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED_ALIAS)
+            || self.save.has_story_flag(FLAG_SOUTHERN_SHELF_EXIT_UNLOCKED)
+            || self.save.mission_status(MISSION_BEST_MINION_EVER) == MissionSaveStatus::Completed;
+        let boom_done = flynt_done
+            || self.save.is_boss_defeated(BOSS_ID_BOOM_BEWM)
+            || self.save.has_story_flag(FLAG_BOOM_BEWM_DEFEATED);
+        let fuse_destroyed = boom_done || self.save.has_story_flag(FLAG_LIARS_BERG_POWER_ON);
+        let berg_cleared = fuse_destroyed
+            || self.save.has_story_flag(FLAG_LIARS_BERG_CLEARED)
+            || matches!(
+                self.save.mission_status(MISSION_CLEANING_UP_THE_BERG),
+                MissionSaveStatus::ReadyToTurnIn | MissionSaveStatus::Completed
+            );
+
+        if berg_cleared && self.save.mark_story_flag(FLAG_LIARS_BERG_CLEARED) {
+            repairs += 1;
+        }
+        if fuse_destroyed {
+            if self.save.mark_story_flag(FLAG_LIARS_BERG_POWER_ON) {
+                repairs += 1;
+            }
+            if self.save.mark_story_flag(FLAG_HAMMERLOCK_MET) {
+                repairs += 1;
+            }
+            self.save.record_boss_intro_shown(BOSS_ID_SIR_HAMMERLOCK);
+            self.save.unlock_fast_travel("Station_LiarsBerg");
+            if let Some(fb) = self
+                .interactables
+                .items_mut()
+                .iter_mut()
+                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_LIARS_BERG_FUSE_BOX))
+                && fb.state != StoryInteractableState::Destroyed
+            {
+                fb.health = 0.0;
+                fb.state = StoryInteractableState::Destroyed;
+                repairs += 1;
+            }
+            doors.unlock_by_tag(DOOR_TAG_LIARS_BERG_BARRIER);
+            let _ = doors.set_open_by_tag(DOOR_TAG_LIARS_BERG_BARRIER, true);
+            for actor in &mut self.actors {
+                if matches!(
+                    actor.id.as_str(),
+                    "liars_berg_bandit_1" | "liars_berg_bandit_2" | "liars_berg_bandit_3"
+                ) && (actor.alive || actor.visible)
+                {
+                    actor.alive = false;
+                    actor.visible = false;
+                    actor.health = 0.0;
+                    actor.shield = 0.0;
+                    repairs += 1;
+                }
+            }
+        }
+        if boom_done {
+            self.save.record_boss_defeated(BOSS_ID_BOOM_BEWM);
+            if self.save.mark_story_flag(FLAG_BOOM_BEWM_DEFEATED) {
+                repairs += 1;
+            }
+            if let Some(turret) = self
+                .interactables
+                .items_mut()
+                .iter_mut()
+                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_BIG_BERTHA_TURRET))
+                && turret.state != StoryInteractableState::Destroyed
+            {
+                turret.health = 0.0;
+                turret.state = StoryInteractableState::Destroyed;
+                repairs += 1;
+            }
+            doors.unlock_by_tag(DOOR_TAG_BOOM_BEWM_GATE);
+            let _ = doors.set_open_by_tag(DOOR_TAG_BOOM_BEWM_GATE, true);
+            for actor in &mut self.actors {
+                if matches!(actor.id.as_str(), "boom" | "bewm") && (actor.alive || actor.visible) {
+                    actor.alive = false;
+                    actor.visible = false;
+                    actor.health = 0.0;
+                    actor.shield = 0.0;
+                    repairs += 1;
+                }
+            }
+        }
+        if self.save.has_story_flag(FLAG_FLYNT_ELEVATOR_ACTIVATED) || flynt_done {
+            if self.save.mark_story_flag(FLAG_FLYNT_ELEVATOR_ACTIVATED) {
+                repairs += 1;
+            }
+            if let Some(lever) = self
+                .interactables
+                .items_mut()
+                .iter_mut()
+                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_FLYNT_ELEVATOR_LEVER))
+                && lever.state != StoryInteractableState::Activated
+            {
+                lever.state = StoryInteractableState::Activated;
+                repairs += 1;
+            }
+            doors.unlock_by_tag(DOOR_TAG_FLYNT_ELEVATOR);
+            let _ = doors.set_open_by_tag(DOOR_TAG_FLYNT_ELEVATOR, true);
+        }
+        if flynt_done {
+            self.save.record_boss_defeated(BOSS_ID_CAPTAIN_FLYNT);
+            if self.save.mark_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED) {
+                repairs += 1;
+            }
+            if self.save.mark_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED_ALIAS) {
+                repairs += 1;
+            }
+            if self.save.mark_story_flag(FLAG_SOUTHERN_SHELF_EXIT_UNLOCKED) {
+                repairs += 1;
+            }
+            for actor in &mut self.actors {
+                if matches!(
+                    actor.id.as_str(),
+                    "captain_flynt" | "flynt_psycho_1" | "flynt_marauder_1"
+                ) && (actor.alive || actor.visible)
+                {
+                    actor.alive = false;
+                    actor.visible = false;
+                    actor.health = 0.0;
+                    actor.shield = 0.0;
+                    repairs += 1;
+                }
+            }
+        }
+
+        repairs
+    }
 }
 
 /// Host stand-in half-extents `[dx, dy]` (uu) of Captain Flynt's ship deck-grate fire hazard

@@ -1212,4 +1212,397 @@ impl EarlyCampaignController {
         &self.cooked_sanctuary_anchors
     }
 
+    /// Exports bounded 3D floating mission marker descriptors for Sanctuary (`Sanctuary_P`)
+    /// covering Roland, Marcus, Dr. Zed, Moxxi, Scooter, Lilith, Tannis, Claptrap, and the
+    /// Sanctuary Bounty Board, matching Wave 14's [`crate::overlay::WorldMissionMarker`] contract
+    /// (**UNVERIFIED** host HUD anchors; zero verbatim Gearbox dialogue).
+    pub fn sanctuary_world_mission_markers(
+        &self,
+        player_pos_uu: [f32; 3],
+        bob_phase_sec: f32,
+    ) -> Vec<crate::overlay::WorldMissionMarker> {
+        if self.mode != MapMode::SanctuaryHub {
+            return Vec::new();
+        }
+        let origin = if is_finite_vec3(player_pos_uu) {
+            player_pos_uu
+        } else {
+            self.spawn_origin_uu
+        };
+        let phase = if bob_phase_sec.is_finite() {
+            bob_phase_sec
+        } else {
+            0.0
+        };
+        let mut out = Vec::new();
+        let mut push_marker = |pos: [f32; 3],
+                               kind: crate::overlay::WorldMissionMarkerKind,
+                               label: &str| {
+            if out.len() >= crate::overlay::MAX_WORLD_MISSION_MARKERS || !is_finite_vec3(pos) {
+                return;
+            }
+            let dist = dist_sq_f64(origin, pos).map(sqrt_f64).unwrap_or(0.0) as f32;
+            let safe_dist = if dist.is_finite() && dist >= 0.0 {
+                dist
+            } else {
+                0.0
+            };
+            out.push(crate::overlay::WorldMissionMarker::new(
+                [pos[0], pos[1], pos[2] + 95.0],
+                kind,
+                safe_dist,
+                Some(label.to_string()),
+                phase,
+            ));
+        };
+
+        let free_roam = self.is_sanctuary_free_roam_ready();
+        let gate_open = self.save.has_story_flag(FLAG_SANC_ARRIVAL_OPEN_GATE);
+        let hq_entered = self.save.has_story_flag(FLAG_SANC_ARRIVAL_HQ_ENTERED);
+        let hub_pos = |id: &str, cooked: Option<CookedAnchorPose>, fallback: [f32; 3]| -> [f32; 3] {
+            self.actors
+                .iter()
+                .find(|a| a.id == id)
+                .map(|a| a.feet_pos_uu)
+                .or_else(|| cooked.and_then(CookedAnchorPose::sanitized).map(|p| p.location_uu))
+                .filter(|p| is_finite_vec3(*p))
+                .unwrap_or_else(|| anchor_yaw(self.spawn_origin_uu, self.spawn_yaw_rad, fallback))
+        };
+
+        let roland_kind = if hq_entered && !free_roam {
+            crate::overlay::WorldMissionMarkerKind::ReadyTurnIn
+        } else if !free_roam {
+            crate::overlay::WorldMissionMarkerKind::ActiveObjective
+        } else {
+            crate::overlay::WorldMissionMarkerKind::AvailableGiver
+        };
+        push_marker(
+            hub_pos("roland", self.cooked_sanctuary_anchors.roland, [640.0, 40.0, 0.0]),
+            roland_kind,
+            "Roland",
+        );
+        push_marker(
+            hub_pos("marcus", self.cooked_sanctuary_anchors.marcus, [360.0, 160.0, 0.0]),
+            if free_roam {
+                crate::overlay::WorldMissionMarkerKind::AvailableGiver
+            } else {
+                crate::overlay::WorldMissionMarkerKind::OptionalObjective
+            },
+            "Marcus",
+        );
+        push_marker(
+            hub_pos("dr_zed", self.cooked_sanctuary_anchors.zed, [320.0, 260.0, 0.0]),
+            if gate_open || free_roam {
+                crate::overlay::WorldMissionMarkerKind::AvailableGiver
+            } else {
+                crate::overlay::WorldMissionMarkerKind::OptionalObjective
+            },
+            "Dr. Zed",
+        );
+        push_marker(
+            hub_pos("moxxi", self.cooked_sanctuary_anchors.moxxi, [520.0, 120.0, 0.0]),
+            crate::overlay::WorldMissionMarkerKind::OptionalObjective,
+            "Moxxi",
+        );
+        push_marker(
+            hub_pos("scooter", self.cooked_sanctuary_anchors.scooter, [380.0, -140.0, 0.0]),
+            if self.save.has_story_flag(FLAG_SANC_ARRIVAL_SCOOTER_DOORS_OPEN) {
+                crate::overlay::WorldMissionMarkerKind::ActiveObjective
+            } else {
+                crate::overlay::WorldMissionMarkerKind::OptionalObjective
+            },
+            "Scooter",
+        );
+        push_marker(
+            hub_pos("lilith", self.cooked_sanctuary_anchors.lilith, [600.0, -60.0, 0.0]),
+            crate::overlay::WorldMissionMarkerKind::OptionalObjective,
+            "Lilith",
+        );
+        push_marker(
+            hub_pos("tannis", self.cooked_sanctuary_anchors.tannis, [680.0, 100.0, 0.0]),
+            crate::overlay::WorldMissionMarkerKind::OptionalObjective,
+            "Tannis",
+        );
+        push_marker(
+            hub_pos("claptrap", self.cooked_sanctuary_anchors.claptrap, [440.0, 15.0, 0.0]),
+            crate::overlay::WorldMissionMarkerKind::OptionalObjective,
+            "Claptrap",
+        );
+        push_marker(
+            anchor_yaw(self.spawn_origin_uu, self.spawn_yaw_rad, [410.0, -40.0, 0.0]),
+            if free_roam {
+                crate::overlay::WorldMissionMarkerKind::AvailableGiver
+            } else {
+                crate::overlay::WorldMissionMarkerKind::OptionalObjective
+            },
+            "Sanctuary Bounty Board",
+        );
+
+        out
+    }
+
+    /// Dispatches bounded 3D floating mission marker descriptors for whichever First-Hour chapter
+    /// is currently active (`Glacial_P` -> `SouthernShelf_P` -> `Ice_P` -> `Sanctuary_P`).
+    pub fn active_chapter_world_mission_markers(
+        &self,
+        player_pos_uu: [f32; 3],
+        bob_phase_sec: f32,
+    ) -> Vec<crate::overlay::WorldMissionMarker> {
+        match self.mode {
+            MapMode::Chapter1Glacial => self.chapter1_world_mission_markers(player_pos_uu, bob_phase_sec),
+            MapMode::Chapter2SouthernShelf => {
+                self.chapter2_world_mission_markers(player_pos_uu, bob_phase_sec)
+            }
+            MapMode::Chapter3ThreeHornsDivide => {
+                self.chapter3_world_mission_markers(player_pos_uu, bob_phase_sec)
+            }
+            MapMode::SanctuaryHub => self.sanctuary_world_mission_markers(player_pos_uu, bob_phase_sec),
+            MapMode::Unknown => Vec::new(),
+        }
+    }
+
+    /// Idempotent Sanctuary (`Sanctuary_P`) reload & anti-softlock invariant repair.
+    /// Ensures monotonic arrival trigger flags, unlocked main gate & Scooter garage doors,
+    /// fast travel unlock, and finite actor positions. Returns repair count (`0` when clean).
+    pub fn sanitize_sanctuary_for_reload(&mut self, doors: &mut DoorsState) -> usize {
+        if self.mode != MapMode::SanctuaryHub {
+            return 0;
+        }
+        let mut repairs = 0usize;
+        let fallback_origin = if is_finite_vec3(self.spawn_origin_uu) {
+            self.spawn_origin_uu
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+
+        for actor in &mut self.actors {
+            if !is_finite_vec3(actor.feet_pos_uu) {
+                actor.feet_pos_uu = fallback_origin;
+                repairs += 1;
+            }
+        }
+
+        if !self.save.new_game_intro_completed {
+            self.save.new_game_intro_completed = true;
+            repairs += 1;
+        }
+        self.save.unlock_fast_travel("Station_Sanctuary");
+
+        let free_roam = self.save.has_story_flag(FLAG_SANC_ARRIVAL_FREE_ROAM_READY)
+            || self.save.has_story_flag(FLAG_SANC_ARRIVAL_HQ_ENTERED);
+        let over_here = free_roam
+            || self.save.has_story_flag(FLAG_SANC_ARRIVAL_OVER_HERE)
+            || self.save.has_story_flag(FLAG_SANC_ARRIVAL_SCOOTER_DOORS_OPEN);
+        let jack = over_here || self.save.has_story_flag(FLAG_SANC_ARRIVAL_JACK_BROADCAST);
+        let welcome = jack || self.save.has_story_flag(FLAG_SANC_ARRIVAL_WELCOME);
+        let open_gate = welcome || self.save.has_story_flag(FLAG_SANC_ARRIVAL_OPEN_GATE);
+        let moonshots = open_gate || self.save.has_story_flag(FLAG_SANC_ARRIVAL_DAVIS_MOONSHOTS);
+        let trigger_12 = moonshots || self.save.has_story_flag(FLAG_SANC_ARRIVAL_TRIGGER_12);
+
+        if trigger_12 && self.save.mark_story_flag(FLAG_SANC_ARRIVAL_TRIGGER_12) {
+            repairs += 1;
+        }
+        if moonshots && self.save.mark_story_flag(FLAG_SANC_ARRIVAL_DAVIS_MOONSHOTS) {
+            repairs += 1;
+        }
+        if open_gate {
+            if self.save.mark_story_flag(FLAG_SANC_ARRIVAL_OPEN_GATE) {
+                repairs += 1;
+            }
+            for tag in [DOOR_TAG_SANCTUARY_MAIN_GATE, DOOR_TAG_SANCTUARY_MAIN_GATE_IO] {
+                doors.unlock_by_tag(tag);
+                let _ = doors.set_open_by_tag(tag, true);
+            }
+        }
+        if welcome && self.save.mark_story_flag(FLAG_SANC_ARRIVAL_WELCOME) {
+            repairs += 1;
+        }
+        if jack && self.save.mark_story_flag(FLAG_SANC_ARRIVAL_JACK_BROADCAST) {
+            repairs += 1;
+        }
+        if over_here {
+            if self.save.mark_story_flag(FLAG_SANC_ARRIVAL_OVER_HERE) {
+                repairs += 1;
+            }
+            if self.save.mark_story_flag(FLAG_SANC_ARRIVAL_SCOOTER_DOORS_OPEN) {
+                repairs += 1;
+            }
+            for tag in [
+                DOOR_TAG_SCOOTER_GARAGE_L,
+                DOOR_TAG_SCOOTER_GARAGE_R,
+                DOOR_TAG_SCOOTER_GARAGE_ALIAS,
+            ] {
+                doors.unlock_by_tag(tag);
+                let _ = doors.set_open_by_tag(tag, true);
+            }
+        }
+        if free_roam {
+            if self.save.mark_story_flag(FLAG_SANC_ARRIVAL_HQ_ENTERED) {
+                repairs += 1;
+            }
+            if self.save.mark_story_flag(FLAG_SANC_ARRIVAL_FREE_ROAM_READY) {
+                repairs += 1;
+            }
+            if self.save.mission_status(MISSION_WELCOME_TO_SANCTUARY)
+                != MissionSaveStatus::Completed
+            {
+                self.save.complete_mission(MISSION_WELCOME_TO_SANCTUARY);
+                repairs += 1;
+            }
+            if self.save.has_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED)
+                && self.save.mission_status(MISSION_ROAD_TO_SANCTUARY)
+                    != MissionSaveStatus::Completed
+            {
+                self.save.complete_mission(MISSION_ROAD_TO_SANCTUARY);
+                repairs += 1;
+            }
+        }
+
+        repairs
+    }
+
+    /// Dispatches idempotent reload & anti-softlock invariant repair for whichever First-Hour
+    /// chapter is currently active (`Glacial_P` -> `SouthernShelf_P` -> `Ice_P` -> `Sanctuary_P`).
+    pub fn sanitize_for_reload(&mut self, doors: &mut DoorsState) -> usize {
+        match self.mode {
+            MapMode::Chapter1Glacial => self.sanitize_chapter1_for_reload(doors),
+            MapMode::Chapter2SouthernShelf => self.sanitize_chapter2_for_reload(doors),
+            MapMode::Chapter3ThreeHornsDivide => self.sanitize_chapter3_for_reload(doors),
+            MapMode::SanctuaryHub => self.sanitize_sanctuary_for_reload(doors),
+            MapMode::Unknown => 0,
+        }
+    }
+
+    /// Computes the canonical next First-Hour campaign chapter transition (`Glacial_P` ->
+    /// `SouthernShelf_P` -> `Ice_P` -> `Sanctuary_P`), returning `None` in `Sanctuary_P`.
+    pub fn first_hour_next_chapter(&self) -> Option<CampaignChapter> {
+        match self.mode {
+            MapMode::Chapter1Glacial => Some(CampaignChapter::SouthernShelf),
+            MapMode::Chapter2SouthernShelf => Some(CampaignChapter::ThreeHornsDivide),
+            MapMode::Chapter3ThreeHornsDivide => Some(CampaignChapter::Sanctuary),
+            MapMode::SanctuaryHub | MapMode::Unknown => None,
+        }
+    }
+
+    /// Validates whether the active First-Hour chapter meets all mandatory completion gates to
+    /// transition cleanly to the next map (`Ok(next_chapter)`) or returns deterministic blocker
+    /// labels (`Err(blockers)`; **UNVERIFIED** host progression rules).
+    pub fn validate_first_hour_transition_readiness(
+        &self,
+    ) -> Result<Option<CampaignChapter>, Vec<&'static str>> {
+        let mut blockers = Vec::new();
+        match self.mode {
+            MapMode::Chapter1Glacial => {
+                if !self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
+                    && !self.save.has_story_flag(FLAG_FIRST_GUN_LOOTED)
+                {
+                    blockers.push("first_gun_not_looted");
+                }
+                if !self.save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER)
+                    && !self.save.has_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED)
+                {
+                    blockers.push("knuckle_dragger_not_defeated");
+                }
+                if !self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
+                    && self.save.mission_status(MISSION_BLINDSIDED) != MissionSaveStatus::Completed
+                {
+                    blockers.push("claptrap_eye_not_returned");
+                }
+                if !self.save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED) {
+                    blockers.push("glacial_exit_locked");
+                }
+            }
+            MapMode::Chapter2SouthernShelf => {
+                if !self.save.has_story_flag(FLAG_LIARS_BERG_POWER_ON) {
+                    blockers.push("liars_berg_fuse_not_destroyed");
+                }
+                if !self.save.is_boss_defeated(BOSS_ID_BOOM_BEWM)
+                    && !self.save.has_story_flag(FLAG_BOOM_BEWM_DEFEATED)
+                {
+                    blockers.push("boom_bewm_not_defeated");
+                }
+                if !self.chapter2_ship_exit_unlocked() {
+                    blockers.push("captain_flynt_not_defeated");
+                }
+            }
+            MapMode::Chapter3ThreeHornsDivide => {
+                if !self.save.has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED) {
+                    blockers.push("catch_a_ride_not_activated");
+                }
+                if !self.has_chapter3_power_core_collected() {
+                    blockers.push("power_core_not_collected");
+                }
+                if !self.is_chapter3_gate_powered() {
+                    blockers.push("sanctuary_gate_not_powered");
+                }
+            }
+            MapMode::SanctuaryHub => {
+                if !self.is_sanctuary_free_roam_ready() {
+                    blockers.push("sanctuary_arrival_incomplete");
+                }
+            }
+            MapMode::Unknown => {
+                blockers.push("unknown_chapter_mode");
+            }
+        }
+        if blockers.is_empty() {
+            Ok(self.first_hour_next_chapter())
+        } else {
+            Err(blockers)
+        }
+    }
+
+    /// Returns `true` when the active First-Hour chapter has satisfied all mandatory handoff
+    /// invariants checked by [`Self::validate_first_hour_transition_readiness`].
+    pub fn is_first_hour_chapter_ready_for_handoff(&self) -> bool {
+        self.validate_first_hour_transition_readiness().is_ok()
+    }
+
+    /// Returns a deterministic checklist of First-Hour chapter handoff readiness flags
+    /// (`Glacial_P` -> `SouthernShelf_P` -> `Ice_P` -> `Sanctuary_P`; **UNVERIFIED**).
+    pub fn first_hour_chapter_progress_summary(&self) -> Vec<(&'static str, bool)> {
+        vec![
+            (
+                "glacial_complete",
+                self.save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED)
+                    || self.save.mission_status(MISSION_BLINDSIDED) == MissionSaveStatus::Completed,
+            ),
+            (
+                "southern_shelf_complete",
+                self.save.has_story_flag(FLAG_SOUTHERN_SHELF_EXIT_UNLOCKED)
+                    || self.save.is_boss_defeated(BOSS_ID_CAPTAIN_FLYNT)
+                    || self.save.has_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED),
+            ),
+            (
+                "three_horns_complete",
+                self.save.has_story_flag(FLAG_ICE_SANCTUARY_GATE_UNLOCKED)
+                    || self.save.has_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED)
+                    || self.save.mission_status(MISSION_ROAD_TO_SANCTUARY)
+                        == MissionSaveStatus::Completed,
+            ),
+            (
+                "sanctuary_free_roam_ready",
+                self.is_sanctuary_free_roam_ready(),
+            ),
+        ]
+    }
+
+    /// Returns deterministic unlock states for the 5 key First-Hour optional side missions
+    /// (`UNVERIFIED` host unlock predicates).
+    pub fn first_hour_side_mission_unlocks(&self) -> Vec<(&'static str, bool)> {
+        let hammerlock_met = self.save.has_story_flag(FLAG_HAMMERLOCK_MET);
+        let berg_power_on = self.save.has_story_flag(FLAG_LIARS_BERG_POWER_ON);
+        let ss_exit = self.save.has_story_flag(FLAG_SOUTHERN_SHELF_EXIT_UNLOCKED)
+            || self.save.is_boss_defeated(BOSS_ID_CAPTAIN_FLYNT);
+        let gate_open = self.save.has_story_flag(FLAG_SANC_ARRIVAL_OPEN_GATE);
+        let free_roam = self.is_sanctuary_free_roam_ready();
+        vec![
+            ("Symbiosis", hammerlock_met || free_roam),
+            ("Shielded Favors", hammerlock_met),
+            ("Handsome Jack Here!", berg_power_on || ss_exit || free_roam),
+            ("Do No Harm", gate_open || free_roam),
+            ("Rock, Paper, Genocide", free_roam),
+        ]
+    }
+
 }
