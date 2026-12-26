@@ -20,7 +20,7 @@
 //! mesh/shader are clean-room host visual approximations; Borderlands 2's Cascade particle systems, DecalMaterials,
 //! and shaders are not read here (AGENTS.md rule 7).
 
-use ow_core::num::{atan2_f64, cos_f64, sin_f64, sqrt_f64, tan_f64};
+use ow_core::num::{atan2_f64, cos_f64, exp_f64, ln_f64, sin_f64, sqrt_f64, tan_f64};
 use wgpu::util::DeviceExt;
 
 use crate::ambient_vfx::{
@@ -57,15 +57,360 @@ pub const MAX_COMBAT_ALPHA_PARTICLES: usize = MAX_VFX_QUADS;
 /// Bytes per quad VFX vertex: `position: vec3<f32>` (12) + `uv: vec2<f32>` (8) + `color: vec4<f32>` (16) +
 /// `style: vec2<f32>` (8).
 pub const VFX_VERTEX_BYTES: usize = 44;
-/// Bytes of the quad VFX globals uniform (`view_proj: mat4x4<f32>`).
-const GLOBALS_BYTES: u64 = 64;
+/// Exact BL2 classic `HeightFogComponent` inscattering scale `1.0 / ln(2.0)` (matches `render/shaders.rs`).
+pub const VFX_HEIGHT_FOG_INV_LN2: f32 = 1.442_695_04;
+/// Classic UE3 height-fog slab lower Z bound (uu; matches `render/shaders.rs`).
+pub const VFX_FOG_SLAB_BOTTOM_Z: f32 = -262_144.0;
+/// Finite linear HDR safety ceiling for VFX fog inscatter and decal lighting (matches `render/shaders.rs`;
+/// **UNVERIFIED** against running `Borderlands2.exe`).
+pub const VFX_FOG_HDR_SAFETY_CEILING: f32 = 16.0;
+/// Bytes of the quad & weather VFX globals uniform (`view_proj: mat4x4<f32>` + 8 x `vec4<f32>` = 192 bytes,
+/// strictly 16-byte WGSL aligned).
+pub const VFX_QUAD_GLOBALS_BYTES: u64 = 192;
+const GLOBALS_BYTES: u64 = VFX_QUAD_GLOBALS_BYTES;
+const _: () = assert!(VFX_QUAD_GLOBALS_BYTES == 64 + 8 * 16);
+const _: () = assert!(VFX_QUAD_GLOBALS_BYTES % 16 == 0);
 
 /// Bytes per 3D Phaselock vortex vertex: `position: vec3<f32>` (12) + `normal: vec3<f32>` (12) +
 /// `uv: vec2<f32>` (8) + `part: f32` (4).
 pub const PHASELOCK_VERTEX_BYTES: usize = 36;
 /// Bytes of the 3D Phaselock uniform (`view_proj` 64 + `center_radius` 16 + `camera_time` 16 + `color_alpha` 16 +
-/// `anim_params` 16).
-const PHASELOCK_UNIFORM_BYTES: u64 = 128;
+/// `anim_params` 16 + `fog_color_max` 16 + `fog_params` 16 + `fog_extra` 16 = 176 bytes, strictly 16-byte aligned).
+pub const VFX_PHASELOCK_UNIFORM_BYTES: u64 = 176;
+const PHASELOCK_UNIFORM_BYTES: u64 = VFX_PHASELOCK_UNIFORM_BYTES;
+const _: () = assert!(VFX_PHASELOCK_UNIFORM_BYTES == 128 + 3 * 16);
+const _: () = assert!(VFX_PHASELOCK_UNIFORM_BYTES % 16 == 0);
+
+/// Atmospheric HeightFog parameters applied to world-space translucent VFX quads, cooked SubUV
+/// weather sprites, persistent surface decals, and the 3D Phaselock vortex.
+///
+/// Defaults to disabled (`max_opacity = 0.0`, `density = 0.0`) so existing callers that do not
+/// call [`VfxRenderer::set_atmosphere_fog`] observe exact identity (`T = 1.0`, zero inscatter).
+/// Matches BL2's `INV_LN2` classic slab and `exp2` exponential height fog math (`render/shaders.rs`);
+/// VFX pass atmospheric integration remains **UNVERIFIED** against running `Borderlands2.exe`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct VfxAtmosphereFog {
+    /// Linear HDR fog inscatter RGB (`LightColor * LightBrightness`).
+    pub color_rgb: [f32; 3],
+    /// Maximum fog opacity in `[0.0, 1.0]` (`0.0` disables fog completely).
+    pub max_opacity: f32,
+    /// Fog density (`1/uu` for exponential fog, or per-uu attenuation for classic slab fog; `<= 0.0` disables).
+    pub density: f32,
+    /// World-space fog reference height Z (uu).
+    pub height_z: f32,
+    /// Exponential vertical falloff rate (`1/uu`, `>= 0.0`). Ignored in classic slab mode.
+    pub height_falloff: f32,
+    /// Distance from camera (uu) before fog begins accumulating (`>= 0.0`).
+    pub start_distance: f32,
+    /// Optional classic slab extinction distance (uu; `<= 0.0` disables hard cutoff).
+    pub extinction_distance: f32,
+    /// `true` = classic UE3 height-slab fog; `false` = exponential height fog (`exp2` + `INV_LN2`).
+    pub is_slab: bool,
+}
+
+impl VfxAtmosphereFog {
+    /// Returns a finite-guarded, range-clamped copy safe for CPU reference evaluation and GPU upload.
+    pub fn sanitized(self) -> Self {
+        let clean_c = |v: f32| if v.is_finite() { v.clamp(0.0, VFX_FOG_HDR_SAFETY_CEILING) } else { 0.0 };
+        let clean_pos = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+        let clean_finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let max_opacity = if self.max_opacity.is_finite() { self.max_opacity.clamp(0.0, 1.0) } else { 0.0 };
+        let density = if self.density.is_finite() && self.density > 0.0 {
+            if self.is_slab { self.density.min(0.999_999) } else { self.density.min(1.0) }
+        } else {
+            0.0_f32 // disabled
+        };
+        Self {
+            color_rgb: [
+                clean_c(self.color_rgb[0]),
+                clean_c(self.color_rgb[1]),
+                clean_c(self.color_rgb[2]),
+            ],
+            max_opacity,
+            density,
+            height_z: clean_finite(self.height_z),
+            height_falloff: clean_pos(self.height_falloff).min(1.0),
+            start_distance: clean_pos(self.start_distance),
+            extinction_distance: clean_pos(self.extinction_distance),
+            is_slab: self.is_slab,
+        }
+    }
+
+    /// True when atmospheric fog can attenuate fragments (`max_opacity > 0.0 && density > 0.0`).
+    pub fn is_active(&self) -> bool {
+        let s = self.sanitized();
+        s.max_opacity > 0.0 && s.density > 0.0
+    }
+}
+
+/// Local sun/sky hemisphere lighting and directional shadow visibility applied to persistent
+/// surface decals (`BulletHole` 22, `ScorchRing` 23, `BloodSplat` 24, `IceCrack` 25,
+/// `SnowFootprint` 30).
+///
+/// Defaults to `enabled = false` (exact identity `[1.0, 1.0, 1.0]`) so existing callers that do
+/// not call [`VfxRenderer::set_decal_lighting`] see zero behavior change.
+///
+/// **Status: UNVERIFIED** clean-room host-side lighting approximation for surface decals;
+/// Borderlands 2's `DecalMaterial` lightmap/SHM sampling is not read here (AGENTS.md rule 7).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VfxDecalLighting {
+    /// Direction toward the dominant directional sun light (normalized on upload/eval).
+    pub sun_dir: [f32; 3],
+    /// Linear RGB directional sun irradiance.
+    pub sun_color_rgb: [f32; 3],
+    /// Linear RGB upper-hemisphere sky ambient irradiance.
+    pub sky_color_rgb: [f32; 3],
+    /// Linear RGB lower-hemisphere ground bounce irradiance.
+    pub ground_color_rgb: [f32; 3],
+    /// Directional shadow visibility in `[0.0, 1.0]` (`1.0` = fully sunlit, `0.0` = in cliff/indoor shadow).
+    pub shadow_visibility: f32,
+    /// Minimum ambient floor multiplier in `[0.0, 1.0]` preventing pitch-black decals in deep shadow.
+    pub min_ambient_floor: f32,
+    /// Enables decal lighting modulation (`false` = exact identity `[1.0, 1.0, 1.0]`).
+    pub enabled: bool,
+}
+
+impl Default for VfxDecalLighting {
+    fn default() -> Self {
+        Self {
+            sun_dir: [0.0, 0.0, 1.0],
+            sun_color_rgb: [0.0, 0.0, 0.0],
+            sky_color_rgb: [1.0, 1.0, 1.0],
+            ground_color_rgb: [1.0, 1.0, 1.0],
+            shadow_visibility: 1.0,
+            min_ambient_floor: 0.0,
+            enabled: false,
+        }
+    }
+}
+
+impl VfxDecalLighting {
+    /// Returns a finite-guarded, range-clamped copy with normalized `sun_dir`.
+    pub fn sanitized(self) -> Self {
+        let clean_c = |v: f32| if v.is_finite() { v.clamp(0.0, VFX_FOG_HDR_SAFETY_CEILING) } else { 0.0 };
+        let sun_dir_f64 = normalize_or_default(self.sun_dir, [0.0, 0.0, 1.0]);
+        let shadow_visibility = if self.shadow_visibility.is_finite() { self.shadow_visibility.clamp(0.0, 1.0) } else { 1.0 };
+        let min_ambient_floor = if self.min_ambient_floor.is_finite() { self.min_ambient_floor.clamp(0.0, 1.0) } else { 0.0 };
+        Self {
+            sun_dir: [
+                sun_dir_f64[0] as f32,
+                sun_dir_f64[1] as f32,
+                sun_dir_f64[2] as f32,
+            ],
+            sun_color_rgb: [
+                clean_c(self.sun_color_rgb[0]),
+                clean_c(self.sun_color_rgb[1]),
+                clean_c(self.sun_color_rgb[2]),
+            ],
+            sky_color_rgb: [
+                clean_c(self.sky_color_rgb[0]),
+                clean_c(self.sky_color_rgb[1]),
+                clean_c(self.sky_color_rgb[2]),
+            ],
+            ground_color_rgb: [
+                clean_c(self.ground_color_rgb[0]),
+                clean_c(self.ground_color_rgb[1]),
+                clean_c(self.ground_color_rgb[2]),
+            ],
+            shadow_visibility,
+            min_ambient_floor,
+            enabled: self.enabled,
+        }
+    }
+
+    /// Host-tuned sunlit arctic snow decal lighting preset (**UNVERIFIED** host approximation)
+    /// allowing `shadow_visibility` (`0.0` in cliff/indoor shadows vs `1.0` on sunlit snow) to
+    /// naturally darken snow footprints and bullet impacts in shadow.
+    pub fn sunlit_snow_preset(sun_dir: [f32; 3], shadow_visibility: f32) -> Self {
+        Self {
+            sun_dir,
+            sun_color_rgb: [0.85, 0.80, 0.72],
+            sky_color_rgb: [0.34, 0.44, 0.58],
+            ground_color_rgb: [0.22, 0.28, 0.36],
+            shadow_visibility,
+            min_ambient_floor: 0.14,
+            enabled: true,
+        }
+        .sanitized()
+    }
+}
+
+/// Returns `true` for persistent surface decal quad shape IDs (`BulletHole` 22, `ScorchRing` 23,
+/// `BloodSplat` 24, `IceCrack` 25, `SnowFootprint` 30).
+pub fn is_persistent_decal_shape(shape: f32) -> bool {
+    shape.is_finite() && ((shape > 21.5 && shape < 25.5) || (shape > 29.5 && shape < 30.5))
+}
+
+/// Pure-CPU reference evaluator for BL2 `INV_LN2` classic slab and `exp2` exponential HeightFog
+/// transmittance `T in [0.0, 1.0]` matching `QUAD_SHADER`, `WEATHER_SUBUV_SHADER`, and
+/// `PHASELOCK_SHADER` (finite-guarded; returns `1.0` when disabled, within `start_distance`, or on
+/// non-finite inputs).
+pub fn evaluate_vfx_height_fog_transmittance(
+    camera_pos: [f32; 3],
+    world_pos: [f32; 3],
+    fog: &VfxAtmosphereFog,
+) -> f32 {
+    if !is_finite_3(camera_pos) || !is_finite_3(world_pos) {
+        return 1.0;
+    }
+    let s = fog.sanitized();
+    if s.max_opacity <= 0.0 || s.density <= 0.0 {
+        return 1.0;
+    }
+    let dx = f64::from(world_pos[0]) - f64::from(camera_pos[0]);
+    let dy = f64::from(world_pos[1]) - f64::from(camera_pos[1]);
+    let dz = f64::from(world_pos[2]) - f64::from(camera_pos[2]);
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    if !dist_sq.is_finite() || dist_sq <= 0.0 {
+        return 1.0;
+    }
+    let euclid_dist = sqrt_f64(dist_sq);
+    let d_eff = (euclid_dist - f64::from(s.start_distance)).max(0.0);
+    if !d_eff.is_finite() || d_eff <= 0.0 {
+        return 1.0;
+    }
+
+    let eye_z = f64::from(camera_pos[2]);
+    let height_z = f64::from(s.height_z);
+    let min_t = (1.0 - f64::from(s.max_opacity)).clamp(0.0, 1.0);
+    let inv_ln2 = f64::from(VFX_HEIGHT_FOG_INV_LN2);
+    let ln2 = std::f64::consts::LN_2;
+
+    let t_raw = if s.is_slab {
+        let slab_bottom = f64::from(VFX_FOG_SLAB_BOTTOM_Z);
+        if height_z <= slab_bottom {
+            return 1.0;
+        }
+        let inv_dz = if dz.abs() < 0.001 { 1000.0 } else { 1.0 / dz };
+        let t_min = ((slab_bottom - eye_z) * inv_dz).clamp(0.0, 1.0);
+        let t_max = ((height_z - eye_z) * inv_dz).clamp(0.0, 1.0);
+        let path = (t_max - t_min).abs() * d_eff;
+        if !path.is_finite() || path <= 0.0 {
+            return 1.0;
+        }
+        if s.extinction_distance > 0.0 && path >= f64::from(s.extinction_distance) {
+            return min_t as f32;
+        }
+        let one_minus_d = (1.0 - f64::from(s.density).min(0.999_999)).max(1e-6);
+        let k = ln_f64(one_minus_d) * inv_ln2;
+        let exp_arg = (path * k).max(-60.0);
+        exp_f64(exp_arg * ln2).clamp(0.0, 1.0)
+    } else {
+        let hf = f64::from(s.height_falloff).max(0.0);
+        let cam_arg = ((eye_z - height_z) * hf * inv_ln2).clamp(-20.0, 20.0);
+        let d_cam = f64::from(s.density) * exp_f64(-cam_arg * ln2);
+        let a = (dz * hf).clamp(-20.0, 20.0);
+        let i_line = if a.abs() < 1e-4 { 1.0 } else { (1.0 - exp_f64(-(a * inv_ln2) * ln2)) / a };
+        let tau = (d_eff * d_cam * i_line).max(0.0);
+        let tau_log2 = (tau * inv_ln2).min(40.0);
+        exp_f64(-tau_log2 * ln2).clamp(0.0, 1.0)
+    };
+
+    if !t_raw.is_finite() {
+        return 1.0;
+    }
+    (t_raw.max(min_t).clamp(0.0, 1.0)) as f32
+}
+
+/// Applies atmospheric HeightFog transmittance `transmittance` to linear HDR `rgb`:
+/// - Additive VFX (`is_additive == true`): `rgb * T`
+/// - Alpha-blended VFX / weather / decals (`is_additive == false`): `rgb * T + fog_inscatter * (1.0 - T)`
+///
+/// Finite-guarded and clamped non-negative.
+pub fn apply_vfx_atmosphere_fog(
+    rgb: [f32; 3],
+    transmittance: f32,
+    fog: &VfxAtmosphereFog,
+    is_additive: bool,
+) -> [f32; 3] {
+    let t = if transmittance.is_finite() { transmittance.clamp(0.0, 1.0) } else { 1.0 };
+    let clean_in = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let r = clean_in(rgb[0]);
+    let g = clean_in(rgb[1]);
+    let b = clean_in(rgb[2]);
+    if is_additive {
+        [r * t, g * t, b * t]
+    } else {
+        let insc = fog.sanitized().color_rgb;
+        let one_minus_t = 1.0 - t;
+        [
+            r * t + insc[0] * one_minus_t,
+            g * t + insc[1] * one_minus_t,
+            b * t + insc[2] * one_minus_t,
+        ]
+    }
+}
+
+/// Pure-CPU reference evaluator for persistent surface decal sun/sky hemisphere lighting and
+/// directional shadow visibility matching `QUAD_SHADER::eval_decal_lighting` (**UNVERIFIED**
+/// host-side tuning). Returns exact `[1.0, 1.0, 1.0]` when `!lighting.enabled`.
+pub fn evaluate_decal_lighting(lighting: &VfxDecalLighting, surface_normal: [f32; 3]) -> [f32; 3] {
+    if !lighting.enabled {
+        return [1.0, 1.0, 1.0];
+    }
+    let l = lighting.sanitized();
+    let n = normalize_or_default(surface_normal, [0.0, 0.0, 1.0]);
+    let hemi_t = (n[2] * 0.5 + 0.5).clamp(0.0, 1.0) as f32;
+    let ndotl = (n[0] * f64::from(l.sun_dir[0])
+        + n[1] * f64::from(l.sun_dir[1])
+        + n[2] * f64::from(l.sun_dir[2]))
+    .clamp(0.0, 1.0) as f32;
+    let sun_weight = ndotl * l.shadow_visibility;
+    let mut out = [0.0_f32; 3];
+    for i in 0..3 {
+        let amb = l.ground_color_rgb[i] + (l.sky_color_rgb[i] - l.ground_color_rgb[i]) * hemi_t;
+        let lit = amb + l.sun_color_rgb[i] * sun_weight;
+        out[i] = lit.max(l.min_ambient_floor);
+    }
+    out
+}
+
+/// Modulates a surface decal's base linear RGB by [`evaluate_decal_lighting`] (**UNVERIFIED**).
+pub fn apply_decal_lighting(
+    base_rgb: [f32; 3],
+    surface_normal: [f32; 3],
+    lighting: &VfxDecalLighting,
+) -> [f32; 3] {
+    let mult = evaluate_decal_lighting(lighting, surface_normal);
+    let clean = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    [
+        clean(base_rgb[0]) * mult[0],
+        clean(base_rgb[1]) * mult[1],
+        clean(base_rgb[2]) * mult[2],
+    ]
+}
+
+/// Pure-CPU reference evaluator for optional soft-particle depth feathering:
+/// `smoothstep(0.0, soft_range_uu, z_scene_uu - z_frag_uu)` (**UNVERIFIED** host approximation).
+///
+/// Returns `1.0` (exact identity) when `soft_range_uu <= 0.0` or non-finite, or when either depth
+/// input is non-finite. Returns `0.0` when `z_scene_uu <= z_frag_uu`.
+pub fn evaluate_soft_particle_fade(z_scene_uu: f32, z_frag_uu: f32, soft_range_uu: f32) -> f32 {
+    if !soft_range_uu.is_finite()
+        || soft_range_uu <= 0.0
+        || !z_scene_uu.is_finite()
+        || !z_frag_uu.is_finite()
+    {
+        return 1.0;
+    }
+    let t = ((z_scene_uu - z_frag_uu) / soft_range_uu).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Returns the WGSL source of the quad VFX shader (`QUAD_SHADER`) for validation and inspection.
+pub const fn quad_shader_wgsl() -> &'static str {
+    QUAD_SHADER
+}
+
+/// Returns the WGSL source of the cooked SubUV weather shader (`WEATHER_SUBUV_SHADER`) for validation.
+pub const fn weather_subuv_shader_wgsl() -> &'static str {
+    WEATHER_SUBUV_SHADER
+}
+
+/// Returns the WGSL source of the 3D Phaselock vortex shader (`PHASELOCK_SHADER`) for validation.
+pub const fn phaselock_shader_wgsl() -> &'static str {
+    PHASELOCK_SHADER
+}
 
 /// Default bullet tracer lifetime in seconds (**UNVERIFIED** host approximation, ~0.125 s).
 pub const DEFAULT_TRACER_DURATION: f32 = 0.125;
@@ -509,6 +854,22 @@ const PART_OUTER_BUBBLE: f32 = 3.0;
 const WEATHER_SUBUV_SHADER: &str = r#"
 struct Globals {
     view_proj: mat4x4<f32>,
+    // xyz = camera world eye (uu), w = fog_start_distance (uu)
+    camera_fog_start: vec4<f32>,
+    // xyz = linear HDR fog inscatter RGB, w = fog_max_opacity [0, 1] (0 disables fog)
+    fog_color_max: vec4<f32>,
+    // x = fog_density, y = fog_height_z, z = fog_height_falloff, w = fog_extinction_distance
+    fog_params: vec4<f32>,
+    // x = fog_is_slab (1/0), y = decal_lighting_enabled (1/0), z = decal_shadow_visibility, w = decal_min_ambient_floor
+    flags_decal: vec4<f32>,
+    // xyz = unit sun direction (toward sun), w = soft_particle_range_uu (<= 0 disables)
+    sun_dir_soft: vec4<f32>,
+    // xyz = linear sun direct RGB, w = soft_near_fade_start_uu (<= 0 disables)
+    decal_sun_rgb: vec4<f32>,
+    // xyz = linear sky hemisphere RGB, w = reserved (0.0)
+    decal_sky_rgb: vec4<f32>,
+    // xyz = linear ground bounce RGB, w = reserved (0.0)
+    decal_ground_rgb: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -518,6 +879,75 @@ struct Globals {
 @group(1) @binding(2) var snow_screen_tex: texture_2d<f32>;
 @group(1) @binding(3) var snow_dissipate_tex: texture_2d<f32>;
 @group(1) @binding(4) var weather_sampler: sampler;
+
+const INV_LN2: f32 = 1.44269504;
+const SLAB_BOTTOM_Z: f32 = -262144.0;
+const FOG_HDR_SAFETY_CEILING: f32 = 16.0;
+
+fn sanitize_fog_rgb(c: vec3<f32>) -> vec3<f32> {
+    let r = select(0.0, min(c.r, FOG_HDR_SAFETY_CEILING), c.r >= 0.0 && c.r <= 3.0e38);
+    let g = select(0.0, min(c.g, FOG_HDR_SAFETY_CEILING), c.g >= 0.0 && c.g <= 3.0e38);
+    let b = select(0.0, min(c.b, FOG_HDR_SAFETY_CEILING), c.b >= 0.0 && c.b <= 3.0e38);
+    return vec3<f32>(r, g, b);
+}
+
+fn eval_height_fog_transmittance(world_pos: vec3<f32>) -> f32 {
+    let max_opacity = clamp(globals.fog_color_max.w, 0.0, 1.0);
+    let density = globals.fog_params.x;
+    if (!(max_opacity > 0.0) || !(density > 0.0 && density <= 3.0e38)) {
+        return 1.0;
+    }
+    let to_frag = world_pos - globals.camera_fog_start.xyz;
+    let euclid_dist = length(to_frag);
+    let start_dist = max(globals.camera_fog_start.w, 0.0);
+    let d_eff = max(euclid_dist - start_dist, 0.0);
+    if (!(d_eff > 0.0 && d_eff <= 3.0e38)) {
+        return 1.0;
+    }
+    let eye_z = globals.camera_fog_start.z;
+    let dz = to_frag.z;
+    let height_z = globals.fog_params.y;
+    let min_t = 1.0 - max_opacity;
+
+    if (globals.flags_decal.x > 0.5) {
+        if (height_z <= SLAB_BOTTOM_Z) {
+            return 1.0;
+        }
+        let safe_dz = select(dz, 0.001, abs(dz) < 0.001);
+        let inv_dz = select(1.0 / safe_dz, 1000.0, abs(dz) < 0.001);
+        let t_min = clamp((SLAB_BOTTOM_Z - eye_z) * inv_dz, 0.0, 1.0);
+        let t_max = clamp((height_z - eye_z) * inv_dz, 0.0, 1.0);
+        let path = abs(t_max - t_min) * d_eff;
+        if (!(path > 0.0)) {
+            return 1.0;
+        }
+        let ext_dist = globals.fog_params.w;
+        if (ext_dist > 0.0 && path >= ext_dist) {
+            return min_t;
+        }
+        let k = log2(max(1.0 - min(density, 0.999999), 1e-6));
+        let t_raw = clamp(exp2(max(path * k, -60.0)), 0.0, 1.0);
+        return max(t_raw, min_t);
+    }
+
+    let hf = max(globals.fog_params.z, 0.0);
+    let d_cam = density * exp2(-clamp((eye_z - height_z) * hf * INV_LN2, -20.0, 20.0));
+    let a = clamp(dz * hf, -20.0, 20.0);
+    let a_safe = select(a, 1.0, abs(a) < 1e-4);
+    let i_line = select((1.0 - exp2(-a_safe * INV_LN2)) / a_safe, 1.0, abs(a) < 1e-4);
+    let tau = max(d_eff * d_cam * i_line, 0.0);
+    let t_raw = clamp(exp2(-min(tau * INV_LN2, 40.0)), 0.0, 1.0);
+    return max(t_raw, min_t);
+}
+
+// Optional soft-particle depth feathering (`smoothstep(0.0, soft_range_uu, z_scene - z_frag)`;
+// UNVERIFIED host approximation, returns exact 1.0 identity when soft_range_uu <= 0.0).
+fn eval_soft_particle_fade(z_scene_uu: f32, z_frag_uu: f32, soft_range_uu: f32) -> f32 {
+    if (!(soft_range_uu > 0.0 && soft_range_uu <= 3.0e38)) {
+        return 1.0;
+    }
+    return smoothstep(0.0, soft_range_uu, z_scene_uu - z_frag_uu);
+}
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
@@ -534,6 +964,7 @@ struct VertexOut {
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
     @location(2) @interpolate(flat) style: vec2<f32>,
+    @location(3) world_pos: vec3<f32>,
 };
 
 @vertex
@@ -543,6 +974,7 @@ fn vs_world(v: VertexIn) -> VertexOut {
     out.uv = v.uv;
     out.color = v.color;
     out.style = v.style;
+    out.world_pos = v.position;
     return out;
 }
 
@@ -557,6 +989,7 @@ fn vs_screen(v: VertexIn) -> VertexOut {
     out.uv = v.uv;
     out.color = v.color;
     out.style = v.style;
+    out.world_pos = globals.camera_fog_start.xyz;
     return out;
 }
 
@@ -582,6 +1015,8 @@ fn fs_weather(in: VertexOut) -> @location(0) vec4<f32> {
     let uv = in.uv;
     let r = length(uv);
     let edge_feather = 1.0 - smoothstep(0.72, 1.0, r);
+    var rgb = in.color.rgb;
+    var out_alpha = 0.0;
 
     if (mode < 0.5) {
         // 4x4 Snow_Flakes_Dif random SubUV tile (PF_DXT1 luminance-masked sprite).
@@ -590,12 +1025,8 @@ fn fs_weather(in: VertexOut) -> @location(0) vec4<f32> {
         let sample_rgb = textureSample(snow_flakes_tex, weather_sampler, tex_uv).rgb;
         let luma = max(sample_rgb.r, max(sample_rgb.g, sample_rgb.b));
         let mask = smoothstep(0.06, 0.55, luma) * edge_feather;
-        let out_alpha = clamp(mask * in.color.a, 0.0, 1.0);
-        if (out_alpha <= 0.004) {
-            discard;
-        }
-        let rgb = in.color.rgb * mix(vec3<f32>(0.82), vec3<f32>(1.08), luma);
-        return vec4<f32>(rgb, out_alpha);
+        out_alpha = clamp(mask * in.color.a, 0.0, 1.0);
+        rgb = in.color.rgb * mix(vec3<f32>(0.82), vec3<f32>(1.08), luma);
     } else {
         // 8x4 Snow_Panner_Dif linear-blended SubUV blowing snow gust (PSUVIM_Linear_Blend).
         let f_wrap = in.style.y - 32.0 * floor(in.style.y / 32.0);
@@ -609,13 +1040,21 @@ fn fs_weather(in: VertexOut) -> @location(0) vec4<f32> {
         let blended = mix(s0, s1, frac);
         let luma = max(blended.r, max(blended.g, blended.b));
         let mask = smoothstep(0.05, 0.62, luma) * edge_feather;
-        let out_alpha = clamp(mask * in.color.a, 0.0, 1.0);
-        if (out_alpha <= 0.004) {
-            discard;
-        }
-        let rgb = in.color.rgb * mix(vec3<f32>(0.85), vec3<f32>(1.06), luma);
-        return vec4<f32>(rgb, out_alpha);
+        out_alpha = clamp(mask * in.color.a, 0.0, 1.0);
+        rgb = in.color.rgb * mix(vec3<f32>(0.85), vec3<f32>(1.06), luma);
     }
+
+    let dist_cam = length(in.world_pos - globals.camera_fog_start.xyz);
+    let soft_fade = select(1.0, eval_soft_particle_fade(dist_cam, globals.decal_sun_rgb.w, globals.sun_dir_soft.w), globals.decal_sun_rgb.w > 0.0);
+    out_alpha = clamp(out_alpha * soft_fade, 0.0, 1.0);
+    if (out_alpha <= 0.004) {
+        discard;
+    }
+
+    let fog_t = eval_height_fog_transmittance(in.world_pos);
+    let fog_inscatter = sanitize_fog_rgb(globals.fog_color_max.xyz);
+    let fogged_rgb = max(rgb, vec3<f32>(0.0)) * fog_t + fog_inscatter * (1.0 - fog_t);
+    return vec4<f32>(fogged_rgb, out_alpha);
 }
 
 @fragment
@@ -667,9 +1106,116 @@ fn fs_screen_splat(in: VertexOut) -> @location(0) vec4<f32> {
 const QUAD_SHADER: &str = r#"
 struct Globals {
     view_proj: mat4x4<f32>,
+    // xyz = camera world eye (uu), w = fog_start_distance (uu)
+    camera_fog_start: vec4<f32>,
+    // xyz = linear HDR fog inscatter RGB, w = fog_max_opacity [0, 1] (0 disables fog)
+    fog_color_max: vec4<f32>,
+    // x = fog_density, y = fog_height_z, z = fog_height_falloff, w = fog_extinction_distance
+    fog_params: vec4<f32>,
+    // x = fog_is_slab (1/0), y = decal_lighting_enabled (1/0), z = decal_shadow_visibility, w = decal_min_ambient_floor
+    flags_decal: vec4<f32>,
+    // xyz = unit sun direction (toward sun), w = soft_particle_range_uu (<= 0 disables)
+    sun_dir_soft: vec4<f32>,
+    // xyz = linear sun direct RGB, w = soft_near_fade_start_uu (<= 0 disables)
+    decal_sun_rgb: vec4<f32>,
+    // xyz = linear sky hemisphere RGB, w = reserved (0.0)
+    decal_sky_rgb: vec4<f32>,
+    // xyz = linear ground bounce RGB, w = reserved (0.0)
+    decal_ground_rgb: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
+
+const INV_LN2: f32 = 1.44269504;
+const SLAB_BOTTOM_Z: f32 = -262144.0;
+const FOG_HDR_SAFETY_CEILING: f32 = 16.0;
+
+fn sanitize_fog_rgb(c: vec3<f32>) -> vec3<f32> {
+    let r = select(0.0, min(c.r, FOG_HDR_SAFETY_CEILING), c.r >= 0.0 && c.r <= 3.0e38);
+    let g = select(0.0, min(c.g, FOG_HDR_SAFETY_CEILING), c.g >= 0.0 && c.g <= 3.0e38);
+    let b = select(0.0, min(c.b, FOG_HDR_SAFETY_CEILING), c.b >= 0.0 && c.b <= 3.0e38);
+    return vec3<f32>(r, g, b);
+}
+
+fn eval_height_fog_transmittance(world_pos: vec3<f32>) -> f32 {
+    let max_opacity = clamp(globals.fog_color_max.w, 0.0, 1.0);
+    let density = globals.fog_params.x;
+    if (!(max_opacity > 0.0) || !(density > 0.0 && density <= 3.0e38)) {
+        return 1.0;
+    }
+    let to_frag = world_pos - globals.camera_fog_start.xyz;
+    let euclid_dist = length(to_frag);
+    let start_dist = max(globals.camera_fog_start.w, 0.0);
+    let d_eff = max(euclid_dist - start_dist, 0.0);
+    if (!(d_eff > 0.0 && d_eff <= 3.0e38)) {
+        return 1.0;
+    }
+    let eye_z = globals.camera_fog_start.z;
+    let dz = to_frag.z;
+    let height_z = globals.fog_params.y;
+    let min_t = 1.0 - max_opacity;
+
+    if (globals.flags_decal.x > 0.5) {
+        if (height_z <= SLAB_BOTTOM_Z) {
+            return 1.0;
+        }
+        let safe_dz = select(dz, 0.001, abs(dz) < 0.001);
+        let inv_dz = select(1.0 / safe_dz, 1000.0, abs(dz) < 0.001);
+        let t_min = clamp((SLAB_BOTTOM_Z - eye_z) * inv_dz, 0.0, 1.0);
+        let t_max = clamp((height_z - eye_z) * inv_dz, 0.0, 1.0);
+        let path = abs(t_max - t_min) * d_eff;
+        if (!(path > 0.0)) {
+            return 1.0;
+        }
+        let ext_dist = globals.fog_params.w;
+        if (ext_dist > 0.0 && path >= ext_dist) {
+            return min_t;
+        }
+        let k = log2(max(1.0 - min(density, 0.999999), 1e-6));
+        let t_raw = clamp(exp2(max(path * k, -60.0)), 0.0, 1.0);
+        return max(t_raw, min_t);
+    }
+
+    let hf = max(globals.fog_params.z, 0.0);
+    let d_cam = density * exp2(-clamp((eye_z - height_z) * hf * INV_LN2, -20.0, 20.0));
+    let a = clamp(dz * hf, -20.0, 20.0);
+    let a_safe = select(a, 1.0, abs(a) < 1e-4);
+    let i_line = select((1.0 - exp2(-a_safe * INV_LN2)) / a_safe, 1.0, abs(a) < 1e-4);
+    let tau = max(d_eff * d_cam * i_line, 0.0);
+    let t_raw = clamp(exp2(-min(tau * INV_LN2, 40.0)), 0.0, 1.0);
+    return max(t_raw, min_t);
+}
+
+// Host-side sun/sky hemisphere lighting + directional shadow visibility for persistent surface decals
+// (shapes 22..=25, 30; UNVERIFIED against running Borderlands2.exe; returns exact 1.0 when disabled).
+fn eval_decal_lighting(surface_normal: vec3<f32>) -> vec3<f32> {
+    if (globals.flags_decal.y < 0.5) {
+        return vec3<f32>(1.0, 1.0, 1.0);
+    }
+    let n_len = length(surface_normal);
+    let n = select(vec3<f32>(0.0, 0.0, 1.0), surface_normal / max(n_len, 1e-6), n_len > 1e-6);
+    let sun_len = length(globals.sun_dir_soft.xyz);
+    let sun_dir = select(vec3<f32>(0.0, 0.0, 1.0), globals.sun_dir_soft.xyz / max(sun_len, 1e-6), sun_len > 1e-6);
+    let hemi_t = clamp(n.z * 0.5 + 0.5, 0.0, 1.0);
+    let sky = sanitize_fog_rgb(globals.decal_sky_rgb.xyz);
+    let ground = sanitize_fog_rgb(globals.decal_ground_rgb.xyz);
+    let sun_col = sanitize_fog_rgb(globals.decal_sun_rgb.xyz);
+    let shadow_vis = clamp(globals.flags_decal.z, 0.0, 1.0);
+    let min_floor = clamp(globals.flags_decal.w, 0.0, 1.0);
+    let ambient_rgb = mix(ground, sky, hemi_t);
+    let ndotl = clamp(dot(n, sun_dir), 0.0, 1.0);
+    let direct_rgb = sun_col * (ndotl * shadow_vis);
+    return max(ambient_rgb + direct_rgb, vec3<f32>(min_floor));
+}
+
+// Optional soft-particle depth feathering (`smoothstep(0.0, soft_range_uu, z_scene - z_frag)`;
+// UNVERIFIED host approximation, returns exact 1.0 identity when soft_range_uu <= 0.0).
+fn eval_soft_particle_fade(z_scene_uu: f32, z_frag_uu: f32, soft_range_uu: f32) -> f32 {
+    if (!(soft_range_uu > 0.0 && soft_range_uu <= 3.0e38)) {
+        return 1.0;
+    }
+    return smoothstep(0.0, soft_range_uu, z_scene_uu - z_frag_uu);
+}
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
@@ -692,6 +1238,7 @@ struct VertexOut {
     @location(0) uv: vec2<f32>,
     @location(1) color: vec4<f32>,
     @location(2) style: vec2<f32>,
+    @location(3) world_pos: vec3<f32>,
 };
 
 @vertex
@@ -712,11 +1259,22 @@ fn vs_main(v: VertexIn) -> VertexOut {
     out.uv = v.uv;
     out.color = v.color;
     out.style = v.style;
+    out.world_pos = v.position;
     return out;
 }
 
-@fragment
-fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+fn eval_quad_fragment(in: VertexOut, is_additive: bool) -> vec4<f32> {
+    // Evaluate screen-space world-position derivatives in uniform control flow before any discard.
+    let dpdx_w = dpdx(in.world_pos);
+    let dpdy_w = dpdy(in.world_pos);
+    let raw_n = cross(dpdx_w, dpdy_w);
+    let raw_n_len = length(raw_n);
+    var geom_n = select(vec3<f32>(0.0, 0.0, 1.0), raw_n / max(raw_n_len, 1e-6), raw_n_len > 1e-6);
+    let to_cam_v = globals.camera_fog_start.xyz - in.world_pos;
+    if (dot(geom_n, to_cam_v) < 0.0) {
+        geom_n = -geom_n;
+    }
+
     let shape = in.style.x;
     let phase = in.style.y;
     let uv = in.uv;
@@ -1209,22 +1767,51 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         rgb = mix(in.color.rgb, core_tint, clamp(core_beam * 1.1, 0.0, 1.0));
     }
 
+    let is_decal = (shape > 21.5 && shape < 25.5) || (shape > 29.5 && shape < 30.5);
+    if (is_decal) {
+        rgb = rgb * eval_decal_lighting(geom_n);
+    }
+
     rgb = max(rgb, vec3<f32>(0.0));
     // Guard against any non-shadow quad emitting a pitch-black opaque rectangle (UNVERIFIED safety floor).
     let peak_rgb = max(rgb.r, max(rgb.g, rgb.b));
     if ((shape < 15.5 && peak_rgb <= 0.005) || (shape > 16.5 && peak_rgb <= 0.005)) {
         discard;
     }
-    let alpha = clamp(mask * in.color.a, 0.0, 1.0);
+
+    let fog_t = eval_height_fog_transmittance(in.world_pos);
+    if (is_additive) {
+        rgb = rgb * fog_t;
+    } else {
+        let fog_inscatter = sanitize_fog_rgb(globals.fog_color_max.xyz);
+        rgb = rgb * fog_t + fog_inscatter * (1.0 - fog_t);
+    }
+
+    let is_decal_or_shadow = is_decal || (shape > 15.5 && shape < 16.5);
+    let dist_cam = length(to_cam_v);
+    let soft_fade = select(1.0, eval_soft_particle_fade(dist_cam, globals.decal_sun_rgb.w, globals.sun_dir_soft.w), !is_decal_or_shadow && globals.decal_sun_rgb.w > 0.0);
+    let alpha = clamp(mask * in.color.a * soft_fade, 0.0, 1.0);
     if (alpha <= 0.001) {
         discard;
     }
     return vec4<f32>(rgb, alpha);
 }
+
+@fragment
+fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
+    return eval_quad_fragment(in, true);
+}
+
+@fragment
+fn fs_alpha(in: VertexOut) -> @location(0) vec4<f32> {
+    return eval_quad_fragment(in, false);
+}
 "#;
 
 const PHASELOCK_SHADER: &str = r#"
 const TAU: f32 = 6.28318530718;
+const INV_LN2: f32 = 1.44269504;
+const SLAB_BOTTOM_Z: f32 = -262144.0;
 
 struct PhaselockUniform {
     view_proj: mat4x4<f32>,
@@ -1236,9 +1823,64 @@ struct PhaselockUniform {
     color_alpha: vec4<f32>,
     // x = scale_in, y = fade_out, z = sphere_collapse (0.0 -> 0.75 over final 2.0 s), w = pulse
     anim_params: vec4<f32>,
+    // xyz = linear HDR fog inscatter RGB, w = fog_max_opacity [0, 1] (0 disables fog)
+    fog_color_max: vec4<f32>,
+    // x = fog_density, y = fog_height_z, z = fog_height_falloff, w = fog_extinction_distance
+    fog_params: vec4<f32>,
+    // x = fog_start_distance (uu), y = fog_is_slab (1/0), z = soft_particle_range_uu (<= 0 disables), w = reserved
+    fog_extra: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: PhaselockUniform;
+
+fn eval_phaselock_fog_transmittance(world_pos: vec3<f32>) -> f32 {
+    let max_opacity = clamp(u.fog_color_max.w, 0.0, 1.0);
+    let density = u.fog_params.x;
+    if (!(max_opacity > 0.0) || !(density > 0.0 && density <= 3.0e38)) {
+        return 1.0;
+    }
+    let to_frag = world_pos - u.camera_time.xyz;
+    let euclid_dist = length(to_frag);
+    let start_dist = max(u.fog_extra.x, 0.0);
+    let d_eff = max(euclid_dist - start_dist, 0.0);
+    if (!(d_eff > 0.0 && d_eff <= 3.0e38)) {
+        return 1.0;
+    }
+    let eye_z = u.camera_time.z;
+    let dz = to_frag.z;
+    let height_z = u.fog_params.y;
+    let min_t = 1.0 - max_opacity;
+
+    if (u.fog_extra.y > 0.5) {
+        if (height_z <= SLAB_BOTTOM_Z) {
+            return 1.0;
+        }
+        let safe_dz = select(dz, 0.001, abs(dz) < 0.001);
+        let inv_dz = select(1.0 / safe_dz, 1000.0, abs(dz) < 0.001);
+        let t_min = clamp((SLAB_BOTTOM_Z - eye_z) * inv_dz, 0.0, 1.0);
+        let t_max = clamp((height_z - eye_z) * inv_dz, 0.0, 1.0);
+        let path = abs(t_max - t_min) * d_eff;
+        if (!(path > 0.0)) {
+            return 1.0;
+        }
+        let ext_dist = u.fog_params.w;
+        if (ext_dist > 0.0 && path >= ext_dist) {
+            return min_t;
+        }
+        let k = log2(max(1.0 - min(density, 0.999999), 1e-6));
+        let t_raw = clamp(exp2(max(path * k, -60.0)), 0.0, 1.0);
+        return max(t_raw, min_t);
+    }
+
+    let hf = max(u.fog_params.z, 0.0);
+    let d_cam = density * exp2(-clamp((eye_z - height_z) * hf * INV_LN2, -20.0, 20.0));
+    let a = clamp(dz * hf, -20.0, 20.0);
+    let a_safe = select(a, 1.0, abs(a) < 1e-4);
+    let i_line = select((1.0 - exp2(-a_safe * INV_LN2)) / a_safe, 1.0, abs(a) < 1e-4);
+    let tau = max(d_eff * d_cam * i_line, 0.0);
+    let t_raw = clamp(exp2(-min(tau * INV_LN2, 40.0)), 0.0, 1.0);
+    return max(t_raw, min_t);
+}
 
 struct VertexIn {
     @location(0) position: vec3<f32>,
@@ -1397,7 +2039,8 @@ fn fs_phaselock(in: VertexOut) -> @location(0) vec4<f32> {
     if (final_alpha <= 0.002 || peak <= 0.005) {
         discard;
     }
-    return vec4<f32>(min(rgb, vec3<f32>(1.15)), final_alpha);
+    let fog_t = eval_phaselock_fog_transmittance(in.world_pos);
+    return vec4<f32>(min(rgb, vec3<f32>(1.15)) * fog_t, final_alpha);
 }
 "#;
 
@@ -8654,14 +9297,13 @@ pub fn build_impact_decal_vertices_into(state: &VfxState, out: &mut Vec<u8>) -> 
         };
         let fade_t = (remaining / fade_window).clamp(0.0, 1.0);
         let fade = fade_t * fade_t * (3.0 - 2.0 * fade_t);
-        let (shape, color_rgb, base_alpha) = match d.kind {
-            ImpactDecalKind::BulletHole => (SHAPE_DECAL_BULLET_HOLE, [0.38, 0.34, 0.28], 0.94_f32),
-            ImpactDecalKind::ScorchRing => (SHAPE_DECAL_SCORCH_RING, [0.85, 0.36, 0.10], 0.92_f32),
-            ImpactDecalKind::BloodSplat => (SHAPE_DECAL_BLOOD_SPLAT, [0.56, 0.028, 0.025], 0.90_f32),
-            ImpactDecalKind::IceCrack => (SHAPE_DECAL_ICE_CRACK, [0.58, 0.88, 0.98], 0.88_f32),
-            ImpactDecalKind::SnowFootprint => {
-                (SHAPE_DECAL_SNOW_FOOTPRINT, SNOW_FOOTPRINT_COLOR_RGB, 0.48_f32)
-            }
+        let color_rgb = surface_decal_base_rgb(d.kind);
+        let (shape, base_alpha) = match d.kind {
+            ImpactDecalKind::BulletHole => (SHAPE_DECAL_BULLET_HOLE, 0.94_f32),
+            ImpactDecalKind::ScorchRing => (SHAPE_DECAL_SCORCH_RING, 0.92_f32),
+            ImpactDecalKind::BloodSplat => (SHAPE_DECAL_BLOOD_SPLAT, 0.90_f32),
+            ImpactDecalKind::IceCrack => (SHAPE_DECAL_ICE_CRACK, 0.88_f32),
+            ImpactDecalKind::SnowFootprint => (SHAPE_DECAL_SNOW_FOOTPRINT, 0.48_f32),
         };
         let alpha = (base_alpha * fade).clamp(0.0, 1.0);
         push_surface_quad(
@@ -9153,21 +9795,99 @@ fn upload_weather_tex_or_fallback(
     (t, v, false)
 }
 
-fn encode_quad_globals_bytes(view_proj: &Mat4) -> [u8; GLOBALS_BYTES as usize] {
+/// Encodes the 192-byte 16-byte-aligned `Globals` uniform buffer shared by `QUAD_SHADER` and
+/// `WEATHER_SUBUV_SHADER`, including atmospheric HeightFog, persistent decal sun/sky lighting, and
+/// optional soft-particle feathering parameters (all finite-guarded; default structs yield exact
+/// identity no-ops).
+pub fn encode_quad_globals_full_bytes(
+    view_proj: &Mat4,
+    camera_pos: [f32; 3],
+    fog: &VfxAtmosphereFog,
+    decal_lighting: &VfxDecalLighting,
+    soft_range_uu: f32,
+    soft_near_fade_start_uu: f32,
+) -> [u8; GLOBALS_BYTES as usize] {
+    let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let clean_pos = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let reserved = 0.0_f32;
+    let fog_s = fog.sanitized();
+    let decal_s = decal_lighting.sanitized();
     let mut out = [0u8; GLOBALS_BYTES as usize];
-    for (i, v) in view_proj.cols.iter().flatten().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    let mut idx = 0usize;
+    for v in view_proj.cols.iter().flatten() {
+        out[idx * 4..idx * 4 + 4].copy_from_slice(&clean(*v).to_le_bytes());
+        idx += 1;
+    }
+    for v in [
+        // camera_fog_start (offset 64)
+        camera_pos[0],
+        camera_pos[1],
+        camera_pos[2],
+        fog_s.start_distance,
+        // fog_color_max (offset 80)
+        fog_s.color_rgb[0],
+        fog_s.color_rgb[1],
+        fog_s.color_rgb[2],
+        fog_s.max_opacity,
+        // fog_params (offset 96)
+        fog_s.density,
+        fog_s.height_z,
+        fog_s.height_falloff,
+        fog_s.extinction_distance,
+        // flags_decal (offset 112)
+        if fog_s.is_slab { 1.0 } else { 0.0 },
+        if decal_s.enabled { 1.0 } else { 0.0 },
+        decal_s.shadow_visibility,
+        decal_s.min_ambient_floor,
+        // sun_dir_soft (offset 128)
+        decal_s.sun_dir[0],
+        decal_s.sun_dir[1],
+        decal_s.sun_dir[2],
+        clean_pos(soft_range_uu),
+        // decal_sun_rgb (offset 144)
+        decal_s.sun_color_rgb[0],
+        decal_s.sun_color_rgb[1],
+        decal_s.sun_color_rgb[2],
+        clean_pos(soft_near_fade_start_uu),
+        // decal_sky_rgb (offset 160)
+        decal_s.sky_color_rgb[0],
+        decal_s.sky_color_rgb[1],
+        decal_s.sky_color_rgb[2],
+        reserved,
+        // decal_ground_rgb (offset 176)
+        decal_s.ground_color_rgb[0],
+        decal_s.ground_color_rgb[1],
+        decal_s.ground_color_rgb[2],
+        reserved,
+    ] {
+        out[idx * 4..idx * 4 + 4].copy_from_slice(&clean(v).to_le_bytes());
+        idx += 1;
     }
     out
 }
 
-fn encode_phaselock_uniform_bytes(
+#[allow(dead_code)]
+fn encode_quad_globals_bytes(view_proj: &Mat4) -> [u8; GLOBALS_BYTES as usize] {
+    let origin = [0.0_f32; 3];
+    let default_fog = VfxAtmosphereFog::default();
+    let default_decal = VfxDecalLighting::default();
+    encode_quad_globals_full_bytes(view_proj, origin, &default_fog, &default_decal, 0.0_f32, 0.0_f32)
+}
+
+/// Encodes the 176-byte 16-byte-aligned `PhaselockUniform` buffer including atmospheric HeightFog
+/// parameters (finite-guarded; default [`VfxAtmosphereFog`] yields exact `T = 1.0` identity).
+pub fn encode_phaselock_uniform_full_bytes(
     view_proj: &Mat4,
     camera_pos: [f32; 3],
     orb: &PhaselockOrb,
     anim: &PhaselockAnimState,
+    fog: &VfxAtmosphereFog,
+    soft_range_uu: f32,
 ) -> [u8; PHASELOCK_UNIFORM_BYTES as usize] {
     let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
+    let clean_pos = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let reserved = 0.0_f32;
+    let fog_s = fog.sanitized();
     let mut out = [0u8; PHASELOCK_UNIFORM_BYTES as usize];
     let mut idx = 0usize;
     for v in view_proj.cols.iter().flatten() {
@@ -9191,11 +9911,37 @@ fn encode_phaselock_uniform_bytes(
         anim.fade_out,
         anim.sphere_collapse,
         anim.pulse,
+        // fog_color_max (offset 128)
+        fog_s.color_rgb[0],
+        fog_s.color_rgb[1],
+        fog_s.color_rgb[2],
+        fog_s.max_opacity,
+        // fog_params (offset 144)
+        fog_s.density,
+        fog_s.height_z,
+        fog_s.height_falloff,
+        fog_s.extinction_distance,
+        // fog_extra (offset 160)
+        fog_s.start_distance,
+        if fog_s.is_slab { 1.0 } else { 0.0 },
+        clean_pos(soft_range_uu),
+        reserved,
     ] {
         out[idx * 4..idx * 4 + 4].copy_from_slice(&clean(v).to_le_bytes());
         idx += 1;
     }
     out
+}
+
+#[allow(dead_code)]
+fn encode_phaselock_uniform_bytes(
+    view_proj: &Mat4,
+    camera_pos: [f32; 3],
+    orb: &PhaselockOrb,
+    anim: &PhaselockAnimState,
+) -> [u8; PHASELOCK_UNIFORM_BYTES as usize] {
+    let default_fog = VfxAtmosphereFog::default();
+    encode_phaselock_uniform_full_bytes(view_proj, camera_pos, orb, anim, &default_fog, 0.0_f32)
 }
 
 /// Appends horizontal ground-plane directional contact shadow ellipses into an alpha-blended VFX
@@ -9503,6 +10249,13 @@ pub struct VfxRenderer {
     screen_splats_list: Vec<ScreenSnowSplat>,
     ambient_alpha_quads: Vec<AmbientQuad>,
     ambient_add_quads: Vec<AmbientQuad>,
+
+    // Wave 38 atmospheric HeightFog, surface decal sun/sky lighting, and soft-particle state
+    // (defaulting to disabled/identity so existing callers observe zero behavior change).
+    atmosphere_fog: VfxAtmosphereFog,
+    decal_lighting: VfxDecalLighting,
+    soft_particle_range_uu: f32,
+    soft_near_fade_start_uu: f32,
 }
 
 impl VfxRenderer {
@@ -9532,7 +10285,7 @@ impl VfxRenderer {
                 label: Some("vfx globals"),
                 entries: &[wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -9663,7 +10416,7 @@ impl VfxRenderer {
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState {
                 module: &quad_shader,
-                entry_point: Some("fs_main"),
+                entry_point: Some("fs_alpha"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
@@ -10084,7 +10837,49 @@ impl VfxRenderer {
             screen_splats_list: Vec::with_capacity(MAX_SCREEN_SNOW_SPLATS),
             ambient_alpha_quads: Vec::with_capacity(MAX_AMBIENT_QUADS),
             ambient_add_quads: Vec::with_capacity(MAX_AMBIENT_QUADS),
+            atmosphere_fog: VfxAtmosphereFog::default(),
+            decal_lighting: VfxDecalLighting::default(),
+            soft_particle_range_uu: 0.0,
+            soft_near_fade_start_uu: 0.0,
         })
+    }
+
+    /// Configures atmospheric HeightFog parameters applied to world-space additive VFX, alpha-blended
+    /// VFX/weather/decals, and the 3D Phaselock vortex. Passing [`VfxAtmosphereFog::default()`]
+    /// restores exact identity (`T = 1.0`).
+    pub fn set_atmosphere_fog(&mut self, fog: VfxAtmosphereFog) {
+        self.atmosphere_fog = fog.sanitized();
+    }
+
+    /// Returns the currently configured atmospheric HeightFog parameters.
+    pub fn atmosphere_fog(&self) -> VfxAtmosphereFog {
+        self.atmosphere_fog
+    }
+
+    /// Configures local sun/sky hemisphere lighting and directional shadow visibility for persistent
+    /// surface decals (`BulletHole`, `ScorchRing`, `BloodSplat`, `IceCrack`, `SnowFootprint`;
+    /// **UNVERIFIED** host-side tuning). Passing [`VfxDecalLighting::default()`] restores exact
+    /// identity (`[1.0, 1.0, 1.0]`).
+    pub fn set_decal_lighting(&mut self, lighting: VfxDecalLighting) {
+        self.decal_lighting = lighting.sanitized();
+    }
+
+    /// Returns the currently configured surface decal lighting parameters.
+    pub fn decal_lighting(&self) -> VfxDecalLighting {
+        self.decal_lighting
+    }
+
+    /// Configures optional soft-particle feathering range (`soft_range_uu`) and camera-near fade start
+    /// (`near_fade_start_uu`, **UNVERIFIED** host approximation). Values `<= 0.0` or non-finite disable
+    /// soft-particle fading cleanly (exact `1.0` identity).
+    pub fn set_soft_particle_range(&mut self, soft_range_uu: f32, near_fade_start_uu: f32) {
+        self.soft_particle_range_uu = if soft_range_uu.is_finite() && soft_range_uu > 0.0 { soft_range_uu } else { 0.0 };
+        self.soft_near_fade_start_uu = if near_fade_start_uu.is_finite() && near_fade_start_uu > 0.0 { near_fade_start_uu } else { 0.0 };
+    }
+
+    /// Returns the currently configured soft-particle feathering range in uu (`0.0` = disabled).
+    pub fn soft_particle_range_uu(&self) -> f32 {
+        self.soft_particle_range_uu
     }
 
     /// Uploads cooked `Glacial_P.upk` Cascade SubUV weather textures (`Snow_Flakes_Dif` 4×4,
@@ -10317,7 +11112,14 @@ impl VfxRenderer {
         )?;
         let decal_quads = build_impact_decal_vertices_into(state, &mut self.decal_scratch);
 
-        let mat_bytes = encode_quad_globals_bytes(view_proj);
+        let mat_bytes = encode_quad_globals_full_bytes(
+            view_proj,
+            camera_pos,
+            &self.atmosphere_fog,
+            &self.decal_lighting,
+            self.soft_particle_range_uu,
+            self.soft_near_fade_start_uu,
+        );
         queue.write_buffer(&self.quad_globals, 0, &mat_bytes);
         if !self.quad_scratch.is_empty() {
             queue.write_buffer(&self.quad_vertex_buffer, 0, &self.quad_scratch);
@@ -10434,7 +11236,14 @@ impl VfxRenderer {
                 && anim.effective_radius.is_finite()
                 && anim.effective_radius > 0.0
             {
-                let uniform_bytes = encode_phaselock_uniform_bytes(view_proj, camera_pos, orb, &anim);
+                let uniform_bytes = encode_phaselock_uniform_full_bytes(
+                    view_proj,
+                    camera_pos,
+                    orb,
+                    &anim,
+                    &self.atmosphere_fog,
+                    self.soft_particle_range_uu,
+                );
                 queue.write_buffer(&self.phaselock_uniform, 0, &uniform_bytes);
                 self.phaselock_active = true;
             } else {
@@ -10570,6 +11379,7 @@ impl VfxRenderer {
 }
 
 mod surface_impacts;
+pub use surface_impacts::surface_decal_base_rgb;
 
 #[cfg(test)]
 mod tests;
@@ -11753,5 +12563,63 @@ mod phaselock_vfx_tests {
         assert!(gyro.muzzle_flash_count() >= 1);
         assert!(gyro.tracer_count() >= 1);
         assert!(gyro.combat_alpha_particle_count() >= 2);
+    }
+
+    #[test]
+    fn wave38_all_three_vfx_wgsl_shaders_pass_naga_validation_with_exact_uniform_spans() {
+        let cases: [(&str, &str, &str, u64); 3] = [
+            ("QUAD_SHADER", QUAD_SHADER, "Globals", VFX_QUAD_GLOBALS_BYTES),
+            (
+                "WEATHER_SUBUV_SHADER",
+                WEATHER_SUBUV_SHADER,
+                "Globals",
+                VFX_QUAD_GLOBALS_BYTES,
+            ),
+            (
+                "PHASELOCK_SHADER",
+                PHASELOCK_SHADER,
+                "PhaselockUniform",
+                VFX_PHASELOCK_UNIFORM_BYTES,
+            ),
+        ];
+
+        for (label, source, struct_name, expected_bytes) in cases {
+            let parsed = wgpu::naga::front::wgsl::parse_str(source);
+            assert!(
+                parsed.is_ok(),
+                "{label} failed Naga WGSL parse: {:?}",
+                parsed.err().map(|e| e.emit_to_string(source))
+            );
+            if let Ok(module) = parsed {
+                let mut validator = wgpu::naga::valid::Validator::new(
+                    wgpu::naga::valid::ValidationFlags::all(),
+                    wgpu::naga::valid::Capabilities::default(),
+                );
+                let valid = validator.validate(&module);
+                assert!(
+                    valid.is_ok(),
+                    "{label} failed Naga WGSL validation: {:?}",
+                    valid.err().map(|e| e.emit_to_string(source))
+                );
+
+                let found = module
+                    .types
+                    .iter()
+                    .find(|(_, ty)| ty.name.as_deref() == Some(struct_name));
+                assert!(found.is_some(), "{label} missing uniform struct {struct_name}");
+                if let Some((_, ty)) = found {
+                    if let wgpu::naga::TypeInner::Struct { span, .. } = &ty.inner {
+                        assert_eq!(
+                            u64::from(*span),
+                            expected_bytes,
+                            "{label} {struct_name} Naga span must match {expected_bytes} bytes"
+                        );
+                        assert_eq!(*span % 16, 0, "{label} {struct_name} must be 16-byte aligned");
+                    } else {
+                        assert!(false, "{label} {struct_name} must be a struct");
+                    }
+                }
+            }
+        }
     }
 }
