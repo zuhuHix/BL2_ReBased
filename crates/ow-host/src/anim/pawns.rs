@@ -50,6 +50,10 @@ use super::math::{Quat, conjugate, mul, nlerp, normalize, rotate};
 use super::pose::{Local, Pose, Skeleton, Wrap};
 use super::skin::skin_matrices;
 use super::tree::eval::DriverState;
+pub use super::tree::data::{
+    BossChoreoAnimState, BossChoreoBlendState, BossChoreoWeights, FirstHourBossKind,
+};
+pub use super::tree::eval::{AdditiveBoneDelta, apply_additive_flinch_overlay};
 use super::tree::report::{library, locate};
 use super::tree::{
     ClipLibrary, Driver, EvalError, Inputs, Kind, Node, TreeDef, Unsupported, load_tree,
@@ -1776,6 +1780,741 @@ pub fn apply_death_collapse_to_pose(
         return skeleton.pose_from_locals(locals);
     }
     Ok(collapsed)
+}
+
+// --- Wave 15: Directional Hit-Flinch, Elemental Agony Collapse & Boss Choreo Pose Hooks (UNVERIFIED) ---
+
+/// Distinction between headshot/crit snap-back, torso flinch, and directional staggers so enemies
+/// visibly recoil according to impact zone without breaking lower-body locomotion cycles
+/// (**UNVERIFIED** clean-room host tuning).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum EnemyHitReactionKind {
+    /// Sharp high-weight head/neck snap-back on critical hits or headshots.
+    CritHeadSnap,
+    /// Moderate upper-spine/chest recoil on body hits.
+    #[default]
+    TorsoFlinch,
+    /// Heavy backward stagger across upper spine, chest, neck, and head.
+    StaggerBackward,
+    /// Lateral stagger tilting upper torso sideways away from flanking/explosive impact.
+    StaggerSide,
+}
+
+impl EnemyHitReactionKind {
+    /// All enemy hit-reaction categories in deterministic order.
+    pub const ALL: [Self; 4] = [
+        Self::CritHeadSnap,
+        Self::TorsoFlinch,
+        Self::StaggerBackward,
+        Self::StaggerSide,
+    ];
+
+    /// Exponential decay rate (`lambda` in `exp(-lambda * t)`) controlling recoil snap-back speed
+    /// (**UNVERIFIED** host tuning).
+    pub const fn decay_rate(self) -> f32 {
+        match self {
+            Self::CritHeadSnap => 11.0,
+            Self::TorsoFlinch => 9.5,
+            Self::StaggerBackward => 6.0,
+            Self::StaggerSide => 6.5,
+        }
+    }
+
+    /// Maximum active duration in seconds before the overlay snaps cleanly to inactive
+    /// (**UNVERIFIED** host tuning).
+    pub const fn max_duration_s(self) -> f32 {
+        match self {
+            Self::CritHeadSnap => 0.34,
+            Self::TorsoFlinch => 0.30,
+            Self::StaggerBackward => 0.55,
+            Self::StaggerSide => 0.50,
+        }
+    }
+
+    /// Maximum additive tilt angle in radians (**UNVERIFIED** host tuning).
+    pub const fn max_angle_rad(self) -> f32 {
+        match self {
+            Self::CritHeadSnap => 0.56,
+            Self::TorsoFlinch => 0.28,
+            Self::StaggerBackward => 0.44,
+            Self::StaggerSide => 0.38,
+        }
+    }
+
+    /// Maximum mesh-space recoil offset in uu (**UNVERIFIED** host tuning).
+    pub const fn max_recoil_uu(self) -> f32 {
+        match self {
+            Self::CritHeadSnap => 6.0,
+            Self::TorsoFlinch => 4.5,
+            Self::StaggerBackward => 10.0,
+            Self::StaggerSide => 8.5,
+        }
+    }
+
+    /// Bone-mask weight (`0.0..=1.0`) for `bone_name`. Lower-body and locomotion bones always
+    /// return exact `0.0` so walking/running cycles remain intact (**UNVERIFIED** host mapping).
+    pub fn bone_weight(self, bone_name: &str) -> f32 {
+        let low = bone_name.to_ascii_lowercase();
+        if low.contains("root")
+            || low.contains("pelvis")
+            || low.contains("hip")
+            || low.contains("thigh")
+            || low.contains("calf")
+            || low.contains("shin")
+            || low.contains("knee")
+            || low.contains("foot")
+            || low.contains("toe")
+            || low.contains("ankle")
+            || low.contains("leg")
+        {
+            return 0.0;
+        }
+        let is_head = low.contains("head");
+        let is_neck = low.contains("neck");
+        let is_upper_spine = low.contains("spine2")
+            || low.contains("spine_2")
+            || low.contains("spine3")
+            || low.contains("spine_3")
+            || low.contains("chest")
+            || low.contains("upperbody")
+            || low.contains("ribcage");
+        let is_spine = is_upper_spine || low.contains("spine") || low.contains("torso");
+
+        match self {
+            Self::CritHeadSnap => {
+                if is_head {
+                    1.0
+                } else if is_neck {
+                    0.70
+                } else if is_upper_spine {
+                    0.28
+                } else if is_spine {
+                    0.15
+                } else {
+                    0.0
+                }
+            }
+            Self::TorsoFlinch => {
+                if is_upper_spine {
+                    0.85
+                } else if is_spine {
+                    0.60
+                } else if is_neck {
+                    0.35
+                } else if is_head {
+                    0.25
+                } else {
+                    0.0
+                }
+            }
+            Self::StaggerBackward | Self::StaggerSide => {
+                if is_upper_spine {
+                    1.0
+                } else if is_spine {
+                    0.85
+                } else if is_neck {
+                    0.50
+                } else if is_head {
+                    0.40
+                } else {
+                    0.0
+                }
+            }
+        }
+    }
+}
+
+/// Evaluated per-frame directional hit-flinch additive sample (**UNVERIFIED** host tuning).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EnemyHitFlinchSample {
+    /// `true` while an additive hit-flinch reaction is active.
+    pub active: bool,
+    /// Reaction category driving bone-mask weights and decay rate.
+    pub kind: EnemyHitReactionKind,
+    /// Exponentially decayed intensity in `0.0..=1.0`.
+    pub intensity: f32,
+    /// Clamped mesh-space tilt angle in radians (`0.0..=kind.max_angle_rad()`).
+    pub angle_rad: f32,
+    /// Unit horizontal push direction `[dx, dy]` in pawn-local space.
+    pub dir_xy: [f32; 2],
+    /// Damped mesh-space recoil offset in uu.
+    pub recoil_local_uu: [f32; 3],
+    /// Elapsed seconds since trigger.
+    pub elapsed_s: f32,
+}
+
+impl Default for EnemyHitFlinchSample {
+    fn default() -> Self {
+        Self {
+            active: false,
+            kind: EnemyHitReactionKind::TorsoFlinch,
+            intensity: 0.0,
+            angle_rad: 0.0,
+            dir_xy: [-1.0, 0.0],
+            recoil_local_uu: [0.0; 3],
+            elapsed_s: 0.0,
+        }
+    }
+}
+
+/// Bounded, `Send + Sync` directional hit-flinch controller using finite-guarded exponential
+/// decay (**UNVERIFIED** clean-room host tuning).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnemyHitFlinchState {
+    active: bool,
+    kind: EnemyHitReactionKind,
+    initial_strength: f32,
+    elapsed_s: f32,
+    dir_xy: [f64; 2],
+}
+
+impl Default for EnemyHitFlinchState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EnemyHitFlinchState {
+    /// Creates an idle hit-flinch controller.
+    pub fn new() -> Self {
+        Self {
+            active: false,
+            kind: EnemyHitReactionKind::TorsoFlinch,
+            initial_strength: 0.0,
+            elapsed_s: 0.0,
+            dir_xy: [-1.0, 0.0],
+        }
+    }
+
+    /// Triggers a directional hit-flinch reaction. Rejects non-finite or non-positive `strength`.
+    /// Non-finite or zero `hit_dir_local` falls back cleanly to backward `[-1.0, 0.0]`.
+    pub fn trigger(
+        &mut self,
+        kind: EnemyHitReactionKind,
+        hit_dir_local: [f32; 3],
+        strength: f32,
+    ) -> bool {
+        if !strength.is_finite() || strength <= 0.0 {
+            return false;
+        }
+        let dir = match kind {
+            EnemyHitReactionKind::StaggerBackward => {
+                let d = normalize_horizontal_dir_local(hit_dir_local);
+                // Ensure backward bias when input direction is neutral.
+                if d[0] > 0.25 { [-d[0], d[1]] } else { d }
+            }
+            EnemyHitReactionKind::StaggerSide => {
+                let d = normalize_horizontal_dir_local(hit_dir_local);
+                // Bias sideways perpendicular if impact is purely axial.
+                if d[1].abs() < 0.15 { [0.15, 0.988_686] } else { d }
+            }
+            EnemyHitReactionKind::CritHeadSnap | EnemyHitReactionKind::TorsoFlinch => {
+                normalize_horizontal_dir_local(hit_dir_local)
+            }
+        };
+        self.kind = kind;
+        self.initial_strength = strength.clamp(0.0, 1.0);
+        self.elapsed_s = 0.0;
+        self.dir_xy = dir;
+        self.active = true;
+        true
+    }
+
+    /// Advances the exponential decay clock by `dt_sec` seconds (ignoring `0`, negative, `NaN`,
+    /// or `Inf`; clamping hitch steps to `10.0 s`) and returns the current sample.
+    pub fn tick(&mut self, dt_sec: f32) -> EnemyHitFlinchSample {
+        if self.active && dt_sec.is_finite() && dt_sec > 0.0 {
+            self.elapsed_s = (self.elapsed_s + dt_sec.min(10.0)).min(self.kind.max_duration_s());
+            if self.elapsed_s >= self.kind.max_duration_s() {
+                self.active = false;
+            }
+        }
+        let sample = self.sample();
+        if self.active && sample.intensity < 1e-3 {
+            self.active = false;
+            return EnemyHitFlinchSample {
+                kind: self.kind,
+                ..EnemyHitFlinchSample::default()
+            };
+        }
+        sample
+    }
+
+    /// Evaluates the current exponentially decayed hit-flinch sample without mutating state.
+    pub fn sample(&self) -> EnemyHitFlinchSample {
+        if !self.active {
+            return EnemyHitFlinchSample {
+                kind: self.kind,
+                ..EnemyHitFlinchSample::default()
+            };
+        }
+        let t = if self.elapsed_s.is_finite() && self.elapsed_s >= 0.0 {
+            f64::from(self.elapsed_s)
+        } else {
+            0.0
+        };
+        let lambda = f64::from(self.kind.decay_rate());
+        let decay = exp_f64(-lambda * t);
+        let intensity_f64 = if decay.is_finite() {
+            (f64::from(self.initial_strength.clamp(0.0, 1.0)) * decay).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let angle = (intensity_f64 * f64::from(self.kind.max_angle_rad()))
+            .clamp(0.0, f64::from(self.kind.max_angle_rad()));
+        let recoil_mag = (intensity_f64 * f64::from(self.kind.max_recoil_uu()))
+            .clamp(0.0, f64::from(self.kind.max_recoil_uu()));
+        EnemyHitFlinchSample {
+            active: true,
+            kind: self.kind,
+            intensity: intensity_f64 as f32,
+            angle_rad: angle as f32,
+            dir_xy: [self.dir_xy[0] as f32, self.dir_xy[1] as f32],
+            recoil_local_uu: [
+                (recoil_mag * self.dir_xy[0]) as f32,
+                (recoil_mag * self.dir_xy[1]) as f32,
+                0.0,
+            ],
+            elapsed_s: t as f32,
+        }
+    }
+
+    /// Whether a hit-flinch overlay is currently active.
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Resets back to inactive.
+    pub fn reset(&mut self) {
+        self.active = false;
+        self.initial_strength = 0.0;
+        self.elapsed_s = 0.0;
+    }
+}
+
+/// Applies an [`EnemyHitFlinchSample`] onto `pose` through [`apply_additive_flinch_overlay`]
+/// using bone-category weights so head/neck/upper-spine recoil without modifying lower-body
+/// locomotion bones (**UNVERIFIED** host additive pose layer).
+pub fn apply_enemy_hit_flinch_to_pose(
+    skeleton: &Skeleton,
+    pose: &Pose,
+    sample: &EnemyHitFlinchSample,
+) -> Result<Pose, super::pose::AnimError> {
+    if !sample.active
+        || !(sample.intensity.is_finite() && sample.intensity > 1e-6)
+        || !(sample.angle_rad.is_finite() && sample.angle_rad.abs() > 1e-6)
+        || pose.locals.is_empty()
+    {
+        return Ok(pose.clone());
+    }
+
+    let dir_xy = normalize_horizontal_dir_local([sample.dir_xy[0], sample.dir_xy[1], 0.0]);
+    let q_tilt = tilt_quat_towards_xy(dir_xy, f64::from(sample.angle_rad));
+    let recoil = if sample.recoil_local_uu.iter().all(|c| c.is_finite()) {
+        [
+            f64::from(sample.recoil_local_uu[0]),
+            f64::from(sample.recoil_local_uu[1]),
+            f64::from(sample.recoil_local_uu[2]),
+        ]
+    } else {
+        [0.0; 3]
+    };
+
+    let deltas: Vec<AdditiveBoneDelta> = skeleton
+        .names
+        .iter()
+        .map(|name| {
+            let w = f64::from(sample.kind.bone_weight(name));
+            if w <= 1e-6 {
+                AdditiveBoneDelta::identity()
+            } else {
+                // Only apply recoil translation on upper-spine bones to avoid shearing the neck.
+                let low = name.to_ascii_lowercase();
+                let t = if low.contains("spine") || low.contains("torso") || low.contains("chest") {
+                    recoil
+                } else {
+                    [0.0; 3]
+                };
+                AdditiveBoneDelta::new(q_tilt, t, w)
+            }
+        })
+        .collect();
+
+    let mut locals = pose.locals.clone();
+    let _ = apply_additive_flinch_overlay(skeleton, &mut locals, &deltas);
+    skeleton.pose_from_locals(locals)
+}
+
+/// Death collapse & elemental agony curve style aligned with Wave 14 `#1377`
+/// `ElementalDeathDissolveState` durations (`1.1–1.6 s`; **UNVERIFIED** clean-room host tuning).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DeathCollapseStyle {
+    /// Standard grounded slump/fall (`1.20 s`).
+    #[default]
+    NormalSlump,
+    /// High-frequency electrocution tremor jitter while collapsing (`1.45 s`).
+    ElectrocutionTremor,
+    /// Corrosive agony forward hunch while dissolving/collapsing (`1.60 s`).
+    CorrosiveHunch,
+    /// Explosive knockback ballistic arc and tumble (`1.10 s`).
+    ExplosiveKnockbackTumble,
+}
+
+impl DeathCollapseStyle {
+    /// All death collapse & elemental agony styles in deterministic order.
+    pub const ALL: [Self; 4] = [
+        Self::NormalSlump,
+        Self::ElectrocutionTremor,
+        Self::CorrosiveHunch,
+        Self::ExplosiveKnockbackTumble,
+    ];
+
+    /// Total collapse duration in seconds (`1.10..=1.60 s`, aligned with Wave 14 `#1377`
+    /// `ElementalDeathDissolveState`; **UNVERIFIED** host tuning).
+    pub const fn duration_s(self) -> f32 {
+        match self {
+            Self::NormalSlump => 1.20,
+            Self::ElectrocutionTremor => 1.45,
+            Self::CorrosiveHunch => 1.60,
+            Self::ExplosiveKnockbackTumble => 1.10,
+        }
+    }
+
+    /// Target ground-collapse root tilt angle in radians (**UNVERIFIED** host tuning).
+    pub const fn target_fall_angle_rad(self) -> f32 {
+        match self {
+            Self::NormalSlump => 85.0 * std::f32::consts::PI / 180.0,
+            Self::ElectrocutionTremor => 84.0 * std::f32::consts::PI / 180.0,
+            Self::CorrosiveHunch => 78.0 * std::f32::consts::PI / 180.0,
+            Self::ExplosiveKnockbackTumble => 92.0 * std::f32::consts::PI / 180.0,
+        }
+    }
+}
+
+/// Evaluated per-frame death collapse & elemental agony curve sample (**UNVERIFIED** host tuning).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElementalAgonySample {
+    pub active: bool,
+    pub style: DeathCollapseStyle,
+    /// Monotonic frame-rate-independent collapse progress in `0.0..=1.0`.
+    pub progress: f32,
+    /// Collapse duration in seconds (`1.10..=1.60 s` default).
+    pub duration_s: f32,
+    /// Elapsed collapse time in seconds.
+    pub elapsed_s: f32,
+    /// Root fall tilt angle in radians.
+    pub fall_angle_rad: f32,
+    /// Unit quaternion tipping local `+Z` along `fall_dir_local` by `fall_angle_rad`.
+    pub fall_quat: Quat,
+    /// Forward spine hunch angle in radians (pronounced for [`DeathCollapseStyle::CorrosiveHunch`]).
+    pub spine_hunch_rad: f32,
+    /// High-frequency decaying electrocution tremor angle in radians (non-zero for
+    /// [`DeathCollapseStyle::ElectrocutionTremor`] while collapsing).
+    pub tremor_offset_rad: f32,
+    /// Knockback slide/arc translation in pawn-local uu (pronounced for
+    /// [`DeathCollapseStyle::ExplosiveKnockbackTumble`]).
+    pub knockback_offset_local_uu: [f32; 3],
+    /// Ground clearance lift in uu preventing floor sinking.
+    pub root_lift_uu: f32,
+    /// `true` once `progress >= 1.0`.
+    pub complete: bool,
+}
+
+impl Default for ElementalAgonySample {
+    fn default() -> Self {
+        Self {
+            active: false,
+            style: DeathCollapseStyle::NormalSlump,
+            progress: 0.0,
+            duration_s: DeathCollapseStyle::NormalSlump.duration_s(),
+            elapsed_s: 0.0,
+            fall_angle_rad: 0.0,
+            fall_quat: [0.0, 0.0, 0.0, 1.0],
+            spine_hunch_rad: 0.0,
+            tremor_offset_rad: 0.0,
+            knockback_offset_local_uu: [0.0; 3],
+            root_lift_uu: 0.0,
+            complete: false,
+        }
+    }
+}
+
+/// Frame-rate-independent death collapse & elemental agony curve controller (`1.1–1.6 s`,
+/// NaN/Inf/zero-dt safe; **UNVERIFIED** clean-room host tuning).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElementalAgonyState {
+    active: bool,
+    style: DeathCollapseStyle,
+    elapsed_s: f32,
+    duration_s: f32,
+    dir_xy: [f64; 2],
+}
+
+impl Default for ElementalAgonyState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ElementalAgonyState {
+    /// Creates an inactive elemental agony collapse controller.
+    pub fn new() -> Self {
+        Self {
+            active: false,
+            style: DeathCollapseStyle::NormalSlump,
+            elapsed_s: 0.0,
+            duration_s: DeathCollapseStyle::NormalSlump.duration_s(),
+            dir_xy: [-1.0, 0.0],
+        }
+    }
+
+    /// Triggers a collapse of `style` falling along `fall_dir_local`. Idempotent once active.
+    pub fn trigger(&mut self, style: DeathCollapseStyle, fall_dir_local: [f32; 3]) -> bool {
+        if self.active {
+            return false;
+        }
+        self.style = style;
+        self.duration_s = style.duration_s();
+        self.elapsed_s = 0.0;
+        self.dir_xy = normalize_horizontal_dir_local(fall_dir_local);
+        self.active = true;
+        true
+    }
+
+    /// Advances the collapse timer by `dt_sec` seconds (ignoring `0`, negative, `NaN`, or `Inf`;
+    /// clamping hitch steps to `10.0 s`) and returns the current sample.
+    pub fn tick(&mut self, dt_sec: f32) -> ElementalAgonySample {
+        if self.active && dt_sec.is_finite() && dt_sec > 0.0 {
+            self.elapsed_s = (self.elapsed_s + dt_sec.min(10.0)).min(self.duration_s);
+        }
+        self.sample()
+    }
+
+    /// Evaluates the current collapse & elemental agony sample without mutating state.
+    pub fn sample(&self) -> ElementalAgonySample {
+        if !self.active {
+            return ElementalAgonySample {
+                style: self.style,
+                duration_s: self.duration_s,
+                ..ElementalAgonySample::default()
+            };
+        }
+        let dur = if self.duration_s.is_finite() && self.duration_s > 0.0 {
+            f64::from(self.duration_s)
+        } else {
+            f64::from(self.style.duration_s())
+        };
+        let elapsed = if self.elapsed_s.is_finite() && self.elapsed_s >= 0.0 {
+            f64::from(self.elapsed_s).min(dur)
+        } else {
+            0.0
+        };
+        let u = (elapsed / dur).clamp(0.0, 1.0);
+        let progress = monotonic_collapse_progress(u);
+        let fall_angle = f64::from(self.style.target_fall_angle_rad()) * progress;
+        let cos_a = cos_f64(fall_angle);
+        let root_lift = f64::from(DEFAULT_CORPSE_GROUND_RADIUS_UU) * (1.0 - cos_a);
+
+        let (spine_hunch_rad, tremor_offset_rad, knockback_offset_local_uu) = match self.style {
+            DeathCollapseStyle::NormalSlump => (0.18 * progress, 0.0, [0.0; 3]),
+            DeathCollapseStyle::ElectrocutionTremor => {
+                // High-frequency spasm jitter strongest during the first 75% of the collapse,
+                // decaying cleanly to 0.0 at rest (**UNVERIFIED**).
+                let env = (1.0 - u).max(0.0) * (1.0 - u).max(0.0);
+                let tremor = 0.20 * env * sin_f64(elapsed * 48.0);
+                let t = if tremor.is_finite() { tremor } else { 0.0 };
+                (0.14 * progress, t, [0.0; 3])
+            }
+            DeathCollapseStyle::CorrosiveHunch => {
+                // Pronounced forward curling hunch peaking early as acid eats through armor/flesh.
+                let hunch = 0.58 * (1.0 - exp_f64(-3.8 * u)).clamp(0.0, 1.0);
+                (hunch, 0.0, [0.0; 3])
+            }
+            DeathCollapseStyle::ExplosiveKnockbackTumble => {
+                // Ballistic arc (rises then lands at u = 1.0) + horizontal knockback slide.
+                let slide = 68.0 * (1.0 - exp_f64(-3.0 * u)).clamp(0.0, 1.0);
+                let arc_z = 38.0 * sin_f64(std::f64::consts::PI * u).max(0.0);
+                let z = if arc_z.is_finite() { arc_z } else { 0.0 };
+                (
+                    0.08 * progress,
+                    0.0,
+                    [
+                        (slide * self.dir_xy[0]) as f32,
+                        (slide * self.dir_xy[1]) as f32,
+                        z as f32,
+                    ],
+                )
+            }
+        };
+
+        let fall_quat = tilt_quat_towards_xy(self.dir_xy, fall_angle + tremor_offset_rad * 0.35);
+
+        ElementalAgonySample {
+            active: true,
+            style: self.style,
+            progress: progress as f32,
+            duration_s: dur as f32,
+            elapsed_s: elapsed as f32,
+            fall_angle_rad: fall_angle as f32,
+            fall_quat,
+            spine_hunch_rad: spine_hunch_rad as f32,
+            tremor_offset_rad: tremor_offset_rad as f32,
+            knockback_offset_local_uu,
+            root_lift_uu: root_lift as f32,
+            complete: progress >= 1.0 - 1e-6,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub const fn style(&self) -> DeathCollapseStyle {
+        self.style
+    }
+
+    pub fn reset(&mut self) {
+        self.active = false;
+        self.elapsed_s = 0.0;
+    }
+}
+
+/// Applies an [`ElementalAgonySample`] onto `pose` with root fall/tumble, spine hunch/tremor
+/// additive modulation, and a zero-floor-sinking clamp (`min_z >= 0.0`; **UNVERIFIED**).
+pub fn apply_elemental_agony_to_pose(
+    skeleton: &Skeleton,
+    pose: &Pose,
+    sample: &ElementalAgonySample,
+) -> Result<Pose, super::pose::AnimError> {
+    if !sample.active || pose.locals.is_empty() {
+        return Ok(pose.clone());
+    }
+    let mut locals = pose.locals.clone();
+    let root_rot = normalize(mul(sample.fall_quat, locals[0].rotation)).unwrap_or(locals[0].rotation);
+    let pivot_xy = [locals[0].translation[0], locals[0].translation[1]];
+    let rel_rot = rotate(sample.fall_quat, [0.0, 0.0, locals[0].translation[2]]);
+    let kb = if sample.knockback_offset_local_uu.iter().all(|c| c.is_finite()) {
+        [
+            f64::from(sample.knockback_offset_local_uu[0]),
+            f64::from(sample.knockback_offset_local_uu[1]),
+            f64::from(sample.knockback_offset_local_uu[2]),
+        ]
+    } else {
+        [0.0; 3]
+    };
+    let lift = if sample.root_lift_uu.is_finite() {
+        f64::from(sample.root_lift_uu)
+    } else {
+        0.0
+    };
+    locals[0].rotation = root_rot;
+    locals[0].translation = [
+        pivot_xy[0] + rel_rot[0] + kb[0],
+        pivot_xy[1] + rel_rot[1] + kb[1],
+        rel_rot[2] + lift + kb[2],
+    ];
+
+    // Layer spine hunch and electrocution tremor onto upper-body bones via additive overlay.
+    let hunch = if sample.spine_hunch_rad.is_finite() {
+        f64::from(sample.spine_hunch_rad)
+    } else {
+        0.0
+    };
+    let tremor = if sample.tremor_offset_rad.is_finite() {
+        f64::from(sample.tremor_offset_rad)
+    } else {
+        0.0
+    };
+    if hunch.abs() > 1e-6 || tremor.abs() > 1e-6 {
+        let q_hunch = tilt_quat_towards_xy([1.0, 0.0], hunch);
+        let q_tremor = tilt_quat_towards_xy([0.0, 1.0], tremor);
+        let q_combined = normalize(mul(q_hunch, q_tremor)).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let deltas: Vec<AdditiveBoneDelta> = skeleton
+            .names
+            .iter()
+            .map(|name| {
+                let low = name.to_ascii_lowercase();
+                if low.contains("spine") || low.contains("torso") || low.contains("chest") {
+                    AdditiveBoneDelta::new(q_combined, [0.0; 3], 0.85)
+                } else if low.contains("neck") || low.contains("head") {
+                    AdditiveBoneDelta::new(q_combined, [0.0; 3], 0.55)
+                } else {
+                    AdditiveBoneDelta::identity()
+                }
+            })
+            .collect();
+        let _ = apply_additive_flinch_overlay(skeleton, &mut locals, &deltas);
+    }
+
+    let collapsed = skeleton.pose_from_locals(locals.clone())?;
+    let min_z = collapsed
+        .model
+        .iter()
+        .map(|m| m.translation[2])
+        .fold(f64::INFINITY, f64::min);
+    if min_z.is_finite() && min_z < 0.0 {
+        locals[0].translation[2] += -min_z;
+        return skeleton.pose_from_locals(locals);
+    }
+    Ok(collapsed)
+}
+
+/// Applies subtle procedural upper-body choreography offsets for [`BossChoreoWeights`]
+/// (`IntroRoar` throws head/chest back, `PhaseTaunt` flares upright, `StaggerRecover` dips
+/// forward, `Defeated` slumps down; `Idle` leaves `pose` unchanged; **UNVERIFIED**).
+pub fn apply_boss_choreo_to_pose(
+    skeleton: &Skeleton,
+    pose: &Pose,
+    weights: &BossChoreoWeights,
+    time_in_state_s: f32,
+) -> Result<Pose, super::pose::AnimError> {
+    if pose.locals.is_empty() {
+        return Ok(pose.clone());
+    }
+    let t = if time_in_state_s.is_finite() && time_in_state_s >= 0.0 {
+        f64::from(time_in_state_s)
+    } else {
+        0.0
+    };
+    let clean_w = |w: f32| if w.is_finite() && w > 0.0 { f64::from(w.clamp(0.0, 1.0)) } else { 0.0 };
+    let w_roar = clean_w(weights.intro_roar);
+    let w_taunt = clean_w(weights.phase_taunt);
+    let w_recover = clean_w(weights.stagger_recover);
+    let w_defeat = clean_w(weights.defeated);
+
+    let roar_pulse = 1.0 + 0.12 * sin_f64(t * 9.0);
+    let pitch = -0.34 * w_roar * roar_pulse
+        + -0.18 * w_taunt
+        + 0.28 * w_recover
+        + 0.72 * w_defeat;
+    let total_active = (w_roar + w_taunt + w_recover + w_defeat).clamp(0.0, 1.0);
+    if total_active <= 1e-6 || !pitch.is_finite() || pitch.abs() <= 1e-6 {
+        return Ok(pose.clone());
+    }
+
+    let q_choreo = tilt_quat_towards_xy([1.0, 0.0], pitch);
+    let deltas: Vec<AdditiveBoneDelta> = skeleton
+        .names
+        .iter()
+        .map(|name| {
+            let low = name.to_ascii_lowercase();
+            if low.contains("spine") || low.contains("torso") || low.contains("chest") {
+                AdditiveBoneDelta::new(q_choreo, [0.0; 3], 0.85 * total_active)
+            } else if low.contains("neck") || low.contains("head") {
+                AdditiveBoneDelta::new(q_choreo, [0.0; 3], 0.65 * total_active)
+            } else {
+                AdditiveBoneDelta::identity()
+            }
+        })
+        .collect();
+
+    let mut locals = pose.locals.clone();
+    let _ = apply_additive_flinch_overlay(skeleton, &mut locals, &deltas);
+    skeleton.pose_from_locals(locals)
 }
 
 /// Applies an active elemental/Slag emissive tint onto a pawn's per-draw [`Lighting`] without
