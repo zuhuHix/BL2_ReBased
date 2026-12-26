@@ -1958,7 +1958,12 @@ impl VehicleInstance {
         }
         self.time_since_last_damage_sec = 0.0;
         let mut remaining = amount;
-        if self.shield.is_finite() && self.shield > 0.0 {
+        if self.max_shield.is_finite() && self.max_shield >= 0.0 && self.shield.is_finite() {
+            self.shield = self.shield.clamp(0.0, self.max_shield);
+        } else if !self.shield.is_finite() {
+            self.shield = 0.0;
+        }
+        if self.shield > 0.0 {
             let absorbed = self.shield.min(remaining);
             self.shield = (self.shield - absorbed).max(0.0);
             remaining -= absorbed;
@@ -1984,13 +1989,15 @@ impl VehicleInstance {
         if self.destroyed || !self.speed_uu.is_finite() || self.speed_uu < RAM_DAMAGE_MIN_SPEED_UU {
             return 0.0;
         }
-        let excess = self.speed_uu - RAM_DAMAGE_MIN_SPEED_UU;
+        let capped_speed = self.speed_uu.min(MAX_VEHICLE_PLANAR_SPEED_UU as f32);
+        let excess = (capped_speed - RAM_DAMAGE_MIN_SPEED_UU).max(0.0);
         let ref_span = (self.chassis.top_speed_uu() - RAM_DAMAGE_MIN_SPEED_UU).max(1.0);
         let ratio = excess / ref_span;
         let scaled_base = RAM_DAMAGE_BASE_AT_TOP_SPEED
             * self.chassis.ram_damage_mult()
             * level_scale(self.level);
-        (scaled_base * ratio).max(0.0)
+        let dmg = scaled_base * ratio;
+        if dmg.is_finite() { dmg.max(0.0) } else { 0.0 }
     }
 
     /// Computes a 3rd-person trailing chase camera pose `(position, yaw_rad, pitch_rad)` orbiting
@@ -2549,7 +2556,9 @@ impl VehicleInstance {
             v_fwd * dt
         };
         let next_spin = f64::from(self.wheel_spin_rad) + rolled_dist / wheel_radius;
-        self.wheel_spin_rad = if next_spin.abs() > MAX_CUMULATIVE_WHEEL_SPIN_RAD {
+        self.wheel_spin_rad = if !next_spin.is_finite() {
+            0.0
+        } else if next_spin.abs() > MAX_CUMULATIVE_WHEEL_SPIN_RAD {
             next_spin.rem_euclid(TAU) as f32
         } else {
             next_spin as f32
@@ -2995,7 +3004,7 @@ impl VehicleInstance {
         let safe_yaw = sanitize_angle_rad(self.yaw_rad, 0.0);
         let vel_planar = sqrt_f64(safe_vel[0] * safe_vel[0] + safe_vel[1] * safe_vel[1]);
         let state_spd = if self.speed_uu.is_finite() && self.speed_uu > 0.0 { f64::from(self.speed_uu) } else { 0.0 };
-        let eff_speed = vel_planar.max(state_spd) as f32;
+        let eff_speed = vel_planar.max(state_spd).min(MAX_VEHICLE_PLANAR_SPEED_UU) as f32;
         if !eff_speed.is_finite() || eff_speed <= RAM_IMPACT_MIN_SPEED_UU {
             return Vec::new();
         }
@@ -3076,8 +3085,13 @@ impl VehicleInstance {
                 motion_dir
             };
 
-            self.ram_target_cooldowns
-                .insert(target.target_id, RAM_TARGET_COOLDOWN_SEC);
+            const MAX_RAM_TRACKED_TARGETS: usize = 256;
+            if self.ram_target_cooldowns.len() < MAX_RAM_TRACKED_TARGETS
+                || self.ram_target_cooldowns.contains_key(&target.target_id)
+            {
+                self.ram_target_cooldowns
+                    .insert(target.target_id, RAM_TARGET_COOLDOWN_SEC);
+            }
             impacts.push(VehicleRamImpact {
                 target_id: target.target_id,
                 impact_point: target.position,
@@ -3625,6 +3639,12 @@ impl VehicleInstance {
             self.max_shield = 0.0;
         }
         self.shield = if self.shield.is_finite() { self.shield.clamp(0.0, self.max_shield) } else { 0.0 };
+        if !self.shield_recharge_rate_per_sec.is_finite() || self.shield_recharge_rate_per_sec < 0.0 {
+            self.shield_recharge_rate_per_sec = 0.0;
+        }
+        if !self.shield_recharge_delay_sec.is_finite() || self.shield_recharge_delay_sec < 0.0 {
+            self.shield_recharge_delay_sec = 0.0;
+        }
         if !self.time_since_last_damage_sec.is_finite() || self.time_since_last_damage_sec < 0.0 {
             self.time_since_last_damage_sec = 0.0;
         }
@@ -7550,12 +7570,15 @@ impl VehicleSeatSwitchState {
 
     /// Advances cooldown timer and seat-camera blend progress by `dt_sec`.
     pub fn step(&mut self, dt_sec: f32) {
+        if !self.cooldown_remaining_sec.is_finite() || self.cooldown_remaining_sec < 0.0 {
+            self.cooldown_remaining_sec = 0.0;
+        }
+        if !self.transition_progress_01.is_finite() {
+            self.transition_progress_01 = 1.0;
+        }
         let dt = sanitize_dt(dt_sec) as f32;
         if dt <= 0.0 {
             return;
-        }
-        if !self.cooldown_remaining_sec.is_finite() || self.cooldown_remaining_sec < 0.0 {
-            self.cooldown_remaining_sec = 0.0;
         }
         let dur = if self.cooldown_duration_sec.is_finite() && self.cooldown_duration_sec > 0.0 {
             self.cooldown_duration_sec
@@ -7564,9 +7587,6 @@ impl VehicleSeatSwitchState {
         };
         if self.cooldown_remaining_sec > 0.0 {
             self.cooldown_remaining_sec = (self.cooldown_remaining_sec - dt).max(0.0);
-        }
-        if !self.transition_progress_01.is_finite() {
-            self.transition_progress_01 = 1.0;
         }
         self.transition_progress_01 = (self.transition_progress_01 + dt / dur).clamp(0.0, 1.0);
     }

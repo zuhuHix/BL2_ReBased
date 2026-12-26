@@ -582,6 +582,9 @@ pub fn extract_population_dens_from_packages(cooked: &Path, level_names: &[&str]
             continue;
         };
         for sub in discover_streaming_sublevels(&pkg) {
+            if queue.len() >= MAX_POPULATION_SUBLEVEL_PACKAGES.saturating_mul(4) {
+                break;
+            }
             let sub_key = canonical_level_stem(&sub).to_ascii_lowercase();
             if !seen_packages.contains(&sub_key) && queued_keys.insert(sub_key) {
                 queue.push(sub);

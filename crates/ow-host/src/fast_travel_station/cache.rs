@@ -2070,7 +2070,7 @@ pub(super) fn read_texture_asset(r: &mut FtBinReader<'_>) -> Option<TextureAsset
     if mip_count > FT_DISK_CACHE_MAX_MIPS || r.remaining() < mip_count.saturating_mul(32) {
         return None;
     }
-    let template = blank_rgba_texture_template();
+    let template = try_blank_rgba_texture_template()?;
     let mip_template = template.mips.first()?.clone();
     let mut tex = template.clone();
     tex.path = path;

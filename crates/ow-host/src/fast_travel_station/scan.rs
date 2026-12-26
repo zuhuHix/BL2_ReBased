@@ -1539,9 +1539,10 @@ pub(super) fn dist_point_to_segment(px: f64, py: f64, x1: f64, y1: f64, x2: f64,
     sqrt_f64(dist_sq_point_to_segment(px, py, x1, y1, x2, y2))
 }
 
-pub(super) fn blank_rgba_texture_template() -> &'static TextureAsset {
-    static TEMPLATE: OnceLock<TextureAsset> = OnceLock::new();
-    TEMPLATE.get_or_init(|| {
+pub(super) fn try_blank_rgba_texture_template() -> Option<&'static TextureAsset> {
+    static TEMPLATE: OnceLock<Option<TextureAsset>> = OnceLock::new();
+    TEMPLATE
+        .get_or_init(|| {
         // Build a minimal valid 832/46 1-export 1x1 PF_A8R8G8B8 Texture2D package in memory so
         // procedural RGBA TextureAssets can be cloned cleanly without exposing internal constructors.
         let names = [
@@ -1624,14 +1625,19 @@ pub(super) fn blank_rgba_texture_template() -> &'static TextureAsset {
         data.extend_from_slice(&table);
 
         let pkg = Package::from_decoded(PathBuf::new(), "procedural_fast_travel".to_string(), data)
-            .expect("minimal 1x1 procedural Texture2D package must parse");
-        read_texture(&pkg, 1, 4, &NoArrayTypes, Path::new("."))
-            .expect("minimal 1x1 procedural Texture2D export must decode")
+            .ok()?;
+        read_texture(&pkg, 1, 4, &NoArrayTypes, Path::new(".")).ok()
     })
+    .as_ref()
 }
 
 pub(super) fn rgba_texture_asset(path: &str, width: u32, height: u32, rgba: Vec<u8>) -> TextureAsset {
-    let mut tex = blank_rgba_texture_template().clone();
+    // `ow_assets::texture::TextureAsset` is `#[non_exhaustive]` with no infallible constructor,
+    // so `rasterize_holo_banner_texture` relies on the static minimal 1x1 package template;
+    // cache decoding uses `try_blank_rgba_texture_template()` directly with zero panic path.
+    let template = try_blank_rgba_texture_template()
+        .expect("minimal 1x1 procedural Texture2D template must decode");
+    let mut tex = template.clone();
     tex.path = path.to_string();
     tex.format = PixelFormat::A8R8G8B8;
     tex.cache_name.clear();
