@@ -75,6 +75,19 @@ pub const FILMIC_WARM_COOL_SPLIT: f32 = 0.08;
 /// (**UNVERIFIED** host approximation).
 pub const BLOOM_BLUR_STEP_SCALE: f32 = 1.35;
 
+/// Eighth-resolution second bloom octave separable Gaussian blur step multiplier for wide BL2
+/// `DOF_BlurBloomKernelSize = 200` soft glacial sky/fire/muzzle halos (**UNVERIFIED** host
+/// approximation).
+pub const BLOOM_WIDE_BLUR_STEP_SCALE: f32 = 1.65;
+
+/// Default additive blend weight for the `1/8`-resolution wide bloom octave (**UNVERIFIED** host
+/// approximation).
+pub const DEFAULT_BLOOM_WIDE_OCTAVE_WEIGHT: f32 = 0.45;
+
+/// Maximum finite clamp for the `1/8`-resolution wide bloom octave blend weight (**UNVERIFIED**
+/// safety clamp).
+pub const MAX_BLOOM_WIDE_OCTAVE_WEIGHT: f32 = 2.0;
+
 /// Upper linear HDR radiance clamp for the quarter-res bright-extract pass (**UNVERIFIED**).
 pub const BLOOM_GATHER_MAX_BRIGHT: f32 = 12.0;
 
@@ -88,9 +101,9 @@ pub const BL2_TONEMAPPER_DEFAULT_SCALE: f32 = 1.1;
 pub const BL2_TONEMAPPER_TOE_FACTOR: f32 = 0.0;
 
 /// Default `Bloom_ScreenBlendThreshold` multiplier for `exp2(-3.0 * luma)` bloom attenuation
-/// (`2.0`, matching `Glacial_Light.PostProcessVolume_0`; overridden per volume, e.g. `10.0` in
-/// live `ORACLE-LIVE-3` `Sanctuary_P` / `Glacial_P`).
-pub const BL2_BLOOM_SCREEN_BLEND_THRESHOLD: f32 = 2.0;
+/// (`10.0`, matching live `ORACLE-LIVE-3` `Glacial_P` / `Sanctuary_P` recorded in
+/// `docs/verification/RENDERDOC_GLACIAL_GROUND_TRUTH.md` §4.1; overridden per cooked volume).
+pub const BL2_BLOOM_SCREEN_BLEND_THRESHOLD: f32 = 10.0;
 
 /// Strict positive floor for clamped `Bloom_ScreenBlendThreshold` uniforms (`> 0.0`; **UNVERIFIED**).
 pub const MIN_BLOOM_SCREEN_BLEND_THRESHOLD: f32 = 0.05;
@@ -367,6 +380,16 @@ fn fs_blur(in: VsOut) -> @location(0) vec4<f32> {
     sum = sum + textureSampleLevel(src_tex, linear_sampler, in.uv - o3, 0.0).rgb * 0.0103813624;
     return vec4<f32>(max(sum, vec3<f32>(0.0)), 1.0);
 }
+
+// Pass 7 (dual-octave wide bloom): bilinearly upsample the 1/8-res wide bloom octave and scale by
+// the finite-clamped octave weight (`params.dir_exp_clamp.z`) for additive blend onto the 1/4-res
+// bloom target (UNVERIFIED host approximation).
+@fragment
+fn fs_bloom_upsample_add(in: VsOut) -> @location(0) vec4<f32> {
+    let wide = sanitize_hdr(textureSampleLevel(src_tex, linear_sampler, in.uv, 0.0).rgb);
+    let weight = clamp(params.dir_exp_clamp.z, 0.0, 2.0);
+    return vec4<f32>(min(wide * weight, vec3<f32>(params.dir_exp_clamp.w)), 0.0);
+}
 "#;
 
 /// Half-resolution reverse-Z symmetric paired SSAO pass (`fs_ssao_half`): executes the 8-tap
@@ -526,7 +549,7 @@ struct ResolveParams {
     // z = linear_fog_ink_weight (0..1), w = ink_applied_pre_fog (1.0 = skip world ink in resolve)
     fog_ink_dissolve: vec4<f32>,
     // x = contrast_scale (default 0.0 = off), y = saturation_scale (default 1.0 = identity),
-    // z = tonemapper_toe_factor T (default 0.0), w = bloom_screen_blend_threshold (default 2.0)
+    // z = tonemapper_toe_factor T (default 0.0), w = bloom_screen_blend_threshold (default 10.0)
     live_grade: vec4<f32>,
     // x = ink_depth_threshold_scale (default 1.0), y = ink_normal_threshold_scale (default 0.0 = off),
     // z = ink_far_fade_start_uu (default 0.0 = off), w = ink_far_fade_end_uu (default 0.0 = off)
@@ -2000,11 +2023,18 @@ pub struct PostProcessConfig {
     /// pass completely and forces `ssao_strength = 0.0` in resolve; **UNVERIFIED** host performance
     /// toggle).
     pub ssao_enabled: bool,
-    /// Master toggle for the 3-pass quarter-resolution bloom chain (`false` skips all 3 bloom
+    /// Master toggle for the quarter/eighth-resolution bloom chain (`false` skips all bloom
     /// passes and forces `bloom_scale = 0.0` in resolve; toggled off by
     /// [`PostProcessPass::set_integrated_gpu_profile`] on integrated/software GPUs while keeping
     /// tonemapping, BL2 grading, and comic ink intact; **UNVERIFIED** host performance toggle).
     pub bloom_enabled: bool,
+    /// Master toggle for the second `1/8`-resolution wide Gaussian bloom octave (`true` by default
+    /// on desktop GPUs; gated `false` automatically in low-spec / fast-bloom / integrated GPU mode;
+    /// **UNVERIFIED** host approximation).
+    pub wide_bloom_enabled: bool,
+    /// Additive blend weight for the `1/8`-resolution wide bloom octave (clamped finite to
+    /// `0.0..=MAX_BLOOM_WIDE_OCTAVE_WEIGHT`, default `0.45`; **UNVERIFIED** host approximation).
+    pub wide_bloom_weight: f32,
     /// Master toggle for distance-based World Depth-of-Field (`false` gates world DOF off cleanly
     /// on low/integrated GPU profiles while keeping Inventory/FFYL/New-U uniform blur intact;
     /// **UNVERIFIED** host performance toggle).
@@ -2045,7 +2075,8 @@ pub struct PostProcessConfig {
     /// Pre-tonemap HDR exposure gain for sky pixels (`1.0` exact BL2 default).
     pub sky_exposure_gain: f32,
     /// Active `Bloom_ScreenBlendThreshold` multiplier for `exp2(-3 * luma)` bloom attenuation
-    /// (default `2.0`, matching cooked `Glacial_Light.PostProcessVolume_0`).
+    /// (default `10.0`, matching live `ORACLE-LIVE-3` recorded in
+    /// `docs/verification/RENDERDOC_GLACIAL_GROUND_TRUTH.md` §4.1).
     pub bloom_screen_blend_threshold: f32,
     /// `TonemapperRange` (`R`, default `14.0`, confirmed cooked `Startup.upk`).
     pub tonemapper_range: f32,
@@ -2091,6 +2122,8 @@ impl Default for PostProcessConfig {
             ssao_strength: DEFAULT_SSAO_STRENGTH,
             ssao_enabled: true,
             bloom_enabled: true,
+            wide_bloom_enabled: true,
+            wide_bloom_weight: DEFAULT_BLOOM_WIDE_OCTAVE_WEIGHT,
             world_dof_enabled: true,
             render_scale: DEFAULT_RENDER_SCALE,
             ink_strength: DEFAULT_WORLD_INK_STRENGTH,
@@ -2179,9 +2212,23 @@ impl PostProcessConfig {
         s.bloom_threshold.clamp(MIN_EFFECTIVE_BLOOM_THRESHOLD, 8.0)
     }
 
+    /// Effective clamped `1/8`-resolution wide bloom octave blend weight (`0.0` when wide bloom
+    /// is disabled, otherwise clamped finite to `0.0..=MAX_BLOOM_WIDE_OCTAVE_WEIGHT`; **UNVERIFIED**).
+    pub fn effective_wide_bloom_weight(&self) -> f32 {
+        if !self.wide_bloom_enabled {
+            return 0.0;
+        }
+        if self.wide_bloom_weight.is_finite() {
+            self.wide_bloom_weight
+                .clamp(0.0, MAX_BLOOM_WIDE_OCTAVE_WEIGHT)
+        } else {
+            DEFAULT_BLOOM_WIDE_OCTAVE_WEIGHT
+        }
+    }
+
     /// Effective clamped `Bloom_ScreenBlendThreshold` multiplier (wired from active blended
     /// [`PostProcessSettings::bloom_screen_blend_threshold`] or explicit config override; strictly
-    /// finite `> 0.0`, clamped to `0.05..=64.0`, default `2.0`).
+    /// finite `> 0.0`, clamped to `0.05..=64.0`, default `10.0`).
     pub fn effective_bloom_screen_blend_threshold(&self) -> f32 {
         let settings_val = self.settings.sanitized().bloom_screen_blend_threshold;
         let chosen = if (settings_val - BL2_BLOOM_SCREEN_BLEND_THRESHOLD).abs() > 1e-4 {
@@ -3242,18 +3289,26 @@ struct Targets {
     height: u32,
     bloom_width: u32,
     bloom_height: u32,
+    bloom_wide_width: u32,
+    bloom_wide_height: u32,
     ssao_width: u32,
     ssao_height: u32,
     scene_color: wgpu::TextureView,
     scene_depth: wgpu::TextureView,
     bloom_a: wgpu::TextureView,
     bloom_b: wgpu::TextureView,
+    bloom_wide_a: wgpu::TextureView,
+    bloom_wide_b: wgpu::TextureView,
     dof_a: wgpu::TextureView,
     dof_b: wgpu::TextureView,
     ssao_view: wgpu::TextureView,
     bright_group: wgpu::BindGroup,
     blur_h_group: wgpu::BindGroup,
     blur_v_group: wgpu::BindGroup,
+    bloom_wide_down_group: wgpu::BindGroup,
+    bloom_wide_blur_h_group: wgpu::BindGroup,
+    bloom_wide_blur_v_group: wgpu::BindGroup,
+    bloom_wide_combine_group: wgpu::BindGroup,
     dof_down_group: wgpu::BindGroup,
     dof_blur_h_group: wgpu::BindGroup,
     dof_blur_v_group: wgpu::BindGroup,
@@ -3291,11 +3346,16 @@ pub struct PostProcessPass {
     bright_pipeline: wgpu::RenderPipeline,
     dof_downsample_pipeline: wgpu::RenderPipeline,
     blur_pipeline: wgpu::RenderPipeline,
+    bloom_combine_pipeline: wgpu::RenderPipeline,
     ssao_pipeline: wgpu::RenderPipeline,
     resolve_pipeline: wgpu::RenderPipeline,
     bright_params: wgpu::Buffer,
     blur_h_params: wgpu::Buffer,
     blur_v_params: wgpu::Buffer,
+    bloom_wide_down_params: wgpu::Buffer,
+    bloom_wide_blur_h_params: wgpu::Buffer,
+    bloom_wide_blur_v_params: wgpu::Buffer,
+    bloom_wide_combine_params: wgpu::Buffer,
     dof_down_params: wgpu::Buffer,
     dof_blur_h_params: wgpu::Buffer,
     dof_blur_v_params: wgpu::Buffer,
@@ -3468,6 +3528,43 @@ impl PostProcessPass {
         let dof_downsample_pipeline =
             make_bloom_pipeline("postprocess dof downsample", "fs_copy_downsample");
         let blur_pipeline = make_bloom_pipeline("postprocess bloom blur", "fs_blur");
+        let bloom_combine_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("postprocess bloom wide combine"),
+                layout: Some(&bloom_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &bloom_shader,
+                    entry_point: Some("vs_full"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &bloom_shader,
+                    entry_point: Some("fs_bloom_upsample_add"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: SCENE_HDR_FORMAT,
+                        blend: Some(wgpu::BlendState {
+                            color: wgpu::BlendComponent {
+                                src_factor: wgpu::BlendFactor::One,
+                                dst_factor: wgpu::BlendFactor::One,
+                                operation: wgpu::BlendOperation::Add,
+                            },
+                            alpha: wgpu::BlendComponent::REPLACE,
+                        }),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
 
         let ssao_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("postprocess ssao"),
@@ -3686,6 +3783,14 @@ impl PostProcessPass {
         let bright_params = make_uniform("postprocess bloom bright params", BLOOM_PARAMS_BYTES);
         let blur_h_params = make_uniform("postprocess bloom blur h params", BLOOM_PARAMS_BYTES);
         let blur_v_params = make_uniform("postprocess bloom blur v params", BLOOM_PARAMS_BYTES);
+        let bloom_wide_down_params =
+            make_uniform("postprocess bloom wide down params", BLOOM_PARAMS_BYTES);
+        let bloom_wide_blur_h_params =
+            make_uniform("postprocess bloom wide blur h params", BLOOM_PARAMS_BYTES);
+        let bloom_wide_blur_v_params =
+            make_uniform("postprocess bloom wide blur v params", BLOOM_PARAMS_BYTES);
+        let bloom_wide_combine_params =
+            make_uniform("postprocess bloom wide combine params", BLOOM_PARAMS_BYTES);
         let dof_down_params = make_uniform("postprocess dof downsample params", BLOOM_PARAMS_BYTES);
         let dof_blur_h_params = make_uniform("postprocess dof blur h params", BLOOM_PARAMS_BYTES);
         let dof_blur_v_params = make_uniform("postprocess dof blur v params", BLOOM_PARAMS_BYTES);
@@ -3716,11 +3821,16 @@ impl PostProcessPass {
             bright_pipeline,
             dof_downsample_pipeline,
             blur_pipeline,
+            bloom_combine_pipeline,
             ssao_pipeline,
             resolve_pipeline,
             bright_params,
             blur_h_params,
             blur_v_params,
+            bloom_wide_down_params,
+            bloom_wide_blur_h_params,
+            bloom_wide_blur_v_params,
+            bloom_wide_combine_params,
             dof_down_params,
             dof_blur_h_params,
             dof_blur_v_params,
@@ -3985,16 +4095,56 @@ impl PostProcessPass {
         self.config.ssao_enabled
     }
 
-    /// Enables or disables the 3-pass quarter-resolution bloom chain (`false` skips all 3 bloom
+    /// Enables or disables the quarter/eighth-resolution bloom chain (`false` skips all bloom
     /// render passes and forces `bloom_scale = 0.0` during resolve; **UNVERIFIED** host performance
     /// setting).
     pub fn set_bloom_enabled(&mut self, enabled: bool) {
         self.config.bloom_enabled = enabled;
     }
 
-    /// Whether the 3-pass quarter-resolution bloom chain is enabled.
+    /// Whether the bloom chain is enabled.
     pub fn bloom_enabled(&self) -> bool {
         self.config.bloom_enabled
+    }
+
+    /// Enables or disables the second `1/8`-resolution wide Gaussian bloom octave (`true` by
+    /// default on desktop GPUs; `false` restricts bloom to the single `1/4`-resolution octave for
+    /// fast-bloom / low-tier / integrated GPU profiles; **UNVERIFIED** host approximation).
+    pub fn set_wide_bloom_enabled(&mut self, enabled: bool) {
+        self.config.wide_bloom_enabled = enabled;
+    }
+
+    /// Whether the second `1/8`-resolution wide Gaussian bloom octave is enabled.
+    pub fn wide_bloom_enabled(&self) -> bool {
+        self.config.wide_bloom_enabled
+    }
+
+    /// Convenience low-spec / fast-bloom toggle (`true` disables the `1/8`-resolution wide bloom
+    /// octave; `false` re-enables dual-octave wide bloom; **UNVERIFIED** host performance setting).
+    pub fn set_fast_bloom(&mut self, fast: bool) {
+        self.config.wide_bloom_enabled = !fast;
+    }
+
+    /// Whether fast single-octave (`1/4`-res only) bloom mode is active.
+    pub fn fast_bloom(&self) -> bool {
+        !self.config.wide_bloom_enabled
+    }
+
+    /// Updates the additive blend weight for the `1/8`-resolution wide bloom octave (clamped
+    /// finite to `0.0..=MAX_BLOOM_WIDE_OCTAVE_WEIGHT`, fallback
+    /// [`DEFAULT_BLOOM_WIDE_OCTAVE_WEIGHT`]; **UNVERIFIED** host approximation).
+    pub fn set_wide_bloom_weight(&mut self, weight: f32) {
+        self.config.wide_bloom_weight = if weight.is_finite() {
+            weight.clamp(0.0, MAX_BLOOM_WIDE_OCTAVE_WEIGHT)
+        } else {
+            DEFAULT_BLOOM_WIDE_OCTAVE_WEIGHT
+        };
+    }
+
+    /// Effective clamped `1/8`-resolution wide bloom octave blend weight (`0.0` when wide bloom is
+    /// disabled).
+    pub fn wide_bloom_weight(&self) -> f32 {
+        self.config.effective_wide_bloom_weight()
     }
 
     /// Enables or disables distance-based World Depth-of-Field (`false` skips world DOF passes on
@@ -4077,9 +4227,18 @@ impl PostProcessPass {
         self.config.render_scale = env_render_scale_override().unwrap_or(base_scale);
         self.config.ssao_enabled = !integrated;
         self.config.bloom_enabled = !integrated;
+        self.config.wide_bloom_enabled = !integrated;
         self.config.world_dof_enabled = !integrated;
         self.config.light_shafts_enabled = !integrated;
         self.config.fast_ink_4tap = integrated;
+    }
+
+    /// Pre-allocates or resizes offscreen HDR scene, SSAO, DOF, and dual-octave (`1/4` + `1/8`)
+    /// bloom targets for a native `(width, height)` surface (safely clamped `>= 1x1` with zero
+    /// panics on small or non-power-of-two sizes).
+    pub fn resize(&mut self, device: &wgpu::Device, width: u32, height: u32) {
+        let (scene_w, scene_h) = scaled_size(width, height, self.render_scale());
+        let _ = self.ensure_targets(device, scene_w, scene_h);
     }
 
     /// Current allocated offscreen HDR/depth scene texture dimensions, if initialized.
@@ -4087,7 +4246,16 @@ impl PostProcessPass {
         self.targets.as_ref().map(|t| (t.width, t.height))
     }
 
-    /// Number of quarter-resolution bloom passes executed during the most recent resolve (`0` or `3`).
+    /// Current allocated `((quarter_w, quarter_h), (eighth_w, eighth_h))` dual-octave bloom
+    /// target dimensions, if initialized.
+    pub fn bloom_octave_sizes(&self) -> Option<((u32, u32), (u32, u32))> {
+        self.targets
+            .as_ref()
+            .map(|t| ((t.bloom_width, t.bloom_height), (t.bloom_wide_width, t.bloom_wide_height)))
+    }
+
+    /// Number of bloom passes executed during the most recent resolve (`0` when disabled, `3` in
+    /// single-octave fast-bloom mode, or `7` in dual-octave `1/4` + `1/8` wide-bloom mode).
     pub fn last_bloom_pass_count(&self) -> u32 {
         self.last_bloom_pass_count
     }
@@ -4481,6 +4649,8 @@ impl PostProcessPass {
         };
         let bw = t.bloom_width;
         let bh = t.bloom_height;
+        let ww = t.bloom_wide_width;
+        let wh = t.bloom_wide_height;
         let sw = t.ssao_width;
         let sh = t.ssao_height;
 
@@ -4606,7 +4776,135 @@ impl PostProcessPass {
                 pass.set_bind_group(0, &t.blur_v_group, &[]);
                 pass.draw(0..3, 0..1);
             }
-            self.last_bloom_pass_count = 3;
+
+            let wide_weight = self.config.effective_wide_bloom_weight();
+            if wide_weight > 1e-4 {
+                let wide_down_bytes = pack_bloom_params(
+                    (bw, bh),
+                    0.1,
+                    0.01,
+                    [0.0, 0.0],
+                    1.0,
+                    BLOOM_GATHER_MAX_BRIGHT,
+                );
+                let wide_blur_h_bytes = pack_bloom_params(
+                    (ww, wh),
+                    0.1,
+                    0.01,
+                    [BLOOM_WIDE_BLUR_STEP_SCALE / ww.max(1) as f32, 0.0],
+                    1.0,
+                    BLOOM_GATHER_MAX_BRIGHT,
+                );
+                let wide_blur_v_bytes = pack_bloom_params(
+                    (ww, wh),
+                    0.1,
+                    0.01,
+                    [0.0, BLOOM_WIDE_BLUR_STEP_SCALE / wh.max(1) as f32],
+                    1.0,
+                    BLOOM_GATHER_MAX_BRIGHT,
+                );
+                let wide_combine_bytes = pack_bloom_params(
+                    (ww, wh),
+                    0.1,
+                    0.01,
+                    [0.0, 0.0],
+                    wide_weight,
+                    BLOOM_GATHER_MAX_BRIGHT,
+                );
+                queue.write_buffer(&self.bloom_wide_down_params, 0, &wide_down_bytes);
+                queue.write_buffer(&self.bloom_wide_blur_h_params, 0, &wide_blur_h_bytes);
+                queue.write_buffer(&self.bloom_wide_blur_v_params, 0, &wide_blur_v_bytes);
+                queue.write_buffer(&self.bloom_wide_combine_params, 0, &wide_combine_bytes);
+
+                // Pass 4: 2x box downsample from 1/4-res bloom_a -> 1/8-res bloom_wide_a (UNVERIFIED)
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("postprocess bloom wide downsample"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &t.bloom_wide_a,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(&self.dof_downsample_pipeline);
+                    pass.set_bind_group(0, &t.bloom_wide_down_group, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+
+                // Pass 5: 1/8-res separable Gaussian blur horizontal (bloom_wide_a -> bloom_wide_b)
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("postprocess bloom wide blur h"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &t.bloom_wide_b,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(&self.blur_pipeline);
+                    pass.set_bind_group(0, &t.bloom_wide_blur_h_group, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+
+                // Pass 6: 1/8-res separable Gaussian blur vertical (bloom_wide_b -> bloom_wide_a)
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("postprocess bloom wide blur v"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &t.bloom_wide_a,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(&self.blur_pipeline);
+                    pass.set_bind_group(0, &t.bloom_wide_blur_v_group, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+
+                // Pass 7: Weighted additive upsample of 1/8-res bloom_wide_a onto 1/4-res bloom_a
+                // (UNVERIFIED host approximation; keeps ResolveParams strictly 352 bytes).
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("postprocess bloom wide combine"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &t.bloom_a,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(&self.bloom_combine_pipeline);
+                    pass.set_bind_group(0, &t.bloom_wide_combine_group, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+
+                self.last_bloom_pass_count = 7;
+            } else {
+                self.last_bloom_pass_count = 3;
+            }
         }
 
         // Quarter-res DOF blur (gated on active inventory backdrop blur, down-state blur, or
@@ -4839,6 +5137,8 @@ impl PostProcessPass {
     fn build_targets(&self, device: &wgpu::Device, width: u32, height: u32) -> Targets {
         let bloom_width = (width / 4).max(1);
         let bloom_height = (height / 4).max(1);
+        let bloom_wide_width = (bloom_width / 2).max(1);
+        let bloom_wide_height = (bloom_height / 2).max(1);
         let ssao_width = (width / 2).max(1);
         let ssao_height = (height / 2).max(1);
 
@@ -4864,6 +5164,8 @@ impl PostProcessPass {
         let scene_color = make_hdr("postprocess hdr scene color", width, height);
         let bloom_a = make_hdr("postprocess bloom a", bloom_width, bloom_height);
         let bloom_b = make_hdr("postprocess bloom b", bloom_width, bloom_height);
+        let bloom_wide_a = make_hdr("postprocess bloom wide a", bloom_wide_width, bloom_wide_height);
+        let bloom_wide_b = make_hdr("postprocess bloom wide b", bloom_wide_width, bloom_wide_height);
         let dof_a = make_hdr("postprocess dof a", bloom_width, bloom_height);
         let dof_b = make_hdr("postprocess dof b", bloom_width, bloom_height);
 
@@ -4928,6 +5230,26 @@ impl PostProcessPass {
             make_bloom_group("postprocess blur h group", &bloom_a, &self.blur_h_params);
         let blur_v_group =
             make_bloom_group("postprocess blur v group", &bloom_b, &self.blur_v_params);
+        let bloom_wide_down_group = make_bloom_group(
+            "postprocess bloom wide down group",
+            &bloom_a,
+            &self.bloom_wide_down_params,
+        );
+        let bloom_wide_blur_h_group = make_bloom_group(
+            "postprocess bloom wide blur h group",
+            &bloom_wide_a,
+            &self.bloom_wide_blur_h_params,
+        );
+        let bloom_wide_blur_v_group = make_bloom_group(
+            "postprocess bloom wide blur v group",
+            &bloom_wide_b,
+            &self.bloom_wide_blur_v_params,
+        );
+        let bloom_wide_combine_group = make_bloom_group(
+            "postprocess bloom wide combine group",
+            &bloom_wide_a,
+            &self.bloom_wide_combine_params,
+        );
         let dof_down_group =
             make_bloom_group("postprocess dof down group", &scene_color, &self.dof_down_params);
         let dof_blur_h_group =
@@ -4965,18 +5287,26 @@ impl PostProcessPass {
             height,
             bloom_width,
             bloom_height,
+            bloom_wide_width,
+            bloom_wide_height,
             ssao_width,
             ssao_height,
             scene_color,
             scene_depth,
             bloom_a,
             bloom_b,
+            bloom_wide_a,
+            bloom_wide_b,
             dof_a,
             dof_b,
             ssao_view,
             bright_group,
             blur_h_group,
             blur_v_group,
+            bloom_wide_down_group,
+            bloom_wide_blur_h_group,
+            bloom_wide_blur_v_group,
+            bloom_wide_combine_group,
             dof_down_group,
             dof_blur_h_group,
             dof_blur_v_group,
@@ -6286,7 +6616,7 @@ mod igpu_render_scale_tests {
         });
         pass.encode_resolve(&device, &queue, &mut enc2, &small_view, (64, 64), &vp, 10.0);
         assert_eq!(pass.last_ssao_pass_count(), 1);
-        assert_eq!(pass.last_bloom_pass_count(), 3);
+        assert_eq!(pass.last_bloom_pass_count(), 7);
         queue.submit([enc2.finish()]);
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
 
@@ -6441,16 +6771,25 @@ mod l7_uber_postprocess_tests {
         assert_eq!(eval_bloom_gather_weight([8.0, 0.0, 0.0], 1.0), 1.0);
 
         // FUberPostProcessBlend `exp2(-3 * luma) * Bloom_ScreenBlendThreshold`: dark embers get
-        // near-100% bloom while bright snow is strongly attenuated at both threshold 1.0 and 2.0.
+        // near-100% bloom while bright snow is attenuated at cooked volume override 2.0, and at
+        // the live default 10.0 (`RENDERDOC_GLACIAL_GROUND_TRUTH.md` §4.1) mid-bright snow is not
+        // prematurely over-screened while high-HDR snow (`[2.0, 2.0, 2.0]`) is strongly attenuated.
         let ember_atten_1 = eval_bloom_attenuation([0.02, 0.01, 0.01], 1.0);
         let snow_atten_1 = eval_bloom_attenuation([0.85, 0.90, 0.98], 1.0);
         assert!(ember_atten_1 > 0.95 && snow_atten_1 < 0.20 && ember_atten_1 > snow_atten_1 * 5.0);
 
+        let ember_atten_2 = eval_bloom_attenuation([0.02, 0.01, 0.01], 2.0);
+        let snow_atten_2 = eval_bloom_attenuation([0.85, 0.90, 0.98], 2.0);
+        assert_eq!(ember_atten_2, 1.0, "dark embers clamp cleanly to 1.0 at threshold=2.0: {ember_atten_2}");
+        assert!(snow_atten_2 < 0.35, "explicit threshold=2.0 attenuates snow: {snow_atten_2}");
+        assert!(ember_atten_2 > snow_atten_2 * 3.0);
+
+        assert_eq!(BL2_BLOOM_SCREEN_BLEND_THRESHOLD, 10.0);
         let ember_atten = eval_bloom_attenuation([0.02, 0.01, 0.01], BL2_BLOOM_SCREEN_BLEND_THRESHOLD);
-        let snow_atten = eval_bloom_attenuation([0.85, 0.90, 0.98], BL2_BLOOM_SCREEN_BLEND_THRESHOLD);
-        assert_eq!(ember_atten, 1.0, "dark embers clamp cleanly to 1.0 at threshold=2.0: {ember_atten}");
-        assert!(snow_atten < 0.35, "bright snow must strongly attenuate bloom: {snow_atten}");
-        assert!(ember_atten > snow_atten * 3.0);
+        let hdr_snow_atten = eval_bloom_attenuation([2.0, 2.0, 2.0], BL2_BLOOM_SCREEN_BLEND_THRESHOLD);
+        assert_eq!(ember_atten, 1.0, "dark embers clamp cleanly to 1.0 at default threshold=10.0: {ember_atten}");
+        assert!(hdr_snow_atten < 0.35, "bright HDR snow must still attenuate bloom at threshold=10.0: {hdr_snow_atten}");
+        assert!(ember_atten > hdr_snow_atten * 3.0);
     }
 
     #[test]
@@ -6803,8 +7142,11 @@ fn fs_b(@builtin(position) pos: vec4<f32>) -> FsOut {
             dark_delta >= 25,
             "dark ember backdrop beside bright emissive must bloom strongly: on={dark_on:?} off={dark_off:?}"
         );
+        // With live default `BL2_BLOOM_SCREEN_BLEND_THRESHOLD = 10.0`
+        // (`RENDERDOC_GLACIAL_GROUND_TRUTH.md` §4.1) + dual-octave wide bloom, bright snow still
+        // stays strongly compressed vs dark embers (dark_delta ~190 vs snow_delta ~34).
         assert!(
-            snow_delta <= 24 && dark_delta > snow_delta * 5,
+            snow_delta <= 40 && dark_delta > snow_delta * 4,
             "exp2(-3*luma) must keep bright snow strongly attenuated vs dark embers: dark_delta={dark_delta} snow_delta={snow_delta} (snow on={snow_on:?} off={snow_off:?})"
         );
 
@@ -8817,7 +9159,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> FsOut {
         };
 
         let baseline = render(&mut pass);
-        assert_eq!(pass.last_bloom_pass_count(), 3);
+        assert_eq!(pass.last_bloom_pass_count(), 7);
         let base_halo = px(&baseline, 18, 32); // 8 px left of green emissive beacon
         let base_slab = px(&baseline, 80, 32); // warm coloured mid-tone slab
         let base_ink = px(&baseline, 95, 32);  // slab silhouette bordering sky
@@ -8872,7 +9214,7 @@ fn fs(@builtin(position) pos: vec4<f32>) -> FsOut {
             ..Default::default()
         });
         let hi_bloom = render(&mut pass);
-        assert_eq!(pass.last_bloom_pass_count(), 3);
+        assert_eq!(pass.last_bloom_pass_count(), 7);
         let hi_bloom_halo = px(&hi_bloom, 18, 32);
         assert!(
             hi_bloom_halo[1] > base_halo[1] + 15,

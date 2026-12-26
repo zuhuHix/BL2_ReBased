@@ -116,6 +116,10 @@ pub const DEFAULT_LIGHT_SHAFT_OCCLUSION_MASK_DARKNESS: f32 = 0.3;
 pub const MAX_LIGHT_SHAFT_OCCLUSION_DEPTH_RANGE: f32 = 1_000_000.0;
 /// Upper safety clamp for `LightShaftSettings::bloom_scale` (**UNVERIFIED** host clamp).
 pub const MAX_LIGHT_SHAFT_BLOOM_SCALE: f32 = 4.0;
+/// Default `Bloom_ScreenBlendThreshold` multiplier (`10.0`, matching live `ORACLE-LIVE-3`
+/// `Glacial_P` / `Sanctuary_P` recorded in `docs/verification/RENDERDOC_GLACIAL_GROUND_TRUTH.md`
+/// §4.1; overridden per cooked `PostProcessVolume` when serialized).
+pub const DEFAULT_BLOOM_SCREEN_BLEND_THRESHOLD: f32 = 10.0;
 
 /// Lifecycle phase of Maya's `PhaselockLight` brightness ramp (`docs/verification/NATIVE_PHASELOCK_PRESENTATION.md:154-156`).
 #[non_exhaustive]
@@ -946,7 +950,8 @@ pub struct PostProcessSettings {
     pub bloom_threshold: f32,
     /// Linear RGB bloom tint (`Bloom_Tint`, default `[1.0, 1.0, 1.0]`).
     pub bloom_tint: [f32; 3],
-    /// Luminance-attenuated bloom screen-blend threshold (`Bloom_ScreenBlendThreshold`, default `2.0`).
+    /// Luminance-attenuated bloom screen-blend threshold (`Bloom_ScreenBlendThreshold`, default `10.0`
+    /// per `docs/verification/RENDERDOC_GLACIAL_GROUND_TRUTH.md` §4.1).
     pub bloom_screen_blend_threshold: f32,
     /// Whether world distance-based depth-of-field is enabled (`bEnableDOF`, default `false`).
     pub enable_dof: bool,
@@ -995,7 +1000,7 @@ impl Default for PostProcessSettings {
             bloom_scale: 1.0,
             bloom_threshold: 1.0,
             bloom_tint: [1.0, 1.0, 1.0],
-            bloom_screen_blend_threshold: 2.0,
+            bloom_screen_blend_threshold: DEFAULT_BLOOM_SCREEN_BLEND_THRESHOLD,
             enable_dof: false,
             dof_focus_distance: 0.0,
             dof_focus_inner_radius: 2000.0,
@@ -1048,8 +1053,11 @@ impl PostProcessSettings {
             bloom_scale: finite_or(self.bloom_scale, 1.0).clamp(0.0, 4.0),
             bloom_threshold: finite_or(self.bloom_threshold, 1.0).clamp(0.1, 16.0),
             bloom_tint: clamp_rgb(self.bloom_tint, 0.0, 4.0, [1.0, 1.0, 1.0]),
-            bloom_screen_blend_threshold: finite_or(self.bloom_screen_blend_threshold, 2.0)
-                .clamp(0.05, 64.0),
+            bloom_screen_blend_threshold: finite_or(
+                self.bloom_screen_blend_threshold,
+                DEFAULT_BLOOM_SCREEN_BLEND_THRESHOLD,
+            )
+            .clamp(0.05, 64.0),
             enable_dof: self.enable_dof,
             dof_focus_distance: finite_or(self.dof_focus_distance, 0.0).clamp(0.0, 1_000_000.0),
             dof_focus_inner_radius: finite_or(self.dof_focus_inner_radius, 2000.0)
@@ -2460,7 +2468,8 @@ impl SceneLights {
                 mask.rim_shader_color = vol.rim_shader_color.is_some();
                 mask.color_grading_lut = vol.color_grading_lut.is_some();
                 mask.bloom_screen_blend_threshold =
-                    (vol.bloom_screen_blend_threshold - 2.0).abs() > 1e-4;
+                    (vol.bloom_screen_blend_threshold - DEFAULT_BLOOM_SCREEN_BLEND_THRESHOLD).abs()
+                        > 1e-4;
                 mask.enable_dof = vol.enable_dof;
                 mask.dof_focus_distance = vol.dof_focus_distance > 0.0;
                 mask.dof_focus_inner_radius = (vol.dof_focus_inner_radius - 2000.0).abs() > 1e-4;
@@ -4887,7 +4896,7 @@ fn parse_post_process_tagged_fields_with_mask(
         out.rim_shader_color = None;
     }
     if !mask.bloom_screen_blend_threshold {
-        out.bloom_screen_blend_threshold = 2.0;
+        out.bloom_screen_blend_threshold = DEFAULT_BLOOM_SCREEN_BLEND_THRESHOLD;
     }
     if !mask.enable_dof {
         out.enable_dof = false;
