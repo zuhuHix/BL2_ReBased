@@ -51,8 +51,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 use ow_assets::story_cast::{StoryActorArchetype, StoryAnimRole};
@@ -3571,7 +3571,8 @@ pub const EXTENDED_BG_PREWARM_CUES: &[(PlayAudioCue, usize)] = &[
     (PlayAudioCue::BulletImpactSnow, 2),
     (PlayAudioCue::BulletImpactIce, 2),
     // Note: `FfylHeartbeat` (`Ak_Play_FX_Player_Down_State`, 37.9 s / ~14.5 MiB stereo PCM) is intentionally
-    // decoded asynchronously on FFYL entry rather than consuming ~15% of the startup clip cache budget.
+    // excluded from startup `EXTENDED_BG_PREWARM_CUES` and warmed separately on gameplay maps via
+    // `PlayAudioBridge::prewarm_ffyl_heartbeat_async` so startup stays fast while first FFYL avoids a hitch.
     (PlayAudioCue::SecondWind, 1),
     (PlayAudioCue::PhaselockCast, 1),
     (PlayAudioCue::PhaselockEnd, 1),
@@ -4762,6 +4763,104 @@ fn is_glacial_opening_map(map_name: &str) -> bool {
         || lower.contains("southern_shelf")
 }
 
+/// Returns `true` when `map_name` refers to a playable gameplay map rather than the front-end menu
+/// or an empty name (**UNVERIFIED** host heuristic).
+fn is_gameplay_map_name(map_name: &str) -> bool {
+    let trimmed = map_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let stem = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let lower = stem.to_ascii_lowercase();
+    let lower = lower.strip_suffix(".upk").unwrap_or(&lower);
+    !matches!(lower, "menumap" | "menu" | "frontend" | "front_end" | "loader")
+}
+
+/// Lifecycle state of the non-blocking background pre-warm job for [`PlayAudioCue::FfylHeartbeat`].
+///
+/// `Ak_Play_FX_Player_Down_State` (`37.9 s`, `~14.5 MiB` stereo PCM) is intentionally omitted from
+/// [`EXTENDED_BG_PREWARM_CUES`] so startup stays fast and within its clip cache budget; gameplay maps
+/// instead launch [`PlayAudioBridge::prewarm_ffyl_heartbeat_async`] off the main thread
+/// (**UNVERIFIED** host budget).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FfylPrewarmState {
+    /// No background pre-warm job has been launched yet.
+    Idle,
+    /// A background decode thread is currently running or awaiting main-thread cache drain.
+    InFlight,
+    /// `FfylHeartbeat` is resident in [`AudioEngine`]'s bounded clip cache.
+    Ready,
+    /// Pre-warm completed without caching a clip (missing event, decode error, or cache bound reached).
+    Unavailable,
+}
+
+const FFYL_PREWARM_STATE_IDLE: u8 = 0;
+const FFYL_PREWARM_STATE_IN_FLIGHT: u8 = 1;
+const FFYL_PREWARM_STATE_WORKER_DONE_OK: u8 = 2;
+const FFYL_PREWARM_STATE_WORKER_DONE_ERR: u8 = 3;
+const FFYL_PREWARM_STATE_READY: u8 = 4;
+const FFYL_PREWARM_STATE_UNAVAILABLE: u8 = 5;
+
+struct FfylHeartbeatPrewarmHandle {
+    shutdown: Arc<AtomicBool>,
+    resolved_event: Arc<Mutex<Option<&'static str>>>,
+    join_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for FfylHeartbeatPrewarmHandle {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Edge-triggered open/close audio transition tracker for the ECHO `StatusMenu`
+/// (**UNVERIFIED** host UI transition cadence).
+///
+/// Fires [`PlayAudioCue::EchoOpen`] strictly on `false -> true`, [`PlayAudioCue::EchoClose`]
+/// strictly on `true -> false`, and returns `None` when remaining `true -> true` (e.g. cycling
+/// `Tab` / `I` / `K` / `M` / `L` / `B` tabs inside ECHO) or `false -> false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EchoMenuAudioEdgeTracker {
+    was_open: bool,
+}
+
+impl EchoMenuAudioEdgeTracker {
+    /// Creates a new tracker initialized in the closed (`false`) state.
+    pub const fn new() -> Self {
+        Self { was_open: false }
+    }
+
+    /// Returns whether the ECHO `StatusMenu` was last observed open.
+    pub const fn is_open(&self) -> bool {
+        self.was_open
+    }
+
+    /// Updates the tracked ECHO `StatusMenu` open state and returns the edge-triggered cue, if any.
+    pub fn update(&mut self, is_open: bool) -> Option<PlayAudioCue> {
+        let prev = self.was_open;
+        self.was_open = is_open;
+        match (prev, is_open) {
+            (false, true) => Some(PlayAudioCue::EchoOpen),
+            (true, false) => Some(PlayAudioCue::EchoClose),
+            _ => None,
+        }
+    }
+
+    /// Alias for [`Self::update`] matching bridge transition-sync naming.
+    pub fn sync_open(&mut self, is_open: bool) -> Option<PlayAudioCue> {
+        self.update(is_open)
+    }
+
+    /// Resets the tracker back to closed (`false`), e.g. on map travel or reload, without emitting
+    /// a spurious [`PlayAudioCue::EchoClose`] transition.
+    pub fn reset(&mut self) {
+        self.was_open = false;
+    }
+}
+
 struct BackgroundPrewarmHandle {
     resolved_rx: mpsc::Receiver<(PlayAudioCue, &'static str)>,
     done: Arc<AtomicBool>,
@@ -4785,6 +4884,9 @@ pub struct PlayAudioBridge {
     last_triggered_event: Option<&'static str>,
     prewarmed_clips: usize,
     bg_prewarm: Option<BackgroundPrewarmHandle>,
+    ffyl_prewarm_state: Arc<AtomicU8>,
+    ffyl_prewarm: Option<FfylHeartbeatPrewarmHandle>,
+    echo_menu_edge: EchoMenuAudioEdgeTracker,
     ambience_active: bool,
     phaselock_loop_active: bool,
     total_triggered: u64,
@@ -4839,6 +4941,9 @@ impl PlayAudioBridge {
         let engine = AudioEngine::new_optional(cooked_dir).with_async_decode(true);
         let mut bridge = Self::from_engine_internal(engine, map_name, false);
         let _ = bridge.start_background_prewarm();
+        if is_gameplay_map_name(map_name) {
+            let _ = bridge.prewarm_ffyl_heartbeat_async();
+        }
         if let Some(amb_cue) = crate::audio::ambient_cue_for_map(map_name) {
             bridge.start_map_ambience(amb_cue);
         }
@@ -4866,6 +4971,9 @@ impl PlayAudioBridge {
             last_triggered_event: None,
             prewarmed_clips: 0,
             bg_prewarm: None,
+            ffyl_prewarm_state: Arc::new(AtomicU8::new(FFYL_PREWARM_STATE_IDLE)),
+            ffyl_prewarm: None,
+            echo_menu_edge: EchoMenuAudioEdgeTracker::new(),
             ambience_active: false,
             phaselock_loop_active: false,
             total_triggered: 0,
@@ -5104,6 +5212,197 @@ impl PlayAudioBridge {
             .is_none_or(|bg| bg.done.load(Ordering::Acquire))
     }
 
+    /// Launches an idempotent, non-blocking `"ow-audio-ffyl-prewarm"` background thread to decode
+    /// [`PlayAudioCue::FfylHeartbeat`] (`Ak_Play_FX_Player_Down_State`, ~37.9 s / ~14.5 MiB stereo PCM)
+    /// into [`AudioEngine`]'s bounded clip cache so the player's first FFYL entry never stalls the main
+    /// thread (**UNVERIFIED** host budget).
+    ///
+    /// Safe to call repeatedly: never spawns duplicate threads. Returns `true` only when a new worker
+    /// thread was started, or `false` if no Wwise store is open, the clip is already cached, or a
+    /// pre-warm attempt is already in flight or settled.
+    pub fn prewarm_ffyl_heartbeat_async(&mut self) -> bool {
+        if self.ffyl_prewarm_state.load(Ordering::Acquire) != FFYL_PREWARM_STATE_IDLE {
+            return false;
+        }
+        let switches = cue_switches_for_surface(PlayAudioCue::FfylHeartbeat, self.footstep_surface);
+        for &candidate in cue_candidates(PlayAudioCue::FfylHeartbeat) {
+            if self.engine.is_event_prewarmed(candidate, switches) {
+                self.resolved_cues
+                    .entry(PlayAudioCue::FfylHeartbeat)
+                    .or_insert(candidate);
+                self.ffyl_prewarm_state
+                    .store(FFYL_PREWARM_STATE_READY, Ordering::Release);
+                return false;
+            }
+        }
+        let Some(store) = self.engine.store_arc() else {
+            return false;
+        };
+        if self
+            .ffyl_prewarm_state
+            .compare_exchange(
+                FFYL_PREWARM_STATE_IDLE,
+                FFYL_PREWARM_STATE_IN_FLIGHT,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return false;
+        }
+
+        let vo_catalog = self.engine.vo_catalog_arc();
+        let clip_tx = self.engine.async_result_sender();
+        let sample_rate = self.engine.output_sample_rate();
+        let state_worker = Arc::clone(&self.ffyl_prewarm_state);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_worker = Arc::clone(&shutdown);
+        let resolved_event = Arc::new(Mutex::new(None));
+        let resolved_worker = Arc::clone(&resolved_event);
+
+        let spawn_res = thread::Builder::new()
+            .name("ow-audio-ffyl-prewarm".to_string())
+            .spawn(move || {
+                let mut seen_sources: BTreeSet<WwiseSourceRef> = BTreeSet::new();
+                let mut decoded_any = false;
+                let mut winning_event: Option<&'static str> = None;
+
+                for &candidate in cue_candidates(PlayAudioCue::FfylHeartbeat) {
+                    if shutdown_worker.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let layers = store.resolve_event_action_layers_with_switches(candidate, switches);
+                    if layers.is_empty() {
+                        continue;
+                    }
+                    let mut layer_hit = false;
+                    for layer in &layers {
+                        if shutdown_worker.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if let Some(&src) = layer.first() {
+                            layer_hit = true;
+                            if seen_sources.insert(src) {
+                                let clip = decode_clip_from_sources(
+                                    Some(&store),
+                                    &vo_catalog,
+                                    src,
+                                    sample_rate,
+                                    false,
+                                );
+                                if clip.is_some() {
+                                    decoded_any = true;
+                                }
+                                if shutdown_worker.load(Ordering::Acquire) {
+                                    break;
+                                }
+                                if clip_tx.send(AsyncDecodeResult::prewarm_clip(src, clip)).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if layer_hit {
+                        winning_event = Some(candidate);
+                        break;
+                    }
+                }
+
+                if let Some(ev) = winning_event {
+                    match resolved_worker.lock() {
+                        Ok(mut slot) => *slot = Some(ev),
+                        Err(poisoned) => *poisoned.into_inner() = Some(ev),
+                    }
+                }
+                let final_state = if decoded_any && !shutdown_worker.load(Ordering::Acquire) {
+                    FFYL_PREWARM_STATE_WORKER_DONE_OK
+                } else {
+                    FFYL_PREWARM_STATE_WORKER_DONE_ERR
+                };
+                state_worker.store(final_state, Ordering::Release);
+            });
+
+        let Ok(join_handle) = spawn_res else {
+            self.ffyl_prewarm_state
+                .store(FFYL_PREWARM_STATE_IDLE, Ordering::Release);
+            return false;
+        };
+        self.ffyl_prewarm = Some(FfylHeartbeatPrewarmHandle {
+            shutdown,
+            resolved_event,
+            join_handle: Some(join_handle),
+        });
+        true
+    }
+
+    /// Returns the current lifecycle state of [`PlayAudioCue::FfylHeartbeat`] background pre-warming.
+    pub fn ffyl_heartbeat_prewarm_state(&self) -> FfylPrewarmState {
+        match self.ffyl_prewarm_state.load(Ordering::Acquire) {
+            FFYL_PREWARM_STATE_IDLE => FfylPrewarmState::Idle,
+            FFYL_PREWARM_STATE_IN_FLIGHT
+            | FFYL_PREWARM_STATE_WORKER_DONE_OK
+            | FFYL_PREWARM_STATE_WORKER_DONE_ERR => FfylPrewarmState::InFlight,
+            FFYL_PREWARM_STATE_READY => FfylPrewarmState::Ready,
+            _ => FfylPrewarmState::Unavailable,
+        }
+    }
+
+    /// Returns `true` when no [`PlayAudioCue::FfylHeartbeat`] background pre-warm worker thread is
+    /// currently executing (a finished worker may still need [`Self::poll_async_decodes`] to move its
+    /// decoded clip into `clip_cache`).
+    pub fn is_ffyl_heartbeat_prewarm_worker_finished(&self) -> bool {
+        !matches!(
+            self.ffyl_prewarm_state.load(Ordering::Acquire),
+            FFYL_PREWARM_STATE_IN_FLIGHT
+        )
+    }
+
+    /// Waits for any in-flight [`PlayAudioCue::FfylHeartbeat`] background pre-warm thread to exit,
+    /// drains its decoded clip into [`AudioEngine`]'s bounded clip cache, and returns the settled
+    /// [`FfylPrewarmState`]. Intended for deterministic tests and diagnostics.
+    pub fn drain_ffyl_heartbeat_prewarm(&mut self) -> FfylPrewarmState {
+        if let Some(mut handle) = self.ffyl_prewarm.take() {
+            if let Some(join_handle) = handle.join_handle.take() {
+                let _ = join_handle.join();
+            }
+            let _ = self.poll_async_decodes();
+            let ev = match handle.resolved_event.lock() {
+                Ok(slot) => *slot,
+                Err(poisoned) => *poisoned.into_inner(),
+            };
+            self.finalize_ffyl_prewarm_state(ev);
+        } else {
+            let _ = self.poll_async_decodes();
+        }
+        self.ffyl_heartbeat_prewarm_state()
+    }
+
+    fn finalize_ffyl_prewarm_state(&mut self, winning_event: Option<&'static str>) {
+        let switches = cue_switches_for_surface(PlayAudioCue::FfylHeartbeat, self.footstep_surface);
+        if let Some(ev) = winning_event {
+            self.resolved_cues
+                .entry(PlayAudioCue::FfylHeartbeat)
+                .or_insert(ev);
+            if self.engine.is_event_prewarmed(ev, switches) {
+                self.ffyl_prewarm_state
+                    .store(FFYL_PREWARM_STATE_READY, Ordering::Release);
+                return;
+            }
+        }
+        for &candidate in cue_candidates(PlayAudioCue::FfylHeartbeat) {
+            if self.engine.is_event_prewarmed(candidate, switches) {
+                self.resolved_cues
+                    .entry(PlayAudioCue::FfylHeartbeat)
+                    .or_insert(candidate);
+                self.ffyl_prewarm_state
+                    .store(FFYL_PREWARM_STATE_READY, Ordering::Release);
+                return;
+            }
+        }
+        self.ffyl_prewarm_state
+            .store(FFYL_PREWARM_STATE_UNAVAILABLE, Ordering::Release);
+    }
+
     /// Non-blocking drain of completed async decodes and background prewarm cue resolutions into this bridge.
     ///
     /// Returns the number of newly cached clips drained during this call.
@@ -5123,6 +5422,21 @@ impl PlayAudioBridge {
                     self.resolved_cues.entry(cue).or_insert(event_name);
                 }
             }
+        }
+        let ffyl_state = self.ffyl_prewarm_state.load(Ordering::Acquire);
+        if matches!(
+            ffyl_state,
+            FFYL_PREWARM_STATE_WORKER_DONE_OK | FFYL_PREWARM_STATE_WORKER_DONE_ERR
+        ) && let Some(mut finished) = self.ffyl_prewarm.take()
+        {
+            if let Some(handle) = finished.join_handle.take() {
+                let _ = handle.join();
+            }
+            let ev = match finished.resolved_event.lock() {
+                Ok(slot) => *slot,
+                Err(poisoned) => *poisoned.into_inner(),
+            };
+            self.finalize_ffyl_prewarm_state(ev);
         }
         drained
     }
@@ -5694,6 +6008,28 @@ impl PlayAudioBridge {
         let priority = cue.voice_priority();
         if self.is_cue_on_cooldown(cue) {
             return false;
+        }
+        if cue == PlayAudioCue::FfylHeartbeat
+            && self.ffyl_heartbeat_prewarm_state() == FfylPrewarmState::InFlight
+        {
+            let _ = self.poll_async_decodes();
+            if self.ffyl_heartbeat_prewarm_state() == FfylPrewarmState::InFlight {
+                // Background decode of `Ak_Play_FX_Player_Down_State` (~37.9 s / ~14.5 MiB) is still running:
+                // avoid blocking the main thread or queuing a duplicate decode job by falling back to the
+                // procedural lub-dub clip until the real Wwise clip lands in `clip_cache`.
+                if let Some(synth_clip) =
+                    self.get_or_build_synth_fallback(PlayAudioCue::LowHealthHeartbeat)
+                    && self
+                        .engine
+                        .play_pcm_clip_on_bus_with_priority(synth_clip, gain, 0.0, bus, priority)
+                {
+                    self.arm_cue_cooldown(cue);
+                    self.last_triggered_event = Some(PlayAudioCue::LowHealthHeartbeat.label());
+                    self.total_triggered = self.total_triggered.saturating_add(1);
+                    return true;
+                }
+                return false;
+            }
         }
         if let Some(&cached) = self.resolved_cues.get(&cue)
             && self.engine.play_event_panned_on_bus_with_priority(
@@ -6502,6 +6838,38 @@ impl PlayAudioBridge {
         self.low_health_heartbeat_active = false;
         self.heartbeat_elapsed_sec = 0.0;
         self.last_heartbeat_gain = 0.0;
+    }
+
+    /// Shared access to the ECHO `StatusMenu` open/close audio edge tracker
+    /// (**UNVERIFIED** host UI transition cadence).
+    pub fn echo_menu_edge_tracker(&self) -> &EchoMenuAudioEdgeTracker {
+        &self.echo_menu_edge
+    }
+
+    /// Updates the deduped ECHO `StatusMenu` open/close edge tracker and returns the transition cue
+    /// without triggering playback (**UNVERIFIED** host UI transition cadence).
+    ///
+    /// Fires `Some(PlayAudioCue::EchoOpen)` only on `false -> true`,
+    /// `Some(PlayAudioCue::EchoClose)` only on `true -> false`, and `None` when remaining open
+    /// (e.g. cycling `Tab` / `I` / `K` / `M` / `L` / `B` tabs inside ECHO) or remaining closed.
+    pub fn sync_echo_status_menu_open(&mut self, is_open: bool) -> Option<PlayAudioCue> {
+        self.echo_menu_edge.update(is_open)
+    }
+
+    /// Edge-triggers and plays [`PlayAudioCue::EchoOpen`] or [`PlayAudioCue::EchoClose`] when the
+    /// ECHO `StatusMenu` transitions between closed and open (**UNVERIFIED** host UI transition cadence).
+    ///
+    /// Returns `Some(cue)` when a transition edge occurred, or `None` when unchanged.
+    pub fn play_echo_status_menu_transition(&mut self, is_open: bool) -> Option<PlayAudioCue> {
+        let cue = self.sync_echo_status_menu_open(is_open)?;
+        let _ = self.trigger(cue);
+        Some(cue)
+    }
+
+    /// Resets the ECHO `StatusMenu` open/close edge tracker to closed (e.g. on map travel or reload)
+    /// without emitting a spurious [`PlayAudioCue::EchoClose`] cue.
+    pub fn reset_echo_status_menu_audio_state(&mut self) {
+        self.echo_menu_edge.reset();
     }
 
     /// Returns the linear gain used for the most recently emitted [`PlayAudioCue::FfylHeartbeat`] pulse
