@@ -469,6 +469,10 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
 
     // Exact compiled D3D9 quadratic SkyLight hemisphere (0.25 each at horizon N.z = 0).
+    // Suppress outdoor SkyLight only on genuinely enclosed indoor batches (`sun_occluded`),
+    // never on per-surface sun-shadowed outdoor plaza fragments (`surface_sm_occluded` is
+    // sun-shadow, NOT sky-occlusion; matches render/shaders.rs `sky_hemi_lm` and BL2 `*SkyLight`;
+    // UNVERIFIED vs live BL2).
     let n_up = 0.5 * shaded_n.z + 0.5;
     let n_down = 0.5 - 0.5 * shaded_n.z;
     let w_up = n_up * n_up;
@@ -477,15 +481,19 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         w_up * lighting.sky_upper.rgb + w_down * lighting.sky_lower.rgb,
         vec3<f32>(0.0),
     );
+    let indoor_sky_scale = select(1.0, 0.0, sun_occluded);
+    let sky_hemi_lm = sky_term * indoor_sky_scale;
 
     var indirect = sky_term;
     if (has_lm) {
-        // Directional lightmap decode matching render.rs (UNVERIFIED host approximation):
-        // c0 = EnvironmentLightmap * scale0, c1 = DominantBouncemap * scale1.
+        // Directional lightmap decode matching render/shaders.rs (`indirect = l_diff_lm + sky_hemi_lm`)
+        // and BL2 `TBasePassPixelShaderFDirectionalLightMapTexturePolicySkyLight` (UNVERIFIED host
+        // approximation): c0 = EnvironmentLightmap * scale0, c1 = DominantBouncemap * scale1.
         let c1_twilight = clamp(lighting.fog2_extra.z, 0.0, 1.0);
         let c1_crush_w = select(0.0, smoothstep(0.0, 0.25, c1_twilight), surface_sun_occluded);
         let c1_eff = mix(c1_lin, vec3<f32>(c1_luma * 0.12), c1_crush_w);
-        indirect = (c0_lin + c1_eff) * lm_normal_weight;
+        let l_diff_lm = (c0_lin + c1_eff) * lm_normal_weight;
+        indirect = l_diff_lm + sky_hemi_lm;
         let map_hdr_blue_fog = smoothstep(
             0.60,
             1.40,
@@ -500,11 +508,11 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         }
     } else {
         // Unlightmapped BSP fallback: bounded geometric corner/overhang AO + normal-map cavity,
-        // zeroing outdoor SkyLight when sun_occluded so indoor rooms never bleed outdoor blue sky
+        // zeroing outdoor SkyLight only when `sun_occluded` (genuinely enclosed indoor batches)
+        // while keeping outdoor `surface_sm_occluded` shadowed BSP lit by SkyLight
         // (UNVERIFIED indoor sky occlusion fallback).
         let ao_strength = clamp(material.flags.y, 0.0, 1.0);
         let ao_factor = mix(1.0, clamp(in.vertex_ao, 0.40, 1.0), ao_strength);
-        let indoor_sky_scale = select(1.0, 0.0, sun_occluded);
         indirect = sky_term * (ao_factor * lm_normal_weight * indoor_sky_scale);
     }
 
@@ -741,6 +749,166 @@ pub fn bsp_wgsl_source() -> &'static str {
 /// and testing (**UNVERIFIED**).
 pub fn bsp_shadow_wgsl_source() -> &'static str {
     BSP_SHADOW_SHADER
+}
+
+/// Pure-CPU inputs mirroring the `bsp_draw.rs` WGSL `fs_main` indirect lighting path
+/// (compiled D3D9 quadratic `SkyLight` hemisphere + directional lightmap `c0`/`c1` + indoor
+/// `sun_occluded` vs outdoor `surface_sm_occluded` handling; **UNVERIFIED** host approximation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BspIndirectLightingInput {
+    /// World-space shaded normal Z component in `[-1.0, 1.0]`.
+    pub shaded_n_z: f32,
+    /// Tangent-space normal cavity weight `clamp(n_tangent_z^2, 0.0, 1.0)`.
+    pub lm_normal_weight: f32,
+    /// Linear upper hemisphere `SkyLight` RGB.
+    pub sky_upper: [f32; 3],
+    /// Linear lower hemisphere `SkyLight` RGB.
+    pub sky_lower: [f32; 3],
+    /// Whether a baked directional lightmap is bound (`scale0_mode.w > 0.5`).
+    pub has_lm: bool,
+    /// Decoded linear `EnvironmentLightmap * scale0` RGB (`c0_lin`).
+    pub c0_lin: [f32; 3],
+    /// Decoded linear `DominantBouncemap * scale1` RGB (`c1_lin`).
+    pub c1_lin: [f32; 3],
+    /// Batch-level indoor enclosure flag (`material.flags.x > 0.5`).
+    pub sun_occluded: bool,
+    /// Per-fragment sun-shadow occlusion (`surface_sm_occluded` / `surface_lm_zero_sun`).
+    pub surface_sm_occluded: bool,
+    /// Unlightmapped geometric corner/overhang vertex AO in `[0.0, 1.0]`.
+    pub vertex_ao: f32,
+    /// Vertex AO blend strength (`material.flags.y`) in `[0.0, 1.0]`.
+    pub ao_strength: f32,
+    /// Twilight weight (`lighting.fog2_extra.z`) in `[0.0, 1.0]`.
+    pub twilight_weight: f32,
+    /// Linear primary fog RGB (`lighting.fog_color_density.rgb`) for `map_hdr_blue_fog`.
+    pub fog_color: [f32; 3],
+}
+
+fn sanitize_finite_nonneg(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
+fn sanitize_finite_clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    if v.is_finite() { v.clamp(lo, hi) } else { lo }
+}
+
+fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if !x.is_finite() || edge1 <= edge0 {
+        return 0.0;
+    }
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Evaluates the exact compiled D3D9 quadratic `SkyLight` hemisphere term
+/// `max(w_up * sky_upper + w_down * sky_lower, 0.0)` with NaN/Inf sanitization (**UNVERIFIED**).
+pub fn eval_bsp_sky_hemisphere(
+    shaded_n_z: f32,
+    sky_upper: [f32; 3],
+    sky_lower: [f32; 3],
+) -> [f32; 3] {
+    let nz = if shaded_n_z.is_finite() {
+        shaded_n_z.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let n_up = 0.5 * nz + 0.5;
+    let n_down = 0.5 - 0.5 * nz;
+    let w_up = n_up * n_up;
+    let w_down = n_down * n_down;
+    [
+        sanitize_finite_nonneg(
+            w_up * sanitize_finite_nonneg(sky_upper[0])
+                + w_down * sanitize_finite_nonneg(sky_lower[0]),
+        ),
+        sanitize_finite_nonneg(
+            w_up * sanitize_finite_nonneg(sky_upper[1])
+                + w_down * sanitize_finite_nonneg(sky_lower[1]),
+        ),
+        sanitize_finite_nonneg(
+            w_up * sanitize_finite_nonneg(sky_upper[2])
+                + w_down * sanitize_finite_nonneg(sky_lower[2]),
+        ),
+    ]
+}
+
+/// Pure-CPU reference evaluator matching `bsp_draw.rs` WGSL `fs_main` indirect radiance
+/// (`l_diff_lm + sky_hemi_lm` for lightmapped BSP; `sky_term * ao * normal_weight * indoor_sky_scale`
+/// for unlightmapped BSP) with NaN/Inf guards (**UNVERIFIED** host approximation).
+pub fn eval_bsp_indirect_radiance(input: &BspIndirectLightingInput) -> [f32; 3] {
+    let sky_term = eval_bsp_sky_hemisphere(input.shaded_n_z, input.sky_upper, input.sky_lower);
+    let indoor_sky_scale = if input.sun_occluded { 0.0 } else { 1.0 };
+    let sky_hemi_lm = [
+        sky_term[0] * indoor_sky_scale,
+        sky_term[1] * indoor_sky_scale,
+        sky_term[2] * indoor_sky_scale,
+    ];
+    let lm_normal_weight = sanitize_finite_clamp(input.lm_normal_weight, 0.0, 1.0);
+    let surface_sun_occluded = input.sun_occluded || input.surface_sm_occluded;
+
+    if input.has_lm {
+        let c0 = [
+            sanitize_finite_nonneg(input.c0_lin[0]),
+            sanitize_finite_nonneg(input.c0_lin[1]),
+            sanitize_finite_nonneg(input.c0_lin[2]),
+        ];
+        let c1 = [
+            sanitize_finite_nonneg(input.c1_lin[0]),
+            sanitize_finite_nonneg(input.c1_lin[1]),
+            sanitize_finite_nonneg(input.c1_lin[2]),
+        ];
+        let c1_luma = 0.299 * c1[0] + 0.587 * c1[1] + 0.114 * c1[2];
+        let c1_twilight = sanitize_finite_clamp(input.twilight_weight, 0.0, 1.0);
+        let c1_crush_w = if surface_sun_occluded {
+            smoothstep_f32(0.0, 0.25, c1_twilight)
+        } else {
+            0.0
+        };
+        let c1_target = c1_luma * 0.12;
+        let c1_eff = [
+            c1[0] + (c1_target - c1[0]) * c1_crush_w,
+            c1[1] + (c1_target - c1[1]) * c1_crush_w,
+            c1[2] + (c1_target - c1[2]) * c1_crush_w,
+        ];
+        let mut indirect = [
+            (c0[0] + c1_eff[0]) * lm_normal_weight + sky_hemi_lm[0],
+            (c0[1] + c1_eff[1]) * lm_normal_weight + sky_hemi_lm[1],
+            (c0[2] + c1_eff[2]) * lm_normal_weight + sky_hemi_lm[2],
+        ];
+        let fog_r = sanitize_finite_nonneg(input.fog_color[0]);
+        let fog_g = sanitize_finite_nonneg(input.fog_color[1]);
+        let fog_b = sanitize_finite_nonneg(input.fog_color[2]);
+        let map_hdr_blue_fog = smoothstep_f32(0.60, 1.40, fog_b - fog_r.max(fog_g));
+        if surface_sun_occluded && map_hdr_blue_fog > 0.0 {
+            let sky_hemi_luma = 0.299 * sky_term[0] + 0.587 * sky_term[1] + 0.114 * sky_term[2];
+            let hemi_normal_mod = 0.55 + 0.45 * lm_normal_weight;
+            for ch in 0..3 {
+                let sky_neutral = sky_term[ch] + (sky_hemi_luma - sky_term[ch]) * 0.60;
+                let fill_floor =
+                    (sky_neutral * 0.25).min(0.055) * hemi_normal_mod * map_hdr_blue_fog;
+                indirect[ch] = indirect[ch].max(fill_floor);
+            }
+        }
+        [
+            sanitize_finite_nonneg(indirect[0]),
+            sanitize_finite_nonneg(indirect[1]),
+            sanitize_finite_nonneg(indirect[2]),
+        ]
+    } else {
+        let ao_strength = sanitize_finite_clamp(input.ao_strength, 0.0, 1.0);
+        let clamped_ao = if input.vertex_ao.is_finite() {
+            input.vertex_ao.clamp(0.40, 1.0)
+        } else {
+            1.0
+        };
+        let ao_factor = 1.0 + (clamped_ao - 1.0) * ao_strength;
+        let scale = ao_factor * lm_normal_weight * indoor_sky_scale;
+        [
+            sanitize_finite_nonneg(sky_term[0] * scale),
+            sanitize_finite_nonneg(sky_term[1] * scale),
+            sanitize_finite_nonneg(sky_term[2] * scale),
+        ]
+    }
 }
 
 /// Returns `false` for BSP material paths clearly flagged as sky, translucent/transparent,
@@ -4688,6 +4856,9 @@ mod compiled_shader_tests {
         assert!(SHADER.contains("fn sample_bsp_directional_shadow("));
         assert!(SHADER.contains("let rt_vis = mix(1.0, rt_shadow, shadow_strength);"));
         assert!(SHADER.contains("let indoor_sky_scale = select(1.0, 0.0, sun_occluded);"));
+        assert!(SHADER.contains("let sky_hemi_lm = sky_term * indoor_sky_scale;"));
+        assert!(SHADER.contains("let l_diff_lm = (c0_lin + c1_eff) * lm_normal_weight;"));
+        assert!(SHADER.contains("indirect = l_diff_lm + sky_hemi_lm;"));
         assert!(SHADER.contains("let surface_sun_occluded = sun_occluded || surface_sm_occluded || surface_lm_zero_sun;"));
         assert!(SHADER.contains("let base_pass = clamp(albedo_rgb * base_pass_light, vec3<f32>(0.0), vec3<f32>(4.0));"));
         assert!(SHADER.contains("let lit_rgb = clamp(base_pass + albedo_rgb * additive_light + spec_out, vec3<f32>(0.0), vec3<f32>(16.0));"));
@@ -4897,6 +5068,77 @@ mod compiled_shader_tests {
         assert!(
             px_on[0] > 40 && px_off[0] < 10,
             "BSP compiled Phong specular must peak along reflect_dir and drop off-axis: on={px_on:?} off={px_off:?}"
+        );
+
+        let errs = errors.lock().unwrap();
+        assert!(errs.is_empty(), "wgpu validation errors: {:?}", *errs);
+    }
+
+    #[test]
+    fn bsp_gpu_lightmapped_skylight_hemisphere_and_outdoor_shadow_preservation() {
+        let Some((device, queue, errors)) = headless_gpu() else {
+            return;
+        };
+
+        let batches = synthetic_wall_batches();
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let cam = FlyCamera::at([0.0, 0.0, 0.0], Rotator::default());
+        let vp = cam.view_projection(32, 32).unwrap();
+        let cam_u = BspCameraUniform::new(vp, cam.position);
+
+        // Sanctuary-like non-blue fog (map_hdr_blue_fog == 0.0) with realistic outdoor SkyLight
+        // and zero direct sun, testing a dark-shadowed outdoor lightmapped BSP wall.
+        let mut sanctuary_sky = dark_bsp_lighting();
+        sanctuary_sky.sky_upper = [0.40, 0.48, 0.60];
+        sanctuary_sky.sky_lower = [0.24, 0.22, 0.20];
+        sanctuary_sky.fog = BspFogParams::linear([0.22, 0.24, 0.28], 1000.0, 10000.0, 0.0);
+
+        // 1. Outdoor lightmapped BSP (sun_occluded = false) with dim c0 and sunlit c1:
+        //    MUST include sky_hemi_lm (+[0.16, 0.175, 0.20] at N.z = 0) on top of l_diff_lm.
+        let lm_outdoor = BspRenderer::from_batches(&device, &queue, format, &batches, |_| {
+            BspMaterialInput::new(Some(solid_tex([255, 255, 255, 255])), None, [1.0, 1.0, 1.0])
+                .with_lightmap(BspLightmapInput::from_rgba(
+                    Some(solid_tex([8, 8, 8, 255])),
+                    Some(solid_tex([10, 10, 10, 255])),
+                    [1.0, 1.0, 1.0],
+                    [1.0, 1.0, 1.0],
+                    [1.0, 1.0],
+                    [0.0, 0.0],
+                ))
+                .with_lightmap_uvs(vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+        })
+        .unwrap();
+        assert_eq!(lm_outdoor.batch_sun_occluded(0), Some(false));
+        let rgba_out = render_bsp_frame(&device, &queue, &lm_outdoor, &cam_u, &sanctuary_sky, (32, 32));
+        let px_out = &rgba_out[(16 * 32 + 16) * 4..][..4];
+        // Without sky_hemi_lm, linear ~0.07 -> ~75 sRGB; WITH sky_hemi_lm (+~0.175), linear ~0.245 -> ~135 sRGB!
+        assert!(
+            px_out[0] > 110 && px_out[1] > 115 && px_out[2] > 120,
+            "outdoor lightmapped BSP must include SkyLight hemisphere on Sanctuary (map_hdr_blue_fog==0): got {px_out:?}"
+        );
+
+        // 2. Indoor sun_occluded = true lightmapped BSP with identical dark c0/c1 MUST suppress
+        //    sky_hemi_lm so enclosed interiors do not bleed outdoor SkyLight.
+        let lm_indoor = BspRenderer::from_batches(&device, &queue, format, &batches, |_| {
+            BspMaterialInput::new(Some(solid_tex([255, 255, 255, 255])), None, [1.0, 1.0, 1.0])
+                .with_sun_occluded(true)
+                .with_lightmap(BspLightmapInput::from_rgba(
+                    Some(solid_tex([8, 8, 8, 255])),
+                    Some(solid_tex([10, 10, 10, 255])),
+                    [1.0, 1.0, 1.0],
+                    [1.0, 1.0, 1.0],
+                    [1.0, 1.0],
+                    [0.0, 0.0],
+                ))
+                .with_lightmap_uvs(vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+        })
+        .unwrap();
+        assert_eq!(lm_indoor.batch_sun_occluded(0), Some(true));
+        let rgba_in = render_bsp_frame(&device, &queue, &lm_indoor, &cam_u, &sanctuary_sky, (32, 32));
+        let px_in = &rgba_in[(16 * 32 + 16) * 4..][..4];
+        assert!(
+            px_out[2] > px_in[2] + 35,
+            "outdoor lightmapped BSP must be measurably brighter than indoor sun_occluded BSP under SkyLight: out={px_out:?} in={px_in:?}"
         );
 
         let errs = errors.lock().unwrap();
