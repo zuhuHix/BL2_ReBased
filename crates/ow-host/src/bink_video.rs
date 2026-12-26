@@ -112,6 +112,14 @@ pub const fn effective_ring_capacity(frame_bytes: usize) -> usize {
     }
 }
 
+/// Maximum allowed per-frame step (`0.25 s`) for deterministic video pacing (`UNVERIFIED` host
+/// tuning preventing large hitches from skipping an entire cutscene).
+pub const MAX_FRAME_PACE_DT_SEC: f64 = 0.25;
+
+/// Symmetric clamp bound (`[-0.25, +0.25] s`) for audio-video clock drift correction
+/// (`UNVERIFIED` host synchronization tuning).
+pub const MAX_AV_DRIFT_CLAMP_SEC: f64 = 0.25;
+
 /// Target sample rate (Hz) requested from `ffmpeg` for stereo `f32le` audio playback.
 const AUDIO_DECODE_SAMPLE_RATE: u32 = 48_000;
 
@@ -186,10 +194,315 @@ impl Bink1Header {
         self.fps as f32
     }
 
-    /// Approximate total movie duration in seconds.
+    /// Approximate total movie duration in seconds (returns `0.0` for non-positive or non-finite
+    /// frame rates).
     pub fn duration_sec(&self) -> f64 {
-        (f64::from(self.frame_count) / self.fps).max(0.0)
+        if !self.fps.is_finite() || self.fps <= 0.0 {
+            return 0.0;
+        }
+        let d = f64::from(self.frame_count) / self.fps;
+        if d.is_finite() { d.max(0.0) } else { 0.0 }
     }
+}
+
+/// Clamps raw audio-minus-video drift strictly into `[-0.25, +0.25] s`, returning `0.0` for
+/// non-finite (`NaN`, `±Inf`) inputs (`UNVERIFIED` host synchronization guard).
+pub fn clamp_av_drift_sec(raw_drift_sec: f64) -> f64 {
+    if !raw_drift_sec.is_finite() {
+        return 0.0;
+    }
+    raw_drift_sec.clamp(-MAX_AV_DRIFT_CLAMP_SEC, MAX_AV_DRIFT_CLAMP_SEC)
+}
+
+/// Pure finite-guarded frame pacing evaluation snapshot (`UNVERIFIED` host timing).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BinkFramePacingSnapshot {
+    pub media_elapsed_sec: f64,
+    pub audio_clock_sec: f64,
+    pub raw_drift_sec: f64,
+    pub clamped_drift_sec: f64,
+    pub target_frame_index: u64,
+    pub frames_to_advance: u64,
+    pub is_at_eof: bool,
+}
+
+/// Evaluates frame pacing with `dt_sec` capped to `[0.0, MAX_FRAME_PACE_DT_SEC]` and optional
+/// audio-video drift clamped strictly to `[-MAX_AV_DRIFT_CLAMP_SEC, +MAX_AV_DRIFT_CLAMP_SEC]`
+/// (`UNVERIFIED` host synchronization math).
+pub fn compute_frame_pacing(
+    media_elapsed_sec: f64,
+    dt_sec: f32,
+    audio_clock_sec: Option<f64>,
+    header: &Bink1Header,
+    presented_frames: u64,
+    looping: bool,
+) -> BinkFramePacingSnapshot {
+    let base_elapsed = if media_elapsed_sec.is_finite() && media_elapsed_sec >= 0.0 {
+        media_elapsed_sec
+    } else {
+        0.0
+    };
+    let safe_dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+        f64::from(dt_sec).min(MAX_FRAME_PACE_DT_SEC)
+    } else {
+        0.0
+    };
+    let next_video_elapsed = base_elapsed + safe_dt;
+    let (audio_clock, raw_drift, clamped_drift) = match audio_clock_sec {
+        Some(a) if a.is_finite() && a >= 0.0 => {
+            let raw = a - next_video_elapsed;
+            (a, raw, clamp_av_drift_sec(raw))
+        }
+        _ => (next_video_elapsed, 0.0, 0.0),
+    };
+    let effective_elapsed = (next_video_elapsed + clamped_drift).max(0.0);
+    let safe_fps = if header.fps.is_finite() && header.fps > 0.0 {
+        header.fps.clamp(MIN_BINK_FPS, MAX_BINK_FPS)
+    } else {
+        30.0
+    };
+    let max_frame_count = u64::from(header.frame_count);
+    let raw_target = ((effective_elapsed * safe_fps).floor().max(0.0) as u64).saturating_add(1);
+    let target_frame_index = if !looping && max_frame_count > 0 {
+        raw_target.min(max_frame_count)
+    } else {
+        raw_target
+    };
+    let frames_to_advance = target_frame_index.saturating_sub(presented_frames);
+    let is_at_eof = !looping && (max_frame_count == 0 || raw_target > max_frame_count);
+
+    BinkFramePacingSnapshot {
+        media_elapsed_sec: effective_elapsed,
+        audio_clock_sec: audio_clock,
+        raw_drift_sec: raw_drift,
+        clamped_drift_sec: clamped_drift,
+        target_frame_index,
+        frames_to_advance,
+        is_at_eof,
+    }
+}
+
+/// Structured fallback classification emitted when `.bik` media, `ffmpeg`, or `bink2_bridge`
+/// cannot decode a stream (`UNVERIFIED` host telemetry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BinkFallbackReason {
+    MediaMissing,
+    InvalidHeader,
+    FfmpegUnavailable,
+    Bink2BridgeUnavailable,
+    Bink2DllMissing,
+    WineUnavailable,
+    UnsupportedCodec,
+    IoError,
+}
+
+impl BinkFallbackReason {
+    pub const fn tag(self) -> &'static str {
+        match self {
+            BinkFallbackReason::MediaMissing => "media_missing",
+            BinkFallbackReason::InvalidHeader => "invalid_header",
+            BinkFallbackReason::FfmpegUnavailable => "ffmpeg_unavailable",
+            BinkFallbackReason::Bink2BridgeUnavailable => "bink2_bridge_unavailable",
+            BinkFallbackReason::Bink2DllMissing => "bink2_dll_missing",
+            BinkFallbackReason::WineUnavailable => "wine_unavailable",
+            BinkFallbackReason::UnsupportedCodec => "unsupported_codec",
+            BinkFallbackReason::IoError => "io_error",
+        }
+    }
+}
+
+/// Clean diagnostic telemetry record describing why Bink playback degraded gracefully to a
+/// non-blocking fallback (`UNVERIFIED` host telemetry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BinkFallbackTelemetry {
+    pub movie_label: String,
+    pub reason: BinkFallbackReason,
+    pub detail: String,
+    pub is_bink2: bool,
+    pub skipped_cleanly: bool,
+    pub fallback_count: u64,
+}
+
+impl fmt::Display for BinkFallbackTelemetry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "bink_fallback[{}] movie={} bink2={} count={} detail={}",
+            self.reason.tag(),
+            self.movie_label,
+            self.is_bink2,
+            self.fallback_count,
+            self.detail
+        )
+    }
+}
+
+/// Classifies a [`BinkOpenError`] into structured [`BinkFallbackTelemetry`] (`UNVERIFIED`).
+pub fn classify_open_error_telemetry(
+    movie_label: &str,
+    err: &BinkOpenError,
+    fallback_count: u64,
+) -> BinkFallbackTelemetry {
+    let label = if movie_label.trim().is_empty() {
+        "unknown.bik".to_string()
+    } else {
+        movie_label.trim().to_string()
+    };
+    let (reason, is_bink2) = match err {
+        BinkOpenError::Unavailable(_) => (BinkFallbackReason::FfmpegUnavailable, false),
+        BinkOpenError::UnsupportedBink2 { .. } => {
+            (BinkFallbackReason::Bink2BridgeUnavailable, true)
+        }
+        BinkOpenError::InvalidHeader(_) => (BinkFallbackReason::InvalidHeader, false),
+        BinkOpenError::Io(msg) if msg.to_ascii_lowercase().contains("no such file") => {
+            (BinkFallbackReason::MediaMissing, false)
+        }
+        BinkOpenError::Io(msg) if msg.to_ascii_lowercase().contains("not found") => {
+            (BinkFallbackReason::MediaMissing, false)
+        }
+        BinkOpenError::Io(_) => (BinkFallbackReason::IoError, false),
+        BinkOpenError::SpawnFailed(_) => (BinkFallbackReason::UnsupportedCodec, false),
+    };
+    BinkFallbackTelemetry {
+        movie_label: label,
+        reason,
+        detail: err.to_string(),
+        is_bink2,
+        skipped_cleanly: true,
+        fallback_count,
+    }
+}
+
+/// Non-blocking fallback telemetry probe checking `.bik` media existence, header integrity, and
+/// decoder availability (`ffmpeg` / `bink2_bridge` + `bink2w32.dll` + `wine`) without spawning
+/// any subprocesses. Returns `None` when playable, or `Some(telemetry)` when playback should
+/// degrade cleanly (`UNVERIFIED`).
+pub fn probe_bink_fallback_telemetry(
+    movie_path: &Path,
+    ffmpeg_available: Option<bool>,
+    bink2_bridge_override: Option<&std::ffi::OsStr>,
+    wine_available: Option<bool>,
+) -> Option<BinkFallbackTelemetry> {
+    let label = movie_path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown.bik".to_string());
+
+    if !movie_path.is_file() {
+        return Some(BinkFallbackTelemetry {
+            movie_label: label,
+            reason: BinkFallbackReason::MediaMissing,
+            detail: format!("movie file unavailable: {}", movie_path.display()),
+            is_bink2: false,
+            skipped_cleanly: true,
+            fallback_count: 1,
+        });
+    }
+    let mut file = match File::open(movie_path) {
+        Ok(f) => f,
+        Err(e) => {
+            return Some(BinkFallbackTelemetry {
+                movie_label: label,
+                reason: BinkFallbackReason::IoError,
+                detail: format!("{}: {e}", movie_path.display()),
+                is_bink2: false,
+                skipped_cleanly: true,
+                fallback_count: 1,
+            });
+        }
+    };
+    let mut buf = [0u8; 44];
+    let n = match file.read(&mut buf) {
+        Ok(n) => n,
+        Err(e) => {
+            return Some(BinkFallbackTelemetry {
+                movie_label: label,
+                reason: BinkFallbackReason::IoError,
+                detail: format!("{}: {e}", movie_path.display()),
+                is_bink2: false,
+                skipped_cleanly: true,
+                fallback_count: 1,
+            });
+        }
+    };
+    let is_bink2 = n >= 4 && &buf[0..3] == b"KB2";
+    if is_bink2 {
+        if let Err(err) = parse_bink2_header(&buf[..n]) {
+            return Some(BinkFallbackTelemetry {
+                movie_label: label,
+                reason: BinkFallbackReason::InvalidHeader,
+                detail: err.to_string(),
+                is_bink2: true,
+                skipped_cleanly: true,
+                fallback_count: 1,
+            });
+        }
+        let has_bridge = match bink2_bridge_override {
+            Some(ov) => resolve_bink2_bridge_exe_with_override(Some(ov)).is_some(),
+            None => resolve_bink2_bridge_exe().is_some(),
+        };
+        if !has_bridge {
+            return Some(BinkFallbackTelemetry {
+                movie_label: label,
+                reason: BinkFallbackReason::Bink2BridgeUnavailable,
+                detail: "ow-bink2-bridge.exe unavailable".to_string(),
+                is_bink2: true,
+                skipped_cleanly: true,
+                fallback_count: 1,
+            });
+        }
+        if resolve_installed_bink2_dll(movie_path).is_none() {
+            return Some(BinkFallbackTelemetry {
+                movie_label: label,
+                reason: BinkFallbackReason::Bink2DllMissing,
+                detail: "installed bink2w32.dll unavailable".to_string(),
+                is_bink2: true,
+                skipped_cleanly: true,
+                fallback_count: 1,
+            });
+        }
+        #[cfg(not(windows))]
+        {
+            let has_wine = wine_available.unwrap_or_else(|| resolve_wine_executable().is_some());
+            if !has_wine {
+                return Some(BinkFallbackTelemetry {
+                    movie_label: label,
+                    reason: BinkFallbackReason::WineUnavailable,
+                    detail: "wine unavailable for 32-bit bink2_bridge".to_string(),
+                    is_bink2: true,
+                    skipped_cleanly: true,
+                    fallback_count: 1,
+                });
+            }
+        }
+        #[cfg(windows)]
+        let _ = wine_available;
+        return None;
+    }
+
+    if let Err(err) = parse_bink1_header(&buf[..n]) {
+        return Some(BinkFallbackTelemetry {
+            movie_label: label,
+            reason: BinkFallbackReason::InvalidHeader,
+            detail: err.to_string(),
+            is_bink2: false,
+            skipped_cleanly: true,
+            fallback_count: 1,
+        });
+    }
+    let has_ffmpeg = ffmpeg_available.unwrap_or_else(|| find_ffmpeg_executable().is_some());
+    if !has_ffmpeg {
+        return Some(BinkFallbackTelemetry {
+            movie_label: label,
+            reason: BinkFallbackReason::FfmpegUnavailable,
+            detail: "ffmpeg decoder unavailable for Bink 1 movie".to_string(),
+            is_bink2: false,
+            skipped_cleanly: true,
+            fallback_count: 1,
+        });
+    }
+    None
 }
 
 /// Parses a 36-byte (or 44-byte) Bink 1 (`BIK*`) header in pure Rust with strict bounds
@@ -209,7 +522,7 @@ pub fn parse_bink1_header(bytes: &[u8]) -> Result<Bink1Header, BinkOpenError> {
             path: PathBuf::new(),
         });
     }
-    if &fourcc[0..3] != b"BIK" {
+    if &fourcc[0..3] != b"BIK" || !fourcc[3].is_ascii_alphanumeric() {
         return Err(BinkOpenError::InvalidHeader(format!(
             "unrecognized magic {:?}",
             fourcc
@@ -221,28 +534,6 @@ pub fn parse_bink1_header(bytes: &[u8]) -> Result<Bink1Header, BinkOpenError> {
     let height = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]);
     let fps_num = u32::from_le_bytes([bytes[28], bytes[29], bytes[30], bytes[31]]);
     let fps_den = u32::from_le_bytes([bytes[32], bytes[33], bytes[34], bytes[35]]);
-
-    if width == 0 || height == 0 || width > MAX_BINK_DIM || height > MAX_BINK_DIM {
-        return Err(BinkOpenError::InvalidHeader(format!(
-            "dimensions {width}x{height} out of bounds (1..={MAX_BINK_DIM})"
-        )));
-    }
-    if frame_count == 0 {
-        return Err(BinkOpenError::InvalidHeader("frame_count is 0".into()));
-    }
-    if fps_num == 0 || fps_den == 0 {
-        return Err(BinkOpenError::InvalidHeader(format!(
-            "invalid fps ratio {fps_num}/{fps_den}"
-        )));
-    }
-
-    let raw_fps = f64::from(fps_num) / f64::from(fps_den);
-    if !raw_fps.is_finite() || raw_fps <= 0.0 {
-        return Err(BinkOpenError::InvalidHeader(format!(
-            "non-finite fps {fps_num}/{fps_den}"
-        )));
-    }
-    let fps = raw_fps.clamp(MIN_BINK_FPS, MAX_BINK_FPS);
     let audio_tracks = if bytes.len() >= 44 {
         Some(u32::from_le_bytes([
             bytes[40], bytes[41], bytes[42], bytes[43],
@@ -251,16 +542,7 @@ pub fn parse_bink1_header(bytes: &[u8]) -> Result<Bink1Header, BinkOpenError> {
         None
     };
 
-    Ok(Bink1Header {
-        fourcc,
-        width,
-        height,
-        frame_count,
-        fps_num,
-        fps_den,
-        fps,
-        audio_tracks,
-    })
+    validate_bink_dims_and_fps(fourcc, width, height, frame_count, fps_num, fps_den, audio_tracks)
 }
 
 /// Reads and parses the Bink 1 (`BIK*`) header from the first 44 bytes of `path`.
@@ -293,7 +575,7 @@ pub fn parse_bink2_header(bytes: &[u8]) -> Result<Bink1Header, BinkOpenError> {
         )));
     }
     let fourcc = [bytes[0], bytes[1], bytes[2], bytes[3]];
-    if &fourcc[0..3] != b"KB2" {
+    if &fourcc[0..3] != b"KB2" || !fourcc[3].is_ascii_alphanumeric() {
         return Err(BinkOpenError::InvalidHeader(format!(
             "unrecognized Bink 2 magic {:?}",
             fourcc
@@ -1896,13 +2178,22 @@ impl BinkVideoPlayer {
         }
         let now = Instant::now();
         if self.clock_start.is_some() && dt_sec.is_finite() && dt_sec > 0.0 {
-            self.elapsed_sec += f64::from(dt_sec.min(1.0));
+            self.elapsed_sec += f64::from(dt_sec).min(MAX_FRAME_PACE_DT_SEC);
         }
         self.poll_at_elapsed(self.elapsed_sec, now)
     }
 
     fn poll_at_elapsed(&mut self, elapsed: f64, now: Instant) -> Option<&BinkFrame> {
-        let fps = self.header.fps;
+        let fps = if self.header.fps.is_finite() && self.header.fps > 0.0 {
+            self.header.fps.clamp(MIN_BINK_FPS, MAX_BINK_FPS)
+        } else {
+            return self.current_frame.as_ref();
+        };
+        let safe_elapsed = if elapsed.is_finite() && elapsed >= 0.0 {
+            elapsed
+        } else {
+            0.0
+        };
         let (lock, cvar) = &*self.ring;
         let mut guard = match lock.lock() {
             Ok(g) => g,
@@ -1926,8 +2217,8 @@ impl BinkVideoPlayer {
             return self.current_frame.as_ref();
         }
 
-        self.elapsed_sec = elapsed;
-        let target_frame_num = ((elapsed * fps).floor().max(0.0) as u64).saturating_add(1);
+        self.elapsed_sec = safe_elapsed;
+        let target_frame_num = ((safe_elapsed * fps).floor().max(0.0) as u64).saturating_add(1);
         let mut popped_any = false;
         while self.frames_presented < target_frame_num {
             let Some(next) = guard.frames.pop_front() else {
