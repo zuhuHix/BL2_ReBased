@@ -128,19 +128,20 @@ pub fn derive_vog_movie_stem(event_or_stem: Option<&str>) -> Option<String> {
         return None;
     }
     let leaf_bytes = leaf.as_bytes();
-    let without_prefix =
-        if leaf_bytes.len() > 8 && leaf_bytes[..8].eq_ignore_ascii_case(b"ak_play_") {
-            &leaf[8..]
-        } else {
-            leaf
-        };
+    let without_prefix = match (leaf_bytes.get(..8), leaf.get(8..)) {
+        (Some(prefix), Some(rest)) if prefix.eq_ignore_ascii_case(b"ak_play_") => rest,
+        _ => leaf,
+    };
     let wp_bytes = without_prefix.as_bytes();
-    let without_ext =
-        if wp_bytes.len() > 4 && wp_bytes[wp_bytes.len() - 4..].eq_ignore_ascii_case(b".bik") {
-            &without_prefix[..wp_bytes.len() - 4]
-        } else {
-            without_prefix
-        };
+    let suffix_start = wp_bytes.len().saturating_sub(4);
+    let without_ext = match (wp_bytes.get(suffix_start..), without_prefix.get(..suffix_start)) {
+        (Some(suffix), Some(stem))
+            if suffix_start > 0 && suffix.eq_ignore_ascii_case(b".bik") =>
+        {
+            stem
+        }
+        _ => without_prefix,
+    };
     let clean = without_ext.trim();
     if clean.is_empty()
         || clean == "."
@@ -662,6 +663,9 @@ impl AngelVogState {
         if !dt_sec.is_finite() || dt_sec <= 0.0 {
             return;
         }
+        if !self.fade_time_sec.is_finite() || self.fade_time_sec < 0.0 {
+            self.fade_time_sec = DEFAULT_ECHO_PSC_FADE_TIME_SEC;
+        }
         if !self.opacity.is_finite() {
             self.opacity = 0.0;
         }
@@ -716,6 +720,12 @@ impl AngelVogState {
         if !self.desired_visible && self.opacity <= 0.0 {
             return;
         }
+        if !self.voice_rms.is_finite() || self.voice_rms < 0.0 {
+            self.voice_rms = 0.0;
+        }
+        if !self.flipbook_phase.is_finite() || self.flipbook_phase < 0.0 {
+            self.flipbook_phase = 0.0;
+        }
         let target_rms = if voice_rms.is_finite() {
             voice_rms.clamp(0.0, 1.0)
         } else {
@@ -730,7 +740,8 @@ impl AngelVogState {
         // Wrap at LCM(1..=16) = 720,720.0 (exact in f32) so any flipbook strip length 1..=16
         // wraps seamlessly without phase jumps.
         let rate_fps = 1.2 + 7.3 * self.voice_rms;
-        self.flipbook_phase = (self.flipbook_phase + step * rate_fps).rem_euclid(720_720.0);
+        let next_flip = (self.flipbook_phase + step * rate_fps).rem_euclid(720_720.0);
+        self.flipbook_phase = if next_flip.is_finite() { next_flip } else { 0.0 };
         self.rms_driven = true;
     }
 
@@ -940,7 +951,10 @@ impl AngelVogState {
         } else {
             4.0 / 3.0
         };
-        let quad_aspect = if let Some(frame) = self.live_video_frame.as_ref() {
+        let quad_aspect = if let Some(frame) = self.live_video_frame.as_ref()
+            && frame.width > 0
+            && frame.height > 0
+        {
             (frame.width as f32 / frame.height as f32).clamp(0.5, 3.0)
         } else {
             cooked_aspect
@@ -1000,9 +1014,18 @@ impl AngelVogState {
 
         let center_x = vw * (0.5 + offset_x_frac);
         let center_y = vh * DEFAULT_VOG_ANCHOR_Y_FRAC;
+        let half_w = (quad_w * 0.5).max(1.0);
+        let half_h = (quad_h * 0.5).max(1.0);
+        if !center_x.is_finite()
+            || !center_y.is_finite()
+            || !half_w.is_finite()
+            || !half_h.is_finite()
+        {
+            return None;
+        }
         Some(VogScreenRect {
             center_px: [center_x, center_y],
-            half_size_px: [(quad_w * 0.5).max(1.0), (quad_h * 0.5).max(1.0)],
+            half_size_px: [half_w, half_h],
         })
     }
 }
@@ -1676,12 +1699,9 @@ fn fs_srgb_target(in: VsOut) -> @location(0) vec4<f32> {
 
 fn pack_uniforms(vecs: [[f32; 4]; 6]) -> [u8; 96] {
     let mut out = [0u8; 96];
-    let mut off = 0usize;
-    for v in vecs {
-        for c in v {
-            out[off..off + 4].copy_from_slice(&c.to_le_bytes());
-            off += 4;
-        }
+    for (dst, v) in out.chunks_exact_mut(4).zip(vecs.into_iter().flatten()) {
+        let safe = if v.is_finite() { v } else { 0.0 };
+        dst.copy_from_slice(&safe.to_le_bytes());
     }
     out
 }
@@ -1729,23 +1749,465 @@ fn upload_rgba_texture(
     (tex, view)
 }
 
+/// First-hour campaign map names audited for Angel VoG cooked asset binding continuity.
+pub const FIRST_HOUR_VOG_MAPS: [&str; 4] = [
+    "Glacial_P",
+    "SouthernShelf_P",
+    "Ice_P",
+    "Sanctuary_P",
+];
+
+/// Validates that a decoded VoG texture has non-zero dimensions and exact tightly-packed RGBA8
+/// byte length without integer overflow.
+pub fn is_valid_decoded_vog_texture(tex: &DecodedVogTexture) -> bool {
+    if tex.width == 0 || tex.height == 0 {
+        return false;
+    }
+    let expected = (tex.width as usize)
+        .checked_mul(tex.height as usize)
+        .and_then(|px| px.checked_mul(4));
+    expected == Some(tex.rgba.len())
+}
+
+/// Binding provenance for an Angel/Lilith VoG texture, mask, portrait, or video slot.
+///
+/// Procedural stand-ins are strictly **`UNVERIFIED`** host approximations used only when cooked
+/// package assets or live Bink video frames are absent or invalid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum VogMaskBindingMode {
+    /// Bound to a real cooked package texture (`Startup.upk` / `Glacial_Dynamic.upk`).
+    CookedAsset,
+    /// Bound to a live decoded Bink / external RGBA8 video frame.
+    LiveVideo,
+    /// Using an **`UNVERIFIED`** procedural fallback stand-in because the cooked or live source
+    /// was absent or invalid.
+    #[default]
+    ProceduralFallback,
+}
+
+impl VogMaskBindingMode {
+    pub const fn is_cooked(self) -> bool {
+        matches!(self, Self::CookedAsset)
+    }
+
+    pub const fn is_live_video(self) -> bool {
+        matches!(self, Self::LiveVideo)
+    }
+
+    pub const fn is_procedural_fallback(self) -> bool {
+        matches!(self, Self::ProceduralFallback)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CookedAsset => "cooked_asset",
+            Self::LiveVideo => "live_video",
+            Self::ProceduralFallback => "procedural_fallback",
+        }
+    }
+}
+
+/// Structured cooked-vs-procedural binding diagnostics for the Angel/Lilith VoG overlay.
+///
+/// Reports exactly which cooked masks, textures, and Bink movie stems bound versus fell back to
+/// `UNVERIFIED` procedural stand-ins. Whenever real cooked [`VogEchoAssets`] are bound, they
+/// strictly override procedural fallbacks across all maps (`Glacial_P`, `SouthernShelf_P`, `Ice_P`,
+/// `Sanctuary_P`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VogAssetBindingDiagnostics {
+    /// Optional active map name tag (e.g. `"Glacial_P"`).
+    pub map_name: Option<String>,
+    /// Binding mode for `FX_ENV_VOG.Textures.Echo_Masks` (oval/halo mask).
+    pub echo_masks: VogMaskBindingMode,
+    /// Binding mode for `FX_ENV_VOG.Textures.electric_light` (wave/cloud/scanline noise).
+    pub electric_light: VogMaskBindingMode,
+    /// Binding mode for the static portrait fallback (`Tex_StaticAngelMonitor` vs procedural oval).
+    pub portrait_fallback: VogMaskBindingMode,
+    /// Active video/portrait slot source (`LiveVideo`, cooked monitor fallback, or procedural).
+    pub video_source: VogMaskBindingMode,
+    /// Cooked object path bound for `echo_masks`, when available.
+    pub echo_masks_object_path: Option<String>,
+    /// Cooked object path bound for `electric_light`, when available.
+    pub electric_light_object_path: Option<String>,
+    /// Cooked object path bound for `portrait_fallback`, when available.
+    pub portrait_object_path: Option<String>,
+    /// Sanitized active Bink movie stem (via [`derive_vog_movie_stem`]), when present.
+    pub bink_movie_stem: Option<String>,
+    /// Number of unpacked flipbook frames in the bound fallback portrait texture (`>= 1`).
+    pub fallback_frame_count: u32,
+    /// Monotonic count of slot transitions where real cooked assets overrode procedural fallbacks.
+    pub cooked_override_count: u64,
+    /// Monotonic count of once-per-transition fallback warnings emitted (zero per-frame spam).
+    pub fallback_warning_count: u64,
+}
+
+impl Default for VogAssetBindingDiagnostics {
+    fn default() -> Self {
+        Self {
+            map_name: None,
+            echo_masks: VogMaskBindingMode::ProceduralFallback,
+            electric_light: VogMaskBindingMode::ProceduralFallback,
+            portrait_fallback: VogMaskBindingMode::ProceduralFallback,
+            video_source: VogMaskBindingMode::ProceduralFallback,
+            echo_masks_object_path: None,
+            electric_light_object_path: None,
+            portrait_object_path: None,
+            bink_movie_stem: None,
+            fallback_frame_count: 1,
+            cooked_override_count: 0,
+            fallback_warning_count: 0,
+        }
+    }
+}
+
+impl VogAssetBindingDiagnostics {
+    /// Builds a binding diagnostics snapshot from optional cooked [`VogEchoAssets`], live video
+    /// state, optional Bink movie stem, and an optional already-bound cooked monitor fallback to
+    /// preserve across map reloads where `static_angel_monitor` is omitted.
+    pub fn from_optional_assets(
+        map_name: Option<&str>,
+        assets: Option<&VogEchoAssets>,
+        has_live_video: bool,
+        bink_movie_stem: Option<&str>,
+        preserve_cooked_monitor: Option<(&str, u32)>,
+    ) -> Self {
+        let clean_map = map_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let clean_stem = derive_vog_movie_stem(bink_movie_stem);
+
+        let (echo_masks, echo_masks_object_path) = match assets {
+            Some(a) if is_valid_decoded_vog_texture(&a.echo_masks) => (
+                VogMaskBindingMode::CookedAsset,
+                Some(a.echo_masks.source_path.clone()),
+            ),
+            _ => (VogMaskBindingMode::ProceduralFallback, None),
+        };
+        let (electric_light, electric_light_object_path) = match assets {
+            Some(a) if is_valid_decoded_vog_texture(&a.electric_light) => (
+                VogMaskBindingMode::CookedAsset,
+                Some(a.electric_light.source_path.clone()),
+            ),
+            _ => (VogMaskBindingMode::ProceduralFallback, None),
+        };
+        let (portrait_fallback, portrait_object_path, fallback_frame_count) =
+            if let Some(mon) = assets.and_then(|a| a.static_angel_monitor.as_ref())
+                && is_valid_decoded_vog_texture(mon)
+            {
+                let count = unpack_all_angel_monitor_frames(mon)
+                    .map(|f| f.len().max(1) as u32)
+                    .unwrap_or(1);
+                (
+                    VogMaskBindingMode::CookedAsset,
+                    Some(mon.source_path.clone()),
+                    count,
+                )
+            } else if let Some((path, count)) = preserve_cooked_monitor {
+                (
+                    VogMaskBindingMode::CookedAsset,
+                    Some(path.to_string()),
+                    count.max(1),
+                )
+            } else {
+                (VogMaskBindingMode::ProceduralFallback, None, 1)
+            };
+
+        let video_source = if has_live_video {
+            VogMaskBindingMode::LiveVideo
+        } else if portrait_fallback.is_cooked() {
+            VogMaskBindingMode::CookedAsset
+        } else {
+            VogMaskBindingMode::ProceduralFallback
+        };
+
+        Self {
+            map_name: clean_map,
+            echo_masks,
+            electric_light,
+            portrait_fallback,
+            video_source,
+            echo_masks_object_path,
+            electric_light_object_path,
+            portrait_object_path,
+            bink_movie_stem: clean_stem,
+            fallback_frame_count,
+            cooked_override_count: 0,
+            fallback_warning_count: 0,
+        }
+    }
+
+    /// Returns `true` when any VoG mask, static noise, portrait, or video slot is currently using
+    /// an `UNVERIFIED` procedural fallback stand-in.
+    pub fn has_any_procedural_fallback(&self) -> bool {
+        self.echo_masks.is_procedural_fallback()
+            || self.electric_light.is_procedural_fallback()
+            || self.portrait_fallback.is_procedural_fallback()
+            || self.video_source.is_procedural_fallback()
+    }
+
+    /// Returns `true` when both cooked shader masks (`Echo_Masks` and `electric_light`) are bound.
+    pub fn all_cooked_masks_bound(&self) -> bool {
+        self.echo_masks.is_cooked() && self.electric_light.is_cooked()
+    }
+
+    /// Returns `true` when zero slots rely on procedural stand-ins.
+    pub fn is_fully_cooked_or_live(&self) -> bool {
+        !self.has_any_procedural_fallback()
+    }
+
+    /// Lists slot names currently bound to `UNVERIFIED` procedural fallback stand-ins.
+    pub fn procedural_fallback_slots(&self) -> Vec<&'static str> {
+        let mut slots = Vec::with_capacity(4);
+        if self.echo_masks.is_procedural_fallback() {
+            slots.push("echo_masks");
+        }
+        if self.electric_light.is_procedural_fallback() {
+            slots.push("electric_light");
+        }
+        if self.portrait_fallback.is_procedural_fallback() {
+            slots.push("portrait_fallback");
+        }
+        if self.video_source.is_procedural_fallback() {
+            slots.push("video_source");
+        }
+        slots
+    }
+
+    /// Compact single-line diagnostic summary (no N6 float formatters).
+    pub fn format_summary(&self) -> String {
+        let map = self.map_name.as_deref().unwrap_or("<none>");
+        let stem = self.bink_movie_stem.as_deref().unwrap_or("<none>");
+        format!(
+            "map={} echo_masks={} electric_light={} portrait={} video={} bink={} frames={} overrides={} warnings={}",
+            map,
+            self.echo_masks.as_str(),
+            self.electric_light.as_str(),
+            self.portrait_fallback.as_str(),
+            self.video_source.as_str(),
+            stem,
+            self.fallback_frame_count,
+            self.cooked_override_count,
+            self.fallback_warning_count,
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FallbackWarningSignature {
+    map_name: Option<String>,
+    echo_masks_fb: bool,
+    electric_light_fb: bool,
+    portrait_fb: bool,
+    video_fb: bool,
+}
+
+impl FallbackWarningSignature {
+    fn from_diag(d: &VogAssetBindingDiagnostics) -> Self {
+        Self {
+            map_name: d.map_name.clone(),
+            echo_masks_fb: d.echo_masks.is_procedural_fallback(),
+            electric_light_fb: d.electric_light.is_procedural_fallback(),
+            portrait_fb: d.portrait_fallback.is_procedural_fallback(),
+            video_fb: d.video_source.is_procedural_fallback(),
+        }
+    }
+}
+
+/// Pure-CPU transition tracker guaranteeing:
+/// 1. Real cooked [`VogEchoAssets`] binding always upgrades and overrides procedural fallback slots.
+/// 2. Missing-asset fallbacks emit an explicit, structured warning **once per transition** (zero
+///    per-frame log spam on steady-state fallback frames).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VogAssetBindingTracker {
+    diagnostics: VogAssetBindingDiagnostics,
+    last_warning_sig: Option<FallbackWarningSignature>,
+    last_fallback_warning: Option<String>,
+    emit_stderr: bool,
+}
+
+impl Default for VogAssetBindingTracker {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl VogAssetBindingTracker {
+    /// Creates a new tracker; when `emit_stderr` is `true`, each new fallback transition also logs
+    /// its one-line warning to stderr.
+    pub fn new(emit_stderr: bool) -> Self {
+        Self {
+            diagnostics: VogAssetBindingDiagnostics::default(),
+            last_warning_sig: None,
+            last_fallback_warning: None,
+            emit_stderr,
+        }
+    }
+
+    pub fn diagnostics(&self) -> &VogAssetBindingDiagnostics {
+        &self.diagnostics
+    }
+
+    pub fn last_fallback_warning(&self) -> Option<&str> {
+        self.last_fallback_warning.as_deref()
+    }
+
+    /// Clears the deduplication latch so the next fallback observation emits a fresh warning.
+    pub fn reset_warning_latch(&mut self) {
+        self.last_warning_sig = None;
+    }
+
+    /// Records a newly applied binding state, returning `Some(warning)` ONLY when entering a new
+    /// procedural fallback state (suppressing duplicate warnings for identical steady-state calls).
+    pub fn record_binding(&mut self, mut next: VogAssetBindingDiagnostics) -> Option<&str> {
+        let mut upgrades: u64 = 0;
+        if self.diagnostics.echo_masks.is_procedural_fallback() && next.echo_masks.is_cooked() {
+            upgrades = upgrades.saturating_add(1);
+        }
+        if self.diagnostics.electric_light.is_procedural_fallback()
+            && next.electric_light.is_cooked()
+        {
+            upgrades = upgrades.saturating_add(1);
+        }
+        if self.diagnostics.portrait_fallback.is_procedural_fallback()
+            && next.portrait_fallback.is_cooked()
+        {
+            upgrades = upgrades.saturating_add(1);
+        }
+        next.cooked_override_count = self
+            .diagnostics
+            .cooked_override_count
+            .saturating_add(upgrades);
+        next.fallback_warning_count = self.diagnostics.fallback_warning_count;
+
+        if next.has_any_procedural_fallback() {
+            let sig = FallbackWarningSignature::from_diag(&next);
+            if self.last_warning_sig.as_ref() != Some(&sig) {
+                next.fallback_warning_count = next.fallback_warning_count.saturating_add(1);
+                let map_label = next.map_name.as_deref().unwrap_or("<unknown>");
+                let slots = next.procedural_fallback_slots().join(",");
+                let warning = format!(
+                    "[ow-host angel_vog] warning: procedural UNVERIFIED fallback active on map={} slots=[{}] ({})",
+                    map_label,
+                    slots,
+                    next.format_summary()
+                );
+                if self.emit_stderr {
+                    eprintln!("{warning}");
+                }
+                self.last_warning_sig = Some(sig);
+                self.last_fallback_warning = Some(warning);
+                self.diagnostics = next;
+                return self.last_fallback_warning.as_deref();
+            }
+            self.diagnostics = next;
+            None
+        } else {
+            self.last_warning_sig = None;
+            self.last_fallback_warning = None;
+            self.diagnostics = next;
+            None
+        }
+    }
+
+    /// Convenience helper applying optional [`VogEchoAssets`] for `map_name` while preserving an
+    /// already-bound cooked monitor texture if the new map omits `static_angel_monitor`.
+    pub fn record_assets_for_map(
+        &mut self,
+        map_name: Option<&str>,
+        assets: Option<&VogEchoAssets>,
+        has_live_video: bool,
+        bink_movie_stem: Option<&str>,
+    ) -> Option<&str> {
+        let preserve = if self.diagnostics.portrait_fallback.is_cooked() {
+            self.diagnostics
+                .portrait_object_path
+                .as_deref()
+                .map(|p| (p, self.diagnostics.fallback_frame_count))
+        } else {
+            None
+        };
+        let next = VogAssetBindingDiagnostics::from_optional_assets(
+            map_name,
+            assets,
+            has_live_video,
+            bink_movie_stem,
+            preserve,
+        );
+        self.record_binding(next)
+    }
+
+    /// Updates only the active video slot source (`LiveVideo` vs `CookedAsset` vs
+    /// `ProceduralFallback`) and sanitized Bink movie stem without touching mask/static bindings.
+    /// Zero allocations on unchanged steady-state frames.
+    pub fn update_video_source(
+        &mut self,
+        has_live_video: bool,
+        bink_movie_stem: Option<&str>,
+    ) -> Option<&str> {
+        let next_video = if has_live_video {
+            VogMaskBindingMode::LiveVideo
+        } else if self.diagnostics.portrait_fallback.is_cooked() {
+            VogMaskBindingMode::CookedAsset
+        } else {
+            VogMaskBindingMode::ProceduralFallback
+        };
+        let clean_stem = derive_vog_movie_stem(bink_movie_stem);
+        if self.diagnostics.video_source == next_video
+            && self.diagnostics.bink_movie_stem == clean_stem
+        {
+            return None;
+        }
+        let mut next = self.diagnostics.clone();
+        next.video_source = next_video;
+        next.bink_movie_stem = clean_stem;
+        self.record_binding(next)
+    }
+
+    /// Updates the diagnostic active map tag (e.g. `"Glacial_P"` -> `"SouthernShelf_P"` ->
+    /// `"Ice_P"` -> `"Sanctuary_P"`) without dropping already-bound cooked textures.
+    pub fn set_map_name(&mut self, map_name: Option<&str>) -> Option<&str> {
+        let clean = map_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if self.diagnostics.map_name == clean {
+            return None;
+        }
+        let mut next = self.diagnostics.clone();
+        next.map_name = clean;
+        self.record_binding(next)
+    }
+}
+
 /// Procedural radial oval fallback mask matching the channel layout of `Echo_Masks` (`R` = inner
-/// oval portrait mask, `G` = broader soft halo, `B` = 0) when cooked assets are not yet bound
-/// (**UNVERIFIED** stand-in).
+/// oval portrait mask, `G` = broader soft halo, `B` = 0) when cooked assets are not yet bound.
+///
+/// **`UNVERIFIED`** host-tuned fallback geometry/alphas (`0.78`, `0.62`, `0.94`, `0.84` smoothstep
+/// ellipses); always overridden when real cooked `FX_ENV_VOG.Textures.Echo_Masks` is bound.
 fn build_procedural_mask_rgba(width: u32, height: u32) -> Vec<u8> {
-    let mut out = vec![0u8; (width * height * 4) as usize];
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let Some(byte_len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return Vec::new();
+    };
+    let mut out = vec![0u8; byte_len];
     for y in 0..height {
         let ny = ((y as f64 + 0.5) / height as f64) * 2.0 - 1.0;
         for x in 0..width {
             let nx = ((x as f64 + 0.5) / width as f64) * 2.0 - 1.0;
-            // Slightly horizontally elongated ellipse matching `Echo_Masks`.
+            // Slightly horizontally elongated ellipse matching `Echo_Masks` (`UNVERIFIED`).
             let d_inner = sqrt_f64((nx / 0.78) * (nx / 0.78) + (ny / 0.62) * (ny / 0.62));
             let d_outer = sqrt_f64((nx / 0.94) * (nx / 0.94) + (ny / 0.84) * (ny / 0.84));
             let r = (1.0 - d_inner).clamp(0.0, 1.0);
             let g = (1.0 - d_outer).clamp(0.0, 1.0);
             let r_smooth = r * r * (3.0 - 2.0 * r);
             let g_smooth = g * g * (3.0 - 2.0 * g);
-            let i = ((y * width + x) * 4) as usize;
+            let i = ((y as usize) * (width as usize) + (x as usize)) * 4;
             out[i] = (r_smooth * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
             out[i + 1] = (g_smooth * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
             out[i + 2] = 0;
@@ -1756,9 +2218,21 @@ fn build_procedural_mask_rgba(width: u32, height: u32) -> Vec<u8> {
 }
 
 /// Procedural fallback static texture matching `electric_light`'s channel structure (`R` = wave,
-/// `G` = soft cloud, `B` = scanline static) when cooked assets are not yet bound (**UNVERIFIED**).
+/// `G` = soft cloud, `B` = scanline static) when cooked assets are not yet bound.
+///
+/// **`UNVERIFIED`** host-tuned fallback wave/cloud/scanline frequencies; always overridden when real
+/// cooked `FX_ENV_VOG.Textures.electric_light` is bound.
 fn build_procedural_static_rgba(width: u32, height: u32) -> Vec<u8> {
-    let mut out = vec![0u8; (width * height * 4) as usize];
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let Some(byte_len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return Vec::new();
+    };
+    let mut out = vec![0u8; byte_len];
     for y in 0..height {
         let v = (y as f64 + 0.5) / height as f64;
         for x in 0..width {
@@ -1768,7 +2242,7 @@ fn build_procedural_static_rgba(width: u32, height: u32) -> Vec<u8> {
                 .clamp(0.0, 255.0) as u8;
             let scan = (((x.wrapping_mul(37) ^ y.wrapping_mul(91)) & 0xFF) as u8)
                 .saturating_add(48);
-            let i = ((y * width + x) * 4) as usize;
+            let i = ((y as usize) * (width as usize) + (x as usize)) * 4;
             out[i] = wave;
             out[i + 1] = cloud;
             out[i + 2] = scan;
@@ -1795,7 +2269,10 @@ fn smoothstep_f64(edge0: f64, edge1: f64, x: f64) -> f64 {
 fn is_packed_angel_monitor_atlas(mon: &DecodedVogTexture) -> bool {
     let w = mon.width as usize;
     let h = mon.height as usize;
-    if w < 64 || h < 64 || !h.is_multiple_of(2) || mon.rgba.len() != w * h * 4 {
+    let Some(expected_len) = w.checked_mul(h).and_then(|px| px.checked_mul(4)) else {
+        return false;
+    };
+    if w < 64 || h < 64 || !h.is_multiple_of(2) || mon.rgba.len() != expected_len {
         return false;
     }
     let half_h = h / 2;
@@ -2334,7 +2811,16 @@ fn prepare_fallback_monitor_rgba(mon: &DecodedVogTexture) -> (u32, u32, Vec<u8>,
 /// Procedural neutral monochrome portrait silhouette fallback when neither a live video frame nor
 /// cooked `Tex_StaticAngelMonitor` has been uploaded (**UNVERIFIED** stand-in).
 fn build_procedural_portrait_rgba(width: u32, height: u32) -> Vec<u8> {
-    let mut out = vec![0u8; (width * height * 4) as usize];
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let Some(byte_len) = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return Vec::new();
+    };
+    let mut out = vec![0u8; byte_len];
     for y in 0..height {
         let ny = ((y as f64 + 0.5) / height as f64) * 2.0 - 1.0;
         for x in 0..width {
@@ -2345,7 +2831,7 @@ fn build_procedural_portrait_rgba(width: u32, height: u32) -> Vec<u8> {
             let lum = (0.85 - head_d * 0.42).clamp(0.18, 0.92);
             let vi = (lum * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
             let ai = (sil * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
-            let i = ((y * width + x) * 4) as usize;
+            let i = ((y as usize) * (width as usize) + (x as usize)) * 4;
             out[i] = vi;
             out[i + 1] = vi;
             out[i + 2] = vi;
@@ -2379,16 +2865,30 @@ pub struct AngelVogPass {
     fallback_has_prekeyed_alpha: bool,
     fallback_frame_count: u32,
     live_overrides: AngelVogLiveOverrides,
+    binding_tracker: VogAssetBindingTracker,
 }
 
 impl AngelVogPass {
     /// Creates the `AngelVogPass` pipeline and uploads cooked `Echo_Masks`, `electric_light`, and
     /// `Tex_StaticAngelMonitor` textures when `assets` is provided (falling back cleanly to
-    /// procedural stand-ins when `assets` is `None`).
+    /// `UNVERIFIED` procedural stand-ins when `assets` is `None`).
     pub fn new(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         target_format: wgpu::TextureFormat,
+        assets: Option<&VogEchoAssets>,
+    ) -> Self {
+        Self::new_for_map(device, queue, target_format, None, assets)
+    }
+
+    /// Creates the `AngelVogPass` pipeline tagged with `map_name` for structured cooked-vs-
+    /// procedural binding diagnostics across maps (`Glacial_P`, `SouthernShelf_P`, `Ice_P`,
+    /// `Sanctuary_P`).
+    pub fn new_for_map(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_format: wgpu::TextureFormat,
+        map_name: Option<&str>,
         assets: Option<&VogEchoAssets>,
     ) -> Self {
         let fragment_entry = if target_format.is_srgb() {
@@ -2530,7 +3030,10 @@ impl AngelVogPass {
             has_cooked_monitor_fallback,
             fallback_has_prekeyed_alpha,
             fallback_frame_count,
-        ) = if let Some(mon) = assets.and_then(|a| a.static_angel_monitor.as_ref()) {
+            portrait_object_path,
+        ) = if let Some(mon) = assets.and_then(|a| a.static_angel_monitor.as_ref())
+            && is_valid_decoded_vog_texture(mon)
+        {
             let (fw, fh, frgba, prekeyed, frame_count) = prepare_fallback_monitor_rgba(mon);
             let (t, v) = upload_rgba_texture(
                 device,
@@ -2541,7 +3044,14 @@ impl AngelVogPass {
                 &frgba,
                 wgpu::TextureFormat::Rgba8UnormSrgb,
             );
-            (t, v, true, prekeyed, frame_count)
+            (
+                t,
+                v,
+                true,
+                prekeyed,
+                frame_count,
+                Some(mon.source_path.clone()),
+            )
         } else {
             let rgba = build_procedural_portrait_rgba(48, 36);
             let (t, v) = upload_rgba_texture(
@@ -2553,20 +3063,28 @@ impl AngelVogPass {
                 &rgba,
                 wgpu::TextureFormat::Rgba8UnormSrgb,
             );
-            (t, v, false, true, 1)
+            (t, v, false, true, 1, None)
         };
 
-        let (mask_tex, mask_view) = if let Some(a) = assets {
-            upload_decoded_tex(
+        let (mask_tex, mask_view, mask_mode, mask_path) = if let Some(a) = assets
+            && is_valid_decoded_vog_texture(&a.echo_masks)
+        {
+            let (t, v) = upload_decoded_tex(
                 device,
                 queue,
                 "ow-host angel vog echo masks",
                 &a.echo_masks,
                 wgpu::TextureFormat::Rgba8Unorm,
+            );
+            (
+                t,
+                v,
+                VogMaskBindingMode::CookedAsset,
+                Some(a.echo_masks.source_path.clone()),
             )
         } else {
             let rgba = build_procedural_mask_rgba(64, 64);
-            upload_rgba_texture(
+            let (t, v) = upload_rgba_texture(
                 device,
                 queue,
                 "ow-host angel vog fallback mask",
@@ -2574,20 +3092,29 @@ impl AngelVogPass {
                 64,
                 &rgba,
                 wgpu::TextureFormat::Rgba8Unorm,
-            )
+            );
+            (t, v, VogMaskBindingMode::ProceduralFallback, None)
         };
 
-        let (static_tex, static_view) = if let Some(a) = assets {
-            upload_decoded_tex(
+        let (static_tex, static_view, static_mode, static_path) = if let Some(a) = assets
+            && is_valid_decoded_vog_texture(&a.electric_light)
+        {
+            let (t, v) = upload_decoded_tex(
                 device,
                 queue,
                 "ow-host angel vog electric light",
                 &a.electric_light,
                 wgpu::TextureFormat::Rgba8Unorm,
+            );
+            (
+                t,
+                v,
+                VogMaskBindingMode::CookedAsset,
+                Some(a.electric_light.source_path.clone()),
             )
         } else {
             let rgba = build_procedural_static_rgba(64, 64);
-            upload_rgba_texture(
+            let (t, v) = upload_rgba_texture(
                 device,
                 queue,
                 "ow-host angel vog fallback static",
@@ -2595,8 +3122,33 @@ impl AngelVogPass {
                 64,
                 &rgba,
                 wgpu::TextureFormat::Rgba8Unorm,
-            )
+            );
+            (t, v, VogMaskBindingMode::ProceduralFallback, None)
         };
+
+        let mut binding_tracker = VogAssetBindingTracker::new(true);
+        let initial_portrait_mode = if has_cooked_monitor_fallback {
+            VogMaskBindingMode::CookedAsset
+        } else {
+            VogMaskBindingMode::ProceduralFallback
+        };
+        binding_tracker.record_binding(VogAssetBindingDiagnostics {
+            map_name: map_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            echo_masks: mask_mode,
+            electric_light: static_mode,
+            portrait_fallback: initial_portrait_mode,
+            video_source: initial_portrait_mode,
+            echo_masks_object_path: mask_path,
+            electric_light_object_path: static_path,
+            portrait_object_path,
+            bink_movie_stem: None,
+            fallback_frame_count,
+            cooked_override_count: 0,
+            fallback_warning_count: 0,
+        });
 
         let bind_group = build_bind_group(
             device,
@@ -2628,6 +3180,7 @@ impl AngelVogPass {
             fallback_has_prekeyed_alpha,
             fallback_frame_count,
             live_overrides: AngelVogLiveOverrides::default(),
+            binding_tracker,
         }
     }
 
@@ -2643,34 +3196,68 @@ impl AngelVogPass {
     }
 
     /// Uploads (or replaces) cooked `Echo_Masks`, `electric_light`, and optional
-    /// `Tex_StaticAngelMonitor` textures on an existing pass.
+    /// `Tex_StaticAngelMonitor` textures on an existing pass, strictly overriding any prior
+    /// procedural stand-ins whenever valid cooked textures are supplied.
     pub fn upload_cooked_assets(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         assets: &VogEchoAssets,
     ) {
-        let (mask_tex, mask_view) = upload_decoded_tex(
-            device,
-            queue,
-            "ow-host angel vog echo masks",
-            &assets.echo_masks,
-            wgpu::TextureFormat::Rgba8Unorm,
-        );
-        self._mask_tex = mask_tex;
-        self.mask_view = mask_view;
+        self.upload_cooked_assets_for_map(device, queue, None, assets);
+    }
 
-        let (static_tex, static_view) = upload_decoded_tex(
-            device,
-            queue,
-            "ow-host angel vog electric light",
-            &assets.electric_light,
-            wgpu::TextureFormat::Rgba8Unorm,
-        );
-        self._static_tex = static_tex;
-        self.static_view = static_view;
+    /// Uploads cooked [`VogEchoAssets`] tagged with `map_name` for structured binding diagnostics.
+    /// When `map_name` is `None`, preserves the currently recorded map name.
+    pub fn upload_cooked_assets_for_map(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        map_name: Option<&str>,
+        assets: &VogEchoAssets,
+    ) {
+        let mut next_diag = self.binding_tracker.diagnostics().clone();
+        if let Some(m) = map_name.map(str::trim).filter(|s| !s.is_empty()) {
+            next_diag.map_name = Some(m.to_string());
+        }
 
-        if let Some(mon) = assets.static_angel_monitor.as_ref() {
+        if is_valid_decoded_vog_texture(&assets.echo_masks) {
+            let (mask_tex, mask_view) = upload_decoded_tex(
+                device,
+                queue,
+                "ow-host angel vog echo masks",
+                &assets.echo_masks,
+                wgpu::TextureFormat::Rgba8Unorm,
+            );
+            self._mask_tex = mask_tex;
+            self.mask_view = mask_view;
+            next_diag.echo_masks = VogMaskBindingMode::CookedAsset;
+            next_diag.echo_masks_object_path = Some(assets.echo_masks.source_path.clone());
+        } else if !next_diag.echo_masks.is_cooked() {
+            next_diag.echo_masks = VogMaskBindingMode::ProceduralFallback;
+            next_diag.echo_masks_object_path = None;
+        }
+
+        if is_valid_decoded_vog_texture(&assets.electric_light) {
+            let (static_tex, static_view) = upload_decoded_tex(
+                device,
+                queue,
+                "ow-host angel vog electric light",
+                &assets.electric_light,
+                wgpu::TextureFormat::Rgba8Unorm,
+            );
+            self._static_tex = static_tex;
+            self.static_view = static_view;
+            next_diag.electric_light = VogMaskBindingMode::CookedAsset;
+            next_diag.electric_light_object_path = Some(assets.electric_light.source_path.clone());
+        } else if !next_diag.electric_light.is_cooked() {
+            next_diag.electric_light = VogMaskBindingMode::ProceduralFallback;
+            next_diag.electric_light_object_path = None;
+        }
+
+        if let Some(mon) = assets.static_angel_monitor.as_ref()
+            && is_valid_decoded_vog_texture(mon)
+        {
             let (fw, fh, frgba, prekeyed, frame_count) = prepare_fallback_monitor_rgba(mon);
             let (tex, view) = upload_rgba_texture(
                 device,
@@ -2686,7 +3273,19 @@ impl AngelVogPass {
             self.has_cooked_monitor_fallback = true;
             self.fallback_has_prekeyed_alpha = prekeyed;
             self.fallback_frame_count = frame_count;
+            next_diag.portrait_fallback = VogMaskBindingMode::CookedAsset;
+            next_diag.portrait_object_path = Some(mon.source_path.clone());
+            next_diag.fallback_frame_count = frame_count.max(1);
         }
+
+        next_diag.video_source = if self.bound_live_generation.is_some() {
+            VogMaskBindingMode::LiveVideo
+        } else if self.has_cooked_monitor_fallback {
+            VogMaskBindingMode::CookedAsset
+        } else {
+            VogMaskBindingMode::ProceduralFallback
+        };
+        self.binding_tracker.record_binding(next_diag);
 
         let active_video_view = if self.bound_live_generation.is_some()
             && let Some((_, view, _, _)) = self.live_video_tex.as_ref()
@@ -2705,6 +3304,23 @@ impl AngelVogPass {
             &self.wrap_sampler,
             &self.uniform_buf,
         );
+    }
+
+    /// Updates the diagnostic active map tag across map transitions (`Glacial_P`,
+    /// `SouthernShelf_P`, `Ice_P`, `Sanctuary_P`) without dropping bound cooked assets.
+    pub fn set_active_map_name(&mut self, map_name: Option<&str>) {
+        self.binding_tracker.set_map_name(map_name);
+    }
+
+    /// Returns structured cooked-vs-procedural binding diagnostics for this pass.
+    pub fn binding_diagnostics(&self) -> &VogAssetBindingDiagnostics {
+        self.binding_tracker.diagnostics()
+    }
+
+    /// Returns the most recent once-per-transition procedural fallback warning, if any fallback
+    /// slot is currently active.
+    pub fn last_fallback_warning(&self) -> Option<&str> {
+        self.binding_tracker.last_fallback_warning()
     }
 
     /// Returns `true` when the pass is currently bound to a live pushed RGBA video frame rather
@@ -2741,6 +3357,8 @@ impl AngelVogPass {
         match state.live_video_frame() {
             Some(frame) => {
                 if self.bound_live_generation == Some(frame.generation) {
+                    self.binding_tracker
+                        .update_video_source(true, state.active_movie());
                     return;
                 }
                 let same_dims = self
@@ -2806,6 +3424,8 @@ impl AngelVogPass {
                     self.live_video_tex = Some((tex, view, frame.width, frame.height));
                 }
                 self.bound_live_generation = Some(frame.generation);
+                self.binding_tracker
+                    .update_video_source(true, state.active_movie());
             }
             None => {
                 if self.bound_live_generation.is_some() {
@@ -2821,6 +3441,8 @@ impl AngelVogPass {
                         &self.uniform_buf,
                     );
                 }
+                self.binding_tracker
+                    .update_video_source(false, state.active_movie());
             }
         }
     }
@@ -4008,5 +4630,54 @@ mod tests {
             ),
             Some("VO_Ep2_Pt1_01_echo_Angel".to_string())
         );
+    }
+
+    #[test]
+    fn wgpu_angel_vog_pass_cooked_assets_override_procedural_and_dedup_warnings() {
+        let Some((device, queue, gpu_errors)) = request_test_device() else {
+            return;
+        };
+
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut pass = AngelVogPass::new_for_map(&device, &queue, format, Some("Glacial_P"), None);
+        let d0 = pass.binding_diagnostics();
+        assert_eq!(d0.map_name.as_deref(), Some("Glacial_P"));
+        assert_eq!(d0.echo_masks, VogMaskBindingMode::ProceduralFallback);
+        assert_eq!(d0.electric_light, VogMaskBindingMode::ProceduralFallback);
+        assert_eq!(d0.portrait_fallback, VogMaskBindingMode::ProceduralFallback);
+        assert_eq!(d0.video_source, VogMaskBindingMode::ProceduralFallback);
+        assert_eq!(d0.fallback_warning_count, 1);
+        assert!(pass.last_fallback_warning().is_some());
+
+        // Repeated idle sync on the same map must not emit additional fallback warnings.
+        let idle_state = AngelVogState::new();
+        for _ in 0..10 {
+            pass.sync_video_frame(&device, &queue, &idle_state);
+        }
+        assert_eq!(pass.binding_diagnostics().fallback_warning_count, 1);
+
+        // Uploading real cooked assets overrides all procedural fallback slots across all 4 maps.
+        let full = make_synthetic_assets();
+        let masks_only = VogEchoAssets {
+            static_angel_monitor: None,
+            ..full.clone()
+        };
+        for (i, map_name) in FIRST_HOUR_VOG_MAPS.iter().enumerate() {
+            let src = if i == 1 { &masks_only } else { &full };
+            pass.upload_cooked_assets_for_map(&device, &queue, Some(map_name), src);
+            let d = pass.binding_diagnostics();
+            assert_eq!(d.map_name.as_deref(), Some(*map_name));
+            assert_eq!(d.echo_masks, VogMaskBindingMode::CookedAsset);
+            assert_eq!(d.electric_light, VogMaskBindingMode::CookedAsset);
+            assert_eq!(d.portrait_fallback, VogMaskBindingMode::CookedAsset);
+            assert_eq!(d.video_source, VogMaskBindingMode::CookedAsset);
+            assert!(!d.has_any_procedural_fallback());
+            assert_eq!(d.cooked_override_count, 3);
+            assert_eq!(d.fallback_warning_count, 1);
+            assert!(pass.last_fallback_warning().is_none());
+        }
+
+        let errs = gpu_errors.lock().unwrap();
+        assert!(errs.is_empty(), "unexpected wgpu errors: {:?}", *errs);
     }
 }
