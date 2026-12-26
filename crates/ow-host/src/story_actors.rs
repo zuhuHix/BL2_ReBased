@@ -3249,8 +3249,8 @@ pub fn project_actor_ground_shadow(
     scale: f32,
     sun_direction: [f32; 3],
 ) -> Option<crate::vfx::GroundShadowVisual> {
-    if !half_xy_uu.iter().all(|c| c.is_finite())
-        || !height_uu.is_finite()
+    if !half_xy_uu.iter().all(|c| c.is_finite() && *c >= 0.0)
+        || !(height_uu.is_finite() && height_uu >= 0.0)
         || !actor_xy_uu.iter().all(|c| c.is_finite())
         || !ground_z_uu.is_finite()
         || !yaw_rad.is_finite()
@@ -3284,15 +3284,26 @@ impl ShadowBounds {
     fn from_mesh(mesh: &SkeletalMesh) -> Self {
         let mut lo = [f32::INFINITY; 3];
         let mut hi = [f32::NEG_INFINITY; 3];
+        let mut any_finite = false;
         for v in &mesh.vertices {
+            if !v.position.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            any_finite = true;
             for k in 0..3 {
                 lo[k] = lo[k].min(v.position[k]);
                 hi[k] = hi[k].max(v.position[k]);
             }
         }
+        if !any_finite {
+            return Self {
+                half_xy: [0.0; 2],
+                height: 0.0,
+            };
+        }
         Self {
-            half_xy: [0, 1].map(|k| (hi[k] - lo[k]) * 0.5),
-            height: hi[2] - lo[2],
+            half_xy: [0, 1].map(|k| ((hi[k] - lo[k]) * 0.5).max(0.0)),
+            height: (hi[2] - lo[2]).max(0.0),
         }
     }
 
@@ -3337,14 +3348,21 @@ impl ShadowBounds {
         let (s, c) = (sin_f64(f64::from(yaw)), cos_f64(f64::from(yaw)));
         let along = (dx * c + dy * s).abs() as f32;
         let across = (dy * c - dx * s).abs() as f32;
-        let [x, y] = self.half_xy;
+        let [x, y] = self
+            .half_xy
+            .map(|c| if c.is_finite() && c > 0.0 { c } else { 0.0 });
+        let safe_height = if self.height.is_finite() && self.height > 0.0 {
+            self.height
+        } else {
+            0.0
+        };
         let footprint = ((along * x + across * y) * scale).clamp(4.0, 180.0);
         // Widen minor axis ~1.7x so grazing low-camera angles project a clearly visible ground band
         // matching real BL2's ~18-26 px shadow height (UNVERIFIED host calibration).
         let width = ((across * x + along * y) * scale * 1.7).clamp(4.0, 180.0);
         // Keep the near end attached to the feet even at the VFX size limit.
-        let shift = (self.height * scale * reach * 0.5).min(260.0 - footprint);
-        let height_shift = if h > 0.0 { (h * reach).min(240.0) } else { 0.0 };
+        let shift = (safe_height * scale * reach * 0.5).clamp(0.0, (260.0 - footprint).max(0.0));
+        let height_shift = if h > 0.0 { (h * reach).clamp(0.0, 240.0) } else { 0.0 };
         let spread = 1.0 + SHADOW_HEIGHT_SPREAD_FACTOR * height_t;
         let radius_major_uu = ((footprint + shift) * spread).clamp(4.0, 260.0);
         let radius_minor_uu = (width * spread).clamp(4.0, 180.0);
