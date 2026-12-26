@@ -94,6 +94,15 @@ pub const DEFAULT_DIRECTIONAL_SHADOW_BIAS: f32 = 0.000_85;
 pub const GPU_LIGHT_BYTES: usize = 64;
 /// Bytes of the bounded GPU dynamic light uniform buffer: 16-byte header + `MAX_DYNAMIC_LIGHTS` entries.
 pub const LIGHTS_BUFFER_BYTES: u64 = (16 + MAX_DYNAMIC_LIGHTS * GPU_LIGHT_BYTES) as u64;
+/// Maximum discrete point/spot lights evaluated per fragment in `fs_sm3_dynamic_lights`
+/// (matching [`DISCRETE_GPU_MAX_DYNAMIC_LIGHTS`] = `64` and strictly bounded by the `128`-entry
+/// `LightBuffer.lights` uniform array; **UNVERIFIED** host rendering budget).
+pub const SM3_DYNAMIC_LIGHT_MAX_COUNT: u32 = 64;
+/// Unshadowed `StaticLightCollectionActor` radiance scale on unlightmapped (`!has_lm`) meshes in
+/// `fs_main` and `fs_sm3_dynamic_lights` (approximates UE3 `DynamicLightEnvironmentComponent`
+/// visibility attenuation; empirically verified against `Glacial_P` `ORACLE-LIVE-3` `ref_01`–`ref_03`,
+/// where lifting linearly to `0.85` regressed `ref_02` SSIM by `-0.0125` and `+8.4 B`; **UNVERIFIED**).
+pub const UNLIGHTMAPPED_STATIC_LIGHT_SCALE: f32 = 0.25;
 /// Balanced default active dynamic light cap per frame on [`SceneRenderer`] before explicit GPU tier
 /// configuration (**UNVERIFIED** host performance budget; between [`INTEGRATED_GPU_SCENE_MAX_DYNAMIC_LIGHTS`]
 /// and [`DISCRETE_GPU_MAX_DYNAMIC_LIGHTS`]).
@@ -2239,14 +2248,17 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 }
 
 // Bounded additive dynamic point & spot light pass composited onto HDR SceneColor for SM3-rendered
-// opaque/masked static batches (capped at 32 lights, exact UE3 quadratic radial falloff & squared
-// spot cone, skipping `is_static_baked` lights on lightmapped instances; UNVERIFIED).
+// opaque/masked static batches (capped at 64 lights matching `DISCRETE_GPU_MAX_DYNAMIC_LIGHTS` within
+// the 128-entry `LightBuffer.lights` array, exact UE3 quadratic radial falloff & squared spot cone,
+// skipping `is_static_baked` lights on lightmapped instances so lightmapped geometry never
+// double-lights; unlightmapped `static_sum` weight calibrated empirically, UNVERIFIED against UE3
+// indirect lighting cache).
 @fragment
 fn fs_sm3_dynamic_lights(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     if (material.flags.x > 0.5 || material.params.y > 0.5) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
-    let light_count = min(dynamic_lights.count.x, 32u);
+    let light_count = min(dynamic_lights.count.x, 64u);
     if (light_count == 0u) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
@@ -2356,6 +2368,12 @@ fn fs_sm3_dynamic_lights(in: VertexOut, @builtin(front_facing) front: bool) -> @
     return vec4<f32>(min(diffuse_add + spec_add, vec3<f32>(4.0)), 0.0);
 }
 "#;
+
+/// Returns the full WGSL source of the main scene shader (`vs_main`, `fs_main`, and
+/// `fs_sm3_dynamic_lights`) for shader validation and headless GPU tests.
+pub fn scene_wgsl_source() -> &'static str {
+    SHADER
+}
 
 /// The 16 floats of a matrix, column by column.
 pub(super) fn matrix_bytes(m: &Mat4, out: &mut Vec<u8>) {
