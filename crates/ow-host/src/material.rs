@@ -177,10 +177,17 @@ pub const MASTER_WORLD_DEFAULT_HIGHLIGHTS_INTENSITY: f32 = 2.0;
 /// Exact compiled `Master_World` default `p_ShadowsIntensity` (`2.0`; `basepass_fog_sky_spec.md` §2.2).
 pub const MASTER_WORLD_DEFAULT_SHADOWS_INTENSITY: f32 = 2.0;
 /// Sanctuary plaza cobblestone/road material (`Env_Sanctuary.Materials.Mat_IceRoadSanctuary`).
-const MAT_ICE_ROAD_SANCTUARY_PATH: &str = "Env_Sanctuary.Materials.Mat_IceRoadSanctuary";
+pub const MAT_ICE_ROAD_SANCTUARY_PATH: &str = "Env_Sanctuary.Materials.Mat_IceRoadSanctuary";
 /// Grounded cool slate-asphalt linear diffuse multiplier for `Mat_IceRoadSanctuary` so sunlit
 /// Sanctuary plaza roadways match `ref_05.png` without blowing out to pale cream (`UNVERIFIED`).
-const SANCTUARY_ROAD_TINT_LINEAR: [f32; 3] = [0.66, 0.68, 0.72];
+pub const SANCTUARY_ROAD_TINT_LINEAR: [f32; 3] = [0.66, 0.68, 0.72];
+/// Linear luminance ceiling applied to sunlit Sanctuary plaza asphalt/stone/concrete diffuse tints
+/// so bright `ref_05` plazas retain weathered stone contrast instead of blowing out to flat cream
+/// (zero effect on `Glacial_P` / `SouthernShelf_P` / non-Sanctuary materials; **UNVERIFIED**).
+pub const SANCTUARY_PLAZA_STONE_MAX_TINT_LUMA: f32 = 0.78;
+/// Matte rough-stone linear specular ceiling for non-Master_World Sanctuary plaza asphalt/stone
+/// materials so direct noon sunlight never creates a flat cream specular sheet (**UNVERIFIED**).
+pub const SANCTUARY_PLAZA_STONE_MAX_SPECULAR: f32 = 0.04;
 /// Base path for BL2's shared interactive switch/button master shader (`Prop_Switches.Materials.Mati_Button_*`,
 /// `GD_GenericSwitches.Materials.Mati_ButtonGlow`).
 pub const MASTER_SWITCH_PATH: &str = "Common_Materials.Environment.Master_Switch";
@@ -4652,7 +4659,7 @@ impl MaterialLibrary {
             && let Some(scene_mat) = scene.materials.get(key.as_str())
         {
             let info = self.materials.get(key.as_str());
-            return bsp_paths_from_material(scene_mat, info);
+            return bsp_paths_from_material_for(key.as_str(), scene_mat, info);
         }
 
         // 2. Not in scene.materials (e.g. a BSP-only or terrain-only material): read on demand via Reader.
@@ -4697,7 +4704,7 @@ impl MaterialLibrary {
         } else {
             MaterialInfo::empty()
         };
-        bsp_paths_from_material(&temp_mat, Some(&info))
+        bsp_paths_from_material_for(mat_path, &temp_mat, Some(&info))
     }
 
     /// Resolves a character or weapon material chain (`MaterialInstance` -> base `Material`) through `defs`/`space`,
@@ -5817,13 +5824,17 @@ pub struct SkinnedMaterialGpuResolved {
     pub reflect_texture: Option<ow_assets::texture::GpuTexture>,
 }
 
-/// Resolved texture candidates and linear tint for one BSP (or terrain) material (UNVERIFIED host approximation).
+/// Resolved texture candidates, linear tint, and optional BSP specular override for one BSP (or
+/// terrain) material (UNVERIFIED host approximation).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct BspMaterialPaths {
     pub diffuse: Vec<DiffuseCandidate>,
     pub normal: Vec<DiffuseCandidate>,
     pub tint: [f32; 3],
+    /// Optional explicit `(specular_scale, specular_power)` override for matte plaza asphalt/stone
+    /// BSP surfaces (`None` preserves legacy `0.12 / 24.0` default across `Glacial_P`; **UNVERIFIED**).
+    pub specular_override: Option<(f32, f32)>,
 }
 
 impl Default for BspMaterialPaths {
@@ -5832,6 +5843,7 @@ impl Default for BspMaterialPaths {
             diffuse: Vec::new(),
             normal: Vec::new(),
             tint: [1.0, 1.0, 1.0],
+            specular_override: None,
         }
     }
 }
@@ -5840,7 +5852,16 @@ fn is_stub_texture(path: &str) -> bool {
     path.to_ascii_lowercase().contains("common_textures.stub.")
 }
 
+#[cfg(test)]
 fn bsp_paths_from_material(
+    scene_mat: &SceneMaterial,
+    info: Option<&MaterialInfo>,
+) -> BspMaterialPaths {
+    bsp_paths_from_material_for("", scene_mat, info)
+}
+
+fn bsp_paths_from_material_for(
+    mat_path: &str,
     scene_mat: &SceneMaterial,
     info: Option<&MaterialInfo>,
 ) -> BspMaterialPaths {
@@ -5850,8 +5871,19 @@ fn bsp_paths_from_material(
         .collect();
     let mut normal = normal_candidates(scene_mat);
     let mut tint = [1.0, 1.0, 1.0];
+    let mut specular_override = None;
     if let Some(info) = info {
-        tint = info.diffuse_tint;
+        tint = if info.diffuse_tint.iter().all(|v| v.is_finite() && *v >= 0.0) {
+            info.diffuse_tint
+        } else {
+            [1.0, 1.0, 1.0]
+        };
+        if !mat_path.is_empty() && is_sanctuary_plaza_ground_material(mat_path, info) {
+            tint = clamp_sanctuary_plaza_diffuse_tint(tint);
+            // Suppress broad plastic specular on sunlit Sanctuary plaza asphalt/stone BSP brushes
+            // while leaving Glacial_P / SouthernShelf_P / non-plaza BSP 100% bit-identical (UNVERIFIED).
+            specular_override = Some((0.0, DEFAULT_SPECULAR_POWER));
+        }
         if let DiffuseSource::RegularFallback(t) = &info.diffuse {
             diffuse = vec![DiffuseCandidate {
                 path: t.clone(),
@@ -5882,6 +5914,7 @@ fn bsp_paths_from_material(
         diffuse,
         normal,
         tint,
+        specular_override,
     }
 }
 
@@ -7893,9 +7926,70 @@ pub fn resolve_emissive_candidates(
     out
 }
 
+/// Whether `path` / `info` identifies a sunlit Sanctuary plaza ground material (roadway, asphalt,
+/// cobblestone, sidewalk, or plaza masonry under `Env_Sanctuary.*` or `Prop_SanctuaryRoad.*`),
+/// strictly excluding unlit/translucent effects and non-Sanctuary maps such as `Glacial_P`
+/// (**UNVERIFIED** host visual approximation for `ref_05`).
+pub fn is_sanctuary_plaza_ground_material(path: &str, info: &MaterialInfo) -> bool {
+    if info.unlit() || !matches!(info.blend, Blend::Opaque | Blend::Masked) {
+        return false;
+    }
+    let short = strip_package_prefix(path);
+    let base = info.base.as_deref().map(strip_package_prefix);
+    if short.eq_ignore_ascii_case(MAT_ICE_ROAD_SANCTUARY_PATH)
+        || base.is_some_and(|b| b.eq_ignore_ascii_case(MAT_ICE_ROAD_SANCTUARY_PATH))
+    {
+        return true;
+    }
+    let lower = short.to_ascii_lowercase();
+    let is_sanctuary_pkg =
+        lower.starts_with("env_sanctuary.") || lower.starts_with("prop_sanctuaryroad.");
+    if !is_sanctuary_pkg {
+        return false;
+    }
+    // Exclude transparent proxies, glass, water, signs, and foliage.
+    if lower.contains("transparent")
+        || lower.contains("glass")
+        || lower.contains("water")
+        || lower.contains("sign")
+        || lower.contains("neon")
+        || lower.contains("decal")
+    {
+        return false;
+    }
+    const PLAZA_GROUND_TOKENS: &[&str] = &[
+        "road", "sidewalk", "plaza", "asphalt", "cobble", "pavement", "curb", "concrete", "stone",
+        "street", "alley",
+    ];
+    PLAZA_GROUND_TOKENS.iter().any(|tok| lower.contains(tok))
+}
+
+/// Applies a finite, hue-preserving highlight ceiling to a Sanctuary plaza asphalt/stone diffuse
+/// tint so sunlit `ref_05` plazas retain weathered cobblestone/asphalt detail instead of blowing
+/// out to flat cream (**UNVERIFIED** host visual approximation).
+pub fn clamp_sanctuary_plaza_diffuse_tint(tint: [f32; 3]) -> [f32; 3] {
+    if !tint.iter().all(|v| v.is_finite() && *v >= 0.0) {
+        return SANCTUARY_ROAD_TINT_LINEAR;
+    }
+    let luma = 0.299 * tint[0] + 0.587 * tint[1] + 0.114 * tint[2];
+    if luma <= SANCTUARY_PLAZA_STONE_MAX_TINT_LUMA || luma <= 1e-6 {
+        return tint;
+    }
+    let scale = SANCTUARY_PLAZA_STONE_MAX_TINT_LUMA / luma;
+    // Slight cool-slate bias prevents warm daylight + bright concrete from shifting toward cream.
+    [
+        (tint[0] * scale * 0.97).clamp(0.0, 1.0),
+        (tint[1] * scale * 0.99).clamp(0.0, 1.0),
+        (tint[2] * scale * 1.03).clamp(0.0, 1.0),
+    ]
+}
+
 /// Resolves linear RGB diffuse tint multiplier for `path` (default `[1.0, 1.0, 1.0]`; UNVERIFIED host approximation).
 pub fn resolve_diffuse_tint(path: &str, info: &MaterialInfo) -> [f32; 3] {
     let short = strip_package_prefix(path);
+    if short.eq_ignore_ascii_case(MAT_ICE_ROAD_SANCTUARY_PATH) {
+        return SANCTUARY_ROAD_TINT_LINEAR;
+    }
     if let Some(recipe) = inspected_scene_recipe(path, info)
         && let Some(tint) = recipe.diffuse_tint
     {
@@ -8012,6 +8106,7 @@ pub fn resolve_diffuse_tint(path: &str, info: &MaterialInfo) -> [f32; 3] {
             return SANCTUARY_ROAD_TINT_LINEAR;
         }
     }
+    let mut resolved = [1.0, 1.0, 1.0];
     for &param in DIFFUSE_TINT_PARAMS {
         if let Some(rgb) = info.vector(param).and_then(valid_rgb)
             && rgb.iter().all(|&c| (0.05..=2.0).contains(&c))
@@ -8020,11 +8115,15 @@ pub fn resolve_diffuse_tint(path: &str, info: &MaterialInfo) -> [f32; 3] {
                 && (rgb[1] - 1.0).abs() <= 1e-3
                 && (rgb[2] - 1.0).abs() <= 1e-3;
             if !is_identity {
-                return rgb;
+                resolved = rgb;
+                break;
             }
         }
     }
-    [1.0, 1.0, 1.0]
+    if is_sanctuary_plaza_ground_material(path, info) {
+        return clamp_sanctuary_plaza_diffuse_tint(resolved);
+    }
+    resolved
 }
 
 /// Finds the nearest non-stub texture bound to any of `param_names` on `material`, or falls back to
@@ -8529,17 +8628,39 @@ pub fn resolve_specular_color_for(path: &str, info: &MaterialInfo) -> [f32; 3] {
     if info.static_switch("sw_specular") == Some(false) {
         return [0.0, 0.0, 0.0];
     }
+    let short = strip_package_prefix(path);
+    let base = info.base.as_deref().map(strip_package_prefix);
+    if short.eq_ignore_ascii_case(MAT_ICE_ROAD_SANCTUARY_PATH)
+        || base.is_some_and(|b| b.eq_ignore_ascii_case(MAT_ICE_ROAD_SANCTUARY_PATH))
+    {
+        // Matte weathered asphalt/cobblestone road in Sanctuary_P ref_05 (UNVERIFIED).
+        return [0.0, 0.0, 0.0];
+    }
+    let is_plaza_ground = is_sanctuary_plaza_ground_material(path, info);
+    let cap = if is_plaza_ground {
+        SANCTUARY_PLAZA_STONE_MAX_SPECULAR
+    } else {
+        2.0
+    };
     let has_spec_map = info.specular_candidates.iter().any(|t| !is_stub_texture(t));
     for &param in SPECULAR_COLOR_PARAMS {
         if let Some(rgb) = info.vector(param).and_then(valid_rgb) {
-            return [rgb[0].min(2.0), rgb[1].min(2.0), rgb[2].min(2.0)];
+            return [rgb[0].min(cap), rgb[1].min(cap), rgb[2].min(cap)];
         }
     }
     if has_spec_map {
-        return DEFAULT_MAPPED_SPECULAR_COLOR;
+        return [
+            DEFAULT_MAPPED_SPECULAR_COLOR[0].min(cap),
+            DEFAULT_MAPPED_SPECULAR_COLOR[1].min(cap),
+            DEFAULT_MAPPED_SPECULAR_COLOR[2].min(cap),
+        ];
     }
     if info.base.is_none() {
-        return DEFAULT_DIELECTRIC_SPECULAR_COLOR;
+        return [
+            DEFAULT_DIELECTRIC_SPECULAR_COLOR[0].min(cap),
+            DEFAULT_DIELECTRIC_SPECULAR_COLOR[1].min(cap),
+            DEFAULT_DIELECTRIC_SPECULAR_COLOR[2].min(cap),
+        ];
     }
     [0.0, 0.0, 0.0]
 }

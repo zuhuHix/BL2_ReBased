@@ -232,7 +232,8 @@ fn eval_classic_slab_transmittance(
     if (density <= 0.0 || h_max <= h_min) {
         return 1.0;
     }
-    let inv_dz = select(1.0 / dz, 1000.0, abs(dz) < 0.001);
+    let safe_dz = select(dz, 1.0, abs(dz) < 0.001);
+    let inv_dz = select(1.0 / safe_dz, 1000.0, abs(dz) < 0.001);
     let t_min = clamp((h_min - eye_z) * inv_dz, 0.0, 1.0);
     let t_max = clamp((h_max - eye_z) * inv_dz, 0.0, 1.0);
     let path = abs(t_max - t_min) * max(dist - start_dist, 0.0);
@@ -263,7 +264,8 @@ fn eval_exp_fog_transmittance(
     let hf = max(height_falloff, 0.0);
     let d_cam = density * exp(-clamp(hf * (eye_z - height), -20.0, 20.0));
     let x = clamp(dz * hf, -20.0, 20.0);
-    let i_line = select((1.0 - exp(-x)) / x, 1.0, abs(x) < 1e-4);
+    let safe_x = select(x, 1.0, abs(x) < 1e-4);
+    let i_line = select((1.0 - exp(-safe_x)) / safe_x, 1.0, abs(x) < 1e-4);
     let tau = d_eff * d_cam * i_line;
     return max(clamp(exp(-min(max(tau, 0.0), 40.0)), 0.0, 1.0), 1.0 - clamp(max_opacity, 0.0, 1.0));
 }
@@ -393,7 +395,7 @@ fn perturb_terrain_normal(
     if (max_sq <= 1e-8) {
         return unit_n;
     }
-    let inv_max = inverseSqrt(max_sq);
+    let inv_max = inverseSqrt(max(max_sq, 1e-8));
     let t = tangent * inv_max;
     let b = bitangent * inv_max;
     let perturbed = t * tangent_xy.x + b * tangent_xy.y + unit_n * max(tangent_z, 0.001);
@@ -534,8 +536,14 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         if (abs(det) > 1e-5) {
             let surf_grad = (r1 * dl1 + r2 * dl2) / det;
             let grad_len = length(surf_grad);
-            let clamped_grad = surf_grad * (min(grad_len, 0.025) / max(grad_len, 1e-6));
-            unit_n = normalize(unit_n - clamped_grad * (0.85 * bump_fade));
+            if (grad_len > 1e-6 && grad_len < 1e12) {
+                let clamped_grad = surf_grad * (min(grad_len, 0.025) / grad_len);
+                let bumped_n = unit_n - clamped_grad * (0.85 * bump_fade);
+                let bumped_len = length(bumped_n);
+                if (bumped_len > 1e-6 && bumped_len < 1e12) {
+                    unit_n = bumped_n / bumped_len;
+                }
+            }
         }
     }
 
@@ -608,8 +616,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 if (norm_d_sq < 1.0) {
                     let n_dot_to_light = dot(unit_n, to_light);
                     if (n_dot_to_light > 0.0) {
-                        let dist = sqrt(dist_sq);
-                        let inv_dist = 1.0 / dist;
+                        let inv_dist = inverseSqrt(max(dist_sq, 1e-8));
                         let l_dir = to_light * inv_dist;
                         let ndotl = n_dot_to_light * inv_dist;
                         var spot_atten = 1.0;
@@ -784,7 +791,7 @@ fn fs_dynamic_lights(in: VertexOut, @builtin(front_facing) front: bool) -> @loca
             if (norm_d_sq < 1.0) {
                 let n_dot_to_light = dot(unit_n, to_light);
                 if (n_dot_to_light > 0.0) {
-                    let inv_dist = inverseSqrt(dist_sq);
+                    let inv_dist = inverseSqrt(max(dist_sq, 1e-8));
                     let l_dir = to_light * inv_dist;
                     let ndotl = n_dot_to_light * inv_dist;
                     var spot_atten = 1.0;
@@ -810,7 +817,7 @@ fn fs_dynamic_lights(in: VertexOut, @builtin(front_facing) front: bool) -> @loca
                         let falloff = clamp(dl.cone_params.y, 0.25, 16.0);
                         let atten = select(0.0, pow(max(base_atten, 1e-6), falloff) * spot_atten, base_atten > 0.0);
                         if (atten > 0.0) {
-                            let contrib = dl.color_kind.rgb * (ndotl * atten);
+                            let contrib = max(dl.color_kind.rgb, vec3<f32>(0.0)) * (ndotl * atten);
                             if (is_static_baked) {
                                 static_sum = static_sum + contrib;
                             } else {
