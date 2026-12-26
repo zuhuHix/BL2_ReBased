@@ -96,7 +96,9 @@ impl SliceGateSimulation {
         if self.disconnected {
             return;
         }
-        loop {
+        /// Per-frame drain cap so a fast producer cannot starve the event loop (**UNVERIFIED**).
+        const MAX_FRAME_UPDATES_PER_DRAIN: usize = 256;
+        for _ in 0..MAX_FRAME_UPDATES_PER_DRAIN {
             match self.rx.try_recv() {
                 Ok(HostFrameUpdate::Frame {
                     link: _,

@@ -178,20 +178,18 @@ impl<'a> HostSession<'a> {
     }
 }
 
-fn link_index(name: &str) -> usize {
-    LINKS
-        .iter()
-        .position(|l| l.name == name)
-        .expect("known slice-gate link name")
+fn try_link_index(name: &str) -> Option<usize> {
+    LINKS.iter().position(|l| l.name == name)
 }
 
 fn should_run(i: usize, ran: &[Option<Ran>]) -> bool {
-    LINKS[i].needs.iter().all(|need| {
-        LINKS
-            .iter()
-            .position(|l| l.name == *need)
-            .and_then(|j| ran[j].as_ref())
-            .is_some_and(|r| r.stop.is_none())
+    LINKS.get(i).is_some_and(|spec| {
+        spec.needs.iter().all(|need| {
+            try_link_index(need)
+                .and_then(|j| ran.get(j))
+                .and_then(Option::as_ref)
+                .is_some_and(|r| r.stop.is_none())
+        })
     })
 }
 
@@ -323,15 +321,12 @@ pub fn run_all_links(
     run_combat_links(cooked, grading, &mut session, &mut ran);
 
     // 3. Links 6 & 7 (HostInteract touch_pickup, select_aimed_pickup, aim_pickup, take_pickup).
-    run_pickup_link(cooked, link_index("pick_up_gun"), false, grading, &mut session, &mut ran);
-    run_pickup_link(
-        cooked,
-        link_index("pick_up_aimed_not_nearest"),
-        true,
-        grading,
-        &mut session,
-        &mut ran,
-    );
+    if let Some(idx) = try_link_index("pick_up_gun") {
+        run_pickup_link(cooked, idx, false, grading, &mut session, &mut ran);
+    }
+    if let Some(idx) = try_link_index("pick_up_aimed_not_nearest") {
+        run_pickup_link(cooked, idx, true, grading, &mut session, &mut ran);
+    }
 
     // 4. Link 8 (equip_gun + resolve_equipped_weapon / Gun firing block + HUD ammo sync).
     run_equip_link(cooked, grading, &mut session, &mut ran);
@@ -362,7 +357,9 @@ fn run_link2_walk_and_fight_area(
     session: &mut HostSession<'_>,
     ran: &mut [Option<Ran>],
 ) {
-    let i = link_index("reach_fight_area");
+    let Some(i) = try_link_index("reach_fight_area") else {
+        return;
+    };
     let mut r = Ran::default();
     r.steps.push("load".into());
 
@@ -576,14 +573,19 @@ fn run_combat_links(
     session: &mut HostSession<'_>,
     ran: &mut [Option<Ran>],
 ) {
-    let combat_indices = [
-        link_index("spawn_maya"),
-        link_index("kill_enemy"),
-        link_index("enemy_attacks_maya"),
-        link_index("loot_drop_on_kill"),
-        link_index("go_down"),
-        link_index("bleed_out_respawn"),
-    ];
+    let Some(combat_indices) = [
+        "spawn_maya",
+        "kill_enemy",
+        "enemy_attacks_maya",
+        "loot_drop_on_kill",
+        "go_down",
+        "bleed_out_respawn",
+    ]
+    .into_iter()
+    .map(try_link_index)
+    .collect::<Option<Vec<_>>>() else {
+        return;
+    };
 
     let (mut run, bridge) = match worlds::build_combat_run(cooked) {
         Ok(pair) => pair,
@@ -691,8 +693,8 @@ fn run_combat_links(
         r.harness = setup_lines.iter().cloned().chain(step_lines).collect();
         r.new_rows = new_row_ids(&rows_before, run.row_ids());
         if LINKS[i].steps.is_empty()
-            && let Some(need) = LINKS[i].needs.first().and_then(|n| LINKS.iter().position(|l| l.name == *n))
-            && let Some(prior) = &ran[need]
+            && let Some(need) = LINKS[i].needs.first().and_then(|n| try_link_index(n))
+            && let Some(prior) = ran.get(need).and_then(Option::as_ref)
         {
             r.new_rows = prior.new_rows.clone();
         }
@@ -1221,7 +1223,9 @@ fn run_equip_link(
     session: &mut HostSession<'_>,
     ran: &mut [Option<Ran>],
 ) {
-    let i = link_index("equip_gun");
+    let Some(i) = try_link_index("equip_gun") else {
+        return;
+    };
     if !should_run(i, ran) {
         return;
     }
@@ -1394,7 +1398,9 @@ fn run_phaselock_link(
     session: &mut HostSession<'_>,
     ran: &mut [Option<Ran>],
 ) {
-    let i = link_index("phaselock_enemy");
+    let Some(i) = try_link_index("phaselock_enemy") else {
+        return;
+    };
     if !should_run(i, ran) {
         return;
     }
@@ -1541,11 +1547,13 @@ fn run_fire_once(
     ran: &mut [Option<Ran>],
     status: &mut [u8],
 ) -> bool {
-    let fire_indices = [
-        link_index("mission_accept"),
-        link_index("mission_objective"),
-        link_index("mission_turn_in"),
-    ];
+    let Some(fire_indices) = ["mission_accept", "mission_objective", "mission_turn_in"]
+        .into_iter()
+        .map(try_link_index)
+        .collect::<Option<Vec<_>>>()
+    else {
+        return false;
+    };
     let (mut world, fire): (ow_world::world::World, FireMissionSlice) =
         match worlds::open_fire_slice(cooked, policy) {
             Ok(pair) => pair,
