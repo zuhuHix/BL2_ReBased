@@ -12635,9 +12635,18 @@ mod phaselock_vfx_tests {
         assert!(!WEATHER_SUBUV_SHADER.contains("smoothstep(0.08, 0.58, splat_luma)"));
         assert!(!WEATHER_SUBUV_SHADER.contains("cos(ang * 6.0"));
 
-        // World falling snowflake SubUV & procedural fallback remove bloated 6-pointed star lobes.
+        // World falling snowflake SubUV & procedural fallback remove bloated 6-pointed star lobes
+        // (while leaving the unrelated hexagonal shield impact ring in `shape < 21.5` intact).
         assert!(WEATHER_SUBUV_SHADER.contains("let flake_feather = 1.0 - smoothstep(0.32, 0.86, r);"));
         assert!(WEATHER_SUBUV_SHADER.contains("smoothstep(0.18, 0.72, luma) * flake_feather"));
-        assert!(!QUAD_SHADER.contains("cos(ang * 6.0"));
+        let flake_start = QUAD_SHADER
+            .find("else if (shape < 11.5)")
+            .expect("snowflake branch start");
+        let flake_end = QUAD_SHADER[flake_start..]
+            .find("else if (shape < 12.5)")
+            .expect("snowflake branch end");
+        let snowflake_branch = &QUAD_SHADER[flake_start..flake_start + flake_end];
+        assert!(!snowflake_branch.contains("cos(ang * 6.0"));
+        assert!(snowflake_branch.contains("let core = 1.0 - smoothstep(0.10, 0.50, r);"));
     }
 }
