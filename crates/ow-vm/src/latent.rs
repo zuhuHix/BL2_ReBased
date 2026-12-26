@@ -205,10 +205,12 @@ pub fn start_host_latent(
     }
     let ticket = with_hosts(c.vm, |h| {
         let known = usize::try_from(kind.0).is_ok_and(|i| i < h.kinds.len());
-        known.then(|| {
-            h.last_ticket += 1;
-            LatentTicket(h.last_ticket)
-        })
+        known
+            .then(|| {
+                h.last_ticket = h.last_ticket.checked_add(1)?;
+                Some(LatentTicket(h.last_ticket))
+            })
+            .flatten()
     })?
     .ok_or_else(|| misuse(c, "a host latent kind that is not registered"))?;
     states::set_latent(

@@ -401,7 +401,7 @@ fn declare_package_function(
         }
         let width = usize::try_from(decl.array_dim.max(1)).unwrap_or(1);
         locals.push(Local { decl, slot });
-        slot += width;
+        slot = slot.saturating_add(width);
     }
     let param_decls: Vec<PropertyDecl> = params.iter().map(|&i| locals[i].decl.clone()).collect();
     let object_path = ObjectPath::parse(&path).map_err(|e| script_error(&path, e.to_string()))?;
@@ -535,7 +535,8 @@ fn build_native_index(vm: &mut Vm) -> Result<FixedHashMap<u32, Result<FuncId, St
             }
         };
         let pkg = vm.defs.packages().shared(package);
-        for index in 1..=pkg.exports.len() as i32 {
+        let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+        for index in 1..=count {
             if !is_function_export(&pkg, index) {
                 continue;
             }

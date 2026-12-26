@@ -160,7 +160,7 @@ pub struct SweepReport {
 impl SweepReport {
     /// The functions attempted that did not run to the end.
     pub fn failed(&self) -> usize {
-        self.attempted - self.succeeded
+        self.attempted.saturating_sub(self.succeeded)
     }
 }
 
@@ -331,7 +331,7 @@ pub fn sweep_package(vm: &mut Vm, package: PackageId, options: &SweepOptions) ->
         let state = state_of(&pkg, index);
         let outcome = attempt(vm, function, &decl, state.as_deref());
         let steps = vm.steps();
-        report.total_steps += steps;
+        report.total_steps = report.total_steps.saturating_add(steps);
         if steps > report.slowest.1 {
             report.slowest = (path.clone(), steps);
         }
@@ -417,7 +417,7 @@ fn release_unreferenced(vm: &mut Vm, root: ow_object::ids::ClassId) {
     while let Some(i) = queue.pop() {
         released[i] = true;
         for &t in &outgoing[i] {
-            incoming[t] -= 1;
+            incoming[t] = incoming[t].saturating_sub(1);
             if incoming[t] == 0 && candidate[t] && !released[t] {
                 queue.push(t);
             }
@@ -442,14 +442,17 @@ fn release_unreferenced(vm: &mut Vm, root: ow_object::ids::ClassId) {
     }
 }
 
-/// Every object `v` references (inside structs and arrays too), once per reference.
+/// Every object `v` references (inside structs and arrays too), once per reference (iterative to avoid stack overflow).
 fn references(v: &Value, out: &mut Vec<ow_object::ids::ObjRef>) {
-    match v {
-        Value::Object(Some(o)) | Value::Interface(Some(o)) => out.push(*o),
-        Value::Delegate(Some(d)) => out.extend(d.object),
-        Value::Struct(s) => s.fields.iter().for_each(|f| references(f, out)),
-        Value::Array(items) => items.iter().for_each(|f| references(f, out)),
-        _ => {}
+    let mut stack = vec![v];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Value::Object(Some(o)) | Value::Interface(Some(o)) => out.push(*o),
+            Value::Delegate(Some(d)) => out.extend(d.object),
+            Value::Struct(s) => stack.extend(s.fields.iter()),
+            Value::Array(items) => stack.extend(items.iter()),
+            _ => {}
+        }
     }
 }
 

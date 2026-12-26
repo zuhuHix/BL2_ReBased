@@ -306,7 +306,7 @@ pub(crate) fn run_frame(
             _ => omitted[entry] = true,
         }
     }
-    vm.code.frame_serial += 1;
+    vm.code.frame_serial = vm.code.frame_serial.wrapping_add(1);
     store.serial = vm.code.frame_serial;
     let at = FrameRef {
         index: vm.code.frames.len(),
@@ -323,7 +323,7 @@ pub(crate) fn run_frame(
                 self.vm.code.stack.pop();
             }
             self.vm.code.frames.pop();
-            self.vm.code.live_slots -= self.slot_count;
+            self.vm.code.live_slots = self.vm.code.live_slots.saturating_sub(self.slot_count);
         }
     }
 
@@ -791,7 +791,7 @@ pub(crate) fn target(f: &Frame, script: &Code, offset: u16) -> Result<usize, VmE
 pub(crate) struct NestingGuard<'a>(pub(crate) &'a mut Vm);
 impl Drop for NestingGuard<'_> {
     fn drop(&mut self) {
-        self.0.code.nesting -= 1;
+        self.0.code.nesting = self.0.code.nesting.saturating_sub(1);
     }
 }
 
@@ -1587,7 +1587,9 @@ fn preflight_component_slots(
             continue;
         }
         for i in 0..d.array_dim.max(1) as usize {
-            if let Some(v) = slots.get(p.slot as usize + i) {
+            if let Some(idx) = (p.slot as usize).checked_add(i)
+                && let Some(v) = slots.get(idx)
+            {
                 preflight_component_value(vm, &d.kind, v, source_root, visited, depth, needs_instancing)?;
             }
         }
@@ -1634,7 +1636,9 @@ fn preflight_component_value(
                     continue;
                 }
                 for i in 0..d.array_dim.max(1) as usize {
-                    if let Some(f) = value.fields.get(first as usize + i) {
+                    if let Some(idx) = (first as usize).checked_add(i)
+                        && let Some(f) = value.fields.get(idx)
+                    {
                         preflight_component_value(vm, &d.kind, f, source_root, visited, depth, needs_instancing)?;
                     }
                 }
@@ -1730,7 +1734,9 @@ fn would_be_slots(
     let tpl_class = vm.space.heap.get(template)?.class;
     let tpl_slots = &vm.space.heap.get(template)?.slots;
     for (p, d) in vm.space.classes.props(tpl_class).map_err(HeapError::Layout)? {
-        for s in p.slot as usize..(p.slot as usize + d.array_dim.max(1) as usize) {
+        let start = p.slot as usize;
+        let end = start.saturating_add(d.array_dim.max(1) as usize);
+        for s in start..end {
             if let (Some(to), Some(from)) = (slots.get_mut(s), tpl_slots.get(s)) {
                 *to = from.clone();
             }
@@ -1741,7 +1747,9 @@ fn would_be_slots(
         if !d.is_transient() && d.flags & CPF_DUPLICATE_TRANSIENT == 0 {
             continue;
         }
-        for s in p.slot as usize..(p.slot as usize + d.array_dim.max(1) as usize) {
+        let start = p.slot as usize;
+        let end = start.saturating_add(d.array_dim.max(1) as usize);
+        for s in start..end {
             if let (Some(to), Some(from)) = (slots.get_mut(s), defaults.get(s)) {
                 *to = from.clone();
             }
@@ -1829,7 +1837,9 @@ fn rewrite_component_slots(
         .collect();
     for (base, dim, kind) in props {
         for i in 0..dim {
-            if let Some(v) = slots.get_mut(base + i) {
+            if let Some(idx) = base.checked_add(i)
+                && let Some(v) = slots.get_mut(idx)
+            {
                 rewrite_component_value(vm, &kind, v, source_root, graph, depth)?;
             }
         }
@@ -1879,7 +1889,9 @@ fn rewrite_component_value(
             if let Some(sv) = v.struct_mut() {
                 for (first, dim, fk) in fields_meta {
                     for i in 0..dim {
-                        if let Some(f) = sv.fields.get_mut(first + i) {
+                        if let Some(idx) = first.checked_add(i)
+                            && let Some(f) = sv.fields.get_mut(idx)
+                        {
                             rewrite_component_value(vm, &fk, f, source_root, graph, depth)?;
                         }
                     }

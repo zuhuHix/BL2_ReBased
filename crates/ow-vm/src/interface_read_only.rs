@@ -74,7 +74,7 @@ impl Vm {
     pub fn register_read_only_interface_rule(&mut self, class: ClassId, f: ReadOnlyInterfaceRuleFn) -> Result<(), VmError> {
         if self.read_only_interface_rules.contains_key(&class) {
             return Err(VmError::Registration {
-                key: self.space.classes.layout(class).path().to_string(),
+                key: self.path_of(class),
                 reason: "duplicate read-only interface rule registration",
             });
         }
@@ -95,7 +95,7 @@ impl Vm {
     pub fn register_read_only_form(&mut self, class: ClassId, f: ReadOnlyInterfaceRuleFn) -> Result<(), VmError> {
         if self.read_only_interface_rules.contains_key(&class) {
             return Err(VmError::Registration {
-                key: self.space.classes.layout(class).path().to_string(),
+                key: self.path_of(class),
                 reason: "duplicate read-only interface rule registration",
             });
         }
@@ -213,10 +213,15 @@ impl Vm {
         let Some(rule) = rule else {
             return self.plain_interface_read_only(this, iface);
         };
+        struct ReadOnlyAskingGuard<'a>(&'a mut InterfaceAsking);
+        impl Drop for ReadOnlyAskingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.asking.pop();
+            }
+        }
         asking.asking.push((this, iface));
-        let answer = rule(self, asking, this, iface);
-        asking.asking.pop();
-        answer
+        let guard = ReadOnlyAskingGuard(asking);
+        rule(self, guard.0, this, iface)
     }
 
     /// Resolves the interface-table entries of `class`'s chain not resolved yet (a set-up step: a load, which the
@@ -233,7 +238,7 @@ impl Vm {
         code.key_of(class).map_or(0, |k| code.unresolved_interfaces(k))
     }
 
-    fn path_of(&self, class: ClassId) -> String {
+    pub(super) fn path_of(&self, class: ClassId) -> String {
         self.space.classes.get_layout(class).map_or_else(|| format!("{class:?}"), |l| l.path().to_string())
     }
 }
