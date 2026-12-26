@@ -735,11 +735,13 @@ pub fn parse_ctab_comment(blob: &[u8]) -> Vec<Sm3ParamBinding> {
         return Vec::new();
     }
     let read_u32 = |off: usize| -> Option<u32> {
-        let slice = blob.get(off..off + 4)?;
+        let end = off.checked_add(4)?;
+        let slice = blob.get(off..end)?;
         Some(u32::from_le_bytes(slice.try_into().ok()?))
     };
     let read_u16 = |off: usize| -> Option<u16> {
-        let slice = blob.get(off..off + 2)?;
+        let end = off.checked_add(2)?;
+        let slice = blob.get(off..end)?;
         Some(u16::from_le_bytes(slice.try_into().ok()?))
     };
     let Some(header_size) = read_u32(0) else {
@@ -2609,33 +2611,42 @@ pub fn emit_wgsl(shader: &DecodedSm3Shader) -> Result<CompiledSm3Shader, Sm3Erro
         shader.major_version, shader.minor_version
     );
 
-    // Safe D3D9 SM3 math helpers (exact 0^0 / abs(base) / zero-length nrm / NaN+Inf guards)
+    // Safe D3D9 SM3 math helpers (exact 0^0 / abs(base) / zero-length nrm / NaN+Inf guards; UNVERIFIED)
     em.out.push_str(
         "fn ow_safe_nz(x: f32) -> f32 {\n\
-         \x20   return select(x, select(1e-12, -1e-12, x < 0.0), abs(x) < 1e-12);\n\
+         \x20   return select(select(1e-12, -1e-12, x < 0.0), x, abs(x) >= 1e-12);\n\
          }\n\
          fn ow_rcp(x: f32) -> f32 {\n\
          \x20   return 1.0 / ow_safe_nz(x);\n\
          }\n\
          fn ow_rsq(x: f32) -> f32 {\n\
-         \x20   return inverseSqrt(max(abs(x), 1e-20));\n\
+         \x20   let ax = abs(x);\n\
+         \x20   return inverseSqrt(max(select(1e-20, ax, ax > 1e-20), 1e-20));\n\
+         }\n\
+         fn ow_exp(x: f32) -> f32 {\n\
+         \x20   return exp2(select(0.0, clamp(x, -80.0, 80.0), x >= -80.0 || x <= 80.0));\n\
+         }\n\
+         fn ow_log(x: f32) -> f32 {\n\
+         \x20   let ax = abs(x);\n\
+         \x20   return log2(max(select(1e-20, ax, ax > 1e-20), 1e-20));\n\
          }\n\
          fn ow_nrm(v: vec4<f32>) -> vec4<f32> {\n\
          \x20   let len_sq = dot(v.xyz, v.xyz);\n\
-         \x20   if (len_sq <= 1e-20) {\n\
+         \x20   if (!(len_sq > 1e-20 && len_sq < 1e30)) {\n\
          \x20       return vec4<f32>(0.0);\n\
          \x20   }\n\
-         \x20   return v * inverseSqrt(len_sq);\n\
+         \x20   return v * inverseSqrt(max(len_sq, 1e-20));\n\
          }\n\
          fn ow_pow(a: f32, b: f32) -> f32 {\n\
          \x20   let base = abs(a);\n\
          \x20   if (b == 0.0) {\n\
          \x20       return 1.0;\n\
          \x20   }\n\
-         \x20   if (base <= 1e-12) {\n\
+         \x20   if (!(base > 1e-12)) {\n\
          \x20       return select(0.0, 1e6, b < 0.0);\n\
          \x20   }\n\
-         \x20   return exp2(clamp(log2(base) * b, -80.0, 80.0));\n\
+         \x20   let prod = log2(max(base, 1e-12)) * b;\n\
+         \x20   return exp2(select(0.0, clamp(prod, -80.0, 80.0), prod >= -80.0 || prod <= 80.0));\n\
          }\n\
          fn ow_lit(v: vec4<f32>) -> vec4<f32> {\n\
          \x20   let p = clamp(v.w, -128.0, 128.0);\n\
@@ -2926,11 +2937,11 @@ pub fn emit_wgsl(shader: &DecodedSm3Shader) -> Result<CompiledSm3Shader, Sm3Erro
             }
             Sm3Inst::Exp(dst, s0) => {
                 let x = em.src_scalar_x(s0);
-                em.emit_write_vec4(dst, &format!("vec4<f32>(exp2(clamp({x}, -80.0, 80.0)))"));
+                em.emit_write_vec4(dst, &format!("vec4<f32>(ow_exp({x}))"));
             }
             Sm3Inst::Log(dst, s0) => {
                 let x = em.src_scalar_x(s0);
-                em.emit_write_vec4(dst, &format!("vec4<f32>(log2(max(abs({x}), 1e-20)))"));
+                em.emit_write_vec4(dst, &format!("vec4<f32>(ow_log({x}))"));
             }
             Sm3Inst::Pow(dst, s0, s1) => {
                 let a = em.src_scalar_x(s0);
@@ -4586,10 +4597,18 @@ pub fn extract_package_material_guids(pkg: &Package) -> Vec<MapMaterialRef> {
         let Ok(size) = usize::try_from(exp.size) else {
             continue;
         };
-        if start.saturating_add(size) > pkg.data.len() || tagged.end > size {
+        let Some(tail_start) = start.checked_add(tagged.end) else {
+            continue;
+        };
+        let Some(tail_end) = start.checked_add(size) else {
+            continue;
+        };
+        if tagged.end > size {
             continue;
         }
-        let tail = &pkg.data[start + tagged.end..start + size];
+        let Some(tail) = pkg.data.get(tail_start..tail_end) else {
+            continue;
+        };
         let mut r = SliceReader::new(tail);
         // CompileErrors: TArray<FString>
         let Ok(err_cnt) = r.u32() else { continue };
@@ -4649,7 +4668,7 @@ fn fnv1a_64_update(mut hash: u64, bytes: &[u8]) -> u64 {
 
 /// Emitter semantics revision mixed into [`sm3_bytecode_cache_key`] so disk-cached WGSL blobs
 /// automatically invalidate when instruction lowering changes (preserving `SM3_DISK_CACHE_MAGIC`).
-const SM3_EMITTER_REVISION: &[u8] = b"ow_sm3_emit_v2";
+const SM3_EMITTER_REVISION: &[u8] = b"ow_sm3_emit_v3";
 
 /// Deterministic 64-bit cache key derived from raw SM3 bytecode and emitter revision.
 pub fn sm3_bytecode_cache_key(bytecode: &[u8]) -> u64 {
