@@ -748,19 +748,24 @@ impl StoryActorArchetype {
                 ],
             },
             // Big Bertha (`SouthernShelf_Dynamic.upk` `PopPoint_114`, `GD_CannonTurret.Vehicle.Pawn_CannonTurret`).
+            // Cooked `SkeletalMesh` is `Prop_Cannon.Mesh.Skel_Cannon` (2 bones: `Root`, `Cannon`)
+            // with `Prop_Cannon.Materials.Mati_Cannon` (`Cannon_Dif` / `Cannon_Nrm`); turret aim
+            // is driven procedurally by `AnimTree_CannonTurret` (`WillowSkelControl_TurretConstrained`),
+            // while `Anim_SouthernShelf.Anim_Cannon_Bandit` holds gunner clips (**UNVERIFIED** in running game).
             Self::BigBertha => StoryActorSearchHints {
                 packages: &[
                     "SouthernShelf_Dynamic.upk",
                     "SouthernShelf_P.upk",
                 ],
                 mesh_exports: &[
+                    "Prop_Cannon.Mesh.Skel_Cannon",
+                    "Skel_Cannon",
                     "Char_CannonTurret.Mesh.Skel_CannonTurret",
                     "Skel_CannonTurret",
-                    "Skel_Turret",
                 ],
                 material_overrides: &[
+                    "Prop_Cannon.Materials.Mati_Cannon",
                     "Char_CannonTurret.Materials.Mati_CannonTurret",
-                    "Char_CannonTurret.Materials.Mati_Turret",
                 ],
                 anim_sets: &[
                     "Anim_CannonTurret.Anim_CannonTurret",
