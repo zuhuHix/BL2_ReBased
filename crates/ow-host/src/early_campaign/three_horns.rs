@@ -754,4 +754,253 @@ impl EarlyCampaignController {
         }
     }
 
+    /// Exports bounded 3D floating mission marker descriptors for Chapter 3 (`Ice_P` / Three Horns
+    /// Divide) matching Wave 14's [`crate::overlay::WorldMissionMarker`] contract (**UNVERIFIED**
+    /// host HUD anchors; zero verbatim Gearbox dialogue).
+    pub fn chapter3_world_mission_markers(
+        &self,
+        player_pos_uu: [f32; 3],
+        bob_phase_sec: f32,
+    ) -> Vec<crate::overlay::WorldMissionMarker> {
+        if self.mode != MapMode::Chapter3ThreeHornsDivide {
+            return Vec::new();
+        }
+        let origin = if is_finite_vec3(player_pos_uu) {
+            player_pos_uu
+        } else {
+            self.spawn_origin_uu
+        };
+        let phase = if bob_phase_sec.is_finite() {
+            bob_phase_sec
+        } else {
+            0.0
+        };
+        let mut out = Vec::new();
+        let mut push_marker = |pos: [f32; 3],
+                               kind: crate::overlay::WorldMissionMarkerKind,
+                               label: &str| {
+            if out.len() >= crate::overlay::MAX_WORLD_MISSION_MARKERS || !is_finite_vec3(pos) {
+                return;
+            }
+            let dist = dist_sq_f64(origin, pos).map(sqrt_f64).unwrap_or(0.0) as f32;
+            let safe_dist = if dist.is_finite() && dist >= 0.0 {
+                dist
+            } else {
+                0.0
+            };
+            out.push(crate::overlay::WorldMissionMarker::new(
+                [pos[0], pos[1], pos[2] + 95.0],
+                kind,
+                safe_dist,
+                Some(label.to_string()),
+                phase,
+            ));
+        };
+
+        let car_done = self.save.has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED);
+        let bandits_done = self.save.has_story_flag(FLAG_REISS_BANDITS_DEFEATED);
+        let core_done = self.has_chapter3_power_core_collected();
+        let gate_powered = self.is_chapter3_gate_powered();
+
+        // Catch-A-Ride terminal anchor.
+        if let Some(car) = self
+            .interactables
+            .get_by_id(INTERACTABLE_THREE_HORNS_CATCH_A_RIDE)
+        {
+            let kind = if !car_done {
+                crate::overlay::WorldMissionMarkerKind::ActiveObjective
+            } else {
+                crate::overlay::WorldMissionMarkerKind::OptionalObjective
+            };
+            push_marker(car.position_uu, kind, "Catch-A-Ride Terminal");
+        }
+
+        // Corporal Reiss anchor.
+        if let Some(reiss) = self.actors.iter().find(|a| a.id == "corporal_reiss") {
+            let kind = if bandits_done && !core_done {
+                crate::overlay::WorldMissionMarkerKind::ReadyTurnIn
+            } else if !bandits_done && car_done {
+                crate::overlay::WorldMissionMarkerKind::ActiveObjective
+            } else {
+                crate::overlay::WorldMissionMarkerKind::OptionalObjective
+            };
+            push_marker(reiss.feet_pos_uu, kind, "Corporal Reiss");
+        }
+
+        // Power Core objective anchor.
+        if !core_done {
+            let core_pos = self
+                .interactables
+                .get_by_id(INTERACTABLE_REISS_POWER_CORE)
+                .map(|it| it.position_uu)
+                .or(self.cooked_ch3_anchors.reiss_camp)
+                .or_else(|| {
+                    self.actors
+                        .iter()
+                        .find(|a| a.id == "corporal_reiss")
+                        .map(|a| a.feet_pos_uu)
+                });
+            if let Some(pos) = core_pos {
+                push_marker(
+                    pos,
+                    crate::overlay::WorldMissionMarkerKind::ActiveObjective,
+                    "Power Core",
+                );
+            }
+        }
+
+        // Sanctuary outer gate speaker / power socket.
+        if let Some(socket) = self
+            .interactables
+            .get_by_id(INTERACTABLE_SANCTUARY_POWER_SOCKET)
+        {
+            let kind = if core_done && !gate_powered {
+                crate::overlay::WorldMissionMarkerKind::ActiveObjective
+            } else {
+                crate::overlay::WorldMissionMarkerKind::OptionalObjective
+            };
+            push_marker(socket.position_uu, kind, "Sanctuary Gate Speaker");
+        }
+
+        // Sanctuary travel portal exit.
+        if let Some(portal_pos) = self
+            .portal_position_for_destination("Sanctuary_P")
+            .filter(|p| is_finite_vec3(*p))
+        {
+            let kind = if gate_powered {
+                crate::overlay::WorldMissionMarkerKind::ActiveObjective
+            } else {
+                crate::overlay::WorldMissionMarkerKind::OptionalObjective
+            };
+            push_marker(portal_pos, kind, "Sanctuary Entrance");
+        }
+
+        out
+    }
+
+    /// Idempotent Chapter 3 (`Ice_P` / Three Horns Divide) reload & anti-softlock invariant repair.
+    /// Ensures monotonic progression from Sanctuary gate powered -> Power Core collected -> ambush
+    /// bandits cleared, unlocks outer gate doors, and sanitizes non-finite actor positions.
+    /// Returns the number of repairs applied (`0` when already consistent; **UNVERIFIED**).
+    pub fn sanitize_chapter3_for_reload(&mut self, doors: &mut DoorsState) -> usize {
+        if self.mode != MapMode::Chapter3ThreeHornsDivide {
+            return 0;
+        }
+        let mut repairs = 0usize;
+        let fallback_origin = if is_finite_vec3(self.spawn_origin_uu) {
+            self.spawn_origin_uu
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+
+        for actor in &mut self.actors {
+            if !is_finite_vec3(actor.feet_pos_uu) {
+                actor.feet_pos_uu = fallback_origin;
+                repairs += 1;
+            }
+        }
+
+        if self.save.mission_status(MISSION_ROAD_TO_SANCTUARY) == MissionSaveStatus::NotStarted {
+            self.save.start_mission(MISSION_ROAD_TO_SANCTUARY, true);
+            repairs += 1;
+        }
+
+        let gate_powered = self.is_chapter3_gate_powered();
+        let core_collected = self.has_chapter3_power_core_collected();
+        let bandits_done = core_collected || self.save.has_story_flag(FLAG_REISS_BANDITS_DEFEATED);
+
+        if self.save.has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED)
+            && let Some(car) = self
+                .interactables
+                .items_mut()
+                .iter_mut()
+                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_THREE_HORNS_CATCH_A_RIDE))
+            && car.state != StoryInteractableState::Activated
+        {
+            car.state = StoryInteractableState::Activated;
+            repairs += 1;
+        }
+
+        if bandits_done {
+            if self.save.mark_story_flag(FLAG_REISS_BANDITS_DEFEATED) {
+                repairs += 1;
+            }
+            let mut camp_pos = self
+                .cooked_ch3_anchors
+                .reiss_camp
+                .filter(|p| is_finite_vec3(*p))
+                .unwrap_or_else(|| anchor_yaw(fallback_origin, self.spawn_yaw_rad, [1650.0, 0.0, 0.0]));
+            for actor in &mut self.actors {
+                if actor.id == "reiss_bandit_marauder" {
+                    camp_pos = actor.feet_pos_uu;
+                }
+                if matches!(
+                    actor.id.as_str(),
+                    "reiss_bandit_psycho" | "reiss_bandit_marauder"
+                ) && (actor.alive || actor.visible)
+                {
+                    actor.alive = false;
+                    actor.visible = false;
+                    actor.health = 0.0;
+                    actor.shield = 0.0;
+                    repairs += 1;
+                }
+            }
+            if self.interactables.get_by_id(INTERACTABLE_REISS_POWER_CORE).is_none() {
+                self.ensure_reiss_power_core_spawned(camp_pos);
+                repairs += 1;
+            }
+        }
+
+        if core_collected {
+            if self.save.mark_story_flag(FLAG_POWER_CORE_COLLECTED) {
+                repairs += 1;
+            }
+            if self.save.mark_story_flag(FLAG_POWER_CORE_RECOVERED) {
+                repairs += 1;
+            }
+            if let Some(core) = self
+                .interactables
+                .items_mut()
+                .iter_mut()
+                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_REISS_POWER_CORE))
+                && core.state != StoryInteractableState::Collected
+            {
+                core.state = StoryInteractableState::Collected;
+                repairs += 1;
+            }
+        }
+
+        if gate_powered {
+            if self.save.mark_story_flag(FLAG_SANCTUARY_GATE_POWERED) {
+                repairs += 1;
+            }
+            if self.save.mark_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED) {
+                repairs += 1;
+            }
+            if self.save.mark_story_flag(FLAG_ICE_SANCTUARY_GATE_UNLOCKED) {
+                repairs += 1;
+            }
+            if self.save.mission_status(MISSION_ROAD_TO_SANCTUARY) != MissionSaveStatus::Completed {
+                self.save.complete_mission(MISSION_ROAD_TO_SANCTUARY);
+                repairs += 1;
+            }
+            self.save.unlock_fast_travel("Station_ThreeHornsDivide");
+            if let Some(socket) = self
+                .interactables
+                .items_mut()
+                .iter_mut()
+                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_SANCTUARY_POWER_SOCKET))
+                && socket.state != StoryInteractableState::Activated
+            {
+                socket.state = StoryInteractableState::Activated;
+                repairs += 1;
+            }
+            doors.unlock_by_tag(DOOR_TAG_SANCTUARY_OUTER_GATE);
+            let _ = doors.set_open_by_tag(DOOR_TAG_SANCTUARY_OUTER_GATE, true);
+        }
+
+        repairs
+    }
+
 }
