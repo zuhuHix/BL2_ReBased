@@ -241,12 +241,28 @@ fn check_not_skipped(vm: &Vm, o: ObjRef, p: PropId, field: &str, function: &str)
 }
 
 /// Whether `class` is `target_path` or a subclass, by the paths of its own layout chain (load-free). Refuses with
-/// typed `NotYet::NotRead` if an unloaded or undefined class stub is reached before matching `target_path`.
+/// typed `NotYet::NotRead` if an unloaded or undefined class stub is reached, a cycle is detected, or the hierarchy
+/// exceeds 256 steps before matching `target_path` (UNVERIFIED).
 fn is_a_path_checked(vm: &Vm, class: ClassId, target_path: &str, function: &str) -> Result<bool, VmError> {
+    const MAX_CLASS_DEPTH: usize = 256;
     let mut cursor = Some(class);
-    let mut steps = 0;
-    while let Some(c) = cursor.filter(|_| steps < 256) {
-        steps += 1;
+    let mut visited = Vec::new();
+    while let Some(c) = cursor {
+        if visited.contains(&c) {
+            return Err(NotYet::not_read(
+                format!("{function}: class hierarchy contains a cycle"),
+                RECORD_PASS2,
+            )
+            .into());
+        }
+        if visited.len() >= MAX_CLASS_DEPTH {
+            return Err(NotYet::not_read(
+                format!("{function}: class hierarchy exceeds {MAX_CLASS_DEPTH} steps"),
+                RECORD_PASS2,
+            )
+            .into());
+        }
+        visited.push(c);
         let Some(layout) = vm.space.classes.get_layout(c) else {
             return Err(NotYet::not_read(
                 format!("{function}: class hierarchy contains an unloaded class stub"),
@@ -325,7 +341,11 @@ fn set_flag(vm: &Vm, v: &mut Value, name: &str) -> Result<(), VmError> {
         .ok_or_else(|| script(RUN_BEHAVIORS, format!("the kernel-info record declares no {name}")))?;
     let mut fields = StructValue::clone(s);
     let at = usize::try_from(entry).map_err(|_| script(RUN_BEHAVIORS, "a field entry out of range"))?;
-    fields.fields[at] = Value::Bool(true);
+    let slot = fields
+        .fields
+        .get_mut(at)
+        .ok_or_else(|| script(RUN_BEHAVIORS, "a field entry out of range"))?;
+    *slot = Value::Bool(true);
     *v = Value::Struct(Rc::new(fields));
     Ok(())
 }
@@ -390,12 +410,25 @@ fn prepare_read_only(vm: &Vm, behavior: ObjRef) -> Result<Prepared, VmError> {
 }
 
 /// Recursively verifies that `struct_id` and every by-value nested `PropKind::Struct` field it contains has a defined
-/// layout (with cycle guard), preventing `zero_value` / `default_value` failures or panics during dispatch.
+/// layout (with cycle and depth guards), preventing `zero_value` / `default_value` failures or panics during dispatch.
 fn check_struct_defined(
     classes: &ow_object::layout::ClassTable,
     struct_id: ow_object::ids::StructId,
     visited: &mut Vec<ow_object::ids::StructId>,
 ) -> bool {
+    check_struct_defined_inner(classes, struct_id, visited, 0)
+}
+
+fn check_struct_defined_inner(
+    classes: &ow_object::layout::ClassTable,
+    struct_id: ow_object::ids::StructId,
+    visited: &mut Vec<ow_object::ids::StructId>,
+    depth: usize,
+) -> bool {
+    const MAX_STRUCT_CHECK_DEPTH: usize = 64;
+    if depth > MAX_STRUCT_CHECK_DEPTH {
+        return false;
+    }
     if visited.contains(&struct_id) {
         return true;
     }
@@ -405,7 +438,7 @@ fn check_struct_defined(
     visited.push(struct_id);
     for (_, decl) in layout.fields() {
         if let PropKind::Struct(nested) = &decl.kind
-            && !check_struct_defined(classes, *nested, visited)
+            && !check_struct_defined_inner(classes, *nested, visited, depth + 1)
         {
             return false;
         }

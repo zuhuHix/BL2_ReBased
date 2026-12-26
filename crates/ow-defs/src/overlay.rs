@@ -494,7 +494,10 @@ pub(crate) fn write_patch(
                     "index {k} is past the field's {field_dim} elements"
                 ));
             }
-            steps.push(Step::Field(entry + k));
+            let field_idx = entry
+                .checked_add(k)
+                .ok_or_else(|| format!("index {k} overflows field {entry}"))?;
+            steps.push(Step::Field(field_idx));
             kind = field.kind;
         } else {
             steps.push(Step::Field(entry));
@@ -617,8 +620,9 @@ fn typed(
                     .ok_or_else(|| "struct defaults that are not a struct".to_string())?
                     .fields;
                 for (k, entry_value) in entries.into_iter().enumerate() {
-                    let slot = fields
-                        .get_mut(entry + k)
+                    let slot = entry
+                        .checked_add(k)
+                        .and_then(|idx| fields.get_mut(idx))
                         .ok_or_else(|| format!("the field {name} is past the struct's entries"))?;
                     *slot = entry_value;
                 }
@@ -826,14 +830,18 @@ pub(crate) mod json {
         }
 
         fn hex4(&mut self) -> Result<u32, DefError> {
+            let end = self
+                .at
+                .checked_add(4)
+                .ok_or_else(|| self.error("four hex digits expected after \\u"))?;
             let digits = self
                 .text
-                .get(self.at..self.at + 4)
+                .get(self.at..end)
                 .filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit()))
                 .ok_or_else(|| self.error("four hex digits expected after \\u"))?;
             let value =
                 u32::from_str_radix(digits, 16).map_err(|_| self.error("bad \\u escape"))?;
-            self.at += 4;
+            self.at = end;
             Ok(value)
         }
 

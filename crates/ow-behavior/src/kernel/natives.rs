@@ -669,6 +669,13 @@ pub fn fire_provider_event_for_definition(
 ///    stack so the last drained `PID` is reused first on subsequent `RegisterBehaviorConsumer` calls);
 /// 3. ticks active threads on all remaining live kernel consumers' providers in deterministic order.
 pub fn tick(vm: &mut Vm, seconds: f64) -> Result<(), VmError> {
+    // Preflight finite non-negative delta in ParityMode::Off before draining removal/death lists (UNVERIFIED).
+    if vm.parity == ParityMode::Off && (!seconds.is_finite() || seconds < 0.0) {
+        return Err(VmError::Script {
+            function: "BehaviorKernel.Tick".to_string(),
+            message: format!("invalid behavior tick delta {seconds}"),
+        });
+    }
     let k = kernel(vm)?;
     let (cleanups, to_tick): (Vec<(SequenceCleanupCallback, i32, ObjRef, String)>, Vec<(i32, u64)>) = {
         let mut guard = borrow(&k)?;
