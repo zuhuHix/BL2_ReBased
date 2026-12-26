@@ -272,6 +272,8 @@ pub struct ActionBridge {
     pub(super) pending_front_end_hover: Arc<Mutex<Option<usize>>>,
     pub(super) pending_fast_travel_actions: Arc<Mutex<Vec<FastTravelAction>>>,
     pub(super) pending_fast_travel_hover: Arc<Mutex<Option<usize>>>,
+    pub(super) pending_quick_change_actions:
+        Arc<Mutex<Vec<crate::play::ui_layer::QuickChangeMenuAction>>>,
     pub(super) fast_travel_menu: Arc<Mutex<Option<FastTravelMenuState>>>,
     pub(super) vendor_details: Arc<Mutex<Option<VendorMovieDetails>>>,
     pub(super) vendor_thumbs: Arc<Mutex<Option<VendorThumbPayload>>>,
@@ -568,6 +570,23 @@ impl ActionBridge {
     /// Drains queued Pause Menu entry index clicks.
     pub fn take_pause_clicks(&self) -> Vec<usize> {
         match self.pending_pause_clicks.lock() {
+            Ok(mut queue) => std::mem::take(&mut *queue),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Queues a Quick-Change Station modal action for [`PlayWorld::step`] (Wave 36; **UNVERIFIED**).
+    pub fn push_quick_change_action(&self, action: crate::play::ui_layer::QuickChangeMenuAction) {
+        if let Ok(mut queue) = self.pending_quick_change_actions.lock()
+            && queue.len() < 64
+        {
+            queue.push(action);
+        }
+    }
+
+    /// Drains queued Quick-Change Station modal actions in FIFO order (Wave 36; **UNVERIFIED**).
+    pub fn take_quick_change_actions(&self) -> Vec<crate::play::ui_layer::QuickChangeMenuAction> {
+        match self.pending_quick_change_actions.lock() {
             Ok(mut queue) => std::mem::take(&mut *queue),
             Err(_) => Vec::new(),
         }
@@ -2140,6 +2159,143 @@ impl InputCollector {
         out.yaw = yaw;
         out.pitch = pitch;
         out
+    }
+}
+
+/// Quick-Change Station modal keyboard routing helpers on [`InputCollector`] (Wave 36;
+/// **UNVERIFIED** host key routing).
+impl InputCollector {
+    /// Maps a physical keyboard press to a [`crate::play::ui_layer::QuickChangeMenuAction`] while
+    /// the Quick-Change Station modal is open (Wave 36; **UNVERIFIED** host key routing).
+    ///
+    /// While `respec_confirm_pending` is `true`, only `[Enter]`/`[E]` (confirm) and `[Esc]` (cancel)
+    /// are accepted so accidental navigation keys cannot mutate customization previews mid-confirmation.
+    pub fn map_quick_change_key(
+        code: winit::keyboard::KeyCode,
+        active_tab: crate::char_select_movie::QuickChangeTab,
+        respec_confirm_pending: bool,
+    ) -> Option<crate::play::ui_layer::QuickChangeMenuAction> {
+        use crate::char_select_movie::QuickChangeTab;
+        use crate::play::ui_layer::QuickChangeMenuAction;
+        use winit::keyboard::KeyCode;
+
+        if code == KeyCode::Escape {
+            return Some(QuickChangeMenuAction::Escape);
+        }
+        if respec_confirm_pending {
+            return match code {
+                KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::KeyE => {
+                    Some(QuickChangeMenuAction::ConfirmRespec)
+                }
+                _ => None,
+            };
+        }
+        match code {
+            KeyCode::Tab | KeyCode::BracketRight | KeyCode::Period => {
+                Some(QuickChangeMenuAction::CycleTab(1))
+            }
+            KeyCode::BracketLeft | KeyCode::Comma => Some(QuickChangeMenuAction::CycleTab(-1)),
+            KeyCode::KeyA | KeyCode::ArrowLeft | KeyCode::KeyW | KeyCode::ArrowUp => {
+                match active_tab {
+                    QuickChangeTab::Head => Some(QuickChangeMenuAction::CycleHead(-1)),
+                    QuickChangeTab::Skin => Some(QuickChangeMenuAction::CycleSkin(-1)),
+                    QuickChangeTab::Rename | QuickChangeTab::RespecSkills => {
+                        Some(QuickChangeMenuAction::CycleTab(-1))
+                    }
+                }
+            }
+            KeyCode::KeyD | KeyCode::ArrowRight | KeyCode::KeyS | KeyCode::ArrowDown => {
+                match active_tab {
+                    QuickChangeTab::Head => Some(QuickChangeMenuAction::CycleHead(1)),
+                    QuickChangeTab::Skin => Some(QuickChangeMenuAction::CycleSkin(1)),
+                    QuickChangeTab::Rename | QuickChangeTab::RespecSkills => {
+                        Some(QuickChangeMenuAction::CycleTab(1))
+                    }
+                }
+            }
+            KeyCode::KeyR | KeyCode::KeyQ => Some(QuickChangeMenuAction::RequestRespec),
+            KeyCode::Backspace | KeyCode::Delete | KeyCode::KeyU => match active_tab {
+                QuickChangeTab::Rename => Some(QuickChangeMenuAction::BackspaceName),
+                _ => Some(QuickChangeMenuAction::RevertPreview),
+            },
+            KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::KeyE => match active_tab {
+                QuickChangeTab::RespecSkills => Some(QuickChangeMenuAction::RequestRespec),
+                _ => Some(QuickChangeMenuAction::Apply),
+            },
+            _ => None,
+        }
+    }
+
+    /// Routes drained `PlayActions` modal-navigation flags from [`PlayWorld::step`] into one
+    /// deterministic [`crate::play::ui_layer::QuickChangeMenuAction`] (Wave 36; **UNVERIFIED**).
+    ///
+    /// Checks `ui_nav_x` before `ui_tab_toggle` because `A`/`D`/`ArrowLeft`/`ArrowRight` set both
+    /// `ui_nav_x` and `ui_tab_toggle` in [`InputCollector::key`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_quick_change_modal_inputs(
+        active_tab: crate::char_select_movie::QuickChangeTab,
+        respec_confirm_pending: bool,
+        ui_nav: i32,
+        ui_nav_x: i32,
+        ui_tab_toggle: bool,
+        ui_status_tab_cycle: i32,
+        ui_confirm: bool,
+        ui_cancel: bool,
+        ui_interact: bool,
+        ui_respec_key: bool,
+        ui_revert_key: bool,
+    ) -> Option<crate::play::ui_layer::QuickChangeMenuAction> {
+        use crate::char_select_movie::QuickChangeTab;
+        use crate::play::ui_layer::QuickChangeMenuAction;
+
+        if ui_cancel {
+            return Some(QuickChangeMenuAction::Escape);
+        }
+        if respec_confirm_pending {
+            return (ui_confirm || ui_interact).then_some(QuickChangeMenuAction::ConfirmRespec);
+        }
+        if ui_nav_x != 0 {
+            let delta = ui_nav_x.signum();
+            return Some(match active_tab {
+                QuickChangeTab::Head => QuickChangeMenuAction::CycleHead(delta),
+                QuickChangeTab::Skin => QuickChangeMenuAction::CycleSkin(delta),
+                QuickChangeTab::Rename | QuickChangeTab::RespecSkills => {
+                    QuickChangeMenuAction::CycleTab(delta)
+                }
+            });
+        }
+        if ui_nav != 0 {
+            let delta = ui_nav.signum();
+            return Some(match active_tab {
+                QuickChangeTab::Head => QuickChangeMenuAction::CycleHead(delta),
+                QuickChangeTab::Skin => QuickChangeMenuAction::CycleSkin(delta),
+                QuickChangeTab::Rename | QuickChangeTab::RespecSkills => {
+                    QuickChangeMenuAction::CycleTab(delta)
+                }
+            });
+        }
+        if ui_status_tab_cycle != 0 {
+            return Some(QuickChangeMenuAction::CycleTab(ui_status_tab_cycle.signum()));
+        }
+        if ui_tab_toggle {
+            return Some(QuickChangeMenuAction::CycleTab(1));
+        }
+        if ui_respec_key {
+            return Some(QuickChangeMenuAction::RequestRespec);
+        }
+        if ui_revert_key {
+            return Some(match active_tab {
+                QuickChangeTab::Rename => QuickChangeMenuAction::BackspaceName,
+                _ => QuickChangeMenuAction::RevertPreview,
+            });
+        }
+        if ui_confirm || ui_interact {
+            return Some(match active_tab {
+                QuickChangeTab::RespecSkills => QuickChangeMenuAction::RequestRespec,
+                _ => QuickChangeMenuAction::Apply,
+            });
+        }
+        None
     }
 }
 

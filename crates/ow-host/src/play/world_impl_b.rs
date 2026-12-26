@@ -10171,3 +10171,646 @@ impl PlayWorld {
         })
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Wave 36: Live Quick-Change Station Registry & Maya 6-Augment 3D Phaselock VFX Frame Sync
+//
+// AI-assisted (Antigravity / Gemini 4 Neon).
+// Uses `Weak`-liveness-pruned ABA-safe `thread_local!` side-tables keyed to `self.mission_turn_in`
+// so dropped `PlayWorld` instances never leak state or touch `play/mod.rs` (`UNVERIFIED` host
+// stand-in tunings).
+// ---------------------------------------------------------------------------------------------
+
+/// Default Quick-Change Station world interaction radius in Unreal units (**UNVERIFIED** host tuning).
+pub const DEFAULT_QUICK_CHANGE_INTERACT_RADIUS_UU: f64 = 220.0;
+
+/// Maximum Quick-Change stations registered per [`PlayWorld`] (**UNVERIFIED** safety bound).
+const MAX_QUICK_CHANGE_STATIONS_PER_WORLD: usize = 16;
+
+/// One world-placed Quick-Change Station interactable registered for live `[E]` activation
+/// (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuickChangeWorldStation {
+    pub station_name: String,
+    pub location: [f64; 3],
+    pub interact_radius_uu: f64,
+}
+
+struct QuickChangeStationRegistryEntry {
+    owner: std::rc::Weak<RefCell<crate::missions_movie::MissionTurnInState>>,
+    stations: Vec<QuickChangeWorldStation>,
+}
+
+impl QuickChangeStationRegistryEntry {
+    fn is_live_for(&self, handle: &MissionTurnInHandle) -> bool {
+        self.owner.strong_count() > 0 && std::ptr::eq(self.owner.as_ptr(), Rc::as_ptr(handle))
+    }
+}
+
+thread_local! {
+    static QUICK_CHANGE_STATION_REGISTRY_MAP: RefCell<BTreeMap<usize, QuickChangeStationRegistryEntry>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+struct LivePhaselockVfxSyncEntry {
+    owner: std::rc::Weak<RefCell<crate::missions_movie::MissionTurnInState>>,
+    map_label_hash: u64,
+    prev_sim_time_sec: f32,
+    vfx: VfxState,
+    was_active: bool,
+    last_report: Option<crate::vfx::PhaselockFrameSyncReport>,
+    last_augments: crate::vfx::PhaselockAugmentVisuals,
+    sync_count: u64,
+}
+
+impl LivePhaselockVfxSyncEntry {
+    fn new(handle: &MissionTurnInHandle, map_label_hash: u64, sim_time_sec: f32) -> Self {
+        Self {
+            owner: Rc::downgrade(handle),
+            map_label_hash,
+            prev_sim_time_sec: if sim_time_sec.is_finite() { sim_time_sec } else { 0.0 },
+            vfx: VfxState::new(),
+            was_active: false,
+            last_report: None,
+            last_augments: crate::vfx::PhaselockAugmentVisuals::default(),
+            sync_count: 0,
+        }
+    }
+
+    fn is_live_for(&self, handle: &MissionTurnInHandle) -> bool {
+        self.owner.strong_count() > 0 && std::ptr::eq(self.owner.as_ptr(), Rc::as_ptr(handle))
+    }
+
+    fn reset(&mut self, map_label_hash: u64, sim_time_sec: f32) {
+        self.map_label_hash = map_label_hash;
+        self.prev_sim_time_sec = if sim_time_sec.is_finite() { sim_time_sec } else { 0.0 };
+        self.vfx.clear();
+        let _ = crate::vfx::sync_live_phaselock_vfx_frame(
+            &mut self.vfx,
+            &crate::vfx::LivePhaselockVfxFrame::default(),
+        );
+        self.was_active = false;
+        self.last_report = None;
+        self.last_augments = crate::vfx::PhaselockAugmentVisuals::default();
+    }
+}
+
+thread_local! {
+    static LIVE_PHASELOCK_VFX_SYNC_MAP: RefCell<BTreeMap<usize, LivePhaselockVfxSyncEntry>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+fn fnv1a_hash_str_w36(s: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+impl PlayWorld {
+    /// Registers a world-space Quick-Change Station interactable for live `[E]` activation and
+    /// HUD proximity prompt display (Wave 36; **UNVERIFIED** host stand-in).
+    pub fn register_quick_change_station(
+        &mut self,
+        station_name: impl Into<String>,
+        location: [f64; 3],
+        interact_radius_uu: f64,
+    ) -> bool {
+        if !location.iter().all(|c| c.is_finite()) {
+            return false;
+        }
+        let radius = if interact_radius_uu.is_finite() && interact_radius_uu > 0.0 {
+            interact_radius_uu.clamp(48.0, 1_000.0)
+        } else {
+            DEFAULT_QUICK_CHANGE_INTERACT_RADIUS_UU
+        };
+        let raw_name = station_name.into();
+        let resolved = crate::play::ui_layer::resolve_quick_change_station_name(
+            &self.map_label,
+            Some(raw_name.as_str()),
+        );
+        let key = self.wave13_state_key();
+        let owner = Rc::downgrade(&self.mission_turn_in);
+        QUICK_CHANGE_STATION_REGISTRY_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, e| e.owner.strong_count() > 0);
+            let entry = guard
+                .entry(key)
+                .or_insert_with(|| QuickChangeStationRegistryEntry {
+                    owner: owner.clone(),
+                    stations: Vec::new(),
+                });
+            if !entry.is_live_for(&self.mission_turn_in) {
+                entry.owner = owner;
+                entry.stations.clear();
+            }
+            if entry.stations.len() >= MAX_QUICK_CHANGE_STATIONS_PER_WORLD {
+                return false;
+            }
+            entry.stations.push(QuickChangeWorldStation {
+                station_name: resolved,
+                location,
+                interact_radius_uu: radius,
+            });
+            true
+        })
+    }
+
+    /// Clears all world-space Quick-Change stations registered on this world (Wave 36; **UNVERIFIED**).
+    pub fn clear_quick_change_stations(&mut self) {
+        let key = self.wave13_state_key();
+        QUICK_CHANGE_STATION_REGISTRY_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.remove(&key);
+        });
+    }
+
+    /// Returns the nearest registered Quick-Change station currently within interaction range of
+    /// the player, if any (Wave 36; **UNVERIFIED**).
+    pub fn nearest_quick_change_station_in_range(&self) -> Option<QuickChangeWorldStation> {
+        let player_loc = self.mover.location;
+        if !player_loc.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        let key = self.wave13_state_key();
+        QUICK_CHANGE_STATION_REGISTRY_MAP.with(|map| {
+            let guard = map.borrow();
+            let entry = guard
+                .get(&key)
+                .filter(|e| e.is_live_for(&self.mission_turn_in))?;
+            let mut best: Option<(f64, &QuickChangeWorldStation)> = None;
+            for st in &entry.stations {
+                if !st.location.iter().all(|c| c.is_finite())
+                    || !st.interact_radius_uu.is_finite()
+                    || st.interact_radius_uu <= 0.0
+                {
+                    continue;
+                }
+                let dx = st.location[0] - player_loc[0];
+                let dy = st.location[1] - player_loc[1];
+                let dz = st.location[2] - player_loc[2];
+                let dist_sq = dx * dx + dy * dy + dz * dz;
+                let max_sq = st.interact_radius_uu * st.interact_radius_uu;
+                if dist_sq.is_finite() && dist_sq <= max_sq {
+                    match best {
+                        Some((best_sq, _)) if dist_sq >= best_sq => {}
+                        _ => best = Some((dist_sq, st)),
+                    }
+                }
+            }
+            best.map(|(_, st)| st.clone())
+        })
+    }
+
+    /// Returns the HUD `[E]` proximity prompt when standing near a registered Quick-Change Station
+    /// (Wave 36; **UNVERIFIED**).
+    pub fn quick_change_station_interact_prompt(&self) -> Option<String> {
+        let st = self.nearest_quick_change_station_in_range()?;
+        Some(format!(
+            "[E] QUICK-CHANGE: {}",
+            st.station_name.to_ascii_uppercase()
+        ))
+    }
+
+    /// Live `[E]` station activation helper: opens Quick-Change for the nearest registered station
+    /// in range via [`Self::try_interact_quick_change_station`] (Wave 36; **UNVERIFIED**).
+    pub(super) fn try_interact_nearest_quick_change_station(&mut self) -> bool {
+        let Some(st) = self.nearest_quick_change_station_in_range() else {
+            return false;
+        };
+        self.try_interact_quick_change_station(&st.station_name)
+    }
+
+    /// Returns the number of live (non-dropped) per-world Quick-Change station registry entries
+    /// after pruning dead `Weak` owners (Wave 36 diagnostic helper).
+    pub fn live_quick_change_station_registry_entries() -> usize {
+        QUICK_CHANGE_STATION_REGISTRY_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, e| e.owner.strong_count() > 0);
+            guard.len()
+        })
+    }
+
+    /// Builds Maya's 6-augment 3D Phaselock VFX flags (`Converge`, `Ruin`, `Helios`,
+    /// `Sweet Release`, `Thoughtlock`, `Sub-Sequence`) from live allocated skills
+    /// (`self.live_skill_mods`; Wave 36, **UNVERIFIED**).
+    pub fn live_phaselock_augment_visuals(&self) -> crate::vfx::PhaselockAugmentVisuals {
+        let m = &self.live_skill_mods;
+        crate::vfx::PhaselockAugmentVisuals {
+            converge: m.converge_rank > 0,
+            ruin: m.ruin_rank > 0,
+            helios: m.helios_rank > 0,
+            sweet_release: m.sweet_release_rank > 0,
+            thoughtlock: m.thoughtlock_rank > 0,
+            sub_sequence: m.sub_sequence_rank > 0,
+        }
+    }
+
+    /// Resolves whether Maya's Phaselock is currently active and its live `(target_world, remaining_sec, duration_sec)`.
+    fn active_phaselock_vfx_target_and_timing(&self) -> Option<([f32; 3], f32, f32)> {
+        if self.front_end_menu.selected_class != VaultHunterClass::Siren {
+            return None;
+        }
+        let play_active = self.phaselock_play.is_active();
+        let runtime_active =
+            self.skill_runtime.phase() == SkillEffectsActionSkillPhase::Active;
+        let vm_lifted = self
+            .last_hud
+            .as_ref()
+            .and_then(|h| h.phaselock.as_ref())
+            .is_some_and(|p| p.lifted);
+        if !play_active && !runtime_active && !vm_lifted {
+            return None;
+        }
+
+        let default_duration = self
+            .live_skill_mods
+            .phaselock_duration(PHASELOCK_DURATION_SECONDS)
+            .clamp(0.5, 60.0);
+        let (remaining_sec, duration_sec) = if play_active {
+            let dur = if self.phaselock_play.duration.is_finite()
+                && self.phaselock_play.duration > 0.0
+            {
+                self.phaselock_play.duration
+            } else {
+                default_duration
+            };
+            let rem = if self.phaselock_play.active_remaining.is_finite()
+                && self.phaselock_play.active_remaining > 0.0
+            {
+                self.phaselock_play.active_remaining
+            } else {
+                dur
+            };
+            (rem, dur)
+        } else if runtime_active {
+            let dur = default_duration;
+            let rem = self.skill_runtime.active_remaining_sec();
+            let rem_clean = if rem.is_finite() && rem > 0.0 {
+                rem
+            } else {
+                dur
+            };
+            (rem_clean, dur)
+        } else {
+            (default_duration, default_duration)
+        };
+
+        let target_world = self
+            .last_phaselock_orb_motion
+            .map(|m| m.position_uu)
+            .filter(|p| p.iter().all(|c| c.is_finite()))
+            .or_else(|| {
+                self.phaselock_play
+                    .orb_position
+                    .filter(|p| p.iter().all(|c| c.is_finite()))
+            })
+            .or_else(|| {
+                self.phaselock_lift_anchor
+                    .map(|(_, pos, _, _)| pos)
+                    .filter(|p| p.iter().all(|c| c.is_finite()))
+            })
+            .or_else(|| {
+                let eye = self.mover.eye();
+                let [fwd, _, _] = rotator_axes(self.mover.view);
+                let fallback = [
+                    (eye[0] + fwd[0] * 320.0) as f32,
+                    (eye[1] + fwd[1] * 320.0) as f32,
+                    (eye[2] + fwd[2] * 320.0 + 48.0) as f32,
+                ];
+                fallback.iter().all(|c| c.is_finite()).then_some(fallback)
+            })?;
+
+        Some((target_world, remaining_sec, duration_sec))
+    }
+
+    /// Collects nearby enemy positions for Converge pull tendrils and a secondary target for
+    /// Sub-Sequence orb re-seek without mutating world state.
+    fn collect_phaselock_augment_neighbors(
+        &self,
+        target_world: [f32; 3],
+        augments: crate::vfx::PhaselockAugmentVisuals,
+    ) -> (Vec<[f32; 3]>, Option<[f32; 3]>) {
+        if !augments.converge && !augments.sub_sequence {
+            return (Vec::new(), None);
+        }
+        let mut pulled: Vec<[f32; 3]> = Vec::new();
+        let mut next_target: Option<(f32, [f32; 3])> = None;
+        let pull_r2 = 720.0_f32 * 720.0_f32;
+        let seek_r2 = 2_400.0_f32 * 2_400.0_f32;
+        let locked_path = self.locked_phaselock_enemy.as_ref().map(|(p, _)| p.as_str());
+
+        if let Some(snaps) = self.last_pawn_snapshots.as_ref() {
+            for s in snaps {
+                if s.role != PawnRole::Enemy
+                    || s.pose_state.is_dead()
+                    || matches!(s.pose_state, PawnPoseState::Downed)
+                    || !s.actor.location.iter().all(|c| c.is_finite())
+                {
+                    continue;
+                }
+                if locked_path == Some(s.actor.path.as_str()) {
+                    continue;
+                }
+                let loc = s.actor.location;
+                let dx = loc[0] - target_world[0];
+                let dy = loc[1] - target_world[1];
+                let dz = loc[2] - target_world[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if !d2.is_finite() || d2 <= 16.0 {
+                    continue;
+                }
+                if augments.converge && d2 <= pull_r2 && pulled.len() < 8 {
+                    pulled.push(loc);
+                }
+                if augments.sub_sequence && d2 <= seek_r2 {
+                    match next_target {
+                        Some((best_d2, _)) if d2 >= best_d2 => {}
+                        _ => next_target = Some((d2, loc)),
+                    }
+                }
+            }
+        }
+        (pulled, next_target.map(|(_, p)| p))
+    }
+
+    /// Synchronizes Maya's active 6-augment 3D Phaselock VFX into an arbitrary [`VfxState`]
+    /// via [`crate::vfx::sync_live_phaselock_vfx_frame`] (Wave 36; **UNVERIFIED**).
+    pub fn sync_phaselock_vfx_into(
+        &self,
+        vfx: &mut VfxState,
+        trigger_cast_bursts: bool,
+    ) -> crate::vfx::PhaselockFrameSyncReport {
+        let augments = self.live_phaselock_augment_visuals();
+        let Some((target_world, remaining_sec, duration_sec)) =
+            self.active_phaselock_vfx_target_and_timing()
+        else {
+            let inactive = crate::vfx::LivePhaselockVfxFrame {
+                active: false,
+                augments,
+                ..crate::vfx::LivePhaselockVfxFrame::default()
+            };
+            return crate::vfx::sync_live_phaselock_vfx_frame(vfx, &inactive);
+        };
+
+        let eye = self.mover.eye();
+        let [fwd, _, _] = rotator_axes(self.mover.view);
+        let hand_pos = [
+            (eye[0] + fwd[0] * 32.0) as f32,
+            (eye[1] + fwd[1] * 32.0) as f32,
+            (eye[2] + fwd[2] * 32.0 - 10.0) as f32,
+        ];
+        let hand_world = hand_pos.iter().all(|c| c.is_finite()).then_some(hand_pos);
+        let player_pos = [
+            self.mover.location[0] as f32,
+            self.mover.location[1] as f32,
+            (self.mover.location[2] + 40.0) as f32,
+        ];
+        let sweet_release_target = (augments.sweet_release
+            && player_pos.iter().all(|c| c.is_finite()))
+        .then_some(player_pos);
+        let sweet_release_orb_count = if augments.sweet_release {
+            usize::from(self.live_skill_mods.sweet_release_rank).clamp(1, 5)
+        } else {
+            0
+        };
+        let (pulled_targets, sub_sequence_next_target) = if trigger_cast_bursts {
+            self.collect_phaselock_augment_neighbors(target_world, augments)
+        } else {
+            (Vec::new(), None)
+        };
+
+        let frame = crate::vfx::LivePhaselockVfxFrame {
+            active: true,
+            target_world,
+            hand_world,
+            target_bounds_radius_uu: crate::vfx::PHASELOCK_BUBBLE_BASE_RADIUS_UU,
+            remaining_sec,
+            duration_sec,
+            augments,
+            trigger_cast_bursts,
+            pulled_targets: &pulled_targets,
+            sweet_release_target,
+            sweet_release_orb_count,
+            sub_sequence_next_target,
+        };
+        crate::vfx::sync_live_phaselock_vfx_frame(vfx, &frame)
+    }
+
+    /// Per-tick live 6-augment 3D Phaselock VFX frame synchronizer called from [`PlayWorld::step`].
+    ///
+    /// Strictly zero-cost no-op when Phaselock is inactive and already cleared; automatically
+    /// clears on Phaselock expiry, map travel, or simulation rewind (Wave 36; **UNVERIFIED**).
+    pub(super) fn step_live_phaselock_vfx_frame_sync(
+        &mut self,
+        dt_sec: f32,
+    ) -> Option<crate::vfx::PhaselockFrameSyncReport> {
+        let key = self.wave13_state_key();
+        let map_hash = fnv1a_hash_str_w36(&self.map_label);
+        let now_s = if self.sim_time_sec.is_finite() {
+            self.sim_time_sec
+        } else {
+            0.0
+        };
+        let active_sample = self.active_phaselock_vfx_target_and_timing();
+
+        if active_sample.is_none() {
+            // Fast O(1) zero-cost no-op path when inactive and already cleared.
+            let needs_clear = LIVE_PHASELOCK_VFX_SYNC_MAP.with(|map| {
+                let guard = map.borrow();
+                guard.get(&key).is_some_and(|e| {
+                    e.is_live_for(&self.mission_turn_in)
+                        && (e.was_active
+                            || e.last_report.is_some()
+                            || e.map_label_hash != map_hash
+                            || now_s + 1e-4 < e.prev_sim_time_sec)
+                })
+            });
+            if needs_clear {
+                LIVE_PHASELOCK_VFX_SYNC_MAP.with(|map| {
+                    let mut guard = map.borrow_mut();
+                    guard.retain(|_, e| e.owner.strong_count() > 0);
+                    if let Some(entry) = guard
+                        .get_mut(&key)
+                        .filter(|e| e.is_live_for(&self.mission_turn_in))
+                    {
+                        entry.reset(map_hash, now_s);
+                    }
+                });
+            }
+            return None;
+        }
+
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.min(0.25)
+        } else {
+            0.0
+        };
+        let augments = self.live_phaselock_augment_visuals();
+        let (was_active, needs_reset) = LIVE_PHASELOCK_VFX_SYNC_MAP.with(|map| {
+            let guard = map.borrow();
+            match guard
+                .get(&key)
+                .filter(|e| e.is_live_for(&self.mission_turn_in))
+            {
+                Some(e) => {
+                    let reset = e.map_label_hash != map_hash || now_s + 1e-4 < e.prev_sim_time_sec;
+                    (!reset && e.was_active, reset)
+                }
+                None => (false, false),
+            }
+        });
+        let trigger_cast_bursts = !was_active;
+
+        let eye = self.mover.eye();
+        let [fwd, _, _] = rotator_axes(self.mover.view);
+        let hand_pos = [
+            (eye[0] + fwd[0] * 32.0) as f32,
+            (eye[1] + fwd[1] * 32.0) as f32,
+            (eye[2] + fwd[2] * 32.0 - 10.0) as f32,
+        ];
+        let hand_world = hand_pos.iter().all(|c| c.is_finite()).then_some(hand_pos);
+        let player_pos = [
+            self.mover.location[0] as f32,
+            self.mover.location[1] as f32,
+            (self.mover.location[2] + 40.0) as f32,
+        ];
+        let sweet_release_target = (augments.sweet_release
+            && player_pos.iter().all(|c| c.is_finite()))
+        .then_some(player_pos);
+        let sweet_release_orb_count = if augments.sweet_release {
+            usize::from(self.live_skill_mods.sweet_release_rank).clamp(1, 5)
+        } else {
+            0
+        };
+        let Some((target_world, remaining_sec, duration_sec)) = active_sample else {
+            return None;
+        };
+        let (pulled_targets, sub_sequence_next_target) = if trigger_cast_bursts {
+            self.collect_phaselock_augment_neighbors(target_world, augments)
+        } else {
+            (Vec::new(), None)
+        };
+        let frame = crate::vfx::LivePhaselockVfxFrame {
+            active: true,
+            target_world,
+            hand_world,
+            target_bounds_radius_uu: crate::vfx::PHASELOCK_BUBBLE_BASE_RADIUS_UU,
+            remaining_sec,
+            duration_sec,
+            augments,
+            trigger_cast_bursts,
+            pulled_targets: &pulled_targets,
+            sweet_release_target,
+            sweet_release_orb_count,
+            sub_sequence_next_target,
+        };
+
+        let report = LIVE_PHASELOCK_VFX_SYNC_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, e| e.owner.strong_count() > 0);
+            let is_fresh = guard
+                .get(&key)
+                .is_none_or(|e| !e.is_live_for(&self.mission_turn_in));
+            if is_fresh {
+                guard.insert(
+                    key,
+                    LivePhaselockVfxSyncEntry::new(&self.mission_turn_in, map_hash, now_s),
+                );
+            }
+            let entry = guard
+                .entry(key)
+                .or_insert_with(|| LivePhaselockVfxSyncEntry::new(&self.mission_turn_in, map_hash, now_s));
+            if needs_reset {
+                entry.reset(map_hash, now_s);
+            }
+            entry.prev_sim_time_sec = now_s;
+            if dt > 0.0 {
+                entry.vfx.step(dt);
+            }
+            let rep = crate::vfx::sync_live_phaselock_vfx_frame(&mut entry.vfx, &frame);
+            entry.was_active = rep.orb_active;
+            entry.last_report = Some(rep);
+            entry.last_augments = augments;
+            entry.sync_count = entry.sync_count.saturating_add(1);
+            rep
+        });
+        Some(report)
+    }
+
+    /// Explicitly clears any live 3D Phaselock VFX sync state (e.g. on map travel or reset;
+    /// Wave 36, **UNVERIFIED**).
+    pub fn clear_live_phaselock_vfx_frame_sync(&mut self) {
+        let key = self.wave13_state_key();
+        let map_hash = fnv1a_hash_str_w36(&self.map_label);
+        let now_s = if self.sim_time_sec.is_finite() {
+            self.sim_time_sec
+        } else {
+            0.0
+        };
+        LIVE_PHASELOCK_VFX_SYNC_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, e| e.owner.strong_count() > 0);
+            if let Some(entry) = guard
+                .get_mut(&key)
+                .filter(|e| e.is_live_for(&self.mission_turn_in))
+            {
+                entry.reset(map_hash, now_s);
+            }
+        });
+    }
+
+    /// Returns the most recent [`crate::vfx::PhaselockFrameSyncReport`] produced by
+    /// [`PlayWorld::step`] while Maya's Phaselock is active (`None` when inactive or cleared;
+    /// Wave 36, **UNVERIFIED**).
+    pub fn last_phaselock_vfx_sync_report(&self) -> Option<crate::vfx::PhaselockFrameSyncReport> {
+        let key = self.wave13_state_key();
+        let map_hash = fnv1a_hash_str_w36(&self.map_label);
+        LIVE_PHASELOCK_VFX_SYNC_MAP.with(|map| {
+            let guard = map.borrow();
+            let entry = guard
+                .get(&key)
+                .filter(|e| e.is_live_for(&self.mission_turn_in) && e.map_label_hash == map_hash)?;
+            entry.last_report
+        })
+    }
+
+    /// Returns the live 3D [`crate::vfx::PhaselockOrb`] currently synced for this world (`None`
+    /// when Phaselock is inactive or cleared; Wave 36, **UNVERIFIED**).
+    pub fn live_phaselock_vfx_orb(&self) -> Option<crate::vfx::PhaselockOrb> {
+        let key = self.wave13_state_key();
+        let map_hash = fnv1a_hash_str_w36(&self.map_label);
+        LIVE_PHASELOCK_VFX_SYNC_MAP.with(|map| {
+            let guard = map.borrow();
+            let entry = guard
+                .get(&key)
+                .filter(|e| e.is_live_for(&self.mission_turn_in) && e.map_label_hash == map_hash)?;
+            entry.vfx.phaselock_orb().copied()
+        })
+    }
+
+    /// Returns how many active Phaselock frames have been synchronized by [`PlayWorld::step`]
+    /// for this world (`0` when Phaselock has never been active; Wave 36, **UNVERIFIED**).
+    pub fn live_phaselock_vfx_sync_count(&self) -> u64 {
+        let key = self.wave13_state_key();
+        LIVE_PHASELOCK_VFX_SYNC_MAP.with(|map| {
+            let guard = map.borrow();
+            guard
+                .get(&key)
+                .filter(|e| e.is_live_for(&self.mission_turn_in))
+                .map_or(0, |e| e.sync_count)
+        })
+    }
+
+    /// Returns the number of live (non-dropped) per-world Phaselock VFX sync entries on the
+    /// current thread after pruning dead `Weak` owners (Wave 36 diagnostic helper).
+    pub fn live_phaselock_vfx_sync_entries() -> usize {
+        LIVE_PHASELOCK_VFX_SYNC_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, e| e.owner.strong_count() > 0);
+            guard.len()
+        })
+    }
+}

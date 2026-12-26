@@ -564,6 +564,7 @@ impl PlayWorld {
             || self.inventory.is_open()
             || self.vendors.is_open()
             || self.fast_travel_menu.open
+            || self.is_quick_change_menu_open()
         {
             return;
         }
@@ -1026,6 +1027,7 @@ impl Simulation for PlayWorld {
                     || self.inventory.is_open()
                     || self.pause_menu.open
                     || self.fast_travel_menu.open
+                    || self.is_quick_change_menu_open()
                     || self.is_in_respawn_cinematic();
                 if self.script_ads_override.is_none() {
                     if modal_open {
@@ -1118,6 +1120,11 @@ impl Simulation for PlayWorld {
         let mut frame_status_menu_actions: Vec<StatusMenuAction> = Vec::new();
         let mut ec_accum = EarlyCampaignFrameAccum::default();
         let mut early_campaign_dirty_after_step = false;
+        let mut pending_qc_actions = if let Some(bridge) = self.action_bridge.as_ref() {
+            bridge.take_quick_change_actions()
+        } else {
+            Vec::new()
+        };
         while self.accumulator >= dt && taken < MAX_STEPS_PER_FRAME && !self.finished() {
             let Some((segment, mut input)) = self.next_input() else { break };
             // Segments the cursor passed without a tick end where the previous one did.
@@ -1564,6 +1571,7 @@ impl Simulation for PlayWorld {
             }
 
             self.inventory.step(DEFAULT_STEP_SECONDS);
+            let _ = self.tick_quick_change_death_guard();
             if let Some((_, rem)) = self.turn_in_hud_bootup_override.as_mut() {
                 *rem -= DEFAULT_STEP_SECONDS;
                 if !rem.is_finite() || *rem <= 0.0 {
@@ -1675,10 +1683,63 @@ impl Simulation for PlayWorld {
                 actions.interact = false;
             }
 
+            // Interaction priority #1a1: Live Quick-Change Station modal (`#1497` / Wave 36; UNVERIFIED).
+            let quick_change_was_open = !mission_turn_in_was_open
+                && !fast_travel_was_open
+                && self.is_quick_change_menu_open()
+                && self.fly.is_none();
+            if quick_change_was_open {
+                let qc_respec_key = actions.reload || ui_skill_overview;
+                input = MoveInput::default();
+                held = false;
+                self.fire = false;
+                self.fire_latched = false;
+                self.turn = (0, 0);
+                self.ads_held = false;
+                self.interact_held = false;
+                self.reset_hold_interact();
+                actions.reload = false;
+                actions.phaselock = false;
+                actions.slot_select = None;
+                slot_cycle = 0;
+
+                for qc_act in std::mem::take(&mut pending_qc_actions) {
+                    if !self.is_quick_change_menu_open() {
+                        break;
+                    }
+                    let _ = self.execute_quick_change_action(qc_act);
+                }
+                if self.is_quick_change_menu_open() {
+                    if ui_cancel {
+                        let _ = self.handle_quick_change_escape();
+                    } else if let Some(view) = self.quick_change_menu_view()
+                        && let Some(routed) = InputCollector::route_quick_change_modal_inputs(
+                            view.active_tab,
+                            view.respec_confirm_pending,
+                            ui_nav,
+                            ui_nav_x,
+                            ui_tab_toggle,
+                            ui_status_tab_cycle,
+                            ui_confirm,
+                            false,
+                            actions.interact,
+                            qc_respec_key,
+                            ui_unequip,
+                        )
+                    {
+                        let _ = self.execute_quick_change_action(routed);
+                    }
+                }
+                actions.interact = false;
+            } else {
+                pending_qc_actions.clear();
+            }
+
             // Interaction priority #1: when the interactive vendor menu is open, pause movement/mouselook/firing
             // and consume W/S/Up/Down, Tab/A/D/Left/Right, Enter/E, mouse clicks, and Esc exclusively for the shop!
             let vendor_was_open = !mission_turn_in_was_open
                 && !fast_travel_was_open
+                && !quick_change_was_open
                 && self.vendors.is_open()
                 && self.fly.is_none();
             if vendor_was_open {
@@ -1811,6 +1872,7 @@ impl Simulation for PlayWorld {
                 .map_or(true, |ec| ec.is_hud_booted());
             let mut inventory_was_open = false;
             if !fast_travel_was_open
+                && !quick_change_was_open
                 && !vendor_was_open
                 && self.fly.is_none()
                 && !self.is_in_respawn_cinematic()
@@ -2234,6 +2296,7 @@ impl Simulation for PlayWorld {
             // or scripted `pause` opens the Pause Menu cleanly and pauses this step!
             if !mission_turn_in_was_open
                 && !fast_travel_was_open
+                && !quick_change_was_open
                 && !vendor_was_open
                 && !inventory_was_open
                 && self.fly.is_none()
@@ -2281,6 +2344,7 @@ impl Simulation for PlayWorld {
                     }
                     self.last_travel_station = req.target_station_id.clone();
                     let _ = self.clear_vendor_buyback_on_map_travel();
+                    self.clear_live_phaselock_vfx_frame_sync();
                     let carryover = self.export_host_save(
                         self.save_slot_id.unwrap_or(0),
                         &req.target_map_name,
@@ -2412,6 +2476,7 @@ impl Simulation for PlayWorld {
                 // 4-seat cycle; Wave 5B P5-18 / P5-19, `UNVERIFIED` live).
                 if ui_compare
                     && !fast_travel_was_open
+                    && !quick_change_was_open
                     && !vendor_was_open
                     && !inventory_was_open
                     && let Some(new_seat) = self.vehicles.swap_active_vehicle_seat()
@@ -2552,6 +2617,7 @@ impl Simulation for PlayWorld {
                     && self.fly.is_none()
                     && !mission_turn_in_was_open
                     && !fast_travel_was_open
+                    && !quick_change_was_open
                     && !vendor_was_open
                     && !inventory_was_open
                     && self.mover.physics == Physics::Walking
@@ -2569,6 +2635,7 @@ impl Simulation for PlayWorld {
                     && self.fly.is_none()
                     && !mission_turn_in_was_open
                     && !fast_travel_was_open
+                    && !quick_change_was_open
                     && !vendor_was_open
                     && !inventory_was_open
                     && self.host_down.phase() == DownPhase::Alive
@@ -2735,8 +2802,10 @@ impl Simulation for PlayWorld {
             }
 
             let unarmed_start_of_step = self.is_unarmed();
-            let step_modal_open =
-                mission_turn_in_was_open || vendor_was_open || inventory_was_open;
+            let step_modal_open = mission_turn_in_was_open
+                || quick_change_was_open
+                || vendor_was_open
+                || inventory_was_open;
             if let Some(script_ads) = self.script_ads_override {
                 self.ads_held = script_ads;
             }
@@ -3387,6 +3456,7 @@ impl Simulation for PlayWorld {
                 self.process_skill_runtime_events(tick_events, &mut frame_projectile_visuals);
                 self.drain_and_apply_maya_combat_events(&skill_enemies);
             }
+            let _ = self.step_live_phaselock_vfx_frame_sync(DEFAULT_STEP_SECONDS);
             if active_class != VaultHunterClass::Siren {
                 // Keep legacy `action_skill` timers mirrored without double-dealing damage or double-healing.
                 let mut empty_range = SanctuaryRangeCombatState::empty();
@@ -3545,6 +3615,7 @@ impl Simulation for PlayWorld {
                 let holding_give_up = self.interact_held
                     && !mission_turn_in_was_open
                     && !fast_travel_was_open
+                    && !quick_change_was_open
                     && !vendor_was_open
                     && !inventory_was_open
                     && self.fly.is_none();
@@ -3562,6 +3633,7 @@ impl Simulation for PlayWorld {
                 self.host_down.set_respawn_cash_before_fee(self.player_money);
             }
             let down_ev = self.host_down.step(DEFAULT_STEP_SECONDS);
+            let _ = self.tick_quick_change_death_guard();
             let hp_frac = if self.host_max_health > 0.0 {
                 (self.host_health / self.host_max_health).clamp(0.0, 1.0)
             } else {
@@ -3794,6 +3866,7 @@ impl Simulation for PlayWorld {
                             || ft_aim
                             || wd2_container_aim.is_some()
                             || ec_accum.interact_prompt.is_some()
+                            || self.quick_change_station_interact_prompt().is_some()
                             || self.sanctuary_living_world_interact_prompt().is_some()
                             || self.campaign_npc_interact_prompt().is_some()
                             || (!self.doors.is_empty()
@@ -4184,6 +4257,18 @@ impl Simulation for PlayWorld {
                     {
                         interact_consumed = true;
                         early_campaign_dirty_after_step = true;
+                    }
+
+                    // Priority #6a: World Quick-Change Station live `[E]` activation (Wave 36; UNVERIFIED).
+                    if actions.interact
+                        && !interact_consumed
+                        && self.try_interact_nearest_quick_change_station()
+                    {
+                        {
+                            let mut stats = self.stats.borrow_mut();
+                            stats.interact_uses = stats.interact_uses.saturating_add(1);
+                        }
+                        interact_consumed = true;
                     }
 
                     // Priority #6b: Sanctuary Living World interactive stations (Moxxi's Tip Jar,
@@ -4892,7 +4977,8 @@ impl Simulation for PlayWorld {
             || self.vendors.is_open()
             || self.inventory.is_open()
             || self.pause_menu.open
-            || self.fast_travel_menu.open)
+            || self.fast_travel_menu.open
+            || self.is_quick_change_menu_open())
             && self.fly.is_none();
         let modal_transitioned = modal_now != self.last_modal_open;
         if modal_transitioned {
@@ -5129,6 +5215,7 @@ impl Simulation for PlayWorld {
             || inventory_ui.is_some()
             || pause_menu.is_some()
             || self.fast_travel_menu.open
+            || self.is_quick_change_menu_open()
             || self.fly.is_some()
             || self.host_down.phase() != DownPhase::Alive
             || self.down_constraints.phase != DownPhase::Alive
@@ -5227,6 +5314,8 @@ impl Simulation for PlayWorld {
                     Some(station.prompt_text().to_string())
                 } else if let Some(story_prompt) = early_campaign_interact_prompt {
                     Some(story_prompt)
+                } else if let Some(qc_prompt) = self.quick_change_station_interact_prompt() {
+                    Some(qc_prompt)
                 } else if let Some(hub_prompt) = self.sanctuary_living_world_interact_prompt() {
                     Some(hub_prompt)
                 } else if let Some(door_prompt) = if !self.doors.is_empty() {
