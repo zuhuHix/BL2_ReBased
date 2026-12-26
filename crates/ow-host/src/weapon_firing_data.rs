@@ -80,6 +80,9 @@ pub const DEFAULT_TEDIORE_SPLASH_RADIUS_UU: f64 = 120.0;
 /// Default Dahl ADS burst round count when a Dahl weapon omits `AutomaticBurstCount` (host fallback, UNVERIFIED).
 pub const DEFAULT_DAHL_ADS_BURST_COUNT: i32 = 3;
 
+/// Default Dahl SMG ADS burst round count for clean-room gun-feel profiles (`4-round` SMG burst; `UNVERIFIED` host fallback).
+pub const DEFAULT_DAHL_SMG_ADS_BURST_COUNT: i32 = 4;
+
 /// Minimum sanitized projectile lifetime in seconds (host numeric guard, UNVERIFIED).
 pub const MIN_PROJECTILE_LIFETIME_S: f64 = 0.05;
 
@@ -103,6 +106,9 @@ pub const DEFAULT_TEDIORE_THROW_LIFETIME_S: f64 = 6.0;
 
 /// Clean-room Maliwan elemental status proc chance bonus multiplier (`+30%`; `UNVERIFIED` host tuning).
 pub const MALIWAN_ELEMENTAL_PROC_BONUS_SCALE: f64 = 1.30;
+
+/// Clean-room Maliwan innate elemental splash damage bonus multiplier (`+20%`; `UNVERIFIED` host tuning).
+pub const MALIWAN_ELEMENTAL_SPLASH_BONUS_SCALE: f64 = 1.20;
 
 /// Small files at or below 256 KiB include a full FNV-1a content fingerprint in cache keys so rapid in-place
 /// same-size synthetic rewrites within one filesystem `mtime` clock tick never collide (host cache tuning
@@ -510,6 +516,45 @@ pub struct WeaponFiringProfile {
     pub zoom_spread_scale: f64,
 }
 
+/// Pure descriptor summarizing a Torgue gyrojet's accelerating flight and guaranteed explosive splash radius
+/// (`UNVERIFIED` host descriptor; negative `air_friction` confirmed live in `WEAPON_PROJECTILES.md:59`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TorgueGyrojetDescriptor {
+    pub initial_speed_uu_s: f64,
+    pub air_friction: f64,
+    pub splash_radius_uu: f64,
+    pub splash_damage_scale: f64,
+}
+
+impl TorgueGyrojetDescriptor {
+    /// True when `air_friction < 0.0`, meaning the gyrojet accelerates in flight.
+    pub const fn is_accelerating(&self) -> bool {
+        self.air_friction < 0.0
+    }
+
+    /// Approximate gyrojet speed after `elapsed_s` seconds using `v0 * exp(-air_friction * elapsed_s)`,
+    /// strictly finite and clamped to `[0.0, 250_000.0]` (`UNVERIFIED` continuous-time approximation of per-frame
+    /// `1.0 - air_friction * dt`).
+    pub fn speed_after_s(&self, elapsed_s: f64) -> f64 {
+        let v0 = if self.initial_speed_uu_s.is_finite() && self.initial_speed_uu_s > 0.0 {
+            self.initial_speed_uu_s.clamp(0.0, 250_000.0)
+        } else {
+            return 0.0;
+        };
+        if !(elapsed_s.is_finite() && elapsed_s > 0.0) || !self.air_friction.is_finite() {
+            return v0;
+        }
+        let f = self.air_friction.clamp(-MAX_AIR_FRICTION_ABS, MAX_AIR_FRICTION_ABS);
+        let exponent = (-f * elapsed_s.min(MAX_PROJECTILE_LIFETIME_S)).clamp(-40.0, 40.0);
+        let mult = ow_core::num::exp_f64(exponent);
+        if mult.is_finite() && mult >= 0.0 {
+            (v0 * mult).clamp(0.0, 250_000.0)
+        } else {
+            v0
+        }
+    }
+}
+
 impl WeaponFiringProfile {
     /// Clean instant-hit default profile used when optional cooked firing-mode data is absent (keeps legacy
     /// `WeaponStats::new(...)` callers 100% backwards-compatible).
@@ -635,6 +680,52 @@ impl WeaponFiringProfile {
             zoomed_recoil_anim_scale: 0.9,
             ..Self::default_hitscan()
         }
+    }
+
+    /// Returns a guaranteed explosive splash radius in uu when `impact_splash` is configured and finite `> 0.0`
+    /// (`UNVERIFIED` host descriptor).
+    pub fn explosive_splash_radius_uu(&self) -> Option<f64> {
+        let splash = self.impact_splash.and_then(SplashSpec::sanitized)?;
+        if splash.element == DamageElement::Explosive {
+            Some(splash.radius)
+        } else {
+            None
+        }
+    }
+
+    /// Returns a [`TorgueGyrojetDescriptor`] when this profile represents an accelerating explosive projectile
+    /// (`air_friction < 0.0` and an explosive `impact_splash`; `UNVERIFIED` host descriptor).
+    pub fn torgue_gyrojet_descriptor(&self) -> Option<TorgueGyrojetDescriptor> {
+        let splash = self.impact_splash.and_then(SplashSpec::sanitized)?;
+        if !(self.air_friction.is_finite() && self.air_friction < 0.0) {
+            return None;
+        }
+        if splash.element != DamageElement::Explosive {
+            return None;
+        }
+        let speed = if self.speed_uu_s.is_finite() && self.speed_uu_s > 0.0 {
+            self.speed_uu_s.clamp(0.0, 250_000.0)
+        } else {
+            return None;
+        };
+        Some(TorgueGyrojetDescriptor {
+            initial_speed_uu_s: speed,
+            air_friction: self.air_friction.clamp(-MAX_AIR_FRICTION_ABS, -1e-6),
+            splash_radius_uu: splash.radius,
+            splash_damage_scale: splash.damage_scale,
+        })
+    }
+
+    /// Approximate projectile speed after `elapsed_s` seconds accounting for `air_friction`, strictly finite and
+    /// clamped to `[0.0, 250_000.0]` (`UNVERIFIED` continuous-time approximation).
+    pub fn gyrojet_speed_after_s(&self, elapsed_s: f64) -> f64 {
+        let desc = TorgueGyrojetDescriptor {
+            initial_speed_uu_s: self.speed_uu_s,
+            air_friction: self.air_friction,
+            splash_radius_uu: 0.0,
+            splash_damage_scale: 0.0,
+        };
+        desc.speed_after_s(elapsed_s)
     }
 
     /// Returns a finite, strictly bounds-clamped copy of this firing profile (`UNVERIFIED` host physics guard).
