@@ -170,13 +170,21 @@ pub fn truncate_mission_text_word_safe(text: &str, max_chars: usize) -> String {
     }
     let budget = max_chars - 3;
     // Prefer the last whitespace boundary at or before `budget` so we never split a word.
-    let split_at = chars[..=budget.min(chars.len() - 1)]
+    let split_at = chars
+        .get(..=budget.min(chars.len().saturating_sub(1)))
+        .unwrap_or(&[])
         .iter()
         .rposition(|c| c.is_whitespace())
         .filter(|&pos| pos > 0);
     let prefix: String = match split_at {
-        Some(pos) => chars[..pos].iter().collect::<String>().trim_end().to_string(),
-        None => chars[..budget].iter().collect(),
+        Some(pos) => chars
+            .get(..pos)
+            .unwrap_or(&[])
+            .iter()
+            .collect::<String>()
+            .trim_end()
+            .to_string(),
+        None => chars.get(..budget).unwrap_or(&[]).iter().collect(),
     };
     format!("{prefix}...")
 }
@@ -717,7 +725,11 @@ impl MissionRewardPreview {
             lines.push(format!("REWARDS: {}", currency_parts.join("   ")));
         }
         if let Some(ref item) = self.item {
-            let color = if item.rarity_color_hex.starts_with('#') && item.rarity_color_hex.len() == 7 {
+            let color = if item
+                .rarity_color_hex
+                .strip_prefix('#')
+                .is_some_and(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
                 item.rarity_color_hex.as_str()
             } else {
                 "#FFFFFF"
@@ -3007,6 +3019,104 @@ fn hash_mission_view(view: &MissionLogTabView) -> u64 {
 
 // ------------------------------------------------------------------------------------------------ Bl2MissionsDriver
 
+/// Diagnostic summary of clips discovered during [`Bl2MissionsDriver::try_boot`]
+/// (`UNVERIFIED` host-side telemetry).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MissionsBootReport {
+    pub has_missions: bool,
+    pub has_header: bool,
+    pub has_selections: bool,
+    pub has_summary: bool,
+    pub has_level_panel: bool,
+    pub has_reward_panel: bool,
+    pub has_tooltips: bool,
+    pub entered_missions: bool,
+    pub boot_ticks: u32,
+}
+
+impl MissionsBootReport {
+    /// True when any critical mission-log clip required for non-blank rendering is absent.
+    pub const fn has_missing_critical_clips(&self) -> bool {
+        !self.has_missions || !self.has_header || !self.has_selections || !self.has_summary
+    }
+
+    /// Names of missing expected Scaleform clips discovered during boot.
+    pub fn missing_clip_names(&self) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        if !self.has_missions {
+            missing.push("missions");
+        }
+        if !self.has_header {
+            missing.push("header");
+        }
+        if !self.has_selections {
+            missing.push("missions.selections");
+        }
+        if !self.has_summary {
+            missing.push("missions.missionSummary");
+        }
+        if !self.has_level_panel {
+            missing.push("missions.levelPanel");
+        }
+        if !self.has_reward_panel {
+            missing.push("missions.rewardPanel");
+        }
+        if !self.has_tooltips {
+            missing.push("tooltips");
+        }
+        missing
+    }
+
+    /// Human-readable diagnostic summary describing missing clips or `"ok"` when complete.
+    pub fn fallback_summary(&self) -> String {
+        let missing = self.missing_clip_names();
+        if missing.is_empty() {
+            "ok".to_string()
+        } else {
+            format!("missing clips: {}", missing.join(", "))
+        }
+    }
+}
+
+/// Strictly additive boot and fallback telemetry snapshot for [`Bl2MissionsDriver`]
+/// (`UNVERIFIED` host-side budget thresholds and diagnostics).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MissionsBootDiagnostics {
+    pub boot_ticks: u32,
+    pub boot_budget_frames: u32,
+    pub settle_frames_remaining: u8,
+    pub boot_budget_exceeded: bool,
+    pub avm_calls_total: u64,
+    pub boot_report: MissionsBootReport,
+}
+
+impl MissionsBootDiagnostics {
+    /// True when boot budget elapsed or any critical clip is missing.
+    pub const fn has_missing_critical_clips(&self) -> bool {
+        self.boot_budget_exceeded || self.boot_report.has_missing_critical_clips()
+    }
+
+    /// Human-readable boot/fallback diagnostic line (`"ok"` when booted cleanly with all clips).
+    pub fn fallback_summary(&self) -> String {
+        let mut notes = Vec::new();
+        if self.boot_budget_exceeded {
+            notes.push(format!(
+                "boot budget exceeded ({}/{})",
+                self.boot_ticks, self.boot_budget_frames
+            ));
+        }
+        let missing = self.boot_report.missing_clip_names();
+        if !missing.is_empty() {
+            notes.push(format!("missing clips: {}", missing.join(", ")));
+        }
+        if notes.is_empty() {
+            "ok".to_string()
+        } else {
+            notes.join("; ")
+        }
+    }
+}
+
 /// Stateful diff-pushing Scaleform driver for Borderlands 2's native `UI_StatusMenu.StatusMenu`
 /// `"missionlog"` frame running inside [`RuffleMoviePlayer`].
 pub struct Bl2MissionsDriver {
@@ -3015,6 +3125,8 @@ pub struct Bl2MissionsDriver {
     booted: bool,
     entered_missions: bool,
     boot_ticks: u32,
+    boot_budget_exceeded: bool,
+    boot_report: MissionsBootReport,
     tilt: Menu3dTilt,
     hint_color: String,
     hint_size: u32,
@@ -3056,6 +3168,8 @@ impl Bl2MissionsDriver {
             booted: false,
             entered_missions: false,
             boot_ticks: 0,
+            boot_budget_exceeded: false,
+            boot_report: MissionsBootReport::default(),
             tilt: Menu3dTilt::from_movie_pose(DEFAULT_MISSIONS_Y_ROTATION_DEG, 640.0, 360.0),
             hint_color: DEFAULT_HINT_COLOR.to_string(),
             hint_size: DEFAULT_HINT_SIZE,
@@ -3096,6 +3210,28 @@ impl Bl2MissionsDriver {
     /// True once `_root.gotoAndStop("missionlog")` has initialized `missions`.
     pub const fn is_booted(&self) -> bool {
         self.booted
+    }
+
+    /// Snapshot of clip availability observed during [`Self::try_boot`].
+    pub const fn boot_report(&self) -> MissionsBootReport {
+        self.boot_report
+    }
+
+    /// Strictly additive boot and fallback telemetry snapshot (`UNVERIFIED` host thresholds).
+    pub const fn boot_diagnostics(&self) -> MissionsBootDiagnostics {
+        MissionsBootDiagnostics {
+            boot_ticks: self.boot_ticks,
+            boot_budget_frames: MISSIONS_PREWARM_FRAMES,
+            settle_frames_remaining: self.settle_frames_remaining,
+            boot_budget_exceeded: self.boot_budget_exceeded,
+            avm_calls_total: self.avm_calls_total,
+            boot_report: self.boot_report,
+        }
+    }
+
+    /// Human-readable boot/fallback diagnostic summary (`"ok"` when all critical clips loaded).
+    pub fn boot_fallback_summary(&self) -> String {
+        self.boot_diagnostics().fallback_summary()
     }
 
     /// Current stage-space 3D ECHO perspective tilt (`missions._yrotation`, `_x`, `_y`).
@@ -3663,6 +3799,8 @@ impl Bl2MissionsDriver {
             if self.boot_ticks < MISSIONS_PREWARM_FRAMES {
                 return Ok(false);
             }
+            self.boot_budget_exceeded = true;
+            self.boot_report.boot_ticks = self.boot_ticks;
             return Err(MovieError::Backend(
                 "StatusMenu missionlog movie did not finish loading frames within boot budget"
                     .to_string(),
@@ -3675,6 +3813,7 @@ impl Bl2MissionsDriver {
             let _ = self.set_bool(player, "bMissionLogEnabled", true);
             self.goto_and_stop_label(player, None, "missionlog")?;
             self.entered_missions = true;
+            self.boot_report.entered_missions = true;
             // Wait 1 frame so Frame 4 DoAction (`SetTextEntry`, `SetPlayerLevel`, `SetPlayerXP`)
             // and `MissionListPanel.onLoad` finish initializing before boot populates the screen.
             if self.boot_ticks < MISSIONS_PREWARM_FRAMES {
@@ -3687,6 +3826,8 @@ impl Bl2MissionsDriver {
             if self.boot_ticks < MISSIONS_PREWARM_FRAMES {
                 return Ok(false);
             }
+            self.boot_budget_exceeded = true;
+            self.boot_report.boot_ticks = self.boot_ticks;
             return Err(MovieError::Backend(
                 "StatusMenu missionlog frame did not initialize missions clip within boot budget"
                     .to_string(),
@@ -3739,6 +3880,23 @@ impl Bl2MissionsDriver {
         self.hint_color = c;
         self.hint_size = sz;
 
+        self.boot_report = MissionsBootReport {
+            has_missions: true,
+            has_header: self.get_string_opt(player, "header._name")?.is_some(),
+            has_selections: self.get_string_opt(player, "missions.selections._name")?.is_some(),
+            has_summary: self
+                .get_string_opt(player, "missions.missionSummary._name")?
+                .is_some(),
+            has_level_panel: self
+                .get_string_opt(player, "missions.levelPanel._name")?
+                .is_some(),
+            has_reward_panel: self
+                .get_string_opt(player, "missions.rewardPanel._name")?
+                .is_some(),
+            has_tooltips: self.get_string_opt(player, "tooltips._name")?.is_some(),
+            entered_missions: self.entered_missions,
+            boot_ticks: self.boot_ticks,
+        };
         self.finish_missions_tweens(player);
         let _ = self.invoke_raw(player, "missions.selections.init", &[]);
         self.update_3d_tilt(player)?;
@@ -5102,6 +5260,44 @@ pub struct MissionTurnInBootReport {
     pub has_description: bool,
     pub has_tooltips: bool,
     pub has_reward: bool,
+}
+
+impl MissionTurnInBootReport {
+    /// True when any critical turn-in clip required for non-blank rendering is absent.
+    pub const fn has_missing_critical_clips(&self) -> bool {
+        !self.has_missions || !self.has_header || !self.has_description
+    }
+
+    /// Names of missing expected Scaleform clips discovered during boot.
+    pub fn missing_clip_names(&self) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        if !self.has_missions {
+            missing.push("missions");
+        }
+        if !self.has_header {
+            missing.push("missions.header");
+        }
+        if !self.has_description {
+            missing.push("missions.description");
+        }
+        if !self.has_tooltips {
+            missing.push("missions.tooltips");
+        }
+        if !self.has_reward {
+            missing.push("reward");
+        }
+        missing
+    }
+
+    /// Human-readable diagnostic summary describing missing clips or `"ok"` when complete.
+    pub fn fallback_summary(&self) -> String {
+        let missing = self.missing_clip_names();
+        if missing.is_empty() {
+            "ok".to_string()
+        } else {
+            format!("missing clips: {}", missing.join(", "))
+        }
+    }
 }
 
 /// Real BL2 `UI_Mission.MissionInterface` (`QuestAcceptGFxMovie`) Ruffle driver with 0-AVM-churn
