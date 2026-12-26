@@ -121,9 +121,9 @@ impl CachedDirEntry {
             return Ok(Some(path.clone()));
         }
         let lower = filename.to_ascii_lowercase();
-        match self.folded.get(&lower) {
+        match self.folded.get(&lower).map(Vec::as_slice) {
             None => Ok(None),
-            Some(matches) if matches.len() == 1 => Ok(Some(matches[0].clone())),
+            Some([only]) => Ok(Some(only.clone())),
             // Two or more case-folded matches without an exact match: ambiguous (matches resolve_child -> TfcOpen).
             Some(_) => Err(AssetError::TfcOpen),
         }
@@ -227,7 +227,11 @@ fn evict_lru<V>(map: &mut BTreeMap<PathBuf, V>, max_entries: usize, last_used: i
 
 fn ends_with_tfc_ignore_ascii_case(name: &str) -> bool {
     let bytes = name.as_bytes();
-    bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".tfc")
+    bytes
+        .len()
+        .checked_sub(4)
+        .and_then(|start| bytes.get(start..))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case(b".tfc"))
 }
 
 fn dir_signature_opt(dir: &Path) -> Option<DirSignature> {
@@ -534,7 +538,7 @@ fn read_exact_at(
             Ok(0) => return Err(AssetError::TfcRead),
             Ok(n) => {
                 offset = offset.checked_add(n as u64).ok_or(AssetError::TfcRead)?;
-                buf = &mut buf[n..];
+                buf = buf.get_mut(n..).ok_or(AssetError::TfcRead)?;
             }
             Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(_) => return Err(AssetError::TfcRead),
@@ -646,7 +650,7 @@ impl TfcStore {
         check(
             !cache_name.is_empty()
                 && cache_name != "None"
-                && !cache_name.contains(['/', '\\', ':']),
+                && !cache_name.contains(['/', '\\', ':', '\0']),
             AssetError::TfcName,
         )?;
         let filename: Cow<'_, str> = if cache_name.ends_with(".tfc") {
@@ -655,15 +659,20 @@ impl TfcStore {
             Cow::Owned(format!("{cache_name}.tfc"))
         };
         let (file, total) = self.open_cache_file(&filename)?;
-        check(
-            u64::from(offset) + u64::from(stored_bytes) <= total,
-            AssetError::TfcRange,
-        )?;
+        let end = u64::from(offset)
+            .checked_add(u64::from(stored_bytes))
+            .ok_or(AssetError::TfcRange)?;
+        check(end <= total, AssetError::TfcRange)?;
         check(stored_bytes <= MAX_STORED, AssetError::TfcTooLarge)?;
         if stored_bytes == 0 {
             return Ok(Vec::new());
         }
-        let mut payload = vec![0u8; stored_bytes as usize];
+        let len = usize::try_from(stored_bytes).map_err(|_| AssetError::TfcTooLarge)?;
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(len)
+            .map_err(|_| AssetError::TfcTooLarge)?;
+        payload.resize(len, 0);
         read_exact_at(&file, &mut payload, u64::from(offset))?;
         Ok(payload)
     }
