@@ -247,7 +247,10 @@ fn cooked_color_grading_lut_256x16_strip_and_flags_decode_cleanly() {
             .srgb
     );
 
-    // Variant 3: omitted SRGB with only LODGroup = TEXTUREGROUP_ColorLookupTable defaults to linear.
+    // Variant 3: omitted SRGB with only LODGroup = TEXTUREGROUP_ColorLookupTable (and default
+    // compression) inherits UE3 UTexture CDO SRGB = true. Cooked Sky_TransitionBL2Default_Dif
+    // uses this LODGroup solely to disable mip-streaming/blurring while omitting SRGB; post-process
+    // LUTs upload linear via Rgba8Unorm in postprocess.rs (and TC_ColorLookupTable stays linear).
     let omitted_lod_pkg = build_pkg_with_tags(
         "Texture2D",
         "PF_A8R8G8B8",
@@ -258,7 +261,7 @@ fn cooked_color_grading_lut_256x16_strip_and_flags_decode_cleanly() {
         &[(&bgra, 0, expected_len as u32, expected_len as u32, LUT_WIDTH, LUT_HEIGHT)],
     );
     assert!(
-        !read_texture_2d_flags(&omitted_lod_pkg, 1, 4, &NoArrayTypes)
+        read_texture_2d_flags(&omitted_lod_pkg, 1, 4, &NoArrayTypes)
             .expect("TEXTUREGROUP_ColorLookupTable flags")
             .srgb
     );
@@ -340,7 +343,6 @@ fn srgb_defaults_cover_compression_lod_group_overrides_and_duplicates() {
 
     // Linear LODGroups default SRGB = false even without CompressionSettings.
     for group in [
-        "TEXTUREGROUP_ColorLookupTable",
         "TEXTUREGROUP_WorldNormalMap",
         "TEXTUREGROUP_CharacterNormalMap",
         "TEXTUREGROUP_WeaponNormalMap",
@@ -348,7 +350,6 @@ fn srgb_defaults_cover_compression_lod_group_overrides_and_duplicates() {
         "TEXTUREGROUP_Terrain_Weightmap",
         "TEXTUREGROUP_Shadowmap",
         "TEXTUREGROUP_Lightmap",
-        "TextureGroup.TEXTUREGROUP_ColorLookupTable",
     ] {
         let pkg = build_pkg_with_tags(
             "Texture2D",
@@ -363,8 +364,16 @@ fn srgb_defaults_cover_compression_lod_group_overrides_and_duplicates() {
         assert!(!f.srgb, "{group} must default to linear");
     }
 
-    // Color LODGroups stay sRGB = true when SRGB is omitted.
-    for group in ["TEXTUREGROUP_World", "TEXTUREGROUP_UI", "TEXTUREGROUP_Effects"] {
+    // Color LODGroups stay sRGB = true when SRGB is omitted. TEXTUREGROUP_ColorLookupTable is
+    // included here because cooked Sky_TransitionBL2Default_Dif sets it to disable mip-streaming
+    // while omitting SRGB (inheriting UTexture CDO SRGB = true).
+    for group in [
+        "TEXTUREGROUP_World",
+        "TEXTUREGROUP_UI",
+        "TEXTUREGROUP_Effects",
+        "TEXTUREGROUP_ColorLookupTable",
+        "TextureGroup.TEXTUREGROUP_ColorLookupTable",
+    ] {
         let pkg = build_pkg_with_tags(
             "Texture2D",
             "PF_A8R8G8B8",

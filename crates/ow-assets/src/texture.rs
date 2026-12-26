@@ -1866,9 +1866,12 @@ impl TextureAddressMode {
 /// UE3's `UTexture` CDO defaults `SRGB = true`, `AddressX = TA_Wrap`, and `AddressY = TA_Wrap`.
 /// When `SRGB` is omitted, normal/grayscale/HDR/LUT/mask `CompressionSettings` (`TC_Normalmap*`,
 /// `TC_Grayscale`, `TC_Displacementmap`, `TC_HighDynamicRange`, `TC_VectorDisplacementmap`,
-/// `TC_ColorLookupTable`, `TC_Masks`) or linear `LODGroup` values (`TEXTUREGROUP_ColorLookupTable`,
-/// `TEXTUREGROUP_*NormalMap`, `TEXTUREGROUP_Terrain_Weightmap`, `TEXTUREGROUP_Shadowmap`,
-/// `TEXTUREGROUP_Lightmap`) default to linear (`false`). The `TC_ColorLookupTable`,
+/// `TC_ColorLookupTable`, `TC_Masks`) or linear `LODGroup` values (`TEXTUREGROUP_*NormalMap`,
+/// `TEXTUREGROUP_Terrain_Weightmap`, `TEXTUREGROUP_Shadowmap`, `TEXTUREGROUP_Lightmap`) default to
+/// linear (`false`). `TEXTUREGROUP_ColorLookupTable` is intentionally NOT treated as linear:
+/// cooked diffuse/sky textures such as `Sky_TransitionBL2Default_Dif` set it solely to disable
+/// mip-streaming/blurring while omitting `SRGB` (inheriting `SRGB = true`), and post-process LUTs
+/// upload linear via `Rgba8Unorm` in `postprocess.rs`. The `TC_ColorLookupTable`,
 /// `TC_VectorDisplacementmap`, `TC_Masks`, and `LODGroup` omitted-`SRGB` fallbacks are `UNVERIFIED`
 /// against the live game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1939,10 +1942,14 @@ pub fn read_texture_2d_flags(
         } else if entry.name.eq_ignore_ascii_case("LODGroup") {
             if let props::PropValue::Enum(ref name) = entry.value {
                 let leaf = name.rsplit('.').next().unwrap_or(name);
+                // TEXTUREGROUP_ColorLookupTable is intentionally excluded: cooked textures like
+                // Sky_TransitionBL2Default_Dif set it solely to disable mip-streaming/blurring
+                // while omitting SRGB (inheriting UTexture CDO SRGB = true). Post-process LUTs
+                // upload linear via Rgba8Unorm in postprocess.rs, and TC_ColorLookupTable stays
+                // in compression_linear above.
                 lod_group_linear = matches!(
                     leaf,
-                    "TEXTUREGROUP_ColorLookupTable"
-                        | "TEXTUREGROUP_WorldNormalMap"
+                    "TEXTUREGROUP_WorldNormalMap"
                         | "TEXTUREGROUP_CharacterNormalMap"
                         | "TEXTUREGROUP_WeaponNormalMap"
                         | "TEXTUREGROUP_VehicleNormalMap"
