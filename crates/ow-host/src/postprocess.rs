@@ -47,9 +47,10 @@ pub const SCENE_HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Flo
 pub const LUT_WIDTH: u32 = 256;
 pub const LUT_HEIGHT: u32 = 16;
 
-/// Default reverse-Z SSAO strength in `[0.0, 1.0]` (**UNVERIFIED** host approximation; deepens
-/// concave rock crevices and architectural overhangs while keeping flat planes strictly unoccluded).
-pub const DEFAULT_SSAO_STRENGTH: f32 = 0.48;
+/// Default reverse-Z SSAO strength in `[0.0, 1.0]` (**UNVERIFIED** host approximation; calibrated
+/// gently so concave crevices stay grounded without double-crushing deep shadows on top of
+/// `Vignette_Gray` + `FLUTBlender` `Scene_Shadows`).
+pub const DEFAULT_SSAO_STRENGTH: f32 = 0.22;
 
 /// Default base pre-tonemap HDR exposure multiplier for world geometry (`1.0` — exact BL2
 /// `SceneExposure = 1.0`, with dynamic `Scene_TonemapperScale` evaluated inside
@@ -547,7 +548,7 @@ fn fs_ssao_half(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
     let avg_occ = occ_sum * 0.25;
-    let darkening = clamp(avg_occ * ao_strength * dist_fade, 0.0, 0.54);
+    let darkening = clamp(avg_occ * ao_strength * dist_fade, 0.0, 0.38);
     return vec4<f32>(1.0 - darkening, z_c, 0.0, 1.0);
 }
 "#;
@@ -1480,7 +1481,10 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
                 if (z_c < 4400.0) {
                     let ao_raw = sample_ssao_bilateral(in.uv, z_c);
                     let hdr_luma = dot(scene_hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
-                    let ao_luma_scale = mix(0.35, 1.0, smoothstep(0.003, 0.035, hdr_luma));
+                    // Taper host SSAO smoothly to 0.0 in deep shadows (`< 0.010` linear) so
+                    // already-dark crevices are not double-crushed before Vignette_Gray and
+                    // FLUTBlender Scene_Shadows (UNVERIFIED host calibration).
+                    let ao_luma_scale = smoothstep(0.010, 0.070, hdr_luma);
                     ao = 1.0 - (1.0 - ao_raw) * ao_luma_scale;
                 }
             }
@@ -2215,7 +2219,11 @@ impl Default for PostProcessConfig {
 impl PostProcessConfig {
     /// Full HDR post-process configuration built from decoded `settings` (enabled for live world views).
     pub fn hdr(settings: PostProcessSettings) -> Self {
-        let sanitized = settings.sanitized();
+        let non_finite_tm = !settings.tonemapper_scale.is_finite();
+        let mut sanitized = settings.sanitized();
+        if non_finite_tm {
+            sanitized.tonemapper_scale = 0.0;
+        }
         let bloom_screen_blend_threshold = sanitized
             .bloom_screen_blend_threshold
             .clamp(MIN_BLOOM_SCREEN_BLEND_THRESHOLD, 64.0);
@@ -2300,12 +2308,13 @@ impl PostProcessConfig {
     }
 
     /// Effective dynamic `S = max(tonemapper_scale, 1e-4)` fed directly into exact BL2
-    /// `Tonemapper_Customizable` (`1.1` fallback when `settings.tonemapper_scale <= 0.0`,
-    /// preserving `1.0` for Glacial/Shelf and `1.5` for Sanctuary).
+    /// `Tonemapper_Customizable` (falls back to cooked `Startup.upk` `UberPostProcessEffect_0`
+    /// `TonemapperScale = 1.1` whenever `settings.tonemapper_scale` is unset `<= 0.0` or
+    /// non-finite, while preserving explicit overrides such as `1.0` or `1.5`).
     pub fn effective_tonemapper_scale(&self) -> f32 {
-        let s = self.settings.sanitized();
-        if s.tonemapper_scale > 1e-4 {
-            s.tonemapper_scale.clamp(1e-4, 4.0)
+        let raw = self.settings.tonemapper_scale;
+        if raw.is_finite() && raw > 1e-4 {
+            raw.clamp(1e-4, 4.0)
         } else {
             BL2_TONEMAPPER_DEFAULT_SCALE
         }
@@ -4477,6 +4486,29 @@ impl PostProcessPass {
     /// Whether the half-resolution reverse-Z SSAO pass is enabled.
     pub fn ssao_enabled(&self) -> bool {
         self.config.ssao_enabled
+    }
+
+    /// Sets the host half-resolution reverse-Z SSAO strength (clamped to `0.0..=1.0`; non-finite
+    /// falls back to [`DEFAULT_SSAO_STRENGTH`]; setting `0.0` cleanly skips the SSAO pass with
+    /// zero shadow darkening; **UNVERIFIED** host setting).
+    pub fn set_ssao_strength(&mut self, strength: f32) {
+        self.config.ssao_strength = if strength.is_finite() {
+            strength.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_SSAO_STRENGTH
+        };
+    }
+
+    /// Current effective host SSAO strength in `0.0..=1.0` (`0.0` when SSAO is disabled).
+    pub fn ssao_strength(&self) -> f32 {
+        if !self.config.ssao_enabled {
+            return 0.0;
+        }
+        if self.config.ssao_strength.is_finite() {
+            self.config.ssao_strength.clamp(0.0, 1.0)
+        } else {
+            DEFAULT_SSAO_STRENGTH
+        }
     }
 
     /// Enables or disables the quarter/eighth-resolution bloom chain (`false` skips all bloom
@@ -9174,9 +9206,10 @@ mod w6_7_contrast_crevice_tests {
 
     #[test]
     fn extended_ssao_and_contrast_preserve_sanctuary_southern_shelf_and_glacial_bounds() {
-        // Verify WGSL shader contracts for extended 4400 uu rock/plaza SSAO range and S-curve.
+        // Verify WGSL shader contracts for extended 4400 uu rock/plaza SSAO range, gentle 0.38
+        // darkening cap (preventing deep-shadow double-crush), and S-curve.
         assert!(SSAO_SHADER.contains("smoothstep(2200.0, 4400.0, z_c)"));
-        assert!(SSAO_SHADER.contains("clamp(avg_occ * ao_strength * dist_fade, 0.0, 0.54)"));
+        assert!(SSAO_SHADER.contains("clamp(avg_occ * ao_strength * dist_fade, 0.0, 0.38)"));
         let wgsl = resolve_shader_wgsl();
         assert!(wgsl.contains("if (z_c < 4400.0)"));
         assert!(wgsl.contains("apply_filmic_contrast_s_curve("));
