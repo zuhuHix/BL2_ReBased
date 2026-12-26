@@ -557,6 +557,9 @@ pub struct DecodedTerrain {
     pub deco_layers: Vec<TerrainDecoLayer>,
     /// Package-relative references to `Engine.TerrainComponent` exports.
     pub components: Vec<i32>,
+    /// Cooked `Engine.Terrain` shadow-casting state (`bCastShadow && bCastDynamicShadow`,
+    /// both defaulting to `true` when omitted per UE3's `PrimitiveComponent` CDO defaults).
+    pub cast_dynamic_shadow: bool,
     pub alpha_maps: Option<DecodedAlphaMaps>,
     pub weighted_materials: Option<DecodedWeightedMaterials>,
     /// Payload-relative start of the remaining unparsed tail.
@@ -1189,6 +1192,9 @@ pub struct TerrainMesh {
     /// Layers omitted when the terrain had more than [`MAX_BLEND_LAYERS`] weighted layers.
     pub dropped_layers: usize,
     pub weight_source: WeightSource,
+    /// Whether this terrain casts dynamic shadows (cooked `Engine.Terrain.bCastDynamicShadow`,
+    /// defaulting to `true` when omitted).
+    pub cast_dynamic_shadow: bool,
 }
 
 // ----------------------------------------------------------------------------------------- property helpers
@@ -1688,6 +1694,9 @@ pub fn decode_terrain(package: &Package, export_index: i32) -> Result<DecodedTer
     let layers = parse_layers(entries);
     let deco_layers = parse_deco_layers(package, entries);
     let components = parse_components(entries);
+    let cast_shadow = prop_bool(entries, "bCastShadow").unwrap_or(true);
+    let cast_dynamic_shadow =
+        cast_shadow && prop_bool(entries, "bCastDynamicShadow").unwrap_or(true);
 
     let native_start = tagged.end;
     let height_bytes = sample_count
@@ -1782,6 +1791,7 @@ pub fn decode_terrain(package: &Package, export_index: i32) -> Result<DecodedTer
         layers,
         deco_layers,
         components,
+        cast_dynamic_shadow,
         alpha_maps,
         weighted_materials,
         opaque_tail_offset,
@@ -3257,6 +3267,7 @@ fn build_section_mesh(
         skipped_hole_triangles,
         dropped_layers,
         weight_source,
+        cast_dynamic_shadow: terrain.cast_dynamic_shadow,
     })
 }
 

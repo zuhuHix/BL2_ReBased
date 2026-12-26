@@ -2192,6 +2192,7 @@ struct GpuTerrainMesh {
     diffuse_views: [Arc<wgpu::TextureView>; MAX_BLEND_LAYERS],
     normal_views: [Arc<wgpu::TextureView>; MAX_BLEND_LAYERS],
     lightmap: Option<GpuTerrainLightmap>,
+    cast_dynamic_shadow: bool,
 }
 
 #[derive(Debug, Default)]
@@ -2430,8 +2431,10 @@ impl TerrainRenderer {
             });
 
         // Pass-0 directional sun shadow-caster pipeline matching `SceneRenderer`'s
-        // `shadow_opaque_pipeline` (`Depth32Float`, `LessEqual`, bias constant 2 / slope 1.75,
-        // `cull_mode: None`, `@group(0) @binding(0)` 64-byte `light_view_proj`; UNVERIFIED).
+        // `shadow_opaque_pipeline` (`Depth32Float`, `LessEqual`, `@group(0) @binding(0)` 64-byte
+        // `light_view_proj`) with backface culling (`Face::Back`, matching terrain base pass so
+        // undersides of open heightfields never occlude) and raised depth bias (`constant: 4`,
+        // `slope_scale: 2.5`; UNVERIFIED) to suppress grazing-slope self-shadow acne.
         let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("terrain directional shadow shader"),
             source: wgpu::ShaderSource::Wgsl(TERRAIN_SHADOW_SHADER.into()),
@@ -2464,7 +2467,7 @@ impl TerrainRenderer {
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
                     front_face: FRONT_FACE,
-                    cull_mode: None,
+                    cull_mode: Some(wgpu::Face::Back),
                     ..Default::default()
                 },
                 depth_stencil: Some(wgpu::DepthStencilState {
@@ -2473,8 +2476,8 @@ impl TerrainRenderer {
                     depth_compare: Some(wgpu::CompareFunction::LessEqual),
                     stencil: Default::default(),
                     bias: wgpu::DepthBiasState {
-                        constant: 2,
-                        slope_scale: 1.75,
+                        constant: 4,
+                        slope_scale: 2.5,
                         clamp: 0.0,
                     },
                 }),
@@ -2995,6 +2998,7 @@ impl TerrainRenderer {
                 diffuse_views,
                 normal_views,
                 lightmap,
+                cast_dynamic_shadow: mesh.cast_dynamic_shadow,
             });
         }
 
@@ -3119,6 +3123,12 @@ impl TerrainRenderer {
     /// Number of uploaded terrain meshes ready to draw.
     pub fn mesh_count(&self) -> usize {
         self.meshes.len()
+    }
+
+    /// Number of uploaded terrain meshes opted into dynamic shadow casting
+    /// (`cast_dynamic_shadow == true`).
+    pub fn shadow_caster_mesh_count(&self) -> usize {
+        self.meshes.iter().filter(|m| m.cast_dynamic_shadow).count()
     }
 
     /// Uploads up to [`crate::lighting::MAX_DYNAMIC_LIGHTS`] finite point/spot lights into the
@@ -3363,20 +3373,25 @@ impl TerrainRenderer {
         }
     }
 
-    /// Draws all terrain meshes into a caller-owned Pass-0 `Depth32Float` directional sun shadow
-    /// render pass using the light-space projection last written by
-    /// [`Self::set_shadow_caster_view_proj`] or [`Self::update_directional_shadow`] so snow hills
-    /// and ridges cast shadows onto valleys, NPCs, enemies, and props (`UNVERIFIED`).
+    /// Draws all shadow-casting terrain meshes (`cast_dynamic_shadow == true`) into a
+    /// caller-owned Pass-0 `Depth32Float` directional sun shadow render pass using the
+    /// light-space projection last written by [`Self::set_shadow_caster_view_proj`] or
+    /// [`Self::update_directional_shadow`] so opt-in snow hills and ridges cast shadows onto
+    /// valleys, NPCs, enemies, and props (`UNVERIFIED`).
     ///
-    /// Draws every terrain chunk unconditionally (not camera-frustum culled) so off-screen ridges
-    /// still cast shadows into the camera view.
+    /// Meshes with `cast_dynamic_shadow == false` (cooked `bCastDynamicShadow = False`) are
+    /// skipped. Active shadow casters draw every chunk unconditionally (not camera-frustum culled)
+    /// so off-screen ridges still cast shadows into the camera view.
     pub fn draw_shadow_pass<'pass>(&'pass self, pass: &mut wgpu::RenderPass<'pass>) {
-        if self.meshes.is_empty() {
+        if self.shadow_caster_mesh_count() == 0 {
             return;
         }
         pass.set_pipeline(&self.shadow_caster_pipeline);
         pass.set_bind_group(0, &self.shadow_caster_group, &[]);
         for mesh in &self.meshes {
+            if !mesh.cast_dynamic_shadow {
+                continue;
+            }
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
             for ch in &mesh.chunks {
@@ -3388,8 +3403,8 @@ impl TerrainRenderer {
 
     /// Convenience helper that writes `light_view_proj`, opens a depth-only `Depth32Float`
     /// directional shadow render pass on `shadow_depth_view` (`Clear(1.0)` when `clear` is `true`,
-    /// otherwise `Load`), and draws all terrain meshes via [`Self::draw_shadow_pass`]
-    /// (`UNVERIFIED`).
+    /// otherwise `Load`), and draws all shadow-casting terrain meshes via
+    /// [`Self::draw_shadow_pass`] (`UNVERIFIED`).
     pub fn draw_shadow_pass_into(
         &self,
         queue: &wgpu::Queue,
@@ -3398,7 +3413,10 @@ impl TerrainRenderer {
         light_view_proj: &Mat4,
         clear: bool,
     ) {
-        if self.meshes.is_empty() || !light_view_proj.is_finite() {
+        if self.meshes.is_empty()
+            || (self.shadow_caster_mesh_count() == 0 && !clear)
+            || !light_view_proj.is_finite()
+        {
             return;
         }
         self.set_shadow_caster_view_proj(queue, light_view_proj);

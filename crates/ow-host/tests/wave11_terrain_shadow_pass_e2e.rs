@@ -223,7 +223,8 @@ fn synthetic_terrain_ridge(mesh_name: &str, positions: [[f32; 3]; 4]) -> Terrain
             layer_indices: [0, 0, 0, 0],
         })
         .collect();
-    mesh.indices = vec![0, 1, 2, 0, 2, 3];
+    // Upward-facing CCW in UE3 left-handed NDC (matching `cell_triangles` and `synthetic_floor_draw_plan`).
+    mesh.indices = vec![0, 3, 2, 0, 2, 1];
     let mut layer = TerrainLayerInfo::new(0, "SynthRidgeLayer", TerrainUvMapping::default());
     layer.diffuse_texture_path = Some("Synth.RidgeSnow".to_string());
     mesh.layers = vec![layer];
