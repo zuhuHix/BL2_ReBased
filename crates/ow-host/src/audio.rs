@@ -386,14 +386,21 @@ impl FirstHourAcousticZone {
 
 #[inline]
 fn log_lerp_hz(current_hz: f32, target_hz: f32, alpha: f32) -> f32 {
+    if !target_hz.is_finite() {
+        return 20_000.0;
+    }
+    let tgt_clamped = target_hz.clamp(400.0, 20_000.0);
+    if !current_hz.is_finite() || !alpha.is_finite() {
+        return tgt_clamped;
+    }
     let cur = f64::from(current_hz.clamp(400.0, 20_000.0));
-    let tgt = f64::from(target_hz.clamp(400.0, 20_000.0));
+    let tgt = f64::from(tgt_clamped);
     let a = f64::from(alpha.clamp(0.0, 1.0));
     let interpolated = exp_f64(ln_f64(cur) + (ln_f64(tgt) - ln_f64(cur)) * a);
     if interpolated.is_finite() {
         (interpolated as f32).clamp(400.0, 20_000.0)
     } else {
-        target_hz.clamp(400.0, 20_000.0)
+        tgt_clamped
     }
 }
 
@@ -1183,10 +1190,19 @@ impl PcmClip {
             return PcmClip { sample_rate: target_sample_rate, channels: self.channels, samples: Vec::new() };
         }
         let ratio = f64::from(self.sample_rate) / f64::from(target_sample_rate);
-        let dst_frames = ((src_frames as f64) * f64::from(target_sample_rate) / f64::from(self.sample_rate))
-            .round()
-            .max(1.0) as usize;
-        let mut out = Vec::with_capacity(dst_frames * ch);
+        let dst_frames_f64 =
+            (src_frames as f64) * f64::from(target_sample_rate) / f64::from(self.sample_rate);
+        if !dst_frames_f64.is_finite() || dst_frames_f64 <= 0.0 || dst_frames_f64 > (usize::MAX / ch.max(1)) as f64 {
+            return PcmClip { sample_rate: target_sample_rate, channels: self.channels, samples: Vec::new() };
+        }
+        let dst_frames = dst_frames_f64.round().max(1.0) as usize;
+        let Some(total_samples) = dst_frames.checked_mul(ch) else {
+            return PcmClip { sample_rate: target_sample_rate, channels: self.channels, samples: Vec::new() };
+        };
+        let mut out = Vec::new();
+        if out.try_reserve_exact(total_samples).is_err() {
+            return PcmClip { sample_rate: target_sample_rate, channels: self.channels, samples: Vec::new() };
+        }
         for dst_i in 0..dst_frames {
             let src_pos = (dst_i as f64) * ratio;
             let idx0 = (src_pos.floor() as usize).min(src_frames - 1);
@@ -7637,6 +7653,10 @@ impl SpatialAmbientLoopManager {
         engine: &mut AudioEngine,
         dt_sec: f32,
     ) -> usize {
+        if !listener.eye.iter().all(|c| c.is_finite()) {
+            return self.active.len() + self.oneshots.len();
+        }
+        let dt_is_exact_zero = dt_sec.is_finite() && dt_sec == 0.0;
         let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
             dt_sec.min(0.25)
         } else {
@@ -7653,7 +7673,7 @@ impl SpatialAmbientLoopManager {
             }
             if dt > 0.0 {
                 voice.envelope = (voice.envelope - SPATIAL_AMBIENT_FADE_RATE_PER_SEC * dt).max(0.0);
-            } else {
+            } else if dt_is_exact_zero {
                 voice.envelope = 0.0;
             }
             if voice.envelope <= 1e-3 {
@@ -7761,8 +7781,10 @@ impl SpatialAmbientLoopManager {
             if let Some(voice) = self.active.get_mut(&idx) {
                 voice.envelope = if dt > 0.0 {
                     (voice.envelope + SPATIAL_AMBIENT_FADE_RATE_PER_SEC * dt).min(1.0)
-                } else {
+                } else if dt_is_exact_zero {
                     1.0
+                } else {
+                    voice.envelope
                 };
                 voice.last_gain = spatial_gain;
                 voice.last_pan = pan;
@@ -8369,8 +8391,12 @@ impl SoundVolumeManager {
         dt_sec: f32,
     ) -> usize {
         if !listener.eye.iter().all(|c| c.is_finite()) {
-            return self.active_volumes.len() + self.active_replicated.len();
+            return self.active_volumes.len()
+                + self.active_replicated.len()
+                + self.scheduled_replicated_gusts.len()
+                + self.scheduled_volume_gusts.len();
         }
+        let dt_is_exact_zero = dt_sec.is_finite() && dt_sec == 0.0;
         let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
             dt_sec.min(0.25)
         } else {
@@ -8399,16 +8425,23 @@ impl SoundVolumeManager {
         } else {
             (1.0 - exposure).clamp(0.0, 1.0)
         };
+        let cur_blend = if self.interior_blend.is_finite() {
+            self.interior_blend.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         if dt > 0.0 {
             let alpha = (dt / (SOUND_VOLUME_CROSSFADE_TAU_SEC + dt)).clamp(0.0, 1.0);
-            let next = self.interior_blend + (interior_target - self.interior_blend) * alpha;
-            self.interior_blend = if (next - interior_target).abs() <= 1e-3 {
+            let next = cur_blend + (interior_target - cur_blend) * alpha;
+            self.interior_blend = if !next.is_finite() || (next - interior_target).abs() <= 1e-3 {
                 interior_target
             } else {
                 next.clamp(0.0, 1.0)
             };
-        } else {
+        } else if dt_is_exact_zero {
             self.interior_blend = interior_target;
+        } else {
+            self.interior_blend = cur_blend;
         }
         let exterior_scale = self.exterior_blend();
 
@@ -8419,19 +8452,36 @@ impl SoundVolumeManager {
             .iter()
             .copied()
             .filter(|&idx| {
+                let Some(zone) = self.volumes.get(idx) else {
+                    return false;
+                };
                 !active_interior_indices.iter().any(|&other_idx| {
                     other_idx != idx
-                        && self.volumes[other_idx]
-                            .occlusion_for_volume(&self.volumes[idx].actor_path)
-                            .is_some_and(|occ| occ >= 0.99)
+                        && self.volumes.get(other_idx).is_some_and(|other| {
+                            other
+                                .occlusion_for_volume(&zone.actor_path)
+                                .is_some_and(|occ| occ >= 0.99)
+                        })
                 })
             })
             .collect();
         let rank_zone = |a: &usize, b: &usize| {
-            self.volumes[*a]
-                .radius_uu
-                .total_cmp(&self.volumes[*b].radius_uu)
-                .then_with(|| self.volumes[*a].actor_path.cmp(&self.volumes[*b].actor_path))
+            let norm_r = |i: usize| {
+                self.volumes
+                    .get(i)
+                    .map(|z| {
+                        if z.radius_uu.is_finite() && z.radius_uu > 0.0 {
+                            z.radius_uu
+                        } else {
+                            f32::MAX
+                        }
+                    })
+                    .unwrap_or(f32::MAX)
+            };
+            let path = |i: usize| self.volumes.get(i).map(|z| z.actor_path.as_str()).unwrap_or("");
+            norm_r(*a)
+                .total_cmp(&norm_r(*b))
+                .then_with(|| path(*a).cmp(path(*b)))
         };
         let mut best_interior: Option<usize> = None;
         for &idx in &non_suppressed_interiors {
@@ -8439,11 +8489,13 @@ impl SoundVolumeManager {
                 best_interior = Some(idx);
             }
         }
-        self.active_interior_zone = best_interior.map(|i| self.volumes[i].actor_path.clone());
+        self.active_interior_zone = best_interior
+            .and_then(|i| self.volumes.get(i))
+            .map(|z| z.actor_path.clone());
 
         let mut best_reverb_idx: Option<usize> = None;
         for &idx in &non_suppressed_interiors {
-            if self.volumes[idx].reverb_effect.is_some()
+            if self.volumes.get(idx).is_some_and(|z| z.reverb_effect.is_some())
                 && best_reverb_idx.is_none_or(|cur| rank_zone(&idx, &cur).is_lt())
             {
                 best_reverb_idx = Some(idx);
@@ -8451,16 +8503,19 @@ impl SoundVolumeManager {
         }
         if best_reverb_idx.is_none() {
             for &idx in &inside_indices {
-                if !self.volumes[idx].is_interior_zone()
-                    && self.volumes[idx].reverb_effect.is_some()
+                if self
+                    .volumes
+                    .get(idx)
+                    .is_some_and(|z| !z.is_interior_zone() && z.reverb_effect.is_some())
                     && best_reverb_idx.is_none_or(|cur| rank_zone(&idx, &cur).is_lt())
                 {
                     best_reverb_idx = Some(idx);
                 }
             }
         }
-        self.active_reverb_effect =
-            best_reverb_idx.and_then(|i| self.volumes[i].reverb_effect.clone());
+        self.active_reverb_effect = best_reverb_idx
+            .and_then(|i| self.volumes.get(i))
+            .and_then(|z| z.reverb_effect.clone());
         engine.set_indoor_reverb_effect(self.active_reverb_effect.as_deref());
 
         // 2. Update multi-layer `WillowReplicatedAmbientSound` beds and periodic `RanSeqCntr` gust layers.
@@ -8497,7 +8552,7 @@ impl SoundVolumeManager {
                 continue;
             }
             let dist = sqrt_f64(dist_sq) as f32;
-            if dist > max_r {
+            if !dist.is_finite() || dist > max_r {
                 continue;
             }
             // Wide-area blizzard emitters (e.g. r = 125,000 uu) stay near full gain across the map,
@@ -8530,7 +8585,9 @@ impl SoundVolumeManager {
             .retain(|&(idx, _), _| desired_replicated.contains_key(&idx));
 
         for (idx, target_gain) in desired_replicated {
-            let rep = &self.replicated_sounds[idx];
+            let Some(rep) = self.replicated_sounds.get(idx) else {
+                continue;
+            };
             let event = rep.play_event.as_deref().unwrap_or_default();
             let has_loop = self.active_replicated.contains_key(&idx);
             let has_gust = self
@@ -8659,8 +8716,10 @@ impl SoundVolumeManager {
         //    interior volume cleanly fades out and stops its voice even if `weather_exposure` stays 0.0.
         let env_alpha = if dt > 0.0 {
             (dt / (SOUND_VOLUME_CROSSFADE_TAU_SEC + dt)).clamp(0.0, 1.0)
-        } else {
+        } else if dt_is_exact_zero {
             1.0
+        } else {
+            0.0
         };
         let mut desired_volumes: BTreeMap<usize, f32> = BTreeMap::new();
         for (idx, zone) in self.volumes.iter().enumerate() {
@@ -8681,12 +8740,22 @@ impl SoundVolumeManager {
             let max_occ = active_interior_indices
                 .iter()
                 .filter(|&&i_idx| i_idx != idx)
-                .filter_map(|&i_idx| self.volumes[i_idx].occlusion_for_volume(&zone.actor_path))
+                .filter_map(|&i_idx| {
+                    self.volumes
+                        .get(i_idx)
+                        .and_then(|v| v.occlusion_for_volume(&zone.actor_path))
+                })
                 .fold(0.0_f32, f32::max);
             let target_gain = if is_interior {
                 let suppressed_by_nested_interior = inside && max_occ >= 0.99;
                 let effective_inside = inside && !suppressed_by_nested_interior;
-                let prev_env = self.volume_envelopes.get(&idx).copied().unwrap_or(0.0);
+                let prev_env = self
+                    .volume_envelopes
+                    .get(&idx)
+                    .copied()
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0)
+                    .clamp(0.0, 1.0);
                 let target_env = if effective_inside {
                     (1.0 - max_occ).clamp(0.0, 1.0)
                 } else {
@@ -8694,13 +8763,15 @@ impl SoundVolumeManager {
                 };
                 let next_env = if dt > 0.0 {
                     let stepped = prev_env + (target_env - prev_env) * env_alpha;
-                    if (stepped - target_env).abs() <= 1e-3 {
+                    if !stepped.is_finite() || (stepped - target_env).abs() <= 1e-3 {
                         target_env
                     } else {
                         stepped.clamp(0.0, 1.0)
                     }
-                } else {
+                } else if dt_is_exact_zero {
                     target_env
+                } else {
+                    prev_env
                 };
                 if next_env <= 0.01 && !effective_inside {
                     self.volume_envelopes.remove(&idx);
@@ -8740,7 +8811,9 @@ impl SoundVolumeManager {
             .retain(|&(idx, _), _| desired_volumes.contains_key(&idx));
 
         for (idx, target_gain) in desired_volumes {
-            let zone = &self.volumes[idx];
+            let Some(zone) = self.volumes.get(idx) else {
+                continue;
+            };
             let event = zone.ambient_sound_event.as_deref().unwrap_or_default();
             let is_interior = zone.is_interior_zone();
             let has_loop = self.active_volumes.contains_key(&idx);

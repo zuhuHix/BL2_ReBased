@@ -5357,6 +5357,24 @@ impl PlayAudioBridge {
         )
     }
 
+    /// Cancels any in-flight [`PlayAudioCue::FfylHeartbeat`] background pre-warm thread cleanly
+    /// (e.g. on map travel). If the clip was not already [`FfylPrewarmState::Ready`], resets the
+    /// lifecycle state back to [`FfylPrewarmState::Idle`] so a subsequent gameplay map can launch a
+    /// fresh pre-warm without wedging in [`FfylPrewarmState::Unavailable`].
+    pub fn cancel_ffyl_heartbeat_prewarm(&mut self) {
+        if let Some(mut handle) = self.ffyl_prewarm.take() {
+            handle.shutdown.store(true, Ordering::Release);
+            if let Some(join_handle) = handle.join_handle.take() {
+                let _ = join_handle.join();
+            }
+        }
+        let cur = self.ffyl_prewarm_state.load(Ordering::Acquire);
+        if cur != FFYL_PREWARM_STATE_READY {
+            self.ffyl_prewarm_state
+                .store(FFYL_PREWARM_STATE_IDLE, Ordering::Release);
+        }
+    }
+
     /// Waits for any in-flight [`PlayAudioCue::FfylHeartbeat`] background pre-warm thread to exit,
     /// drains its decoded clip into [`AudioEngine`]'s bounded clip cache, and returns the settled
     /// [`FfylPrewarmState`]. Intended for deterministic tests and diagnostics.
@@ -6646,7 +6664,18 @@ impl PlayAudioBridge {
         self.last_down_phase = cur_phase;
 
         if !self.last_second_wind_active && snap.second_wind_active {
+            self.low_health_heartbeat_active = false;
+            self.heartbeat_elapsed_sec = 0.0;
+            self.last_heartbeat_gain = 0.0;
+            self.cue_cooldowns.remove(&PlayAudioCue::FfylHeartbeat);
             self.dispatch_frame_cue(PlayAudioCue::SecondWind);
+        } else if self.last_down_phase == DownPhase::Downed && cur_phase == DownPhase::Alive {
+            // Cancel any pending FFYL heartbeat accumulator immediately on revive, even if HUD
+            // health is omitted or sits inside the 25..30% hysteresis band.
+            self.low_health_heartbeat_active = false;
+            self.heartbeat_elapsed_sec = 0.0;
+            self.last_heartbeat_gain = 0.0;
+            self.cue_cooldowns.remove(&PlayAudioCue::FfylHeartbeat);
         }
         self.last_second_wind_active = snap.second_wind_active;
     }
@@ -6904,6 +6933,9 @@ impl PlayAudioBridge {
         } else {
             0.0
         };
+        if !self.heartbeat_elapsed_sec.is_finite() || self.heartbeat_elapsed_sec < 0.0 {
+            self.heartbeat_elapsed_sec = 0.0;
+        }
 
         if cur_phase == DownPhase::Downed {
             self.low_health_heartbeat_active = false;
@@ -7266,7 +7298,11 @@ impl PlayAudioBridge {
     pub fn set_soundscape(&mut self, soundscape: ow_assets::sound_volumes::MapSoundscapeExtraction) {
         self.sound_volumes.stop_all(&mut self.engine);
         self.sound_volumes.set_soundscape(soundscape);
+        self.cancel_ffyl_heartbeat_prewarm();
         self.reset_health_audio_state();
+        self.last_down_phase = DownPhase::Alive;
+        self.last_second_wind_active = false;
+        self.cue_cooldowns.remove(&PlayAudioCue::FfylHeartbeat);
         self.reset_combat_music_state();
     }
 

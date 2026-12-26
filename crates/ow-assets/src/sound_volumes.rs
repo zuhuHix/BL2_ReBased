@@ -170,7 +170,12 @@ impl WwiseSoundVolumeZone {
             return false;
         }
         if let (Some(lo), Some(hi)) = (self.bounds_min, self.bounds_max) {
-            if !lo.iter().all(|v| v.is_finite()) || !hi.iter().all(|v| v.is_finite()) {
+            if !lo.iter().all(|v| v.is_finite())
+                || !hi.iter().all(|v| v.is_finite())
+                || lo[0] > hi[0]
+                || lo[1] > hi[1]
+                || lo[2] > hi[2]
+            {
                 return false;
             }
             let pad = if self.convex_hulls.is_empty() { 1e-2 } else { 1.0 };
@@ -189,9 +194,13 @@ impl WwiseSoundVolumeZone {
         }
         if !self.convex_hulls.is_empty() {
             for brush in &self.convex_hulls {
-                if brush.planes.len() > MAX_HULL_PLANES
+                if brush.planes.is_empty()
+                    || brush.planes.len() > MAX_HULL_PLANES
                     || !brush.lo.iter().all(|v| v.is_finite())
                     || !brush.hi.iter().all(|v| v.is_finite())
+                    || brush.lo[0] > brush.hi[0]
+                    || brush.lo[1] > brush.hi[1]
+                    || brush.lo[2] > brush.hi[2]
                 {
                     continue;
                 }
@@ -205,8 +214,14 @@ impl WwiseSoundVolumeZone {
                     continue;
                 }
                 let inside = brush.planes.iter().all(|plane| {
+                    let norm_sq = plane.n[0] * plane.n[0]
+                        + plane.n[1] * plane.n[1]
+                        + plane.n[2] * plane.n[2];
+                    if !norm_sq.is_finite() || norm_sq <= 1e-12 || !plane.d.is_finite() {
+                        return false;
+                    }
                     let dot = plane.n[0] * pos[0] + plane.n[1] * pos[1] + plane.n[2] * pos[2];
-                    dot.is_finite() && plane.d.is_finite() && dot <= plane.d + 1e-2
+                    dot.is_finite() && dot <= plane.d + 1e-2
                 });
                 if inside {
                     return true;
@@ -275,10 +290,13 @@ impl WwiseSoundVolumeZone {
     /// via `SuppressedEnvironments` (`1.0`) or `OccludedVolumes` (`max_occlusion`), or `None` if
     /// `other_actor_path` is not suppressed or occluded by this zone.
     pub fn occlusion_for_volume(&self, other_actor_path: &str) -> Option<f32> {
+        if other_actor_path.is_empty() {
+            return None;
+        }
         if self
             .suppressed_environments
             .iter()
-            .any(|p| p.eq_ignore_ascii_case(other_actor_path))
+            .any(|p| !p.is_empty() && p.eq_ignore_ascii_case(other_actor_path))
         {
             return Some(1.0);
         }
@@ -287,7 +305,7 @@ impl WwiseSoundVolumeZone {
             if occ
                 .sound_volume_path
                 .as_deref()
-                .is_some_and(|p| p.eq_ignore_ascii_case(other_actor_path))
+                .is_some_and(|p| !p.is_empty() && p.eq_ignore_ascii_case(other_actor_path))
             {
                 let v = if occ.max_occlusion.is_finite() {
                     occ.max_occlusion.clamp(0.0, 1.0)
@@ -325,8 +343,16 @@ fn innermost_interior_zone<'a>(
         .filter_map(|&idx| volumes.get(idx))
         .filter(|z| z.is_interior_zone())
         .min_by(|a, b| {
-            let ra = if a.radius_uu.is_finite() { a.radius_uu } else { f32::MAX };
-            let rb = if b.radius_uu.is_finite() { b.radius_uu } else { f32::MAX };
+            let ra = if a.radius_uu.is_finite() && a.radius_uu > 0.0 {
+                a.radius_uu
+            } else {
+                f32::MAX
+            };
+            let rb = if b.radius_uu.is_finite() && b.radius_uu > 0.0 {
+                b.radius_uu
+            } else {
+                f32::MAX
+            };
             ra.total_cmp(&rb).then_with(|| a.actor_path.cmp(&b.actor_path))
         })
 }
