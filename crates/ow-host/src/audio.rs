@@ -40,7 +40,7 @@ pub use ow_assets::sound_volumes::{
     DEFAULT_DIFFERENT_ROOM_OCCLUSION, DEFAULT_INDOOR_OUTDOOR_OCCLUSION,
     compute_sound_volume_occlusion,
 };
-use ow_core::num::{cos_f64, sin_f64, sqrt_f64};
+use ow_core::num::{cos_f64, exp_f64, sin_f64, sqrt_f64};
 use ww2ogg::{CodebookLibrary, ForcePacketFormat, WwiseRiffVorbis};
 
 /// Maximum number of concurrent one-shot voices in [`AudioMixer`].
@@ -2942,6 +2942,223 @@ pub fn compute_spatial_3d(
         pan,
         left_gain: sanitize_gain(scaled_gain * pan_l, MAX_VOICE_GAIN),
         right_gain: sanitize_gain(scaled_gain * pan_r, MAX_VOICE_GAIN),
+    }
+}
+
+/// Near distance (Unreal Units) below which outdoor air absorption leaves high frequencies unmuffled
+/// (`20,000 Hz`; **UNVERIFIED** host DSP tuning).
+pub const AIR_ABSORPTION_NEAR_DISTANCE_UU: f32 = 1_500.0;
+
+/// Characteristic far distance (Unreal Units) across Pandora snow valleys over which outdoor air
+/// absorption rolls off high frequencies steeply (**UNVERIFIED** host DSP tuning).
+pub const AIR_ABSORPTION_FAR_DISTANCE_UU: f32 = 18_000.0;
+
+/// Full-bandwidth bypass cutoff (Hz) returned for near-field sources (**UNVERIFIED** host DSP tuning).
+pub const AIR_ABSORPTION_MAX_LPF_HZ: f32 = 20_000.0;
+
+/// Minimum distant low-pass cutoff floor (Hz) so far-field shots/explosions keep an audible muffled
+/// rumble (**UNVERIFIED** host DSP tuning).
+pub const AIR_ABSORPTION_MIN_LPF_HZ: f32 = 1_200.0;
+
+/// Exponential rolloff steepness across `[AIR_ABSORPTION_NEAR_DISTANCE_UU, AIR_ABSORPTION_FAR_DISTANCE_UU]`
+/// (**UNVERIFIED** host DSP tuning).
+pub const AIR_ABSORPTION_DECAY_RATE: f64 = 3.2;
+
+/// Zero-allocation distance air-absorption low-pass filter cutoff (Hz) for distant gunshots,
+/// explosions, and world impacts across open valleys (`> 1,500 uu`; **UNVERIFIED** host DSP curve).
+///
+/// - Smoothly and monotonically rolls off from [`AIR_ABSORPTION_MAX_LPF_HZ`] (`20,000 Hz` at
+///   `<= 1,500 uu`) toward [`AIR_ABSORPTION_MIN_LPF_HZ`] (`1,200 Hz` in the far field).
+/// - Strict NaN/Inf/negative guards:
+///   - `NaN` returns [`AIR_ABSORPTION_MAX_LPF_HZ`] (safe finite bypass).
+///   - Negative or `-Inf` returns [`AIR_ABSORPTION_MAX_LPF_HZ`].
+///   - `+Inf` returns [`AIR_ABSORPTION_MIN_LPF_HZ`] (maximum atmospheric absorption).
+/// - Flushes subnormal intermediates/output via [`flush_denormal`] for mixer hot-path safety.
+#[inline]
+pub fn compute_distance_air_absorption_lpf_hz(distance_uu: f32) -> f32 {
+    if distance_uu.is_nan() {
+        return AIR_ABSORPTION_MAX_LPF_HZ;
+    }
+    if distance_uu == f32::INFINITY {
+        return AIR_ABSORPTION_MIN_LPF_HZ;
+    }
+    if !distance_uu.is_finite() || distance_uu <= AIR_ABSORPTION_NEAR_DISTANCE_UU {
+        return AIR_ABSORPTION_MAX_LPF_HZ;
+    }
+    let span = f64::from(AIR_ABSORPTION_FAR_DISTANCE_UU - AIR_ABSORPTION_NEAR_DISTANCE_UU);
+    let t = (f64::from(distance_uu) - f64::from(AIR_ABSORPTION_NEAR_DISTANCE_UU)) / span;
+    let decay = flush_denormal(exp_f64(-AIR_ABSORPTION_DECAY_RATE * t.max(0.0)) as f32);
+    let hz = AIR_ABSORPTION_MIN_LPF_HZ
+        + (AIR_ABSORPTION_MAX_LPF_HZ - AIR_ABSORPTION_MIN_LPF_HZ) * decay;
+    flush_denormal(hz).clamp(AIR_ABSORPTION_MIN_LPF_HZ, AIR_ABSORPTION_MAX_LPF_HZ)
+}
+
+/// Idle engine fundamental pitch (Hz) for an `Outrunner` (`LightRunner`) (**UNVERIFIED** host synth).
+pub const OUTRUNNER_IDLE_RPM_HZ: f32 = 58.0;
+/// Redline engine fundamental pitch (Hz) for an `Outrunner` (`LightRunner`) (**UNVERIFIED** host synth).
+pub const OUTRUNNER_MAX_RPM_HZ: f32 = 215.0;
+/// Extra engine fundamental pitch (Hz) added under `Outrunner` turbo boost (**UNVERIFIED** host synth).
+pub const OUTRUNNER_BOOST_RPM_BONUS_HZ: f32 = 62.0;
+
+/// Idle engine fundamental pitch (Hz) for a `BanditTechnical` (**UNVERIFIED** host synth).
+pub const BANDIT_TECH_IDLE_RPM_HZ: f32 = 42.0;
+/// Redline engine fundamental pitch (Hz) for a `BanditTechnical` (**UNVERIFIED** host synth).
+pub const BANDIT_TECH_MAX_RPM_HZ: f32 = 152.0;
+/// Extra engine fundamental pitch (Hz) added under `BanditTechnical` turbo boost (**UNVERIFIED** host synth).
+pub const BANDIT_TECH_BOOST_RPM_BONUS_HZ: f32 = 44.0;
+
+/// Vehicle chassis profile for procedural engine / turbo-boost / skid synthesis (**UNVERIFIED**
+/// host DSP mapping matching `Outrunner` / `BanditTechnical` state).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum VehicleEngineChassis {
+    /// Nimble Outrunner (`LightRunner`): higher revving engine tone and brighter turbo spool.
+    #[default]
+    Outrunner,
+    /// Heavy Bandit Technical: deeper low-end growl and heavier turbo pitch.
+    BanditTechnical,
+}
+
+#[inline]
+fn sanitize_unit_f32(v: f32) -> f32 {
+    if v.is_finite() {
+        flush_denormal(v.clamp(0.0, 1.0))
+    } else {
+        0.0
+    }
+}
+
+/// Zero-allocation, finite-guarded, `Send + Sync` synthesis parameters for procedural vehicle
+/// engine rumble, turbo-boost whine, and tire-skid screech (**UNVERIFIED** host DSP tuning against
+/// running `Borderlands2.exe`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleEngineAudioParams {
+    /// Normalized vehicle speed ratio in `0.0..=1.0`.
+    pub speed_ratio_01: f32,
+    /// Normalized throttle engagement in `0.0..=1.0`.
+    pub throttle_01: f32,
+    /// Whether turbo/afterburner boost is currently engaged.
+    pub boost_active: bool,
+    /// Synthesized engine fundamental pitch (Hz), finite and bounded (**UNVERIFIED** host synth).
+    pub rpm_pitch_hz: f32,
+    /// Synthesized turbocharger/afterburner whine linear gain in `0.0..=1.0` (**UNVERIFIED** host synth).
+    pub turbo_whine_gain: f32,
+    /// Synthesized tire-skid / powerslide screech linear gain in `0.0..=1.0` (**UNVERIFIED** host synth).
+    pub skid_screech_gain: f32,
+}
+
+impl Default for VehicleEngineAudioParams {
+    fn default() -> Self {
+        Self::from_vehicle_state(VehicleEngineChassis::Outrunner, 0.0, 0.0, false, 0.0)
+    }
+}
+
+impl VehicleEngineAudioParams {
+    /// Computes finite-guarded, denormal-flushed engine, turbo-whine, and tire-skid audio synth
+    /// parameters for `chassis` from normalized driving inputs (**UNVERIFIED** host DSP curve).
+    #[inline]
+    pub fn from_vehicle_state(
+        chassis: VehicleEngineChassis,
+        speed_ratio_01: f32,
+        throttle_01: f32,
+        boost_active: bool,
+        lateral_slip_01: f32,
+    ) -> Self {
+        let speed = sanitize_unit_f32(speed_ratio_01);
+        let throttle = sanitize_unit_f32(throttle_01);
+        let slip = sanitize_unit_f32(lateral_slip_01);
+
+        let (idle_hz, max_hz, boost_bonus_hz) = match chassis {
+            VehicleEngineChassis::Outrunner => (
+                OUTRUNNER_IDLE_RPM_HZ,
+                OUTRUNNER_MAX_RPM_HZ,
+                OUTRUNNER_BOOST_RPM_BONUS_HZ,
+            ),
+            VehicleEngineChassis::BanditTechnical => (
+                BANDIT_TECH_IDLE_RPM_HZ,
+                BANDIT_TECH_MAX_RPM_HZ,
+                BANDIT_TECH_BOOST_RPM_BONUS_HZ,
+            ),
+        };
+
+        let load = (0.68 * speed + 0.32 * throttle).clamp(0.0, 1.0);
+        let boost_hz = if boost_active { boost_bonus_hz } else { 0.0 };
+        let rpm_pitch_hz =
+            flush_denormal(idle_hz + (max_hz - idle_hz) * load + boost_hz)
+                .clamp(idle_hz, max_hz + boost_bonus_hz);
+
+        let turbo_whine_gain = if boost_active {
+            sanitize_unit_f32(0.55 + 0.45 * speed)
+        } else {
+            sanitize_unit_f32(0.18 * speed * throttle)
+        };
+
+        let skid_speed_gate = (speed * 1.15).clamp(0.0, 1.0);
+        let skid_screech_gain = sanitize_unit_f32(slip * skid_speed_gate);
+
+        Self {
+            speed_ratio_01: speed,
+            throttle_01: throttle,
+            boost_active,
+            rpm_pitch_hz,
+            turbo_whine_gain,
+            skid_screech_gain,
+        }
+    }
+
+    /// Convenience builder for an `Outrunner` (`LightRunner`) chassis state.
+    #[inline]
+    pub fn from_outrunner(
+        speed_ratio_01: f32,
+        throttle_01: f32,
+        boost_active: bool,
+        lateral_slip_01: f32,
+    ) -> Self {
+        Self::from_vehicle_state(
+            VehicleEngineChassis::Outrunner,
+            speed_ratio_01,
+            throttle_01,
+            boost_active,
+            lateral_slip_01,
+        )
+    }
+
+    /// Convenience builder for a `BanditTechnical` chassis state.
+    #[inline]
+    pub fn from_bandit_technical(
+        speed_ratio_01: f32,
+        throttle_01: f32,
+        boost_active: bool,
+        lateral_slip_01: f32,
+    ) -> Self {
+        Self::from_vehicle_state(
+            VehicleEngineChassis::BanditTechnical,
+            speed_ratio_01,
+            throttle_01,
+            boost_active,
+            lateral_slip_01,
+        )
+    }
+
+    /// Returns a sanitized copy with every numeric field guaranteed finite, clamped, and
+    /// denormal-flushed.
+    #[inline]
+    pub fn sanitized(self) -> Self {
+        let rpm = if self.rpm_pitch_hz.is_finite() {
+            flush_denormal(self.rpm_pitch_hz.clamp(
+                BANDIT_TECH_IDLE_RPM_HZ,
+                OUTRUNNER_MAX_RPM_HZ + OUTRUNNER_BOOST_RPM_BONUS_HZ,
+            ))
+        } else {
+            OUTRUNNER_IDLE_RPM_HZ
+        };
+        Self {
+            speed_ratio_01: sanitize_unit_f32(self.speed_ratio_01),
+            throttle_01: sanitize_unit_f32(self.throttle_01),
+            boost_active: self.boost_active,
+            rpm_pitch_hz: rpm,
+            turbo_whine_gain: sanitize_unit_f32(self.turbo_whine_gain),
+            skid_screech_gain: sanitize_unit_f32(self.skid_screech_gain),
+        }
     }
 }
 

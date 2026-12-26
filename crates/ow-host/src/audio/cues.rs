@@ -419,6 +419,16 @@ pub enum PlayAudioCue {
     SkillRespecWhoosh,
     BadassEnemySpawnHorn,
     SuicidePsychoBeep,
+    // Wave 24 first-hour combat feedback stereo cues (LevelUpFanfare already exists in Wave 14).
+    CritHitDing,
+    ShieldBreakShatter,
+    ShieldRechargeHum,
+    LowHealthHeartbeat,
+    BadassRankChime,
+    SecondWindSurge,
+    KillSkillProc,
+    VendorBuybackChime,
+    BoulderMidairShatter,
 }
 
 impl PlayAudioCue {
@@ -629,6 +639,36 @@ impl PlayAudioCue {
         PlayAudioCue::SuicidePsychoBeep,
     ];
 
+    /// Wave 24 new [`PlayAudioCue`] variants (9 variants added beyond Wave 20;
+    /// [`PlayAudioCue::LevelUpFanfare`] already resides in [`Self::ALL_W14`] and joins them in
+    /// [`Self::WAVE24_SYNTH_CUES`]).
+    pub const ALL_W24: &'static [PlayAudioCue] = &[
+        PlayAudioCue::CritHitDing,
+        PlayAudioCue::ShieldBreakShatter,
+        PlayAudioCue::ShieldRechargeHum,
+        PlayAudioCue::LowHealthHeartbeat,
+        PlayAudioCue::BadassRankChime,
+        PlayAudioCue::SecondWindSurge,
+        PlayAudioCue::KillSkillProc,
+        PlayAudioCue::VendorBuybackChime,
+        PlayAudioCue::BoulderMidairShatter,
+    ];
+
+    /// All 10 Wave 24 combat feedback stereo cues that provide cached procedural stereo synth
+    /// fallbacks via [`synthesize_cue_fallback_clip`] (**UNVERIFIED** host synth stand-in).
+    pub const WAVE24_SYNTH_CUES: &'static [PlayAudioCue] = &[
+        PlayAudioCue::CritHitDing,
+        PlayAudioCue::ShieldBreakShatter,
+        PlayAudioCue::ShieldRechargeHum,
+        PlayAudioCue::LowHealthHeartbeat,
+        PlayAudioCue::LevelUpFanfare,
+        PlayAudioCue::BadassRankChime,
+        PlayAudioCue::SecondWindSurge,
+        PlayAudioCue::KillSkillProc,
+        PlayAudioCue::VendorBuybackChime,
+        PlayAudioCue::BoulderMidairShatter,
+    ];
+
     /// Maps this cue to its [`VoicePriority`] tier for [`crate::audio::AudioMixer`] polyphony capping
     /// (**UNVERIFIED** host policy).
     pub const fn voice_priority(self) -> VoicePriority {
@@ -650,6 +690,11 @@ impl PlayAudioCue {
             | PlayAudioCue::MoxxiTipChime
             | PlayAudioCue::QuickChangeChime
             | PlayAudioCue::SkillRespecWhoosh
+            | PlayAudioCue::ShieldBreakShatter
+            | PlayAudioCue::LowHealthHeartbeat
+            | PlayAudioCue::BadassRankChime
+            | PlayAudioCue::SecondWindSurge
+            | PlayAudioCue::VendorBuybackChime
             | PlayAudioCue::RespawnWarp
             | PlayAudioCue::SkillSpend
             | PlayAudioCue::FastTravelWarp => VoicePriority::CriticalUi,
@@ -663,7 +708,8 @@ impl PlayAudioCue {
             | PlayAudioCue::FlyntFlameGrateWhoosh
             | PlayAudioCue::BarrelDetonateElemental
             | PlayAudioCue::BadassEnemySpawnHorn
-            | PlayAudioCue::SuicidePsychoBeep => VoicePriority::BossAndThreat,
+            | PlayAudioCue::SuicidePsychoBeep
+            | PlayAudioCue::BoulderMidairShatter => VoicePriority::BossAndThreat,
             c if c.is_footstep() => VoicePriority::FootstepFoley,
             PlayAudioCue::Jump | PlayAudioCue::Land => VoicePriority::FootstepFoley,
             PlayAudioCue::DoorOpen
@@ -944,6 +990,15 @@ impl PlayAudioCue {
             PlayAudioCue::SkillRespecWhoosh => "skill_respec_whoosh",
             PlayAudioCue::BadassEnemySpawnHorn => "badass_enemy_spawn_horn",
             PlayAudioCue::SuicidePsychoBeep => "suicide_psycho_beep",
+            PlayAudioCue::CritHitDing => "crit_hit_ding",
+            PlayAudioCue::ShieldBreakShatter => "shield_break_shatter",
+            PlayAudioCue::ShieldRechargeHum => "shield_recharge_hum",
+            PlayAudioCue::LowHealthHeartbeat => "low_health_heartbeat",
+            PlayAudioCue::BadassRankChime => "badass_rank_chime",
+            PlayAudioCue::SecondWindSurge => "second_wind_surge",
+            PlayAudioCue::KillSkillProc => "kill_skill_proc",
+            PlayAudioCue::VendorBuybackChime => "vendor_buyback_chime",
+            PlayAudioCue::BoulderMidairShatter => "boulder_midair_shatter",
         }
     }
 }
@@ -1647,6 +1702,43 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
             "Ak_Play_UI_Alert_CoOp_Ding",
             "Ak_Play_UI_Shield_Power_Down",
         ],
+        // Wave 24 combat feedback candidate events (UNVERIFIED host stand-in routing).
+        PlayAudioCue::CritHitDing => &[
+            "Ak_Play_Imp_Bullets_Crit",
+            "Ak_Play_UI_Alert_CoOp_Ding",
+        ],
+        PlayAudioCue::ShieldBreakShatter => &[
+            "Ak_Play_UI_Shield_Power_Down",
+            "Ak_Play_Imp_Break_Ice_Pile",
+        ],
+        PlayAudioCue::ShieldRechargeHum => &[
+            "Ak_Play_UI_Shield_Recharge",
+            "Ak_Play_UI_Shield_Confirm",
+        ],
+        PlayAudioCue::LowHealthHeartbeat => &[
+            "Ak_Play_FX_Player_LowHealth_Heartbeat",
+            "Ak_Play_UI_Alert_Low_Health",
+        ],
+        PlayAudioCue::BadassRankChime => &[
+            "Ak_Play_UI_Badass_Rank_Up",
+            "Ak_Play_UI_HUD_Token_Unlocked",
+        ],
+        PlayAudioCue::SecondWindSurge => &[
+            "Ak_Play_FX_Player_SecondWind",
+            "Ak_Play_UI_Alert_Level_Up",
+        ],
+        PlayAudioCue::KillSkillProc => &[
+            "Ak_Play_FX_Player_KillSkill_Proc",
+            "Ak_Play_UI_HUD_Token_Unlocked",
+        ],
+        PlayAudioCue::VendorBuybackChime => &[
+            "Ak_Play_UI_Vendor_Buy",
+            "Ak_Play_UI_Generic_InGame_Select",
+        ],
+        PlayAudioCue::BoulderMidairShatter => &[
+            "Ak_Play_Mon_BMong_Rock_Impact",
+            "Ak_Play_Imp_Debris_Rock_Med",
+        ],
     }
 }
 
@@ -1795,6 +1887,16 @@ pub const fn cue_default_gain(cue: PlayAudioCue) -> f32 {
         PlayAudioCue::SkillRespecWhoosh => 0.56,
         PlayAudioCue::BadassEnemySpawnHorn => 0.68,
         PlayAudioCue::SuicidePsychoBeep => 0.60,
+        // Wave 24 combat feedback stand-in gains (UNVERIFIED).
+        PlayAudioCue::CritHitDing => 0.56,
+        PlayAudioCue::ShieldBreakShatter => 0.60,
+        PlayAudioCue::ShieldRechargeHum => 0.42,
+        PlayAudioCue::LowHealthHeartbeat => 0.54,
+        PlayAudioCue::BadassRankChime => 0.58,
+        PlayAudioCue::SecondWindSurge => 0.64,
+        PlayAudioCue::KillSkillProc => 0.50,
+        PlayAudioCue::VendorBuybackChime => 0.46,
+        PlayAudioCue::BoulderMidairShatter => 0.58,
     }
 }
 
@@ -1805,25 +1907,29 @@ pub const fn cue_default_gain(cue: PlayAudioCue) -> f32 {
 /// Pre-Wave-14 cues return `0.0` for full backwards compatibility.
 pub const fn cue_cooldown_sec(cue: PlayAudioCue) -> f32 {
     match cue {
-        PlayAudioCue::HitmarkerShield | PlayAudioCue::HitmarkerBlocked => 0.035,
+        PlayAudioCue::HitmarkerShield | PlayAudioCue::HitmarkerBlocked | PlayAudioCue::CritHitDing => 0.035,
         PlayAudioCue::RiotShieldRicochet => 0.045,
-        PlayAudioCue::PileSmash => 0.060,
+        PlayAudioCue::PileSmash | PlayAudioCue::BoulderMidairShatter => 0.060,
         PlayAudioCue::ShieldAbsorb
         | PlayAudioCue::ShieldSpikeZap
         | PlayAudioCue::ShieldBoosterDrop
         | PlayAudioCue::SweetReleaseHealOrb => 0.080,
         PlayAudioCue::BarrelDetonateElemental | PlayAudioCue::SuicidePsychoBeep => 0.090,
-        PlayAudioCue::PhaselockConvergePull | PlayAudioCue::PhaselockRuinBurst => 0.100,
-        PlayAudioCue::BarrelLeakHiss | PlayAudioCue::CloudKillAcid => 0.120,
+        PlayAudioCue::PhaselockConvergePull | PlayAudioCue::PhaselockRuinBurst | PlayAudioCue::KillSkillProc => 0.100,
+        PlayAudioCue::BarrelLeakHiss | PlayAudioCue::CloudKillAcid | PlayAudioCue::VendorBuybackChime => 0.120,
         PlayAudioCue::SlotMachineSpin
         | PlayAudioCue::MoxxiTipChime
-        | PlayAudioCue::QuickChangeChime => 0.150,
-        PlayAudioCue::FlyntFlameGrateWhoosh | PlayAudioCue::SkillRespecWhoosh => 0.250,
+        | PlayAudioCue::QuickChangeChime
+        | PlayAudioCue::ShieldBreakShatter => 0.150,
+        PlayAudioCue::ShieldRechargeHum => 0.200,
+        PlayAudioCue::FlyntFlameGrateWhoosh | PlayAudioCue::SkillRespecWhoosh | PlayAudioCue::BadassRankChime => 0.250,
         PlayAudioCue::LevelUpFanfare
         | PlayAudioCue::BadassRankUp
         | PlayAudioCue::ChallengeCompleted
         | PlayAudioCue::SlotMachineJackpot
-        | PlayAudioCue::GoldenChestOpen => 0.300,
+        | PlayAudioCue::GoldenChestOpen
+        | PlayAudioCue::SecondWindSurge => 0.300,
+        PlayAudioCue::LowHealthHeartbeat => 0.350,
         PlayAudioCue::BadassEnemySpawnHorn => 0.400,
         _ => 0.0,
     }
@@ -1851,9 +1957,9 @@ fn synth_env_ad(t: f64, attack: f64, duration: f64) -> f64 {
 }
 
 /// Synthesizes a distinct, finite-clamped stereo `f32` fallback [`PcmClip`] for each of the 15
-/// [`PlayAudioCue::WAVE14_SYNTH_CUES`] and 12 [`PlayAudioCue::WAVE20_SYNTH_CUES`] when no installed
-/// Wwise bank event resolves (**UNVERIFIED** pure-Rust procedural stand-in; zero external crates,
-/// zero panics).
+/// [`PlayAudioCue::WAVE14_SYNTH_CUES`], 12 [`PlayAudioCue::WAVE20_SYNTH_CUES`], and 10
+/// [`PlayAudioCue::WAVE24_SYNTH_CUES`] when no installed Wwise bank event resolves (**UNVERIFIED**
+/// pure-Rust procedural stand-in; zero external crates, zero panics).
 ///
 /// Returns `None` for unsupported cues or when `sample_rate == 0`.
 pub fn synthesize_cue_fallback_clip(cue: PlayAudioCue, sample_rate: u32) -> Option<PcmClip> {
@@ -1889,6 +1995,15 @@ pub fn synthesize_cue_fallback_clip(cue: PlayAudioCue, sample_rate: u32) -> Opti
         PlayAudioCue::SkillRespecWhoosh => 0.400,
         PlayAudioCue::BadassEnemySpawnHorn => 0.520,
         PlayAudioCue::SuicidePsychoBeep => 0.140,
+        PlayAudioCue::CritHitDing => 0.110,
+        PlayAudioCue::ShieldBreakShatter => 0.260,
+        PlayAudioCue::ShieldRechargeHum => 0.340,
+        PlayAudioCue::LowHealthHeartbeat => 0.320,
+        PlayAudioCue::BadassRankChime => 0.300,
+        PlayAudioCue::SecondWindSurge => 0.480,
+        PlayAudioCue::KillSkillProc => 0.180,
+        PlayAudioCue::VendorBuybackChime => 0.210,
+        PlayAudioCue::BoulderMidairShatter => 0.290,
         _ => return None,
     };
     let frames = ((duration_sec * f64::from(sr)).round() as usize).clamp(64, 96_000);
@@ -2221,6 +2336,110 @@ pub fn synthesize_cue_fallback_clip(cue: PlayAudioCue, sample_rate: u32) -> Opti
                 let v = tone * (p0 + p1) * 0.84;
                 (v, v)
             }
+            // Crisp crystalline critical-hit ding (C7 + G7 bell overtones + faint sparkle).
+            PlayAudioCue::CritHitDing => {
+                let env = synth_env_ad(t, 0.0015, duration_sec);
+                let bell = 0.54 * sin_f64(tau * 2_093.00 * t)
+                    + 0.30 * sin_f64(tau * 3_135.96 * t)
+                    + 0.16 * sin_f64(tau * 4_186.01 * t);
+                let l = bell * env * 0.86;
+                let r = bell * env * 0.82 * (0.96 + 0.04 * cos_f64(tau * 24.0 * t));
+                (l, r)
+            }
+            // Glassy shield-break shatter (descending energy drop + high-passed shard burst + tinks).
+            PlayAudioCue::ShieldBreakShatter => {
+                let frac = (t / duration_sec).clamp(0.0, 1.0);
+                let inv = 1.0 - frac;
+                let drop_hz = 190.0 + 1_430.0 * inv * inv;
+                phase_a += tau * drop_hz * dt;
+                let n = lcg_noise(&mut rng);
+                lp_state += 0.22 * (n - lp_state);
+                let hp = n - lp_state;
+                let shard0 = synth_env_ad(t - 0.015, 0.001, 0.075) * sin_f64(tau * 3_200.0 * t);
+                let shard1 = synth_env_ad(t - 0.055, 0.001, 0.085) * sin_f64(tau * 2_480.0 * t);
+                let env = synth_env_ad(t, 0.002, duration_sec);
+                let l = (0.48 * sin_f64(phase_a) + 0.42 * hp) * env + 0.28 * shard0;
+                let r = (0.48 * sin_f64(phase_a + 0.22) + 0.42 * hp) * env + 0.28 * shard1;
+                (l * 0.82, r * 0.82)
+            }
+            // Warm rising shield-recharge hum (180 Hz -> 420 Hz with octave chorus detune).
+            PlayAudioCue::ShieldRechargeHum => {
+                let frac = (t / duration_sec).clamp(0.0, 1.0);
+                let hum_hz = 180.0 + 240.0 * frac * (1.8 - 0.8 * frac);
+                phase_a += tau * hum_hz * dt;
+                phase_b += tau * (hum_hz * 2.005) * dt;
+                let swell = sin_f64(std::f64::consts::PI * frac);
+                let l = (0.62 * sin_f64(phase_a) + 0.34 * sin_f64(phase_b)) * swell * 0.78;
+                let r = (0.62 * sin_f64(phase_a + 0.20) + 0.34 * sin_f64(phase_b - 0.14)) * swell * 0.78;
+                (l, r)
+            }
+            // Visceral low-health lub-dub double heartbeat thump (64 Hz + 56 Hz damped pulses).
+            PlayAudioCue::LowHealthHeartbeat => {
+                let lub_env = synth_env_ad(t, 0.012, 0.125);
+                let dub_env = synth_env_ad(t - 0.155, 0.010, 0.140);
+                let lub = lub_env * (0.78 * sin_f64(tau * 64.0 * t) + 0.22 * sin_f64(tau * 128.0 * t));
+                let dub = dub_env * (0.76 * sin_f64(tau * 56.0 * (t - 0.155)) + 0.24 * sin_f64(tau * 112.0 * (t - 0.155)));
+                let v = (lub * 0.90 + dub * 0.72) * 0.88;
+                (v, v)
+            }
+            // Gleaming Badass Rank token chime (D5 -> A5 -> D6 bell triad).
+            PlayAudioCue::BadassRankChime => {
+                let n0 = synth_env_ad(t, 0.004, 0.16) * (0.74 * sin_f64(tau * 587.33 * t) + 0.26 * sin_f64(tau * 1_761.99 * t));
+                let n1 = synth_env_ad(t - 0.070, 0.004, 0.18) * (0.74 * sin_f64(tau * 880.00 * (t - 0.070)) + 0.26 * sin_f64(tau * 2_640.00 * (t - 0.070)));
+                let n2 = synth_env_ad(t - 0.140, 0.005, 0.16) * (0.76 * sin_f64(tau * 1_174.66 * (t - 0.140)) + 0.24 * sin_f64(tau * 2_349.32 * (t - 0.140)));
+                let v = (n0 * 0.44 + n1 * 0.48 + n2 * 0.56) * 0.80;
+                (v * 0.97, v * 1.03)
+            }
+            // Heroic Second Wind revival surge (rising power whoosh + E major chord bloom).
+            PlayAudioCue::SecondWindSurge => {
+                let frac = (t / duration_sec).clamp(0.0, 1.0);
+                let sweep_hz = 130.0 + 390.0 * frac * frac;
+                phase_a += tau * sweep_hz * dt;
+                let n = lcg_noise(&mut rng);
+                lp_state += (0.04 + 0.18 * frac) * (n - lp_state);
+                let chord_t = (t - 0.09).max(0.0);
+                let chord_env = synth_env_ad(chord_t, 0.045, 0.39);
+                let chord = 0.28 * sin_f64(tau * 329.63 * chord_t)
+                    + 0.25 * sin_f64(tau * 493.88 * chord_t)
+                    + 0.25 * sin_f64(tau * 659.25 * chord_t)
+                    + 0.22 * sin_f64(tau * 830.61 * chord_t);
+                let swell = synth_env_ad(t, 0.025, duration_sec);
+                let l = (0.36 * sin_f64(phase_a) + 0.26 * lp_state) * swell + 0.58 * chord * chord_env;
+                let r = (0.36 * sin_f64(phase_a + 0.16) + 0.26 * lp_state) * swell + 0.58 * chord * chord_env;
+                (l * 0.84, r * 0.84)
+            }
+            // Energetic Kill Skill proc activation snap (rising fifth chirp + harmonic tail).
+            PlayAudioCue::KillSkillProc => {
+                let frac = (t / duration_sec).clamp(0.0, 1.0);
+                let freq = 740.0 + 740.0 * frac;
+                phase_a += tau * freq * dt;
+                phase_b += tau * (freq * 1.498) * dt;
+                let env = synth_env_ad(t, 0.003, duration_sec);
+                let snap = synth_env_ad(t, 0.001, 0.018) * lcg_noise(&mut rng) * 0.30;
+                let l = (0.58 * sin_f64(phase_a) + 0.30 * sin_f64(phase_b)) * env + snap;
+                let r = (0.58 * sin_f64(phase_a + 0.12) + 0.30 * sin_f64(phase_b - 0.12)) * env + snap;
+                (l * 0.80, r * 0.80)
+            }
+            // Crisp vendor buyback register chime (mechanical latch click + C6 -> B6 coin ring).
+            PlayAudioCue::VendorBuybackChime => {
+                let click = synth_env_ad(t, 0.001, 0.015) * lcg_noise(&mut rng) * 0.38;
+                let c0 = synth_env_ad(t - 0.012, 0.002, 0.110) * sin_f64(tau * 1_046.50 * (t - 0.012));
+                let c1 = synth_env_ad(t - 0.068, 0.002, 0.140) * sin_f64(tau * 1_975.53 * (t - 0.068));
+                let v = click + (c0 * 0.48 + c1 * 0.56) * 0.80;
+                (v * 1.02, v * 0.98)
+            }
+            // Midair Bullymong boulder shatter (hard rock crack + cascading stone debris pops).
+            PlayAudioCue::BoulderMidairShatter => {
+                let n = lcg_noise(&mut rng);
+                lp_state += 0.19 * (n - lp_state);
+                let crack = (0.55 * sin_f64(tau * 145.0 * t) + 0.45 * n) * synth_env_ad(t, 0.002, 0.110);
+                let d0 = synth_env_ad(t - 0.045, 0.002, 0.070) * sin_f64(tau * 340.0 * (t - 0.045));
+                let d1 = synth_env_ad(t - 0.095, 0.002, 0.085) * sin_f64(tau * 260.0 * (t - 0.095));
+                let debris = lp_state * synth_env_ad(t, 0.008, duration_sec) * 0.55;
+                let l = (0.62 * crack + 0.30 * d0 + debris) * 0.82;
+                let r = (0.62 * crack + 0.30 * d1 + debris) * 0.82;
+                (l, r)
+            }
             _ => (0.0, 0.0),
         };
         let fl = if l.is_finite() { (l as f32).clamp(-1.0, 1.0) } else { 0.0 };
@@ -2266,7 +2485,8 @@ pub const fn cue_switches(cue: PlayAudioCue) -> &'static [u32] {
         | PlayAudioCue::BarrelLeakHiss
         | PlayAudioCue::BarrelDetonateElemental
         | PlayAudioCue::BadassEnemySpawnHorn
-        | PlayAudioCue::SuicidePsychoBeep => &[],
+        | PlayAudioCue::SuicidePsychoBeep
+        | PlayAudioCue::BoulderMidairShatter => &[],
         // Cinematic, monster, and Claptrap world/cutscene cues are not FirstPerson player foley.
         PlayAudioCue::EyeRipCinematic
         | PlayAudioCue::BullymongRoar
@@ -5277,7 +5497,10 @@ impl PlayAudioBridge {
     }
 
     fn should_auto_synth_fallback(&self, cue: PlayAudioCue) -> bool {
-        if PlayAudioCue::ALL_W14.contains(&cue) || PlayAudioCue::ALL_W20.contains(&cue) {
+        if PlayAudioCue::ALL_W14.contains(&cue)
+            || PlayAudioCue::ALL_W20.contains(&cue)
+            || PlayAudioCue::ALL_W24.contains(&cue)
+        {
             true
         } else {
             (cue == PlayAudioCue::HitmarkerCrit || cue == PlayAudioCue::PhaselockCast)
