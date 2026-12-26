@@ -1370,6 +1370,451 @@ impl FpsCapPreset {
     }
 }
 
+/// Shadow quality preset configurable live in `Options -> Video` and persisted in
+/// `local/config/options.cfg` (**UNVERIFIED** host defaults matching current renderer defaults;
+/// AI-assisted (Antigravity / Gemini Helium)).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum ShadowQualityPreset {
+    Off,
+    Low,
+    Medium,
+    #[default]
+    High,
+}
+
+impl ShadowQualityPreset {
+    pub const ALL: [Self; 4] = [Self::Off, Self::Low, Self::Medium, Self::High];
+
+    /// Uppercase UI label for the Video options row.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::Low => "LOW",
+            Self::Medium => "MEDIUM",
+            Self::High => "HIGH",
+        }
+    }
+
+    /// Lowercase token serialized into `options.cfg`.
+    pub const fn config_token(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+
+    /// Parses a config value token (`"off"`/`"0"`, `"low"`/`"1"`, `"medium"`/`"med"`/`"2"`,
+    /// `"high"`/`"3"`). Returns `None` on unrecognized text so callers fall back to defaults.
+    pub fn parse_config_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "disabled" | "0" => Some(Self::Off),
+            "low" | "1" => Some(Self::Low),
+            "medium" | "med" | "2" => Some(Self::Medium),
+            "high" | "3" => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    /// Cycles cleanly through [`Self::ALL`] with wraparound.
+    pub fn cycle(self, delta: i32) -> Self {
+        let cur = Self::ALL.iter().position(|p| *p == self).unwrap_or(3);
+        let next = wrap_menu_index(cur, Self::ALL.len(), delta);
+        Self::ALL[next]
+    }
+}
+
+/// Remappable single-key PC input action stored in [`KeybindMap`]
+/// (**UNVERIFIED** host keybind schema; AI-assisted (Antigravity / Gemini Helium)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum KeybindAction {
+    MoveForward = 0,
+    MoveBack = 1,
+    MoveLeft = 2,
+    MoveRight = 3,
+    Jump = 4,
+    Crouch = 5,
+    Sprint = 6,
+    Reload = 7,
+    Use = 8,
+    ActionSkill = 9,
+    Grenade = 10,
+    Melee = 11,
+    CycleWeapon = 12,
+    WeaponInspect = 13,
+    Inventory = 14,
+    Skills = 15,
+    Map = 16,
+    MissionLog = 17,
+    BadassRank = 18,
+    Pause = 19,
+}
+
+impl KeybindAction {
+    pub const COUNT: usize = 20;
+
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::MoveForward,
+        Self::MoveBack,
+        Self::MoveLeft,
+        Self::MoveRight,
+        Self::Jump,
+        Self::Crouch,
+        Self::Sprint,
+        Self::Reload,
+        Self::Use,
+        Self::ActionSkill,
+        Self::Grenade,
+        Self::Melee,
+        Self::CycleWeapon,
+        Self::WeaponInspect,
+        Self::Inventory,
+        Self::Skills,
+        Self::Map,
+        Self::MissionLog,
+        Self::BadassRank,
+        Self::Pause,
+    ];
+
+    /// Array index in [`KeybindMap`] (always `< Self::COUNT`).
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Plain lowercase config key persisted in `options.cfg`.
+    pub const fn config_key(self) -> &'static str {
+        match self {
+            Self::MoveForward => "keybind_move_forward",
+            Self::MoveBack => "keybind_move_back",
+            Self::MoveLeft => "keybind_move_left",
+            Self::MoveRight => "keybind_move_right",
+            Self::Jump => "keybind_jump",
+            Self::Crouch => "keybind_crouch",
+            Self::Sprint => "keybind_sprint",
+            Self::Reload => "keybind_reload",
+            Self::Use => "keybind_use",
+            Self::ActionSkill => "keybind_action_skill",
+            Self::Grenade => "keybind_grenade",
+            Self::Melee => "keybind_melee",
+            Self::CycleWeapon => "keybind_cycle_weapon",
+            Self::WeaponInspect => "keybind_weapon_inspect",
+            Self::Inventory => "keybind_inventory",
+            Self::Skills => "keybind_skills",
+            Self::Map => "keybind_map",
+            Self::MissionLog => "keybind_mission_log",
+            Self::BadassRank => "keybind_badass_rank",
+            Self::Pause => "keybind_pause",
+        }
+    }
+
+    /// Parses a lowercase `options.cfg` key back to its [`KeybindAction`].
+    pub fn from_config_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|a| a.config_key() == key)
+    }
+
+    /// Human-readable uppercase action caption.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MoveForward => "MOVE FORWARD",
+            Self::MoveBack => "MOVE BACK",
+            Self::MoveLeft => "MOVE LEFT",
+            Self::MoveRight => "MOVE RIGHT",
+            Self::Jump => "JUMP",
+            Self::Crouch => "CROUCH",
+            Self::Sprint => "SPRINT",
+            Self::Reload => "RELOAD",
+            Self::Use => "USE / VACUUM",
+            Self::ActionSkill => "ACTION SKILL",
+            Self::Grenade => "GRENADE",
+            Self::Melee => "MELEE",
+            Self::CycleWeapon => "CYCLE WEAPON",
+            Self::WeaponInspect => "WEAPON INSPECT",
+            Self::Inventory => "INVENTORY",
+            Self::Skills => "SKILLS",
+            Self::Map => "MAP",
+            Self::MissionLog => "MISSION LOG",
+            Self::BadassRank => "BADASS RANK",
+            Self::Pause => "PAUSE / BACK",
+        }
+    }
+
+    /// Default PC key assigned to this action (**UNVERIFIED** host defaults matching
+    /// [`DEFAULT_KEYBIND_TABLE`]). Every action maps to a distinct default key.
+    pub const fn default_key(self) -> KeybindCode {
+        match self {
+            Self::MoveForward => KeybindCode::W,
+            Self::MoveBack => KeybindCode::S,
+            Self::MoveLeft => KeybindCode::A,
+            Self::MoveRight => KeybindCode::D,
+            Self::Jump => KeybindCode::Space,
+            Self::Crouch => KeybindCode::Ctrl,
+            Self::Sprint => KeybindCode::Shift,
+            Self::Reload => KeybindCode::R,
+            Self::Use => KeybindCode::E,
+            Self::ActionSkill => KeybindCode::F,
+            Self::Grenade => KeybindCode::G,
+            Self::Melee => KeybindCode::V,
+            Self::CycleWeapon => KeybindCode::Q,
+            Self::WeaponInspect => KeybindCode::T,
+            Self::Inventory => KeybindCode::I,
+            Self::Skills => KeybindCode::K,
+            Self::Map => KeybindCode::M,
+            Self::MissionLog => KeybindCode::L,
+            Self::BadassRank => KeybindCode::J,
+            Self::Pause => KeybindCode::Esc,
+        }
+    }
+}
+
+/// Bindable PC key or mouse button code for [`KeybindMap`]
+/// (**UNVERIFIED** host keybind representation; AI-assisted (Antigravity / Gemini Helium)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeybindCode {
+    A, B, C, D, E, F, G, H, I, J, K, L, M,
+    N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+    Digit0, Digit1, Digit2, Digit3, Digit4,
+    Digit5, Digit6, Digit7, Digit8, Digit9,
+    Space,
+    Enter,
+    Tab,
+    Esc,
+    Backspace,
+    Ctrl,
+    Shift,
+    Alt,
+    Up,
+    Down,
+    Left,
+    Right,
+    F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
+    MouseLeft,
+    MouseRight,
+    MouseMiddle,
+    Mouse4,
+    Mouse5,
+}
+
+impl KeybindCode {
+    /// Canonical uppercase display label and `options.cfg` token.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::A => "A", Self::B => "B", Self::C => "C", Self::D => "D",
+            Self::E => "E", Self::F => "F", Self::G => "G", Self::H => "H",
+            Self::I => "I", Self::J => "J", Self::K => "K", Self::L => "L",
+            Self::M => "M", Self::N => "N", Self::O => "O", Self::P => "P",
+            Self::Q => "Q", Self::R => "R", Self::S => "S", Self::T => "T",
+            Self::U => "U", Self::V => "V", Self::W => "W", Self::X => "X",
+            Self::Y => "Y", Self::Z => "Z",
+            Self::Digit0 => "0", Self::Digit1 => "1", Self::Digit2 => "2",
+            Self::Digit3 => "3", Self::Digit4 => "4", Self::Digit5 => "5",
+            Self::Digit6 => "6", Self::Digit7 => "7", Self::Digit8 => "8",
+            Self::Digit9 => "9",
+            Self::Space => "Space",
+            Self::Enter => "Enter",
+            Self::Tab => "Tab",
+            Self::Esc => "Esc",
+            Self::Backspace => "Backspace",
+            Self::Ctrl => "Ctrl",
+            Self::Shift => "Shift",
+            Self::Alt => "Alt",
+            Self::Up => "Up",
+            Self::Down => "Down",
+            Self::Left => "Left",
+            Self::Right => "Right",
+            Self::F1 => "F1", Self::F2 => "F2", Self::F3 => "F3", Self::F4 => "F4",
+            Self::F5 => "F5", Self::F6 => "F6", Self::F7 => "F7", Self::F8 => "F8",
+            Self::F9 => "F9", Self::F10 => "F10", Self::F11 => "F11", Self::F12 => "F12",
+            Self::MouseLeft => "LMB",
+            Self::MouseRight => "RMB",
+            Self::MouseMiddle => "MMB",
+            Self::Mouse4 => "Mouse4",
+            Self::Mouse5 => "Mouse5",
+        }
+    }
+
+    /// Parses a case-insensitive key token from `options.cfg`. Returns `None` on unknown tokens.
+    pub fn parse_config_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "a" => Some(Self::A), "b" => Some(Self::B), "c" => Some(Self::C),
+            "d" => Some(Self::D), "e" => Some(Self::E), "f" => Some(Self::F),
+            "g" => Some(Self::G), "h" => Some(Self::H), "i" => Some(Self::I),
+            "j" => Some(Self::J), "k" => Some(Self::K), "l" => Some(Self::L),
+            "m" => Some(Self::M), "n" => Some(Self::N), "o" => Some(Self::O),
+            "p" => Some(Self::P), "q" => Some(Self::Q), "r" => Some(Self::R),
+            "s" => Some(Self::S), "t" => Some(Self::T), "u" => Some(Self::U),
+            "v" => Some(Self::V), "w" => Some(Self::W), "x" => Some(Self::X),
+            "y" => Some(Self::Y), "z" => Some(Self::Z),
+            "0" | "digit0" => Some(Self::Digit0),
+            "1" | "digit1" => Some(Self::Digit1),
+            "2" | "digit2" => Some(Self::Digit2),
+            "3" | "digit3" => Some(Self::Digit3),
+            "4" | "digit4" => Some(Self::Digit4),
+            "5" | "digit5" => Some(Self::Digit5),
+            "6" | "digit6" => Some(Self::Digit6),
+            "7" | "digit7" => Some(Self::Digit7),
+            "8" | "digit8" => Some(Self::Digit8),
+            "9" | "digit9" => Some(Self::Digit9),
+            "space" | "spacebar" => Some(Self::Space),
+            "enter" | "return" => Some(Self::Enter),
+            "tab" => Some(Self::Tab),
+            "esc" | "escape" => Some(Self::Esc),
+            "backspace" | "bs" => Some(Self::Backspace),
+            "ctrl" | "control" | "lctrl" | "rctrl" => Some(Self::Ctrl),
+            "shift" | "lshift" | "rshift" => Some(Self::Shift),
+            "alt" | "lalt" | "ralt" => Some(Self::Alt),
+            "up" | "arrowup" => Some(Self::Up),
+            "down" | "arrowdown" => Some(Self::Down),
+            "left" | "arrowleft" => Some(Self::Left),
+            "right" | "arrowright" => Some(Self::Right),
+            "f1" => Some(Self::F1), "f2" => Some(Self::F2), "f3" => Some(Self::F3),
+            "f4" => Some(Self::F4), "f5" => Some(Self::F5), "f6" => Some(Self::F6),
+            "f7" => Some(Self::F7), "f8" => Some(Self::F8), "f9" => Some(Self::F9),
+            "f10" => Some(Self::F10), "f11" => Some(Self::F11), "f12" => Some(Self::F12),
+            "lmb" | "mouseleft" | "mouse1" => Some(Self::MouseLeft),
+            "rmb" | "mouseright" | "mouse2" => Some(Self::MouseRight),
+            "mmb" | "mousemiddle" | "mouse3" => Some(Self::MouseMiddle),
+            "mouse4" | "mb4" => Some(Self::Mouse4),
+            "mouse5" | "mb5" => Some(Self::Mouse5),
+            _ => None,
+        }
+    }
+}
+
+/// Result of attempting to rebind a [`KeybindAction`] inside [`KeybindMap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KeybindRebindOutcome {
+    /// Action was already bound to `new_key`; map was not mutated.
+    Unchanged,
+    /// Action moved to an unused key without conflicting with any other action.
+    Rebound {
+        action: KeybindAction,
+        previous_key: KeybindCode,
+        new_key: KeybindCode,
+    },
+    /// `new_key` was already assigned to `swapped_with`; the two actions swapped keys so neither
+    /// is left unbound.
+    Swapped {
+        action: KeybindAction,
+        swapped_with: KeybindAction,
+        previous_key: KeybindCode,
+        new_key: KeybindCode,
+    },
+}
+
+impl KeybindRebindOutcome {
+    /// True if the rebind mutated the [`KeybindMap`].
+    pub const fn changed(self) -> bool {
+        !matches!(self, Self::Unchanged)
+    }
+}
+
+/// Fixed-size, allocation-free, `Copy` keybind map supporting conflict-swapping rebinds and
+/// clean reset-to-defaults (**UNVERIFIED** host keybind map; AI-assisted (Antigravity / Gemini Helium)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KeybindMap {
+    bindings: [KeybindCode; KeybindAction::COUNT],
+}
+
+impl Default for KeybindMap {
+    fn default() -> Self {
+        Self::defaults()
+    }
+}
+
+impl KeybindMap {
+    /// Returns the default PC keybind mapping (all 20 actions mapped to distinct keys).
+    pub const fn defaults() -> Self {
+        Self {
+            bindings: [
+                KeybindCode::W,     // MoveForward
+                KeybindCode::S,     // MoveBack
+                KeybindCode::A,     // MoveLeft
+                KeybindCode::D,     // MoveRight
+                KeybindCode::Space, // Jump
+                KeybindCode::Ctrl,  // Crouch
+                KeybindCode::Shift, // Sprint
+                KeybindCode::R,     // Reload
+                KeybindCode::E,     // Use
+                KeybindCode::F,     // ActionSkill
+                KeybindCode::G,     // Grenade
+                KeybindCode::V,     // Melee
+                KeybindCode::Q,     // CycleWeapon
+                KeybindCode::T,     // WeaponInspect
+                KeybindCode::I,     // Inventory
+                KeybindCode::K,     // Skills
+                KeybindCode::M,     // Map
+                KeybindCode::L,     // MissionLog
+                KeybindCode::J,     // BadassRank
+                KeybindCode::Esc,   // Pause
+            ],
+        }
+    }
+
+    /// Returns the currently bound [`KeybindCode`] for `action`.
+    pub const fn get(&self, action: KeybindAction) -> KeybindCode {
+        self.bindings[action.index()]
+    }
+
+    /// Finds the first [`KeybindAction`] currently bound to `key`, if any.
+    pub fn find_action_for_key(&self, key: KeybindCode) -> Option<KeybindAction> {
+        KeybindAction::ALL
+            .into_iter()
+            .find(|&a| self.bindings[a.index()] == key)
+    }
+
+    /// Rebinds `action` to `new_key`. If `new_key` is already bound to another action `B`, `B`
+    /// is cleanly swapped to `action`'s previous key so no action is ever left unbound.
+    pub fn rebind(&mut self, action: KeybindAction, new_key: KeybindCode) -> KeybindRebindOutcome {
+        let idx = action.index();
+        let previous_key = self.bindings[idx];
+        if previous_key == new_key {
+            return KeybindRebindOutcome::Unchanged;
+        }
+        if let Some(other) = KeybindAction::ALL
+            .into_iter()
+            .find(|&a| a != action && self.bindings[a.index()] == new_key)
+        {
+            self.bindings[other.index()] = previous_key;
+            self.bindings[idx] = new_key;
+            KeybindRebindOutcome::Swapped {
+                action,
+                swapped_with: other,
+                previous_key,
+                new_key,
+            }
+        } else {
+            self.bindings[idx] = new_key;
+            KeybindRebindOutcome::Rebound {
+                action,
+                previous_key,
+                new_key,
+            }
+        }
+    }
+
+    /// Restores all bindings to [`Self::defaults`], returning `true` iff any binding changed.
+    pub fn reset_defaults(&mut self) -> bool {
+        let def = Self::defaults();
+        let changed = *self != def;
+        *self = def;
+        changed
+    }
+
+    /// Returns `true` when every action holds a unique key code (zero duplicate bindings).
+    pub fn all_unique(&self) -> bool {
+        for i in 0..KeybindAction::COUNT {
+            for j in (i + 1)..KeybindAction::COUNT {
+                if self.bindings[i] == self.bindings[j] {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
 /// Live-adjustable host user options persisted as plain `key=value` lines in
 /// `local/config/options.cfg` (**UNVERIFIED** defaults, ranges, and persistence schema;
 /// AI-assisted (Antigravity / Gemini 4 Neon), Lanes WD-2 & P5-04).
@@ -1402,6 +1847,16 @@ pub struct HostUserOptions {
     /// OpenWillow custom QOL Fast Warp respawn / Fast Travel timing mode (`false` = authentic
     /// Classic BL2 timings; `true` = Fast Warp; `UNVERIFIED`).
     pub fast_warp_respawn: bool,
+    /// Screen-space ambient occlusion toggle (default `true` matching current renderer default; `UNVERIFIED`).
+    pub ssao_enabled: bool,
+    /// Post-process bloom toggle (default `true` matching current renderer default; `UNVERIFIED`).
+    pub bloom_enabled: bool,
+    /// Cel/ink outline edge-pass toggle (default `true` matching current renderer default; `UNVERIFIED`).
+    pub ink_outlines_enabled: bool,
+    /// Shadow map quality preset (default `High` matching current renderer default; `UNVERIFIED`).
+    pub shadow_quality: ShadowQualityPreset,
+    /// Interactive PC keybind mapping with conflict-swap rebinding (`UNVERIFIED`).
+    pub keybinds: KeybindMap,
 }
 
 impl Default for HostUserOptions {
@@ -1420,6 +1875,11 @@ impl Default for HostUserOptions {
             voice_volume: HOST_OPTION_VOICE_VOLUME_DEFAULT,
             subtitles_enabled: true,
             fast_warp_respawn: false,
+            ssao_enabled: true,
+            bloom_enabled: true,
+            ink_outlines_enabled: true,
+            shadow_quality: ShadowQualityPreset::High,
+            keybinds: KeybindMap::default(),
         }
     }
 }
@@ -1479,6 +1939,11 @@ impl HostUserOptions {
             ),
             subtitles_enabled: self.subtitles_enabled,
             fast_warp_respawn: self.fast_warp_respawn,
+            ssao_enabled: self.ssao_enabled,
+            bloom_enabled: self.bloom_enabled,
+            ink_outlines_enabled: self.ink_outlines_enabled,
+            shadow_quality: self.shadow_quality,
+            keybinds: self.keybinds,
         }
     }
 
@@ -1492,7 +1957,7 @@ impl HostUserOptions {
         let sfx = s.sfx_volume;
         let music = s.music_volume;
         let voice = s.voice_volume;
-        format!(
+        let mut out = format!(
             "# OpenWillow host user options (UNVERIFIED)\n\
              fov_deg={fov:?}\n\
              mouse_sensitivity={sens:?}\n\
@@ -1506,7 +1971,11 @@ impl HostUserOptions {
              music_volume={music:?}\n\
              voice_volume={voice:?}\n\
              subtitles_enabled={}\n\
-             fast_warp_respawn={}\n",
+             fast_warp_respawn={}\n\
+             ssao_enabled={}\n\
+             bloom_enabled={}\n\
+             ink_outlines_enabled={}\n\
+             shadow_quality={}\n",
             s.invert_y,
             s.toggle_crouch,
             s.toggle_ads,
@@ -1514,7 +1983,18 @@ impl HostUserOptions {
             s.fps_cap.config_value(),
             s.subtitles_enabled,
             s.fast_warp_respawn,
-        )
+            s.ssao_enabled,
+            s.bloom_enabled,
+            s.ink_outlines_enabled,
+            s.shadow_quality.config_token(),
+        );
+        for action in KeybindAction::ALL {
+            out.push_str(action.config_key());
+            out.push('=');
+            out.push_str(s.keybinds.get(action).label());
+            out.push('\n');
+        }
+        out
     }
 
     /// Parses plain `key=value` config text into sanitized [`HostUserOptions`].
@@ -1637,7 +2117,33 @@ impl HostUserOptions {
                         out.fast_warp_respawn = b;
                     }
                 }
-                _ => {}
+                "ssao_enabled" | "ssao" => {
+                    if let Some(b) = parse_ini_bool(val_no_comment) {
+                        out.ssao_enabled = b;
+                    }
+                }
+                "bloom_enabled" | "bloom" => {
+                    if let Some(b) = parse_ini_bool(val_no_comment) {
+                        out.bloom_enabled = b;
+                    }
+                }
+                "ink_outlines_enabled" | "ink_outlines" | "outlines_enabled" => {
+                    if let Some(b) = parse_ini_bool(val_no_comment) {
+                        out.ink_outlines_enabled = b;
+                    }
+                }
+                "shadow_quality" | "shadows" => {
+                    if let Some(preset) = ShadowQualityPreset::parse_config_str(val_no_comment) {
+                        out.shadow_quality = preset;
+                    }
+                }
+                other => {
+                    if let Some(action) = KeybindAction::from_config_key(other)
+                        && let Some(key_code) = KeybindCode::parse_config_str(val_no_comment)
+                    {
+                        let _ = out.keybinds.rebind(action, key_code);
+                    }
+                }
             }
         }
         out.sanitized()
@@ -1887,6 +2393,46 @@ impl HostUserOptions {
         true
     }
 
+    /// Toggles [`Self::ssao_enabled`] and returns `true`.
+    pub fn toggle_ssao(&mut self) -> bool {
+        self.ssao_enabled = !self.ssao_enabled;
+        true
+    }
+
+    /// Toggles [`Self::bloom_enabled`] and returns `true`.
+    pub fn toggle_bloom(&mut self) -> bool {
+        self.bloom_enabled = !self.bloom_enabled;
+        true
+    }
+
+    /// Toggles [`Self::ink_outlines_enabled`] and returns `true`.
+    pub fn toggle_ink_outlines(&mut self) -> bool {
+        self.ink_outlines_enabled = !self.ink_outlines_enabled;
+        true
+    }
+
+    /// Cycles [`Self::shadow_quality`] by `delta` (`Off -> Low -> Medium -> High`) and returns
+    /// `true` when changed.
+    pub fn cycle_shadow_quality(&mut self, delta: i32) -> bool {
+        let before = self.shadow_quality;
+        self.shadow_quality = self.shadow_quality.cycle(delta);
+        self.shadow_quality != before
+    }
+
+    /// Rebinds `action` to `new_key` with conflict-swap semantics (no action is left unbound).
+    pub fn rebind_key(
+        &mut self,
+        action: KeybindAction,
+        new_key: KeybindCode,
+    ) -> KeybindRebindOutcome {
+        self.keybinds.rebind(action, new_key)
+    }
+
+    /// Resets all keybinds back to [`KeybindMap::defaults`], returning `true` iff any binding changed.
+    pub fn reset_keybinds(&mut self) -> bool {
+        self.keybinds.reset_defaults()
+    }
+
     /// Resets every field back to [`Self::default`], returning `true` iff any value changed.
     pub fn reset_defaults(&mut self) -> bool {
         let before = self.sanitized();
@@ -2097,6 +2643,10 @@ pub enum OptionsRow {
     ToggleAds,
     Vsync,
     FpsCap,
+    SsaoEnabled,
+    BloomEnabled,
+    InkOutlinesEnabled,
+    ShadowQuality,
     FastWarpRespawn,
     ResetDefaults,
     MasterVolume,
@@ -2138,6 +2688,10 @@ impl OptionsRow {
             Self::ToggleAds => "Toggle Aim Down Sights on click instead of holding RMB",
             Self::Vsync => "Synchronize presentation with monitor refresh rate",
             Self::FpsCap => "Limit maximum frame rate (Uncapped, 60, 120, 144, 240, or 360 FPS)",
+            Self::SsaoEnabled => "Toggle screen-space ambient occlusion shading",
+            Self::BloomEnabled => "Toggle post-process highlight bloom glow",
+            Self::InkOutlinesEnabled => "Toggle cel-shaded ink outline edge pass",
+            Self::ShadowQuality => "Select shadow map quality (Off, Low, Medium, or High)",
             Self::FastWarpRespawn => "Shorten respawn and Fast Travel tunnel timing (host QOL)",
             Self::ResetDefaults => "Restore all Gameplay, Video, Audio, and Input defaults",
             Self::MasterVolume => "Overall master audio volume (0% to 100%)",
@@ -2302,6 +2856,10 @@ impl OptionsMenuState {
                 OptionsRow::Fov,
                 OptionsRow::Vsync,
                 OptionsRow::FpsCap,
+                OptionsRow::SsaoEnabled,
+                OptionsRow::BloomEnabled,
+                OptionsRow::InkOutlinesEnabled,
+                OptionsRow::ShadowQuality,
                 OptionsRow::ResetDefaults,
                 OptionsRow::Back,
             ],
@@ -2334,7 +2892,7 @@ impl OptionsMenuState {
     pub const fn row_count_for_category(category: OptionsCategory) -> usize {
         match category {
             OptionsCategory::Gameplay => 7,
-            OptionsCategory::Video => 6,
+            OptionsCategory::Video => 10,
             OptionsCategory::Audio => 7,
             OptionsCategory::KeyboardMouse => DEFAULT_KEYBIND_TABLE.len() + 6,
         }
@@ -2396,6 +2954,14 @@ impl OptionsMenuState {
             OptionsRow::ToggleAds => format!("TOGGLE ADS: {}", on_off(o.toggle_ads)),
             OptionsRow::Vsync => format!("VSYNC: {}", on_off(o.vsync)),
             OptionsRow::FpsCap => format!("FPS CAP: < {} >", o.fps_cap.label()),
+            OptionsRow::SsaoEnabled => format!("SSAO: {}", on_off(o.ssao_enabled)),
+            OptionsRow::BloomEnabled => format!("BLOOM: {}", on_off(o.bloom_enabled)),
+            OptionsRow::InkOutlinesEnabled => {
+                format!("INK OUTLINES: {}", on_off(o.ink_outlines_enabled))
+            }
+            OptionsRow::ShadowQuality => {
+                format!("SHADOW QUALITY: < {} >", o.shadow_quality.label())
+            }
             OptionsRow::FastWarpRespawn => {
                 format!("FAST WARP RESPAWN: {}", on_off(o.fast_warp_respawn))
             }
@@ -2525,6 +3091,30 @@ impl OptionsMenuState {
         self.options_dirty = false;
     }
 
+    /// Rebinds `action` to `new_key` with conflict-swap semantics, marking options dirty and
+    /// triggering persistence if the binding changed.
+    pub fn rebind_key(
+        &mut self,
+        action: KeybindAction,
+        new_key: KeybindCode,
+    ) -> KeybindRebindOutcome {
+        let outcome = self.options.rebind_key(action, new_key);
+        if outcome.changed() {
+            let _ = self.record_option_mutation(true);
+        }
+        outcome
+    }
+
+    /// Resets all keybinds back to [`KeybindMap::defaults`], marking options dirty and
+    /// triggering persistence if any binding changed.
+    pub fn reset_keybinds(&mut self) -> bool {
+        let changed = self.options.reset_keybinds();
+        if changed {
+            let _ = self.record_option_mutation(true);
+        }
+        changed
+    }
+
     /// Explicitly persists [`Self::options`] to [`Self::config_path`] (or
     /// [`HostUserOptions::default_config_path`] if none is attached).
     pub fn save_options(&self) -> std::io::Result<()> {
@@ -2582,6 +3172,22 @@ impl OptionsMenuState {
                 let changed = self.options.cycle_fps_cap(delta);
                 self.record_option_mutation(changed)
             }
+            OptionsRow::SsaoEnabled => {
+                let changed = self.options.toggle_ssao();
+                self.record_option_mutation(changed)
+            }
+            OptionsRow::BloomEnabled => {
+                let changed = self.options.toggle_bloom();
+                self.record_option_mutation(changed)
+            }
+            OptionsRow::InkOutlinesEnabled => {
+                let changed = self.options.toggle_ink_outlines();
+                self.record_option_mutation(changed)
+            }
+            OptionsRow::ShadowQuality => {
+                let changed = self.options.cycle_shadow_quality(delta);
+                self.record_option_mutation(changed)
+            }
             OptionsRow::FastWarpRespawn => {
                 let changed = self.options.toggle_fast_warp_respawn();
                 self.record_option_mutation(changed)
@@ -2623,6 +3229,10 @@ impl OptionsMenuState {
             | OptionsRow::ToggleAds
             | OptionsRow::Vsync
             | OptionsRow::FpsCap
+            | OptionsRow::SsaoEnabled
+            | OptionsRow::BloomEnabled
+            | OptionsRow::InkOutlinesEnabled
+            | OptionsRow::ShadowQuality
             | OptionsRow::FastWarpRespawn
             | OptionsRow::MasterVolume
             | OptionsRow::SfxVolume
@@ -2722,7 +3332,11 @@ impl OptionsMenuState {
         } else {
             0.5
         };
-        if matches!(target, OptionsRow::CategoryTab | OptionsRow::FpsCap) || target.is_slider() {
+        if matches!(
+            target,
+            OptionsRow::CategoryTab | OptionsRow::FpsCap | OptionsRow::ShadowQuality
+        ) || target.is_slider()
+        {
             let delta = if x_ratio < 0.35 { -1 } else { 1 };
             self.adjust_row(target, delta)
         } else {
@@ -2983,6 +3597,20 @@ impl PauseMovieState {
     /// sensitivity, VSync, subtitles, and audio mixer volumes without restarting.
     pub fn take_options_changed(&mut self) -> Option<HostUserOptions> {
         self.options_menu.take_options_changed()
+    }
+
+    /// Rebinds `action` to `new_key` with conflict-swap semantics via [`OptionsMenuState`].
+    pub fn rebind_key(
+        &mut self,
+        action: KeybindAction,
+        new_key: KeybindCode,
+    ) -> KeybindRebindOutcome {
+        self.options_menu.rebind_key(action, new_key)
+    }
+
+    /// Resets all keybinds back to [`KeybindMap::defaults`] via [`OptionsMenuState`].
+    pub fn reset_keybinds(&mut self) -> bool {
+        self.options_menu.reset_keybinds()
     }
 
     /// Persists [`HostUserOptions`] to the attached `config_path` (or `local/config/options.cfg`).
@@ -11645,6 +12273,7 @@ mod tests {
             voice_volume: 0.95,
             subtitles_enabled: false,
             fast_warp_respawn: true,
+            ..HostUserOptions::default()
         };
         custom
             .save_to_path(&nested_ini)
