@@ -2053,6 +2053,12 @@ impl PlayWorld {
             let spread_deg = self.effective_shot_spread_degrees(accuracy_pool_bloom_deg);
             let pellet_count = combat_shot.pellets.len().max(1);
             let mut damage_val = combat_shot.damage.as_ref().copied().unwrap_or(0.0);
+            let _ = self.try_shoot_wave21_boulder_along_view(
+                eye,
+                view,
+                profile.max_range_uu.max(8_192.0),
+                (damage_val as f32).max(1.0),
+            );
             // Apply equipped gear / Badass Rank gun damage bonus + Gunzerking / Decepti0n multipliers
             // and Amp Shield bonus on full-shield shots (lane WD-INT / WD5 / WD6; UNVERIFIED host stand-in).
             let gear_gun_mult = (1.0 + f64::from(self.equipped_gear_stats.gun_damage_bonus)).max(0.1);
@@ -3379,6 +3385,18 @@ impl PlayWorld {
                 feet_pos,
                 enemy_level.max(1),
             );
+            match boss_id {
+                crate::loot::FirstHourBossId::Midgemong => {
+                    let _ = self.record_southern_shelf_midgemong_defeat();
+                }
+                crate::loot::FirstHourBossId::SavageLee => {
+                    let _ = self.record_three_horns_miniboss_defeat("savage_lee");
+                }
+                crate::loot::FirstHourBossId::Boll => {
+                    let _ = self.record_three_horns_miniboss_defeat("boll");
+                }
+                _ => {}
+            }
             self.notify_wave17_boss_defeated();
         } else if enemy_boss_id.is_some() {
             self.notify_wave17_boss_defeated();
@@ -4088,6 +4106,9 @@ impl PlayWorld {
                         "combat: failed to spawn ballistic enemy projectile at {:?} (speed={})",
                         shot.origin, shot.speed_uu
                     );
+                }
+                if shot.projectile_kind != crate::ai::EnemyProjectileKind::BigBerthaCannonShell {
+                    let _ = self.register_wave21_boulder_from_shot(&shot);
                 }
                 continue;
             }

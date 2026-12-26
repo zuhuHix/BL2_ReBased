@@ -897,11 +897,17 @@ impl PlayWorld {
             HITMARKER_DURATION_S,
         ));
         match kind {
-            HitmarkerKind::Crit => self.push_audio_cue(PlayAudioCue::HitmarkerCrit),
+            HitmarkerKind::Crit => {
+                self.push_audio_cue(PlayAudioCue::HitmarkerCrit);
+                self.trigger_wave23_crit_confirm_pulse(1.0);
+            }
             HitmarkerKind::Shield => self.push_audio_cue(PlayAudioCue::HitmarkerShield),
             HitmarkerKind::Blocked => self.push_audio_cue(PlayAudioCue::HitmarkerBlocked),
             HitmarkerKind::Normal => match resolved_kind {
-                HitmarkerKind::Crit => self.push_audio_cue(PlayAudioCue::HitmarkerCrit),
+                HitmarkerKind::Crit => {
+                    self.push_audio_cue(PlayAudioCue::HitmarkerCrit);
+                    self.trigger_wave23_crit_confirm_pulse(1.0);
+                }
                 HitmarkerKind::Shield => self.push_audio_cue(PlayAudioCue::HitmarkerShield),
                 HitmarkerKind::Blocked => self.push_audio_cue(PlayAudioCue::HitmarkerBlocked),
                 HitmarkerKind::Normal => self.push_audio_cue(PlayAudioCue::HitmarkerNormal),
@@ -960,6 +966,7 @@ impl PlayWorld {
         let intensity = if is_shield_hit { 0.75 } else { 1.0 };
         self.hud_damage_arcs
             .push_hit(angle_deg, intensity, DIRECTIONAL_DAMAGE_DURATION_S);
+        self.push_wave24_damage_arc(relative_yaw_rad, is_shield_hit, intensity);
     }
 
     /// Computes distance-attenuated explosion/boss screen-shake trauma from `origin` via
@@ -1030,6 +1037,7 @@ impl PlayWorld {
         };
         self.hud_damage_number_feed
             .push(amount, is_crit, element, stage_x, stage_y, 0.90);
+        self.push_wave24_formatted_damage_popup(damage, is_crit, element);
     }
 
     /// Advances a live [`crate::challenges_movie::FirstHourChallengeKind`] challenge, pushing
@@ -1058,9 +1066,23 @@ impl PlayWorld {
             let _ = self.push_live_hud_toast_challenge_completed(kind.title(), Some(&rank_label));
             if update.tiers_unlocked > 0 {
                 self.push_audio_cue(PlayAudioCue::ChallengeCompleted);
+                self.enqueue_wave24_milestone_banner(crate::hud_movie::MilestoneBannerEntry::new(
+                    crate::hud_movie::MilestoneBannerKind::ChallengeCompleted,
+                    kind.title(),
+                    format!("RANK {}/5", update.new_tier),
+                ));
             }
             if new_tokens > 0 || update.rank_points_earned > 0 {
                 self.push_audio_cue(PlayAudioCue::BadassRankUp);
+                self.enqueue_wave24_milestone_banner(crate::hud_movie::MilestoneBannerEntry::new(
+                    crate::hud_movie::MilestoneBannerKind::BadassRankUp,
+                    format!("RANK {}", self.challenge_tracker.badass_rank()),
+                    if new_tokens > 0 {
+                        format!("+{new_tokens} BADASS TOKEN")
+                    } else {
+                        String::new()
+                    },
+                ));
             }
             self.badass_rank_view = Some(self.challenge_tracker.to_tab_view());
             self.badass_rank_revision = self.badass_rank_revision.saturating_add(1);
@@ -1102,6 +1124,11 @@ impl PlayWorld {
             feet_pos[2]
         };
         let yaw = f64::from(self.mover.view.yaw) * (std::f64::consts::TAU / 65536.0);
+        self.record_wave23_boss_loot_fountain_plan(
+            [feet_pos[0], feet_pos[1], safe_z],
+            yaw,
+            self.sim_time_sec.to_bits() as u64 ^ u64::from(enemy_level.max(1)),
+        );
         self.loot.spawn_first_hour_boss_loot(
             pool,
             [feet_pos[0], feet_pos[1], safe_z],
@@ -1253,6 +1280,12 @@ impl PlayWorld {
             self.push_audio_cue(PlayAudioCue::LevelUpFanfare);
             self.set_status_toast(format!("LEVEL UP! LV {}", self.player_level));
             let _ = self.push_live_hud_toast_level_up(self.player_level);
+            let _ = self.vendors.refresh_for_player_level(self.player_level);
+            self.enqueue_wave24_milestone_banner(crate::hud_movie::MilestoneBannerEntry::new(
+                crate::hud_movie::MilestoneBannerKind::LevelUp,
+                format!("LEVEL {}", self.player_level),
+                "+1 SKILL POINT",
+            ));
         }
     }
 
@@ -1263,6 +1296,7 @@ impl PlayWorld {
             return;
         }
         self.shield_breaking_pulse = true;
+        self.trigger_wave24_shield_break_alert();
         let nova = eval_shield_break_nova(prev_shield, self.host_shield, &self.equipped_gear_stats.shield)
             .map(|(dmg, rad, elem)| (dmg, rad, elem.to_string()));
         if let Some((nova_dmg, nova_rad, elem_name)) = nova {
@@ -3548,6 +3582,7 @@ impl PlayWorld {
             hud.bleedout_remaining = 0.0;
         }
         self.set_status_toast("SECOND WIND!");
+        self.trigger_wave23_second_wind_pulse();
     }
 
     /// True when the VM (`GameplayWorld`) owns an active non-Alive down state while `host_down` is `Alive`.
@@ -3583,6 +3618,7 @@ impl PlayWorld {
                     hud.bleedout_remaining = 0.0;
                 }
                 self.set_status_toast("SECOND WIND!");
+                self.trigger_wave23_second_wind_pulse();
                 self.record_first_hour_challenge(
                     crate::challenges_movie::FirstHourChallengeKind::SecondWinds,
                     1,
@@ -7901,6 +7937,7 @@ impl PlayWorld {
             return None;
         }
         let cash_before = self.player_money;
+        let prev_bb_len = self.vendors.buy_back_entries().len();
         let (_trash_count, raw_payout_total) =
             crate::vendors::VendorsState::trash_summary(&self.inventory);
         let mut ctx = VendorTransactionContext {
@@ -7914,6 +7951,7 @@ impl PlayWorld {
             inventory: Some(&mut self.inventory),
         };
         let mut outcome = self.vendors.sell_all_trash_with_outcome(&mut ctx)?;
+        self.sync_vendor_buyback_stack_delta(prev_bb_len);
         if cash_before > crate::vendors::MAX_VENDOR_CREDITS_CAP {
             self.player_money = cash_before.saturating_add(raw_payout_total);
             outcome.total_cash_gained = self.player_money.saturating_sub(cash_before);

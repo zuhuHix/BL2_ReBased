@@ -1030,6 +1030,12 @@ impl Simulation for PlayWorld {
                 } else {
                     self.interact_held = self.interact_held || bridge.is_interact_held();
                 }
+                let crouch_req = !modal_open
+                    && !self.vehicles.is_driving()
+                    && self.host_down.phase() == DownPhase::Alive
+                    && bridge.crouch_wanted();
+                let stand_clear = self.mover.has_stand_clearance(&self.world);
+                self.mover.set_crouch_requested(crouch_req, stand_clear);
             }
             if bridged.any() {
                 self.hear_actions(bridged);
@@ -2079,7 +2085,9 @@ impl Simulation for PlayWorld {
                                         );
                                     }
                                     if ui_confirm || actions.interact {
-                                        let outcome = self.inventory.confirm_action(&mut self.loadout);
+                                        let outcome = self
+                                            .inventory
+                                            .confirm_action_for_level(&mut self.loadout, self.player_level);
                                         self.apply_inventory_outcome(
                                             outcome,
                                             &mut frame_world_audio_cues,
@@ -2124,6 +2132,20 @@ impl Simulation for PlayWorld {
                                     frame_status_menu_actions.push(StatusMenuAction::MapZoom(
                                         zoom_steps.clamp(-127, 127) as i8,
                                     ));
+                                }
+                                if ui_nav_x != 0 || ui_nav != 0 || zoom_steps != 0 {
+                                    let z = if zoom_steps > 0 {
+                                        1.15
+                                    } else if zoom_steps < 0 {
+                                        0.85
+                                    } else {
+                                        1.0
+                                    };
+                                    let _ = self.update_echo_map_viewport(
+                                        f64::from(ui_nav_x) * 32.0,
+                                        f64::from(ui_nav) * 32.0,
+                                        z,
+                                    );
                                 }
                                 if ui_skill_overview {
                                     frame_status_menu_actions.push(StatusMenuAction::MapToggleLegend);
@@ -2247,6 +2269,7 @@ impl Simulation for PlayWorld {
                         self.visited_teleporters.push(req.target_station_id.clone());
                     }
                     self.last_travel_station = req.target_station_id.clone();
+                    let _ = self.clear_vendor_buyback_on_map_travel();
                     let carryover = self.export_host_save(
                         self.save_slot_id.unwrap_or(0),
                         &req.target_map_name,
@@ -2278,6 +2301,7 @@ impl Simulation for PlayWorld {
                             self.visited_teleporters.push(req.target_station_id.clone());
                         }
                         self.last_travel_station = req.target_station_id.clone();
+                        let _ = self.clear_vendor_buyback_on_map_travel();
                         let carryover = self.export_host_save(
                             self.save_slot_id.unwrap_or(0),
                             &req.target_map_name,
@@ -2438,6 +2462,7 @@ impl Simulation for PlayWorld {
                     DEFAULT_STEP_SECONDS,
                     Some(&self.world),
                 );
+                self.step_wave21_vehicle_feel(veh_input, ground_normal, DEFAULT_STEP_SECONDS);
                 if let Some(v) = self.vehicles.active_vehicle() {
                     self.mover.location = v.position;
                     self.mover.velocity = v.velocity;
@@ -2472,6 +2497,11 @@ impl Simulation for PlayWorld {
                         parked_ground_normal,
                         DEFAULT_STEP_SECONDS,
                         Some(&self.world),
+                    );
+                    self.step_wave21_vehicle_feel(
+                        VehicleControlInput::default(),
+                        parked_ground_normal,
+                        DEFAULT_STEP_SECONDS,
                     );
                 }
                 // Consume buffered Jump press from `InputBuffer` on the first grounded tick
@@ -2547,6 +2577,7 @@ impl Simulation for PlayWorld {
                 let landed_now = !was_walking && self.mover.physics == Physics::Walking;
                 if self.host_down.phase() != DownPhase::Alive || self.is_in_respawn_cinematic() {
                     self.reset_move_camera_feel();
+                    self.reset_wave23_eye_height_spring();
                 } else {
                     if landed_now {
                         let impact_vz = if self.mover.landing_impact_speed_uu_s > 0.0 {
@@ -2557,6 +2588,7 @@ impl Simulation for PlayWorld {
                         let _ = self.trigger_landing_camera_dip(impact_vz);
                     }
                     let _ = self.step_move_camera_feel(self.mover.is_crouched(), dt);
+                    let _ = self.step_wave23_eye_height_spring(self.mover.is_crouched(), dt as f32);
                 }
                 if self.mover.physics == Physics::Walking {
                     if landed_now && can_use_jump_buffer {
@@ -4428,6 +4460,7 @@ impl Simulation for PlayWorld {
                     }
                 }
             }
+            self.step_wave21_25_world_systems(DEFAULT_STEP_SECONDS);
             if let (Some(segment), Some(cursor)) = (segment, &self.script)
                 && cursor.at_segment_end()
             {
@@ -5318,7 +5351,8 @@ impl Simulation for PlayWorld {
             && !self.vehicles.is_driving()
             && !self.is_in_respawn_cinematic()
         {
-            let move_eye_off = self.combined_move_eye_offset_uu();
+            // TRAP #2: apply EyeHeightSpring smoothly ONCE instead of double-dropping with crouch_eye_blend.
+            let move_eye_off = self.single_spring_move_eye_offset_uu();
             if move_eye_off.is_finite() && move_eye_off != 0.0 {
                 down_camera.eye_height_uu = (down_camera.eye_height_uu + move_eye_off)
                     .max(MIN_COMBINED_EYE_HEIGHT_UU);
