@@ -24,7 +24,8 @@
 //! seeds 1 to `--seeds` (default 20), so that lane W4-POOLS's comparison script can compare them with
 //! `loot_pools.roll_crt` / `roll_pool_crt`. Run it with `OW_PARITY=reference` for that comparison. Output is game
 //! data, so `<file>` must lie under the workspace's ignored `local/` (docs/LEGAL.md), as the Python tools refuse any
-//! other `--output`: the workspace is the folder holding `Cargo.toml` above this binary.
+//! other `--output`: the workspace is the folder holding `Cargo.toml` and `crates/` above this binary (or above
+//! `CARGO_MANIFEST_DIR` when built with an external `CARGO_TARGET_DIR`).
 //!
 //! `--python-sum` names the interpreter the oracle runs on (default 3.14; 3.12 and 3.13 share the 3.12 rule), because
 //! CPython 3.12 and 3.14 add an int into a float sum differently and a pool's total depends on it (Reference mode;
@@ -191,13 +192,25 @@ pub fn run(command: &Command, args: &[String], mode: ParityMode) -> ExitCode {
     }
 }
 
-/// The workspace's `local/`: the nearest folder above this binary that holds `Cargo.toml` and `crates/`, joined with
+/// The workspace's `local/` above `start`: the nearest folder that holds `Cargo.toml` and `crates/`, joined with
 /// `local`.
-fn workspace_local() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    exe.ancestors()
+fn find_workspace_local(start: &Path) -> Option<PathBuf> {
+    start
+        .ancestors()
         .find(|d| d.join("Cargo.toml").is_file() && d.join("crates").is_dir())
         .map(|d| d.join("local"))
+}
+
+/// The workspace's `local/`: searches above this binary first, then falls back to `CARGO_MANIFEST_DIR` so builds with
+/// an external `CARGO_TARGET_DIR` (or fresh worktrees without binaries under `target/`) still find the workspace root.
+/// Fails closed with `None` if neither location lies inside a workspace holding `Cargo.toml` and `crates/`.
+fn workspace_local() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(local) = find_workspace_local(&exe)
+    {
+        return Some(local);
+    }
+    find_workspace_local(Path::new(env!("CARGO_MANIFEST_DIR")))
 }
 
 /// A path's components with `.` dropped and `..` applied (lexically, as `Path.resolve` gives for a path whose
@@ -223,17 +236,12 @@ fn normal(path: &Path) -> Vec<String> {
     out
 }
 
-/// `--parity <file>` writes game data: refuse a file outside the workspace's `local/` (as the Python tools refuse an
-/// `--output` outside it).
-fn check_local(file: &Path) -> Result<(), String> {
-    let Some(local) = workspace_local() else {
-        return Err(
-            "--parity: no workspace (Cargo.toml) above this binary to hold local/".to_string(),
-        );
-    };
+/// Checks that `file` lies strictly inside `local` (never `local` itself, never via `..` escape, never a sibling with
+/// the same prefix such as `local_other`).
+fn check_local_against(file: &Path, local: &Path) -> Result<(), String> {
     let absolute =
         std::path::absolute(file).map_err(|e| format!("--parity: {}: {e}", file.display()))?;
-    let (file_parts, local_parts) = (normal(&absolute), normal(&local));
+    let (file_parts, local_parts) = (normal(&absolute), normal(local));
     if file_parts.len() > local_parts.len() && file_parts.starts_with(&local_parts) {
         Ok(())
     } else {
@@ -242,6 +250,17 @@ fn check_local(file: &Path) -> Result<(), String> {
             local.display()
         ))
     }
+}
+
+/// `--parity <file>` writes game data: refuse a file outside the workspace's `local/` (as the Python tools refuse an
+/// `--output` outside it).
+fn check_local(file: &Path) -> Result<(), String> {
+    let Some(local) = workspace_local() else {
+        return Err(
+            "--parity: no workspace (Cargo.toml) above this binary to hold local/".to_string(),
+        );
+    };
+    check_local_against(file, &local)
 }
 
 fn fail(message: &str) -> ExitCode {
@@ -574,6 +593,44 @@ mod tests {
             run(command(), &line, ParityMode::Off),
             ExitCode::from(NOT_PORTED)
         );
+    }
+
+    #[test]
+    fn find_workspace_local_requires_cargo_toml_and_crates_dir() {
+        let base = std::env::temp_dir().join(format!(
+            "ow-cli-items-pools-ws-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let deep = base.join("a").join("b").join("c");
+        std::fs::create_dir_all(&deep).unwrap();
+        // Neither Cargo.toml nor crates/ exists above `deep`.
+        assert_eq!(find_workspace_local(&deep), None);
+
+        // Cargo.toml alone is not enough.
+        std::fs::write(base.join("Cargo.toml"), "[workspace]\n").unwrap();
+        assert_eq!(find_workspace_local(&deep), None);
+
+        // Adding crates/ identifies `base` as the workspace root.
+        std::fs::create_dir_all(base.join("crates")).unwrap();
+        assert_eq!(find_workspace_local(&deep), Some(base.join("local")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn check_local_against_rejects_escapes_and_sibling_prefixes() {
+        let root = std::env::temp_dir().join(format!(
+            "ow-cli-items-pools-guard-{}",
+            std::process::id()
+        ));
+        let local = root.join("local");
+        assert!(check_local_against(&local.join("sub").join("out.jsonl"), &local).is_ok());
+        assert!(check_local_against(&local.join("a").join("..").join("out.jsonl"), &local).is_ok());
+        assert!(check_local_against(&local, &local).is_err());
+        assert!(check_local_against(&local.join("a").join(".."), &local).is_err());
+        assert!(check_local_against(&local.join("..").join("out.jsonl"), &local).is_err());
+        assert!(check_local_against(&local.join("sub").join("..").join("..").join("out.jsonl"), &local).is_err());
+        assert!(check_local_against(&root.join("local_other").join("out.jsonl"), &local).is_err());
     }
 
     #[test]
