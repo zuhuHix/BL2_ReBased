@@ -91,6 +91,64 @@ impl DrawerWave13Entry {
 thread_local! {
     static WAVE13_DRAWER_STATE_MAP: RefCell<BTreeMap<usize, DrawerWave13Entry>> =
         const { RefCell::new(BTreeMap::new()) };
+    static WAVE14_DRAWER_STATE_MAP: RefCell<BTreeMap<usize, DrawerWave14Entry>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+/// ABA-safe `Weak`-liveness-pruned per-[`PlayDrawer`] Wave 14C + 15C live state (`UNVERIFIED`).
+pub(super) struct DrawerWave14Entry {
+    owner: std::rc::Weak<RefCell<PlayDrawReport>>,
+    pub(super) world_mission_markers: Vec<crate::overlay::WorldMissionMarker>,
+    pub(super) dissolve_states:
+        BTreeMap<String, crate::story_actors::ElementalDeathDissolveState>,
+    pub(super) hit_flinches: BTreeMap<String, crate::anim::pawns::EnemyHitFlinchState>,
+    pub(super) hit_flashes: BTreeMap<String, crate::story_actors::EnemyHitReactionFlash>,
+    pub(super) agony_states: BTreeMap<String, crate::anim::pawns::ElementalAgonyState>,
+    pub(super) boss_titlecard_timeline: crate::titlecard_textures::BossTitleCardTimeline,
+    pub(super) last_titlecard_boss_id: Option<String>,
+    pub(super) weapon_draw_blend: f32,
+    pub(super) sprint_tilt_blend: f32,
+    pub(super) total_elemental_deaths_dispatched: usize,
+    pub(super) total_spatial_cues_dispatched: usize,
+    pub(super) last_synced_shelter_01: f32,
+}
+
+impl DrawerWave14Entry {
+    fn new(report: &Rc<RefCell<PlayDrawReport>>) -> Self {
+        Self {
+            owner: Rc::downgrade(report),
+            world_mission_markers: Vec::new(),
+            dissolve_states: BTreeMap::new(),
+            hit_flinches: BTreeMap::new(),
+            hit_flashes: BTreeMap::new(),
+            agony_states: BTreeMap::new(),
+            boss_titlecard_timeline: crate::titlecard_textures::BossTitleCardTimeline::default(),
+            last_titlecard_boss_id: None,
+            weapon_draw_blend: 1.0,
+            sprint_tilt_blend: 0.0,
+            total_elemental_deaths_dispatched: 0,
+            total_spatial_cues_dispatched: 0,
+            last_synced_shelter_01: 0.0,
+        }
+    }
+
+    fn is_live_for(&self, report: &Rc<RefCell<PlayDrawReport>>) -> bool {
+        self.owner.strong_count() > 0 && std::ptr::eq(self.owner.as_ptr(), Rc::as_ptr(report))
+    }
+}
+
+pub(super) fn read_wave14_drawer_markers(
+    report: &Rc<RefCell<PlayDrawReport>>,
+    key: usize,
+) -> Vec<crate::overlay::WorldMissionMarker> {
+    WAVE14_DRAWER_STATE_MAP.with(|map| {
+        let guard = map.borrow();
+        guard
+            .get(&key)
+            .filter(|entry| entry.is_live_for(report))
+            .map(|entry| entry.world_mission_markers.clone())
+            .unwrap_or_default()
+    })
 }
 
 static DRAWER_WAVE9C_STATES: OnceLock<std::sync::Mutex<BTreeMap<usize, DrawerWave9cState>>> =
@@ -1359,7 +1417,7 @@ impl PlayDrawer {
             }
             return true;
         }
-        let sample = dn.cycle.sample_at(dn.elapsed_sec);
+        let sample = dn.cycle.sample_seam_blended_at(dn.elapsed_sec, 0.04);
         let mut next_lighting = self.lighting.with_daynight_sample(&dn.base_lights, &sample);
         if is_front_end_menu_map(&self.map_name) {
             // Preserve daytime ground bounce lift scaled by current sun intensity so Menumap's
@@ -3260,6 +3318,211 @@ impl PlayDrawer {
         })
     }
 
+    pub(super) fn with_wave14_drawer_mut<R>(
+        &self,
+        f: impl FnOnce(&mut DrawerWave14Entry) -> R,
+    ) -> R {
+        let key = Rc::as_ptr(&self.report) as usize;
+        WAVE14_DRAWER_STATE_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, entry| entry.owner.strong_count() > 0);
+            let needs_fresh = guard
+                .get(&key)
+                .is_none_or(|entry| !entry.is_live_for(&self.report));
+            if needs_fresh {
+                guard.insert(key, DrawerWave14Entry::new(&self.report));
+            }
+            if let Some(entry) = guard.get_mut(&key) {
+                f(entry)
+            } else {
+                let mut fallback = DrawerWave14Entry::new(&self.report);
+                f(&mut fallback)
+            }
+        })
+    }
+
+    pub(super) fn with_wave14_drawer_ref<R>(
+        &self,
+        f: impl FnOnce(Option<&DrawerWave14Entry>) -> R,
+    ) -> R {
+        let key = Rc::as_ptr(&self.report) as usize;
+        WAVE14_DRAWER_STATE_MAP.with(|map| {
+            let guard = map.borrow();
+            let live = guard
+                .get(&key)
+                .filter(|entry| entry.is_live_for(&self.report));
+            f(live)
+        })
+    }
+
+    /// Number of live (non-dropped) per-drawer Wave 14 state entries on the current thread after
+    /// pruning dead `Weak` owners (`UNVERIFIED` diagnostic helper).
+    pub fn live_wave14_drawer_state_entries() -> usize {
+        WAVE14_DRAWER_STATE_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, entry| entry.owner.strong_count() > 0);
+            guard.len()
+        })
+    }
+
+    /// Ingests one frame's [`super::super::world_impl_b::Wave14BridgeFrame`] into [`PlayDrawer`]:
+    /// dispatches elemental death FX into `self.vfx_state`, mirrors dissolve/flinch/agony state
+    /// machines, updates world mission markers, triggers `BossTitleCardTimeline`, and returns the
+    /// spatial audio cues to dispatch through `trigger_cue_3d_with_sound_volumes` (`UNVERIFIED`).
+    pub(super) fn ingest_wave14_bridge_frame(
+        &mut self,
+        frame: super::super::world_impl_b::Wave14BridgeFrame,
+    ) -> (Vec<super::super::world_impl_b::Wave14SpatialAudioCue>, bool) {
+        let spawned_deaths =
+            draw_world::dispatch_wave14_elemental_death_fx(&mut self.vfx_state, &frame.elemental_deaths);
+        let began_draw = frame.weapon_draw_began;
+        let spatial_cues = frame.spatial_audio_cues;
+        let elemental_deaths = frame.elemental_deaths;
+        let enemy_hits = frame.enemy_hit_reactions;
+        let markers = frame.world_mission_markers;
+        let tc_trigger = frame.boss_titlecard_trigger;
+        let draw_blend = frame.weapon_draw_blend;
+        let tilt_blend = frame.sprint_tilt_blend;
+        self.with_wave14_drawer_mut(|entry| {
+            entry.world_mission_markers = markers;
+            entry.weapon_draw_blend = draw_blend;
+            entry.sprint_tilt_blend = tilt_blend;
+            entry.total_elemental_deaths_dispatched = entry
+                .total_elemental_deaths_dispatched
+                .saturating_add(spawned_deaths);
+            for ev in elemental_deaths {
+                if let Some(dk) = ev.kind {
+                    if entry.dissolve_states.len() >= 64 && !entry.dissolve_states.contains_key(&ev.actor_id)
+                        && let Some(oldest) = entry.dissolve_states.keys().next().cloned()
+                    {
+                        entry.dissolve_states.remove(&oldest);
+                    }
+                    entry.dissolve_states.insert(
+                        ev.actor_id.clone(),
+                        crate::story_actors::ElementalDeathDissolveState::new(dk),
+                    );
+                }
+                if entry.agony_states.len() >= 64 && !entry.agony_states.contains_key(&ev.actor_id)
+                    && let Some(oldest) = entry.agony_states.keys().next().cloned()
+                {
+                    entry.agony_states.remove(&oldest);
+                }
+                let agony = entry
+                    .agony_states
+                    .entry(ev.actor_id)
+                    .or_insert_with(crate::anim::pawns::ElementalAgonyState::new);
+                let _ = agony.trigger(ev.collapse_style, ev.hit_dir_local);
+            }
+            for hit in enemy_hits {
+                if entry.hit_flinches.len() >= 64 && !entry.hit_flinches.contains_key(&hit.actor_id)
+                    && let Some(oldest) = entry.hit_flinches.keys().next().cloned()
+                {
+                    entry.hit_flinches.remove(&oldest);
+                }
+                let flinch = entry
+                    .hit_flinches
+                    .entry(hit.actor_id.clone())
+                    .or_insert_with(crate::anim::pawns::EnemyHitFlinchState::new);
+                let _ = flinch.trigger(hit.kind, hit.hit_dir_local, hit.strength);
+                if entry.hit_flashes.len() >= 64 && !entry.hit_flashes.contains_key(&hit.actor_id)
+                    && let Some(oldest) = entry.hit_flashes.keys().next().cloned()
+                {
+                    entry.hit_flashes.remove(&oldest);
+                }
+                entry.hit_flashes.insert(
+                    hit.actor_id,
+                    crate::story_actors::EnemyHitReactionFlash::trigger(
+                        hit.hit_dir_local,
+                        hit.is_crit,
+                        hit.element.map(crate::vfx::ElementalDeathKind::rim_color_rgb),
+                    ),
+                );
+            }
+            if let Some(boss_name) = tc_trigger {
+                entry.last_titlecard_boss_id = Some(boss_name.clone());
+                entry.boss_titlecard_timeline.trigger(&boss_name);
+            }
+        });
+        (spatial_cues, began_draw)
+    }
+
+    /// Advances drawer-side Wave 14/15 dissolve, flinch, agony, and boss titlecard timelines
+    /// by `dt_sec` (`UNVERIFIED`).
+    pub(super) fn tick_wave14_drawer_state(
+        &mut self,
+        dt_sec: f32,
+        boss_card: Option<&BossIntroCardView>,
+    ) {
+        self.with_wave14_drawer_mut(|entry| {
+            if let Some(card) = boss_card {
+                let raw = if !card.boss_id.trim().is_empty() {
+                    card.boss_id.trim()
+                } else {
+                    card.title.trim()
+                };
+                let key = raw.to_string();
+                if !key.is_empty() && entry.last_titlecard_boss_id.as_deref() != Some(key.as_str()) {
+                    entry.last_titlecard_boss_id = Some(key.clone());
+                    entry.boss_titlecard_timeline.trigger(&key);
+                }
+            }
+            if dt_sec.is_finite() && dt_sec > 0.0 {
+                entry.dissolve_states.retain(|_, d| {
+                    let _ = d.advance(dt_sec);
+                    !d.is_complete()
+                });
+                entry.hit_flinches.retain(|_, f| {
+                    let _ = f.tick(dt_sec);
+                    f.is_active()
+                });
+                entry.hit_flashes.retain(|_, f| {
+                    f.advance(dt_sec);
+                    f.is_active()
+                });
+                entry.agony_states.retain(|_, a| {
+                    let s = a.tick(dt_sec);
+                    !s.complete
+                });
+                if entry.boss_titlecard_timeline.is_active() {
+                    let _ = entry.boss_titlecard_timeline.advance(dt_sec);
+                }
+            }
+        });
+    }
+
+    /// Returns the drawer's active 3D [`crate::overlay::WorldMissionMarker`] list (`UNVERIFIED`).
+    pub fn active_world_mission_markers(&self) -> Vec<crate::overlay::WorldMissionMarker> {
+        read_wave14_drawer_markers(&self.report, Rc::as_ptr(&self.report) as usize)
+    }
+
+    /// Returns the drawer's active [`crate::titlecard_textures::BossTitleCardTimelineSnapshot`] (`UNVERIFIED`).
+    pub fn active_boss_titlecard_snapshot(
+        &self,
+    ) -> crate::titlecard_textures::BossTitleCardTimelineSnapshot {
+        self.with_wave14_drawer_ref(|e| {
+            e.map(|st| st.boss_titlecard_timeline.snapshot())
+                .unwrap_or_else(|| {
+                    crate::titlecard_textures::BossTitleCardTimeline::default().snapshot()
+                })
+        })
+    }
+
+    /// Diagnostic counters `(elemental_deaths_dispatched, spatial_cues_dispatched, active_dissolves,
+    /// active_flinches, last_synced_shelter_01)` for E2E verification (`UNVERIFIED`).
+    pub fn wave14_drawer_diagnostics(&self) -> (usize, usize, usize, usize, f32) {
+        self.with_wave14_drawer_ref(|e| {
+            e.map_or((0, 0, 0, 0, 0.0), |st| {
+                (
+                    st.total_elemental_deaths_dispatched,
+                    st.total_spatial_cues_dispatched,
+                    st.dissolve_states.len(),
+                    st.hit_flinches.len(),
+                    st.last_synced_shelter_01,
+                )
+            })
+        })
+    }
+
     /// Read-only access to the drawer's manufacturer-tuned [`crate::viewmodel::FiringGlowImpulse`].
     pub fn firing_glow_impulse(&self) -> &crate::viewmodel::FiringGlowImpulse {
         &self.firing_glow_impulse
@@ -4785,6 +5048,10 @@ impl PlayDrawer {
                     .active_hitmarker_kind()
                     .unwrap_or_else(|| hm.default_kind());
                 wd3.push_hitmarker_with_kind(size, hm, hm_kind);
+            }
+            let w14_markers = self.active_world_mission_markers();
+            if !boss_card_active && self.hud_booted && !w14_markers.is_empty() {
+                wd3.push_world_mission_markers(size, &vp, &w14_markers);
             }
             if !bl2_hud_ready && !boss_card_active && !self.directional_damage.is_empty() {
                 wd3.push_directional_damage(size, &self.directional_damage);

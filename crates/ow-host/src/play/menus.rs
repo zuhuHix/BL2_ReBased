@@ -3475,6 +3475,44 @@ pub(super) fn sync_status_menu_views_with_mission(
     let _ = ui.status_tabs().badass_rank();
 }
 
+/// Formats a compact one-line summary of Sanctuary living-world station state (Golden Keys,
+/// Moxxi Tip Jar total/rewards, Slot Machine spins, and Michael Mamaril presence) for Pause /
+/// Status menu presentation (`UNVERIFIED` host stand-in; Wave 14C).
+pub(super) fn format_sanctuary_hub_status_line(
+    summary: &super::world_impl_b::SanctuaryLivingWorldSummary,
+) -> String {
+    let moxxi_tag = if summary.moxxi_good_touch_count > 0 {
+        format!("Good Touch x{}", summary.moxxi_good_touch_count)
+    } else if summary.moxxi_bad_touch_awarded {
+        "Bad Touch".to_string()
+    } else {
+        format!("${} tipped", summary.moxxi_cumulative_tipped)
+    };
+    let michael_tag = if summary.michael_present {
+        if summary.michael_gift_claimed {
+            "Michael: Gifted"
+        } else {
+            "Michael: Visiting"
+        }
+    } else {
+        "Michael: Away"
+    };
+    format!(
+        "Keys: {} | Moxxi: {} | Slots: {} | {}",
+        summary.golden_keys, moxxi_tag, summary.slot_spin_count, michael_tag
+    )
+}
+
+impl PlayWorld {
+    /// Returns a formatted one-line Sanctuary Living World status summary (Golden Keys, Moxxi Tip
+    /// Jar progress/rewards, Slot Machine spins, and Michael Mamaril visit status) for Pause /
+    /// Status menus (`UNVERIFIED` host stand-in; Wave 14C).
+    pub fn sanctuary_hub_status_line(&self) -> String {
+        let summary = self.sanctuary_living_world_summary();
+        format_sanctuary_hub_status_line(&summary)
+    }
+}
+
 /// Double-click window for Inventory mouse clicks (`<= 350 ms`; lane P5, **UNVERIFIED**).
 pub const INVENTORY_DOUBLE_CLICK_MS: u64 = 350;
 /// Holographic Inventory open tween duration in seconds (`0.0 -> 1.0` over 200 ms; lane T1-WIRE, **UNVERIFIED**).

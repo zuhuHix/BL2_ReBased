@@ -540,6 +540,9 @@ impl PlayWorld {
             return;
         };
 
+        let grate_live = eval.is_burning || eval.audio_fire_loop_active;
+        self.notify_flynt_flame_grate_active(grate_live, grate_center);
+
         let dmg = eval.fire_damage_this_tick;
         if !dmg.is_finite() || dmg <= 0.0 {
             return;
@@ -584,6 +587,14 @@ impl PlayWorld {
                     f64::from(grate_center[2]),
                 ],
                 is_shield_hit,
+            );
+            self.add_wave14_damage_flinch(
+                [
+                    f64::from(grate_center[0]),
+                    f64::from(grate_center[1]),
+                    f64::from(grate_center[2]),
+                ],
+                (dmg / self.host_max_health.max(40.0)).clamp(0.15, 0.8),
             );
         }
         if self.pending_elemental_bursts.len() < combat::MAX_PENDING_ELEMENTAL_BURSTS {
@@ -2493,8 +2504,17 @@ impl Simulation for PlayWorld {
                     && !self.is_in_respawn_cinematic()
                     && !self.mover.is_crouched();
                 let was_walking = self.mover.physics == Physics::Walking;
+                let mut coyote_jump_triggered = false;
                 if can_use_jump_buffer {
-                    if was_walking && self.movement_controller.jump_buffer_remaining_sec > 0.0 {
+                    let assist_fired = self.update_wave14_jump_assist(was_walking, input.jump, dt);
+                    if assist_fired {
+                        if was_walking {
+                            input.jump = true;
+                        } else {
+                            coyote_jump_triggered = true;
+                        }
+                        self.movement_controller.jump_buffer_remaining_sec = 0.0;
+                    } else if was_walking && self.movement_controller.jump_buffer_remaining_sec > 0.0 {
                         input.jump = true;
                         self.movement_controller.jump_buffer_remaining_sec = 0.0;
                     } else if !was_walking
@@ -2506,10 +2526,24 @@ impl Simulation for PlayWorld {
                     }
                 } else {
                     self.movement_controller.jump_buffer_remaining_sec = 0.0;
+                    self.reset_wave14_jump_assist();
                 }
-                let jumped_now = was_walking && input.jump && !self.mover.is_crouched();
+                if coyote_jump_triggered && self.mover.physics == Physics::Falling {
+                    self.mover.velocity[2] = self.mover.params.jump_z;
+                }
+                let jumped_now =
+                    (was_walking && input.jump && !self.mover.is_crouched()) || coyote_jump_triggered;
                 let pre_tick_vz = self.mover.velocity[2];
                 self.mover.tick(&self.world, &input, dt);
+                let horiz_speed = sqrt_f64(
+                    self.mover.velocity[0] * self.mover.velocity[0]
+                        + self.mover.velocity[1] * self.mover.velocity[1],
+                );
+                let _ = self.step_wave14_footstep_cadence(
+                    horiz_speed,
+                    self.mover.physics == Physics::Walking && self.fly.is_none(),
+                    dt,
+                );
                 let landed_now = !was_walking && self.mover.physics == Physics::Walking;
                 if self.host_down.phase() != DownPhase::Alive || self.is_in_respawn_cinematic() {
                     self.reset_move_camera_feel();
@@ -2545,6 +2579,13 @@ impl Simulation for PlayWorld {
             );
             let _ = self.step_and_collect_shield_boosters(DEFAULT_STEP_SECONDS);
             let _ = self.camera_impulses.tick(DEFAULT_STEP_SECONDS);
+            let _ = self.tick_wave14_camera_trauma(DEFAULT_STEP_SECONDS);
+            let _ = self.step_wave14_fov_blend(
+                DEFAULT_STEP_SECONDS,
+                self.active_vehicle_boost_fov_kick_deg(),
+            );
+            self.step_wave14_combat_reactions(DEFAULT_STEP_SECONDS);
+            self.step_sanctuary_living_world(DEFAULT_STEP_SECONDS);
             self.hud_toast_queue.tick(DEFAULT_STEP_SECONDS);
             self.hud_damage_arcs.tick(DEFAULT_STEP_SECONDS);
             self.hud_damage_number_feed.tick(DEFAULT_STEP_SECONDS);
@@ -2597,6 +2638,7 @@ impl Simulation for PlayWorld {
                     self.crosshair_bloom = 0.0;
                     self.projectile_pattern_index = 0;
                     if let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot) {
+                        let switched_family = slot.weapon_type;
                         self.gun = slot.gun.clone();
                         self.pending_gun_swap = Some(slot.gun.clone());
                         if self.echo {
@@ -2608,6 +2650,7 @@ impl Simulation for PlayWorld {
                                 slot.weapon_type.label()
                             );
                         }
+                        self.on_wave14_weapon_switch(switched_family);
                         self.sync_ads_weapon_optic();
                         self.sync_active_weapon_skill_modifiers();
                     }
@@ -4079,6 +4122,19 @@ impl Simulation for PlayWorld {
                         early_campaign_dirty_after_step = true;
                     }
 
+                    // Priority #6b: Sanctuary Living World interactive stations (Moxxi's Tip Jar,
+                    // Slot Machine, Golden Chest, Michael Mamaril; Wave 14C live wire, UNVERIFIED).
+                    if actions.interact
+                        && !interact_consumed
+                        && self.try_interact_sanctuary_living_world()
+                    {
+                        {
+                            let mut stats = self.stats.borrow_mut();
+                            stats.interact_uses = stats.interact_uses.saturating_add(1);
+                        }
+                        interact_consumed = true;
+                    }
+
                     // Priority #7: Interactive map doors (e.g. Sanctuary doors; checked before WD2
                     // containers, which have no world LOS trace).
                     if !self.doors.is_empty() {
@@ -4089,25 +4145,71 @@ impl Simulation for PlayWorld {
                             || interact_consumed;
                         if !blocked_by_higher {
                             self.doors.update_aim(&self.world, eye, rot);
-                            if actions.interact
-                                && !interact_consumed
-                                && let Some(cue) = self.doors.toggle_aimed()
-                            {
-                                frame_door_audio_cues.push(cue);
+                            if actions.interact && !interact_consumed {
+                                if let Some(outcome) = self.doors.try_toggle_aimed() {
+                                    match outcome {
+                                        crate::doors::DoorToggleOutcome::Locked => {
+                                            if let Some(door) = self.doors.aimed_door() {
+                                                let prompt = door.prompt_text();
+                                                self.set_status_toast(prompt);
+                                            }
+                                            {
+                                                let mut stats = self.stats.borrow_mut();
+                                                stats.interact_uses =
+                                                    stats.interact_uses.saturating_add(1);
+                                            }
+                                            interact_consumed = true;
+                                        }
+                                        other => {
+                                            if let Some(cue) = other.audio_cue() {
+                                                frame_door_audio_cues.push(cue);
+                                                {
+                                                    let mut stats = self.stats.borrow_mut();
+                                                    stats.interact_uses =
+                                                        stats.interact_uses.saturating_add(1);
+                                                }
+                                                if self.echo
+                                                    && let Some(door) = self.doors.aimed_door()
+                                                {
+                                                    let verb = match cue {
+                                                        DoorAudioCue::Open => "opening",
+                                                        DoorAudioCue::Close => "closing",
+                                                    };
+                                                    println!(
+                                                        "door: {verb} {} ({})",
+                                                        door.display_name, door.path
+                                                    );
+                                                }
+                                            }
+                                            interact_consumed = true;
+                                        }
+                                    }
+                                } else if let Some((locked_idx, prompt)) = self
+                                    .doors
+                                    .aimed_door()
+                                    .filter(|d| d.is_locked())
+                                    .and_then(|d| {
+                                        let key = d.key;
+                                        let prompt = d.prompt_text();
+                                        let idx = self
+                                            .doors
+                                            .doors()
+                                            .iter()
+                                            .position(|cand| cand.key == key)?;
+                                        Some((idx, prompt))
+                                    })
                                 {
-                                    let mut stats = self.stats.borrow_mut();
-                                    stats.interact_uses = stats.interact_uses.saturating_add(1);
+                                    // Story-gated locked doors (`show_locked_prompt && is_locked`)
+                                    // still rattle via `LockedBounce` + `VendorDenied` on `[E]` press!
+                                    let _ = self.doors.trigger_locked_bounce(locked_idx);
+                                    self.push_audio_cue(PlayAudioCue::VendorDenied);
+                                    self.set_status_toast(prompt);
+                                    {
+                                        let mut stats = self.stats.borrow_mut();
+                                        stats.interact_uses = stats.interact_uses.saturating_add(1);
+                                    }
+                                    interact_consumed = true;
                                 }
-                                if self.echo
-                                    && let Some(door) = self.doors.aimed_door()
-                                {
-                                    let verb = match cue {
-                                        DoorAudioCue::Open => "opening",
-                                        DoorAudioCue::Close => "closing",
-                                    };
-                                    println!("door: {verb} {} ({})", door.display_name, door.path);
-                                }
-                                interact_consumed = true;
                             }
                         }
                     }
@@ -4610,6 +4712,20 @@ impl Simulation for PlayWorld {
             fly.advance(&controls, real_dt.as_secs_f32());
         }
         let mut view = self.view(self.accumulator / dt);
+        if self.script.is_none()
+            && self.fly.is_none()
+            && !self.front_end_menu.open
+            && !self.pause_menu.open
+        {
+            let trauma_sample = self.wave14_camera_trauma_sample();
+            if trauma_sample.trauma > 0.0
+                || trauma_sample.pitch_offset_deg.abs() > 1e-4
+                || trauma_sample.yaw_offset_deg.abs() > 1e-4
+                || trauma_sample.roll_offset_deg.abs() > 1e-4
+            {
+                view.rotation = trauma_sample.apply_to_rotator(view.rotation);
+            }
+        }
         let mut menu_stage_fov_deg: Option<f32> = None;
         let mut menu_podium_avatar: Option<([f32; 3], Rotator)> = None;
         if self.vehicles.is_driving()
@@ -4863,6 +4979,22 @@ impl Simulation for PlayWorld {
                 super::world_impl_b::publish_wave13_bridge_frame(bridge, w13_frame);
             }
         }
+        let world_mission_markers =
+            self.collect_world_mission_markers(view.eye, early_campaign_mission_tracker.as_ref());
+        let _boss_titlecard_snap = self.sync_and_step_boss_titlecard_timeline(
+            boss_intro_card.as_ref(),
+            if taken > 0 {
+                DEFAULT_STEP_SECONDS * (taken as f32)
+            } else {
+                0.0
+            },
+        );
+        if self.action_bridge.is_some() {
+            let w14_frame = self.emit_wave14_bridge_frame(world_mission_markers);
+            if let Some(bridge) = self.action_bridge.as_ref() {
+                super::world_impl_b::publish_wave14_bridge_frame(bridge, w14_frame);
+            }
+        }
         if self.pause_menu.open {
             let map_name_display = Self::pause_map_display_name(&self.map_label);
             let vh_name = self.selected_vault_hunter().display_name();
@@ -5028,6 +5160,8 @@ impl Simulation for PlayWorld {
                     Some(station.prompt_text().to_string())
                 } else if let Some(story_prompt) = early_campaign_interact_prompt {
                     Some(story_prompt)
+                } else if let Some(hub_prompt) = self.sanctuary_living_world_interact_prompt() {
+                    Some(hub_prompt)
                 } else if let Some(door_prompt) = if !self.doors.is_empty() {
                     self.doors.update_aim(&self.world, eye, view.rotation)
                 } else {

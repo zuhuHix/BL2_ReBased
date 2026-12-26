@@ -882,6 +882,9 @@ impl Drawer for PlayDrawer {
             }
             arms.snapshot(self.view, self.arms_time);
             if let Some(action) = snapshot.arms_action {
+                if action == ArmsAction::Equip {
+                    arms.begin_draw_raise();
+                }
                 let res = if action == ArmsAction::Reload
                     && let Some(dur) = snapshot.active_reload_duration_secs
                 {
@@ -891,6 +894,15 @@ impl Drawer for PlayDrawer {
                 };
                 if let Err(err) = res {
                     self.report.borrow_mut().arms_action_errors.push(err.to_string());
+                }
+            }
+            if !paused {
+                let arms_dt = snapshot
+                    .sim_time
+                    .saturating_sub(self.vfx_sim_time)
+                    .as_secs_f64();
+                if arms_dt.is_finite() && arms_dt > 0.0 {
+                    let _ = arms.step_draw_raise(arms_dt);
                 }
             }
             // Cancel only the opening slot. A melee, sprint or weapon equip
@@ -992,6 +1004,25 @@ impl Drawer for PlayDrawer {
                 self.eye_sparks_accum = 0.0;
             }
         }
+        let (w14_spatial_audio_cues, w14_draw_began) = if let Some(w14_frame) = self
+            .action_bridge
+            .as_ref()
+            .and_then(super::super::world_impl_b::take_wave14_bridge_frame)
+        {
+            self.ingest_wave14_bridge_frame(w14_frame)
+        } else {
+            let fallback_markers = draw_world::extract_fallback_world_mission_markers(snapshot);
+            self.with_wave14_drawer_mut(|entry| {
+                entry.world_mission_markers = fallback_markers;
+            });
+            (Vec::new(), false)
+        };
+        if w14_draw_began
+            && let Some(arms) = self.arms.as_mut()
+        {
+            arms.begin_draw_raise();
+        }
+        self.tick_wave14_drawer_state(clamped_vfx_dt, snapshot.boss_intro_card.as_ref());
         let audio_dt = match self.audio_sim_time.replace(snapshot.sim_time) {
             Some(prev) => {
                 let raw = snapshot.sim_time.saturating_sub(prev).as_secs_f32();
@@ -999,7 +1030,10 @@ impl Drawer for PlayDrawer {
             }
             None => 0.0,
         };
+        let mut sound_volume_shelter_target: Option<f32> = None;
+        let mut spatial_dispatched_count = 0usize;
         if let Some(audio) = &mut self.audio {
+            audio.tick_cue_cooldowns(audio_dt);
             audio.set_zone_music(snapshot.zone_music_track);
             // Propagate per-surface floor classification every frame so Snow / Ice / Metal / Wood
             // footsteps play their authentic Wwise switch (Wave G2-2 P1-D12).
@@ -1023,9 +1057,32 @@ impl Drawer for PlayDrawer {
                     forward: fwd,
                     right,
                 };
+                audio.set_listener_pose(
+                    [
+                        listener.eye[0] as f32,
+                        listener.eye[1] as f32,
+                        listener.eye[2] as f32,
+                    ],
+                    [
+                        listener.forward[0] as f32,
+                        listener.forward[1] as f32,
+                        listener.forward[2] as f32,
+                    ],
+                    [
+                        listener.right[0] as f32,
+                        listener.right[1] as f32,
+                        listener.right[2] as f32,
+                    ],
+                );
                 let _ = audio.update_spatial_ambient_loops(&listener, audio_dt);
                 if cooked_soundscape_active {
                     let _ = audio.update_sound_volumes(&listener, snapshot.weather_exposure, audio_dt);
+                    let svm = audio.sound_volume_manager();
+                    sound_volume_shelter_target = Some(if svm.active_interior_zone().is_some() {
+                        1.0
+                    } else {
+                        svm.interior_blend()
+                    });
                 }
             }
             let cooked_eye_rip_auth = snapshot.has_cooked_eye_rip_audio_authority;
@@ -1117,6 +1174,13 @@ impl Drawer for PlayDrawer {
             let listener_pos = self.view.map(|v| v.eye);
             let world_has_chest_open = snapshot.world_audio_cues.contains(&WorldAudioCue::ChestOpen);
             let hud_tracks_level_up = snapshot.hud.as_ref().and_then(|h| h.exp_level).is_some();
+            let mut spatial_dispatched_cues: Vec<PlayAudioCue> = Vec::new();
+            for sp in &w14_spatial_audio_cues {
+                if audio.trigger_cue_3d_with_sound_volumes(sp.cue, sp.world_pos, sp.max_dist_uu) {
+                    spatial_dispatched_count += 1;
+                    spatial_dispatched_cues.push(sp.cue);
+                }
+            }
             for &cue in &snapshot.extra_audio_cues {
                 if self.soundscape_active && cue == PlayAudioCue::GlacialAmbience {
                     continue;
@@ -1137,6 +1201,9 @@ impl Drawer for PlayDrawer {
                 if cue == PlayAudioCue::LevelUp && hud_tracks_level_up {
                     continue;
                 }
+                if spatial_dispatched_cues.contains(&cue) {
+                    continue;
+                }
                 if cue.is_npc_voice() {
                     let _ = audio.try_play_npc_voice(cue, now_s, listener_pos);
                 } else if cue == PlayAudioCue::WeaponDryFire {
@@ -1147,6 +1214,8 @@ impl Drawer for PlayDrawer {
                         .or_else(|| self.weapons.as_ref().map(LoadoutVisuals::active_family))
                         .unwrap_or(WeaponFamily::Pistol);
                     let _ = audio.trigger_weapon_dry_fire(family);
+                } else if PlayAudioCue::WAVE14_SYNTH_CUES.contains(&cue) {
+                    let _ = audio.trigger_with_synth_fallback(cue);
                 } else {
                     let _ = audio.trigger_cue(cue);
                 }
@@ -1201,6 +1270,25 @@ impl Drawer for PlayDrawer {
                 }
             }
             self.report.borrow_mut().audio = Some(audio.stats());
+        }
+        if spatial_dispatched_count > 0 {
+            self.with_wave14_drawer_mut(|entry| {
+                entry.total_spatial_cues_dispatched = entry
+                    .total_spatial_cues_dispatched
+                    .saturating_add(spatial_dispatched_count);
+            });
+        }
+        // Wire indoor shelter weather attenuation (`AmbientVfxState::update_shelter`) from indoor
+        // `WwiseSoundVolume` state (`interior_blend` / `active_interior_zone`), falling back to
+        // `1.0 - snapshot.weather_exposure` when no soundscape is active (Wave 15 #2 / 15C; UNVERIFIED).
+        if let Some(ambient) = self.ambient_vfx.as_mut() {
+            let shelter_target = sound_volume_shelter_target
+                .unwrap_or_else(|| (1.0 - snapshot.weather_exposure).clamp(0.0, 1.0));
+            ambient.update_shelter(clamped_vfx_dt, shelter_target);
+            let synced_shelter = ambient.shelter_01();
+            self.with_wave14_drawer_mut(|entry| {
+                entry.last_synced_shelter_01 = synced_shelter;
+            });
         }
         // Synchronize screen-space Angel / Lilith `Part_VoG_Echo` hologram state from live Wwise
         // dialog / ECHO caller / subtitle and drive dynamic flipbook animation via real-time
@@ -2938,6 +3026,22 @@ impl Drawer for PlayDrawer {
                         && (ui.is_bl2_inventory_ready() || ui.is_active_native_non_inventory_ready());
                     self.report.borrow_mut().ui = Some(ui_snap);
                 }
+                let w14_hud_markers = {
+                    let key = Rc::as_ptr(&self.report) as usize;
+                    super::impl_play_drawer::read_wave14_drawer_markers(&self.report, key)
+                };
+                if self.hud_booted
+                    && self.boss_intro_card.is_none()
+                    && self.front_end_menu.is_none()
+                    && self.pause_menu.is_none()
+                    && self.inventory_ui.is_none()
+                    && self.vendor_ui.is_none()
+                    && !w14_hud_markers.is_empty()
+                {
+                    let _ = ui.sync_world_mission_markers(&vp, size, &w14_hud_markers);
+                } else {
+                    let _ = ui.clear_world_mission_markers();
+                }
                 if self.inv_presentation.is_closing_fade(self.inventory_ui.is_some()) {
                     ui.encode_inventory_closing_fade(
                         encoder,
@@ -3165,6 +3269,7 @@ impl Drawer for PlayDrawer {
                 } else {
                     crate::down::ElementalScreenFxState::inactive()
                 };
+                let w14_markers = self.active_world_mission_markers();
                 if has_wd3_scope
                     || (!bl2_minimap_ready && self.minimap.is_some())
                     || self.hitmarker.is_some()
@@ -3173,8 +3278,12 @@ impl Drawer for PlayDrawer {
                     || self.level_up_banner.is_some()
                     || self.boss_intro_card.is_some()
                     || elemental_fx_state.is_active()
+                    || (!boss_card_active && self.hud_booted && !w14_markers.is_empty())
                 {
                     let mut wd3 = OverlayRenderer::new();
+                    if !boss_card_active && self.hud_booted && !w14_markers.is_empty() {
+                        wd3.push_world_mission_markers(size, &vp, &w14_markers);
+                    }
                     if elemental_fx_state.is_active() {
                         wd3.push_elemental_screen_fx(size, &elemental_fx_state);
                     }

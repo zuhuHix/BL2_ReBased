@@ -332,6 +332,12 @@ impl PlayWorld {
             });
         });
         self.push_audio_cue(PlayAudioCue::InventoryDrop);
+        self.push_audio_cue(PlayAudioCue::ShieldBoosterDrop);
+        self.push_wave14_spatial_audio_cue(
+            PlayAudioCue::ShieldBoosterDrop,
+            [drop_pos[0] as f32, drop_pos[1] as f32, drop_pos[2] as f32],
+            1_400.0,
+        );
         Some(desc)
     }
 
@@ -890,12 +896,16 @@ impl PlayWorld {
             },
             HITMARKER_DURATION_S,
         ));
-        match resolved_kind {
+        match kind {
             HitmarkerKind::Crit => self.push_audio_cue(PlayAudioCue::HitmarkerCrit),
-            HitmarkerKind::Normal | HitmarkerKind::Shield => {
-                self.push_audio_cue(PlayAudioCue::HitmarkerNormal);
-            }
-            HitmarkerKind::Blocked => {}
+            HitmarkerKind::Shield => self.push_audio_cue(PlayAudioCue::HitmarkerShield),
+            HitmarkerKind::Blocked => self.push_audio_cue(PlayAudioCue::HitmarkerBlocked),
+            HitmarkerKind::Normal => match resolved_kind {
+                HitmarkerKind::Crit => self.push_audio_cue(PlayAudioCue::HitmarkerCrit),
+                HitmarkerKind::Shield => self.push_audio_cue(PlayAudioCue::HitmarkerShield),
+                HitmarkerKind::Blocked => self.push_audio_cue(PlayAudioCue::HitmarkerBlocked),
+                HitmarkerKind::Normal => self.push_audio_cue(PlayAudioCue::HitmarkerNormal),
+            },
         }
     }
 
@@ -981,6 +991,7 @@ impl PlayWorld {
             return 0.0;
         }
         let dist_uu = sqrt_f64(dist_sq) as f32;
+        self.add_wave14_explosion_trauma(dist_uu, radius_uu, intensity);
         self.camera_impulses
             .add_explosion_shake(dist_uu, radius_uu, intensity)
     }
@@ -1045,6 +1056,12 @@ impl PlayWorld {
                 new_tokens,
             );
             let _ = self.push_live_hud_toast_challenge_completed(kind.title(), Some(&rank_label));
+            if update.tiers_unlocked > 0 {
+                self.push_audio_cue(PlayAudioCue::ChallengeCompleted);
+            }
+            if new_tokens > 0 || update.rank_points_earned > 0 {
+                self.push_audio_cue(PlayAudioCue::BadassRankUp);
+            }
             self.badass_rank_view = Some(self.challenge_tracker.to_tab_view());
             self.badass_rank_revision = self.badass_rank_revision.saturating_add(1);
             if new_tokens > 0 {
@@ -1228,6 +1245,7 @@ impl PlayWorld {
                 LEVEL_UP_BANNER_DURATION_S,
             ));
             self.push_audio_cue(PlayAudioCue::LevelUp);
+            self.push_audio_cue(PlayAudioCue::LevelUpFanfare);
             self.set_status_toast(format!("LEVEL UP! LV {}", self.player_level));
             let _ = self.push_live_hud_toast_level_up(self.player_level);
         }
@@ -7904,5 +7922,1934 @@ impl PlayWorld {
             self.push_audio_cue(PlayAudioCue::VendorDenied);
         }
         Some(outcome)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wave 14C + 15C Mega Live Integration Glue: Bounded, Weak-Pruned ABA-Safe Per-World & Bridge
+// Side State
+//
+// AI-assisted (Antigravity / Gemini 4 Neon).
+// Wires all Wave 14, 15 & 15B standalone systems 100% live into PlayWorld & PlayDrawer across
+// strictly disjoint owned files (`UNVERIFIED` host stand-in tunings).
+// ---------------------------------------------------------------------------------------------
+
+/// Hard upper bound on queued 3D spatial audio cues per bridge frame (`UNVERIFIED`).
+pub(super) const MAX_WAVE14_SPATIAL_AUDIO_CUES: usize = 64;
+/// Hard upper bound on queued elemental death FX events per bridge frame (`UNVERIFIED`).
+pub(super) const MAX_WAVE14_ELEMENTAL_DEATHS: usize = 32;
+/// Hard upper bound on queued enemy hit-flinch events per bridge frame (`UNVERIFIED`).
+pub(super) const MAX_WAVE14_ENEMY_HITS: usize = 64;
+/// Hard upper bound on concurrent tracked enemy dissolve/agony/flinch states (`UNVERIFIED`).
+const MAX_WAVE14_TRACKED_ACTORS: usize = 64;
+/// Hard upper bound on Wave 14 bridge side-channel entries across live [`ActionBridge`]s.
+const MAX_WAVE14_BRIDGE_ENTRIES: usize = 128;
+/// Default interactive radius (uu) for Sanctuary hub stations (tip jar, slot machine, golden chest,
+/// Michael Mamaril; `UNVERIFIED` host tuning).
+pub(super) const SANCTUARY_STATION_INTERACT_RADIUS_UU: f64 = 240.0;
+/// Default Sanctuary hub coordinates (`UNVERIFIED` host stand-in when no cooked anchors are loaded).
+const DEFAULT_MOXXI_TIP_JAR_POS: [f32; 3] = [1_180.0, -640.0, 64.0];
+const DEFAULT_SLOT_MACHINE_POS: [f32; 3] = [1_320.0, -520.0, 64.0];
+const DEFAULT_GOLDEN_CHEST_POS: [f32; 3] = [120.0, 260.0, 64.0];
+
+/// Bounded 3D spatial audio cue dispatched via `PlayAudioBridge::trigger_cue_3d_with_sound_volumes`
+/// (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Wave14SpatialAudioCue {
+    pub cue: PlayAudioCue,
+    pub world_pos: [f32; 3],
+    pub max_dist_uu: f32,
+}
+
+/// Bounded enemy elemental death FX + dissolve + agony collapse event bridged to [`PlayDrawer`]
+/// (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Wave14ElementalDeathEvent {
+    pub actor_id: String,
+    pub origin_uu: [f32; 3],
+    pub kind: Option<crate::vfx::ElementalDeathKind>,
+    pub collapse_style: crate::anim::pawns::DeathCollapseStyle,
+    pub scale: f32,
+    pub hit_dir_local: [f32; 3],
+}
+
+/// Bounded enemy hit-flinch & flash event bridged to [`PlayDrawer`] (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Wave14EnemyHitEvent {
+    pub actor_id: String,
+    pub kind: crate::anim::pawns::EnemyHitReactionKind,
+    pub hit_dir_local: [f32; 3],
+    pub strength: f32,
+    pub is_crit: bool,
+    pub element: Option<crate::vfx::ElementalDeathKind>,
+}
+
+/// Visual & pose adjustments synthesized from active Wave 14/15 enemy hit-flinch, flash,
+/// elemental dissolve, and agony collapse state machines (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct Wave14ActorVisualMod {
+    pub emissive_add: [f32; 3],
+    pub pitch_deg_add: f32,
+    pub roll_deg_add: f32,
+    pub pos_offset_uu: [f32; 3],
+    pub dissolved_out: bool,
+}
+
+/// Compact read-only summary of Sanctuary living-world station state for menus & E2E inspection
+/// (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct SanctuaryLivingWorldSummary {
+    pub moxxi_cumulative_tipped: u32,
+    pub moxxi_bad_touch_awarded: bool,
+    pub moxxi_good_touch_count: u32,
+    pub slot_spin_count: u32,
+    pub slot_locked: bool,
+    pub golden_keys: u32,
+    pub golden_chest_open_count: u32,
+    pub golden_chest_phase: crate::sanctuary_slice::GoldenChestPhase,
+    pub michael_present: bool,
+    pub michael_gift_claimed: bool,
+    pub michael_spot_index: Option<u8>,
+    pub last_chatter_line: Option<String>,
+}
+
+/// Per-frame Wave 14C + 15C bridge payload transferred from [`PlayWorld::step`] to
+/// [`PlayDrawer::snapshot`] via `wave5_bridge_key(bridge)` (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Default)]
+pub(super) struct Wave14BridgeFrame {
+    pub world_mission_markers: Vec<crate::overlay::WorldMissionMarker>,
+    pub elemental_deaths: Vec<Wave14ElementalDeathEvent>,
+    pub enemy_hit_reactions: Vec<Wave14EnemyHitEvent>,
+    pub spatial_audio_cues: Vec<Wave14SpatialAudioCue>,
+    pub weapon_draw_blend: f32,
+    pub weapon_draw_began: bool,
+    pub sprint_tilt_blend: f32,
+    pub boss_titlecard_trigger: Option<String>,
+}
+
+struct Wave14WorldEntry {
+    owner: std::rc::Weak<RefCell<crate::missions_movie::MissionTurnInState>>,
+    map_label_hash: u64,
+    prev_sim_time_sec: f32,
+    // 1. Sanctuary Living World (#1379)
+    sanctuary_initialized: bool,
+    moxxi_tip_jar: crate::sanctuary_slice::MoxxiTipJarState,
+    slot_machine: crate::sanctuary_slice::SlotMachineState,
+    golden_chest: crate::sanctuary_slice::GoldenChestState,
+    golden_keys: u32,
+    michael_mamaril: crate::sanctuary_slice::MichaelMamarilSpawn,
+    npc_chatter: crate::sanctuary_slice::NpcChatterCoordinator,
+    sanctuary_chatter_anchors: Vec<crate::sanctuary_slice::SanctuaryHubNpcAnchor>,
+    moxxi_tip_jar_pos: [f32; 3],
+    slot_machine_pos: [f32; 3],
+    golden_chest_pos: [f32; 3],
+    last_chatter_event: Option<crate::sanctuary_slice::NpcChatterEvent>,
+    // 2. 3D World-Space Mission Markers (#1376)
+    last_world_mission_markers: Vec<crate::overlay::WorldMissionMarker>,
+    // 3. Enemy Elemental Death FX & Hit-Flinch / Collapse Anims (#1377 + #1382)
+    pending_elemental_deaths: std::collections::VecDeque<Wave14ElementalDeathEvent>,
+    pending_enemy_hit_reactions: std::collections::VecDeque<Wave14EnemyHitEvent>,
+    enemy_hit_flinches: std::collections::BTreeMap<String, crate::anim::pawns::EnemyHitFlinchState>,
+    enemy_hit_flashes: std::collections::BTreeMap<String, crate::story_actors::EnemyHitReactionFlash>,
+    enemy_death_dissolves:
+        std::collections::BTreeMap<String, crate::story_actors::ElementalDeathDissolveState>,
+    enemy_agony_collapses:
+        std::collections::BTreeMap<String, crate::anim::pawns::ElementalAgonyState>,
+    boss_choreo: std::collections::BTreeMap<String, crate::anim::pawns::BossChoreoBlendState>,
+    // 4. 3D Occluded Audio Cues (#1380)
+    pending_spatial_audio_cues: std::collections::VecDeque<Wave14SpatialAudioCue>,
+    flynt_grate_was_active: bool,
+    // 5. Viewmodel Feel (#1378), Camera/FOV/Jump-Assist/Footsteps (#1385), Boss Drops (#1386), Boss Titlecard (#1387)
+    weapon_draw: crate::viewmodel::WeaponDrawState,
+    weapon_draw_began_pending: bool,
+    sprint_tilt: crate::viewmodel::SprintTiltController,
+    last_reload_cadence: Option<crate::viewmodel::ReloadCadencePose>,
+    last_ads_sway: Option<crate::viewmodel::AdsSwayDampingSample>,
+    camera_trauma: crate::camera::CameraTraumaState,
+    fov_blend: crate::camera::FovBlendController,
+    jump_assist: crate::movement::JumpAssistWindow,
+    footstep_cadence: crate::movement::FootstepCadenceTracker,
+    last_footstep_impulse: Option<crate::movement::FootstepImpulse>,
+    first_hour_boss_first_kill_awarded: Vec<crate::loot::FirstHourBossId>,
+    last_boss_dedicated_drop: Option<crate::loot::FirstHourDedicatedDrop>,
+    boss_titlecard_timeline: crate::titlecard_textures::BossTitleCardTimeline,
+    last_titlecard_boss_key: Option<String>,
+    pending_titlecard_trigger: Option<String>,
+}
+
+fn fnv1a_wave14(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+impl Wave14WorldEntry {
+    fn new(handle: &MissionTurnInHandle, map_label_hash: u64, sim_time_sec: f32, base_fov: f32) -> Self {
+        let seed_base = map_label_hash ^ 0x14C1_5C20_2612_2601;
+        Self {
+            owner: Rc::downgrade(handle),
+            map_label_hash,
+            prev_sim_time_sec: if sim_time_sec.is_finite() { sim_time_sec } else { 0.0 },
+            sanctuary_initialized: false,
+            moxxi_tip_jar: crate::sanctuary_slice::MoxxiTipJarState::new(),
+            slot_machine: crate::sanctuary_slice::SlotMachineState::new(seed_base ^ 0x5107),
+            golden_chest: crate::sanctuary_slice::GoldenChestState::new(seed_base ^ 0x601D),
+            golden_keys: 1,
+            michael_mamaril: crate::sanctuary_slice::MichaelMamarilSpawn::new(seed_base ^ 0xA4A4),
+            npc_chatter: crate::sanctuary_slice::NpcChatterCoordinator::new(),
+            sanctuary_chatter_anchors: Vec::new(),
+            moxxi_tip_jar_pos: DEFAULT_MOXXI_TIP_JAR_POS,
+            slot_machine_pos: DEFAULT_SLOT_MACHINE_POS,
+            golden_chest_pos: DEFAULT_GOLDEN_CHEST_POS,
+            last_chatter_event: None,
+            last_world_mission_markers: Vec::new(),
+            pending_elemental_deaths: std::collections::VecDeque::new(),
+            pending_enemy_hit_reactions: std::collections::VecDeque::new(),
+            enemy_hit_flinches: std::collections::BTreeMap::new(),
+            enemy_hit_flashes: std::collections::BTreeMap::new(),
+            enemy_death_dissolves: std::collections::BTreeMap::new(),
+            enemy_agony_collapses: std::collections::BTreeMap::new(),
+            boss_choreo: std::collections::BTreeMap::new(),
+            pending_spatial_audio_cues: std::collections::VecDeque::new(),
+            flynt_grate_was_active: false,
+            weapon_draw: crate::viewmodel::WeaponDrawState::ready(
+                crate::viewmodel::WeaponViewmodelClass::Pistol,
+            ),
+            weapon_draw_began_pending: false,
+            sprint_tilt: crate::viewmodel::SprintTiltController::new(),
+            last_reload_cadence: None,
+            last_ads_sway: None,
+            camera_trauma: crate::camera::CameraTraumaState::new(),
+            fov_blend: crate::camera::FovBlendController::new(base_fov),
+            jump_assist: crate::movement::JumpAssistWindow::new(),
+            footstep_cadence: crate::movement::FootstepCadenceTracker::new(),
+            last_footstep_impulse: None,
+            first_hour_boss_first_kill_awarded: Vec::new(),
+            last_boss_dedicated_drop: None,
+            boss_titlecard_timeline: crate::titlecard_textures::BossTitleCardTimeline::default(),
+            last_titlecard_boss_key: None,
+            pending_titlecard_trigger: None,
+        }
+    }
+
+    fn is_live_for(&self, handle: &MissionTurnInHandle) -> bool {
+        self.owner.strong_count() > 0 && std::ptr::eq(self.owner.as_ptr(), Rc::as_ptr(handle))
+    }
+
+    fn reset_transient_for_map_or_rewind(&mut self, map_label_hash: u64, sim_time_sec: f32) {
+        self.map_label_hash = map_label_hash;
+        self.prev_sim_time_sec = if sim_time_sec.is_finite() { sim_time_sec } else { 0.0 };
+        self.sanctuary_initialized = false;
+        self.pending_elemental_deaths.clear();
+        self.pending_enemy_hit_reactions.clear();
+        self.enemy_hit_flinches.clear();
+        self.enemy_hit_flashes.clear();
+        self.enemy_death_dissolves.clear();
+        self.enemy_agony_collapses.clear();
+        self.boss_choreo.clear();
+        self.pending_spatial_audio_cues.clear();
+        self.flynt_grate_was_active = false;
+        self.last_titlecard_boss_key = None;
+        self.pending_titlecard_trigger = None;
+        self.boss_titlecard_timeline.reset();
+    }
+}
+
+thread_local! {
+    static WAVE14_WORLD_STATE_MAP: RefCell<BTreeMap<usize, Wave14WorldEntry>> =
+        const { RefCell::new(BTreeMap::new()) };
+    static WAVE14_BRIDGE_MAP: RefCell<BTreeMap<usize, Wave14BridgeFrame>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Publishes one frame's Wave 14C + 15C bridge payload onto the thread-local side channel keyed
+/// by `wave5_bridge_key(bridge)` (`UNVERIFIED` host stand-in).
+pub(super) fn publish_wave14_bridge_frame(bridge: &ActionBridge, frame: Wave14BridgeFrame) {
+    let key = super::wave5_bridge_key(bridge);
+    WAVE14_BRIDGE_MAP.with(|map| {
+        let mut guard = map.borrow_mut();
+        if guard.len() >= MAX_WAVE14_BRIDGE_ENTRIES && !guard.contains_key(&key) {
+            if let Some(oldest) = guard.keys().next().copied() {
+                guard.remove(&oldest);
+            }
+        }
+        guard.insert(key, frame);
+    });
+}
+
+/// Drains the latest Wave 14C + 15C bridge payload published for `bridge` (`UNVERIFIED`).
+pub(super) fn take_wave14_bridge_frame(bridge: &ActionBridge) -> Option<Wave14BridgeFrame> {
+    let key = super::wave5_bridge_key(bridge);
+    WAVE14_BRIDGE_MAP.with(|map| map.borrow_mut().remove(&key))
+}
+
+/// Maps [`crate::ai::ElementalDotKind`] to [`crate::vfx::ElementalDeathKind`] (`UNVERIFIED`).
+pub(super) const fn ai_element_to_death_kind(
+    elem: crate::ai::ElementalDotKind,
+) -> crate::vfx::ElementalDeathKind {
+    match elem {
+        crate::ai::ElementalDotKind::Fire => crate::vfx::ElementalDeathKind::IncendiaryAsh,
+        crate::ai::ElementalDotKind::Shock => crate::vfx::ElementalDeathKind::ShockElectrocute,
+        crate::ai::ElementalDotKind::Corrosive => crate::vfx::ElementalDeathKind::CorrosiveMelt,
+        crate::ai::ElementalDotKind::Slag => crate::vfx::ElementalDeathKind::SlagShatter,
+    }
+}
+
+/// Maps [`crate::vfx::ElementalDeathKind`] to [`crate::anim::pawns::DeathCollapseStyle`] (`UNVERIFIED`).
+pub(super) const fn death_kind_to_collapse_style(
+    kind: Option<crate::vfx::ElementalDeathKind>,
+) -> crate::anim::pawns::DeathCollapseStyle {
+    match kind {
+        Some(crate::vfx::ElementalDeathKind::ShockElectrocute) => {
+            crate::anim::pawns::DeathCollapseStyle::ElectrocutionTremor
+        }
+        Some(crate::vfx::ElementalDeathKind::CorrosiveMelt) => {
+            crate::anim::pawns::DeathCollapseStyle::CorrosiveHunch
+        }
+        Some(crate::vfx::ElementalDeathKind::ExplosiveGib) => {
+            crate::anim::pawns::DeathCollapseStyle::ExplosiveKnockbackTumble
+        }
+        Some(crate::vfx::ElementalDeathKind::IncendiaryAsh)
+        | Some(crate::vfx::ElementalDeathKind::SlagShatter)
+        | None => crate::anim::pawns::DeathCollapseStyle::NormalSlump,
+    }
+}
+
+/// Maps a Sanctuary hub NPC kind to its display name and optional voice cue (`UNVERIFIED`).
+const fn sanctuary_npc_display_and_voice(
+    kind: crate::sanctuary_slice::SanctuaryHubNpcKind,
+) -> (&'static str, Option<PlayAudioCue>) {
+    use crate::sanctuary_slice::SanctuaryHubNpcKind;
+    match kind {
+        SanctuaryHubNpcKind::Marcus => ("Marcus", Some(PlayAudioCue::NpcVoiceMarcus)),
+        SanctuaryHubNpcKind::Moxxi => ("Moxxi", Some(PlayAudioCue::NpcVoiceMoxxi)),
+        SanctuaryHubNpcKind::DrZed => ("Dr. Zed", None),
+        SanctuaryHubNpcKind::Scooter => ("Scooter", Some(PlayAudioCue::NpcVoiceScooter)),
+        SanctuaryHubNpcKind::Roland => ("Roland", None),
+        SanctuaryHubNpcKind::Lilith => ("Lilith", None),
+        SanctuaryHubNpcKind::Tannis => ("Tannis", None),
+        SanctuaryHubNpcKind::CrazyEarl => ("Crazy Earl", None),
+        SanctuaryHubNpcKind::SirHammerlock => ("Sir Hammerlock", None),
+        SanctuaryHubNpcKind::Claptrap => ("Claptrap", None),
+    }
+}
+
+fn weapon_family_from_label(label: &str) -> WeaponFamily {
+    let lower = label.to_ascii_lowercase();
+    if lower.contains("smg") {
+        WeaponFamily::Smg
+    } else if lower.contains("shotgun") {
+        WeaponFamily::Shotgun
+    } else if lower.contains("sniper") {
+        WeaponFamily::SniperRifle
+    } else if lower.contains("launcher") || lower.contains("rocket") {
+        WeaponFamily::Launcher
+    } else if lower.contains("assault") || lower.contains("rifle") {
+        WeaponFamily::AssaultRifle
+    } else {
+        WeaponFamily::Pistol
+    }
+}
+
+fn build_synthetic_sanctuary_weapon_slot(
+    title: &str,
+    manufacturer: &str,
+    family: WeaponFamily,
+    rarity_name: &str,
+    level: u32,
+    element_name: Option<&str>,
+) -> LoadoutSlot {
+    let clamped_level = level.clamp(1, 80);
+    let base_dmg = 18.0 * ow_core::num::exp_f64(0.115 * f64::from(clamped_level.saturating_sub(1)));
+    let rarity_mult = match rarity_name {
+        "Legendary" => 1.55,
+        "E-Tech" | "Epic" => 1.38,
+        "Rare" => 1.22,
+        "Uncommon" => 1.10,
+        _ => 1.0,
+    };
+    let stats = WeaponStats::new(
+        (base_dmg * rarity_mult).max(12.0),
+        0.14,
+        Some(1.0),
+        Some(4_500.0),
+    );
+    let mut slot = LoadoutSlot::new(
+        title,
+        manufacturer,
+        family,
+        rarity_name,
+        clamped_level,
+        stats,
+        crate::loadout::GestaltParts::default(),
+    );
+    slot.card_element = element_name.map(|e| e.to_ascii_lowercase());
+    slot
+}
+
+impl PlayWorld {
+    #[inline]
+    fn wave14_state_key(&self) -> usize {
+        self as *const PlayWorld as usize
+    }
+
+    fn is_sanctuary_hub_map(&self) -> bool {
+        let lower = self.map_label.trim().to_ascii_lowercase();
+        let leaf = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+        let stem = leaf.strip_suffix(".upk").unwrap_or(leaf);
+        matches!(stem, "sanctuary" | "sanctuary_p" | "sanctuaryair_p")
+    }
+
+    /// Executes `f` with mutable access to this world's ABA-safe `Weak`-pruned Wave 14/15 state.
+    fn with_wave14_state_mut<R>(&mut self, f: impl FnOnce(&mut Wave14WorldEntry) -> R) -> R {
+        let key = self.wave14_state_key();
+        let map_hash = fnv1a_wave14(&self.map_label);
+        let sim_time = if self.sim_time_sec.is_finite() {
+            self.sim_time_sec
+        } else {
+            0.0
+        };
+        let base_fov = self.fov_deg as f32;
+        let handle = self.mission_turn_in.clone();
+        WAVE14_WORLD_STATE_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, entry| entry.owner.strong_count() > 0);
+            let entry = guard
+                .entry(key)
+                .or_insert_with(|| Wave14WorldEntry::new(&handle, map_hash, sim_time, base_fov));
+            if !entry.is_live_for(&handle) {
+                *entry = Wave14WorldEntry::new(&handle, map_hash, sim_time, base_fov);
+            } else if entry.map_label_hash != map_hash || sim_time + 1e-4 < entry.prev_sim_time_sec {
+                entry.reset_transient_for_map_or_rewind(map_hash, sim_time);
+            }
+            entry.prev_sim_time_sec = sim_time;
+            f(entry)
+        })
+    }
+
+    /// Executes `f` with read-only access to this world's Wave 14/15 state if present.
+    fn with_wave14_state_ref<R>(&self, f: impl FnOnce(Option<&Wave14WorldEntry>) -> R) -> R {
+        let key = self.wave14_state_key();
+        WAVE14_WORLD_STATE_MAP.with(|map| {
+            let guard = map.borrow();
+            let live = guard
+                .get(&key)
+                .filter(|entry| entry.is_live_for(&self.mission_turn_in));
+            f(live)
+        })
+    }
+
+    /// Returns the number of live per-world Wave 14/15 runtime entries after pruning dead `Weak`
+    /// owners (`UNVERIFIED` diagnostic helper).
+    pub fn live_wave14_world_state_entries() -> usize {
+        WAVE14_WORLD_STATE_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, entry| entry.owner.strong_count() > 0);
+            guard.len()
+        })
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 1. Sanctuary Living World (#1379)
+    // -----------------------------------------------------------------------------------------
+
+    /// Lazily initializes Sanctuary hub station anchors, chatter anchors, and Michael Mamaril's
+    /// per-visit spawn roll when on `Sanctuary_P` (`UNVERIFIED` host stand-in).
+    pub(super) fn ensure_sanctuary_living_world_initialized(&mut self) {
+        if !self.is_sanctuary_hub_map() {
+            return;
+        }
+        let already = self.with_wave14_state_ref(|e| e.is_some_and(|st| st.sanctuary_initialized));
+        if already {
+            return;
+        }
+        use crate::sanctuary_slice::{SanctuaryHubNpcAnchor, SanctuaryHubNpcKind};
+        let mut anchors: Vec<SanctuaryHubNpcAnchor> = Vec::new();
+        let mut moxxi_pos = DEFAULT_MOXXI_TIP_JAR_POS;
+        let mut slot_pos = DEFAULT_SLOT_MACHINE_POS;
+        let mut chest_pos = DEFAULT_GOLDEN_CHEST_POS;
+        if let Some(ca) = self.cooked_sanctuary_anchors.as_ref() {
+            let mut push_anchor = |kind: SanctuaryHubNpcKind, id: &str, opt: Option<crate::early_campaign::CookedAnchorPose>| {
+                if let Some(p) = opt
+                    && p.location_uu.iter().all(|c| c.is_finite())
+                {
+                    anchors.push(SanctuaryHubNpcAnchor {
+                        kind,
+                        actor_id: id.to_string(),
+                        location_uu: [
+                            f64::from(p.location_uu[0]),
+                            f64::from(p.location_uu[1]),
+                            f64::from(p.location_uu[2]),
+                        ],
+                    });
+                }
+            };
+            push_anchor(SanctuaryHubNpcKind::Marcus, "Marcus_0", ca.marcus);
+            push_anchor(SanctuaryHubNpcKind::Moxxi, "Moxxi_0", ca.moxxi);
+            push_anchor(SanctuaryHubNpcKind::DrZed, "DrZed_0", ca.zed);
+            push_anchor(SanctuaryHubNpcKind::Scooter, "Scooter_0", ca.scooter);
+            push_anchor(SanctuaryHubNpcKind::Roland, "Roland_0", ca.roland);
+            push_anchor(SanctuaryHubNpcKind::Lilith, "Lilith_0", ca.lilith);
+            push_anchor(SanctuaryHubNpcKind::Tannis, "Tannis_0", ca.tannis);
+            push_anchor(SanctuaryHubNpcKind::CrazyEarl, "CrazyEarl_0", ca.crazy_earl);
+            push_anchor(SanctuaryHubNpcKind::SirHammerlock, "Hammerlock_0", ca.hammerlock);
+            push_anchor(SanctuaryHubNpcKind::Claptrap, "Claptrap_0", ca.claptrap);
+            if let Some(m) = ca.moxxi
+                && m.location_uu.iter().all(|c| c.is_finite())
+            {
+                moxxi_pos = [m.location_uu[0] + 64.0, m.location_uu[1], m.location_uu[2]];
+                slot_pos = [m.location_uu[0] + 190.0, m.location_uu[1] + 90.0, m.location_uu[2]];
+            }
+        }
+        if anchors.is_empty() {
+            anchors.push(SanctuaryHubNpcAnchor {
+                kind: SanctuaryHubNpcKind::Marcus,
+                actor_id: "Marcus_Fallback".to_string(),
+                location_uu: [-620.0, 240.0, 64.0],
+            });
+            anchors.push(SanctuaryHubNpcAnchor {
+                kind: SanctuaryHubNpcKind::Moxxi,
+                actor_id: "Moxxi_Fallback".to_string(),
+                location_uu: [1_120.0, -640.0, 64.0],
+            });
+            anchors.push(SanctuaryHubNpcAnchor {
+                kind: SanctuaryHubNpcKind::DrZed,
+                actor_id: "DrZed_Fallback".to_string(),
+                location_uu: [-420.0, -520.0, 64.0],
+            });
+            anchors.push(SanctuaryHubNpcAnchor {
+                kind: SanctuaryHubNpcKind::Scooter,
+                actor_id: "Scooter_Fallback".to_string(),
+                location_uu: [460.0, -860.0, 64.0],
+            });
+            anchors.push(SanctuaryHubNpcAnchor {
+                kind: SanctuaryHubNpcKind::Claptrap,
+                actor_id: "Claptrap_Fallback".to_string(),
+                location_uu: [220.0, 480.0, 64.0],
+            });
+        }
+        if let Some(ft) = self.fast_travel_stations.stations().first()
+            && ft.location.iter().all(|c| c.is_finite())
+        {
+            chest_pos = [ft.location[0] + 160.0, ft.location[1] + 60.0, ft.location[2]];
+        }
+        self.with_wave14_state_mut(|entry| {
+            entry.sanctuary_initialized = true;
+            entry.sanctuary_chatter_anchors = anchors;
+            entry.moxxi_tip_jar_pos = moxxi_pos;
+            entry.slot_machine_pos = slot_pos;
+            entry.golden_chest_pos = chest_pos;
+            if !entry.michael_mamaril.is_present() && !entry.michael_mamaril.gift_claimed() {
+                let _ = entry.michael_mamaril.roll_visit();
+            }
+        });
+    }
+
+    /// Sets the player's Golden Key balance for Sanctuary's Golden Chest (`UNVERIFIED`).
+    pub fn set_golden_keys(&mut self, keys: u32) {
+        self.with_wave14_state_mut(|entry| {
+            entry.golden_keys = keys;
+        });
+    }
+
+    /// Returns the player's current Golden Key balance (`UNVERIFIED`).
+    pub fn golden_keys(&self) -> u32 {
+        self.with_wave14_state_ref(|e| e.map_or(1, |st| st.golden_keys))
+    }
+
+    /// Forces Michael Mamaril to spawn at one of his 10 Sanctuary spots (`0..10`) for testing
+    /// or hub event wiring (`UNVERIFIED`).
+    pub fn force_spawn_michael_mamaril_at_spot(
+        &mut self,
+        spot_index: u8,
+    ) -> Option<crate::sanctuary_slice::MichaelMamarilSpot> {
+        self.ensure_sanctuary_living_world_initialized();
+        self.with_wave14_state_mut(|entry| entry.michael_mamaril.force_spawn_at_spot(spot_index))
+    }
+
+    /// Returns a read-only summary of all Sanctuary living-world station states (`UNVERIFIED`).
+    pub(super) fn sanctuary_living_world_summary(&self) -> SanctuaryLivingWorldSummary {
+        self.with_wave14_state_ref(|entry_opt| match entry_opt {
+            Some(entry) => SanctuaryLivingWorldSummary {
+                moxxi_cumulative_tipped: entry.moxxi_tip_jar.cumulative_tipped(),
+                moxxi_bad_touch_awarded: entry.moxxi_tip_jar.bad_touch_awarded(),
+                moxxi_good_touch_count: entry.moxxi_tip_jar.good_touch_count(),
+                slot_spin_count: entry.slot_machine.spin_count(),
+                slot_locked: entry.slot_machine.is_locked(),
+                golden_keys: entry.golden_keys,
+                golden_chest_open_count: entry.golden_chest.open_count(),
+                golden_chest_phase: entry.golden_chest.phase(),
+                michael_present: entry.michael_mamaril.is_present(),
+                michael_gift_claimed: entry.michael_mamaril.gift_claimed(),
+                michael_spot_index: entry.michael_mamaril.active_spot().map(|s| s.spot_index),
+                last_chatter_line: entry
+                    .last_chatter_event
+                    .as_ref()
+                    .map(|e| e.display_line.clone()),
+            },
+            None => SanctuaryLivingWorldSummary {
+                moxxi_cumulative_tipped: 0,
+                moxxi_bad_touch_awarded: false,
+                moxxi_good_touch_count: 0,
+                slot_spin_count: 0,
+                slot_locked: false,
+                golden_keys: 1,
+                golden_chest_open_count: 0,
+                golden_chest_phase: crate::sanctuary_slice::GoldenChestPhase::Closed,
+                michael_present: false,
+                michael_gift_claimed: false,
+                michael_spot_index: None,
+                last_chatter_line: None,
+            },
+        })
+    }
+
+    /// Returns `(cumulative_tipped, bad_touch_awarded, good_touch_count)` for Moxxi's Tip Jar
+    /// (`UNVERIFIED`).
+    pub fn sanctuary_moxxi_status(&self) -> (u32, bool, u32) {
+        let status = self.sanctuary_living_world_summary();
+        (
+            status.moxxi_cumulative_tipped,
+            status.moxxi_bad_touch_awarded,
+            status.moxxi_good_touch_count,
+        )
+    }
+
+    /// Returns `(spin_count, is_locked)` for Sanctuary's live Slot Machine (`UNVERIFIED`).
+    pub fn sanctuary_slot_machine_status(&self) -> (u32, bool) {
+        let s = self.sanctuary_living_world_summary();
+        (s.slot_spin_count, s.slot_locked)
+    }
+
+    /// Returns `(open_count, phase)` for Sanctuary's live Golden Chest (`UNVERIFIED`).
+    pub fn sanctuary_golden_chest_status(
+        &self,
+    ) -> (u32, crate::sanctuary_slice::GoldenChestPhase) {
+        let s = self.sanctuary_living_world_summary();
+        (s.golden_chest_open_count, s.golden_chest_phase)
+    }
+
+    /// Returns `(is_present, gift_claimed, spot_index)` for Michael Mamaril (`UNVERIFIED`).
+    pub fn sanctuary_michael_mamaril_status(&self) -> (bool, bool, Option<u8>) {
+        let s = self.sanctuary_living_world_summary();
+        (s.michael_present, s.michael_gift_claimed, s.michael_spot_index)
+    }
+
+    /// Returns the most recent Sanctuary NPC proximity chatter line emitted (`UNVERIFIED`).
+    pub fn last_sanctuary_chatter_line(&self) -> Option<String> {
+        self.sanctuary_living_world_summary().last_chatter_line
+    }
+
+    /// Tips Moxxi's Tip Jar (`$100` Small or `$1,000` Large), deducting cash, playing
+    /// [`PlayAudioCue::MoxxiTipChime`], pushing a HUD toast, and awarding Bad Touch (Corrosive
+    /// SMG) / Good Touch (Incendiary SMG) on milestones (`UNVERIFIED` host stand-in).
+    pub fn try_tip_moxxi_jar(
+        &mut self,
+        amount: crate::sanctuary_slice::MoxxiTipAmount,
+    ) -> crate::sanctuary_slice::MoxxiTipActionResult {
+        self.ensure_sanctuary_living_world_initialized();
+        let level = self.player_level.clamp(1, 80);
+        let mut cash = self.player_money;
+        let (res, jar_pos) = self.with_wave14_state_mut(|entry| {
+            let r = entry.moxxi_tip_jar.tip(amount, &mut cash, level);
+            (r, entry.moxxi_tip_jar_pos)
+        });
+        self.player_money = cash;
+        if res.accepted {
+            self.push_audio_cue(PlayAudioCue::MoxxiTipChime);
+            self.push_wave14_spatial_audio_cue(PlayAudioCue::MoxxiTipChime, jar_pos, 1_400.0);
+            self.set_status_toast(res.toast.clone());
+            if let Some(ref reward) = res.reward {
+                let title = if reward.is_bad_touch {
+                    "Miss Moxxi's Bad Touch"
+                } else {
+                    "Miss Moxxi's Good Touch"
+                };
+                let slot = build_synthetic_sanctuary_weapon_slot(
+                    title,
+                    "Maliwan",
+                    WeaponFamily::Smg,
+                    "Rare",
+                    reward.level,
+                    Some(reward.element_name),
+                );
+                let _ = self.inventory.add_weapon(slot.clone(), &mut self.loadout);
+                let drop_pos = [
+                    (self.mover.location[0] + 48.0) as f32,
+                    self.mover.location[1] as f32,
+                    self.mover.location[2] as f32,
+                ];
+                let _ = self.loot.spawn_pickup(
+                    drop_pos,
+                    LootPickupKind::Weapon {
+                        slot: Box::new(slot),
+                    },
+                    None,
+                );
+                let detail = format!("Lv.{} {} SMG", reward.level, reward.element_name);
+                let _ = self.push_live_hud_toast_challenge_completed(title, Some(&detail));
+            }
+        } else {
+            self.push_audio_cue(PlayAudioCue::VendorDenied);
+            self.set_status_toast(res.toast.clone());
+        }
+        res
+    }
+
+    /// Pulls Moxxi's 3-reel Slot Machine lever, locking the machine through Spinning -> Payout ->
+    /// Cooldown -> Idle and playing [`PlayAudioCue::SlotMachineSpin`] (`UNVERIFIED` host stand-in).
+    pub fn try_pull_slot_machine(
+        &mut self,
+    ) -> Result<
+        crate::sanctuary_slice::SlotMachineSpinResult,
+        crate::sanctuary_slice::SlotMachinePullError,
+    > {
+        self.ensure_sanctuary_living_world_initialized();
+        let level = self.player_level.clamp(1, 80);
+        let mut cash = self.player_money;
+        let (res, slot_pos) = self.with_wave14_state_mut(|entry| {
+            let r = entry.slot_machine.pull(&mut cash, level);
+            (r, entry.slot_machine_pos)
+        });
+        self.player_money = cash;
+        match &res {
+            Ok(spin) => {
+                self.push_audio_cue(PlayAudioCue::SlotMachineSpin);
+                self.push_wave14_spatial_audio_cue(PlayAudioCue::SlotMachineSpin, slot_pos, 1_600.0);
+                self.set_status_toast(format!("SLOT MACHINE SPINNING (-${})", spin.cost_paid));
+            }
+            Err(crate::sanctuary_slice::SlotMachinePullError::InsufficientFunds { required, .. }) => {
+                self.push_audio_cue(PlayAudioCue::VendorDenied);
+                self.set_status_toast(format!("Slot Machine requires ${required}."));
+            }
+            Err(crate::sanctuary_slice::SlotMachinePullError::Busy) => {
+                self.push_audio_cue(PlayAudioCue::VendorDenied);
+            }
+        }
+        res
+    }
+
+    /// Spends 1 Golden Key to open Sanctuary's Golden Chest (`EpicChest_Golden`), playing
+    /// [`PlayAudioCue::GoldenChestOpen`] and dispensing a guaranteed level-matched Purple/E-Tech
+    /// pair on lid open (`UNVERIFIED` host stand-in).
+    pub fn try_open_golden_chest(
+        &mut self,
+    ) -> Result<
+        crate::sanctuary_slice::GoldenChestLootPair,
+        crate::sanctuary_slice::GoldenChestOpenError,
+    > {
+        self.ensure_sanctuary_living_world_initialized();
+        let level = self.player_level.clamp(1, 80);
+        let (res, chest_pos) = self.with_wave14_state_mut(|entry| {
+            let mut keys = entry.golden_keys;
+            let r = entry.golden_chest.try_open(&mut keys, level);
+            entry.golden_keys = keys;
+            (r, entry.golden_chest_pos)
+        });
+        match &res {
+            Ok(_) => {
+                self.push_audio_cue(PlayAudioCue::GoldenChestOpen);
+                self.push_wave14_spatial_audio_cue(
+                    PlayAudioCue::GoldenChestOpen,
+                    chest_pos,
+                    1_800.0,
+                );
+                self.set_status_toast("GOLDEN CHEST OPENING! (-1 GOLDEN KEY)");
+                let _ = self.push_live_hud_toast_challenge_completed(
+                    "GOLDEN CHEST OPENED",
+                    Some("Purple / E-Tech Pair"),
+                );
+            }
+            Err(crate::sanctuary_slice::GoldenChestOpenError::NoGoldenKeys { .. }) => {
+                self.push_audio_cue(PlayAudioCue::VendorDenied);
+                self.set_status_toast("Golden Chest requires 1 Golden Key.");
+            }
+            Err(crate::sanctuary_slice::GoldenChestOpenError::Busy) => {
+                self.push_audio_cue(PlayAudioCue::VendorDenied);
+            }
+        }
+        res
+    }
+
+    /// Claims Michael Mamaril's once-per-visit Blue+ weapon gift when he is present in Sanctuary
+    /// (`UNVERIFIED` host stand-in).
+    pub fn try_claim_michael_mamaril_gift(
+        &mut self,
+    ) -> Option<crate::sanctuary_slice::MichaelMamarilGift> {
+        self.ensure_sanctuary_living_world_initialized();
+        let level = self.player_level.clamp(1, 80);
+        let fallback_loc = self.mover.location;
+        let (gift_opt, spot_pos) = self.with_wave14_state_mut(|entry| {
+            let spot_pos = entry
+                .michael_mamaril
+                .active_spot()
+                .map(|s| s.offset_hint_uu)
+                .unwrap_or(fallback_loc);
+            let gift = entry.michael_mamaril.claim_gift(level);
+            (gift, spot_pos)
+        });
+        let gift = gift_opt?;
+        let rarity_name = match gift.rarity_tier {
+            5.. => "Legendary",
+            4 => "Epic",
+            _ => "Rare",
+        };
+        let slot = build_synthetic_sanctuary_weapon_slot(
+            &gift.display_label,
+            "Dahl",
+            WeaponFamily::AssaultRifle,
+            rarity_name,
+            gift.level,
+            None,
+        );
+        let _ = self.loot.spawn_pickup(
+            [
+                spot_pos[0] as f32,
+                spot_pos[1] as f32,
+                (spot_pos[2] + 24.0) as f32,
+            ],
+            LootPickupKind::Weapon {
+                slot: Box::new(slot),
+            },
+            None,
+        );
+        self.push_audio_cue(PlayAudioCue::MoxxiTipChime);
+        self.set_status_toast(format!("Michael Mamaril gifted: {}!", gift.display_label));
+        let _ = self.push_live_hud_toast_challenge_completed(
+            "MICHAEL MAMARIL GIFT",
+            Some(&gift.display_label),
+        );
+        Some(gift)
+    }
+
+    /// Computes a live Sanctuary station interact prompt if the player is standing near Moxxi's
+    /// Tip Jar, Slot Machine, Golden Chest, or Michael Mamaril (`UNVERIFIED` host stand-in).
+    pub(super) fn sanctuary_living_world_interact_prompt(&self) -> Option<String> {
+        if !self.is_sanctuary_hub_map() || !self.mover.location.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        let loc = self.mover.location;
+        let max_r2 = SANCTUARY_STATION_INTERACT_RADIUS_UU * SANCTUARY_STATION_INTERACT_RADIUS_UU;
+        let level = self.player_level.clamp(1, 80);
+        self.with_wave14_state_ref(|entry_opt| {
+            let entry = entry_opt?;
+            if !entry.sanctuary_initialized {
+                return None;
+            }
+            let dist_sq_f32 = |p: [f32; 3]| -> f64 {
+                let dx = loc[0] - f64::from(p[0]);
+                let dy = loc[1] - f64::from(p[1]);
+                let dz = loc[2] - f64::from(p[2]);
+                dx * dx + dy * dy + dz * dz
+            };
+            let mut best: Option<(f64, String)> = None;
+            let d_jar = dist_sq_f32(entry.moxxi_tip_jar_pos);
+            if d_jar <= max_r2 {
+                best = Some((d_jar, "[E] TIP MOXXI ($100)".to_string()));
+            }
+            let d_slot = dist_sq_f32(entry.slot_machine_pos);
+            if d_slot <= max_r2 && best.as_ref().is_none_or(|(bd, _)| d_slot < *bd) {
+                let cost = crate::sanctuary_slice::SlotMachineState::cost_for_level(level);
+                let label = if entry.slot_machine.is_locked() {
+                    "SLOT MACHINE SPINNING...".to_string()
+                } else {
+                    format!("[E] PULL SLOT MACHINE (${cost})")
+                };
+                best = Some((d_slot, label));
+            }
+            let d_chest = dist_sq_f32(entry.golden_chest_pos);
+            if d_chest <= max_r2 && best.as_ref().is_none_or(|(bd, _)| d_chest < *bd) {
+                best = Some((
+                    d_chest,
+                    format!("[E] OPEN GOLDEN CHEST ({} KEYS)", entry.golden_keys),
+                ));
+            }
+            if let Some(spot) = entry.michael_mamaril.active_spot()
+                && !entry.michael_mamaril.gift_claimed()
+            {
+                let dx = loc[0] - spot.offset_hint_uu[0];
+                let dy = loc[1] - spot.offset_hint_uu[1];
+                let dz = loc[2] - spot.offset_hint_uu[2];
+                let d_mike = dx * dx + dy * dy + dz * dz;
+                if d_mike <= max_r2 && best.as_ref().is_none_or(|(bd, _)| d_mike < *bd) {
+                    best = Some((d_mike, "[E] TALK TO MICHAEL MAMARIL".to_string()));
+                }
+            }
+            best.map(|(_, prompt)| prompt)
+        })
+    }
+
+    /// Attempts `[E]` interaction with the nearest Sanctuary living-world station in range
+    /// (Moxxi's Tip Jar, Slot Machine, Golden Chest, or Michael Mamaril; `UNVERIFIED`).
+    pub(super) fn try_interact_sanctuary_living_world(&mut self) -> bool {
+        if !self.is_sanctuary_hub_map() || !self.mover.location.iter().all(|c| c.is_finite()) {
+            return false;
+        }
+        self.ensure_sanctuary_living_world_initialized();
+        let loc = self.mover.location;
+        let max_r2 = SANCTUARY_STATION_INTERACT_RADIUS_UU * SANCTUARY_STATION_INTERACT_RADIUS_UU;
+        #[derive(Clone, Copy)]
+        enum StationKind {
+            TipJar,
+            SlotMachine,
+            GoldenChest,
+            MichaelMamaril,
+        }
+        let target = self.with_wave14_state_ref(|entry_opt| {
+            let entry = entry_opt?;
+            let dist_sq_f32 = |p: [f32; 3]| -> f64 {
+                let dx = loc[0] - f64::from(p[0]);
+                let dy = loc[1] - f64::from(p[1]);
+                let dz = loc[2] - f64::from(p[2]);
+                dx * dx + dy * dy + dz * dz
+            };
+            let mut best: Option<(f64, StationKind)> = None;
+            let d_jar = dist_sq_f32(entry.moxxi_tip_jar_pos);
+            if d_jar <= max_r2 {
+                best = Some((d_jar, StationKind::TipJar));
+            }
+            let d_slot = dist_sq_f32(entry.slot_machine_pos);
+            if d_slot <= max_r2 && best.as_ref().is_none_or(|(bd, _)| d_slot < *bd) {
+                best = Some((d_slot, StationKind::SlotMachine));
+            }
+            let d_chest = dist_sq_f32(entry.golden_chest_pos);
+            if d_chest <= max_r2 && best.as_ref().is_none_or(|(bd, _)| d_chest < *bd) {
+                best = Some((d_chest, StationKind::GoldenChest));
+            }
+            if let Some(spot) = entry.michael_mamaril.active_spot()
+                && !entry.michael_mamaril.gift_claimed()
+            {
+                let dx = loc[0] - spot.offset_hint_uu[0];
+                let dy = loc[1] - spot.offset_hint_uu[1];
+                let dz = loc[2] - spot.offset_hint_uu[2];
+                let d_mike = dx * dx + dy * dy + dz * dz;
+                if d_mike <= max_r2 && best.as_ref().is_none_or(|(bd, _)| d_mike < *bd) {
+                    best = Some((d_mike, StationKind::MichaelMamaril));
+                }
+            }
+            best.map(|(_, k)| k)
+        });
+        match target {
+            Some(StationKind::TipJar) => {
+                let amt = if self.held.fast {
+                    crate::sanctuary_slice::MoxxiTipAmount::Large
+                } else {
+                    crate::sanctuary_slice::MoxxiTipAmount::Small
+                };
+                let _ = self.try_tip_moxxi_jar(amt);
+                true
+            }
+            Some(StationKind::SlotMachine) => {
+                let _ = self.try_pull_slot_machine();
+                true
+            }
+            Some(StationKind::GoldenChest) => {
+                let _ = self.try_open_golden_chest();
+                true
+            }
+            Some(StationKind::MichaelMamaril) => self.try_claim_michael_mamaril_gift().is_some(),
+            None => false,
+        }
+    }
+
+    /// Advances Sanctuary living-world station state machines (Moxxi's Tip Jar cooldowns, Slot
+    /// Machine reel spin/payout/Triple Psycho grenade drop, Golden Chest lid open -> Purple/E-Tech
+    /// pair spawn, and NPC proximity chatter greetings) on each fixed tick (`UNVERIFIED`).
+    pub(super) fn step_sanctuary_living_world(&mut self, dt_sec: f32) {
+        if !self.is_sanctuary_hub_map() || !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return;
+        }
+        self.ensure_sanctuary_living_world_initialized();
+        let can_chatter = self.host_down.phase() == DownPhase::Alive
+            && !self.front_end_menu.open
+            && !self.pause_menu.open
+            && !self.inventory.is_open()
+            && !self.vendors.is_open()
+            && !self.fast_travel_menu.open
+            && self.mover.location.iter().all(|c| c.is_finite());
+        let player_loc = self.mover.location;
+        let (slot_events, chest_events, chatter_ev, slot_pos, chest_pos) =
+            self.with_wave14_state_mut(|entry| {
+                entry.moxxi_tip_jar.step(dt_sec);
+                let s_evs = entry.slot_machine.step(dt_sec);
+                let c_evs = entry.golden_chest.step(dt_sec);
+                entry.npc_chatter.step(dt_sec);
+                let chatter = if can_chatter {
+                    let ev = entry
+                        .npc_chatter
+                        .poll_nearest_proximity(player_loc, &entry.sanctuary_chatter_anchors);
+                    if let Some(ref e) = ev {
+                        entry.last_chatter_event = Some(e.clone());
+                    }
+                    ev
+                } else {
+                    None
+                };
+                (
+                    s_evs,
+                    c_evs,
+                    chatter,
+                    entry.slot_machine_pos,
+                    entry.golden_chest_pos,
+                )
+            });
+
+        // Resolve Slot Machine payouts (Cash, Eridium, Gear, Triple Psycho Live Grenade Hazard).
+        for ev in slot_events {
+            if let crate::sanctuary_slice::SlotMachineEvent::PayoutTriggered(res) = ev {
+                use crate::sanctuary_slice::SlotPayoutKind;
+                self.set_status_toast(res.toast.clone());
+                match res.payout {
+                    SlotPayoutKind::CashSmall { amount } => {
+                        self.player_money = self.player_money.saturating_add(amount);
+                        self.push_audio_cue(PlayAudioCue::PickupCash);
+                    }
+                    SlotPayoutKind::CashMedium { amount } | SlotPayoutKind::CashJackpot { amount } => {
+                        self.player_money = self.player_money.saturating_add(amount);
+                        self.push_audio_cue(PlayAudioCue::SlotMachineJackpot);
+                        self.push_wave14_spatial_audio_cue(
+                            PlayAudioCue::SlotMachineJackpot,
+                            slot_pos,
+                            1_800.0,
+                        );
+                        let _ = self.push_live_hud_toast_challenge_completed(
+                            "SLOT JACKPOT",
+                            Some(&format!("+${amount}")),
+                        );
+                    }
+                    SlotPayoutKind::EridiumSingle { bars }
+                    | SlotPayoutKind::EridiumDouble { bars }
+                    | SlotPayoutKind::EridiumTriple { bars } => {
+                        self.player_eridium = self.player_eridium.saturating_add(bars);
+                        let _ = self.push_live_hud_toast_eridium(bars);
+                        if bars >= 4 {
+                            self.push_audio_cue(PlayAudioCue::SlotMachineJackpot);
+                            self.push_wave14_spatial_audio_cue(
+                                PlayAudioCue::SlotMachineJackpot,
+                                slot_pos,
+                                1_800.0,
+                            );
+                        } else {
+                            self.push_audio_cue(PlayAudioCue::PickupCash);
+                        }
+                    }
+                    SlotPayoutKind::GearWhite { level, .. }
+                    | SlotPayoutKind::GearGreen { level, .. }
+                    | SlotPayoutKind::GearBlue { level, .. }
+                    | SlotPayoutKind::GearPurple { level, .. }
+                    | SlotPayoutKind::GearLegendary { level, .. } => {
+                        let (rarity_name, is_jackpot) = match res.payout {
+                            SlotPayoutKind::GearLegendary { .. } => ("Legendary", true),
+                            SlotPayoutKind::GearPurple { .. } => ("Epic", true),
+                            SlotPayoutKind::GearBlue { .. } => ("Rare", true),
+                            SlotPayoutKind::GearGreen { .. } => ("Uncommon", false),
+                            _ => ("Common", false),
+                        };
+                        let slot = build_synthetic_sanctuary_weapon_slot(
+                            &format!("Moxxi Slot {rarity_name} Repeater"),
+                            "Jakobs",
+                            WeaponFamily::Pistol,
+                            rarity_name,
+                            level,
+                            None,
+                        );
+                        let drop_pos = [slot_pos[0], slot_pos[1], slot_pos[2] + 32.0];
+                        let _ = self.loot.spawn_pickup(
+                            drop_pos,
+                            LootPickupKind::Weapon {
+                                slot: Box::new(slot),
+                            },
+                            None,
+                        );
+                        if is_jackpot {
+                            self.push_audio_cue(PlayAudioCue::SlotMachineJackpot);
+                            self.push_wave14_spatial_audio_cue(
+                                PlayAudioCue::SlotMachineJackpot,
+                                slot_pos,
+                                1_800.0,
+                            );
+                        }
+                    }
+                    SlotPayoutKind::LiveGrenadeHazard {
+                        fuse_sec,
+                        damage_hint,
+                    } => {
+                        let spawn_origin = [slot_pos[0], slot_pos[1], slot_pos[2] + 44.0];
+                        let vel = [0.0_f32, 0.0_f32, 110.0_f32];
+                        let _ = self.enemy_grenade_pool.throw_boss_bonus_package(
+                            spawn_origin,
+                            vel,
+                            damage_hint as f32,
+                            280.0,
+                            fuse_sec.clamp(0.4, 5.0),
+                            1,
+                        );
+                        self.push_audio_cue(PlayAudioCue::GrenadeThrow);
+                        self.add_wave14_explosion_trauma(120.0, 480.0, 0.35);
+                    }
+                    SlotPayoutKind::Miss => {}
+                }
+            }
+        }
+
+        // Resolve Golden Chest lid open -> spawn guaranteed Purple / E-Tech loot pair.
+        for ev in chest_events {
+            if let crate::sanctuary_slice::GoldenChestEvent::LidOpened { loot } = ev {
+                for (idx, desc) in [&loot.slot_a, &loot.slot_b].into_iter().enumerate() {
+                    let rarity_name = match desc.rarity {
+                        crate::sanctuary_slice::GoldenChestRarityRoll::ETech => "E-Tech",
+                        crate::sanctuary_slice::GoldenChestRarityRoll::Purple => "Epic",
+                    };
+                    let family = weapon_family_from_label(desc.weapon_family);
+                    let title = format!("Golden Chest {rarity_name} {}", desc.weapon_family);
+                    let slot = build_synthetic_sanctuary_weapon_slot(
+                        &title,
+                        "Hyperion",
+                        family,
+                        rarity_name,
+                        desc.level,
+                        Some("shock"),
+                    );
+                    let offset = if idx == 0 { -22.0_f32 } else { 22.0_f32 };
+                    let drop_pos = [chest_pos[0] + offset, chest_pos[1], chest_pos[2] + 36.0];
+                    let _ = self.loot.spawn_pickup(
+                        drop_pos,
+                        LootPickupKind::Weapon {
+                            slot: Box::new(slot),
+                        },
+                        None,
+                    );
+                }
+            }
+        }
+
+        // Deliver NPC proximity chatter greeting subtitle & voice cue.
+        if let Some(ev) = chatter_ev {
+            let (speaker, voice_cue) = sanctuary_npc_display_and_voice(ev.npc);
+            if self.dialog_subtitle.is_none() {
+                self.dialog_subtitle = Some(DialogSubtitleView {
+                    speaker: speaker.to_string(),
+                    line: ev.display_line,
+                    remaining_sec: 3.5,
+                });
+            }
+            if let Some(cue) = voice_cue {
+                self.push_audio_cue(cue);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 2. 3D World-Space Mission Markers (#1376)
+    // -----------------------------------------------------------------------------------------
+
+    /// Extracts live 3D world-space mission markers (`AvailableGiver` `!`, `ReadyTurnIn` `?`,
+    /// `ActiveObjective`) from active campaign missions, Sanctuary Fire Mission, and Early
+    /// Campaign objective beacons (`UNVERIFIED` host stand-in).
+    pub(super) fn collect_world_mission_markers(
+        &mut self,
+        eye: [f32; 3],
+        early_tracker: Option<&MissionTrackerState>,
+    ) -> Vec<crate::overlay::WorldMissionMarker> {
+        use crate::overlay::{
+            MAX_WORLD_MISSION_MARKERS, WorldMissionMarker, WorldMissionMarkerKind,
+        };
+        let mut out: Vec<WorldMissionMarker> = Vec::new();
+        if !eye.iter().all(|c| c.is_finite()) {
+            return out;
+        }
+        let bob_phase = if self.sim_time_sec.is_finite() {
+            self.sim_time_sec
+        } else {
+            0.0
+        };
+        let dist_from_eye = |p: [f32; 3]| -> f32 {
+            let dx = f64::from(p[0]) - f64::from(eye[0]);
+            let dy = f64::from(p[1]) - f64::from(eye[1]);
+            let dz = f64::from(p[2]) - f64::from(eye[2]);
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2.is_finite() { sqrt_f64(d2) as f32 } else { 0.0 }
+        };
+
+        // 1. CampaignMissionRunner NPC `!` (AvailableGiver) & `?` (ReadyTurnIn) markers.
+        for npc in self.campaign_missions.npc_markers_for_map(&self.map_label) {
+            if out.len() >= MAX_WORLD_MISSION_MARKERS {
+                break;
+            }
+            if !npc.location_uu.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            let pos = [
+                npc.location_uu[0] as f32,
+                npc.location_uu[1] as f32,
+                npc.location_uu[2] as f32 + 105.0,
+            ];
+            let kind = match npc.kind {
+                crate::sanctuary_slice::NpcMarkerKind::AvailableExclamation => {
+                    WorldMissionMarkerKind::AvailableGiver
+                }
+                crate::sanctuary_slice::NpcMarkerKind::TurnInQuestion => {
+                    WorldMissionMarkerKind::ReadyTurnIn
+                }
+            };
+            out.push(WorldMissionMarker::new(
+                pos,
+                kind,
+                dist_from_eye(pos),
+                Some(npc.npc_name),
+                bob_phase,
+            ));
+        }
+
+        // 2. Sanctuary Fire Mission giver/turn-in & objective waypoint.
+        if let Some(sm) = self.sanctuary_mission.as_ref()
+            && out.len() < MAX_WORLD_MISSION_MARKERS
+        {
+            let marcus_loc = sm.giver_location();
+            let marker_opt = match sm.stage() {
+                SanctuaryFireMissionStage::NotStarted => Some((
+                    [
+                        marcus_loc[0] as f32,
+                        marcus_loc[1] as f32,
+                        marcus_loc[2] as f32 + 105.0,
+                    ],
+                    WorldMissionMarkerKind::AvailableGiver,
+                    "MARCUS",
+                )),
+                SanctuaryFireMissionStage::ReadyToTurnIn => Some((
+                    [
+                        marcus_loc[0] as f32,
+                        marcus_loc[1] as f32,
+                        marcus_loc[2] as f32 + 105.0,
+                    ],
+                    WorldMissionMarkerKind::ReadyTurnIn,
+                    "MARCUS",
+                )),
+                SanctuaryFireMissionStage::GoToRange
+                | SanctuaryFireMissionStage::KillTargetWithFire => Some((
+                    [
+                        DEFAULT_RANGE_CENTER[0] as f32,
+                        DEFAULT_RANGE_CENTER[1] as f32,
+                        DEFAULT_RANGE_CENTER[2] as f32 + 95.0,
+                    ],
+                    WorldMissionMarkerKind::ActiveObjective,
+                    "FIRING RANGE",
+                )),
+                SanctuaryFireMissionStage::Complete => None,
+            };
+            if let Some((pos, kind, label)) = marker_opt
+                && pos.iter().all(|c| c.is_finite())
+            {
+                out.push(WorldMissionMarker::new(
+                    pos,
+                    kind,
+                    dist_from_eye(pos),
+                    Some(label.to_string()),
+                    bob_phase,
+                ));
+            }
+        }
+
+        // 3. EarlyCampaign objective beacons & story turn-in targets.
+        if let Some(ec) = self.early_campaign.as_ref() {
+            let is_turn_in = early_tracker.is_some_and(|t| t.turn_in);
+            let default_label = early_tracker
+                .map(|t| t.mission.clone())
+                .filter(|s| !s.trim().is_empty());
+            for beacon in ec.world_objective_beacons() {
+                if out.len() >= MAX_WORLD_MISSION_MARKERS {
+                    break;
+                }
+                if !beacon.position.iter().all(|c| c.is_finite()) {
+                    continue;
+                }
+                let pos = [beacon.position[0], beacon.position[1], beacon.position[2] + 92.0];
+                let kind = if is_turn_in {
+                    WorldMissionMarkerKind::ReadyTurnIn
+                } else {
+                    WorldMissionMarkerKind::ActiveObjective
+                };
+                out.push(WorldMissionMarker::new(
+                    pos,
+                    kind,
+                    dist_from_eye(pos),
+                    default_label.clone(),
+                    bob_phase,
+                ));
+            }
+        }
+
+        self.with_wave14_state_mut(|entry| {
+            entry.last_world_mission_markers = out.clone();
+        });
+        out
+    }
+
+    /// Returns the most recently extracted 3D [`crate::overlay::WorldMissionMarker`]s (`UNVERIFIED`).
+    pub fn last_world_mission_markers(&self) -> Vec<crate::overlay::WorldMissionMarker> {
+        self.with_wave14_state_ref(|e| {
+            e.map(|st| st.last_world_mission_markers.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 3. Enemy Elemental Death FX & Hit-Flinch / Collapse Anims (#1377 + #1382)
+    // -----------------------------------------------------------------------------------------
+
+    /// Records a live enemy hit into [`crate::anim::pawns::EnemyHitFlinchState`] (`CritHeadSnap`,
+    /// `TorsoFlinch`, `StaggerBackward`, `StaggerSide`) and [`crate::story_actors::EnemyHitReactionFlash`],
+    /// queueing a bounded bridge event for [`PlayDrawer`] (`UNVERIFIED` host stand-in).
+    pub(super) fn record_wave14_enemy_hit(
+        &mut self,
+        actor_id: &str,
+        hit_dir_local: [f32; 3],
+        is_crit: bool,
+        heavy_stagger: bool,
+        element: Option<crate::vfx::ElementalDeathKind>,
+    ) {
+        if actor_id.trim().is_empty() {
+            return;
+        }
+        let kind = if is_crit {
+            crate::anim::pawns::EnemyHitReactionKind::CritHeadSnap
+        } else if heavy_stagger {
+            if hit_dir_local[1].abs() > hit_dir_local[0].abs() * 1.1 {
+                crate::anim::pawns::EnemyHitReactionKind::StaggerSide
+            } else {
+                crate::anim::pawns::EnemyHitReactionKind::StaggerBackward
+            }
+        } else {
+            crate::anim::pawns::EnemyHitReactionKind::TorsoFlinch
+        };
+        let strength = if is_crit {
+            1.0
+        } else if heavy_stagger {
+            0.88
+        } else {
+            0.65
+        };
+        let id_owned = actor_id.to_string();
+        self.with_wave14_state_mut(|entry| {
+            if entry.enemy_hit_flinches.len() >= MAX_WAVE14_TRACKED_ACTORS
+                && !entry.enemy_hit_flinches.contains_key(&id_owned)
+                && let Some(oldest) = entry.enemy_hit_flinches.keys().next().cloned()
+            {
+                entry.enemy_hit_flinches.remove(&oldest);
+            }
+            let flinch = entry
+                .enemy_hit_flinches
+                .entry(id_owned.clone())
+                .or_insert_with(crate::anim::pawns::EnemyHitFlinchState::new);
+            let _ = flinch.trigger(kind, hit_dir_local, strength);
+
+            if entry.enemy_hit_flashes.len() >= MAX_WAVE14_TRACKED_ACTORS
+                && !entry.enemy_hit_flashes.contains_key(&id_owned)
+                && let Some(oldest) = entry.enemy_hit_flashes.keys().next().cloned()
+            {
+                entry.enemy_hit_flashes.remove(&oldest);
+            }
+            entry.enemy_hit_flashes.insert(
+                id_owned.clone(),
+                crate::story_actors::EnemyHitReactionFlash::trigger(
+                    hit_dir_local,
+                    is_crit,
+                    element.map(crate::vfx::ElementalDeathKind::rim_color_rgb),
+                ),
+            );
+            if entry.pending_enemy_hit_reactions.len() >= MAX_WAVE14_ENEMY_HITS {
+                entry.pending_enemy_hit_reactions.pop_front();
+            }
+            entry.pending_enemy_hit_reactions.push_back(Wave14EnemyHitEvent {
+                actor_id: id_owned,
+                kind,
+                hit_dir_local,
+                strength,
+                is_crit,
+                element,
+            });
+        });
+    }
+
+    /// Records a live enemy kill into [`crate::story_actors::ElementalDeathDissolveState`] (for
+    /// elemental deaths) and [`crate::anim::pawns::ElementalAgonyState`], queueing a bounded
+    /// [`Wave14ElementalDeathEvent`] for [`VfxState::spawn_elemental_death_fx`] (`UNVERIFIED`).
+    pub(super) fn record_wave14_enemy_kill(
+        &mut self,
+        actor_id: &str,
+        origin_uu: [f32; 3],
+        death_kind: Option<crate::vfx::ElementalDeathKind>,
+        hit_dir_local: [f32; 3],
+        scale: f32,
+        boss_choreo_kind: Option<crate::anim::pawns::FirstHourBossKind>,
+    ) {
+        if actor_id.trim().is_empty() || !origin_uu.iter().all(|c| c.is_finite()) {
+            return;
+        }
+        let safe_scale = if scale.is_finite() && scale > 0.0 {
+            scale.clamp(0.4, 3.0)
+        } else {
+            1.0
+        };
+        let collapse_style = death_kind_to_collapse_style(death_kind);
+        let id_owned = actor_id.to_string();
+        self.with_wave14_state_mut(|entry| {
+            if let Some(dk) = death_kind {
+                if entry.enemy_death_dissolves.len() >= MAX_WAVE14_TRACKED_ACTORS
+                    && !entry.enemy_death_dissolves.contains_key(&id_owned)
+                    && let Some(oldest) = entry.enemy_death_dissolves.keys().next().cloned()
+                {
+                    entry.enemy_death_dissolves.remove(&oldest);
+                }
+                entry.enemy_death_dissolves.insert(
+                    id_owned.clone(),
+                    crate::story_actors::ElementalDeathDissolveState::new(dk),
+                );
+            }
+            if entry.enemy_agony_collapses.len() >= MAX_WAVE14_TRACKED_ACTORS
+                && !entry.enemy_agony_collapses.contains_key(&id_owned)
+                && let Some(oldest) = entry.enemy_agony_collapses.keys().next().cloned()
+            {
+                entry.enemy_agony_collapses.remove(&oldest);
+            }
+            let agony = entry
+                .enemy_agony_collapses
+                .entry(id_owned.clone())
+                .or_insert_with(crate::anim::pawns::ElementalAgonyState::new);
+            let _ = agony.trigger(collapse_style, hit_dir_local);
+            if let Some(bk) = boss_choreo_kind {
+                let choreo = entry
+                    .boss_choreo
+                    .entry(id_owned.clone())
+                    .or_insert_with(|| crate::anim::pawns::BossChoreoBlendState::new(bk));
+                let _ = choreo.transition_to(crate::anim::pawns::BossChoreoAnimState::Defeated);
+            }
+            if entry.pending_elemental_deaths.len() >= MAX_WAVE14_ELEMENTAL_DEATHS {
+                entry.pending_elemental_deaths.pop_front();
+            }
+            entry.pending_elemental_deaths.push_back(Wave14ElementalDeathEvent {
+                actor_id: id_owned,
+                origin_uu,
+                kind: death_kind,
+                collapse_style,
+                scale: safe_scale,
+                hit_dir_local,
+            });
+        });
+    }
+
+    /// Advances all active Wave 14/15 enemy hit-flinch, flash, elemental dissolve, agony collapse,
+    /// and boss choreography timers by `dt_sec`, pruning finished entries (`UNVERIFIED`).
+    pub(super) fn step_wave14_combat_reactions(&mut self, dt_sec: f32) {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return;
+        }
+        self.with_wave14_state_mut(|entry| {
+            entry.enemy_hit_flinches.retain(|_, flinch| {
+                let _ = flinch.tick(dt_sec);
+                flinch.is_active()
+            });
+            entry.enemy_hit_flashes.retain(|_, flash| {
+                flash.advance(dt_sec);
+                flash.is_active()
+            });
+            entry.enemy_death_dissolves.retain(|_, dissolve| {
+                let _ = dissolve.advance(dt_sec);
+                !dissolve.is_complete()
+            });
+            entry.enemy_agony_collapses.retain(|_, agony| {
+                let sample = agony.tick(dt_sec);
+                !sample.complete
+            });
+            for choreo in entry.boss_choreo.values_mut() {
+                let _ = choreo.tick(dt_sec);
+            }
+        });
+    }
+
+    /// Queries the combined active Wave 14/15 hit-flinch, emissive flash, elemental dissolve, and
+    /// agony collapse visual/pose modifier for `actor_id` (`UNVERIFIED`).
+    pub(super) fn wave14_actor_visual_mod(&self, actor_id: &str) -> Wave14ActorVisualMod {
+        self.with_wave14_state_ref(|entry_opt| {
+            let Some(entry) = entry_opt else {
+                return Wave14ActorVisualMod::default();
+            };
+            let mut m = Wave14ActorVisualMod::default();
+            if let Some(flinch) = entry.enemy_hit_flinches.get(actor_id)
+                && flinch.is_active()
+            {
+                let s = flinch.sample();
+                let deg = s.angle_rad.to_degrees();
+                m.pitch_deg_add += deg * (-s.dir_xy[0]);
+                m.roll_deg_add += deg * s.dir_xy[1];
+            }
+            if let Some(flash) = entry.enemy_hit_flashes.get(actor_id)
+                && flash.is_active()
+            {
+                let rgb = flash.emissive_boost_rgb();
+                m.emissive_add[0] += rgb[0];
+                m.emissive_add[1] += rgb[1];
+                m.emissive_add[2] += rgb[2];
+                let off = flash.flinch_offset();
+                m.pos_offset_uu[0] += off[0];
+                m.pos_offset_uu[1] += off[1];
+                m.pos_offset_uu[2] += off[2];
+            }
+            if let Some(dissolve) = entry.enemy_death_dissolves.get(actor_id) {
+                let (rim, alpha) = dissolve.to_dissolve_uniforms();
+                m.emissive_add[0] += rim[0] * rim[3];
+                m.emissive_add[1] += rim[1] * rim[3];
+                m.emissive_add[2] += rim[2] * rim[3];
+                if alpha <= 0.01 {
+                    m.dissolved_out = true;
+                }
+            }
+            if let Some(agony) = entry.enemy_agony_collapses.get(actor_id) {
+                let s = agony.sample();
+                m.pitch_deg_add += s.spine_hunch_rad.to_degrees();
+                m.roll_deg_add += s.tremor_offset_rad.to_degrees();
+                m.pos_offset_uu[0] += s.knockback_offset_local_uu[0];
+                m.pos_offset_uu[1] += s.knockback_offset_local_uu[1];
+                m.pos_offset_uu[2] += s.knockback_offset_local_uu[2];
+            }
+            m
+        })
+    }
+
+    /// Diagnostic counts `(active_flinches, active_dissolves, active_agonies, pending_deaths)`
+    /// for headless E2E verification (`UNVERIFIED`).
+    pub fn wave14_enemy_reaction_counts(&self) -> (usize, usize, usize, usize) {
+        self.with_wave14_state_ref(|e| {
+            e.map_or((0, 0, 0, 0), |st| {
+                (
+                    st.enemy_hit_flinches.len(),
+                    st.enemy_death_dissolves.len(),
+                    st.enemy_agony_collapses.len(),
+                    st.pending_elemental_deaths.len(),
+                )
+            })
+        })
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 4. 3D Occluded Spatial Audio Queue (#1380)
+    // -----------------------------------------------------------------------------------------
+
+    /// Enqueues a 3D spatial audio cue to be routed through
+    /// `PlayAudioBridge::trigger_cue_3d_with_sound_volumes` on [`PlayDrawer`] (`UNVERIFIED`).
+    pub(super) fn push_wave14_spatial_audio_cue(
+        &mut self,
+        cue: PlayAudioCue,
+        world_pos: [f32; 3],
+        max_dist_uu: f32,
+    ) {
+        if !world_pos.iter().all(|c| c.is_finite()) || !max_dist_uu.is_finite() || max_dist_uu <= 0.0 {
+            return;
+        }
+        self.with_wave14_state_mut(|entry| {
+            if entry.pending_spatial_audio_cues.len() >= MAX_WAVE14_SPATIAL_AUDIO_CUES {
+                entry.pending_spatial_audio_cues.pop_front();
+            }
+            entry.pending_spatial_audio_cues.push_back(Wave14SpatialAudioCue {
+                cue,
+                world_pos,
+                max_dist_uu,
+            });
+        });
+    }
+
+    /// Tracks Captain Flynt's deck-grate flame rising edge so `PlayAudioCue::FlyntFlameGrateWhoosh`
+    /// fires cleanly in 3D via `trigger_cue_3d_with_sound_volumes` (`UNVERIFIED`).
+    pub(super) fn notify_flynt_flame_grate_active(&mut self, active: bool, grate_center: [f32; 3]) {
+        let rising = self.with_wave14_state_mut(|entry| {
+            let was = entry.flynt_grate_was_active;
+            entry.flynt_grate_was_active = active;
+            active && !was
+        });
+        if rising {
+            self.push_audio_cue(PlayAudioCue::FlyntFlameGrateWhoosh);
+            self.push_wave14_spatial_audio_cue(
+                PlayAudioCue::FlyntFlameGrateWhoosh,
+                grate_center,
+                3_000.0,
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // 5. Viewmodel Feel (#1378), Camera Trauma / FOV / Jump-Assist / Footsteps (#1385),
+    //    First-Hour Boss Drops (#1386) & Boss Titlecard Timeline (#1387)
+    // -----------------------------------------------------------------------------------------
+
+    /// Requests a smooth stow -> swap -> raise draw transition in [`crate::viewmodel::WeaponDrawState`]
+    /// when equipping or switching weapons (`UNVERIFIED` host feel).
+    pub(super) fn on_wave14_weapon_switch(&mut self, family: WeaponFamily) {
+        let vm_class = crate::viewmodel::WeaponViewmodelClass::from_family(family);
+        self.with_wave14_state_mut(|entry| {
+            entry.weapon_draw.request_switch(vm_class);
+            entry.weapon_draw_began_pending = true;
+        });
+    }
+
+    /// Advances [`crate::viewmodel::WeaponDrawState`], [`crate::viewmodel::SprintTiltController`],
+    /// [`crate::viewmodel::evaluate_ads_sway_and_breathing`], and
+    /// [`crate::viewmodel::evaluate_reload_cadence_pose`], returning combined bounded pose offsets
+    /// `(pos_uu, rot_rad)` (`UNVERIFIED` host feel).
+    pub(super) fn step_wave14_viewmodel_feel(
+        &mut self,
+        dt_sec: f32,
+        family: WeaponFamily,
+        is_scoped: bool,
+        ads_blend: f32,
+        walk_blend: f32,
+        sprinting: bool,
+        firing_now: bool,
+        reload_progress: Option<f32>,
+    ) -> ([f32; 3], [f32; 3]) {
+        let vm_class = crate::viewmodel::WeaponViewmodelClass::from_family(family);
+        let t = if self.sim_time_sec.is_finite() {
+            self.sim_time_sec
+        } else {
+            0.0
+        };
+        self.with_wave14_state_mut(|entry| {
+            let _ = entry.weapon_draw.step(dt_sec);
+            let (draw_p, draw_r) = entry.weapon_draw.pose_offset();
+            let tilt_blend = entry
+                .sprint_tilt
+                .step(dt_sec, sprinting, ads_blend, firing_now);
+            let (tilt_p, tilt_r) = crate::viewmodel::evaluate_sprint_tilt_pose(
+                vm_class, tilt_blend, ads_blend, firing_now, t,
+            );
+            let sway = crate::viewmodel::evaluate_ads_sway_and_breathing(
+                vm_class, is_scoped, ads_blend, walk_blend, t,
+            );
+            entry.last_ads_sway = Some(sway);
+            let reload_cadence = reload_progress
+                .map(|p| crate::viewmodel::evaluate_reload_cadence_pose(vm_class, p));
+            entry.last_reload_cadence = reload_cadence;
+            let (rel_p, rel_r) = reload_cadence.map_or(([0.0; 3], [0.0; 3]), |rc| {
+                (rc.pos_offset_uu, rc.rot_offset_rad)
+            });
+            (
+                [
+                    draw_p[0] + tilt_p[0] + sway.breath_pos_uu[0] + rel_p[0],
+                    draw_p[1] + tilt_p[1] + sway.breath_pos_uu[1] + rel_p[1],
+                    draw_p[2] + tilt_p[2] + sway.breath_pos_uu[2] + rel_p[2],
+                ],
+                [
+                    draw_r[0] + tilt_r[0] + sway.breath_rot_rad[0] + rel_r[0],
+                    draw_r[1] + tilt_r[1] + sway.breath_rot_rad[1] + rel_r[1],
+                    draw_r[2] + tilt_r[2] + sway.breath_rot_rad[2] + rel_r[2],
+                ],
+            )
+        })
+    }
+
+    /// Returns `(weapon_draw_blend, sprint_tilt_blend, reload_cadence_phase)` for E2E inspection
+    /// (`UNVERIFIED`).
+    pub fn wave14_viewmodel_feel_state(
+        &self,
+    ) -> (f32, f32, Option<crate::viewmodel::ReloadCadencePhase>) {
+        self.with_wave14_state_ref(|e| {
+            e.map_or((1.0, 0.0, None), |st| {
+                (
+                    st.weapon_draw.draw_raise_blend(),
+                    st.sprint_tilt.blend(),
+                    st.last_reload_cadence.map(|rc| rc.phase),
+                )
+            })
+        })
+    }
+
+    /// Adds distance-attenuated explosion trauma into [`crate::camera::CameraTraumaState`] (`UNVERIFIED`).
+    pub(super) fn add_wave14_explosion_trauma(
+        &mut self,
+        dist_uu: f32,
+        radius_uu: f32,
+        intensity: f32,
+    ) {
+        self.with_wave14_state_mut(|entry| {
+            let _ = entry
+                .camera_trauma
+                .add_explosion_shake(dist_uu, radius_uu, intensity);
+        });
+    }
+
+    /// Adds distance-attenuated boss slam trauma into [`crate::camera::CameraTraumaState`] (`UNVERIFIED`).
+    pub(super) fn add_wave14_boss_slam_trauma(
+        &mut self,
+        origin: [f64; 3],
+        radius_uu: f32,
+        intensity: f32,
+    ) {
+        if !origin.iter().all(|c| c.is_finite()) {
+            return;
+        }
+        let eye = self.mover.eye();
+        let dx = origin[0] - eye[0];
+        let dy = origin[1] - eye[1];
+        let dz = origin[2] - eye[2];
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if !d2.is_finite() {
+            return;
+        }
+        let dist_uu = sqrt_f64(d2) as f32;
+        self.with_wave14_state_mut(|entry| {
+            let _ = entry
+                .camera_trauma
+                .add_boss_slam_shake(dist_uu, radius_uu, intensity);
+        });
+    }
+
+    /// Adds directional incoming-damage flinch trauma into [`crate::camera::CameraTraumaState`]
+    /// (`UNVERIFIED`).
+    pub(super) fn add_wave14_damage_flinch(&mut self, attacker_pos: [f64; 3], severity: f32) {
+        let local_dir = if attacker_pos.iter().all(|c| c.is_finite())
+            && self.mover.location.iter().all(|c| c.is_finite())
+        {
+            let dx = attacker_pos[0] - self.mover.location[0];
+            let dy = attacker_pos[1] - self.mover.location[1];
+            let dz = attacker_pos[2] - self.mover.location[2];
+            let [fwd, right, up] = rotator_axes(self.mover.view);
+            [
+                (dx * fwd[0] + dy * fwd[1] + dz * fwd[2]) as f32,
+                (dx * right[0] + dy * right[1] + dz * right[2]) as f32,
+                (dx * up[0] + dy * up[1] + dz * up[2]) as f32,
+            ]
+        } else {
+            [1.0, 0.0, 0.0]
+        };
+        self.with_wave14_state_mut(|entry| {
+            entry.camera_trauma.add_damage_flinch(local_dir, severity);
+        });
+    }
+
+    /// Advances [`crate::camera::CameraTraumaState`] by `dt_sec` (`UNVERIFIED`).
+    pub(super) fn tick_wave14_camera_trauma(
+        &mut self,
+        dt_sec: f32,
+    ) -> crate::camera::CameraTraumaSample {
+        self.with_wave14_state_mut(|entry| entry.camera_trauma.tick(dt_sec))
+    }
+
+    /// Reads the latest [`crate::camera::CameraTraumaSample`] without mutating state (`UNVERIFIED`).
+    pub fn wave14_camera_trauma_sample(&self) -> crate::camera::CameraTraumaSample {
+        self.with_wave14_state_ref(|e| {
+            e.map(|st| st.camera_trauma.sample()).unwrap_or_default()
+        })
+    }
+
+    /// Advances [`crate::camera::FovBlendController`] with live base FOV, sprint, ADS zoom, and
+    /// vehicle boost inputs (`UNVERIFIED`).
+    pub(super) fn step_wave14_fov_blend(&mut self, dt_sec: f32, vehicle_boost_deg: f32) -> f32 {
+        let base_fov = self.fov_deg as f32;
+        let ads_zoom_factor = if self.ads_state.blend > 1e-4 && self.ads_state.zoom_fov_deg > 1.0 {
+            let blended_zoom = base_fov
+                + (self.ads_state.zoom_fov_deg - base_fov) * self.ads_state.smooth_blend();
+            (base_fov / blended_zoom.max(10.0)).clamp(1.0, 8.0)
+        } else {
+            1.0
+        };
+        let input = crate::camera::FovBlendInput {
+            base_fov_deg: base_fov,
+            is_sprinting: self.sprint_active,
+            ads_zoom_factor,
+            vehicle_boost_deg,
+        };
+        self.with_wave14_state_mut(|entry| entry.fov_blend.tick(&input, dt_sec))
+    }
+
+    /// Reads the current smooth blended FOV from [`crate::camera::FovBlendController`] (`UNVERIFIED`).
+    pub fn wave14_blended_fov_deg(&self) -> f32 {
+        self.with_wave14_state_ref(|e| {
+            e.map_or(self.fov_deg as f32, |st| st.fov_blend.current_fov_deg())
+        })
+    }
+
+    /// Evaluates [`crate::movement::JumpAssistWindow`] (coyote-time + jump buffer with
+    /// anti-double-jump proof) for interactive play (`UNVERIFIED`).
+    pub(super) fn update_wave14_jump_assist(
+        &mut self,
+        grounded: bool,
+        jump_pressed: bool,
+        dt_sec: f64,
+    ) -> bool {
+        self.with_wave14_state_mut(|entry| entry.jump_assist.update(grounded, jump_pressed, dt_sec))
+    }
+
+    /// Resets [`crate::movement::JumpAssistWindow`] cleanly (e.g. while modals/fly/downed).
+    pub(super) fn reset_wave14_jump_assist(&mut self) {
+        self.with_wave14_state_mut(|entry| {
+            entry.jump_assist = crate::movement::JumpAssistWindow::new();
+        });
+    }
+
+    /// Advances [`crate::movement::FootstepCadenceTracker`] and emits alternating L/R surface
+    /// footstep audio cues when moving on foot (`UNVERIFIED`).
+    pub(super) fn step_wave14_footstep_cadence(
+        &mut self,
+        horiz_speed_uu_s: f64,
+        grounded: bool,
+        dt_sec: f64,
+    ) -> Option<crate::movement::FootstepImpulse> {
+        let stance = if self.mover.is_crouched() {
+            crate::movement::FootStance::Crouch
+        } else if self.sprint_active {
+            crate::movement::FootStance::Sprint
+        } else {
+            crate::movement::FootStance::Walk
+        };
+        let step_opt = self.with_wave14_state_mut(|entry| {
+            let imp = entry
+                .footstep_cadence
+                .tick(horiz_speed_uu_s, grounded, stance, dt_sec);
+            if let Some(s) = imp {
+                entry.last_footstep_impulse = Some(s);
+            }
+            imp
+        });
+        if step_opt.is_some() && self.script.is_none() && self.fly.is_none() {
+            let cue = crate::audio::footstep_cue_for_surface(self.last_footstep_surface);
+            self.push_audio_cue(cue);
+        }
+        step_opt
+    }
+
+    /// Returns the most recent alternating L/R [`crate::movement::FootstepImpulse`] (`UNVERIFIED`).
+    pub fn last_wave14_footstep_impulse(&self) -> Option<crate::movement::FootstepImpulse> {
+        self.with_wave14_state_ref(|e| e.and_then(|st| st.last_footstep_impulse))
+    }
+
+    /// Rolls and spawns a First-Hour boss dedicated drop via
+    /// [`crate::loot::roll_first_hour_boss_dedicated_drop_with_story_flag`] (guaranteeing
+    /// Captain Flynt's Tinderbox on first story kill, plus Hornet / Bonus Package / KerBlaster /
+    /// Unkempt Harold / Fastball / Infinity for all 7 first-hour bosses; `UNVERIFIED`).
+    pub(super) fn spawn_first_hour_boss_dedicated_drop_live(
+        &mut self,
+        boss_id: crate::loot::FirstHourBossId,
+        feet_pos: [f32; 3],
+        enemy_level: u32,
+    ) -> crate::loot::FirstHourDedicatedDrop {
+        let is_first_kill = self.with_wave14_state_mut(|entry| {
+            if entry.first_hour_boss_first_kill_awarded.contains(&boss_id) {
+                false
+            } else {
+                entry.first_hour_boss_first_kill_awarded.push(boss_id);
+                true
+            }
+        });
+        let seed = self
+            .stats
+            .borrow()
+            .steps
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ fnv1a_wave14(&self.map_label)
+            ^ u64::from(enemy_level);
+        let rolled = crate::loot::roll_first_hour_boss_dedicated_drop_with_story_flag(
+            boss_id,
+            enemy_level.clamp(1, 80),
+            is_first_kill,
+            seed,
+        );
+        if feet_pos.iter().all(|c| c.is_finite()) {
+            let drop_pos = [feet_pos[0] + 18.0, feet_pos[1] - 14.0, feet_pos[2] + 32.0];
+            let _ = self.loot.spawn_pickup(drop_pos, rolled.drop.clone(), None);
+        }
+        self.set_status_toast(format!(
+            "BOSS DROP: {} ({})",
+            rolled.archetype_tag.to_ascii_uppercase(),
+            rolled.trait_flag.summary()
+        ));
+        self.with_wave14_state_mut(|entry| {
+            entry.last_boss_dedicated_drop = Some(rolled.clone());
+        });
+        rolled
+    }
+
+    /// Returns the most recently rolled First-Hour boss dedicated drop (`UNVERIFIED`).
+    pub fn last_first_hour_boss_dedicated_drop(
+        &self,
+    ) -> Option<crate::loot::FirstHourDedicatedDrop> {
+        self.with_wave14_state_ref(|e| e.and_then(|st| st.last_boss_dedicated_drop.clone()))
+    }
+
+    /// Synchronizes and ticks [`crate::titlecard_textures::BossTitleCardTimeline`] whenever a boss
+    /// encounter intro card becomes active (`UNVERIFIED` host stand-in).
+    pub(super) fn sync_and_step_boss_titlecard_timeline(
+        &mut self,
+        boss_card: Option<&BossIntroCardView>,
+        dt_sec: f32,
+    ) -> Option<crate::titlecard_textures::BossTitleCardTimelineSnapshot> {
+        self.with_wave14_state_mut(|entry| {
+            if let Some(card) = boss_card {
+                let raw = if !card.boss_id.trim().is_empty() {
+                    card.boss_id.trim()
+                } else {
+                    card.title.trim()
+                };
+                let key = raw.to_string();
+                if !key.is_empty() && entry.last_titlecard_boss_key.as_deref() != Some(key.as_str()) {
+                    entry.last_titlecard_boss_key = Some(key.clone());
+                    entry.boss_titlecard_timeline.trigger(&key);
+                    entry.pending_titlecard_trigger = Some(key);
+                }
+                Some(entry.boss_titlecard_timeline.advance(dt_sec))
+            } else {
+                if entry.boss_titlecard_timeline.is_active() {
+                    let snap = entry.boss_titlecard_timeline.advance(dt_sec);
+                    if entry.boss_titlecard_timeline.is_active() {
+                        return Some(snap);
+                    }
+                }
+                entry.last_titlecard_boss_key = None;
+                None
+            }
+        })
+    }
+
+    /// Returns the current [`crate::titlecard_textures::BossTitleCardTimelineSnapshot`] (`UNVERIFIED`).
+    pub fn wave14_boss_titlecard_snapshot(
+        &self,
+    ) -> crate::titlecard_textures::BossTitleCardTimelineSnapshot {
+        self.with_wave14_state_ref(|e| {
+            e.map(|st| st.boss_titlecard_timeline.snapshot())
+                .unwrap_or_else(|| {
+                    crate::titlecard_textures::BossTitleCardTimeline::default().snapshot()
+                })
+        })
+    }
+
+    /// Triggers a boss intro title card timeline directly for E2E verification (`UNVERIFIED`).
+    pub fn trigger_boss_titlecard_for_test(&mut self, boss_name_or_id: &str) {
+        self.with_wave14_state_mut(|entry| {
+            entry.last_titlecard_boss_key = Some(boss_name_or_id.to_string());
+            entry.boss_titlecard_timeline.trigger(boss_name_or_id);
+            entry.pending_titlecard_trigger = Some(boss_name_or_id.to_string());
+        });
+    }
+
+    /// Emits and drains one frame's bounded [`Wave14BridgeFrame`] for [`PlayDrawer`] (`UNVERIFIED`).
+    pub(super) fn emit_wave14_bridge_frame(
+        &mut self,
+        world_mission_markers: Vec<crate::overlay::WorldMissionMarker>,
+    ) -> Wave14BridgeFrame {
+        self.with_wave14_state_mut(|entry| {
+            let began = entry.weapon_draw_began_pending;
+            entry.weapon_draw_began_pending = false;
+            Wave14BridgeFrame {
+                world_mission_markers,
+                elemental_deaths: entry.pending_elemental_deaths.drain(..).collect(),
+                enemy_hit_reactions: entry.pending_enemy_hit_reactions.drain(..).collect(),
+                spatial_audio_cues: entry.pending_spatial_audio_cues.drain(..).collect(),
+                weapon_draw_blend: entry.weapon_draw.draw_raise_blend(),
+                weapon_draw_began: began,
+                sprint_tilt_blend: entry.sprint_tilt.blend(),
+                boss_titlecard_trigger: entry.pending_titlecard_trigger.take(),
+            }
+        })
     }
 }
