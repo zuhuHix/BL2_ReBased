@@ -124,7 +124,7 @@ fn check_resistance_not_skipped(vm: &Vm, victim: ObjRef, t: ObjRef) -> Result<()
     if let Some(p) = vm.space.prop(dt_class, "CharacterDamageTypeModifierAttribute") {
         require_not_skipped(vm, t, p, "CharacterDamageTypeModifierAttribute", WHAT)?;
         if let Value::Object(Some(named)) = vm.space.read(t, PropAddr::scalar(p))? {
-            let path = crate::hit::access::path_of(vm, Some(*named));
+            let path = crate::hit::access::label_of(vm, Some(*named));
             let leaf = path.rsplit_once('.').map_or(path.as_str(), |(_, l)| l);
             let v_class = vm.space.heap.get(victim)?.class;
             if let Some(vp) = vm.space.prop(v_class, leaf) {
@@ -415,7 +415,7 @@ pub fn plan_shield(
             (None, var as f32)
         }
     };
-    let damage = finite(WHAT, "the damage", damage)?;
+    let damage = finite(WHAT, "the damage", damage)?.max(0.0);
     if let Some(t) = type_definition {
         resident(vm, t)?;
         if is_a(vm, t, "WillowGame.WillowDamageTypeDefinition")? {
@@ -492,6 +492,9 @@ pub fn plan_shield(
         Some(t) => shield_factor(vm, t)?,
         None => 1.0,
     };
+    if factor < 0.0 {
+        return Err(bad(WHAT, format!("ShieldDamageModifier must be non-negative ({factor})")));
+    }
     let pawn_modifier = match type_definition {
         Some(t) => {
             check_resistance_not_skipped(vm, victim, t)?;
@@ -499,11 +502,15 @@ pub fn plan_shield(
         }
         None => 1.0,
     };
+    if pawn_modifier < 0.0 {
+        return Err(bad(WHAT, format!("pawn damage-type modifier must be non-negative ({pawn_modifier})")));
+    }
     let combined_mult = finite(WHAT, "the shield surface-and-pawn multiplier", factor * pawn_modifier)?;
-    let effective = finite(WHAT, "the effective shield damage", damage * combined_mult)?;
-    let absorbed = effective.min(shield);
-    let new_value = finite(WHAT, "the new shield value", shield - absorbed)?;
-    let carry = finite(WHAT, "the carried damage", if factor > 0.0 { (effective - absorbed) / factor } else { 0.0 })?;
+    let effective = finite(WHAT, "the effective shield damage", damage * combined_mult)?.max(0.0);
+    let absorbed = effective.min(shield).max(0.0);
+    let new_value = finite(WHAT, "the new shield value", (shield - absorbed).max(0.0))?;
+    let overflow = (effective - absorbed).max(0.0);
+    let carry = finite(WHAT, "the carried damage", if factor > 0.0 { overflow / factor } else { 0.0 })?;
     let write_pool = pool.is_some() && absorbed != 0.0;
     let stored_current = match pool {
         Some(p) if write_pool => preflight_commit(vm, p, new_value)?,
@@ -746,7 +753,7 @@ pub fn plan_protection(vm: &Vm, victim: ObjRef, damage: f32, health: f32, max_he
     if !has_protection_timer_victim(vm, victim)? {
         return Ok(ProtectionPlan { damage, start: None });
     }
-    let damage = finite(WHAT, "the damage", damage)?;
+    let damage = finite(WHAT, "the damage", damage)?.max(0.0);
     let health = finite(WHAT, "the victim's health", health)?;
     let max_health = finite(WHAT, "the victim's maximum health", max_health)?;
     if crate::protection_timer::is_protection_timer_active(vm, victim)? {
