@@ -54,11 +54,15 @@
 //!   cooling rates. No game-derived assets, coordinates, or payloads are embedded (`AGENTS.md`
 //!   rule 1), and all unit tests use synthetic fixtures only (`AGENTS.md` rule 9).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
+use std::path::{Path, PathBuf};
 
 use ow_assets::movement::{CollisionWorld, Shape};
 use ow_core::num::{atan2_f64, cos_f64, exp_f64, pow_f64, sin_f64, sqrt_f64};
+use ow_object::prefix::PropertyPrefix;
+use ow_package::package::Package;
+use ow_package::props::{self, NoArrayTypes, PropEntry, PropValue};
 
 /// Maximum number of Catch-A-Ride vehicles deployed simultaneously on one map (`UNVERIFIED`
 /// stand-in matching BL2's 2-vehicle cap).
@@ -3481,7 +3485,36 @@ impl CatchARideStationLock {
     }
 }
 
-/// Interactive Catch-A-Ride station kiosk placement on a map (`UNVERIFIED` host stand-in).
+/// One cooked Catch-A-Ride digistruct vehicle spawn platform (`VehicleSpawnStationPlatform`)
+/// linked to a [`CatchARideStation`] terminal (`UNVERIFIED` host clearance/exit-offset tuning).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatchARideSpawnPlatform {
+    /// Package-qualified object path (empty for synthetic stand-in pads).
+    pub object_path: String,
+    /// World-space platform center `[x, y, z]` in UE3 uu.
+    pub position: [f64; 3],
+    /// Facing yaw in radians (wrapped into `[-PI, PI]`).
+    pub yaw_rad: f64,
+}
+
+impl CatchARideSpawnPlatform {
+    /// Creates a spawn platform entry preserving raw values so callers can validate finiteness.
+    pub fn new(object_path: impl Into<String>, position: [f64; 3], yaw_rad: f64) -> Self {
+        Self {
+            object_path: object_path.into(),
+            position,
+            yaw_rad,
+        }
+    }
+
+    /// Returns `true` when position and yaw are strictly finite.
+    pub fn has_finite_pose(&self) -> bool {
+        is_finite_vec3(self.position) && self.yaw_rad.is_finite()
+    }
+}
+
+/// Interactive Catch-A-Ride station kiosk placement on a map (`UNVERIFIED` host stand-in
+/// interaction radius, clearance margins, and exit offsets).
 #[derive(Debug, Clone, PartialEq)]
 pub struct CatchARideStation {
     pub position: [f64; 3],
@@ -3490,6 +3523,13 @@ pub struct CatchARideStation {
     pub map_name: String,
     pub interact_radius_uu: f64,
     pub lock_state: CatchARideStationLock,
+    /// Cooked terminal object identifier (e.g. `Ice_Dynamic.TheWorld.PersistentLevel.VehicleSpawnStationTerminal_0`),
+    /// or empty for synthetic stand-in stations.
+    pub station_id: String,
+    /// Facing yaw of the terminal kiosk itself in radians (`[-PI, PI]`).
+    pub terminal_yaw_rad: f64,
+    /// All digistruct spawn platforms linked to this terminal (preserving cooked `SpawnPlatforms` order).
+    pub spawn_platforms: Vec<CatchARideSpawnPlatform>,
 }
 
 impl CatchARideStation {
@@ -3506,13 +3546,67 @@ impl CatchARideStation {
         } else {
             DEFAULT_STATION_INTERACT_RADIUS_UU
         };
+        let safe_pos = sanitize_vec3_f64(position, [0.0, 0.0, 0.0]);
+        let safe_pad = sanitize_vec3_f64(spawn_pad, [0.0, 0.0, 0.0]);
+        let safe_yaw = sanitize_angle_rad(spawn_yaw_rad, 0.0);
         Self {
-            position: sanitize_vec3_f64(position, [0.0, 0.0, 0.0]),
-            spawn_pad: sanitize_vec3_f64(spawn_pad, [0.0, 0.0, 0.0]),
-            spawn_yaw_rad: sanitize_angle_rad(spawn_yaw_rad, 0.0),
+            position: safe_pos,
+            spawn_pad: safe_pad,
+            spawn_yaw_rad: safe_yaw,
             map_name: map_name.into(),
             interact_radius_uu: safe_radius,
             lock_state: CatchARideStationLock::Unlocked,
+            station_id: String::new(),
+            terminal_yaw_rad: 0.0,
+            spawn_platforms: vec![CatchARideSpawnPlatform::new("", safe_pad, safe_yaw)],
+        }
+    }
+
+    /// Builder setting the cooked terminal identifier string.
+    pub fn with_station_id(mut self, station_id: impl Into<String>) -> Self {
+        self.station_id = station_id.into();
+        self
+    }
+
+    /// Builder setting the terminal kiosk's facing yaw (radians, sanitized).
+    pub fn with_terminal_yaw_rad(mut self, yaw_rad: f64) -> Self {
+        self.terminal_yaw_rad = sanitize_angle_rad(yaw_rad, 0.0);
+        self
+    }
+
+    /// Builder replacing the linked spawn platforms (filtering non-finite entries and syncing
+    /// primary `spawn_pad` / `spawn_yaw_rad` to the first valid platform when non-empty).
+    pub fn with_spawn_platforms(mut self, platforms: Vec<CatchARideSpawnPlatform>) -> Self {
+        let valid: Vec<CatchARideSpawnPlatform> = platforms
+            .into_iter()
+            .filter(CatchARideSpawnPlatform::has_finite_pose)
+            .collect();
+        if let Some(first) = valid.first() {
+            self.spawn_pad = first.position;
+            self.spawn_yaw_rad = wrap_angle_rad(first.yaw_rad);
+            self.spawn_platforms = valid;
+        }
+        self
+    }
+
+    /// Number of linked digistruct spawn platforms (at least 1 when using the primary `spawn_pad`).
+    pub fn platform_count(&self) -> usize {
+        if self.spawn_platforms.is_empty() {
+            1
+        } else {
+            self.spawn_platforms.len()
+        }
+    }
+
+    /// Returns the spawn platform at `idx` (falling back to the primary `spawn_pad` for `idx == 0`
+    /// when `spawn_platforms` is empty).
+    pub fn platform(&self, idx: usize) -> Option<CatchARideSpawnPlatform> {
+        if !self.spawn_platforms.is_empty() {
+            self.spawn_platforms.get(idx).cloned()
+        } else if idx == 0 {
+            Some(CatchARideSpawnPlatform::new("", self.spawn_pad, self.spawn_yaw_rad))
+        } else {
+            None
         }
     }
 
@@ -3669,15 +3763,12 @@ impl VehicleWorldManager {
     /// When `supports_vehicles` is `true`, seeds one clean-room stand-in Catch-A-Ride station
     /// near origin/pad (`UNVERIFIED`); when `false` (e.g. Sanctuary), creates zero stations so
     /// no vehicles can be deployed on vehicle-free hubs.
+    ///
+    /// For real cooked `Ice_P` / `Ice_Dynamic` Catch-A-Ride terminal and platform extraction,
+    /// call [`Self::for_map_with_cooked_dir`] or [`Self::for_map_with_stations`].
     pub fn for_map(map_name: &str, supports_vehicles: bool) -> Self {
         let stations = if supports_vehicles {
-            vec![CatchARideStation::new(
-                DEFAULT_STANDIN_STATION_POS,
-                DEFAULT_STANDIN_SPAWN_PAD,
-                0.0,
-                map_name,
-                DEFAULT_STATION_INTERACT_RADIUS_UU,
-            )]
+            vec![Self::standin_station(map_name)]
         } else {
             Vec::new()
         };
@@ -3689,6 +3780,98 @@ impl VehicleWorldManager {
             map_name: map_name.to_string(),
             supports_vehicles,
         }
+    }
+
+    /// Initializes the vehicle manager for `map_name` by extracting cooked Catch-A-Ride terminals
+    /// and digistruct spawn platforms from `cooked_dir` (`<map>_Dynamic.upk` and `<map>.upk`).
+    ///
+    /// Gracefully falls back to the single clean-room stand-in station (`UNVERIFIED`) when
+    /// `cooked_dir` is `None`, missing, or contains no valid Catch-A-Ride terminals. When
+    /// `supports_vehicles` is `false`, always returns zero stations.
+    pub fn for_map_with_cooked_dir(
+        map_name: &str,
+        supports_vehicles: bool,
+        cooked_dir: Option<&Path>,
+    ) -> Self {
+        if !supports_vehicles {
+            return Self::for_map(map_name, false);
+        }
+        let extracted = cooked_dir
+            .map(|dir| extract_catcharide_stations_from_cooked_dir(dir, map_name))
+            .unwrap_or_default();
+        Self::for_map_with_stations(map_name, true, extracted)
+    }
+
+    /// Initializes the vehicle manager from an explicit list of candidate Catch-A-Ride stations,
+    /// rejecting any with non-finite pose/yaw/radius and falling back to the stand-in station
+    /// when `supports_vehicles` is `true` and no valid stations remain (`UNVERIFIED`).
+    pub fn for_map_with_stations(
+        map_name: &str,
+        supports_vehicles: bool,
+        stations: Vec<CatchARideStation>,
+    ) -> Self {
+        let final_stations = if !supports_vehicles {
+            Vec::new()
+        } else {
+            let valid: Vec<CatchARideStation> = stations
+                .into_iter()
+                .filter(CatchARideStation::has_finite_pose)
+                .collect();
+            if valid.is_empty() {
+                vec![Self::standin_station(map_name)]
+            } else {
+                valid
+            }
+        };
+        Self {
+            stations: final_stations,
+            vehicles: Vec::new(),
+            active_vehicle_idx: None,
+            menu: CatchARideMenuState::default(),
+            map_name: map_name.to_string(),
+            supports_vehicles,
+        }
+    }
+
+    fn standin_station(map_name: &str) -> CatchARideStation {
+        CatchARideStation::new(
+            DEFAULT_STANDIN_STATION_POS,
+            DEFAULT_STANDIN_SPAWN_PAD,
+            0.0,
+            map_name,
+            DEFAULT_STATION_INTERACT_RADIUS_UU,
+        )
+    }
+
+    /// Registers an additional Catch-A-Ride station, rejecting non-finite poses/yaws/radii.
+    /// Returns `true` when accepted and appended.
+    pub fn add_station(&mut self, station: CatchARideStation) -> bool {
+        if !self.supports_vehicles || !station.has_finite_pose() {
+            return false;
+        }
+        self.stations.push(station);
+        true
+    }
+
+    /// Returns the nearest finite Catch-A-Ride station `(index, distance_uu)` regardless of
+    /// interaction radius, or `None` when no finite station exists or `player_pos` is non-finite.
+    pub fn nearest_station(&self, player_pos: [f64; 3]) -> Option<(usize, f64)> {
+        if !is_finite_vec3(player_pos) {
+            return None;
+        }
+        let mut best: Option<(usize, f64)> = None;
+        for (idx, station) in self.stations.iter().enumerate() {
+            if !station.has_finite_pose() {
+                continue;
+            }
+            let Some(dist) = distance_3d(player_pos, station.position) else {
+                continue;
+            };
+            if best.is_none_or(|(_, best_dist)| dist < best_dist) {
+                best = Some((idx, dist));
+            }
+        }
+        best
     }
 
     /// Returns the index of the nearest Catch-A-Ride station within its interaction radius of
@@ -4113,6 +4296,7 @@ const _: fn() = || {
     assert_send::<VehicleWorldManager>();
     assert_send::<VehicleInstance>();
     assert_send::<CatchARideStation>();
+    assert_send::<CatchARideSpawnPlatform>();
     assert_send::<CatchARideMenuState>();
     assert_send::<VehicleRenderProxy>();
     assert_send::<VehiclePartShape>();
@@ -5188,6 +5372,506 @@ fn probe_ground_ray(
         return None;
     }
     None
+}
+
+// =================================================================================================
+// Wave 9B: Real Cooked Catch-A-Ride Terminal & Spawn Platform Extraction + Multi-Pad Safety
+// AI-assisted (Antigravity / Gemini Helium).
+//
+// Status: UNVERIFIED in the running game (AGENTS.md rules 4 & 7).
+// No game-derived coordinates are embedded (AGENTS.md rule 1). All terminal and digistruct spawn
+// platform anchors are extracted directly from the player's local cooked `.upk` packages
+// (`VehicleSpawnStationTerminal` / `VehicleSpawnStationPlatform`, linked via `SpawnPlatforms`).
+// Fallback pairing radius, interact radius, pad clearance margins, and exit offsets are
+// clean-room host stand-ins (`UNVERIFIED`).
+// =================================================================================================
+
+/// UE3 `RF_ClassDefaultObject | RF_ArchetypeObject` template flag mask (`0x20000` / archetype bit)
+/// skipped when scanning placed level actors (`UNVERIFIED`).
+const RF_TEMPLATE_MASK: u64 = 0x0000_0000_0002_0000;
+/// Maximum planar distance (uu) used when pairing an orphan terminal (missing `SpawnPlatforms`
+/// object refs) to the nearest cooked platform in the same package (`UNVERIFIED` host stand-in).
+const FALLBACK_PLATFORM_PAIR_RADIUS_UU: f64 = 2500.0;
+/// Full UE3 rotator circle units (`2^16 = 65536` maps to `2 * PI` radians).
+const UE3_ROTATOR_UNITS_PER_TAU: f64 = 65536.0;
+
+impl CatchARideStation {
+    /// Selects the first finite, non-overlapping digistruct spawn platform linked to this station
+    /// that is clear of intact `existing_vehicles` and external `obstacles` (`UNVERIFIED` host
+    /// clearance margins).
+    pub fn select_clear_spawn_platform(
+        &self,
+        existing_vehicles: &[VehicleInstance],
+        chassis: VehicleChassisKind,
+        obstacles: &[PadObstacle],
+    ) -> Option<CatchARideSpawnPlatform> {
+        let new_radius = Self::pad_footprint_radius_uu(chassis);
+        let fallback_slice;
+        let candidates: &[CatchARideSpawnPlatform] = if self.spawn_platforms.is_empty() {
+            fallback_slice = [CatchARideSpawnPlatform::new(
+                "",
+                self.spawn_pad,
+                self.spawn_yaw_rad,
+            )];
+            &fallback_slice
+        } else {
+            &self.spawn_platforms
+        };
+
+        for platform in candidates {
+            if !platform.has_finite_pose() {
+                continue;
+            }
+            if is_pad_clear_of_vehicles_and_obstacles(
+                platform.position,
+                new_radius,
+                existing_vehicles,
+                obstacles,
+            ) {
+                return Some(platform.clone());
+            }
+        }
+        None
+    }
+
+    /// Computes a collision-validated safe player exit/dismount position near linked platform
+    /// `platform_idx`, reusing [`VehicleInstance::exit_driver_with_collision`] so players never
+    /// clip into walls or floors around `Platform_2` or any cooked platform (`UNVERIFIED` host
+    /// exit-offset and clearance tuning).
+    pub fn safe_exit_near_platform(
+        &self,
+        platform_idx: usize,
+        collision: Option<&CollisionWorld>,
+    ) -> Option<VehicleSafeExitResult> {
+        let platform = self.platform(platform_idx)?;
+        if !platform.has_finite_pose() {
+            return None;
+        }
+        let mut probe_vehicle = VehicleInstance::new(
+            VehicleChassisKind::LightRunner,
+            VehicleTurretKind::MachineGun,
+            0,
+            MIN_VEHICLE_LEVEL,
+            platform.position,
+            platform.yaw_rad,
+        );
+        probe_vehicle.driver_seated = true;
+        probe_vehicle.active_seat = Some(VehicleSeatRole::Driver);
+        let exit = probe_vehicle.exit_driver_with_collision(collision);
+        if is_finite_vec3(exit.position) {
+            Some(exit)
+        } else {
+            None
+        }
+    }
+}
+
+impl VehicleWorldManager {
+    /// Deploys a vehicle onto the first clear linked spawn platform for `station_idx` so a second
+    /// vehicle spawned at a dual-pad terminal automatically selects the free pad (e.g. `Platform_2`
+    /// when `Platform_1` is occupied) instead of overlapping (`UNVERIFIED` host clearance tuning).
+    pub fn deploy_vehicle_at_clear_platform(
+        &mut self,
+        station_idx: usize,
+        chassis: VehicleChassisKind,
+        turret: VehicleTurretKind,
+        skin_idx: usize,
+        player_level: u8,
+        obstacles: &[PadObstacle],
+    ) -> Result<(usize, CatchARideSpawnPlatform), SpawnPadValidationError> {
+        let station = self
+            .stations
+            .get(station_idx)
+            .ok_or(SpawnPadValidationError::StationNotFound(station_idx))?
+            .clone();
+        if station.is_locked() {
+            return Err(SpawnPadValidationError::StationLocked(station_idx));
+        }
+        station.validate_pose()?;
+
+        let Some(chosen) =
+            station.select_clear_spawn_platform(&self.vehicles, chassis, obstacles)
+        else {
+            // Delegate to `validate_station_spawn_pad` to return the exact blocking reason.
+            return match self.validate_station_spawn_pad(station_idx, chassis, obstacles) {
+                Err(err) => Err(err),
+                Ok(_) => Err(SpawnPadValidationError::NonFinitePadPosition),
+            };
+        };
+
+        while self.vehicles.len() >= MAX_DEPLOYED_VEHICLES {
+            self.vehicles.remove(0);
+            self.active_vehicle_idx = match self.active_vehicle_idx {
+                Some(0) | None => None,
+                Some(idx) => Some(idx - 1),
+            };
+        }
+
+        let mut vehicle = VehicleInstance::new(
+            chassis,
+            turret,
+            skin_idx,
+            player_level,
+            chosen.position,
+            wrap_angle_rad(chosen.yaw_rad),
+        );
+        vehicle.begin_digistruct();
+        self.vehicles.push(vehicle);
+        let new_idx = self.vehicles.len() - 1;
+        self.menu.selected_vehicle_slot = new_idx;
+        Ok((new_idx, chosen))
+    }
+
+    /// Computes a collision-validated safe player exit position near `station_idx`'s
+    /// `platform_idx` (`UNVERIFIED` host exit-offset and clearance tuning).
+    pub fn safe_exit_near_station_platform(
+        &self,
+        station_idx: usize,
+        platform_idx: usize,
+        collision: Option<&CollisionWorld>,
+    ) -> Option<VehicleSafeExitResult> {
+        self.stations
+            .get(station_idx)?
+            .safe_exit_near_platform(platform_idx, collision)
+    }
+}
+
+fn is_pad_clear_of_vehicles_and_obstacles(
+    pad: [f64; 3],
+    new_radius: f64,
+    vehicles: &[VehicleInstance],
+    obstacles: &[PadObstacle],
+) -> bool {
+    if !is_finite_vec3(pad) || !new_radius.is_finite() || new_radius <= 0.0 {
+        return false;
+    }
+    for existing in vehicles {
+        if existing.destroyed || !is_finite_vec3(existing.position) {
+            continue;
+        }
+        if (existing.position[2] - pad[2]).abs() > SPAWN_PAD_VERTICAL_TOLERANCE_UU {
+            continue;
+        }
+        let existing_r = CatchARideStation::pad_footprint_radius_uu(existing.chassis);
+        let min_dist = new_radius + existing_r - SPAWN_PAD_CLEARANCE_MARGIN_UU;
+        let dx = existing.position[0] - pad[0];
+        let dy = existing.position[1] - pad[1];
+        let dist_sq = dx * dx + dy * dy;
+        let planar_dist = if dist_sq.is_finite() && dist_sq >= 0.0 {
+            sqrt_f64(dist_sq)
+        } else {
+            return false;
+        };
+        if planar_dist < min_dist {
+            return false;
+        }
+    }
+    for obs in obstacles {
+        if !is_finite_vec3(obs.position) || !obs.radius_uu.is_finite() || obs.radius_uu <= 0.0 {
+            continue;
+        }
+        if (obs.position[2] - pad[2]).abs() > SPAWN_PAD_VERTICAL_TOLERANCE_UU {
+            continue;
+        }
+        let min_dist = new_radius + obs.radius_uu;
+        let dx = obs.position[0] - pad[0];
+        let dy = obs.position[1] - pad[1];
+        let dist_sq = dx * dx + dy * dy;
+        let planar_dist = if dist_sq.is_finite() && dist_sq >= 0.0 {
+            sqrt_f64(dist_sq)
+        } else {
+            return false;
+        };
+        if planar_dist < min_dist {
+            return false;
+        }
+    }
+    true
+}
+
+/// Converts UE3 integer rotator yaw units (`65536 = 2*PI`) into wrapped radians in `[-PI, PI]`.
+pub fn ue3_yaw_units_to_rad(yaw_units: i32) -> f64 {
+    let raw = (f64::from(yaw_units) / UE3_ROTATOR_UNITS_PER_TAU) * TAU;
+    wrap_angle_rad(raw)
+}
+
+/// Extracts all Catch-A-Ride terminals (`VehicleSpawnStationTerminal`) and their linked digistruct
+/// spawn platforms (`VehicleSpawnStationPlatform` via `SpawnPlatforms`) from a single cooked UE3
+/// package.
+///
+/// Rejects template/`Default__` exports, hidden actors, and any entry with non-finite coordinates
+/// or yaws. Returns results sorted deterministically by `station_id`.
+///
+/// **UNVERIFIED** against the running game (`AGENTS.md` rules 4 & 7).
+pub fn extract_catcharide_stations_from_package(
+    pkg: &Package,
+    map_name: &str,
+) -> Vec<CatchARideStation> {
+    let mut platforms_by_export: BTreeMap<i32, CatchARideSpawnPlatform> = BTreeMap::new();
+    struct RawTerminal {
+        station_id: String,
+        position: [f64; 3],
+        terminal_yaw_rad: f64,
+        platform_refs: Vec<i32>,
+    }
+    let mut terminals: Vec<RawTerminal> = Vec::new();
+    let pkg_prefix = if pkg.name.is_empty() {
+        "Package"
+    } else {
+        pkg.name.as_str()
+    };
+
+    for (zero_idx, entry) in pkg.exports.iter().enumerate() {
+        let Ok(export_idx) = i32::try_from(zero_idx + 1) else {
+            break;
+        };
+        if (entry.object_flags & RF_TEMPLATE_MASK) != 0 {
+            continue;
+        }
+        let Ok(object_path) = pkg.path_of(export_idx) else {
+            continue;
+        };
+        if object_path.split('.').any(|seg| seg.starts_with("Default__")) {
+            continue;
+        }
+        let class_path = if entry.class == 0 {
+            continue;
+        } else {
+            pkg.path_of(entry.class).unwrap_or_default()
+        };
+        let class_leaf = class_path.rsplit('.').next().unwrap_or(class_path.as_str());
+        let is_platform = class_leaf.eq_ignore_ascii_case("VehicleSpawnStationPlatform");
+        let is_terminal = class_leaf.eq_ignore_ascii_case("VehicleSpawnStationTerminal");
+        if !is_platform && !is_terminal {
+            continue;
+        }
+
+        let Some(entries) = read_actor_props(pkg, export_idx) else {
+            continue;
+        };
+        if prop_bool_value(&entries, "bHidden") == Some(true) {
+            continue;
+        }
+        let Some(position) = prop_vec3_f64(&entries, "Location") else {
+            continue;
+        };
+        if !is_finite_vec3(position) {
+            continue;
+        }
+        let yaw_rad = match prop_rotator_yaw_units(&entries, "Rotation") {
+            Some(units) => ue3_yaw_units_to_rad(units),
+            None => 0.0,
+        };
+        if !yaw_rad.is_finite() {
+            continue;
+        }
+        let full_id = format!("{pkg_prefix}.{object_path}");
+
+        if is_platform {
+            platforms_by_export.insert(
+                export_idx,
+                CatchARideSpawnPlatform::new(full_id, position, yaw_rad),
+            );
+        } else {
+            let platform_refs: Vec<i32> = entries
+                .iter()
+                .filter(|e| e.name.eq_ignore_ascii_case("SpawnPlatforms"))
+                .filter_map(|e| match e.value {
+                    PropValue::Object(r) if r > 0 => Some(r),
+                    _ => None,
+                })
+                .collect();
+            terminals.push(RawTerminal {
+                station_id: full_id,
+                position,
+                terminal_yaw_rad: yaw_rad,
+                platform_refs,
+            });
+        }
+    }
+
+    let mut out = Vec::with_capacity(terminals.len());
+    for term in terminals {
+        let mut linked: Vec<CatchARideSpawnPlatform> = Vec::new();
+        let mut seen_refs = BTreeSet::new();
+        for pref in term.platform_refs {
+            if seen_refs.insert(pref)
+                && let Some(plat) = platforms_by_export.get(&pref)
+                && plat.has_finite_pose()
+            {
+                linked.push(plat.clone());
+            }
+        }
+        // Fallback nearest-platform pairing only when `SpawnPlatforms` refs were absent.
+        if linked.is_empty() {
+            let mut best: Option<(f64, &CatchARideSpawnPlatform)> = None;
+            for plat in platforms_by_export.values() {
+                if !plat.has_finite_pose() {
+                    continue;
+                }
+                let Some(dist) = distance_3d(term.position, plat.position) else {
+                    continue;
+                };
+                if dist <= FALLBACK_PLATFORM_PAIR_RADIUS_UU
+                    && best.is_none_or(|(best_dist, _)| dist < best_dist)
+                {
+                    best = Some((dist, plat));
+                }
+            }
+            if let Some((_, plat)) = best {
+                linked.push(plat.clone());
+            }
+        }
+        let Some(primary) = linked.first() else {
+            continue;
+        };
+        let station = CatchARideStation::new(
+            term.position,
+            primary.position,
+            primary.yaw_rad,
+            map_name,
+            DEFAULT_STATION_INTERACT_RADIUS_UU,
+        )
+        .with_station_id(term.station_id)
+        .with_terminal_yaw_rad(term.terminal_yaw_rad)
+        .with_spawn_platforms(linked);
+        if station.has_finite_pose() {
+            out.push(station);
+        }
+    }
+
+    out.sort_by(|a, b| a.station_id.cmp(&b.station_id));
+    out
+}
+
+/// Resolves candidate cooked package filenames for `map_name` (e.g. `"Ice_P"` ->
+/// `["Ice_Dynamic.upk", "Ice_P.upk"]`) and extracts all deduplicated Catch-A-Ride stations from
+/// `cooked_dir`. Missing or unreadable packages are silently skipped.
+///
+/// **UNVERIFIED** against the running game (`AGENTS.md` rules 4 & 7).
+pub fn extract_catcharide_stations_from_cooked_dir(
+    cooked_dir: &Path,
+    map_name: &str,
+) -> Vec<CatchARideStation> {
+    let candidates = candidate_map_package_names(map_name);
+    if candidates.is_empty() || !cooked_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut seen_ids = BTreeSet::new();
+    for file_name in candidates {
+        let resolved = ow_core::install::resolve(cooked_dir, &file_name)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| cooked_dir.join(&file_name));
+        if !resolved.is_file() {
+            continue;
+        }
+        let Ok(pkg) = Package::load(&resolved) else {
+            continue;
+        };
+        for station in extract_catcharide_stations_from_package(&pkg, map_name) {
+            let key = station.station_id.to_ascii_lowercase();
+            if seen_ids.insert(key) {
+                out.push(station);
+            }
+        }
+    }
+    out.sort_by(|a, b| a.station_id.cmp(&b.station_id));
+    out
+}
+
+/// Probes the local BL2 `CookedPCConsole` install directory (via `BL2_COOKED` or standard Steam
+/// roots) and extracts all Catch-A-Ride stations for `map_name`. Returns an empty `Vec` when no
+/// local install is present.
+///
+/// **UNVERIFIED** against the running game (`AGENTS.md` rules 4 & 7).
+pub fn extract_catcharide_stations_from_install(map_name: &str) -> Vec<CatchARideStation> {
+    let Some(cooked_dir) = discover_local_cooked_dir() else {
+        return Vec::new();
+    };
+    extract_catcharide_stations_from_cooked_dir(&cooked_dir, map_name)
+}
+
+fn candidate_map_package_names(map_name: &str) -> Vec<String> {
+    let trimmed = map_name.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let without_ext = trimmed
+        .strip_suffix(".upk")
+        .or_else(|| trimmed.strip_suffix(".UPK"))
+        .unwrap_or(trimmed);
+    let stem = without_ext
+        .strip_suffix("_P")
+        .or_else(|| without_ext.strip_suffix("_p"))
+        .unwrap_or(without_ext);
+    let mut names = Vec::with_capacity(3);
+    names.push(format!("{stem}_Dynamic.upk"));
+    names.push(format!("{without_ext}.upk"));
+    let p_name = format!("{stem}_P.upk");
+    if !names.iter().any(|n| n.eq_ignore_ascii_case(&p_name)) {
+        names.push(p_name);
+    }
+    names
+}
+
+fn discover_local_cooked_dir() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("BL2_COOKED") {
+        let path = PathBuf::from(raw);
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+    let roots = [
+        r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2\WillowGame\CookedPCConsole",
+        r"D:\SteamLibrary\steamapps\common\Borderlands 2\WillowGame\CookedPCConsole",
+        r"E:\SteamLibrary\steamapps\common\Borderlands 2\WillowGame\CookedPCConsole",
+    ];
+    for root in roots {
+        let path = PathBuf::from(root);
+        if path.is_dir() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn read_actor_props(pkg: &Package, export_idx: i32) -> Option<Vec<PropEntry>> {
+    props::read_tagged(pkg, export_idx, PropertyPrefix::PlacedActor.bytes(), &NoArrayTypes)
+        .or_else(|_| {
+            props::read_tagged(pkg, export_idx, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
+        })
+        .ok()
+        .map(|s| s.entries)
+}
+
+fn prop_vec3_f64(entries: &[PropEntry], name: &str) -> Option<[f64; 3]> {
+    let PropValue::Struct { fields, .. } = &entries.iter().find(|e| e.name == name)?.value else {
+        return None;
+    };
+    let axis = |k: &str| match fields.iter().find(|f| f.name == k).map(|f| &f.value) {
+        Some(PropValue::Float(v)) if v.is_finite() => Some(f64::from(*v)),
+        _ => None,
+    };
+    Some([axis("X")?, axis("Y")?, axis("Z")?])
+}
+
+fn prop_rotator_yaw_units(entries: &[PropEntry], name: &str) -> Option<i32> {
+    let PropValue::Struct { fields, .. } = &entries.iter().find(|e| e.name == name)?.value else {
+        return None;
+    };
+    match fields.iter().find(|f| f.name == "Yaw").map(|f| &f.value) {
+        Some(PropValue::Int(yaw)) => Some(*yaw),
+        _ => None,
+    }
+}
+
+fn prop_bool_value(entries: &[PropEntry], name: &str) -> Option<bool> {
+    match entries.iter().find(|e| e.name == name).map(|e| &e.value) {
+        Some(PropValue::Bool(v)) => Some(*v),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
