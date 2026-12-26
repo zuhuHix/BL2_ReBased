@@ -524,8 +524,10 @@ impl ScreenSnowSplatPool {
         out.clear();
         let exposure_fade = if outdoor_density > SCREEN_SNOW_SPLAT_EXPOSURE_THRESHOLD {
             1.0_f32
-        } else {
+        } else if outdoor_density.is_finite() {
             (outdoor_density / SCREEN_SNOW_SPLAT_EXPOSURE_THRESHOLD).clamp(0.0, 1.0)
+        } else {
+            0.0
         };
         for slot in self.slots.iter().flatten() {
             let u = (slot.age / slot.lifetime).clamp(0.0, 1.0);
@@ -792,17 +794,21 @@ pub enum AmbientWeatherPreset {
     AshEmber,
 }
 
+fn normalize_map_stem(map_name: &str) -> String {
+    let trimmed = map_name.trim();
+    let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let stem = if leaf.len() >= 4 && leaf.as_bytes()[leaf.len() - 4..].eq_ignore_ascii_case(b".upk") {
+        &leaf[..leaf.len() - 4]
+    } else {
+        leaf
+    };
+    stem.to_ascii_lowercase()
+}
+
 impl AmbientWeatherPreset {
     /// Selects the host weather preset for a persistent map stem (`UNVERIFIED` host biome mapping).
     pub fn for_map(map_name: &str) -> Self {
-        let stem = map_name
-            .trim()
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(map_name)
-            .strip_suffix(".upk")
-            .unwrap_or(map_name)
-            .to_ascii_lowercase();
+        let stem = normalize_map_stem(map_name);
         if stem == "glacial_p"
             || stem.starts_with("glacial_")
             || stem == "southernshelf_p"
@@ -921,14 +927,7 @@ impl AmbientBiomePalette {
 
     /// Resolves the map-matched [`AmbientBiomePalette`] for a persistent map name (**UNVERIFIED**).
     pub fn for_map(map_name: &str) -> Self {
-        let stem = map_name
-            .trim()
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(map_name)
-            .strip_suffix(".upk")
-            .unwrap_or(map_name)
-            .to_ascii_lowercase();
+        let stem = normalize_map_stem(map_name);
         match AmbientWeatherPreset::for_map(map_name) {
             AmbientWeatherPreset::ArcticBlizzard => {
                 if stem == "ice_p"
@@ -6844,14 +6843,7 @@ impl WindDriftSnowProfile {
         if AmbientWeatherPreset::for_map(map_name) != AmbientWeatherPreset::ArcticBlizzard {
             return None;
         }
-        let stem = map_name
-            .trim()
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(map_name)
-            .strip_suffix(".upk")
-            .unwrap_or(map_name)
-            .to_ascii_lowercase();
+        let stem = normalize_map_stem(map_name);
         let mut p = Self::three_horns_divide();
         if stem == "glacial_p" || stem.starts_with("glacial_") {
             p.base_speed_uu_per_sec = 250.0;
