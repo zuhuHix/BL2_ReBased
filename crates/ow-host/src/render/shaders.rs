@@ -33,7 +33,7 @@ pub const DISTANCE_FIELD_HALF_WIDTH: f32 = 0.05;
 /// directional shadow view-projection (64) + 10 shadow/celestial/ToD-specular/SDF/sky/camera/raw-sky vec4 rows (160) = 480 bytes.
 pub(super) const GLOBALS_BYTES: u64 = 480;
 /// Bytes of the pre-fog `EdgeApply` uniform buffer (`2 x vec4<f32>` = 32 bytes).
-pub(super) const EDGE_APPLY_UNIFORM_BYTES: u64 = 32;
+pub const EDGE_APPLY_UNIFORM_BYTES: u64 = 32;
 /// Bytes of the fullscreen `HeightFog` uniform buffer (`mat4x4` + `9 x vec4<f32>` = 208 bytes).
 pub(super) const HEIGHT_FOG_UNIFORM_BYTES: u64 = 208;
 /// Bytes of the screen-space directional CSM `LightAttenuationTexture` resolve uniform buffer
@@ -227,11 +227,12 @@ fn fs_shadow_masked(in: ShadowMaskedOut) {
 /// Pre-fog linear-HDR multiplicative comic ink pass (`WillowOutline` `FEdgeDetectionPostProcessBlendPixelShader`
 /// for world DPG and `FForegroundEdgeDetectionPostProcessBlendPixelShader` for foreground viewmodel DPG;
 /// `ink_lut_hud_spec.md` §1.2-1.4; verified against compiled SM3 shader & UPK, **UNVERIFIED** live).
-pub(super) const EDGE_APPLY_SHADER: &str = r#"
+pub const EDGE_APPLY_SHADER: &str = r#"
 struct EdgeApplyUniforms {
-    // x = width, y = height, z = near_plane, w = mode (0.0 = world one-sided, 1.0 = foreground two-sided)
+    // x = width, y = height, z = near_plane,
+    // w = mode bitmask (bit 0 = foreground two-sided, bit 1 = 4-tap cardinal fast mode)
     params: vec4<f32>,
-    // x = strength (0..1), yzw = reserved
+    // x = strength (0..1), y = fog_start_uu, z = fog_density_per_uu, w = fog_max_opacity (0..1)
     extra: vec4<f32>,
 };
 
@@ -264,7 +265,9 @@ fn fs_edge_apply(in: EdgeVertOut) -> @location(0) vec4<f32> {
     let w = max(edge_u.params.x, 1.0);
     let h = max(edge_u.params.y, 1.0);
     let near_plane = max(edge_u.params.z, 1e-4);
-    let is_fg = edge_u.params.w >= 0.5;
+    let mode_bits = u32(round(max(edge_u.params.w, 0.0)));
+    let is_fg = (mode_bits & 1u) != 0u;
+    let fast_4tap = (mode_bits & 2u) != 0u;
     let max_c = vec2<i32>(i32(w) - 1, i32(h) - 1);
     let c = clamp(vec2<i32>(in.clip.xy), vec2<i32>(0, 0), max_c);
     let d_c = textureLoad(depth_tex, c, 0);
@@ -272,56 +275,111 @@ fn fs_edge_apply(in: EdgeVertOut) -> @location(0) vec4<f32> {
     if (!(d_c > 1e-6) || (!is_fg && d_c <= d_sky_cutoff)) {
         discard;
     }
-    let sx = max(i32(round(2.0 * max(w / 1920.0, 1.0))), 1);
-    let sy = max(i32(round(2.0 * max(h / 1080.0, 1.0))), 1);
-    let d_tl = load_depth_clamped(c + vec2<i32>(-sx, -sy), max_c);
-    let d_t  = load_depth_clamped(c + vec2<i32>(  0, -sy), max_c);
-    let d_tr = load_depth_clamped(c + vec2<i32>( sx, -sy), max_c);
-    let d_l  = load_depth_clamped(c + vec2<i32>(-sx,   0), max_c);
-    let d_r  = load_depth_clamped(c + vec2<i32>( sx,   0), max_c);
-    let d_bl = load_depth_clamped(c + vec2<i32>(-sx,  sy), max_c);
-    let d_b  = load_depth_clamped(c + vec2<i32>(  0,  sy), max_c);
-    let d_br = load_depth_clamped(c + vec2<i32>( sx,  sy), max_c);
+    // Proportional tap step across 720p/1080p/1440p/4K (720p -> 1px, 1080p -> 2px, 1440p -> 3px,
+    // 4K -> 4px) so 720p renders crisp 1px ink instead of clamped 2px / 1.5x over-thick bars,
+    // while slightly tightening the sub-1080p interior edge threshold without greying out true
+    // jet-black silhouettes (UNVERIFIED).
+    let scale_x = max(w / 1920.0, 0.25);
+    let scale_y = max(h / 1080.0, 0.25);
+    let sx = max(i32(round(2.0 * scale_x)), 1);
+    let sy = max(i32(round(2.0 * scale_y)), 1);
+    let res_scale = clamp(min(scale_x, scale_y), 0.5, 1.0);
+    let edge_lo = mix(0.18, 0.10, smoothstep(0.5, 1.0, res_scale));
+
+    let d_t = load_depth_clamped(c + vec2<i32>(  0, -sy), max_c);
+    let d_l = load_depth_clamped(c + vec2<i32>(-sx,   0), max_c);
+    let d_r = load_depth_clamped(c + vec2<i32>( sx,   0), max_c);
+    let d_b = load_depth_clamped(c + vec2<i32>(  0,  sy), max_c);
     let d_sky = near_plane * (1.0 / 65536.0);
 
-    var r_tl = 0.0;
-    var r_t  = 0.0;
-    var r_tr = 0.0;
-    var r_l  = 0.0;
-    var r_r  = 0.0;
-    var r_bl = 0.0;
-    var r_b  = 0.0;
-    var r_br = 0.0;
-    if (is_fg) {
-        r_tl = d_c / select(d_sky, max(d_tl, d_sky), d_tl > 1e-6) - 1.0;
-        r_t  = d_c / select(d_sky, max(d_t,  d_sky), d_t  > 1e-6) - 1.0;
-        r_tr = d_c / select(d_sky, max(d_tr, d_sky), d_tr > 1e-6) - 1.0;
-        r_l  = d_c / select(d_sky, max(d_l,  d_sky), d_l  > 1e-6) - 1.0;
-        r_r  = d_c / select(d_sky, max(d_r,  d_sky), d_r  > 1e-6) - 1.0;
-        r_bl = d_c / select(d_sky, max(d_bl, d_sky), d_bl > 1e-6) - 1.0;
-        r_b  = d_c / select(d_sky, max(d_b,  d_sky), d_b  > 1e-6) - 1.0;
-        r_br = d_c / select(d_sky, max(d_br, d_sky), d_br > 1e-6) - 1.0;
-    } else {
-        let d_min = min(min(min(d_tl, d_t), min(d_tr, d_l)), min(min(d_r, d_bl), min(d_b, d_br)));
-        if (d_min > 1e-6 && d_min >= d_c * 0.993) {
-            discard;
+    var gx = 0.0;
+    var gy = 0.0;
+    if (fast_4tap) {
+        var r_t = 0.0;
+        var r_l = 0.0;
+        var r_r = 0.0;
+        var r_b = 0.0;
+        if (is_fg) {
+            r_t = d_c / select(d_sky, max(d_t, d_sky), d_t > 1e-6) - 1.0;
+            r_l = d_c / select(d_sky, max(d_l, d_sky), d_l > 1e-6) - 1.0;
+            r_r = d_c / select(d_sky, max(d_r, d_sky), d_r > 1e-6) - 1.0;
+            r_b = d_c / select(d_sky, max(d_b, d_sky), d_b > 1e-6) - 1.0;
+        } else {
+            let d_min4 = min(min(d_t, d_l), min(d_r, d_b));
+            if (d_min4 > 1e-6 && d_min4 >= d_c * 0.993) {
+                discard;
+            }
+            r_t = select(0.0, max(d_c / select(d_sky, max(d_t, d_sky), d_t > 1e-6) - 1.0, 0.0), d_t < d_c);
+            r_l = select(0.0, max(d_c / select(d_sky, max(d_l, d_sky), d_l > 1e-6) - 1.0, 0.0), d_l < d_c);
+            r_r = select(0.0, max(d_c / select(d_sky, max(d_r, d_sky), d_r > 1e-6) - 1.0, 0.0), d_r < d_c);
+            r_b = select(0.0, max(d_c / select(d_sky, max(d_b, d_sky), d_b > 1e-6) - 1.0, 0.0), d_b < d_c);
         }
-        r_tl = select(0.0, max(d_c / select(d_sky, max(d_tl, d_sky), d_tl > 1e-6) - 1.0, 0.0), d_tl < d_c);
-        r_t  = select(0.0, max(d_c / select(d_sky, max(d_t,  d_sky), d_t  > 1e-6) - 1.0, 0.0), d_t  < d_c);
-        r_tr = select(0.0, max(d_c / select(d_sky, max(d_tr, d_sky), d_tr > 1e-6) - 1.0, 0.0), d_tr < d_c);
-        r_l  = select(0.0, max(d_c / select(d_sky, max(d_l,  d_sky), d_l  > 1e-6) - 1.0, 0.0), d_l  < d_c);
-        r_r  = select(0.0, max(d_c / select(d_sky, max(d_r,  d_sky), d_r  > 1e-6) - 1.0, 0.0), d_r  < d_c);
-        r_bl = select(0.0, max(d_c / select(d_sky, max(d_bl, d_sky), d_bl > 1e-6) - 1.0, 0.0), d_bl < d_c);
-        r_b  = select(0.0, max(d_c / select(d_sky, max(d_b,  d_sky), d_b  > 1e-6) - 1.0, 0.0), d_b  < d_c);
-        r_br = select(0.0, max(d_c / select(d_sky, max(d_br, d_sky), d_br > 1e-6) - 1.0, 0.0), d_br < d_c);
+        gx = 12.0 * (r_r - r_l);
+        gy = 3.6 * (r_t - r_b);
+    } else {
+        let d_tl = load_depth_clamped(c + vec2<i32>(-sx, -sy), max_c);
+        let d_tr = load_depth_clamped(c + vec2<i32>( sx, -sy), max_c);
+        let d_bl = load_depth_clamped(c + vec2<i32>(-sx,  sy), max_c);
+        let d_br = load_depth_clamped(c + vec2<i32>( sx,  sy), max_c);
+
+        var r_tl = 0.0;
+        var r_t  = 0.0;
+        var r_tr = 0.0;
+        var r_l  = 0.0;
+        var r_r  = 0.0;
+        var r_bl = 0.0;
+        var r_b  = 0.0;
+        var r_br = 0.0;
+        if (is_fg) {
+            r_tl = d_c / select(d_sky, max(d_tl, d_sky), d_tl > 1e-6) - 1.0;
+            r_t  = d_c / select(d_sky, max(d_t,  d_sky), d_t  > 1e-6) - 1.0;
+            r_tr = d_c / select(d_sky, max(d_tr, d_sky), d_tr > 1e-6) - 1.0;
+            r_l  = d_c / select(d_sky, max(d_l,  d_sky), d_l  > 1e-6) - 1.0;
+            r_r  = d_c / select(d_sky, max(d_r,  d_sky), d_r  > 1e-6) - 1.0;
+            r_bl = d_c / select(d_sky, max(d_bl, d_sky), d_bl > 1e-6) - 1.0;
+            r_b  = d_c / select(d_sky, max(d_b,  d_sky), d_b  > 1e-6) - 1.0;
+            r_br = d_c / select(d_sky, max(d_br, d_sky), d_br > 1e-6) - 1.0;
+        } else {
+            let d_min = min(min(min(d_tl, d_t), min(d_tr, d_l)), min(min(d_r, d_bl), min(d_b, d_br)));
+            if (d_min > 1e-6 && d_min >= d_c * 0.993) {
+                discard;
+            }
+            r_tl = select(0.0, max(d_c / select(d_sky, max(d_tl, d_sky), d_tl > 1e-6) - 1.0, 0.0), d_tl < d_c);
+            r_t  = select(0.0, max(d_c / select(d_sky, max(d_t,  d_sky), d_t  > 1e-6) - 1.0, 0.0), d_t  < d_c);
+            r_tr = select(0.0, max(d_c / select(d_sky, max(d_tr, d_sky), d_tr > 1e-6) - 1.0, 0.0), d_tr < d_c);
+            r_l  = select(0.0, max(d_c / select(d_sky, max(d_l,  d_sky), d_l  > 1e-6) - 1.0, 0.0), d_l  < d_c);
+            r_r  = select(0.0, max(d_c / select(d_sky, max(d_r,  d_sky), d_r  > 1e-6) - 1.0, 0.0), d_r  < d_c);
+            r_bl = select(0.0, max(d_c / select(d_sky, max(d_bl, d_sky), d_bl > 1e-6) - 1.0, 0.0), d_bl < d_c);
+            r_b  = select(0.0, max(d_c / select(d_sky, max(d_b,  d_sky), d_b  > 1e-6) - 1.0, 0.0), d_b  < d_c);
+            r_br = select(0.0, max(d_c / select(d_sky, max(d_br, d_sky), d_br > 1e-6) - 1.0, 0.0), d_br < d_c);
+        }
+        gx = 5.0 * (r_tr + r_br - r_tl - r_bl) + 2.0 * (r_r - r_l);
+        gy = 1.2 * (r_tl + r_t + r_tr - r_bl - r_b - r_br);
     }
 
-    let gx = 5.0 * (r_tr + r_br - r_tl - r_bl) + 2.0 * (r_r - r_l);
-    let gy = 1.2 * (r_tl + r_t + r_tr - r_bl - r_b - r_br);
     let g = sqrt(gx * gx + gy * gy);
     let z_c = min(near_plane / d_c, 65000.0);
-    let dist_fade = select(clamp(1.0 - max(z_c - 12000.0, 0.0) * (1.0 / 53000.0), 0.0, 1.0), 1.0, is_fg);
-    let edge = select(smoothstep(0.10, 1.00, g), clamp(g, 0.0, 1.0), is_fg) * strength * dist_fade;
+    // Dissolve distant world ink smoothly with scene HeightFog transmittance so silhouettes at
+    // 3000-12000 uu blend into blizzard/distance fog instead of punching harsh #000000 bars
+    // through dense fog (UNVERIFIED).
+    var fog_keep = 1.0;
+    if (!is_fg) {
+        let fog_start = max(edge_u.extra.y, 0.0);
+        let fog_k = max(edge_u.extra.z, 0.0);
+        let fog_max = clamp(edge_u.extra.w, 0.0, 1.0);
+        if (fog_k > 1e-8 && fog_max > 1e-4 && z_c > fog_start) {
+            let fog_dist = z_c - fog_start;
+            let raw_t = exp(-min(fog_dist * fog_k, 40.0));
+            fog_keep = clamp(max(raw_t, 1.0 - fog_max), 0.0, 1.0);
+        }
+    }
+    let dist_fade = select(
+        clamp(1.0 - max(z_c - 12000.0, 0.0) * (1.0 / 53000.0), 0.0, 1.0) * fog_keep,
+        1.0,
+        is_fg,
+    );
+    let edge = select(smoothstep(edge_lo, 1.00, g), clamp(g, 0.0, 1.0), is_fg)
+        * strength * dist_fade;
     let factor = clamp(1.0 - edge, 0.0, 1.0);
     if (factor > (244.0 / 255.0)) {
         discard;
@@ -1474,7 +1532,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             ray_dir = to_sky / sky_len;
         }
         let sunlit_glow = clamp(globals.celestial_b.y, 0.0, 2.0);
-        if (sunlit_glow > 0.05 && !(globals.sky_mat_params.z > 2.0)) {
+        if (sunlit_glow > 0.05) {
             let sun_dir_len = length(globals.sun_dir.xyz);
             let sun_peak = max(globals.sun.r, max(globals.sun.g, globals.sun.b));
             if (sun_dir_len > 1e-4 && sun_peak > 1e-3 && ray_dir.z > -0.15) {
@@ -1482,11 +1540,20 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 let cos_sun = max(dot(ray_dir, sun_dir), 0.0);
                 let cos_safe = max(cos_sun, 1e-6);
                 let glare_boost = 1.0 + sunlit_glow * 1.10;
+                // When Matinee `Sun_spot_brightness` (`sky_mat_params.z`) > 2.0, keep a subtle,
+                // bounded directional sun disc & Mie halo instead of hard-suppressing it, while
+                // attenuating against `s_spot` so SM3/Matinee sky materials never wash out (UNVERIFIED).
+                let matinee_spot_atten = select(
+                    1.0,
+                    clamp(0.45 / (1.0 + 0.12 * max(globals.sky_mat_params.z - 2.0, 0.0)), 0.18, 0.45)
+                        / (1.0 + max(s_spot, 0.0) * 0.5),
+                    globals.sky_mat_params.z > 2.0,
+                );
                 let mie_wide = pow(cos_safe, 4.5) * 0.30 * sunlit_glow;
-                let sun_halo = pow(cos_safe, 18.0) * 0.34 * glare_boost
+                let sun_halo = (pow(cos_safe, 18.0) * 0.34 * glare_boost
                     + pow(cos_safe, 160.0) * 0.95 * glare_boost
                     + smoothstep(0.995, 0.9992, cos_sun) * 2.1 * glare_boost
-                    + mie_wide;
+                    + mie_wide) * matinee_spot_atten;
                 let horizon_gate = smoothstep(-0.12, 0.08, ray_dir.z);
                 let sun_tint = clamp(globals.sun.rgb * globals.params.x, vec3<f32>(0.25), vec3<f32>(1.35));
                 let glow_col = mix(vec3<f32>(0.90, 0.97, 1.0), sun_tint * vec3<f32>(1.08, 1.04, 0.96), 0.38);
@@ -1647,7 +1714,29 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         }
         var shaded_n = unit;
         var n_tangent_z = 1.0;
-        if (material.flags.z > 0.0 && !is_frozen_lake) {
+        if (is_translucent_water) {
+            // Dual-UV panning normal-map ripples + analytical multi-directional wave perturbation
+            // driven by live `sky_t` (`celestial_b.z`), deterministic at `sky_t == 0.0` (UNVERIFIED).
+            let w_pan_a = vec2<f32>(0.037, -0.029) * sky_t;
+            let w_pan_b = vec2<f32>(-0.023, 0.041) * sky_t;
+            let w_uv_a = in.uv + w_pan_a;
+            let w_uv_b = in.uv * 1.37 + vec2<f32>(0.31, 0.57) + w_pan_b;
+            let wn_a = textureSampleGrad(normal_map, colour_sampler, w_uv_a, duv1, duv2).xyz;
+            let wn_b = textureSampleGrad(normal_map, colour_sampler, w_uv_b, duv1 * 1.37, duv2 * 1.37).xyz;
+            let w_map_xy = ((wn_a.xy * 2.0 - 1.0) + (wn_b.xy * 2.0 - 1.0)) * 0.5 * max(material.flags.z, 0.35);
+            let w_phase_a = dot(in.world_pos.xy * 0.017 + in.uv * 5.0, vec2<f32>(1.15, 0.78)) + sky_t * 2.15;
+            let w_phase_b = dot(in.world_pos.xy * 0.026 + in.uv * 8.2, vec2<f32>(-0.82, 1.24)) - sky_t * 1.65;
+            let w_rip_x = sin(w_phase_a) * 0.16 + cos(w_phase_b) * 0.11;
+            let w_rip_y = cos(w_phase_a * 0.93) * 0.14 - sin(w_phase_b * 1.07) * 0.10;
+            let w_ts = normalize(vec3<f32>(
+                clamp(w_map_xy.x + w_rip_x, -0.75, 0.75),
+                clamp(w_map_xy.y + w_rip_y, -0.75, 0.75),
+                1.0,
+            ));
+            n_tangent_z = clamp(w_ts.z, 0.0, 1.0);
+            let w_nrm_packed = w_ts * 0.5 + 0.5;
+            shaded_n = perturb_normal(unit, dp1, dp2, duv1, duv2, w_nrm_packed, 1.0);
+        } else if (material.flags.z > 0.0 && !is_frozen_lake) {
             let map_xy = (normal_texel.xy * 2.0 - 1.0) * material.flags.z;
             let map_z = max(normal_texel.z * 2.0 - 1.0, 0.001);
             let n_ts = normalize(vec3<f32>(map_xy, map_z));
@@ -2093,7 +2182,23 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             }
             let sky_glint = clamp(globals.sky_upper.rgb, vec3<f32>(0.08), vec3<f32>(0.75));
             let glint_tint = select(vec3<f32>(0.85, 0.92, 1.0), vec3<f32>(0.72, 0.86, 0.96), is_translucent_water);
-            spec_out = spec_out + sky_glint * glint_tint * (fres_term * 0.28);
+            if (is_translucent_water) {
+                // Animated Fresnel sky reflection & ripple shimmer driven by `sky_t` (UNVERIFIED).
+                let w_refl_dir = reflect(-view_dir, shaded_n);
+                let w_sky_up = clamp(w_refl_dir.z * 0.5 + 0.5, 0.0, 1.0);
+                let w_sky_refl = mix(
+                    clamp(globals.sky_lower.rgb, vec3<f32>(0.04), vec3<f32>(0.45)),
+                    sky_glint,
+                    w_sky_up,
+                );
+                let w_shimmer = 0.86 + 0.14 * sin(
+                    dot(in.world_pos.xy * 0.021 + in.uv * 6.0, vec2<f32>(1.0, -0.7)) + sky_t * 2.4,
+                );
+                let w_fres_weight = (0.14 + 0.36 * fres_term) * w_shimmer;
+                spec_out = spec_out + w_sky_refl * glint_tint * w_fres_weight;
+            } else {
+                spec_out = spec_out + sky_glint * glint_tint * (fres_term * 0.28);
+            }
         } else if (is_frozen_ice_sheen && !is_frozen_lake) {
             let ndotv_ice = clamp(dot(shaded_n, view_dir), 0.0, 1.0);
             let ice_fres = pow(max(1.0 - ndotv_ice, 1e-6), 3.2);
