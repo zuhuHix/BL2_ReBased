@@ -124,6 +124,10 @@ fn handle_path(vm: &Vm, o: ObjRef) -> String {
 /// Maximum number of unloaded or decode-skipped balance paths recorded by [`plan_bounded_off`].
 pub const MAX_BOUNDED_ISSUES: usize = 64;
 
+/// Deterministic prefix for `ParityMode::Off` balance-refresh fallback telemetry lines (UNVERIFIED in game).
+pub const FALLBACK_TELEMETRY_PREFIX: &str =
+    "harness input: RefreshBalanceDataFromMissionCompletion (Off fallback; UNVERIFIED):";
+
 /// Summary returned by [`plan_bounded_off`] (UNVERIFIED in game; `ParityMode::Off` only).
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoundedOutcome {
@@ -131,6 +135,27 @@ pub struct BoundedOutcome {
     pub unloaded_balances: Vec<String>,
     pub skipped_balances: Vec<String>,
     pub issues_truncated: bool,
+}
+
+impl BoundedOutcome {
+    /// True when any unresident handle or decode-skipped property was bypassed during bounded Off evaluation.
+    pub fn has_issues(&self) -> bool {
+        !self.unloaded_balances.is_empty() || !self.skipped_balances.is_empty() || self.issues_truncated
+    }
+
+    /// Formats a single deterministic fallback telemetry line when issues were recorded (UNVERIFIED in game).
+    pub fn summary_line(&self, mission_label: &str) -> Option<String> {
+        if !self.has_issues() {
+            return None;
+        }
+        Some(format!(
+            "{FALLBACK_TELEMETRY_PREFIX} mission={mission_label} matched={} unloaded={} skipped={} truncated={}",
+            self.outcome.matched,
+            self.unloaded_balances.len(),
+            self.skipped_balances.len(),
+            self.issues_truncated
+        ))
+    }
 }
 
 fn push_bounded(list: &mut Vec<String>, truncated: &mut bool, path: String) {
@@ -162,12 +187,41 @@ fn is_unresident(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
     Ok(vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || slotless_handle)
 }
 
-fn loaded(vm: &Vm, o: ObjRef, what: &str) -> Result<(), VmError> {
+fn prop_bounded(
+    vm: &Vm,
+    o: ObjRef,
+    name: &str,
+    bounded: &mut Option<BoundedIssues<'_>>,
+) -> Result<Option<Value>, VmError> {
+    match prop(vm, o, name) {
+        Ok(v) => Ok(Some(v)),
+        Err(VmError::NotYet(ny)) if matches!(ny.missing, ow_core::Missing::NotRead) => {
+            if let Some((_, skipped, truncated)) = bounded.as_mut() {
+                push_bounded(skipped, truncated, format!("{}.{name}", handle_path(vm, o)));
+                Ok(None)
+            } else {
+                Err(VmError::NotYet(ny))
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn loaded_bounded(
+    vm: &Vm,
+    o: ObjRef,
+    what: &str,
+    bounded: &mut Option<BoundedIssues<'_>>,
+) -> Result<bool, VmError> {
     if is_unresident(vm, o)? {
+        if let Some((unloaded, _, truncated)) = bounded.as_mut() {
+            push_bounded(unloaded, truncated, handle_path(vm, o));
+            return Ok(false);
+        }
         let text = format!("RefreshBalanceDataFromMissionCompletion: the unloaded {what} {}", handle_path(vm, o));
         return Err(NotYet::layer_absent(text, LOAD_LAYER, RECORD).into());
     }
-    Ok(())
+    Ok(true)
 }
 
 /// What the native does: its answer, and the new `RegionGameStages` when a record is removed.
@@ -191,11 +245,11 @@ pub fn plan(vm: &Vm, controller: ObjRef, mission: &Value, definition: Option<Obj
 }
 
 /// Bounded `ParityMode::Off` variant of [`plan`] (UNVERIFIED in game; `ParityMode::Reference` refuses `NotPorted`).
-/// Keeps every strict preflight check (controller class, negative playthrough index, mission class/residency, globals
-/// and expansion residency, `None` balance entries, and `RegionGameStageData` shape when a reset fires), while
-/// skipping unresident or decode-skipped `BalanceDefinitions` entries and recording their paths up to
-/// [`MAX_BOUNDED_ISSUES`] instead of aborting the scan of remaining resident balance definitions. Reads only; loads
-/// nothing.
+/// Keeps every strict preflight check (controller class, negative playthrough index, mission `None`/class check,
+/// `None` balance entries, and `RegionGameStageData` shape when a reset fires), while skipping unresident handles
+/// (mission, globals definition, `DlcExpansion`, or `BalanceDefinitions` entries) and decode-skipped properties
+/// (`DlcExpansion`, `RegionBalanceData`, `BalanceByRegion`, `RegionGameStages`) and recording their paths up to
+/// [`MAX_BOUNDED_ISSUES`] instead of halting mission handoffs. Reads only; loads nothing.
 pub fn plan_bounded_off(
     vm: &Vm,
     controller: ObjRef,
@@ -250,21 +304,33 @@ fn plan_inner(
     if !is_a(vm, mission_class, MISSION_CLASS) {
         return Err(script(format!("{} is not a MissionDefinition", class_path(vm, mission_class))));
     }
-    loaded(vm, mission, "mission")?;
+    if !loaded_bounded(vm, mission, "mission", &mut bounded)? {
+        return Ok(empty_outcome());
+    }
     // 3. The globals definition.
     let Some(definition) = definition else {
         return Ok(empty_outcome());
     };
-    loaded(vm, definition, "globals definition")?;
+    if !loaded_bounded(vm, definition, "globals definition", &mut bounded)? {
+        return Ok(empty_outcome());
+    }
     // 4. The table and the entry, by position.
-    let table_owner = match object_of(&prop(vm, mission, "DlcExpansion")?, "DlcExpansion")? {
+    let Some(dlc_val) = prop_bounded(vm, mission, "DlcExpansion", &mut bounded)? else {
+        return Ok(empty_outcome());
+    };
+    let table_owner = match object_of(&dlc_val, "DlcExpansion")? {
         Some(x) => {
-            loaded(vm, x, "expansion")?;
+            if !loaded_bounded(vm, x, "expansion", &mut bounded)? {
+                return Ok(empty_outcome());
+            }
             x
         }
         None => definition,
     };
-    let table = array(prop(vm, table_owner, "RegionBalanceData")?, "RegionBalanceData")?;
+    let Some(table_val) = prop_bounded(vm, table_owner, "RegionBalanceData", &mut bounded)? else {
+        return Ok(empty_outcome());
+    };
+    let table = array(table_val, "RegionBalanceData")?;
     let Some(entry) = usize::try_from(playthrough).ok().and_then(|i| table.get(i)) else {
         return Ok(empty_outcome());
     };
@@ -305,7 +371,15 @@ fn plan_inner(
         return Ok(empty_outcome());
     }
     // 6. The plan, one removal per reset against the array as the earlier removals leave it.
-    let mut stages = array(prop(vm, controller, "RegionGameStages")?, "RegionGameStages")?;
+    let Some(stages_val) = prop_bounded(vm, controller, "RegionGameStages", &mut bounded)? else {
+        return Ok(BoundedOutcome {
+            outcome: Outcome { matched: true, stages: None },
+            unloaded_balances: Vec::new(),
+            skipped_balances: Vec::new(),
+            issues_truncated: false,
+        });
+    };
+    let mut stages = array(stages_val, "RegionGameStages")?;
     let mut removed = false;
     for region in resets {
         let mut hit = None;
