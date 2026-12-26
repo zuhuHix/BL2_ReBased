@@ -115,6 +115,10 @@ pub const PHASELOCK_LOOP_TAG: &str = "phaselock_loop";
 /// Default linear crossfade duration (seconds) for [`ZoneMusicController`] (**UNVERIFIED** host stand-in).
 pub const DEFAULT_ZONE_MUSIC_CROSSFADE_SECONDS: f32 = 1.5;
 
+/// Hold duration (seconds) after boss defeat or combat activity ends before [`PlayAudioCue::CombatMusic`]
+/// fades smoothly back to exploration ambience (**UNVERIFIED** host tuning).
+pub const COMBAT_MUSIC_COOLDOWN_SEC: f32 = 6.0;
+
 /// Default per-NPC cooldown interval (seconds) for [`NpcVoiceDirector`] (**UNVERIFIED** host stand-in).
 pub const DEFAULT_NPC_VOICE_COOLDOWN_SECONDS: f64 = 12.0;
 
@@ -3529,8 +3533,12 @@ pub struct PlayAudioBridge {
     footstep_surface: FootstepSurface,
     map_default_footstep_surface: FootstepSurface,
     map_is_glacial: bool,
+    map_exploration_music: ZoneMusicTrack,
     zone_music: ZoneMusicController,
     zone_music_loop_track: ZoneMusicTrack,
+    combat_music_engaged: bool,
+    combat_music_cooldown_remaining_sec: f32,
+    pre_combat_zone_music: Option<ZoneMusicTrack>,
     npc_voice: NpcVoiceDirector,
     npc_footsteps: NpcFootstepTracker,
     last_npc_footsteps: Vec<NpcFootstepEvent>,
@@ -3602,8 +3610,12 @@ impl PlayAudioBridge {
             footstep_surface: footstep_surface_for_map(map_name),
             map_default_footstep_surface: footstep_surface_for_map(map_name),
             map_is_glacial: is_glacial_opening_map(map_name),
+            map_exploration_music: crate::audio::zone_music_track_for_map(map_name),
             zone_music: ZoneMusicController::new(),
             zone_music_loop_track: ZoneMusicTrack::None,
+            combat_music_engaged: false,
+            combat_music_cooldown_remaining_sec: 0.0,
+            pre_combat_zone_music: None,
             npc_voice: NpcVoiceDirector::new(),
             npc_footsteps: NpcFootstepTracker::new(),
             last_npc_footsteps: Vec::new(),
@@ -4763,7 +4775,8 @@ impl PlayAudioBridge {
             self.last_exp_level = Some(cur_level);
         }
 
-        // 11. Cache listener pose from snapshot view and advance smooth music crossfades (UNVERIFIED).
+        // 11. Cache listener pose from snapshot view, drive dynamic boss/combat music transitions,
+        //     and advance smooth music crossfades (UNVERIFIED).
         if let Some(view) = snap.view
             && view.eye.iter().all(|c| c.is_finite())
         {
@@ -4781,6 +4794,7 @@ impl PlayAudioBridge {
             self.last_listener = Some(listener);
             self.engine.set_listener(listener);
         }
+        self.update_combat_music_audio(snap, dt);
         self.update_zone_music(dt);
         let _ = self.engine.tick_music_crossfade(dt);
 
@@ -4858,6 +4872,151 @@ impl PlayAudioBridge {
             self.dispatch_frame_cue(PlayAudioCue::SecondWind);
         }
         self.last_second_wind_active = snap.second_wind_active;
+    }
+
+    /// Returns `true` while dynamic boss/combat music is currently engaged or holding its
+    /// post-combat cooldown (**UNVERIFIED** host state).
+    pub fn is_combat_music_engaged(&self) -> bool {
+        self.combat_music_engaged
+    }
+
+    /// Remaining post-combat cooldown hold (seconds) before [`PlayAudioCue::CombatMusic`] fades
+    /// back to exploration ambience (`0.0` when idle; **UNVERIFIED** host state).
+    pub fn combat_music_cooldown_remaining_sec(&self) -> f32 {
+        self.combat_music_cooldown_remaining_sec
+    }
+
+    /// Immediately clears dynamic boss/combat music engagement and stops any active `Combat` music
+    /// loop (used on map reset, front-end return, or player respawn; **UNVERIFIED** host state).
+    pub fn reset_combat_music_state(&mut self) {
+        self.stop_combat_music_immediately(None);
+    }
+
+    fn stop_combat_music_immediately(&mut self, fallback_track: Option<ZoneMusicTrack>) {
+        let was_combat_zone = self.zone_music.active_track() == ZoneMusicTrack::Combat
+            || self.zone_music.desired_track() == ZoneMusicTrack::Combat
+            || self.zone_music_loop_track == ZoneMusicTrack::Combat;
+        self.combat_music_engaged = false;
+        self.combat_music_cooldown_remaining_sec = 0.0;
+        let saved_pre = self.pre_combat_zone_music.take();
+        self.set_combat_music_active(false);
+        if was_combat_zone {
+            let fade_sec = self.zone_music.crossfade_seconds();
+            self.zone_music = ZoneMusicController::with_crossfade_seconds(fade_sec);
+            self.sync_zone_music_mixer();
+            let restore = fallback_track
+                .or(saved_pre)
+                .filter(|&t| t != ZoneMusicTrack::Combat && t != ZoneMusicTrack::None);
+            if let Some(track) = restore {
+                self.set_zone_music(track);
+            }
+        }
+    }
+
+    fn update_combat_music_audio(&mut self, snap: &Snapshot, dt: f32) {
+        let cur_phase = if snap.down_phase != DownPhase::Alive {
+            snap.down_phase
+        } else {
+            snap.hud.as_ref().map_or(DownPhase::Alive, |h| h.down_phase)
+        };
+
+        // Immediately stop/duck combat music when entering front-end menus or respawning.
+        if snap.front_end_menu.is_some() {
+            let menu_track = (snap.zone_music_track == ZoneMusicTrack::Menumap)
+                .then_some(ZoneMusicTrack::Menumap);
+            self.stop_combat_music_immediately(menu_track);
+            return;
+        }
+        if cur_phase == DownPhase::Respawning {
+            let explore = self
+                .pre_combat_zone_music
+                .or(Some(self.map_exploration_music))
+                .filter(|&t| t != ZoneMusicTrack::Combat && t != ZoneMusicTrack::None);
+            self.stop_combat_music_immediately(explore);
+            return;
+        }
+
+        // While paused, freeze combat-music transitions and cooldown without retriggering.
+        if snap.pause_menu.is_some() || snap.pause_options_open {
+            return;
+        }
+
+        let boss_active = snap
+            .hud
+            .as_ref()
+            .and_then(|h| h.boss_enemy_hud.as_ref())
+            .is_some_and(|b| b.health_frac.is_finite() && b.health_frac > 0.0)
+            || snap.boss_intro_card.is_some();
+
+        let enemy_bar_engaged = snap.enemy_health_bars.iter().any(|e| {
+            e.health_frac.is_finite()
+                && e.health_frac > 0.0
+                && (e.health_frac < 0.999
+                    || e.phaselocked
+                    || e.slagged
+                    || e.burning
+                    || e.electrocuted
+                    || e.corroding)
+        });
+        let target_engaged = snap
+            .hud
+            .as_ref()
+            .and_then(|h| h.target_enemy_hud.as_ref())
+            .is_some_and(|t| t.health_frac.is_finite() && t.health_frac > 0.0 && t.health_frac < 0.999);
+        let damage_dealt = !snap.floating_damage.is_empty();
+        let damage_taken = snap
+            .directional_damage
+            .iter()
+            .any(|d| d.alpha.is_finite() && d.alpha > 0.0);
+        let sim_combat_track = snap.zone_music_track == ZoneMusicTrack::Combat;
+
+        let combat_active_now = cur_phase == DownPhase::Alive
+            && (boss_active
+                || enemy_bar_engaged
+                || target_engaged
+                || damage_dealt
+                || damage_taken
+                || sim_combat_track);
+
+        if combat_active_now {
+            self.combat_music_cooldown_remaining_sec = COMBAT_MUSIC_COOLDOWN_SEC;
+            if !self.combat_music_engaged {
+                self.combat_music_engaged = true;
+                let current_desired = self.zone_music.desired_track();
+                let pre_track = if current_desired != ZoneMusicTrack::Combat
+                    && current_desired != ZoneMusicTrack::None
+                {
+                    current_desired
+                } else {
+                    self.map_exploration_music
+                };
+                self.pre_combat_zone_music = Some(pre_track);
+                self.set_zone_music(ZoneMusicTrack::Combat);
+                self.set_combat_music_active(true);
+                self.last_frame_cues.push(PlayAudioCue::CombatMusic);
+            }
+            return;
+        }
+
+        if !self.combat_music_engaged {
+            return;
+        }
+
+        let safe_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+        self.combat_music_cooldown_remaining_sec =
+            (self.combat_music_cooldown_remaining_sec - safe_dt).max(0.0);
+        if self.combat_music_cooldown_remaining_sec <= 0.0 {
+            self.combat_music_engaged = false;
+            self.combat_music_cooldown_remaining_sec = 0.0;
+            self.set_combat_music_active(false);
+            let restore = self
+                .pre_combat_zone_music
+                .take()
+                .unwrap_or(self.map_exploration_music);
+            if self.zone_music.desired_track() == ZoneMusicTrack::Combat {
+                self.set_zone_music(restore);
+            }
+        }
     }
 
     /// Resets low-health warning hysteresis and FFYL / critical-health heartbeat timers (e.g. on map reset).
@@ -5264,6 +5423,7 @@ impl PlayAudioBridge {
         self.sound_volumes.stop_all(&mut self.engine);
         self.sound_volumes.set_soundscape(soundscape);
         self.reset_health_audio_state();
+        self.reset_combat_music_state();
     }
 
     /// Updates multi-layer replicated ambient sounds and interior/exterior `WwiseSoundVolume` crossfades
