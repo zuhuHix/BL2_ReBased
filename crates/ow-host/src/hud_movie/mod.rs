@@ -3468,6 +3468,13 @@ pub struct Bl2HudState {
     pub reloading: bool,
     /// Optional firing crosshair bloom in `0.0..=1.0` (UNVERIFIED host approximation).
     pub crosshair_bloom: f32,
+    /// Optional explicit crosshair spread frame (`1..=30`) populated by
+    /// [`Self::apply_reticle_feedback`] so Hyperion reverse-bloom can tighten below the weapon's
+    /// idle frame while standard bloom expands it (**UNVERIFIED** host approximation).
+    pub crosshair_spread_frame: Option<u32>,
+    /// Bounded priority HUD toast queue mirrored onto `_root.__ow_hud_toast` when the driver's
+    /// own queue is empty (**UNVERIFIED** host stand-in).
+    pub hud_toasts: HudToastQueue,
     /// Optional active weapon display title (carried for host diagnostics / future item card hooks).
     pub weapon_title: Option<String>,
     /// Optional active weapon rarity accent RGB (linear `0.0..=1.0`, host stand-in, UNVERIFIED).
@@ -3600,6 +3607,8 @@ impl Default for Bl2HudState {
             ammo_reserve: Some(200),
             reloading: false,
             crosshair_bloom: 0.0,
+            crosshair_spread_frame: None,
+            hud_toasts: HudToastQueue::new(),
             weapon_title: None,
             weapon_rarity_color: None,
             grenades: 3,
@@ -3656,6 +3665,60 @@ impl Bl2HudState {
     pub fn record_level_up(&mut self, new_level: u32) {
         self.level = new_level.max(self.level.saturating_add(1));
         self.level_up_count = self.level_up_count.saturating_add(1);
+    }
+
+    /// Enqueues a notification into [`Self::hud_toasts`] for live `_root.__ow_hud_toast`
+    /// rendering (`UNVERIFIED` host stand-in).
+    pub fn push_hud_toast(
+        &mut self,
+        kind: HudToastKind,
+        title: impl Into<String>,
+        detail: Option<String>,
+    ) -> Option<u64> {
+        self.hud_toasts.push(kind, title, detail)
+    }
+
+    /// Maps weapon-specific [`crate::weapon::ReticleFeedbackState`] into
+    /// [`Self::crosshair_bloom`] and [`Self::crosshair_spread_frame`] with strict NaN/Inf/bounds
+    /// clamping (**UNVERIFIED** host approximation).
+    ///
+    /// Standard bloom expands the crosshair outward from the weapon family's base spread frame.
+    /// Hyperion reverse-bloom (`hyperion_stabilization` in `0.0..=1.0`) progressively tightens
+    /// both `crosshair_bloom` and `crosshair_spread_frame` during sustained fire.
+    pub fn apply_reticle_feedback(&mut self, feedback: &crate::weapon::ReticleFeedbackState) {
+        const HUD_RETICLE_BLOOM_FULL_DEG: f64 = 12.0;
+        const MAX_HYPERION_TIGHTEN_DELTA: f64 = 4.0;
+
+        let fb = (*feedback).sanitized();
+        let raw_bloom_deg = if fb.bloom_degrees > 0.0 {
+            fb.bloom_degrees
+        } else {
+            (fb.spread_degrees - fb.base_spread_degrees).max(0.0)
+        };
+        let bloom_frac = (raw_bloom_deg / HUD_RETICLE_BLOOM_FULL_DEG).clamp(0.0, 1.0);
+        let base_frame = weapon_hud_frames(self.weapon_family).spread_frame;
+
+        if fb.manufacturer == crate::weapon::WeaponManufacturerFeel::Hyperion {
+            let stab = fb.hyperion_stabilization.clamp(0.0, 1.0);
+            let tightened_bloom = (bloom_frac * (1.0 - stab * 0.75)).clamp(0.0, 1.0);
+            self.crosshair_bloom = tightened_bloom as f32;
+            let bloom_delta = (tightened_bloom * MAX_BLOOM_SPREAD_DELTA).round();
+            let tighten_delta = (stab * MAX_HYPERION_TIGHTEN_DELTA).round();
+            let frame = (f64::from(base_frame) + bloom_delta - tighten_delta)
+                .round()
+                .clamp(1.0, 30.0) as u32;
+            self.crosshair_spread_frame = Some(frame);
+        } else {
+            self.crosshair_bloom = bloom_frac as f32;
+            self.crosshair_spread_frame =
+                Some(crosshair_spread_frame(base_frame, self.crosshair_bloom));
+        }
+    }
+
+    /// Builder variant of [`Self::apply_reticle_feedback`] (**UNVERIFIED** host approximation).
+    pub fn with_reticle_feedback(mut self, feedback: &crate::weapon::ReticleFeedbackState) -> Self {
+        self.apply_reticle_feedback(feedback);
+        self
     }
 
     /// Arms a `p1.init` `"objective"` (`HudBootupModule::Objective`) HUD module bootup trigger
@@ -4477,6 +4540,12 @@ pub struct Bl2HudDriver {
     use_scaled_health_bootup: bool,
     /// Monotonic count of `p1.levelup` (`LEVEL UP!`) native SWF animations triggered by this driver.
     level_up_triggers_fired: u64,
+    /// Bounded priority toast queue rendered live onto `_root.__ow_hud_toast` (**UNVERIFIED**).
+    hud_toast_queue: HudToastQueue,
+    /// Diff-skip cache for `_root.__ow_hud_toast` so idle/unchanged frames emit zero AVM1 calls.
+    last_hud_toast_id: Option<u64>,
+    last_hud_toast_alpha_pct: Option<u32>,
+    last_hud_toast_visible: Option<bool>,
     avm_calls_total: u64,
 }
 

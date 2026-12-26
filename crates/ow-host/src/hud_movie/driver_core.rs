@@ -17,6 +17,17 @@ pub(super) const HUD_DENIED_TOAST_FADE_OUT_SEC: f32 = 0.35;
 /// Reference `1280x720` stage bounds `[x_min, y_min, x_max, y_max]` for `_root.__ow_denied_toast`
 /// (centered above crosshair and clear of `_root.__ow_weapon_card`; **UNVERIFIED** host layout).
 pub(super) const HUD_DENIED_TOAST_STAGE_RECT: [f64; 4] = [430.0, 128.0, 850.0, 186.0];
+/// Root MovieClip name for the bounded priority HUD toast banner
+/// (`_root.__ow_hud_toast`, Wave 13 #5; **UNVERIFIED** live in-game).
+pub(super) const HUD_TOAST_ROOT_CLIP: &str = "__ow_hud_toast";
+/// Depth on `_root` for `_root.__ow_hud_toast` (above `__ow_denied_toast` at `19_150`,
+/// below `__ow_xp_popups` at `19_200` and `__ow_boss_card` at `19_500`; **UNVERIFIED**).
+pub(super) const HUD_TOAST_ROOT_DEPTH: f64 = 19_175.0;
+/// Reference `1280x720` stage bounds `[x_min, y_min, x_max, y_max]` for `_root.__ow_hud_toast`
+/// (top-center banner clear of `_root.__ow_denied_toast` and `_root.__ow_weapon_card`; **UNVERIFIED**).
+pub(super) const HUD_TOAST_STAGE_RECT: [f64; 4] = [410.0, 58.0, 870.0, 118.0];
+/// Maximum sanitized Unicode scalar count rendered in a single `_root.__ow_hud_toast` line.
+pub(super) const HUD_TOAST_MAX_TEXT_CHARS: usize = 96;
 /// Reference `1280x720` stage bounds `[x_min, y_min, x_max, y_max]` for `_root.__ow_weapon_card`
 /// (**UNVERIFIED** host layout).
 pub(super) const HUD_WEAPON_CARD_STAGE_RECT: [f64; 4] = [716.0, 200.0, 1060.0, 520.0];
@@ -674,6 +685,10 @@ impl Bl2HudDriver {
             mission_tracker_unlocked: true,
             use_scaled_health_bootup: false,
             level_up_triggers_fired: 0,
+            hud_toast_queue: HudToastQueue::new(),
+            last_hud_toast_id: None,
+            last_hud_toast_alpha_pct: None,
+            last_hud_toast_visible: None,
             avm_calls_total: 0,
         }
     }
@@ -1193,6 +1208,53 @@ impl Bl2HudDriver {
         self.hide_denied_toast_clip(player)
     }
 
+    /// Enqueues a notification into the driver's live [`HudToastQueue`] for rendering onto
+    /// `_root.__ow_hud_toast` (**UNVERIFIED** host stand-in).
+    pub fn push_hud_toast(
+        &mut self,
+        kind: HudToastKind,
+        title: impl Into<String>,
+        detail: Option<String>,
+    ) -> Option<u64> {
+        self.hud_toast_queue.push(kind, title, detail)
+    }
+
+    /// Read-only access to the driver's live [`HudToastQueue`].
+    pub fn hud_toast_queue(&self) -> &HudToastQueue {
+        &self.hud_toast_queue
+    }
+
+    /// Mutable access to the driver's live [`HudToastQueue`].
+    pub fn hud_toast_queue_mut(&mut self) -> &mut HudToastQueue {
+        &mut self.hud_toast_queue
+    }
+
+    /// Synchronizes `_root.__ow_hud_toast` with the driver's live [`HudToastQueue`], hiding
+    /// cleanly when empty or suppressed (`!allow_visible`; **UNVERIFIED** live).
+    pub fn sync_hud_toast_queue(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        allow_visible: bool,
+    ) -> Result<(), MovieError> {
+        let active = self.hud_toast_queue.active().cloned();
+        self.sync_hud_toast_item(player, active.as_ref(), allow_visible)
+    }
+
+    /// Returns `Some((kind_name, title, detail, alpha_01, remaining_sec))` while
+    /// `_root.__ow_hud_toast` is visible and unexpired, or `None` when hidden/empty.
+    pub fn active_hud_toast(
+        &self,
+        player: &mut RuffleMoviePlayer,
+    ) -> Result<Option<(String, String, String, f32, f32)>, MovieError> {
+        self.read_active_hud_toast(player)
+    }
+
+    /// Clears the driver's [`HudToastQueue`] and hides `_root.__ow_hud_toast` cleanly.
+    pub fn clear_hud_toast(&mut self, player: &mut RuffleMoviePlayer) -> Result<(), MovieError> {
+        self.hud_toast_queue.clear();
+        self.hide_hud_toast_clip(player)
+    }
+
     /// Reference `1280x720` stage bounds `[x_min, y_min, x_max, y_max]` for `_root.__ow_denied_toast`
     /// (**UNVERIFIED** host layout).
     pub const fn denied_toast_stage_bounds() -> [f64; 4] {
@@ -1341,6 +1403,7 @@ impl Bl2HudDriver {
                 *elapsed += delta_seconds;
             }
             self.tick_denied_toast_decay(player, delta_seconds)?;
+            self.hud_toast_queue.tick(delta_seconds);
         }
         let pending_bkgd = if delta_seconds.is_finite() && delta_seconds > 0.0 {
             std::mem::take(&mut self.pending_mission_bkgd_widths)
@@ -1483,6 +1546,7 @@ impl Bl2HudDriver {
             self.sync_xp_popups(player, &[], false)?;
             self.sync_weapon_card_overlay(player, false)?;
             self.sync_denied_toast_from_state(player, None, false)?;
+            self.sync_hud_toast_item(player, None, false)?;
             self.sync_minimap_extra_overlay(player, false, None)?;
             self.sync_reload_prompt(player, state, true)?;
             return Ok(());
@@ -1724,7 +1788,10 @@ impl Bl2HudDriver {
                 // Switching crosshair outer frame resets the inner `weapon` clip; force spread re-push.
                 self.last.weapon_spread = None;
             }
-            let spread = crosshair_spread_frame(wf.spread_frame, state.crosshair_bloom);
+            let spread = state
+                .crosshair_spread_frame
+                .map(|f| f.clamp(1, 30))
+                .unwrap_or_else(|| crosshair_spread_frame(wf.spread_frame, state.crosshair_bloom));
             if self.last.weapon_spread != Some(spread) {
                 self.goto_and_stop_frame(player, Some("p1.crosshairs.outer.weapon"), spread)?;
                 self.last.weapon_spread = Some(spread);
@@ -2219,6 +2286,16 @@ impl Bl2HudDriver {
         self.sync_denied_toast_from_state(
             player,
             state.status_toast.as_deref(),
+            state.hud_booted && !health_bootup_in_flight,
+        )?;
+        let active_hud_toast = self
+            .hud_toast_queue
+            .active()
+            .or_else(|| state.hud_toasts.active())
+            .cloned();
+        self.sync_hud_toast_item(
+            player,
+            active_hud_toast.as_ref(),
             state.hud_booted && !health_bootup_in_flight,
         )?;
 
