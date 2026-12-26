@@ -215,3 +215,17 @@ fn radial_knockback_applies_bounded_impulse_with_nan_and_menu_guards() {
     assert!(!w.apply_radial_player_knockback([-100.0, 0.0, 0.0], 280.0, 130.0, 1100.0));
     assert_eq!(w.mover().velocity, v_before);
 }
+
+#[test]
+fn move_camera_feel_never_leaks_across_dropped_worlds_or_address_reuse() {
+    for _ in 0..8 {
+        let mut w = synth_play_world(96.0);
+        // Fresh world at the exact same stack slot must start completely neutral (no ABA reuse).
+        assert_eq!(w.move_camera_feel().crouch_eye_blend, 0.0);
+        assert_eq!(w.move_camera_feel().landing_dip_uu, 0.0);
+        let _ = w.trigger_landing_camera_dip(-900.0);
+        let _ = w.step_move_camera_feel(true, 0.1);
+        assert!(w.move_camera_feel().crouch_eye_blend > 0.0);
+        assert!(w.move_camera_feel().landing_dip_uu < 0.0);
+    }
+}

@@ -161,13 +161,20 @@ fn fnv1a_hash_str(s: &str) -> u64 {
     hash
 }
 
-static MOVE_CAMERA_FEEL_MAP: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::BTreeMap<usize, MoveCameraFeelState>>,
-> = std::sync::OnceLock::new();
+struct MoveCameraFeelEntry {
+    owner: std::rc::Weak<RefCell<crate::missions_movie::MissionTurnInState>>,
+    state: MoveCameraFeelState,
+}
 
-fn move_camera_feel_map() -> &'static std::sync::Mutex<std::collections::BTreeMap<usize, MoveCameraFeelState>>
-{
-    MOVE_CAMERA_FEEL_MAP.get_or_init(|| std::sync::Mutex::new(std::collections::BTreeMap::new()))
+impl MoveCameraFeelEntry {
+    fn is_live_for(&self, handle: &MissionTurnInHandle) -> bool {
+        self.owner.strong_count() > 0 && std::ptr::eq(self.owner.as_ptr(), Rc::as_ptr(handle))
+    }
+}
+
+thread_local! {
+    static MOVE_CAMERA_FEEL_MAP: RefCell<std::collections::BTreeMap<usize, MoveCameraFeelEntry>> =
+        const { RefCell::new(std::collections::BTreeMap::new()) };
 }
 
 impl PlayWorld {
@@ -176,38 +183,45 @@ impl PlayWorld {
     pub fn move_camera_feel(&self) -> MoveCameraFeelState {
         let key = self as *const PlayWorld as usize;
         let map_hash = fnv1a_hash_str(&self.map_label);
-        let Ok(guard) = move_camera_feel_map().lock() else {
-            return MoveCameraFeelState::default();
-        };
-        match guard.get(&key).copied() {
-            Some(state)
-                if state.map_label_hash == map_hash
-                    && self.sim_time_sec >= state.prev_sim_time_sec =>
-            {
-                state
+        MOVE_CAMERA_FEEL_MAP.with(|map| {
+            let guard = map.borrow();
+            match guard.get(&key) {
+                Some(entry)
+                    if entry.is_live_for(&self.mission_turn_in)
+                        && entry.state.map_label_hash == map_hash
+                        && self.sim_time_sec >= entry.state.prev_sim_time_sec =>
+                {
+                    entry.state
+                }
+                _ => MoveCameraFeelState {
+                    map_label_hash: map_hash,
+                    prev_sim_time_sec: self.sim_time_sec,
+                    ..MoveCameraFeelState::default()
+                },
             }
-            _ => MoveCameraFeelState {
-                map_label_hash: map_hash,
-                prev_sim_time_sec: self.sim_time_sec,
-                ..MoveCameraFeelState::default()
-            },
-        }
+        })
     }
 
     /// Resets crouch eye-height blend and landing camera dip cleanly to neutral (`0.0`).
     pub fn reset_move_camera_feel(&mut self) {
         let key = self as *const PlayWorld as usize;
         let map_hash = fnv1a_hash_str(&self.map_label);
-        if let Ok(mut guard) = move_camera_feel_map().lock() {
+        let owner = Rc::downgrade(&self.mission_turn_in);
+        MOVE_CAMERA_FEEL_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, entry| entry.owner.strong_count() > 0);
             guard.insert(
                 key,
-                MoveCameraFeelState {
-                    map_label_hash: map_hash,
-                    prev_sim_time_sec: self.sim_time_sec,
-                    ..MoveCameraFeelState::default()
+                MoveCameraFeelEntry {
+                    owner,
+                    state: MoveCameraFeelState {
+                        map_label_hash: map_hash,
+                        prev_sim_time_sec: self.sim_time_sec,
+                        ..MoveCameraFeelState::default()
+                    },
                 },
             );
-        }
+        });
     }
 
     /// Triggers a bounded landing camera dip for downward impact velocity `impact_vz_uu_s`
@@ -215,20 +229,34 @@ impl PlayWorld {
     pub fn trigger_landing_camera_dip(&mut self, impact_vz_uu_s: f64) -> f64 {
         let key = self as *const PlayWorld as usize;
         let map_hash = fnv1a_hash_str(&self.map_label);
-        let Ok(mut guard) = move_camera_feel_map().lock() else {
-            return 0.0;
-        };
-        let state = guard.entry(key).or_insert_with(|| MoveCameraFeelState {
-            map_label_hash: map_hash,
-            prev_sim_time_sec: self.sim_time_sec,
-            ..MoveCameraFeelState::default()
-        });
-        if state.map_label_hash != map_hash || self.sim_time_sec < state.prev_sim_time_sec {
-            state.reset();
-            state.map_label_hash = map_hash;
-        }
-        state.prev_sim_time_sec = self.sim_time_sec;
-        state.trigger_landing_dip(impact_vz_uu_s)
+        let owner = Rc::downgrade(&self.mission_turn_in);
+        MOVE_CAMERA_FEEL_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, entry| entry.owner.strong_count() > 0);
+            let entry = guard.entry(key).or_insert_with(|| MoveCameraFeelEntry {
+                owner: owner.clone(),
+                state: MoveCameraFeelState {
+                    map_label_hash: map_hash,
+                    prev_sim_time_sec: self.sim_time_sec,
+                    ..MoveCameraFeelState::default()
+                },
+            });
+            if !entry.is_live_for(&self.mission_turn_in) {
+                entry.owner = owner;
+                entry.state = MoveCameraFeelState {
+                    map_label_hash: map_hash,
+                    prev_sim_time_sec: self.sim_time_sec,
+                    ..MoveCameraFeelState::default()
+                };
+            } else if entry.state.map_label_hash != map_hash
+                || self.sim_time_sec < entry.state.prev_sim_time_sec
+            {
+                entry.state.reset();
+                entry.state.map_label_hash = map_hash;
+            }
+            entry.state.prev_sim_time_sec = self.sim_time_sec;
+            entry.state.trigger_landing_dip(impact_vz_uu_s)
+        })
     }
 
     /// Advances smooth crouch eye-height interpolation and damped landing camera dip by `dt_sec`
@@ -240,21 +268,35 @@ impl PlayWorld {
     ) -> MoveCameraFeelState {
         let key = self as *const PlayWorld as usize;
         let map_hash = fnv1a_hash_str(&self.map_label);
-        let Ok(mut guard) = move_camera_feel_map().lock() else {
-            return MoveCameraFeelState::default();
-        };
-        let state = guard.entry(key).or_insert_with(|| MoveCameraFeelState {
-            map_label_hash: map_hash,
-            prev_sim_time_sec: self.sim_time_sec,
-            ..MoveCameraFeelState::default()
-        });
-        if state.map_label_hash != map_hash || self.sim_time_sec < state.prev_sim_time_sec {
-            state.reset();
-            state.map_label_hash = map_hash;
-        }
-        state.prev_sim_time_sec = self.sim_time_sec;
-        state.step(target_crouched, dt_sec);
-        *state
+        let owner = Rc::downgrade(&self.mission_turn_in);
+        MOVE_CAMERA_FEEL_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, entry| entry.owner.strong_count() > 0);
+            let entry = guard.entry(key).or_insert_with(|| MoveCameraFeelEntry {
+                owner: owner.clone(),
+                state: MoveCameraFeelState {
+                    map_label_hash: map_hash,
+                    prev_sim_time_sec: self.sim_time_sec,
+                    ..MoveCameraFeelState::default()
+                },
+            });
+            if !entry.is_live_for(&self.mission_turn_in) {
+                entry.owner = owner;
+                entry.state = MoveCameraFeelState {
+                    map_label_hash: map_hash,
+                    prev_sim_time_sec: self.sim_time_sec,
+                    ..MoveCameraFeelState::default()
+                };
+            } else if entry.state.map_label_hash != map_hash
+                || self.sim_time_sec < entry.state.prev_sim_time_sec
+            {
+                entry.state.reset();
+                entry.state.map_label_hash = map_hash;
+            }
+            entry.state.prev_sim_time_sec = self.sim_time_sec;
+            entry.state.step(target_crouched, dt_sec);
+            entry.state
+        })
     }
 
     /// Combined vertical camera eye offset in uu (`crouch_eye_blend * -26.0 + landing_dip_uu`),
