@@ -1213,11 +1213,13 @@ impl MatineeRuntime {
             if !self.kismet_driven {
                 let order = self.op_order.clone();
                 for op in order {
-                    let pending = self.ops.get(&op).is_some_and(|s| s.pending_at_load);
-                    if !pending {
+                    let Some(raw_idx) = self
+                        .ops
+                        .get(&op)
+                        .and_then(|s| s.pending_at_load.then_some(s.load_input_idx))
+                    else {
                         continue;
-                    }
-                    let raw_idx = self.ops[&op].load_input_idx;
+                    };
                     let input = match Input::from_index(raw_idx) {
                         Some(i) => i,
                         None if self.live_play_diagnostics => {
@@ -3310,7 +3312,8 @@ fn update_interp(
 fn read_camera_fov_angle(space: &ObjectSpace, actor: ObjRef) -> Option<f32> {
     let (target, prop) = resolve_reflective_prop(space, Some(actor), "FOVAngle", ReflectiveKind::Float)?;
     match space.read(target, PropAddr::scalar(prop)).ok()? {
-        Value::Float(f) if f.is_finite() && *f > 0.0 => Some(*f),
+        // Clamp positive finite camera FOV to [1.0, 179.0] deg so degenerate values never blow up projection (UNVERIFIED).
+        Value::Float(f) if f.is_finite() && *f > 0.0 => Some(f.clamp(1.0, 179.0)),
         _ => None,
     }
 }

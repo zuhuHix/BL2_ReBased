@@ -1458,6 +1458,9 @@ impl KismetRuntime {
                     paused,
                     output_idx,
                 } => {
+                    if !remaining_sec.is_finite() {
+                        *remaining_sec = 0.0;
+                    }
                     if !*paused {
                         *remaining_sec -= dt;
                     }
@@ -1479,6 +1482,9 @@ impl KismetRuntime {
                     let done = if let Some(h) = handle {
                         !self.dialog.is_active(*h)
                     } else if let Some(rem) = remaining_sec {
+                        if !rem.is_finite() {
+                            *rem = 0.0;
+                        }
                         *rem -= dt;
                         *rem <= 1e-6
                     } else {

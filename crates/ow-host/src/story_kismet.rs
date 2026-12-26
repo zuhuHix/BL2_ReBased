@@ -43,6 +43,21 @@ pub const MAX_TRIGGER_VOLUMES: usize = 256;
 /// Maximum number of Matinee tracks extracted into a single [`MapKismetGraph`].
 pub const MAX_MATINEE_TRACKS: usize = 128;
 
+/// Maximum outgoing edges extracted per Kismet node (`UNVERIFIED` host extraction cap).
+pub const MAX_EDGES_PER_NODE: usize = 128;
+
+/// Maximum total directed edges extracted across one [`MapKismetGraph`] (`UNVERIFIED` host extraction cap).
+pub const MAX_KISMET_EDGES: usize = 8192;
+
+/// Maximum variable link labels extracted per Kismet node (`UNVERIFIED` host extraction cap).
+pub const MAX_VAR_LINKS_PER_NODE: usize = 64;
+
+/// Maximum keyframes extracted per Matinee track (`UNVERIFIED` host extraction cap).
+pub const MAX_MATINEE_KEYFRAMES: usize = 256;
+
+/// Canonical First-Hour Borderlands 2 campaign map stems audited by [`audit_first_hour_kismet_graphs`].
+pub const FIRST_HOUR_MAPS: [&str; 4] = ["Glacial_P", "SouthernShelf_P", "Ice_P", "Sanctuary_P"];
+
 /// Maximum Kismet impulse evaluations permitted in a single [`StoryKismetRunner::step`] call.
 /// Prevents infinite loops in cyclic Kismet graphs.
 pub const MAX_KISMET_STEPS_PER_TICK: usize = 256;
@@ -524,6 +539,167 @@ impl MapKismetGraph {
             .filter(|n| matches!(n.kind, KismetNodeKind::LevelLoaded))
             .count()
     }
+
+    /// Computes a deterministic structural and cycle-detection diagnostic summary of this graph
+    /// using an iterative DFS (zero recursion stack growth, panic-free; `UNVERIFIED` host diagnostic).
+    pub fn summary(&self) -> MapKismetSummary {
+        let mut edge_count = 0usize;
+        let mut level_loaded_count = 0usize;
+        let mut remote_event_count = 0usize;
+        let mut gate_count = 0usize;
+        let mut delay_count = 0usize;
+        let mut command_node_count = 0usize;
+        let mut self_loop_count = 0usize;
+
+        let mut id_to_idx: DetMap<NodeId, usize> = DetMap::new();
+        for (idx, node) in self.nodes.iter().enumerate() {
+            id_to_idx.insert(node.id, idx);
+            edge_count = edge_count.saturating_add(node.outputs.len());
+            for edge in &node.outputs {
+                if edge.target_node == node.id {
+                    self_loop_count = self_loop_count.saturating_add(1);
+                }
+            }
+            match node.kind {
+                KismetNodeKind::LevelLoaded => level_loaded_count += 1,
+                KismetNodeKind::RemoteEvent { .. } | KismetNodeKind::ActivateRemoteEvent { .. } => {
+                    remote_event_count += 1;
+                }
+                KismetNodeKind::Gate { .. } => gate_count += 1,
+                KismetNodeKind::Delay { .. } => delay_count += 1,
+                KismetNodeKind::EmitCommand(_) | KismetNodeKind::OneShotCommand(_) => {
+                    command_node_count += 1;
+                }
+                _ => {}
+            }
+        }
+
+        // Iterative 3-color DFS (0 = unvisited, 1 = on active stack, 2 = finished) to count cycle back-edges.
+        let mut color = vec![0u8; self.nodes.len()];
+        let mut cycle_back_edge_count = 0usize;
+        let mut stack: Vec<(usize, usize)> = Vec::new();
+        for start in 0..self.nodes.len() {
+            if color[start] != 0 {
+                continue;
+            }
+            color[start] = 1;
+            stack.push((start, 0));
+            while let Some((u, edge_pos)) = stack.last_mut() {
+                let u_idx = *u;
+                if *edge_pos < self.nodes[u_idx].outputs.len() {
+                    let target_id = self.nodes[u_idx].outputs[*edge_pos].target_node;
+                    *edge_pos += 1;
+                    if let Some(&v_idx) = id_to_idx.get(&target_id) {
+                        match color[v_idx] {
+                            0 => {
+                                color[v_idx] = 1;
+                                stack.push((v_idx, 0));
+                            }
+                            1 => {
+                                cycle_back_edge_count = cycle_back_edge_count.saturating_add(1);
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    color[u_idx] = 2;
+                    stack.pop();
+                }
+            }
+        }
+
+        MapKismetSummary {
+            map_stem: self.map_stem.clone(),
+            node_count: self.nodes.len(),
+            edge_count,
+            trigger_count: self.triggers.len(),
+            matinee_track_count: self.matinee_tracks.len(),
+            level_loaded_count,
+            remote_event_count,
+            gate_count,
+            delay_count,
+            command_node_count,
+            self_loop_count,
+            cycle_back_edge_count,
+            truncated: self.truncated,
+            is_stand_in: self.is_stand_in,
+        }
+    }
+}
+
+/// Deterministic diagnostic summary of one extracted or stand-in [`MapKismetGraph`] (`UNVERIFIED` host diagnostic).
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MapKismetSummary {
+    pub map_stem: String,
+    pub node_count: usize,
+    pub edge_count: usize,
+    pub trigger_count: usize,
+    pub matinee_track_count: usize,
+    pub level_loaded_count: usize,
+    pub remote_event_count: usize,
+    pub gate_count: usize,
+    pub delay_count: usize,
+    pub command_node_count: usize,
+    pub self_loop_count: usize,
+    pub cycle_back_edge_count: usize,
+    pub truncated: bool,
+    pub is_stand_in: bool,
+}
+
+/// Multi-map First-Hour Kismet extraction audit across [`FIRST_HOUR_MAPS`] (`Glacial_P`, `SouthernShelf_P`,
+/// `Ice_P`, `Sanctuary_P`; `UNVERIFIED` host diagnostic).
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FirstHourKismetAudit {
+    pub maps: Vec<MapKismetSummary>,
+    pub missing_maps: Vec<String>,
+    pub total_nodes: usize,
+    pub total_edges: usize,
+    pub total_triggers: usize,
+    pub total_matinee_tracks: usize,
+    pub total_cycle_back_edges: usize,
+    pub any_truncated: bool,
+}
+
+impl FirstHourKismetAudit {
+    fn push_summary(&mut self, summary: MapKismetSummary) {
+        self.total_nodes = self.total_nodes.saturating_add(summary.node_count);
+        self.total_edges = self.total_edges.saturating_add(summary.edge_count);
+        self.total_triggers = self.total_triggers.saturating_add(summary.trigger_count);
+        self.total_matinee_tracks = self
+            .total_matinee_tracks
+            .saturating_add(summary.matinee_track_count);
+        self.total_cycle_back_edges = self
+            .total_cycle_back_edges
+            .saturating_add(summary.cycle_back_edge_count);
+        self.any_truncated |= summary.truncated;
+        self.maps.push(summary);
+    }
+}
+
+/// Extracts and summarizes cooked Kismet graphs across all 4 First-Hour maps (`Glacial_P`, `SouthernShelf_P`,
+/// `Ice_P`, `Sanctuary_P`) under `cooked`, recording any missing maps cleanly without panicking (`UNVERIFIED`).
+pub fn audit_first_hour_kismet_graphs(cooked: &Path) -> FirstHourKismetAudit {
+    let mut audit = FirstHourKismetAudit::default();
+    for &map_stem in &FIRST_HOUR_MAPS {
+        match extract_map_kismet_graph_from_cooked(cooked, map_stem) {
+            Some(graph) => audit.push_summary(graph.summary()),
+            None => audit.missing_maps.push(map_stem.to_string()),
+        }
+    }
+    audit
+}
+
+/// Summarizes the 4 clean-room First-Hour stand-in Kismet graphs (`Glacial_P`, `SouthernShelf_P`, `Ice_P`,
+/// `Sanctuary_P`) for CI/headless diagnostics without requiring a local game install (`UNVERIFIED`).
+pub fn summarize_stand_in_first_hour_kismet_graphs() -> FirstHourKismetAudit {
+    let mut audit = FirstHourKismetAudit::default();
+    for &map_stem in &FIRST_HOUR_MAPS {
+        let graph = build_early_game_kismet_graph(map_stem);
+        audit.push_summary(graph.summary());
+    }
+    audit
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -628,14 +804,25 @@ pub fn extract_map_kismet_graph(pkg: &Package) -> MapKismetGraph {
         export_to_node.insert(*export_idx, (pos + 1) as NodeId);
     }
 
-    // Pass 2: decode each Kismet export's properties, variable links, and output edges.
+    // Pass 2: decode each Kismet export's properties, variable links, and output edges (strictly bounded).
+    let mut total_edges = 0usize;
     for (export_idx, obj_path, class_path) in &seq_exports {
         let node_id = export_to_node[export_idx];
         let leaf = class_leaf(class_path);
         let entries = read_kismet_props(pkg, *export_idx).unwrap_or_default();
 
-        let (var_links, var_refs) = extract_variable_links(pkg, &entries);
-        let outputs = extract_output_links(&entries, &export_to_node);
+        let (mut var_links, var_refs) = extract_variable_links(pkg, &entries);
+        if var_links.len() > MAX_VAR_LINKS_PER_NODE {
+            var_links.truncate(MAX_VAR_LINKS_PER_NODE);
+            graph.truncated = true;
+        }
+        let mut outputs = extract_output_links(&entries, &export_to_node);
+        let edge_room = MAX_KISMET_EDGES.saturating_sub(total_edges).min(MAX_EDGES_PER_NODE);
+        if outputs.len() > edge_room {
+            outputs.truncate(edge_room);
+            graph.truncated = true;
+        }
+        total_edges = total_edges.saturating_add(outputs.len());
         let kind = classify_extracted_node(
             pkg,
             *export_idx,
@@ -709,6 +896,10 @@ pub fn extract_map_kismet_graph_from_cooked(cooked: &Path, map_stem: &str) -> Op
         };
         visited_count += 1;
         for nested in discover_streaming_sublevels(&sub_pkg) {
+            if sublevel_queue.len() >= MAX_COOKED_STREAMING_PACKAGES {
+                merged.truncated = true;
+                break;
+            }
             sublevel_queue.push_back(nested);
         }
         let sub_graph = extract_map_kismet_graph(&sub_pkg);
@@ -1563,11 +1754,13 @@ fn extract_move_keyframes_from_interp_data(
     let Some(PropValue::Array(groups)) = find_prop(data_entries, "InterpGroups") else {
         return;
     };
+    let mut visited_groups: DetSet<i32> = DetSet::new();
+    let mut visited_tracks: DetSet<i32> = DetSet::new();
     for grp_val in groups {
         let PropValue::Object(grp_ref) = grp_val else {
             continue;
         };
-        if *grp_ref <= 0 {
+        if *grp_ref <= 0 || !visited_groups.insert(*grp_ref) {
             continue;
         }
         let Some(grp_entries) = read_kismet_props(pkg, *grp_ref) else {
@@ -1580,7 +1773,7 @@ fn extract_move_keyframes_from_interp_data(
             let PropValue::Object(trk_ref) = trk_val else {
                 continue;
             };
-            if *trk_ref <= 0 {
+            if *trk_ref <= 0 || !visited_tracks.insert(*trk_ref) {
                 continue;
             }
             let Some(trk_entries) = read_kismet_props(pkg, *trk_ref) else {
@@ -1591,7 +1784,7 @@ fn extract_move_keyframes_from_interp_data(
                 continue;
             }
             let euler_points = extract_curve_points(&trk_entries, "EulerTrack");
-            for (idx, (t, pos)) in pos_points.into_iter().enumerate() {
+            for (idx, (t, pos)) in pos_points.into_iter().take(MAX_MATINEE_KEYFRAMES).enumerate() {
                 let yaw_deg = euler_points
                     .get(idx)
                     .map(|(_, e)| e[2])
