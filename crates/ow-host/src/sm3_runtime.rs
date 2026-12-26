@@ -535,9 +535,15 @@ pub fn select_additive_sun_ps_ref_for_vf(
             find_type("TLightPixelShaderFDirectionalLightPolicyFNoStaticShadowingPolicy")
         }),
         ShadowMode::Factor if shadow_tex_ok => {
-            find_type("TLightPixelShaderFDirectionalLightPolicyFShadowTexturePolicy").or_else(|| {
-                find_type("TLightPixelShaderFDirectionalLightPolicyFNoStaticShadowingPolicy")
-            })
+            find_type("TLightPixelShaderFDirectionalLightPolicyFShadowTexturePolicy")
+                .or_else(|| {
+                    find_type(
+                        "TLightPixelShaderFDirectionalLightPolicyFSignedDistanceFieldShadowTexturePolicy",
+                    )
+                })
+                .or_else(|| {
+                    find_type("TLightPixelShaderFDirectionalLightPolicyFNoStaticShadowingPolicy")
+                })
         }
         ShadowMode::Vertex => {
             find_type("TLightPixelShaderFDirectionalLightPolicyFShadowVertexBufferPolicy").or_else(
@@ -1023,6 +1029,11 @@ pub struct StaticSm3ExtraLocations {
     pub lm_scale_0_loc: Option<u32>,
     pub lm_scale_1_loc: Option<u32>,
     pub occ_vis_loc: Option<u32>,
+    /// Optional inter-stage `@location(k)` carrying per-instance `ShadowMode::Factor`
+    /// (`bIsShadowFactorTexture = true` -> `1.0`) vs SDF (`0.0`) dispatch for `AdditiveSunLight`
+    /// shaders declaring `DistanceFieldParameters`, so linear shadow-factor components evaluate
+    /// identity `[0.0, 1.0, 1.0, 0.0]` even inside mixed batches (`UNVERIFIED`).
+    pub shadow_linear_loc: Option<u32>,
 }
 
 /// Returns `true` when `compiled` declares BOTH `bEnableDistanceShadowFading` (`Bool`) and
@@ -1201,6 +1212,7 @@ pub fn wrap_static_sm3_ps_wgsl(
         const OUT_ANCHOR: &str = "res.oC0 = oC0;";
         if next_loc <= MAX_EXTRA_LOC && wrapped.contains(OUT_ANCHOR) {
             let loc = next_loc;
+            next_loc += 1;
             extras.occ_vis_loc = Some(loc);
             let _ = writeln!(extra_fields, "    @location({loc}) _ow_occ_vis: f32,");
             wrapped = wrapped.replacen(
@@ -1209,6 +1221,25 @@ pub fn wrap_static_sm3_ps_wgsl(
                 1,
             );
             changed = true;
+        }
+        if !compiled_ps.uses_relative_const
+            && let Some(df_param) = compiled_ps.param_map.iter().find(|p| {
+                p.reg_set == Sm3ParamRegSet::Float4
+                    && p.name.eq_ignore_ascii_case("DistanceFieldParameters")
+            })
+        {
+            let df = usize::from(df_param.base_index);
+            let tok = format!("sm3_c.c[{df}u]");
+            if next_loc <= MAX_EXTRA_LOC && wrapped.contains(&tok) {
+                let loc = next_loc;
+                extras.shadow_linear_loc = Some(loc);
+                let _ = writeln!(extra_fields, "    @location({loc}) _ow_sh_lin: f32,");
+                let repl = format!(
+                    "select({tok}, vec4<f32>(0.0, 1.0, 1.0, 0.0), inp._ow_sh_lin > 0.5)"
+                );
+                wrapped = wrapped.replace(&tok, &repl);
+                changed = true;
+            }
         }
     } else if !compiled_ps.uses_relative_const {
         if let Some(amb_param) = compiled_ps.param_map.iter().find(|p| {
@@ -1319,6 +1350,28 @@ pub fn generate_adapter_vs_wgsl_with_extras(
     )
 }
 
+/// Like [`generate_adapter_vs_wgsl_with_extras`], additionally injecting cooked indoor
+/// roof-enclosure spheres (`indoor_zones`) for smooth `BasePassTextureLm`/`BasePassVertexLm`
+/// `SkyLight` attenuation down to [`INDOOR_ENCLOSED_SKYLIGHT_FLOOR`] and binary unlightmapped
+/// dynamic-mover indoor occlusion (`UNVERIFIED` against live `Borderlands2.exe`).
+pub fn generate_adapter_vs_wgsl_with_extras_and_indoor_zones(
+    compiled_ps: &CompiledSm3Shader,
+    mode: Sm3AdapterMode,
+    is_borealis: bool,
+    semantics: Sm3AdapterSemantics,
+    extras: StaticSm3ExtraLocations,
+    indoor_zones: &[[f32; 4]],
+) -> String {
+    generate_adapter_vs_wgsl_with_extras_and_zones(
+        compiled_ps,
+        mode,
+        is_borealis,
+        semantics,
+        extras,
+        indoor_zones,
+    )
+}
+
 /// Like [`generate_adapter_vs_wgsl_with_extras`], additionally checking runtime indoor
 /// `ShadowMode::Occluded` bounding spheres (`[cx, cy, cz, r]`) against each instance's world
 /// translation (`v.m3.xyz`) so dynamic unlightmapped movers (`LightMode::None`, `ShadowMode::None`)
@@ -1405,6 +1458,9 @@ fn generate_adapter_vs_wgsl_with_extras_and_zones(
     }
     if let Some(loc_occ) = extras.occ_vis_loc {
         let _ = writeln!(out, "    @location({loc_occ}) o_occ_vis: f32,");
+    }
+    if let Some(loc_sh_lin) = extras.shadow_linear_loc {
+        let _ = writeln!(out, "    @location({loc_sh_lin}) o_sh_lin: f32,");
     }
     out.push_str(
         "};\n\
@@ -1529,6 +1585,31 @@ fn generate_adapter_vs_wgsl_with_extras_and_zones(
         out.push_str("    let inst_sun_occluded = v.l3.w > 2.5 && v.l3.w < 3.5;\n");
         if indoor_zones.is_empty() {
             out.push_str("    out.o_occ_vis = select(1.0, 0.0, inst_sun_occluded);\n");
+        } else if matches!(
+            mode,
+            Sm3AdapterMode::BasePassTextureLm | Sm3AdapterMode::BasePassVertexLm
+        ) {
+            out.push_str("    var lm_sky_vis = 1.0;\n");
+            for z in indoor_zones {
+                if z.iter().all(|v| v.is_finite()) && z[3] > 0.0 {
+                    let r_outer = z[3].max(200.0);
+                    let r_inner = (r_outer - INDOOR_ENCLOSURE_FALLOFF_BAND_UU).max(0.0);
+                    let s_in = ow_core::fmt::fmt_f(f64::from(r_inner), 3);
+                    let s_out = ow_core::fmt::fmt_f(f64::from(r_outer), 3);
+                    let cx = ow_core::fmt::fmt_f(f64::from(z[0]), 3);
+                    let cy = ow_core::fmt::fmt_f(f64::from(z[1]), 3);
+                    let cz = ow_core::fmt::fmt_f(f64::from(z[2]), 3);
+                    let _ = writeln!(
+                        out,
+                        "    lm_sky_vis = min(lm_sky_vis, smoothstep({s_in}, {s_out}, length(world.xyz - vec3<f32>({cx}, {cy}, {cz}))));"
+                    );
+                }
+            }
+            let floor_s = ow_core::fmt::fmt_f(f64::from(INDOOR_ENCLOSED_SKYLIGHT_FLOOR), 3);
+            let _ = writeln!(
+                out,
+                "    let lm_sky_factor = mix({floor_s}, 1.0, lm_sky_vis);\n    out.o_occ_vis = select(lm_sky_factor, 0.0, inst_sun_occluded);"
+            );
         } else {
             out.push_str(
                 "    var inst_indoor_occ = inst_sun_occluded;\n\
@@ -1548,6 +1629,9 @@ fn generate_adapter_vs_wgsl_with_extras_and_zones(
             }
             out.push_str("    out.o_occ_vis = select(1.0, 0.0, inst_indoor_occ);\n");
         }
+    }
+    if extras.shadow_linear_loc.is_some() {
+        out.push_str("    out.o_sh_lin = select(0.0, 1.0, v.l3.w > 0.5 && v.l3.w < 1.5);\n");
     }
     out.push_str("    return out;\n}\n");
     out
@@ -1632,6 +1716,163 @@ pub struct Sm3FrameUniforms {
     pub sky_horizon_color_multiplier_override: Option<[f32; 3]>,
 }
 
+/// Linear identity `DistanceFieldParameters` (`[offset = 0.0, scale = 1.0, exponent = 1.0, 0.0]`)
+/// so `pow(saturate((d + 0.0) * 1.0), 1.0) == saturate(d)` preserves cooked
+/// `bIsShadowFactorTexture = true` linear shadow-factor textures verbatim (`UNVERIFIED` against
+/// live `Borderlands2.exe`).
+pub const LINEAR_SHADOW_FACTOR_DF_PARAMS: [f32; 4] = [0.0, 1.0, 1.0, 0.0];
+
+/// Default signed-distance-field `DistanceFieldParameters` fallback when `frame.sdf_shadow_params`
+/// contains non-finite or non-positive scale/exponent lanes (`UNVERIFIED`).
+pub const DEFAULT_SDF_SHADOW_DF_PARAMS: [f32; 4] = [-0.45, 10.0, 2.0, 0.0];
+
+/// Resolves per-component `DistanceFieldParameters` (`[offset, scale, exponent, 0.0]`) for an SM3
+/// directional-light pixel shader from cooked `ShadowMap2D.bIsShadowFactorTexture`
+/// (`shadow_factor`) and the frame's cooked SDF parameters (`UNVERIFIED` against live
+/// `Borderlands2.exe`).
+///
+/// - `shadow_factor = true` (`ShadowMode::Factor`): returns [`LINEAR_SHADOW_FACTOR_DF_PARAMS`]
+///   (`[0.0, 1.0, 1.0, 0.0]`) so linear shadow-factor textures (`SouthernShelf_P`, `Ice_P`) are
+///   never sharpened or crushed by SDF penumbra remapping.
+/// - `shadow_factor = false` (`ShadowMode::DistanceField`): sanitizes and forwards
+///   `frame_sdf_params` (`[P_x, P_y, P_z, 0.0]`), falling back cleanly per lane on non-finite or
+///   non-positive scale/exponent inputs (`100%` bit-identical for valid finite SDF parameters on
+///   `Glacial_P` and `Sanctuary_P`).
+pub fn resolve_distance_field_parameters(
+    shadow_factor: bool,
+    frame_sdf_params: [f32; 3],
+) -> [f32; 4] {
+    if shadow_factor {
+        return LINEAR_SHADOW_FACTOR_DF_PARAMS;
+    }
+    let p_x = if frame_sdf_params[0].is_finite() {
+        frame_sdf_params[0]
+    } else {
+        DEFAULT_SDF_SHADOW_DF_PARAMS[0]
+    };
+    let p_y = if frame_sdf_params[1].is_finite() && frame_sdf_params[1] > 0.0 {
+        frame_sdf_params[1]
+    } else {
+        DEFAULT_SDF_SHADOW_DF_PARAMS[1]
+    };
+    let p_z = if frame_sdf_params[2].is_finite() && frame_sdf_params[2] > 0.0 {
+        frame_sdf_params[2]
+    } else {
+        DEFAULT_SDF_SHADOW_DF_PARAMS[2]
+    };
+    [p_x, p_y, p_z, 0.0]
+}
+
+/// Conservative minimum residual `SkyLight` factor preserved on roof-covered / indoor-enclosed
+/// lightmapped surfaces (`LightMode::Texture` / `LightMode::Vertex` and terrain floors) so
+/// open-doorway sky bounce and baked lightmaps are never crushed while attenuating excessive
+/// outdoor cobalt `SkyLight` bleed (`UNVERIFIED` against live `Borderlands2.exe`).
+pub const INDOOR_ENCLOSED_SKYLIGHT_FLOOR: f32 = 0.35;
+
+/// Width (uu) of the smooth falloff band inside each cooked indoor occlusion sphere boundary
+/// (`r_inner = max(r_outer - INDOOR_ENCLOSURE_FALLOFF_BAND_UU, 0.0)`; `UNVERIFIED`).
+const INDOOR_ENCLOSURE_FALLOFF_BAND_UU: f32 = 150.0;
+
+#[inline]
+fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if !edge0.is_finite() || !edge1.is_finite() || !x.is_finite() {
+        return 1.0;
+    }
+    let span = edge1 - edge0;
+    if span <= 1e-6 {
+        return if x >= edge1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - edge0) / span).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Computes a smooth cooked-data-driven indoor enclosure factor in `[0.0, 1.0]` for `world_pos`
+/// against `indoor_zones` (`[cx, cy, cz, r_outer]` spheres built by
+/// [`compute_indoor_occlusion_zones`] from cooked `ShadowMode::Occluded` vs sun-exposed
+/// lightmapped geometry; `UNVERIFIED` against live `Borderlands2.exe`).
+///
+/// Returns `0.0` outdoors (or for any non-finite coordinate) and ramps smoothly to `1.0` deep
+/// inside an enclosed indoor zone (`dist <= max(r_outer - 150, 0)`).
+pub fn compute_indoor_enclosure_factor(world_pos: [f32; 3], indoor_zones: &[[f32; 4]]) -> f32 {
+    if !world_pos.iter().all(|v| v.is_finite()) || indoor_zones.is_empty() {
+        return 0.0;
+    }
+    let mut sky_vis = 1.0f32;
+    for z in indoor_zones {
+        if !z.iter().all(|v| v.is_finite()) || z[3] <= 0.0 {
+            continue;
+        }
+        let r_outer = z[3].max(200.0);
+        let r_inner = (r_outer - INDOOR_ENCLOSURE_FALLOFF_BAND_UU).max(0.0);
+        let dx = f64::from(world_pos[0]) - f64::from(z[0]);
+        let dy = f64::from(world_pos[1]) - f64::from(z[1]);
+        let dz = f64::from(world_pos[2]) - f64::from(z[2]);
+        let dist = ow_core::num::sqrt_f64(dx * dx + dy * dy + dz * dz) as f32;
+        sky_vis = sky_vis.min(smoothstep_f32(r_inner, r_outer, dist));
+    }
+    (1.0 - sky_vis).clamp(0.0, 1.0)
+}
+
+/// Computes the conservative `AmbientColorAndSkyFactor.w` `SkyLight` multiplier in `[0.0, 1.0]`
+/// from cooked indoor roof-enclosure (`enclosure`) and sun-shadow occlusion
+/// (`sun_shadow_occlusion`) without ever touching baked lightmap irradiance (`UNVERIFIED`
+/// against live `Borderlands2.exe`).
+///
+/// - `fully_occluded = true` (`ShadowMode::Occluded` or indoor unlightmapped dynamic mover):
+///   returns `0.0` (preserves exact existing occlusion behavior).
+/// - Outdoor surfaces (`enclosure == 0.0`, even when in outdoor shadow): returns `1.0` so
+///   outdoor meshes and terrain keep `100%` `SkyLight`.
+/// - Roof-enclosed indoor surfaces (`enclosure > 0.0`): smoothly attenuates ONLY excessive
+///   outdoor `SkyLight` down to [`INDOOR_ENCLOSED_SKYLIGHT_FLOOR`] (`0.35`) proportional to
+///   `enclosure * sun_shadow_occlusion`, keeping open-doorway sky bounce and `100%` of baked
+///   `LightMapTexture2D` irradiance intact.
+/// - Non-finite (`NaN`/`Inf`) inputs are sanitized conservatively to `0.0` enclosure/occlusion.
+pub fn compute_indoor_skylight_factor(
+    enclosure: f32,
+    sun_shadow_occlusion: f32,
+    fully_occluded: bool,
+) -> f32 {
+    if fully_occluded {
+        return 0.0;
+    }
+    let enc = if enclosure.is_finite() {
+        enclosure.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let occ = if sun_shadow_occlusion.is_finite() {
+        sun_shadow_occlusion.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let atten = (enc * occ).clamp(0.0, 1.0);
+    if atten <= 0.0 {
+        1.0
+    } else if atten >= 1.0 {
+        INDOOR_ENCLOSED_SKYLIGHT_FLOOR
+    } else {
+        INDOOR_ENCLOSED_SKYLIGHT_FLOOR + (1.0 - atten) * (1.0 - INDOOR_ENCLOSED_SKYLIGHT_FLOOR)
+    }
+}
+
+fn sphere_overlaps_any_indoor_zone(sphere: [f32; 4], indoor_zones: &[[f32; 4]]) -> bool {
+    if indoor_zones.is_empty() || !sphere.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    let sr = sphere[3].max(0.0);
+    indoor_zones.iter().any(|z| {
+        if !z.iter().all(|v| v.is_finite()) || z[3] <= 0.0 {
+            return false;
+        }
+        let r_outer = z[3].max(200.0);
+        let dx = f64::from(sphere[0]) - f64::from(z[0]);
+        let dy = f64::from(sphere[1]) - f64::from(z[1]);
+        let dz = f64::from(sphere[2]) - f64::from(z[2]);
+        let sum_r = f64::from(sr) + f64::from(r_outer);
+        dx * dx + dy * dy + dz * dz <= sum_r * sum_r
+    })
+}
+
 /// Per-draw lighting/batch overrides passed into [`pack_sm3_constants`].
 #[derive(Debug, Clone, Copy)]
 pub struct Sm3BatchUniforms {
@@ -1646,6 +1887,16 @@ pub struct Sm3BatchUniforms {
     /// enclosed by `ShadowMode::Occluded` geometry do not receive outdoor `SkyLight` wash
     /// (`UNVERIFIED` host approximation matching UE3 `DynamicLightEnvironmentComponent`).
     pub sky_occluded: bool,
+    /// When `true` (`ShadowMode::Factor`, cooked `ShadowMap2D.bIsShadowFactorTexture = true`),
+    /// packs [`LINEAR_SHADOW_FACTOR_DF_PARAMS`] (`[0.0, 1.0, 1.0, 0.0]`) into
+    /// `DistanceFieldParameters` so linear shadow-factor textures are evaluated linearly rather
+    /// than remapped through signed-distance-field penumbra sharpening (`UNVERIFIED`).
+    pub shadow_factor: bool,
+    /// Cooked-data-driven indoor roof-enclosure factor in `[0.0, 1.0]` (`0.0` outdoors, `1.0`
+    /// deep inside a roof-covered indoor zone). Smoothly attenuates ONLY
+    /// `AmbientColorAndSkyFactor.w` down to [`INDOOR_ENCLOSED_SKYLIGHT_FLOOR`] without touching
+    /// baked lightmap irradiance (`UNVERIFIED`).
+    pub indoor_sky_enclosure: f32,
 }
 
 impl Default for Sm3BatchUniforms {
@@ -1659,6 +1910,8 @@ impl Default for Sm3BatchUniforms {
             is_borealis: false,
             two_sided_sign: 1.0,
             sky_occluded: false,
+            shadow_factor: false,
+            indoor_sky_enclosure: 0.0,
         }
     }
 }
@@ -1907,7 +2160,11 @@ pub fn pack_sm3_constants(
                         [sky_l[0] * exp, sky_l[1] * exp, sky_l[2] * exp, 0.0],
                     );
                 } else if param.name.eq_ignore_ascii_case("AmbientColorAndSkyFactor") {
-                    let sky_factor = if batch.sky_occluded { 0.0 } else { 1.0 };
+                    let sky_factor = compute_indoor_skylight_factor(
+                        batch.indoor_sky_enclosure,
+                        1.0,
+                        batch.sky_occluded,
+                    );
                     set_c(&mut c_regs, base, [0.0, 0.0, 0.0, sky_factor]);
                 } else if param.name.eq_ignore_ascii_case("GBXDominantLightmapDiffuseColor") {
                     set_c(
@@ -1980,16 +2237,11 @@ pub fn pack_sm3_constants(
                         ],
                     );
                 } else if param.name.eq_ignore_ascii_case("DistanceFieldParameters") {
-                    set_c(
-                        &mut c_regs,
-                        base,
-                        [
-                            frame.sdf_shadow_params[0],
-                            frame.sdf_shadow_params[1],
-                            frame.sdf_shadow_params[2],
-                            0.0,
-                        ],
+                    let df_params = resolve_distance_field_parameters(
+                        batch.shadow_factor,
+                        frame.sdf_shadow_params,
                     );
+                    set_c(&mut c_regs, base, df_params);
                 } else if param.name.eq_ignore_ascii_case("DistanceFadeParameters") {
                     let cooked = mat
                         .vectors
@@ -3025,8 +3277,35 @@ impl<'a> Sm3FallbackViews<'a> {
 }
 
 /// Maximum number of runtime indoor `ShadowMode::Occluded` sky-occlusion spheres emitted into
-/// dynamic-mover SM3 vertex adapters (`UNVERIFIED` host approximation).
+/// dynamic-mover and roof-enclosed lightmapped SM3 vertex adapters (`UNVERIFIED` host approximation).
 const MAX_INDOOR_OCCLUSION_ZONES: usize = 12;
+
+static SCENE_INDOOR_OCCLUSION_ZONES: Mutex<Vec<[f32; 4]>> = Mutex::new(Vec::new());
+
+/// Publishes the active scene's cooked `ShadowMode::Occluded` indoor enclosure spheres so
+/// [`Sm3TerrainRuntime::build`] can apply conservative roof-covered `SkyLight` attenuation
+/// (clamped to [`INDOOR_ENCLOSED_SKYLIGHT_FLOOR`]) without altering its public signature
+/// (`UNVERIFIED` against live `Borderlands2.exe`).
+pub fn set_scene_indoor_occlusion_zones(zones: &[[f32; 4]]) {
+    let clean: Vec<[f32; 4]> = zones
+        .iter()
+        .copied()
+        .filter(|z| z.iter().all(|v| v.is_finite()) && z[3] > 0.0)
+        .take(MAX_INDOOR_OCCLUSION_ZONES)
+        .collect();
+    match SCENE_INDOOR_OCCLUSION_ZONES.lock() {
+        Ok(mut guard) => *guard = clean,
+        Err(poisoned) => *poisoned.into_inner() = clean,
+    }
+}
+
+/// Returns the active scene's cooked `ShadowMode::Occluded` indoor enclosure spheres (`UNVERIFIED`).
+pub fn current_scene_indoor_occlusion_zones() -> Vec<[f32; 4]> {
+    match SCENE_INDOOR_OCCLUSION_ZONES.lock() {
+        Ok(guard) => guard.clone(),
+        Err(poisoned) => poisoned.into_inner().clone(),
+    }
+}
 
 /// Computes up to [`MAX_INDOOR_OCCLUSION_ZONES`] compact world-space spheres `[cx, cy, cz, radius]`
 /// enclosing strictly interior `ShadowMode::Occluded` static-mesh clusters (`>= 8` compact
@@ -3326,6 +3605,7 @@ impl Sm3RuntimeScene {
             }
         }
         let indoor_zones = compute_indoor_occlusion_zones(&occluded_spheres, &open_lit_spheres);
+        set_scene_indoor_occlusion_zones(&indoor_zones);
 
         for input in batch_inputs {
             let Some(slot) = input.slot else {
@@ -3364,7 +3644,14 @@ impl Sm3RuntimeScene {
                     &occluded_spheres,
                     &open_lit_spheres,
                 );
-            let batch_zones: &[[f32; 4]] = if !input.is_decal
+            let is_unlit = slot.unlit
+                || slot.sky.is_some()
+                || input.pass == Sm3PassKind::Sky
+                || input.pass == Sm3PassKind::Modulate
+                || (input.is_decal && input.pass != Sm3PassKind::Masked);
+            let is_tex_lm = input.light_mode == LightMode::Texture && input.light_ok;
+            let is_vert_lm = input.light_mode == LightMode::Vertex && input.has_vertex_light;
+            let mover_zones: &[[f32; 4]] = if !input.is_decal
                 && input.light_mode == LightMode::None
                 && input.shadow_mode == ShadowMode::None
                 && is_zero_origin_dynamic
@@ -3374,20 +3661,27 @@ impl Sm3RuntimeScene {
             } else {
                 &[]
             };
+            let lm_indoor_candidate = !input.is_decal
+                && !is_unlit
+                && (is_tex_lm || is_vert_lm)
+                && !indoor_zones.is_empty()
+                && (is_zero_origin_dynamic
+                    || sphere_overlaps_any_indoor_zone(input.object_center_radius, &indoor_zones));
+            let base_zones: &[[f32; 4]] = if !mover_zones.is_empty() || lm_indoor_candidate {
+                &indoor_zones
+            } else {
+                &[]
+            };
+            // Lightmapped meshes use cooked `ShadowMap2D`/`ShadowMap1D` for direct sun; only
+            // unlightmapped zero-origin dynamic movers gate `AdditiveSun` by `indoor_zones`.
+            let sun_zones: &[[f32; 4]] = mover_zones;
 
-            let is_unlit = slot.unlit
-                || slot.sky.is_some()
-                || input.pass == Sm3PassKind::Sky
-                || input.pass == Sm3PassKind::Modulate
-                || (input.is_decal && input.pass != Sm3PassKind::Masked);
             // For unlightmapped lit opaque/masked batches, prefer BasePass NoLightMap +
             // AdditiveSun (`TLightPixelShaderFDirectionalLightPolicyFNoStaticShadowingPolicy`)
             // when available so they receive screen-space CSM shadows via `LightAttenuationTexture`
             // (`TBasePassPixelShaderFDirectionalLightLightMapPolicySkyLight` does not sample
             // `LightAttenuationTexture`; **UNVERIFIED**). Suppress outdoor `AdditiveSun` on
             // unlightmapped dynamic movers enclosed inside `ShadowMode::Occluded` indoor rooms.
-            let is_tex_lm = input.light_mode == LightMode::Texture && input.light_ok;
-            let is_vert_lm = input.light_mode == LightMode::Vertex && input.has_vertex_light;
             let unlit_plus_sun = !is_unlit
                 && !indoor_unlit_mover
                 && !is_tex_lm
@@ -3468,7 +3762,7 @@ impl Sm3RuntimeScene {
                 depth_format,
                 front_face_normal,
                 front_face_mirrored,
-                batch_zones,
+                base_zones,
             ) else {
                 continue;
             };
@@ -3500,6 +3794,21 @@ impl Sm3RuntimeScene {
                 eff_policy,
                 Sm3LightPolicy::DirectionalTextureLm | Sm3LightPolicy::DirectionalVertexLm
             );
+            let fallback_indoor_enclosure = if lm_indoor_candidate
+                && compiled_ps.uses_relative_const
+                && !is_zero_origin_dynamic
+            {
+                compute_indoor_enclosure_factor(
+                    [
+                        input.object_center_radius[0],
+                        input.object_center_radius[1],
+                        input.object_center_radius[2],
+                    ],
+                    &indoor_zones,
+                )
+            } else {
+                0.0
+            };
             let batch_uniforms = Sm3BatchUniforms {
                 lightmap_scale_0: input.lightmap_scale_0,
                 lightmap_scale_1: input.lightmap_scale_1,
@@ -3509,6 +3818,10 @@ impl Sm3RuntimeScene {
                 is_borealis: input.is_borealis,
                 two_sided_sign: 1.0,
                 sky_occluded: indoor_unlit_mover,
+                shadow_factor: !unlit_plus_sun
+                    && input.shadow_ok
+                    && input.shadow_mode == ShadowMode::Factor,
+                indoor_sky_enclosure: fallback_indoor_enclosure,
             };
             let base_draw = PendingDraw {
                 pipeline: compiled_pipe,
@@ -3586,7 +3899,7 @@ impl Sm3RuntimeScene {
                         depth_format,
                         front_face_normal,
                         front_face_mirrored,
-                        batch_zones,
+                        sun_zones,
                     )
                     && let Some((sun_smp, sun_la_rebind, sun_cube_keys)) =
                         build_sampler_bind_group_safe(
@@ -4373,6 +4686,17 @@ pub fn wrap_terrain_layer_ps_wgsl(compiled_ps: &CompiledSm3Shader) -> Option<(St
     Some((wgsl, weight_loc))
 }
 
+/// Like [`wrap_terrain_layer_ps_wgsl`], optionally injecting a per-vertex `@location(sky_vis_loc)`
+/// `_ow_sky_vis` varying that scales ONLY `AmbientColorAndSkyFactor.w` (leaving baked lightmap
+/// irradiance untouched) when cooked indoor roof-enclosure zones are active (`UNVERIFIED`).
+pub fn wrap_terrain_layer_ps_wgsl_with_indoor_sky_vis(
+    compiled_ps: &CompiledSm3Shader,
+    mode: Sm3AdapterMode,
+    enable_indoor_sky_vis: bool,
+) -> Option<(String, u32, Option<u32>)> {
+    wrap_terrain_layer_ps_wgsl_with_sky_vis(compiled_ps, mode, enable_indoor_sky_vis)
+}
+
 fn wrap_terrain_layer_ps_wgsl_with_sky_vis(
     compiled_ps: &CompiledSm3Shader,
     mode: Sm3AdapterMode,
@@ -4477,6 +4801,27 @@ pub fn generate_terrain_adapter_vs_wgsl_with_semantics(
         None,
         semantics,
         &[],
+    )
+}
+
+/// Like [`generate_terrain_adapter_vs_wgsl_with_semantics`], additionally emitting smooth
+/// per-vertex `o_sky_vis` roof-enclosure attenuation clamped to [`INDOOR_ENCLOSED_SKYLIGHT_FLOOR`]
+/// against cooked `indoor_zones` (`UNVERIFIED` against live `Borderlands2.exe`).
+pub fn generate_terrain_adapter_vs_wgsl_with_indoor_zones(
+    compiled_ps: &CompiledSm3Shader,
+    mode: Sm3AdapterMode,
+    weight_location: Option<u32>,
+    sky_vis_location: Option<u32>,
+    semantics: Sm3AdapterSemantics,
+    indoor_zones: &[[f32; 4]],
+) -> String {
+    generate_terrain_adapter_vs_wgsl_with_zones(
+        compiled_ps,
+        mode,
+        weight_location,
+        sky_vis_location,
+        semantics,
+        indoor_zones,
     )
 }
 
@@ -4624,7 +4969,7 @@ fn generate_terrain_adapter_vs_wgsl_with_zones(
         for z in indoor_zones {
             if z.iter().all(|v| v.is_finite()) && z[3] > 0.0 {
                 let r_outer = z[3].max(200.0);
-                let r_inner = (r_outer - 150.0).max(0.0);
+                let r_inner = (r_outer - INDOOR_ENCLOSURE_FALLOFF_BAND_UU).max(0.0);
                 let s_in = ow_core::fmt::fmt_f(f64::from(r_inner), 3);
                 let s_out = ow_core::fmt::fmt_f(f64::from(r_outer), 3);
                 let cx = ow_core::fmt::fmt_f(f64::from(z[0]), 3);
@@ -4636,7 +4981,8 @@ fn generate_terrain_adapter_vs_wgsl_with_zones(
                 );
             }
         }
-        out.push_str("    out.o_sky_vis = t_sky_vis;\n");
+        let floor_s = ow_core::fmt::fmt_f(f64::from(INDOOR_ENCLOSED_SKYLIGHT_FLOOR), 3);
+        let _ = writeln!(out, "    out.o_sky_vis = mix({floor_s}, 1.0, t_sky_vis);");
     }
     out.push_str("    return out;\n}\n");
     out
@@ -4940,6 +5286,43 @@ impl Sm3TerrainRuntime {
         terrain_vertex_bytes: u64,
         mesh_layers: &[Vec<Sm3TerrainLayerInput<'a>>],
         fallbacks: &Sm3FallbackViews<'a>,
+        resolve_tex_view: F,
+    ) -> Self
+    where
+        F: FnMut(&str, bool) -> Option<wgpu::TextureView>,
+    {
+        let indoor_zones = current_scene_indoor_occlusion_zones();
+        Self::build_with_indoor_zones(
+            device,
+            queue,
+            library,
+            target_format,
+            depth_format,
+            front_face,
+            terrain_vertex_bytes,
+            mesh_layers,
+            fallbacks,
+            &indoor_zones,
+            resolve_tex_view,
+        )
+    }
+
+    /// Like [`Self::build`], accepting explicit cooked indoor roof-enclosure spheres
+    /// (`terrain_indoor_zones`) that smoothly attenuate ONLY `AmbientColorAndSkyFactor.w` down to
+    /// [`INDOOR_ENCLOSED_SKYLIGHT_FLOOR`] on roof-covered indoor terrain floors while keeping
+    /// baked `LightMapTexture2D` irradiance and outdoor terrain `100%` untouched (`UNVERIFIED`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_with_indoor_zones<'a, F>(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        library: &Sm3ShaderLibrary,
+        target_format: wgpu::TextureFormat,
+        depth_format: wgpu::TextureFormat,
+        front_face: wgpu::FrontFace,
+        terrain_vertex_bytes: u64,
+        mesh_layers: &[Vec<Sm3TerrainLayerInput<'a>>],
+        fallbacks: &Sm3FallbackViews<'a>,
+        terrain_indoor_zones: &[[f32; 4]],
         mut resolve_tex_view: F,
     ) -> Self
     where
@@ -4971,11 +5354,11 @@ impl Sm3TerrainRuntime {
 
         let mut pipe_cache: DetMap<TerrainPipelineKey, Option<Arc<CompiledSm3Pipeline>>> =
             DetMap::new();
-        // Real UE3 `TerrainComponent` has no `DynamicLightEnvironmentComponent` and uses its
-        // own baked `LightMap2D` + `ShadowMap2D` + full `SkyLight` (`AmbientColorAndSkyFactor.w = 1.0`).
-        // Applying `ShadowMode::Occluded` indoor mover zones to terrain zeroed `SkyLight` on
-        // indoor terrain floors (e.g., Claptrap's Place), dropping G/B by -13..-39.
-        let terrain_indoor_zones: &[[f32; 4]] = &[];
+        // Conservative cooked-data-driven roof-enclosure attenuation on terrain BasePass:
+        // unlike #1358's full zeroing (0.0), `generate_terrain_adapter_vs_wgsl_with_zones`
+        // clamps `o_sky_vis` to `[INDOOR_ENCLOSED_SKYLIGHT_FLOOR, 1.0]` and scales ONLY
+        // `AmbientColorAndSkyFactor.w`, preserving 100% of baked `LightMapTexture2D` irradiance
+        // and leaving outdoor terrain at `1.0` (`UNVERIFIED` against live `Borderlands2.exe`).
         let mut unique_pipelines = 0usize;
         let mut tex_view_cache: DetMap<(String, bool), Option<wgpu::TextureView>> = DetMap::new();
         let mut total_arena_bytes = 0usize;
@@ -5353,6 +5736,7 @@ impl Sm3TerrainRuntime {
                     lightmap_scale_0: layer.lightmap_scale_0,
                     lightmap_scale_1: layer.lightmap_scale_1,
                     use_raw_sky,
+                    shadow_factor: has_shadow && layer.shadow_factor,
                     ..Default::default()
                 };
                 built_layers.push(PendingLayer {
