@@ -3,6 +3,81 @@
 
 use super::*;
 
+/// Bounded per-drawer ephemeral Wave 9C VFX & screen-edge FX side state keyed by
+/// `Rc::as_ptr(&self.report) as usize` (100% safe Rust, stable across builder moves;
+/// **UNVERIFIED** host tunings).
+#[derive(Debug, Clone)]
+struct DrawerWave9cState {
+    last_foot_eye: Option<[f32; 3]>,
+    snow_stride_accum_uu: f32,
+    next_snow_footprint_is_left: bool,
+    barrel_heat: f32,
+    elemental_fx_override: Option<crate::down::ElementalScreenFxState>,
+}
+
+impl Default for DrawerWave9cState {
+    fn default() -> Self {
+        Self {
+            last_foot_eye: None,
+            snow_stride_accum_uu: 0.0,
+            next_snow_footprint_is_left: true,
+            barrel_heat: 0.0,
+            elemental_fx_override: None,
+        }
+    }
+}
+
+const MAX_DRAWER_WAVE9C_STATES: usize = 64;
+/// Horizontal walking stride spacing (uu) between alternating L/R snow footprints (`UNVERIFIED`).
+const SNOW_FOOTPRINT_STRIDE_WALK_UU: f32 = 120.0;
+/// Horizontal sprinting stride spacing (uu) between alternating L/R snow footprints (`UNVERIFIED`).
+const SNOW_FOOTPRINT_STRIDE_SPRINT_UU: f32 = 150.0;
+/// Single-frame horizontal jump threshold (uu) ignored as a teleport/respawn (`UNVERIFIED`).
+const SNOW_FOOTPRINT_TELEPORT_GUARD_UU: f32 = 300.0;
+/// Sustained-burst barrel heat decay rate per second (`UNVERIFIED`).
+const BARREL_HEAT_DECAY_PER_SEC: f32 = 0.28;
+/// Minimum barrel heat (`0.0..=1.0`) before sustained-burst heat smoke wisps emit (`UNVERIFIED`).
+const BARREL_HEAT_SMOKE_THRESHOLD: f32 = 0.42;
+
+static DRAWER_WAVE9C_STATES: OnceLock<std::sync::Mutex<BTreeMap<usize, DrawerWave9cState>>> =
+    OnceLock::new();
+
+fn drawer_wave9c_key(report: &Rc<RefCell<PlayDrawReport>>) -> usize {
+    Rc::as_ptr(report) as usize
+}
+
+fn with_drawer_wave9c_state<R>(
+    report: &Rc<RefCell<PlayDrawReport>>,
+    f: impl FnOnce(&mut DrawerWave9cState) -> R,
+) -> R {
+    let key = drawer_wave9c_key(report);
+    let map = DRAWER_WAVE9C_STATES.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        if !guard.contains_key(&key) && guard.len() >= MAX_DRAWER_WAVE9C_STATES
+            && let Some(&oldest) = guard.keys().next()
+        {
+            guard.remove(&oldest);
+        }
+        let state = guard.entry(key).or_default();
+        return f(state);
+    }
+    let mut fallback = DrawerWave9cState::default();
+    f(&mut fallback)
+}
+
+fn read_drawer_wave9c_state<R>(
+    report: &Rc<RefCell<PlayDrawReport>>,
+    f: impl FnOnce(Option<&DrawerWave9cState>) -> R,
+) -> R {
+    let key = drawer_wave9c_key(report);
+    if let Some(map) = DRAWER_WAVE9C_STATES.get()
+        && let Ok(guard) = map.lock()
+    {
+        return f(guard.get(&key));
+    }
+    f(None)
+}
+
 impl PlayDrawer {
     pub fn new(
         plan: DrawPlan,
@@ -808,19 +883,63 @@ impl PlayDrawer {
         self
     }
 
-    /// Attaches decoded [`crate::lighting::SceneLights`] when bounded `PostProcessVolume` actors exist
-    /// so per-camera spatial stacking (`SceneLights::post_process_for_camera`) updates
-    /// `renderer.post_process_mut()` smoothly without hijacking outdoor zones (lane W3-INTEGRATION-HOST,
-    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    /// Attaches decoded [`crate::lighting::SceneLights`] when bounded `PostProcessVolume` actors
+    /// or cooked volumetric `LightShafts` exist so per-camera spatial stacking
+    /// (`SceneLights::post_process_for_camera`) and crepuscular sun shafts
+    /// (`PostProcessPass::set_light_shafts`) update smoothly (lane W3-INTEGRATION-HOST / Wave 9C
+    /// `#1338`, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
     pub fn with_scene_lights_post_process(
         mut self,
         lights: crate::lighting::SceneLights,
     ) -> PlayDrawer {
-        if !lights.bounded_post_process_volumes.is_empty() {
+        if !lights.bounded_post_process_volumes.is_empty() || lights.light_shafts.is_some() {
+            if let Some(renderer) = self.renderer.as_mut() {
+                renderer
+                    .post_process_mut()
+                    .set_light_shafts(lights.light_shafts.clone().unwrap_or_default());
+            }
             self.bounded_pp_lights = Some(Box::new(lights));
             self.last_camera_post_process = None;
         }
         self
+    }
+
+    /// Returns the active cooked [`crate::lighting::LightShaftSettings`] from attached
+    /// `SceneLights` (`bounded_pp_lights` or `day_night.base_lights`), if any (Wave 9C `#1338`).
+    pub fn active_scene_light_shafts(&self) -> Option<crate::lighting::LightShaftSettings> {
+        self.bounded_pp_lights
+            .as_deref()
+            .and_then(|l| l.light_shafts.clone())
+            .or_else(|| {
+                self.day_night
+                    .as_ref()
+                    .and_then(|dn| dn.base_lights.light_shafts.clone())
+            })
+    }
+
+    /// Updates volumetric sun light-shaft settings live (including across map transitions) and
+    /// immediately forwards them into [`crate::postprocess::PostProcessPass::set_light_shafts`]
+    /// when `SceneRenderer` is attached (Wave 9C `#1338`; **UNVERIFIED**).
+    pub fn set_scene_light_shafts(
+        &mut self,
+        shafts: Option<crate::lighting::LightShaftSettings>,
+    ) {
+        let sanitized = shafts.as_ref().map(crate::lighting::LightShaftSettings::sanitized);
+        if let Some(lights) = self.bounded_pp_lights.as_deref_mut() {
+            lights.light_shafts = sanitized.clone();
+        } else if sanitized.is_some() {
+            let mut lights = crate::lighting::SceneLights::default();
+            lights.light_shafts = sanitized.clone();
+            self.bounded_pp_lights = Some(Box::new(lights));
+        }
+        if let Some(dn) = self.day_night.as_mut() {
+            dn.base_lights.light_shafts = sanitized.clone();
+        }
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer
+                .post_process_mut()
+                .set_light_shafts(sanitized.unwrap_or_default());
+        }
     }
 
     /// Evaluates bounded per-camera `PostProcessVolume` stacking for `eye` and applies it to
@@ -938,6 +1057,11 @@ impl PlayDrawer {
             let time_scale = dur / crate::daynight::DEFAULT_PANDORA_DAY_REAL_SECONDS;
             if base_lights.day_night.is_none() {
                 base_lights.day_night = Some(cycle.clone());
+            }
+            if let Some(shafts) = base_lights.light_shafts.as_ref()
+                && let Some(renderer) = self.renderer.as_mut()
+            {
+                renderer.post_process_mut().set_light_shafts(shafts.clone());
             }
             self.day_night = Some(DayNightRuntime {
                 base_lights: Box::new(base_lights),
@@ -2194,6 +2318,292 @@ impl PlayDrawer {
     /// Read-only access to the attached [`VfxRenderer`], if any.
     pub fn vfx_renderer(&self) -> Option<&VfxRenderer> {
         self.vfx_renderer.as_ref()
+    }
+
+    /// Read-only access to the attached [`BspRenderer`], if any (Wave 9C `#1334`).
+    pub fn bsp_renderer(&self) -> Option<&BspRenderer> {
+        self.bsp_renderer.as_ref()
+    }
+
+    /// Read-only access to live 3D [`VfxState`] (snow footprints, shell casings, barrel smoke,
+    /// tracers, decals; Wave 9C `#1340`).
+    pub fn vfx_state(&self) -> &VfxState {
+        &self.vfx_state
+    }
+
+    /// Sets or clears an explicit [`crate::down::ElementalScreenFxState`] override for headless
+    /// testing or direct external wiring (Wave 9C `#1336`; **UNVERIFIED**).
+    pub fn set_elemental_screen_fx_override(
+        &mut self,
+        state: Option<crate::down::ElementalScreenFxState>,
+    ) {
+        with_drawer_wave9c_state(&self.report, |s| {
+            s.elemental_fx_override = state.map(crate::down::ElementalScreenFxState::sanitized);
+        });
+    }
+
+    /// Builds the live sanitized [`crate::down::ElementalScreenFxState`] combining bridged player
+    /// elemental afflictions (`Fire`, `Shock`, `Corrosive`, `Slag`) with Maya's active Phaselock
+    /// Siren radial edge pulse and monotonic `world_time_sec` (Wave 9C `#1336`; **UNVERIFIED**).
+    pub fn build_elemental_screen_fx_state(&self) -> crate::down::ElementalScreenFxState {
+        if self.down_phase != DownPhase::Alive {
+            return crate::down::ElementalScreenFxState::inactive();
+        }
+        let world_time_sec = self.vfx_sim_time.as_secs_f32();
+        let mut state = read_drawer_wave9c_state(&self.report, |s| {
+            s.and_then(|st| st.elemental_fx_override)
+        })
+        .or_else(|| {
+            self.action_bridge
+                .as_ref()
+                .and_then(super::world_impl_a::read_bridged_elemental_screen_fx)
+        })
+        .unwrap_or_else(crate::down::ElementalScreenFxState::inactive);
+
+        // Merge live Maya Phaselock edge pulse from snapshot/VFX state whenever not already active
+        // in the bridged state so standalone drawers & direct snapshots animate Siren shimmer cleanly.
+        if !state.phaselock.is_active() {
+            let phaselock_frac = self
+                .vfx_state
+                .phaselock_orb()
+                .and_then(|orb| {
+                    (orb.remaining.is_finite() && orb.remaining > 0.0).then(|| {
+                        if orb.duration.is_finite() && orb.duration > 1e-4 {
+                            (orb.remaining / orb.duration).clamp(0.0, 1.0)
+                        } else {
+                            1.0
+                        }
+                    })
+                })
+                .or_else(|| {
+                    self.hud_skill_class.as_ref().and_then(|cls| {
+                        (cls.class_icon == crate::hud_movie::HudVaultHunterIcon::Siren)
+                            .then_some(cls.action_skill_active_frac)
+                            .flatten()
+                            .filter(|f| f.is_finite() && *f > 0.0)
+                    })
+                })
+                .or_else(|| {
+                    self.loadout_hud.as_ref().and_then(|lh| {
+                        lh.phaselock
+                            .active_target
+                            .is_some()
+                            .then_some(1.0_f32)
+                    })
+                })
+                .or_else(|| {
+                    self.hud.as_ref().and_then(|h| {
+                        h.phaselock
+                            .as_ref()
+                            .filter(|p| p.active_target.is_some())
+                            .map(|_| 1.0_f32)
+                    })
+                });
+            if let Some(rem_frac) = phaselock_frac {
+                let phase_cycle = if world_time_sec.is_finite() {
+                    (f64::from(world_time_sec) * f64::from(crate::down::PHASELOCK_PULSE_HZ))
+                        .rem_euclid(1.0) as f32
+                } else {
+                    0.0
+                };
+                // Smooth Siren intensity floor (UNVERIFIED host calibration).
+                let intensity = (0.45 + 0.55 * rem_frac.clamp(0.0, 1.0)).clamp(0.35, 1.0);
+                state = state.with_phaselock(intensity, rem_frac, phase_cycle);
+            }
+        }
+        state.with_time_sec(world_time_sec).sanitized()
+    }
+
+    /// Pushes live animated elemental affliction edge FX and Maya's Phaselock Siren radial edge
+    /// shimmer into `overlay` when active and alive (`Wave 9C #1336`; **UNVERIFIED**).
+    pub fn push_live_elemental_screen_fx(
+        &self,
+        overlay: &mut OverlayRenderer,
+        viewport: (u32, u32),
+    ) -> bool {
+        let state = self.build_elemental_screen_fx_state();
+        if !state.is_active() {
+            return false;
+        }
+        overlay.push_elemental_screen_fx(viewport, &state);
+        true
+    }
+
+    /// Records a single alternating left/right snow footprint at `(foot_pos, yaw_rad)` onto
+    /// `self.vfx_state`, returning `Some(is_left)` if spawned (Wave 9C `#1340`; **UNVERIFIED**).
+    pub fn record_player_snow_footstep(
+        &mut self,
+        foot_pos: [f32; 3],
+        yaw_rad: f32,
+    ) -> Option<bool> {
+        let is_left = with_drawer_wave9c_state(&self.report, |s| {
+            let cur = s.next_snow_footprint_is_left;
+            s.next_snow_footprint_is_left = !cur;
+            cur
+        });
+        if self.vfx_state.spawn_snow_footprint(foot_pos, yaw_rad, is_left) {
+            Some(is_left)
+        } else {
+            None
+        }
+    }
+
+    /// Tracks live player walking/sprinting strides on [`crate::audio::FootstepSurface::Snow`] and
+    /// spawns alternating L/R snow boot footprints via [`VfxState::spawn_snow_footprint`] (Wave 9C
+    /// `#1340`; **UNVERIFIED** host stride spacing).
+    pub fn step_live_player_snow_footprints(
+        &mut self,
+        snapshot: &Snapshot,
+        dt_sec: f32,
+    ) -> Option<bool> {
+        let Some(view) = snapshot.view.or(self.view) else {
+            return None;
+        };
+        let paused_or_inactive = snapshot.down_phase != DownPhase::Alive
+            || view.fly
+            || snapshot.pause_menu.is_some()
+            || snapshot.front_end_menu.is_some()
+            || snapshot.driving_vehicle_hud.is_some()
+            || !view.eye.iter().all(|c| c.is_finite());
+        if paused_or_inactive {
+            with_drawer_wave9c_state(&self.report, |s| {
+                s.last_foot_eye = None;
+                s.snow_stride_accum_uu = 0.0;
+            });
+            return None;
+        }
+        let stride_uu = if snapshot.player_sprinting {
+            SNOW_FOOTPRINT_STRIDE_SPRINT_UU
+        } else {
+            SNOW_FOOTPRINT_STRIDE_WALK_UU
+        };
+        let on_snow = snapshot.footstep_surface == crate::audio::FootstepSurface::Snow;
+        let maybe_foot = with_drawer_wave9c_state(&self.report, |s| {
+            let prev = s.last_foot_eye.replace(view.eye);
+            if !on_snow {
+                s.snow_stride_accum_uu = 0.0;
+                return None;
+            }
+            let prev = prev?;
+            let dx = view.eye[0] - prev[0];
+            let dy = view.eye[1] - prev[1];
+            let dz = view.eye[2] - prev[2];
+            let horiz = ow_core::num::sqrt_f64(
+                f64::from(dx) * f64::from(dx) + f64::from(dy) * f64::from(dy),
+            ) as f32;
+            let airborne = dz.abs() > 60.0
+                || (dt_sec.is_finite() && dt_sec > 1e-4 && (dz.abs() / dt_sec) > 85.0);
+            if !horiz.is_finite() || horiz > SNOW_FOOTPRINT_TELEPORT_GUARD_UU || airborne {
+                s.snow_stride_accum_uu = 0.0;
+                return None;
+            }
+            s.snow_stride_accum_uu += horiz;
+            if s.snow_stride_accum_uu >= stride_uu {
+                s.snow_stride_accum_uu = (s.snow_stride_accum_uu - stride_uu).min(stride_uu);
+                let is_left = s.next_snow_footprint_is_left;
+                s.next_snow_footprint_is_left = !is_left;
+                let eye_h = if snapshot.down_camera.eye_height_uu.is_finite()
+                    && snapshot.down_camera.eye_height_uu > 0.0
+                {
+                    snapshot.down_camera.eye_height_uu as f32
+                } else {
+                    crate::down::STANDING_EYE_HEIGHT as f32
+                };
+                let foot_z = view.eye[2]
+                    - (super::draw_world::PLAYER_CAPSULE_HALF_HEIGHT_UU as f32 + eye_h)
+                    + 1.5;
+                let yaw_rad =
+                    (f64::from(view.rotation.yaw) * std::f64::consts::TAU / 65536.0) as f32;
+                Some(([view.eye[0], view.eye[1], foot_z], yaw_rad, is_left))
+            } else {
+                None
+            }
+        });
+        if let Some((foot_pos, yaw_rad, is_left)) = maybe_foot
+            && self.vfx_state.spawn_snow_footprint(foot_pos, yaw_rad, is_left)
+        {
+            return Some(is_left);
+        }
+        None
+    }
+
+    /// Spawns live brass/hull shell casings from [`LoadoutVisuals::eject_socket_world_position`]
+    /// (with safe camera-space fallback) and sustained-burst barrel heat smoke via
+    /// [`VfxState::spawn_barrel_heat_smoke`] on player shots (Wave 9C `#1340`; **UNVERIFIED**).
+    pub fn step_live_weapon_casing_and_heat_vfx(
+        &mut self,
+        snapshot: &Snapshot,
+        active_muzzle: Option<[f32; 3]>,
+        dt_sec: f32,
+    ) -> (bool, bool) {
+        let clamped_dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.min(0.25)
+        } else {
+            0.0
+        };
+        let shot_fired = snapshot.shot.is_some_and(|s| s.this_frame) || !snapshot.shot_vfx.is_empty();
+        if !shot_fired {
+            if clamped_dt > 0.0 {
+                with_drawer_wave9c_state(&self.report, |s| {
+                    s.barrel_heat = (s.barrel_heat - BARREL_HEAT_DECAY_PER_SEC * clamped_dt).max(0.0);
+                });
+            }
+            return (false, false);
+        }
+        let Some(view) = self.view else {
+            return (false, false);
+        };
+        if !view.eye.iter().all(|c| c.is_finite()) {
+            return (false, false);
+        }
+        let [fwd, right, up] = rotator_axes(view.rotation);
+        let forward_dir = [fwd[0] as f32, fwd[1] as f32, fwd[2] as f32];
+        let family = snapshot
+            .shot_vfx
+            .first()
+            .map(|ev| ev.weapon_family)
+            .or_else(|| snapshot.loadout_hud.as_ref().map(|h| h.weapon_family))
+            .or_else(|| self.weapons.as_ref().map(LoadoutVisuals::active_family))
+            .unwrap_or(WeaponFamily::Pistol);
+        let eject_pos = self
+            .weapons
+            .as_ref()
+            .and_then(|w| w.eject_socket_world_position(&view))
+            .unwrap_or_else(|| {
+                [
+                    view.eye[0] + (fwd[0] * 30.0 + right[0] * 13.5 - up[0] * 8.0) as f32,
+                    view.eye[1] + (fwd[1] * 30.0 + right[1] * 13.5 - up[1] * 8.0) as f32,
+                    view.eye[2] + (fwd[2] * 30.0 + right[2] * 13.5 - up[2] * 8.0) as f32,
+                ]
+            });
+        let muzzle_pos = active_muzzle.unwrap_or_else(|| {
+            [
+                view.eye[0] + (fwd[0] * 48.0 + right[0] * 11.0 - up[0] * 10.0) as f32,
+                view.eye[1] + (fwd[1] * 48.0 + right[1] * 11.0 - up[1] * 10.0) as f32,
+                view.eye[2] + (fwd[2] * 48.0 + right[2] * 11.0 - up[2] * 10.0) as f32,
+            ]
+        });
+        let casing_ok = self
+            .vfx_state
+            .spawn_shell_casing(eject_pos, forward_dir, family);
+        let heat_step = match family {
+            WeaponFamily::Smg | WeaponFamily::AssaultRifle => 0.20_f32,
+            WeaponFamily::Pistol | WeaponFamily::Shotgun => 0.24_f32,
+            WeaponFamily::SniperRifle | WeaponFamily::Launcher => 0.30_f32,
+        };
+        let heat_after = with_drawer_wave9c_state(&self.report, |s| {
+            let cooled = (s.barrel_heat - BARREL_HEAT_DECAY_PER_SEC * clamped_dt).max(0.0);
+            s.barrel_heat = (cooled + heat_step).clamp(0.0, 1.0);
+            s.barrel_heat
+        });
+        let smoke_ok = if heat_after >= BARREL_HEAT_SMOKE_THRESHOLD {
+            let intensity = ((heat_after - 0.30) / 0.70).clamp(0.15, 1.0);
+            self.vfx_state
+                .spawn_barrel_heat_smoke(muzzle_pos, forward_dir, intensity)
+        } else {
+            false
+        };
+        (casing_ok, smoke_ok)
     }
 
     /// Pre-loads 3D `AkAmbientSound` placements into `PlayAudioBridge`'s spatial ambient loop manager.
@@ -3930,6 +4340,9 @@ impl PlayDrawer {
                 );
             }
             let mut wd3 = OverlayRenderer::new();
+            if !boss_card_active && self.down_phase == DownPhase::Alive {
+                let _ = self.push_live_elemental_screen_fx(&mut wd3, size);
+            }
             if !bl2_scope_ready
                 && let Some(ref scope) = resolved_scope_overlay
             {

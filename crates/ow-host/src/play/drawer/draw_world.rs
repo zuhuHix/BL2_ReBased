@@ -576,11 +576,49 @@ pub(in crate::play) fn draw_world(
     cooked: Option<&Path>,
 ) -> Result<(), String> {
     renderer.set_world_time_sec(world_elapsed_secs);
+    // Wave 9C (#1338): forward live world sun direction into PostProcessPass so radial crepuscular
+    // light shafts track active sun azimuth/elevation (and turn off cleanly at night / zero sun).
+    {
+        let sun_active = lighting.sun.iter().any(|&c| c.is_finite() && c > 1e-4);
+        let live_sun_dir = if sun_active {
+            let sd = lighting.sun_direction;
+            let len_sq = f64::from(sd[0]) * f64::from(sd[0])
+                + f64::from(sd[1]) * f64::from(sd[1])
+                + f64::from(sd[2]) * f64::from(sd[2]);
+            if sd.iter().all(|c| c.is_finite()) && len_sq.is_finite() && len_sq > 1e-6 {
+                let inv = 1.0 / sqrt_f64(len_sq);
+                Some([
+                    (f64::from(sd[0]) * inv) as f32,
+                    (f64::from(sd[1]) * inv) as f32,
+                    (f64::from(sd[2]) * inv) as f32,
+                ])
+            } else {
+                renderer.post_process().light_shafts().toward()
+            }
+        } else {
+            None
+        };
+        renderer
+            .post_process_mut()
+            .set_light_shaft_sun_direction(live_sun_dir);
+    }
     let scene_fmt = renderer.scene_color_format();
     let twilight_weight = lighting.fog.sky_twilight_weight.clamp(0.0, 1.0);
-    let draw_bsp = if let Some(bsp) = bsp_renderer.as_ref()
+    let prop_lighting = renderer.world_prop_lighting();
+    let (shadow_vp, shadow_params) = renderer.frame_directional_shadow(vp, view.eye, size);
+    let draw_bsp = if let Some(bsp) = bsp_renderer.as_mut()
         && bsp.batch_count() > 0
     {
+        // Wave 9C (#1334): ensure BSP binds SceneRenderer's real-time directional sun shadow map
+        // (including after map reload / dynamic BSP attach) and syncs the per-frame shadow matrix.
+        if !bsp.has_directional_shadow_map() {
+            bsp.set_directional_shadow_map(
+                device,
+                renderer.directional_shadow_view(),
+                renderer.directional_shadow_sampler(),
+            );
+        }
+        bsp.set_directional_shadow(shadow_vp, shadow_params);
         let cam = crate::bsp_draw::BspCameraUniform::new(*vp, view.eye);
         let mut light = lighting.to_bsp_uniform();
         light.fog = light.fog.with_twilight_weight(twilight_weight);
@@ -589,8 +627,6 @@ pub(in crate::play) fn draw_world(
     } else {
         false
     };
-    let prop_lighting = renderer.world_prop_lighting();
-    let (shadow_vp, shadow_params) = renderer.frame_directional_shadow(vp, view.eye, size);
     let prop_shadow = Some((
         renderer.directional_shadow_view(),
         renderer.directional_shadow_sampler(),
@@ -666,7 +702,9 @@ pub(in crate::play) fn draw_world(
         let [_, right_d, up_d] = rotator_axes(view.rotation);
         let right = [right_d[0] as f32, right_d[1] as f32, right_d[2] as f32];
         let up = [up_d[0] as f32, up_d[1] as f32, up_d[2] as f32];
-        if let Ok(quads) = vfx.update_with_ambient_and_actor_fx(
+        // Wave 9C (#1340): include Claptrap's live volumetric eye spotlight cones (suppressed
+        // automatically inside `StoryActorLayer` when blinded / Eye-Rip `ToggleEyeOff`).
+        if let Ok(quads) = vfx.update_with_ambient_actor_fx_and_cones(
             queue,
             vp,
             view.eye,
@@ -676,6 +714,7 @@ pub(in crate::play) fn draw_world(
             ambient_vfx,
             story_actors.active_glow_flares(),
             story_actors.active_ground_shadows(),
+            story_actors.active_eye_spotlight_cones(),
         ) {
             draw_vfx = quads > 0;
         }
@@ -691,33 +730,28 @@ pub(in crate::play) fn draw_world(
         podium_maya.set_active_vault_hunter(active_podium_class);
         // Match `SceneRenderer`'s Wave 8 HDR BasePass scale (`exposure = 1.0`) when drawing into
         // `Rgba16Float` HDR scene color so Maya's podium mesh is never triple-darkened by legacy
-        // SDR `1 / peak` exposure (`~0.327` on `Menumap`).
+        // SDR `1 / peak` exposure (`~0.327` on `Menumap`), using subtle studio key lighting that
+        // keeps skin/face readable without overblowing her chest (**UNVERIFIED** host calibration).
         let mut podium_lighting = *lighting;
         if scene_fmt == wgpu::TextureFormat::Rgba16Float
             && let Some((raw_u, raw_l)) = podium_lighting.fog.raw_sky
         {
             podium_lighting.exposure = 1.0;
-            // Warm Pandora rim-lit cel skin shading on `PlayerStandIn_2` matching `Menumap.upk`'s
-            // `PostProcessVolume_0` (`RimShader_Color = (0.47, 0.59, 0.83)`) + sunlit golden bounce
-            // so Maya's face & skin read warm instead of flat cold gray-white (**UNVERIFIED**).
             podium_lighting.sky_upper = [
-                (raw_u[0] * 0.96).max(0.46),
-                (raw_u[1] * 0.98).max(0.50),
-                (raw_u[2] * 1.02).max(0.56),
+                (raw_u[0] * 0.88).clamp(0.36, 0.72),
+                (raw_u[1] * 0.90).clamp(0.40, 0.76),
+                (raw_u[2] * 0.94).clamp(0.46, 0.84),
             ];
             podium_lighting.sky_lower = [
-                (raw_l[0] * 1.24).max(0.76),
-                (raw_l[1] * 1.04).max(0.56),
-                (raw_l[2] * 0.78).max(0.36),
+                (raw_l[0] * 0.92).clamp(0.34, 0.62),
+                (raw_l[1] * 0.84).clamp(0.28, 0.52),
+                (raw_l[2] * 0.72).clamp(0.22, 0.42),
             ];
             podium_lighting.sun = [
-                podium_lighting.sun[0] * 1.20,
-                podium_lighting.sun[1] * 1.03,
-                podium_lighting.sun[2] * 0.84,
+                (podium_lighting.sun[0] * 0.96).min(1.65),
+                (podium_lighting.sun[1] * 0.90).min(1.48),
+                (podium_lighting.sun[2] * 0.82).min(1.30),
             ];
-            if podium_lighting.rim_color().is_none() {
-                podium_lighting = podium_lighting.with_rim_color(Some([0.47, 0.59, 0.83]));
-            }
         }
         podium_maya.prepare_at_feet(
             device,
