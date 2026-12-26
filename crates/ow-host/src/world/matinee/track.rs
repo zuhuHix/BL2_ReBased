@@ -84,12 +84,13 @@ impl Curve {
         self.eval_or(t, [0.0; 3])
     }
 
-    /// The curve at time `t`, returning `default` when `keys` is empty.
+    /// The curve at time `t`, returning `default` when `keys` is empty (or `first.value` if `t` is non-finite;
+    /// `UNVERIFIED` host guard).
     pub fn eval_or(&self, t: f32, default: [f32; 3]) -> [f32; 3] {
         let (Some(first), Some(last)) = (self.keys.first(), self.keys.last()) else {
             return default;
         };
-        if self.keys.len() == 1 || t <= first.time {
+        if !t.is_finite() || self.keys.len() == 1 || t <= first.time {
             return first.value;
         }
         if t >= last.time {
@@ -239,12 +240,13 @@ pub struct FloatCurve {
 }
 
 impl FloatCurve {
-    /// Evaluates the float curve at time `t`, returning `default` when `keys` is empty.
+    /// Evaluates the float curve at time `t`, returning `default` when `keys` is empty (or `first.value` if `t`
+    /// is non-finite; `UNVERIFIED` host guard).
     pub fn eval_or(&self, t: f32, default: f32) -> f32 {
         let (Some(first), Some(last)) = (self.keys.first(), self.keys.last()) else {
             return default;
         };
-        if self.keys.len() == 1 || t <= first.time {
+        if !t.is_finite() || self.keys.len() == 1 || t <= first.time {
             return first.value;
         }
         if t >= last.time {
@@ -374,7 +376,7 @@ impl MoveTrack {
         let keys = &self.euler.keys;
         let rot = match (keys.first(), keys.last()) {
             (None, _) | (_, None) => Rotator::new(0, 0, 0),
-            (Some(first), _) if keys.len() == 1 || t <= first.time => {
+            (Some(first), _) if !t.is_finite() || keys.len() == 1 || t <= first.time => {
                 quat_to_rotator(axes_to_quat(&rotator_axes(euler_deg_to_rotator(first.value))))
             }
             (_, Some(last)) if t >= last.time => {
@@ -546,7 +548,10 @@ impl EventTrackInst {
         playing: bool,
         jump: bool,
     ) -> Vec<String> {
-        let last = self.last_update_position;
+        if !new_pos.is_finite() || !length.is_finite() {
+            return Vec::new();
+        }
+        let last = if self.last_update_position.is_finite() { self.last_update_position } else { 0.0 };
         let backwards = reverse || (jump && !playing && new_pos < last);
         let mut fired = Vec::new();
         if !backwards {
@@ -967,11 +972,19 @@ pub struct VisibilityTrack {
 pub struct VisibilityTrackInst {
     pub track: VisibilityTrack,
     pub last_update_position: f32,
+    /// `(position, backwards)` when the immediately preceding step actually fired a key sitting right on
+    /// `new_pos`, preventing consecutive ticks (or 0-dt hitches) from double-firing an inclusive-window
+    /// boundary key (such as `EVTA_Toggle` or a door/shovel visibility cue; `UNVERIFIED` host guard).
+    last_fired_boundary: Option<(f32, bool)>,
 }
 
 impl VisibilityTrackInst {
     pub fn new(track: VisibilityTrack) -> VisibilityTrackInst {
-        VisibilityTrackInst { track, last_update_position: 0.0 }
+        VisibilityTrackInst {
+            track,
+            last_update_position: 0.0,
+            last_fired_boundary: None,
+        }
     }
 
     /// Evaluates matching visibility keys for a step to `new_pos` (§5.1) and updates `last_update_position`.
@@ -985,19 +998,26 @@ impl VisibilityTrackInst {
         jump: bool,
         show_gore: bool,
     ) -> Vec<(VisibilityAction, VisibilityCondition, bool)> {
-        let last = self.last_update_position;
+        if !new_pos.is_finite() || !length.is_finite() {
+            return Vec::new();
+        }
+        let last = if self.last_update_position.is_finite() { self.last_update_position } else { 0.0 };
+        let safe_length = length.max(0.0);
         let backwards = (playing && reverse) || (jump && !playing && new_pos < last);
         let (mut low, high, dir_flag) = if backwards {
             let l = if new_pos == 0.0 { new_pos - 0.0001 } else { new_pos };
             (l, last, self.track.fire_backwards)
         } else {
-            let h = if new_pos == length { new_pos + 0.0001 } else { new_pos };
+            let h = if new_pos == safe_length { new_pos + 0.0001 } else { new_pos };
             (last, h, self.track.fire_forwards)
         };
-        if high < low {
+        let wrapped_low = high < low;
+        if wrapped_low {
             low = 0.0;
         }
+        let suppress_boundary = !jump && !wrapped_low && self.last_fired_boundary == Some((last, backwards));
         let mut out = Vec::new();
+        let mut fired_on_new_pos = false;
         if dir_flag && (!jump || self.track.fire_jumping_forwards) {
             let cond_ok = |c: VisibilityCondition| match c {
                 VisibilityCondition::Always => true,
@@ -1006,19 +1026,42 @@ impl VisibilityTrackInst {
             };
             if backwards {
                 for key in self.track.keys.iter().rev() {
+                    if !key.time.is_finite() {
+                        continue;
+                    }
+                    if suppress_boundary && key.time == last {
+                        continue;
+                    }
                     if low < key.time && key.time <= high && cond_ok(key.active_condition) {
                         out.push((key.action, key.active_condition, true));
+                        if key.time == new_pos {
+                            fired_on_new_pos = true;
+                        }
                     }
                 }
             } else {
                 for key in &self.track.keys {
+                    if !key.time.is_finite() {
+                        continue;
+                    }
+                    if suppress_boundary && key.time == last {
+                        continue;
+                    }
                     if low <= key.time && key.time <= high && cond_ok(key.active_condition) {
                         out.push((key.action, key.active_condition, false));
+                        if key.time == new_pos {
+                            fired_on_new_pos = true;
+                        }
                     }
                 }
             }
         }
         self.last_update_position = new_pos;
+        if fired_on_new_pos {
+            self.last_fired_boundary = Some((new_pos, backwards));
+        } else if jump || new_pos != last {
+            self.last_fired_boundary = None;
+        }
         out
     }
 }
@@ -1143,14 +1186,18 @@ impl ToggleTrackInst {
         playing: bool,
         jump: bool,
     ) -> Option<(ToggleAction, bool)> {
-        let last = self.last_update_position;
+        if !new_pos.is_finite() || !length.is_finite() {
+            return None;
+        }
+        let last = if self.last_update_position.is_finite() { self.last_update_position } else { 0.0 };
+        let safe_length = length.max(0.0);
         let backwards = (playing && reverse) || (jump && !playing && new_pos < last);
         let jump_ok = !jump || (self.track.fire_jumping_forwards && !backwards);
         let (mut low, high, dir_flag) = if backwards {
             let l = if new_pos == 0.0 { new_pos - 0.0001 } else { new_pos };
             (l, last, self.track.fire_backwards)
         } else {
-            let h = if new_pos == length { new_pos + 0.0001 } else { new_pos };
+            let h = if new_pos == safe_length { new_pos + 0.0001 } else { new_pos };
             (last, h, self.track.fire_forwards)
         };
         if high < low {
@@ -1668,7 +1715,10 @@ impl AkEventTrackInst {
         playing: bool,
         jump: bool,
     ) -> Vec<(f32, String)> {
-        let last = self.last_update_position;
+        if !new_pos.is_finite() || !length.is_finite() {
+            return Vec::new();
+        }
+        let last = if self.last_update_position.is_finite() { self.last_update_position } else { 0.0 };
         if jump {
             self.last_update_position = new_pos;
             return Vec::new();

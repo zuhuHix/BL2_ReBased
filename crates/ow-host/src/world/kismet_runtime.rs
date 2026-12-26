@@ -57,6 +57,19 @@ const MAX_GRAPH_DEPTH: usize = 32;
 /// Maximum total visited nodes during one `GearboxDialogGroup` walk (defense against dense graphs).
 pub const MAX_DIALOG_WALK_NODES: usize = 256;
 
+/// Maximum per-tick executions allowed for any single Kismet op `ObjRef` before breaking a tight cycle or
+/// re-entrant burst (`UNVERIFIED` host cycle/burst guard).
+pub const MAX_KISMET_OP_PULSES_PER_TICK: usize = 64;
+
+/// Maximum active DFS dispatch stack depth retained per tick (`UNVERIFIED` host depth cap).
+pub const MAX_KISMET_DISPATCH_DEPTH: usize = 64;
+
+/// Maximum queued pending input pulses buffered on any single Kismet op (`UNVERIFIED` host queue cap).
+pub const MAX_PENDING_INPUTS_PER_OP: usize = 64;
+
+/// Maximum deferred Matinee-to-Kismet callbacks drained in a single tick (`UNVERIFIED` host burst cap).
+pub const MAX_MATINEE_CALLBACKS_PER_TICK: usize = 256;
+
 /// Maximum queued delayed Kismet impulses retained simultaneously (prevents unbounded growth).
 pub const MAX_DELAYED_IMPULSES: usize = 1024;
 
@@ -303,6 +316,7 @@ pub struct KismetRuntimeService {
 /// Unified VM-native multi-sublevel Kismet runtime (`ParityMode::Off` only; UNVERIFIED in game).
 pub struct KismetRuntime {
     matinee: Rc<RefCell<MatineeRuntime>>,
+    dialog_pkg: Option<PackageId>,
     dialog: DialogSystem,
     captured_dialog_lines: Rc<RefCell<Vec<CapturedDialogLine>>>,
     /// Pending lifecycle flags queued by `LevelSequenceBringup` during map bring-up and drained on tick 1.
@@ -368,6 +382,16 @@ pub struct KismetRuntime {
     god_mode: Option<bool>,
     /// Bounded runtime telemetry.
     diagnostics: KismetRuntimeDiagnostics,
+    /// Per-op per-tick execution pulse cap (`UNVERIFIED` cycle/burst guard).
+    max_op_pulses_per_tick: usize,
+    /// Active DFS stack depth cap (`UNVERIFIED` dispatch depth guard).
+    max_dispatch_depth: usize,
+    /// Count of op activations dropped because a single op hit `max_op_pulses_per_tick` in one tick (`UNVERIFIED`).
+    op_pulse_cap_hits: u64,
+    /// Count of stack pushes refused because `stack.len()` reached `max_dispatch_depth` (`UNVERIFIED`).
+    dispatch_depth_cap_hits: u64,
+    /// Count of pending inputs dropped because an op's input queue reached [`MAX_PENDING_INPUTS_PER_OP`] (`UNVERIFIED`).
+    pending_inputs_dropped: u64,
     /// Optional execution trace (bounded to last 512 entries for debugging/tests).
     trace: VecDeque<String>,
 }
@@ -383,6 +407,34 @@ impl std::fmt::Debug for KismetRuntime {
     }
 }
 
+fn build_dialog_system(
+    dialog_pkg: Option<PackageId>,
+    captured: Rc<RefCell<Vec<CapturedDialogLine>>>,
+) -> DialogSystem {
+    let mut dialog = DialogSystem::new(dialog_pkg);
+    dialog.set_timed_line_player(move |line: &DialogLine| {
+        let event_name = leaf_of(&line.ak_event).to_string();
+        let speaker_hint = (!line.talker.is_empty()).then(|| leaf_of(&line.talker).to_string());
+        let output_delay_sec = sanitize_timer_sec(line.output_delay) as f32;
+        if let Ok(mut buf) = captured.try_borrow_mut() {
+            buf.push(CapturedDialogLine {
+                ak_event_id: line.ak_event_id,
+                event_name,
+                speaker_hint,
+                is_echo: line.echo,
+                output_delay_sec,
+                group_path: (!line.group.is_empty()).then(|| line.group.clone()),
+                tag_path: (!line.event_tag.is_empty()).then(|| line.event_tag.clone()),
+            });
+        }
+        line.ak_event_duration
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .map(|d| f64::from(d).clamp(MIN_DIALOG_PLAYER_DURATION_SEC, MAX_DIALOG_PLAYER_DURATION_SEC))
+            .unwrap_or_else(|| f64::from(DEFAULT_KISMET_DIALOG_DURATION_SEC))
+    });
+    dialog
+}
+
 impl KismetRuntime {
     /// Creates a new `KismetRuntime` wrapping `matinee` (switching it into Kismet-driven mode) and a bridged
     /// [`DialogSystem`] for `dialog_pkg`.
@@ -391,30 +443,10 @@ impl KismetRuntime {
             rt.set_kismet_driven(true);
         }
         let captured = Rc::new(RefCell::new(Vec::<CapturedDialogLine>::new()));
-        let mut dialog = DialogSystem::new(dialog_pkg);
-        let sink = Rc::clone(&captured);
-        dialog.set_timed_line_player(move |line: &DialogLine| {
-            let event_name = leaf_of(&line.ak_event).to_string();
-            let speaker_hint = (!line.talker.is_empty()).then(|| leaf_of(&line.talker).to_string());
-            let output_delay_sec = sanitize_timer_sec(line.output_delay) as f32;
-            if let Ok(mut buf) = sink.try_borrow_mut() {
-                buf.push(CapturedDialogLine {
-                    ak_event_id: line.ak_event_id,
-                    event_name,
-                    speaker_hint,
-                    is_echo: line.echo,
-                    output_delay_sec,
-                    group_path: (!line.group.is_empty()).then(|| line.group.clone()),
-                    tag_path: (!line.event_tag.is_empty()).then(|| line.event_tag.clone()),
-                });
-            }
-            line.ak_event_duration
-                .filter(|d| d.is_finite() && *d > 0.0)
-                .map(|d| f64::from(d).clamp(MIN_DIALOG_PLAYER_DURATION_SEC, MAX_DIALOG_PLAYER_DURATION_SEC))
-                .unwrap_or_else(|| f64::from(DEFAULT_KISMET_DIALOG_DURATION_SEC))
-        });
+        let dialog = build_dialog_system(dialog_pkg, Rc::clone(&captured));
         Self {
             matinee,
+            dialog_pkg,
             dialog,
             captured_dialog_lines: captured,
             pending_begin_play: false,
@@ -470,8 +502,119 @@ impl KismetRuntime {
             input_locked: None,
             god_mode: None,
             diagnostics: KismetRuntimeDiagnostics::default(),
+            max_op_pulses_per_tick: MAX_KISMET_OP_PULSES_PER_TICK,
+            max_dispatch_depth: MAX_KISMET_DISPATCH_DEPTH,
+            op_pulse_cap_hits: 0,
+            dispatch_depth_cap_hits: 0,
+            pending_inputs_dropped: 0,
             trace: VecDeque::new(),
         }
+    }
+
+    /// Configures the per-op per-tick execution pulse cap (clamped to `>= 1`; `UNVERIFIED` host guard).
+    pub fn with_max_op_pulses_per_tick(mut self, cap: usize) -> Self {
+        self.max_op_pulses_per_tick = cap.max(1);
+        self
+    }
+
+    /// Configures the active DFS dispatch stack depth cap (clamped to `>= 1`; `UNVERIFIED` host guard).
+    pub fn with_max_dispatch_depth(mut self, cap: usize) -> Self {
+        self.max_dispatch_depth = cap.max(1);
+        self
+    }
+
+    /// Count of op activations dropped because a single op exceeded `max_op_pulses_per_tick` (`UNVERIFIED`).
+    pub fn op_pulse_cap_hits(&self) -> u64 {
+        self.op_pulse_cap_hits
+    }
+
+    /// Count of stack pushes refused because `stack.len()` reached `max_dispatch_depth` (`UNVERIFIED`).
+    pub fn dispatch_depth_cap_hits(&self) -> u64 {
+        self.dispatch_depth_cap_hits
+    }
+
+    /// Count of queued inputs dropped because an op reached [`MAX_PENDING_INPUTS_PER_OP`] (`UNVERIFIED`).
+    pub fn pending_inputs_dropped(&self) -> u64 {
+        self.pending_inputs_dropped
+    }
+
+    /// Resets all dynamic runtime state (clock, impulse stack/queues, delayed heap, latent ops, Matinee
+    /// callbacks and `MatineeRuntime` state, `DialogSystem`, event trigger counts/timers, switch/gate/and-gate
+    /// state, camera fade, cinematic/input/god modes, frame output queues, lifecycle flags, trace, diagnostics,
+    /// and cycle/burst drop counters) for a clean map reload while keeping static indexed sequences intact
+    /// (`UNVERIFIED` host helper).
+    pub fn reset_runtime_state(&mut self) {
+        if let Ok(mut rt) = self.matinee.try_borrow_mut() {
+            rt.reset_runtime_state();
+        }
+        if let Ok(mut buf) = self.captured_dialog_lines.try_borrow_mut() {
+            buf.clear();
+        }
+        self.dialog = build_dialog_system(self.dialog_pkg, Rc::clone(&self.captured_dialog_lines));
+        self.pending_begin_play = false;
+        self.match_started_notified = false;
+        self.pending_level_startup = false;
+        self.pending_level_beginning = false;
+        self.pending_level_loaded = false;
+        self.startup_events_fired = false;
+        self.now = 0.0;
+        self.order = 0;
+        self.stack.clear();
+        self.pending_inputs.clear();
+        self.collected.clear();
+        self.delayed_queue.clear();
+        self.pending_matinee_callbacks.clear();
+        self.latent_ops.clear();
+        self.event_trigger_counts.clear();
+        self.event_last_trigger_time.clear();
+        self.switch_cursor.clear();
+        self.gate_open.clear();
+        self.gate_close_count.clear();
+        self.and_gate_fired_inputs.clear();
+        self.active_camera_fade = None;
+        self.frame_dialogs.clear();
+        self.frame_camera_fade_cmds.clear();
+        self.frame_training_messages.clear();
+        self.frame_collision_toggles.clear();
+        self.frame_population_cmds.clear();
+        self.frame_ai_cmds.clear();
+        self.frame_mission_cmds.clear();
+        self.frame_door_cmds.clear();
+        self.frame_visibility_overrides.clear();
+        self.frame_attachment_cmds.clear();
+        self.frame_switch_cmds.clear();
+        self.frame_material_scalar_cmds.clear();
+        self.frame_camera_shake_cmds.clear();
+        self.frame_movie_cmds.clear();
+        self.cinematic_mode = None;
+        self.input_locked = None;
+        self.god_mode = None;
+        self.diagnostics = KismetRuntimeDiagnostics::default();
+        self.op_pulse_cap_hits = 0;
+        self.dispatch_depth_cap_hits = 0;
+        self.pending_inputs_dropped = 0;
+        self.trace.clear();
+    }
+
+    /// Performs a full map-travel reset: calls [`Self::reset_runtime_state`] and clears all cached sequence,
+    /// op, variable, and dialog-group indices so no stale `ObjRef`s from a previous map survive travel
+    /// (`UNVERIFIED` host helper).
+    pub fn reset_for_map_travel(&mut self) {
+        self.reset_runtime_state();
+        self.sequences.clear();
+        self.ops.clear();
+        self.op_classes.clear();
+        self.op_outer.clear();
+        self.sub_sequences_by_name.clear();
+        self.level_loaded_events.clear();
+        self.level_startup_events.clear();
+        self.remote_events.clear();
+        self.mission_remote_events.clear();
+        self.custom_events.clear();
+        self.sequence_activated_events.clear();
+        self.events_by_originator.clear();
+        self.vars_by_seq_and_name.clear();
+        self.discovered_dialog_groups = None;
     }
 
     pub fn matinee(&self) -> Rc<RefCell<MatineeRuntime>> {
@@ -527,8 +670,20 @@ impl KismetRuntime {
     }
 
     /// Seeds the active camera fade state before Kismet ticks run (e.g. seeding a held white `1.0` screen fade on
-    /// new-game entry from `CharacterSelect` `FadeToWhite` so `SeqAct_CameraFade_2` inherits white cleanly).
-    pub fn seed_camera_fade(&mut self, state: KismetCameraFadeState) {
+    /// new-game entry from `CharacterSelect` `FadeToWhite` so `SeqAct_CameraFade_2` inherits white cleanly),
+    /// sanitizing non-finite floats cleanly (`UNVERIFIED` host guard).
+    pub fn seed_camera_fade(&mut self, mut state: KismetCameraFadeState) {
+        let clamp_alpha = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        state.alpha = clamp_alpha(state.alpha);
+        state.from_alpha = clamp_alpha(state.from_alpha);
+        state.to_alpha = clamp_alpha(state.to_alpha);
+        state.duration_sec = sanitize_timer_sec(f64::from(state.duration_sec)) as f32;
+        state.elapsed_sec = sanitize_timer_sec(f64::from(state.elapsed_sec)) as f32;
+        for c in &mut state.color {
+            if !c.is_finite() {
+                *c = 0.0;
+            }
+        }
         self.active_camera_fade = Some(state);
     }
 
@@ -1153,13 +1308,22 @@ impl KismetRuntime {
         }
 
         let dt_f64 = f64::from(dt);
-        self.now += dt_f64;
+        if self.now.is_finite() {
+            self.now += dt_f64;
+        } else {
+            self.now = dt_f64;
+        }
 
         let mut tick_steps = 0usize;
         let mut budget_exceeded_this_tick = false;
+        let mut op_pulses: DetMap<ObjRef, usize> = DetMap::new();
 
-        // 0. Drain any Matinee callbacks deferred from a previous budget-exhausted tick.
-        while let Some((op, desc)) = self.pending_matinee_callbacks.pop_front() {
+        // 0. Drain deferred Matinee callbacks from a previous budget-exhausted tick (bounded per tick; UNVERIFIED).
+        let mut drained_callbacks = 0usize;
+        while drained_callbacks < MAX_MATINEE_CALLBACKS_PER_TICK
+            && let Some((op, desc)) = self.pending_matinee_callbacks.pop_front()
+        {
+            drained_callbacks += 1;
             self.diagnostics.matinee_event_callbacks =
                 self.diagnostics.matinee_event_callbacks.saturating_add(1);
             self.push_trace(format!("matinee(deferred) {} -> '{desc}'", object_leaf_name(&vm.space, op)));
@@ -1171,8 +1335,8 @@ impl KismetRuntime {
         self.drain_captured_dialog_lines();
         self.step_latent_ops(vm, dt_f64);
 
-        // 2. Run queued & due impulses (DFS, strictly bounded by MAX_KISMET_IMPULSES_PER_TICK).
-        self.drain_impulses(vm, &mut tick_steps, &mut budget_exceeded_this_tick);
+        // 2. Run queued & due impulses (DFS, strictly bounded by MAX_KISMET_IMPULSES_PER_TICK and per-op pulse cap).
+        self.drain_impulses(vm, &mut tick_steps, &mut budget_exceeded_this_tick, &mut op_pulses);
 
         // 3. Tick MatineeRuntime and route any fired outputs (Completed, Reversed, InterpTrackEvent) straight back
         //    into Kismet on the same frame — or defer to next tick if this tick already exhausted its impulse budget!
@@ -1220,7 +1384,7 @@ impl KismetRuntime {
                     self.push_trace(format!("matinee {} -> '{desc}'", object_leaf_name(&vm.space, op)));
                     self.fire_named_output(vm, op, &desc);
                 }
-                self.drain_impulses(vm, &mut tick_steps, &mut budget_exceeded_this_tick);
+                self.drain_impulses(vm, &mut tick_steps, &mut budget_exceeded_this_tick, &mut op_pulses);
             }
         }
 
@@ -1231,7 +1395,8 @@ impl KismetRuntime {
     pub fn flush_impulses(&mut self, vm: &mut Vm) {
         let mut steps = 0usize;
         let mut exceeded = false;
-        self.drain_impulses(vm, &mut steps, &mut exceeded);
+        let mut op_pulses: DetMap<ObjRef, usize> = DetMap::new();
+        self.drain_impulses(vm, &mut steps, &mut exceeded, &mut op_pulses);
     }
 
     fn drain_captured_dialog_lines(&mut self) -> usize {
@@ -1327,13 +1492,36 @@ impl KismetRuntime {
                     }
                 }
                 LatentOp::CameraFade { op: _, state } => {
-                    state.elapsed_sec = (state.elapsed_sec + dt as f32).min(state.duration_sec.max(0.0));
-                    let t = if state.duration_sec > 1e-5 {
-                        (state.elapsed_sec / state.duration_sec).clamp(0.0, 1.0)
+                    let safe_duration = if state.duration_sec.is_finite() && state.duration_sec > 0.0 {
+                        state.duration_sec
+                    } else {
+                        0.0
+                    };
+                    let safe_elapsed = if state.elapsed_sec.is_finite() && state.elapsed_sec >= 0.0 {
+                        state.elapsed_sec
+                    } else {
+                        0.0
+                    };
+                    let safe_from = if state.from_alpha.is_finite() {
+                        state.from_alpha.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let safe_to = if state.to_alpha.is_finite() {
+                        state.to_alpha.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    state.duration_sec = safe_duration;
+                    state.from_alpha = safe_from;
+                    state.to_alpha = safe_to;
+                    state.elapsed_sec = (safe_elapsed + dt as f32).min(safe_duration);
+                    let t = if safe_duration > 1e-5 {
+                        (state.elapsed_sec / safe_duration).clamp(0.0, 1.0)
                     } else {
                         1.0
                     };
-                    state.alpha = (state.from_alpha + (state.to_alpha - state.from_alpha) * t).clamp(0.0, 1.0);
+                    state.alpha = (safe_from + (safe_to - safe_from) * t).clamp(0.0, 1.0);
                     self.active_camera_fade = Some(state.clone());
                     if t >= 1.0 {
                         if !state.hold_when_finished {
@@ -1353,22 +1541,10 @@ impl KismetRuntime {
         vm: &mut Vm,
         tick_steps: &mut usize,
         budget_exceeded_this_tick: &mut bool,
+        op_pulses: &mut DetMap<ObjRef, usize>,
     ) {
         self.apply_collected(&vm.space);
         loop {
-            // Pull all due delayed impulses from the min-heap into the DFS stack (O(log N) per pop).
-            while let Some(top) = self.delayed_queue.peek() {
-                if top.due > self.now {
-                    break;
-                }
-                if let Some(due) = self.delayed_queue.pop() {
-                    self.queue_impulse(&vm.space, due.op, due.input);
-                }
-            }
-
-            let Some(&op) = self.stack.last() else {
-                return;
-            };
             if *tick_steps >= MAX_KISMET_IMPULSES_PER_TICK {
                 if !*budget_exceeded_this_tick {
                     *budget_exceeded_this_tick = true;
@@ -1382,13 +1558,38 @@ impl KismetRuntime {
                 self.collected.clear();
                 return;
             }
-            *tick_steps += 1;
-            self.diagnostics.impulses_executed = self.diagnostics.impulses_executed.saturating_add(1);
+            // Pull all due delayed impulses from the min-heap into the DFS stack (O(log N) per pop).
+            while let Some(top) = self.delayed_queue.peek() {
+                if top.due > self.now {
+                    break;
+                }
+                if let Some(due) = self.delayed_queue.pop() {
+                    self.queue_impulse(&vm.space, due.op, due.input);
+                }
+            }
+
+            let Some(&op) = self.stack.last() else {
+                return;
+            };
             self.stack.pop();
 
             let Some(input_idx) = self.pending_inputs.get_mut(&op).and_then(VecDeque::pop_front) else {
                 continue;
             };
+
+            // Per-op cycle / re-entrant burst cap (`UNVERIFIED`): breaks tight op loops cleanly without
+            // clearing the stack or starving unrelated ops on the same tick.
+            let pulse_count = op_pulses.entry(op).or_insert(0);
+            if *pulse_count >= self.max_op_pulses_per_tick {
+                self.op_pulse_cap_hits = self.op_pulse_cap_hits.saturating_add(1);
+                self.diagnostics.record_error("kismet_op_pulse_cap_exceeded");
+                self.pending_inputs.remove(&op);
+                continue;
+            }
+            *pulse_count += 1;
+
+            *tick_steps += 1;
+            self.diagnostics.impulses_executed = self.diagnostics.impulses_executed.saturating_add(1);
 
             if input_idx == EVENT_ALL_OUTPUTS {
                 let count = match read(&vm.space, op, "OutputLinks") {
@@ -1399,29 +1600,42 @@ impl KismetRuntime {
                     self.fire_output_index(vm, op, out_i);
                 }
             } else if input_idx <= EVENT_SINGLE_OUTPUT_BASE {
-                let out_i = (EVENT_SINGLE_OUTPUT_BASE - input_idx) as usize;
-                self.fire_output_index(vm, op, out_i);
+                if let Some(out_i) = EVENT_SINGLE_OUTPUT_BASE
+                    .checked_sub(input_idx)
+                    .and_then(|v| usize::try_from(v).ok())
+                {
+                    self.fire_output_index(vm, op, out_i);
+                }
             } else {
                 self.execute_op(vm, op, input_idx);
             }
 
             // Re-queue if this op has another pending activation (UE3 A4 steps 6-7).
             if self.pending_inputs.get(&op).is_some_and(|q| !q.is_empty()) && !self.stack.contains(&op) {
-                self.stack.push(op);
+                if self.stack.len() < self.max_dispatch_depth {
+                    self.stack.push(op);
+                } else {
+                    self.dispatch_depth_cap_hits = self.dispatch_depth_cap_hits.saturating_add(1);
+                    self.diagnostics.record_error("kismet_dispatch_depth_exceeded");
+                }
             }
             self.apply_collected(&vm.space);
         }
     }
 
     fn push_delayed(&mut self, due: f64, op: ObjRef, input: i32) {
-        if !due.is_finite() {
+        if !(due.is_finite() && self.now.is_finite()) {
+            return;
+        }
+        let max_due = self.now + MAX_KISMET_TIMER_SEC;
+        if !(max_due.is_finite() && self.now <= max_due) {
             return;
         }
         if self.delayed_queue.len() >= MAX_DELAYED_IMPULSES {
             self.diagnostics.record_error("delayed_queue_full");
             return;
         }
-        let clamped_due = due.clamp(self.now, self.now + MAX_KISMET_TIMER_SEC);
+        let clamped_due = due.clamp(self.now, max_due);
         let order = self.order;
         self.order = self.order.wrapping_add(1);
         self.delayed_queue.push(DelayedImpulse {
@@ -1436,9 +1650,20 @@ impl KismetRuntime {
         if input >= 0 && input_is_disabled(space, op, input) {
             return;
         }
-        self.pending_inputs.entry(op).or_default().push_back(input);
+        let queue = self.pending_inputs.entry(op).or_default();
+        if queue.len() >= MAX_PENDING_INPUTS_PER_OP {
+            self.pending_inputs_dropped = self.pending_inputs_dropped.saturating_add(1);
+            self.diagnostics.record_error("kismet_pending_inputs_overflow");
+            return;
+        }
+        queue.push_back(input);
         if !self.stack.contains(&op) {
-            self.stack.push(op);
+            if self.stack.len() < self.max_dispatch_depth {
+                self.stack.push(op);
+            } else {
+                self.dispatch_depth_cap_hits = self.dispatch_depth_cap_hits.saturating_add(1);
+                self.diagnostics.record_error("kismet_dispatch_depth_exceeded");
+            }
         }
     }
 
@@ -1451,12 +1676,23 @@ impl KismetRuntime {
             if input >= 0 && input_is_disabled(space, op, input) {
                 continue;
             }
-            self.pending_inputs.entry(op).or_default().push_back(input);
+            let queue = self.pending_inputs.entry(op).or_default();
+            if queue.len() >= MAX_PENDING_INPUTS_PER_OP {
+                self.pending_inputs_dropped = self.pending_inputs_dropped.saturating_add(1);
+                self.diagnostics.record_error("kismet_pending_inputs_overflow");
+                continue;
+            }
+            queue.push_back(input);
         }
         // Push in reverse link order so the first link's target sits on top of the DFS stack.
         for &(op, _) in links.iter().rev() {
             if self.pending_inputs.get(&op).is_some_and(|q| !q.is_empty()) && !self.stack.contains(&op) {
-                self.stack.push(op);
+                if self.stack.len() < self.max_dispatch_depth {
+                    self.stack.push(op);
+                } else {
+                    self.dispatch_depth_cap_hits = self.dispatch_depth_cap_hits.saturating_add(1);
+                    self.diagnostics.record_error("kismet_dispatch_depth_exceeded");
+                }
             }
         }
     }
@@ -4419,6 +4655,19 @@ pub fn peek_diagnostics(vm: &Vm) -> KismetRuntimeDiagnostics {
     kismet_runtime_of(vm)
         .and_then(|rt| rt.try_borrow().ok().map(|g| g.diagnostics().clone()))
         .unwrap_or_default()
+}
+
+/// Resets dynamic runtime state on the VM's installed [`KismetRuntime`] (and its nested `MatineeRuntime`)
+/// for a clean map reload. Returns `true` if a runtime was installed and reset (`UNVERIFIED` host helper).
+pub fn reset_kismet_runtime_state(vm: &Vm) -> bool {
+    kismet_runtime_of(vm)
+        .and_then(|rt| {
+            rt.try_borrow_mut().ok().map(|mut g| {
+                g.reset_runtime_state();
+                true
+            })
+        })
+        .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------------------------------------------

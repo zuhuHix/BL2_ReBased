@@ -3493,10 +3493,12 @@ pub mod physics_collision;
 
 pub use mission_bridge::{
     ActiveMissionSnapshot, BehaviorDispatchEffect, DiscoveredMissionAsset, MissionBridgeEvent,
-    MissionDiscoveryReport, ObjectiveProgressSnapshot, WorldMissionBridge, install_world_mission_bridge,
-    world_mission_bridge,
+    MissionBridgeQueueStats, MissionDiscoveryReport, ObjectiveProgressSnapshot, WorldMissionBridge,
+    install_world_mission_bridge, world_mission_bridge,
 };
-pub use physics_collision::{LevelCollisionProvider, install_level_collision_provider};
+pub use physics_collision::{
+    LevelCollisionProvider, StepUpSweepResult, install_level_collision_provider, sanitize_surface_normal,
+};
 
 #[cfg(test)]
 mod tests;
