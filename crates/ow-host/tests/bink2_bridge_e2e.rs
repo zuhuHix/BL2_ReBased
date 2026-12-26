@@ -83,6 +83,149 @@ fn find_python_exe() -> Option<PathBuf> {
     None
 }
 
+/// Source for a tiny dependency-free native mock OWB2 bridge binary.
+/// Compiling this once with `rustc` eliminates Python interpreter cold-start latency
+/// (which can exceed 10 s on heavily loaded Windows CI runners).
+const MOCK_OWB2_RS: &str = r#"
+use std::io::Write;
+use std::time::Duration;
+
+fn write_header(out: &mut impl Write, magic: &[u8; 4], ver: u32, w: u32, h: u32, n: u32, num: u32, den: u32) {
+    let mut buf = [0u8; 28];
+    buf[0..4].copy_from_slice(magic);
+    buf[4..8].copy_from_slice(&ver.to_le_bytes());
+    buf[8..12].copy_from_slice(&w.to_le_bytes());
+    buf[12..16].copy_from_slice(&h.to_le_bytes());
+    buf[16..20].copy_from_slice(&n.to_le_bytes());
+    buf[20..24].copy_from_slice(&num.to_le_bytes());
+    buf[24..28].copy_from_slice(&den.to_le_bytes());
+    let _ = out.write_all(&buf);
+    let _ = out.flush();
+}
+
+fn main() {
+    let mode = std::env::args().nth(1).unwrap_or_default();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+
+    match mode.as_str() {
+        "good4" => {
+            let (w, h, n) = (16usize, 12usize, 4u32);
+            write_header(&mut out, b"OWB2", 1, w as u32, h as u32, n, 30, 1);
+            let mut frame = vec![0u8; w * h * 4];
+            for i in 0..n {
+                let px = [(10 + i * 50) as u8, (20 + i * 40) as u8, (200 - i * 30) as u8, 255];
+                for chunk in frame.chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&px);
+                }
+                let _ = out.write_all(&frame);
+                let _ = out.flush();
+            }
+        }
+        "infinite" => {
+            let (w, h) = (16usize, 12usize);
+            write_header(&mut out, b"OWB2", 1, w as u32, h as u32, 1000, 30, 1);
+            let mut frame = vec![0u8; w * h * 4];
+            let mut i = 0u32;
+            loop {
+                let px = [(i.wrapping_mul(17) & 0xFF) as u8, 80, 190, 255];
+                for chunk in frame.chunks_exact_mut(4) {
+                    chunk.copy_from_slice(&px);
+                }
+                if out.write_all(&frame).is_err() || out.flush().is_err() {
+                    break;
+                }
+                i = i.wrapping_add(1);
+            }
+        }
+        "bad_magic" => write_header(&mut out, b"NOPE", 1, 16, 12, 4, 30, 1),
+        "bad_version" => write_header(&mut out, b"OWB2", 99, 16, 12, 4, 30, 1),
+        "bad_dims" => write_header(&mut out, b"OWB2", 1, 4097, 12, 4, 30, 1),
+        "truncated" => {
+            let _ = out.write_all(b"OWB2\x01\x00");
+            let _ = out.flush();
+        }
+        "stall" => {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        _ => std::process::exit(2),
+    }
+}
+"#;
+
+const MOCK_OWB2_PY: &str = r#"import struct, sys, time
+
+mode = sys.argv[1]
+out = sys.stdout.buffer
+
+if mode == "good4":
+    w, h, n = 16, 12, 4
+    out.write(struct.pack("<4s6I", b"OWB2", 1, w, h, n, 30, 1))
+    out.flush()
+    for i in range(n):
+        px = bytes([10 + i * 50, 20 + i * 40, 200 - i * 30, 255])
+        out.write(px * (w * h))
+        out.flush()
+elif mode == "infinite":
+    w, h = 16, 12
+    out.write(struct.pack("<4s6I", b"OWB2", 1, w, h, 1000, 30, 1))
+    out.flush()
+    i = 0
+    while True:
+        px = bytes([(i * 17) & 0xFF, 80, 190, 255])
+        try:
+            out.write(px * (w * h))
+            out.flush()
+        except BrokenPipeError:
+            break
+        i += 1
+elif mode == "bad_magic":
+    out.write(struct.pack("<4s6I", b"NOPE", 1, 16, 12, 4, 30, 1))
+    out.flush()
+elif mode == "bad_version":
+    out.write(struct.pack("<4s6I", b"OWB2", 99, 16, 12, 4, 30, 1))
+    out.flush()
+elif mode == "bad_dims":
+    out.write(struct.pack("<4s6I", b"OWB2", 1, 4097, 12, 4, 30, 1))
+    out.flush()
+elif mode == "truncated":
+    out.write(b"OWB2\x01\x00")
+    out.flush()
+elif mode == "stall":
+    time.sleep(30)
+"#;
+
+/// Builds a native mock OWB2 subprocess binary using `rustc` (falling back to Python if `rustc`
+/// is unavailable). Returns `(program, prefix_args)`.
+fn build_mock_owb2_cmd(dir: &Path) -> Option<(PathBuf, Vec<OsString>)> {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| OsString::from("rustc"));
+    let src_path = dir.join("mock_owb2.rs");
+    let exe_name = if cfg!(windows) {
+        "mock_owb2.exe"
+    } else {
+        "mock_owb2"
+    };
+    let bin_path = dir.join(exe_name);
+    if fs::write(&src_path, MOCK_OWB2_RS).is_ok() {
+        let compiled = std::process::Command::new(&rustc)
+            .arg("--edition=2021")
+            .arg("-O")
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .status()
+            .is_ok_and(|s| s.success());
+        if compiled && bin_path.is_file() {
+            return Some((bin_path, Vec::new()));
+        }
+    }
+
+    let python = find_python_exe()?;
+    let py_path = dir.join("mock_owb2.py");
+    fs::write(&py_path, MOCK_OWB2_PY).ok()?;
+    Some((python, vec![OsString::from(py_path)]))
+}
+
 #[test]
 fn parse_bink2_header_enforces_strict_bounds() {
     let valid_angel = synthetic_kb2_header(*b"KB2j", 187, 960, 540, 30000, 1001, 0);
@@ -317,60 +460,17 @@ fn bink2_graceful_fallback_returns_unsupported_bink2_without_spawning() {
 
 #[test]
 fn synthetic_owb2_subprocess_streams_frames_rejects_bad_headers_and_stops_cleanly() {
-    let Some(python) = find_python_exe() else {
-        eprintln!("[bink2_bridge_e2e] skipping subprocess wire test: python not on PATH");
+    let dir = temp_test_dir("wire");
+    let Some((mock_prog, prefix_args)) = build_mock_owb2_cmd(&dir) else {
+        eprintln!("[bink2_bridge_e2e] skipping subprocess wire test: neither rustc nor python available");
+        let _ = fs::remove_dir_all(&dir);
         return;
     };
 
-    let dir = temp_test_dir("wire");
-    let mock_script = dir.join("mock_owb2.py");
-    fs::write(
-        &mock_script,
-        r#"import struct, sys
-
-mode = sys.argv[1]
-out = sys.stdout.buffer
-
-if mode == "good4":
-    w, h, n = 16, 12, 4
-    out.write(struct.pack("<4s6I", b"OWB2", 1, w, h, n, 30, 1))
-    out.flush()
-    for i in range(n):
-        px = bytes([10 + i * 50, 20 + i * 40, 200 - i * 30, 255])
-        out.write(px * (w * h))
-        out.flush()
-elif mode == "infinite":
-    w, h = 16, 12
-    out.write(struct.pack("<4s6I", b"OWB2", 1, w, h, 1000, 30, 1))
-    out.flush()
-    i = 0
-    while True:
-        px = bytes([(i * 17) & 0xFF, 80, 190, 255])
-        try:
-            out.write(px * (w * h))
-            out.flush()
-        except BrokenPipeError:
-            break
-        i += 1
-elif mode == "bad_magic":
-    out.write(struct.pack("<4s6I", b"NOPE", 1, 16, 12, 4, 30, 1))
-    out.flush()
-elif mode == "bad_version":
-    out.write(struct.pack("<4s6I", b"OWB2", 99, 16, 12, 4, 30, 1))
-    out.flush()
-elif mode == "bad_dims":
-    out.write(struct.pack("<4s6I", b"OWB2", 1, 4097, 12, 4, 30, 1))
-    out.flush()
-elif mode == "truncated":
-    out.write(b"OWB2\x01\x00")
-    out.flush()
-"#,
-    )
-    .unwrap();
-
     let run_mode = |mode: &str, opts: BinkVideoOptions| {
-        let args = vec![OsString::from(&mock_script), OsString::from(mode)];
-        BinkStream::open_owb2_subprocess(&python, &args, Path::new("synthetic.bik"), opts)
+        let mut args = prefix_args.clone();
+        args.push(OsString::from(mode));
+        BinkStream::open_owb2_subprocess(&mock_prog, &args, Path::new("synthetic.bik"), opts)
     };
 
     // 1. Valid 4-frame OWB2 stream: verify exact dimensions, RGBA bytes, pacing, and EOF.
@@ -461,19 +561,18 @@ fn resolve_movie_handles_non_ascii_stems_without_panicking() {
 
 #[test]
 fn owb2_header_read_timeout_kills_and_reaps_stalled_subprocess() {
-    let Some(python) = find_python_exe() else {
-        eprintln!("[bink2_bridge_e2e] skipping timeout test: python not on PATH");
+    let dir = temp_test_dir("timeout");
+    let Some((mock_prog, mut args)) = build_mock_owb2_cmd(&dir) else {
+        eprintln!("[bink2_bridge_e2e] skipping timeout test: neither rustc nor python available");
+        let _ = fs::remove_dir_all(&dir);
         return;
     };
-
-    let dir = temp_test_dir("timeout");
-    let stall_script = dir.join("stall_owb2.py");
-    fs::write(&stall_script, "import time\ntime.sleep(30)\n").unwrap();
+    args.push(OsString::from("stall"));
 
     let start = Instant::now();
     let res = BinkStream::open_owb2_subprocess_with_timeout(
-        &python,
-        &[OsString::from(&stall_script)],
+        &mock_prog,
+        &args,
         Path::new("stalled.bik"),
         BinkVideoOptions::oneshot_silent(),
         Duration::from_millis(250),
