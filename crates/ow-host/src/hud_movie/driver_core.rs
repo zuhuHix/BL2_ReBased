@@ -1597,6 +1597,8 @@ impl Bl2HudDriver {
             self.sync_denied_toast_from_state(player, None, false)?;
             self.sync_hud_toast_item(player, None, false)?;
             self.sync_minimap_extra_overlay(player, false, None)?;
+            self.sync_target_enemy_proc_icons(player, false, ElementalProcMask::EMPTY)?;
+            self.sync_boss_enemy_proc_icons(player, false, ElementalProcMask::EMPTY)?;
             self.sync_reload_prompt(player, state, true)?;
             return Ok(());
         }
@@ -2365,6 +2367,19 @@ impl Bl2HudDriver {
         };
         self.sync_target_enemy_bar(player, effective_target, state.target_enemy_is_badass)?;
         self.sync_boss_enemy_bar(player, state.boss_enemy.as_ref())?;
+        // Wave 37: crisp elemental proc icon strips beside `p1.ring` and `p1.bossModule`
+        // (visual colors/layout **UNVERIFIED** against running `Borderlands2.exe`).
+        let proc_icons_allowed = state.hud_booted && !health_bootup_in_flight;
+        self.sync_target_enemy_proc_icons(
+            player,
+            proc_icons_allowed && effective_target.is_some(),
+            state.target_enemy_procs,
+        )?;
+        self.sync_boss_enemy_proc_icons(
+            player,
+            proc_icons_allowed && state.boss_enemy.is_some(),
+            state.boss_enemy_procs,
+        )?;
 
         // 17. Native BL2 story HUD clips (Lane STORY-A1; diff-cached for 0 extra AVM1 calls when unchanged).
         //     Keep `WorldDiscovery` and `MissionNotifications` cleanly suppressed while `p1.init` `"health"`
