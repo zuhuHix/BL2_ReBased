@@ -731,8 +731,11 @@ pub fn filter_first_hour_stations(
         .collect();
 
     matched.sort_by(|&a, &b| {
-        let la = &stations[a].entry;
-        let lb = &stations[b].entry;
+        let (Some(sa), Some(sb)) = (stations.get(a), stations.get(b)) else {
+            return a.cmp(&b);
+        };
+        let la = &sa.entry;
+        let lb = &sb.entry;
         la.story_order_rank()
             .cmp(&lb.story_order_rank())
             .then_with(|| {
@@ -1736,8 +1739,11 @@ pub fn sort_station_indices(
     match mode {
         FastTravelSliceSortMode::StoryOrder => {
             indices.sort_by(|&a, &b| {
-                let la = &stations[a].entry;
-                let lb = &stations[b].entry;
+                let (Some(sa), Some(sb)) = (stations.get(a), stations.get(b)) else {
+                    return a.cmp(&b);
+                };
+                let la = &sa.entry;
+                let lb = &sb.entry;
                 la.story_order_rank()
                     .cmp(&lb.story_order_rank())
                     .then_with(|| {
@@ -1750,8 +1756,9 @@ pub fn sort_station_indices(
         }
         FastTravelSliceSortMode::SanctuaryFirst => {
             indices.sort_by(|&a, &b| {
-                let sa = &stations[a];
-                let sb = &stations[b];
+                let (Some(sa), Some(sb)) = (stations.get(a), stations.get(b)) else {
+                    return a.cmp(&b);
+                };
                 sb.is_sanctuary()
                     .cmp(&sa.is_sanctuary())
                     .then_with(|| sb.entry.is_current.cmp(&sa.entry.is_current))
@@ -1767,15 +1774,19 @@ pub fn sort_station_indices(
         }
         FastTravelSliceSortMode::Alphabetical => {
             indices.sort_by(|&a, &b| {
-                let da = stations[a].entry.display_name.to_ascii_lowercase();
-                let db = stations[b].entry.display_name.to_ascii_lowercase();
+                let (Some(sa), Some(sb)) = (stations.get(a), stations.get(b)) else {
+                    return a.cmp(&b);
+                };
+                let da = sa.entry.display_name.to_ascii_lowercase();
+                let db = sb.entry.display_name.to_ascii_lowercase();
                 da.cmp(&db).then_with(|| a.cmp(&b))
             });
         }
         FastTravelSliceSortMode::DiscoveredFirst => {
             indices.sort_by(|&a, &b| {
-                let sa = &stations[a];
-                let sb = &stations[b];
+                let (Some(sa), Some(sb)) = (stations.get(a), stations.get(b)) else {
+                    return a.cmp(&b);
+                };
                 sb.discovered
                     .cmp(&sa.discovered)
                     .then_with(|| sa.discovery_order.cmp(&sb.discovery_order))
@@ -1804,7 +1815,7 @@ pub fn fast_travel_menu_state_from_stations(
     let ordered = sort_station_indices(stations, sort_mode, false, false);
     let locations: Vec<FastTravelLocationEntry> = ordered
         .into_iter()
-        .map(|idx| stations[idx].entry.clone())
+        .filter_map(|idx| stations.get(idx).map(|st| st.entry.clone()))
         .collect();
     let selected = locations
         .iter()
@@ -1833,7 +1844,9 @@ pub fn fast_travel_menu_state_from_stations_with_locked(
     let mut locations = Vec::with_capacity(ordered.len());
     let mut locked_ids = BTreeSet::new();
     for idx in ordered {
-        let st = &stations[idx];
+        let Some(st) = stations.get(idx) else {
+            continue;
+        };
         if st.destination_status() == FastTravelDestinationStatus::Locked {
             locked_ids.insert(st.entry.id.clone());
         }
@@ -1907,7 +1920,7 @@ pub fn move_selection_skipping_locked(
         .position(|&i| i == current)
         .unwrap_or(0) as i64;
     let next_pos = (pos + i64::from(delta)).rem_euclid(selectable.len() as i64) as usize;
-    Some(selectable[next_pos])
+    selectable.get(next_pos).copied()
 }
 
 /// Classifies `loc` into a deterministic [`FastTravelChapter`] progression bucket (`UNVERIFIED`).
@@ -2226,7 +2239,9 @@ impl FastTravelMenuState {
         let cur_idx = self.selected.min(self.locations.len().saturating_sub(1));
         let pos = order.iter().position(|&idx| idx == cur_idx).unwrap_or(0) as i64;
         let next_pos = (pos + i64::from(delta)).rem_euclid(len) as usize;
-        self.selected = order[next_pos];
+        if let Some(&next_idx) = order.get(next_pos) {
+            self.selected = next_idx;
+        }
     }
 
     /// Toggles [`Self::sort_mode`] between game order and alphabetical order.
@@ -2311,8 +2326,11 @@ impl FastTravelMenuState {
         let mut indices: Vec<usize> = (0..self.locations.len()).collect();
         if self.sort_mode == FastTravelSortMode::Alphabetical {
             indices.sort_by(|&a, &b| {
-                let da = self.locations[a].display_name.to_ascii_lowercase();
-                let db = self.locations[b].display_name.to_ascii_lowercase();
+                let (Some(la), Some(lb)) = (self.locations.get(a), self.locations.get(b)) else {
+                    return a.cmp(&b);
+                };
+                let da = la.display_name.to_ascii_lowercase();
+                let db = lb.display_name.to_ascii_lowercase();
                 da.cmp(&db).then_with(|| a.cmp(&b))
             });
         }
@@ -2327,22 +2345,29 @@ impl FastTravelMenuState {
         match sort {
             FastTravelBrowseSort::StoryOrder => {
                 indices.sort_by(|&a, &b| {
-                    let ra = self.locations[a].story_order_rank();
-                    let rb = self.locations[b].story_order_rank();
+                    let (Some(la), Some(lb)) = (self.locations.get(a), self.locations.get(b)) else {
+                        return a.cmp(&b);
+                    };
+                    let ra = la.story_order_rank();
+                    let rb = lb.story_order_rank();
                     ra.cmp(&rb).then_with(|| a.cmp(&b))
                 });
             }
             FastTravelBrowseSort::Alphabetical => {
                 indices.sort_by(|&a, &b| {
-                    let da = self.locations[a].display_name.to_ascii_lowercase();
-                    let db = self.locations[b].display_name.to_ascii_lowercase();
+                    let (Some(la), Some(lb)) = (self.locations.get(a), self.locations.get(b)) else {
+                        return a.cmp(&b);
+                    };
+                    let da = la.display_name.to_ascii_lowercase();
+                    let db = lb.display_name.to_ascii_lowercase();
                     da.cmp(&db).then_with(|| a.cmp(&b))
                 });
             }
             FastTravelBrowseSort::ActiveMissions => {
                 indices.sort_by(|&a, &b| {
-                    let la = &self.locations[a];
-                    let lb = &self.locations[b];
+                    let (Some(la), Some(lb)) = (self.locations.get(a), self.locations.get(b)) else {
+                        return a.cmp(&b);
+                    };
                     lb.has_active_missions()
                         .cmp(&la.has_active_missions())
                         .then_with(|| lb.has_turn_in_mission().cmp(&la.has_turn_in_mission()))
@@ -2396,12 +2421,13 @@ impl FastTravelMenuState {
         }
         order
             .into_iter()
-            .filter(|&idx| {
-                let loc = &self.locations[idx];
-                loc.display_name.to_ascii_lowercase().contains(&needle)
+            .filter_map(|idx| {
+                let loc = self.locations.get(idx)?;
+                (loc.display_name.to_ascii_lowercase().contains(&needle)
                     || loc.outpost_name.to_ascii_lowercase().contains(&needle)
                     || loc.category.to_ascii_lowercase().contains(&needle)
-                    || loc.biome().label().to_ascii_lowercase().contains(&needle)
+                    || loc.biome().label().to_ascii_lowercase().contains(&needle))
+                .then_some(idx)
             })
             .collect()
     }
@@ -2410,8 +2436,9 @@ impl FastTravelMenuState {
     pub fn group_indices_by_biome(&self) -> Vec<(MapBiomeKind, Vec<usize>)> {
         let mut groups: DetMap<MapBiomeKind, Vec<usize>> = DetMap::new();
         for idx in self.display_order_indices() {
-            let biome = self.locations[idx].biome();
-            groups.entry(biome).or_default().push(idx);
+            if let Some(loc) = self.locations.get(idx) {
+                groups.entry(loc.biome()).or_default().push(idx);
+            }
         }
         groups.into_iter().collect()
     }
@@ -2421,8 +2448,10 @@ impl FastTravelMenuState {
     pub fn group_indices_by_chapter(&self) -> Vec<FastTravelChapterGroup> {
         let mut groups: BTreeMap<FastTravelChapter, Vec<usize>> = BTreeMap::new();
         for idx in self.display_order_indices() {
-            let chapter = classify_destination_chapter(&self.locations[idx]);
-            groups.entry(chapter).or_default().push(idx);
+            if let Some(loc) = self.locations.get(idx) {
+                let chapter = classify_destination_chapter(loc);
+                groups.entry(chapter).or_default().push(idx);
+            }
         }
         groups
             .into_iter()
@@ -2441,8 +2470,9 @@ impl FastTravelMenuState {
         match sort {
             FastTravelSliceSortMode::StoryOrder => {
                 indices.sort_by(|&a, &b| {
-                    let la = &self.locations[a];
-                    let lb = &self.locations[b];
+                    let (Some(la), Some(lb)) = (self.locations.get(a), self.locations.get(b)) else {
+                        return a.cmp(&b);
+                    };
                     la.story_order_rank()
                         .cmp(&lb.story_order_rank())
                         .then_with(|| {
@@ -2455,8 +2485,9 @@ impl FastTravelMenuState {
             }
             FastTravelSliceSortMode::SanctuaryFirst => {
                 indices.sort_by(|&a, &b| {
-                    let la = &self.locations[a];
-                    let lb = &self.locations[b];
+                    let (Some(la), Some(lb)) = (self.locations.get(a), self.locations.get(b)) else {
+                        return a.cmp(&b);
+                    };
                     is_sanctuary_destination(lb)
                         .cmp(&is_sanctuary_destination(la))
                         .then_with(|| lb.is_current.cmp(&la.is_current))
@@ -2471,8 +2502,11 @@ impl FastTravelMenuState {
             }
             FastTravelSliceSortMode::Alphabetical => {
                 indices.sort_by(|&a, &b| {
-                    let da = self.locations[a].display_name.to_ascii_lowercase();
-                    let db = self.locations[b].display_name.to_ascii_lowercase();
+                    let (Some(la), Some(lb)) = (self.locations.get(a), self.locations.get(b)) else {
+                        return a.cmp(&b);
+                    };
+                    let da = la.display_name.to_ascii_lowercase();
+                    let db = lb.display_name.to_ascii_lowercase();
                     da.cmp(&db).then_with(|| a.cmp(&b))
                 });
             }
@@ -2542,6 +2576,127 @@ pub struct FastTravelBootReport {
     pub has_tooltips: bool,
     pub has_close_button: bool,
     pub has_sort_button: bool,
+}
+
+/// Scaleform boot lifecycle state for [`Bl2FastTravelMovieDriver`] (`UNVERIFIED` host diagnostic
+/// state).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FastTravelBootState {
+    /// Waiting within [`FAST_TRAVEL_PREWARM_FRAMES`] for the SWF frames to finish loading.
+    #[default]
+    Pending,
+    /// `FastTravelStation.swf` finished booting with the root `teleport` clip present.
+    SwfReady,
+    /// Frame loading exceeded [`FAST_TRAVEL_PREWARM_FRAMES`] (`UNVERIFIED` host-side boot budget
+    /// threshold); fallback UI renderer should take over.
+    FallbackTimeout,
+    /// The SWF finished loading frames without the required root `teleport` clip; fallback UI
+    /// renderer took over cleanly.
+    FallbackMissingClip,
+}
+
+impl FastTravelBootState {
+    /// Stable diagnostic label for logs, telemetry, and fallback overlays.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            FastTravelBootState::Pending => "pending",
+            FastTravelBootState::SwfReady => "swf_ready",
+            FastTravelBootState::FallbackTimeout => "fallback_timeout",
+            FastTravelBootState::FallbackMissingClip => "fallback_missing_clip",
+        }
+    }
+
+    /// True when the driver has entered a non-blank fallback state.
+    pub const fn is_fallback(self) -> bool {
+        matches!(
+            self,
+            FastTravelBootState::FallbackTimeout | FastTravelBootState::FallbackMissingClip
+        )
+    }
+}
+
+/// Structured boot diagnostics and fallback telemetry for [`Bl2FastTravelMovieDriver`].
+///
+/// The boot budget threshold (`budget_frames`, defaulting to [`FAST_TRAVEL_PREWARM_FRAMES`]) is
+/// an `UNVERIFIED` host-side threshold so a stalled or stripped SWF can never silently leave a
+/// blank screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FastTravelBootDiagnostics {
+    pub state: FastTravelBootState,
+    pub ticks_elapsed: u32,
+    /// `UNVERIFIED` host-side boot frame budget (`FAST_TRAVEL_PREWARM_FRAMES`).
+    pub budget_frames: u32,
+    pub frames_loaded_ok: bool,
+    pub placeholder_fallback_fields: Vec<String>,
+    pub placeholder_fallback_count: u32,
+    pub missing_clips: Vec<String>,
+    pub fallback_active: bool,
+    pub fallback_reason: Option<String>,
+}
+
+impl Default for FastTravelBootDiagnostics {
+    fn default() -> Self {
+        Self {
+            state: FastTravelBootState::Pending,
+            ticks_elapsed: 0,
+            budget_frames: FAST_TRAVEL_PREWARM_FRAMES,
+            frames_loaded_ok: false,
+            placeholder_fallback_fields: Vec::new(),
+            placeholder_fallback_count: 0,
+            missing_clips: Vec::new(),
+            fallback_active: false,
+            fallback_reason: None,
+        }
+    }
+}
+
+impl FastTravelBootDiagnostics {
+    /// True once `FastTravelStation.swf` booted cleanly with root `teleport` present.
+    pub const fn is_ready(&self) -> bool {
+        matches!(self.state, FastTravelBootState::SwfReady) && !self.fallback_active
+    }
+
+    /// True while still waiting within `budget_frames`.
+    pub const fn is_pending(&self) -> bool {
+        matches!(self.state, FastTravelBootState::Pending) && !self.fallback_active
+    }
+
+    /// True when timeout or missing-clip fallback is active.
+    pub const fn is_fallback(&self) -> bool {
+        self.fallback_active || self.state.is_fallback()
+    }
+
+    /// Records that `field_path` triggered `needs_placeholder_fallback` (`""` or `"$<..."`).
+    pub fn record_placeholder_fallback(&mut self, field_path: &str) {
+        self.placeholder_fallback_count = self.placeholder_fallback_count.saturating_add(1);
+        let trimmed = field_path.trim();
+        if !trimmed.is_empty() && !self.placeholder_fallback_fields.iter().any(|f| f == trimmed) {
+            self.placeholder_fallback_fields.push(trimmed.to_string());
+        }
+    }
+
+    /// Records a missing Scaleform clip detected during boot.
+    pub fn record_missing_clip(&mut self, clip_path: &str) {
+        let trimmed = clip_path.trim();
+        if !trimmed.is_empty() && !self.missing_clips.iter().any(|c| c == trimmed) {
+            self.missing_clips.push(trimmed.to_string());
+        }
+    }
+
+    /// Single-line diagnostic summary suitable for logs and fallback HUD banners.
+    pub fn summary(&self) -> String {
+        let reason = self.fallback_reason.as_deref().unwrap_or("none");
+        format!(
+            "state={} ticks={}/{} fallback={} placeholders={} missing={} reason={}",
+            self.state.as_str(),
+            self.ticks_elapsed,
+            self.budget_frames,
+            self.fallback_active,
+            self.placeholder_fallback_count,
+            self.missing_clips.len(),
+            reason
+        )
+    }
 }
 
 /// One rendered row in `teleport.listPanel` (`sel1..sel13`), matching real BL2's interleaved
@@ -2845,15 +3000,15 @@ pub fn build_fast_travel_display_rows(
         return state
             .display_order_indices()
             .into_iter()
-            .map(|loc_idx| {
-                let loc = &state.locations[loc_idx];
-                FastTravelDisplayRow::Location {
+            .filter_map(|loc_idx| {
+                let loc = state.locations.get(loc_idx)?;
+                Some(FastTravelDisplayRow::Location {
                     location_index: loc_idx,
                     formatted_label: format!("{indent}{}", loc.display_name),
                     outpost_blob: resolve_map_blob_name(&loc.outpost_name, &loc.id),
                     is_current: loc.is_current,
                     is_waypoint: loc.is_waypoint,
-                }
+                })
             })
             .collect();
     }
@@ -2883,7 +3038,9 @@ pub fn build_fast_travel_display_rows(
             .iter()
             .position(|existing| existing.eq_ignore_ascii_case(&sec))
         {
-            section_buckets[pos].push(loc_idx);
+            if let Some(bucket) = section_buckets.get_mut(pos) {
+                bucket.push(loc_idx);
+            }
         } else {
             section_order.push(sec);
             section_buckets.push(vec![loc_idx]);
@@ -2906,7 +3063,9 @@ pub fn build_fast_travel_display_rows(
     for (label, indices) in section_order.into_iter().zip(section_buckets) {
         rows.push(FastTravelDisplayRow::SectionHeader { label });
         for loc_idx in indices {
-            let loc = &state.locations[loc_idx];
+            let Some(loc) = state.locations.get(loc_idx) else {
+                continue;
+            };
             rows.push(FastTravelDisplayRow::Location {
                 location_index: loc_idx,
                 formatted_label: format!("{FAST_TRAVEL_LOCATION_INDENT}{}", loc.display_name),
@@ -3322,6 +3481,7 @@ pub struct Bl2FastTravelMovieDriver {
     movie: MovieHandle,
     booted: bool,
     boot_report: FastTravelBootReport,
+    boot_diagnostics: FastTravelBootDiagnostics,
     tilt: Menu3dTilt,
     scroll_top: usize,
     hovered: Option<FastTravelClickTarget>,
@@ -3367,6 +3527,7 @@ impl Bl2FastTravelMovieDriver {
             movie,
             booted: false,
             boot_report: FastTravelBootReport::default(),
+            boot_diagnostics: FastTravelBootDiagnostics::default(),
             tilt: Menu3dTilt::from_movie_pose(
                 DEFAULT_FAST_TRAVEL_Y_ROTATION_DEG,
                 FAST_TRAVEL_STAGE_WIDTH * 0.5,
@@ -3419,6 +3580,140 @@ impl Bl2FastTravelMovieDriver {
     /// Clip availability detected during [`Self::boot`].
     pub const fn boot_report(&self) -> FastTravelBootReport {
         self.boot_report
+    }
+
+    /// Structured boot diagnostics and fallback telemetry (`UNVERIFIED` host budget).
+    pub fn boot_diagnostics(&self) -> &FastTravelBootDiagnostics {
+        &self.boot_diagnostics
+    }
+
+    /// True when Fast Travel has entered structured fallback UI mode (timeout or missing clip).
+    pub const fn is_fallback_active(&self) -> bool {
+        self.boot_diagnostics.fallback_active
+    }
+
+    /// Transitions the driver into structured fallback UI mode and populates fallback list/sort/
+    /// close hitboxes so keyboard, gamepad, and pointer navigation across all stations stay live.
+    pub fn enter_fallback_mode(
+        &mut self,
+        state: FastTravelBootState,
+        reason: impl Into<String>,
+        menu_state: &FastTravelMenuState,
+    ) {
+        let resolved_state = if state.is_fallback() {
+            state
+        } else {
+            FastTravelBootState::FallbackTimeout
+        };
+        let reason_str = reason.into();
+        self.boot_diagnostics.state = resolved_state;
+        self.boot_diagnostics.fallback_active = true;
+        self.boot_diagnostics.fallback_reason = Some(if reason_str.trim().is_empty() {
+            "fast travel entered fallback UI without explicit reason".to_string()
+        } else {
+            reason_str
+        });
+        self.populate_fallback_hit_rects(menu_state);
+    }
+
+    /// Rebuilds deterministic fallback hitboxes (`FALLBACK_LIST_*`, `FALLBACK_SORT_RECT`,
+    /// `FALLBACK_CLOSE_RECT`) without querying AVM1 so navigation works cleanly when SWF clips are
+    /// absent or timed out.
+    pub fn populate_fallback_hit_rects(&mut self, state: &FastTravelMenuState) {
+        self.hit_rects.clear();
+        self.hit_row_slots.clear();
+        if !state.open {
+            return;
+        }
+        let include_headers =
+            should_emit_dlc_section_headers(state, self.dlc_section_headers_override);
+        let display_rows = build_fast_travel_display_rows(state, include_headers);
+        let max_scroll = display_rows.len().saturating_sub(FAST_TRAVEL_VISIBLE_ROWS);
+        self.scroll_top = self.scroll_top.min(max_scroll);
+        let end = self
+            .scroll_top
+            .saturating_add(FAST_TRAVEL_VISIBLE_ROWS)
+            .min(display_rows.len());
+        for (slot, disp_idx) in (self.scroll_top..end).enumerate() {
+            let Some(loc_idx) = display_rows.get(disp_idx).and_then(|r| r.location_index()) else {
+                continue;
+            };
+            let y0 = FALLBACK_LIST_Y0 + (slot as f32) * FALLBACK_LIST_ROW_PITCH;
+            self.hit_rects.push(FastTravelHitRect {
+                target: FastTravelClickTarget::LocationRow(loc_idx),
+                screen_rect: [
+                    FALLBACK_LIST_X0,
+                    y0,
+                    FALLBACK_LIST_X1,
+                    y0 + FALLBACK_LIST_ROW_HEIGHT,
+                ],
+            });
+            self.hit_row_slots.push(Some(slot));
+        }
+        self.hit_rects.push(FastTravelHitRect {
+            target: FastTravelClickTarget::SortButton,
+            screen_rect: FALLBACK_SORT_RECT,
+        });
+        self.hit_row_slots.push(None);
+        self.hit_rects.push(FastTravelHitRect {
+            target: FastTravelClickTarget::CloseButton,
+            screen_rect: FALLBACK_CLOSE_RECT,
+        });
+        self.hit_row_slots.push(None);
+    }
+
+    /// Runs [`Self::boot`] and enters structured fallback UI mode (with populated fallback
+    /// hitboxes) instead of propagating an error if the boot budget expires.
+    pub fn boot_or_fallback(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        state: &FastTravelMenuState,
+    ) -> FastTravelBootReport {
+        if self.booted || self.boot_diagnostics.fallback_active {
+            if self.boot_diagnostics.fallback_active {
+                self.populate_fallback_hit_rects(state);
+            }
+            return self.boot_report;
+        }
+        match self.boot(player) {
+            Ok(report) => {
+                if self.boot_diagnostics.fallback_active {
+                    self.populate_fallback_hit_rects(state);
+                }
+                report
+            }
+            Err(err) => {
+                let fallback_state = if self.boot_diagnostics.state.is_fallback() {
+                    self.boot_diagnostics.state
+                } else {
+                    FastTravelBootState::FallbackTimeout
+                };
+                self.enter_fallback_mode(fallback_state, err.to_string(), state);
+                self.boot_report
+            }
+        }
+    }
+
+    /// Resets boot flags, diagnostics, hitboxes, scroll/selection caches, and pending confirmation
+    /// state cleanly when reopening Fast Travel or traveling to a new map.
+    pub fn reset_for_reopen(&mut self) {
+        self.booted = false;
+        self.boot_report = FastTravelBootReport::default();
+        self.boot_diagnostics = FastTravelBootDiagnostics::default();
+        self.scroll_top = 0;
+        self.hovered = None;
+        self.hit_rects.clear();
+        self.hit_row_slots.clear();
+        self.confirm_prompt = None;
+        self.last_catalog_hash = None;
+        self.last_sort_mode = None;
+        self.last_state_hash = None;
+        self.last_open = None;
+        self.intro_tweens_settled = false;
+        self.clip_presence_cache.clear();
+        self.settle_frames_remaining = 0;
+        self.last_frames_stepped = 0;
+        self.reset_granular_push_caches();
     }
 
     /// Current stage-space 3D perspective tilt (`teleport._yrotation`, default `6.0 deg`).
@@ -3562,7 +3857,9 @@ impl Bl2FastTravelMovieDriver {
         } else {
             state.selected.min(state.locations.len() - 1)
         };
-        let loc = &state.locations[idx];
+        let Some(loc) = state.locations.get(idx) else {
+            return Err(FastTravelTravelRefusal::Locked);
+        };
         match self.destination_status_for(loc) {
             FastTravelDestinationStatus::CurrentLocation => {
                 Err(FastTravelTravelRefusal::CurrentLocation)
@@ -3661,7 +3958,9 @@ impl Bl2FastTravelMovieDriver {
         // Clamp (not wrap) on wheel scroll, matching real BL2 `ScrollLocationListUp`/`Down`.
         let next_pos = (cur_pos + i64::from(delta_rows))
             .clamp(0, (selectable.len() as i64) - 1) as usize;
-        state.selected = selectable[next_pos];
+        if let Some(&next_idx) = selectable.get(next_pos) {
+            state.selected = next_idx;
+        }
         let slice = fast_travel_viewport_slice(
             &rows,
             state.selected,
@@ -3687,9 +3986,12 @@ impl Bl2FastTravelMovieDriver {
         if self.booted {
             return Ok(self.boot_report);
         }
+        self.boot_diagnostics = FastTravelBootDiagnostics::default();
 
         let mut loaded_ok = false;
         for _ in 0..FAST_TRAVEL_PREWARM_FRAMES {
+            self.boot_diagnostics.ticks_elapsed =
+                self.boot_diagnostics.ticks_elapsed.saturating_add(1);
             let total = self.get_number(player, "_totalframes")?;
             let loaded = self.get_number(player, "_framesloaded")?;
             if total.is_finite() && total > 0.0 && loaded.is_finite() && loaded >= total {
@@ -3699,11 +4001,16 @@ impl Bl2FastTravelMovieDriver {
             let _ = player.advance(self.movie, 1.0 / 24.0)?;
         }
         if !loaded_ok {
-            return Err(MovieError::Backend(
+            let reason =
                 "FastTravelStation movie did not finish loading frames within boot budget"
-                    .to_string(),
-            ));
+                    .to_string();
+            self.boot_diagnostics.state = FastTravelBootState::FallbackTimeout;
+            self.boot_diagnostics.frames_loaded_ok = false;
+            self.boot_diagnostics.fallback_active = true;
+            self.boot_diagnostics.fallback_reason = Some(reason.clone());
+            return Err(MovieError::Backend(reason));
         }
+        self.boot_diagnostics.frames_loaded_ok = true;
 
         // Advance to frame `"teleport"` (frame 3 in real `FastTravelStation.swf`).
         let total = self.get_number(player, "_totalframes")?;
@@ -3732,6 +4039,34 @@ impl Bl2FastTravelMovieDriver {
             has_teleport && self.clip_exists(player, "teleport.pcCloseButton")?;
         let has_sort_button =
             has_list_panel && self.clip_exists(player, "teleport.listPanel.pcSortButton")?;
+
+        if !has_teleport {
+            self.boot_diagnostics.record_missing_clip("teleport");
+        } else {
+            if !has_list_panel {
+                self.boot_diagnostics
+                    .record_missing_clip("teleport.listPanel");
+            }
+            if !has_location_missions {
+                self.boot_diagnostics
+                    .record_missing_clip("teleport.locationMissions");
+            }
+            if !has_maps {
+                self.boot_diagnostics.record_missing_clip("teleport.maps");
+            }
+            if !has_tooltips {
+                self.boot_diagnostics
+                    .record_missing_clip("teleport.tooltips");
+            }
+            if !has_close_button {
+                self.boot_diagnostics
+                    .record_missing_clip("teleport.pcCloseButton");
+            }
+            if has_list_panel && !has_sort_button {
+                self.boot_diagnostics
+                    .record_missing_clip("teleport.listPanel.pcSortButton");
+            }
+        }
 
         if self.clip_exists(player, "ring")? {
             let _ = self.set_number(player, "ring._alpha", FAST_TRAVEL_RING_ALPHA);
@@ -3771,6 +4106,16 @@ impl Bl2FastTravelMovieDriver {
                     "WHILE YOU'RE THERE...",
                 );
             }
+            self.boot_diagnostics.state = FastTravelBootState::SwfReady;
+            self.boot_diagnostics.fallback_active = false;
+            self.boot_diagnostics.fallback_reason = None;
+        } else {
+            self.boot_diagnostics.state = FastTravelBootState::FallbackMissingClip;
+            self.boot_diagnostics.fallback_active = true;
+            self.boot_diagnostics.fallback_reason = Some(
+                "FastTravelStation movie missing root clip teleport; active fallback UI renderer"
+                    .to_string(),
+            );
         }
 
         self.boot_report = FastTravelBootReport {
@@ -3800,6 +4145,10 @@ impl Bl2FastTravelMovieDriver {
         state: &FastTravelMenuState,
     ) -> Result<bool, MovieError> {
         if !self.booted {
+            if self.boot_diagnostics.fallback_active {
+                self.populate_fallback_hit_rects(state);
+                return Ok(false);
+            }
             self.boot(player)?;
         }
 
@@ -4006,10 +4355,10 @@ impl Bl2FastTravelMovieDriver {
         self.hovered = Some(target);
         match target {
             FastTravelClickTarget::LocationRow(idx) | FastTravelClickTarget::MapPin(idx) => {
-                if idx >= state.locations.len() {
+                let Some(loc) = state.locations.get(idx) else {
                     return None;
-                }
-                if self.is_location_locked(&state.locations[idx].id) {
+                };
+                if self.is_location_locked(&loc.id) {
                     return None;
                 }
                 self.confirm_prompt = None;
@@ -4169,7 +4518,9 @@ impl Bl2FastTravelMovieDriver {
                 let Some(loc_idx) = row.location_index() else {
                     continue;
                 };
-                let loc = &state.locations[loc_idx];
+                let Some(loc) = state.locations.get(loc_idx) else {
+                    continue;
+                };
                 let formatted = format_location_missions_for_panel(&loc.missions);
                 let mission_names: Vec<AsValue> = formatted
                     .iter()
@@ -4658,7 +5009,8 @@ impl Bl2FastTravelMovieDriver {
         let mut pushed_live_rows = false;
         if self.boot_report.has_list_panel {
             for (slot, disp_idx) in (self.scroll_top..end).enumerate() {
-                let Some(loc_idx) = display_rows[disp_idx].location_index() else {
+                let Some(loc_idx) = display_rows.get(disp_idx).and_then(|r| r.location_index())
+                else {
                     continue;
                 };
                 let sel_clip = format!("teleport.listPanel.sel{}", slot + 1);
@@ -4678,7 +5030,8 @@ impl Bl2FastTravelMovieDriver {
         }
         if !pushed_live_rows {
             for (slot, disp_idx) in (self.scroll_top..end).enumerate() {
-                let Some(loc_idx) = display_rows[disp_idx].location_index() else {
+                let Some(loc_idx) = display_rows.get(disp_idx).and_then(|r| r.location_index())
+                else {
                     continue;
                 };
                 let y0 = FALLBACK_LIST_Y0 + (slot as f32) * FALLBACK_LIST_ROW_PITCH;
@@ -4761,10 +5114,14 @@ impl Bl2FastTravelMovieDriver {
     ) -> Result<bool, MovieError> {
         let cur = player.get_variable(self.movie, text_path)?;
         self.avm_calls_total += 1;
-        Ok(match cur {
+        let needs_fallback = match cur {
             AsValue::String(s) => s.trim().is_empty() || s.contains("$<"),
             _ => true,
-        })
+        };
+        if needs_fallback {
+            self.boot_diagnostics.record_placeholder_fallback(text_path);
+        }
+        Ok(needs_fallback)
     }
 
     fn clip_exists_cached(
