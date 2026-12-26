@@ -110,10 +110,20 @@ impl ClipInfo {
         }
     }
 
-    /// The clip's length in its own seconds (`SequenceLength`).
+    /// The clip's length in its own seconds (`SequenceLength`). Returns `0.0` for degenerate
+    /// frame counts, non-positive/non-finite frame rates, or non-positive/non-finite `rate_scale`.
     pub fn length(&self) -> f64 {
+        let rate = f64::from(self.clip.frame_rate);
+        let scale = f64::from(self.rate_scale);
+        if self.clip.frame_count == 0
+            || !(rate.is_finite() && rate > 0.0)
+            || !(scale.is_finite() && scale > 0.0)
+        {
+            return 0.0;
+        }
         // usize to f64 is exact for any frame count a file holds.
-        self.clip.frame_count as f64 / f64::from(self.clip.frame_rate) * f64::from(self.rate_scale)
+        let len = self.clip.frame_count as f64 / rate * scale;
+        if len.is_finite() && len > 0.0 { len } else { 0.0 }
     }
 }
 
@@ -290,8 +300,11 @@ struct Shot {
 impl Shot {
     /// The one-shot's weight over its source now.
     fn weight(&self) -> f64 {
-        let w_in = if self.blend_in > 0.0 {
-            (self.time / self.blend_in).min(1.0)
+        if !(self.time.is_finite() && self.length.is_finite()) {
+            return 0.0;
+        }
+        let w_in = if self.blend_in.is_finite() && self.blend_in > 0.0 {
+            (self.time / self.blend_in).clamp(0.0, 1.0)
         } else {
             1.0
         };
@@ -299,7 +312,7 @@ impl Shot {
             return w_in;
         }
         let left = self.length - self.time;
-        let w_out = if self.blend_out > 0.0 {
+        let w_out = if self.blend_out.is_finite() && self.blend_out > 0.0 {
             (left / self.blend_out).clamp(0.0, 1.0)
         } else {
             1.0
@@ -308,6 +321,9 @@ impl Shot {
     }
 
     fn finished(&self) -> bool {
+        if !(self.time.is_finite() && self.length.is_finite()) {
+            return true;
+        }
         self.play.ending != Ending::Loop && self.time >= self.length
     }
 }
@@ -430,7 +446,11 @@ impl<'a> Driver<'a> {
                 ..State::default()
             };
             if let Kind::Sequence(p) = &node.kind {
-                s.time = f64::from(p.start_time);
+                s.time = if p.start_time.is_finite() {
+                    f64::from(p.start_time)
+                } else {
+                    0.0
+                };
                 s.playing = p.playing || p.auto_start;
             }
             let n = node.children.len();
@@ -689,12 +709,17 @@ impl<'a> Driver<'a> {
                             let length = info.length();
                             // The clip's own seconds advance by Rate times its RateScale (and the play-rate
                             // scale of ScaleRate nodes above it).
-                            let mut after = before
-                                + dt * f64::from(p.rate)
-                                    * f64::from(info.rate_scale)
-                                    * s.rate_scale;
+                            let delta = dt
+                                * f64::from(p.rate)
+                                * f64::from(info.rate_scale)
+                                * s.rate_scale;
+                            let mut after = if delta.is_finite() {
+                                before + delta
+                            } else {
+                                before
+                            };
                             let mut wrapped = false;
-                            if length > 0.0 {
+                            if length > 0.0 && after.is_finite() {
                                 if p.looping {
                                     if after >= length {
                                         wrapped = true;
@@ -704,6 +729,8 @@ impl<'a> Driver<'a> {
                                     after = length;
                                     s.playing = false;
                                 }
+                            } else if !after.is_finite() {
+                                after = 0.0;
                             }
                             s.time = after;
                             notifies(events, id, name, info, before, after, wrapped);
@@ -805,16 +832,30 @@ impl<'a> Driver<'a> {
                     stack.extend(first.map(|c| (c, w)))
                 }
                 Kind::List { .. } | Kind::Speed { .. } | Kind::Directional => {
-                    let total: f64 = s.weights.iter().sum();
+                    let total: f64 = s
+                        .weights
+                        .iter()
+                        .copied()
+                        .filter(|cw| cw.is_finite() && *cw > 0.0)
+                        .sum();
                     if total > 0.0 {
                         for (k, cw) in s.weights.iter().enumerate() {
-                            stack.extend(link(k).map(|c| (c, w * cw / total)));
+                            if cw.is_finite() && *cw > 0.0 {
+                                stack.extend(link(k).map(|c| (c, w * cw / total)));
+                            }
                         }
                     }
                 }
                 Kind::Additive { child2_weight } | Kind::PerBone { child2_weight, .. } => {
+                    let cw = if child2_weight.is_finite() {
+                        f64::from(*child2_weight).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
                     stack.extend(link(0).map(|c| (c, w)));
-                    stack.extend(link(1).map(|c| (c, w * f64::from(*child2_weight))));
+                    if cw > 0.0 {
+                        stack.extend(link(1).map(|c| (c, w * cw)));
+                    }
                 }
                 Kind::Slot | Kind::SpecialMove => {
                     let shot = s.shot.as_ref().map_or(0.0, Shot::weight);
@@ -913,7 +954,11 @@ impl<'a> Driver<'a> {
                     additive,
                     memo,
                 )?;
-                let w = f64::from(*child2_weight);
+                let w = if child2_weight.is_finite() {
+                    f64::from(*child2_weight).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
                 if w > 0.0 {
                     let delta = self.child_pose(
                         node.children.get(1).and_then(|c| c.node),
@@ -936,7 +981,11 @@ impl<'a> Driver<'a> {
                     additive,
                     memo,
                 )?;
-                let w = f64::from(*child2_weight);
+                let w = if child2_weight.is_finite() {
+                    f64::from(*child2_weight).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
                 if w > 0.0 {
                     let b = self.child_pose(
                         node.children.get(1).and_then(|c| c.node),
@@ -950,7 +999,10 @@ impl<'a> Driver<'a> {
                         .zip(&mask)
                         .map(|((x, y), on)| {
                             if *on {
-                                blend(&[(vec![*x], 1.0 - w), (vec![*y], w)])[0]
+                                blend(&[(vec![*x], 1.0 - w), (vec![*y], w)])
+                                    .into_iter()
+                                    .next()
+                                    .unwrap_or(*x)
                             } else {
                                 *x
                             }
@@ -1037,7 +1089,11 @@ impl<'a> Driver<'a> {
             self.log.missing_clips.insert(name.to_string());
             return Ok(missing(self));
         };
-        let t = time / f64::from(info.rate_scale);
+        let rate_scale = f64::from(info.rate_scale);
+        if !(rate_scale.is_finite() && rate_scale > 0.0) || !time.is_finite() {
+            return Ok(missing(self));
+        }
+        let t = time / rate_scale;
         let wrap = if looping { Wrap::Loop } else { Wrap::Clamp };
         let mut locals = self.skeleton.sample(&info.clip, t, wrap)?.locals;
         if additive {
@@ -1057,18 +1113,34 @@ impl<'a> Driver<'a> {
 
     /// `base` with `delta` applied at weight `w` (stand-in, module notes).
     fn apply_additive(&self, base: &[Local], delta: &[Local], w: f64) -> Vec<Local> {
+        let w = if w.is_finite() { w.clamp(0.0, 1.0) } else { 0.0 };
         base.iter()
             .zip(delta)
             .enumerate()
             .map(|(bone, (b, d))| {
-                let dw = nlerp([0.0, 0.0, 0.0, 1.0], d.rotation, w).unwrap_or(b.rotation);
+                let base_rot = normalize(b.rotation).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                let delta_rot = normalize(d.rotation).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                let dw = nlerp([0.0, 0.0, 0.0, 1.0], delta_rot, w).unwrap_or([0.0, 0.0, 0.0, 1.0]);
                 let rotation = if self.skeleton.parents.get(bone).copied().flatten().is_some() {
-                    mul(b.rotation, dw)
+                    mul(base_rot, dw)
                 } else {
-                    mul(dw, b.rotation)
+                    mul(dw, base_rot)
                 };
-                let rotation = normalize(rotation).unwrap_or(b.rotation);
-                let translation = [0, 1, 2].map(|k| b.translation[k] + w * d.translation[k]);
+                let rotation = normalize(rotation).unwrap_or(base_rot);
+                let translation = [0, 1, 2].map(|k| {
+                    let bt = if b.translation[k].is_finite() {
+                        b.translation[k]
+                    } else {
+                        0.0
+                    };
+                    let dt = if d.translation[k].is_finite() {
+                        d.translation[k]
+                    } else {
+                        0.0
+                    };
+                    let sum = bt + w * dt;
+                    if sum.is_finite() { sum } else { bt }
+                });
                 Local {
                     rotation,
                     translation,
@@ -1139,9 +1211,11 @@ fn one_hot(n: usize, k: usize) -> Vec<f64> {
 
 fn argmax(w: &[f64]) -> usize {
     let mut best = 0;
-    for (i, v) in w.iter().enumerate() {
-        if *v > w[best] {
+    let mut best_val = f64::NEG_INFINITY;
+    for (i, &v) in w.iter().enumerate() {
+        if v.is_finite() && v > best_val {
             best = i;
+            best_val = v;
         }
     }
     best
@@ -1149,14 +1223,17 @@ fn argmax(w: &[f64]) -> usize {
 
 /// Moves each weight linearly toward the one-hot target `k` by `dt / blend_time` (at once when the time is 0).
 fn approach(weights: &mut [f64], k: usize, blend_time: f64, dt: f64) {
-    let step = if blend_time > 0.0 {
-        dt / blend_time
+    let clean_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+    let step = if blend_time.is_finite() && blend_time > 0.0 {
+        clean_dt / blend_time
     } else {
         f64::INFINITY
     };
     for (i, w) in weights.iter_mut().enumerate() {
         let goal = if i == k { 1.0 } else { 0.0 };
-        if *w < goal {
+        if !w.is_finite() {
+            *w = goal;
+        } else if *w < goal {
             *w = (*w + step).min(goal);
         } else {
             *w = (*w - step).max(goal);
@@ -1167,6 +1244,13 @@ fn approach(weights: &mut [f64], k: usize, blend_time: f64, dt: f64) {
 /// Forward, backward, left, right weights for direction `a` (radians, positive right). Front half fitted to the
 /// stored weights of the installed directional nodes; back half mirrored (UNVERIFIED).
 pub fn directional(a: f64, n: usize) -> Vec<f64> {
+    if !a.is_finite() {
+        let mut w = vec![0.0; n];
+        if n > 0 {
+            w[0] = 1.0;
+        }
+        return w;
+    }
     let quarter = std::f64::consts::FRAC_PI_2;
     let a =
         (a + std::f64::consts::PI).rem_euclid(2.0 * std::f64::consts::PI) - std::f64::consts::PI;
@@ -1185,23 +1269,42 @@ pub fn directional(a: f64, n: usize) -> Vec<f64> {
 }
 
 /// The weight-normalised blend of `parts` (each a full pose): translations summed, rotations summed after aligning
-/// each to the first's hemisphere, then normalised.
+/// each to the first's hemisphere, then normalised. Non-finite or negative weights are ignored cleanly and
+/// degenerate rotations fall back to identity.
 pub fn blend(parts: &[(Vec<Local>, f64)]) -> Vec<Local> {
-    let total: f64 = parts.iter().map(|(_, w)| *w).sum();
     let Some((first, _)) = parts.first() else {
         return Vec::new();
     };
-    if parts.len() == 1 || total <= 0.0 {
-        return first.clone();
+    let total: f64 = parts
+        .iter()
+        .map(|(_, w)| if w.is_finite() && *w > 0.0 { *w } else { 0.0 })
+        .sum();
+    if parts.len() == 1 || !(total.is_finite() && total > 0.0) {
+        return first
+            .iter()
+            .map(|l| Local {
+                rotation: normalize(l.rotation).unwrap_or([0.0, 0.0, 0.0, 1.0]),
+                translation: l.translation.map(|c| if c.is_finite() { c } else { 0.0 }),
+            })
+            .collect();
     }
     (0..first.len())
         .map(|bone| {
-            let reference = first[bone].rotation;
+            let reference = normalize(first[bone].rotation).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            let fallback_t = first[bone]
+                .translation
+                .map(|c| if c.is_finite() { c } else { 0.0 });
             let mut q: Quat = [0.0; 4];
             let mut t = [0.0; 3];
-            for (pose, w) in parts {
-                let w = w / total;
-                let r = pose[bone].rotation;
+            for (pose, raw_w) in parts {
+                if !(raw_w.is_finite() && *raw_w > 0.0) {
+                    continue;
+                }
+                let Some(local) = pose.get(bone) else {
+                    continue;
+                };
+                let w = *raw_w / total;
+                let r = normalize(local.rotation).unwrap_or(reference);
                 let sign = if super::super::math::dot(reference, r) < 0.0 {
                     -1.0
                 } else {
@@ -1210,13 +1313,14 @@ pub fn blend(parts: &[(Vec<Local>, f64)]) -> Vec<Local> {
                 for (qk, rk) in q.iter_mut().zip(r) {
                     *qk += sign * w * rk;
                 }
-                for (tk, pk) in t.iter_mut().zip(pose[bone].translation) {
-                    *tk += w * pk;
+                for (tk, (pk, fb)) in t.iter_mut().zip(local.translation.into_iter().zip(fallback_t)) {
+                    let clean_p = if pk.is_finite() { pk } else { fb };
+                    *tk += w * clean_p;
                 }
             }
             Local {
                 rotation: normalize(q).unwrap_or(reference),
-                translation: t,
+                translation: [0, 1, 2].map(|k| if t[k].is_finite() { t[k] } else { fallback_t[k] }),
             }
         })
         .collect()

@@ -1762,18 +1762,22 @@ pub fn apply_death_collapse_to_pose(
 ) -> Result<Pose, super::pose::AnimError> {
     if !sample.active
         || !(sample.fall_angle_rad.is_finite() && sample.fall_angle_rad.abs() > 1e-6)
+        || !sample.fall_quat.iter().all(|c| c.is_finite())
+        || !sample.root_lift_uu.is_finite()
         || pose.locals.is_empty()
     {
         return Ok(pose.clone());
     }
 
     let mut locals = pose.locals.clone();
-    let root_rot = normalize(mul(sample.fall_quat, locals[0].rotation)).unwrap_or(locals[0].rotation);
+    let base_root_rot = normalize(locals[0].rotation).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+    let fall_q = normalize(sample.fall_quat).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+    let root_rot = normalize(mul(fall_q, base_root_rot)).unwrap_or(base_root_rot);
     // Pivot around the floor contact point `[tx, ty, 0]` beneath the root rather than `[0, 0, 0]`,
     // so a creature or bandit killed mid-run/lunge with non-zero root XY collapses smoothly onto
     // the ground right where it died instead of launching upward or sinking underground.
     let pivot_xy = [locals[0].translation[0], locals[0].translation[1]];
-    let rel_rot = rotate(sample.fall_quat, [0.0, 0.0, locals[0].translation[2]]);
+    let rel_rot = rotate(fall_q, [0.0, 0.0, locals[0].translation[2]]);
     locals[0].rotation = root_rot;
     locals[0].translation = [
         pivot_xy[0] + rel_rot[0],
@@ -3686,11 +3690,26 @@ fn blend_poses(
     to: &Pose,
     alpha: f64,
 ) -> Result<Pose, super::pose::AnimError> {
-    let w = alpha.clamp(0.0, 1.0);
+    let w = if alpha.is_finite() {
+        alpha.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     let mut locals = Vec::with_capacity(to.locals.len());
     for (a, b) in from.locals.iter().zip(&to.locals) {
-        let rotation = nlerp(a.rotation, b.rotation, w).unwrap_or(b.rotation);
-        let translation = [0, 1, 2].map(|i| a.translation[i] * (1.0 - w) + b.translation[i] * w);
+        let rot_a = normalize(a.rotation).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let rot_b = normalize(b.rotation).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let rotation = nlerp(rot_a, rot_b, w).unwrap_or(rot_b);
+        let translation = [0, 1, 2].map(|i| {
+            let v = a.translation[i] * (1.0 - w) + b.translation[i] * w;
+            if v.is_finite() {
+                v
+            } else if b.translation[i].is_finite() {
+                b.translation[i]
+            } else {
+                0.0
+            }
+        });
         locals.push(Local {
             rotation,
             translation,
