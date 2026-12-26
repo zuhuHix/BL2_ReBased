@@ -52,6 +52,39 @@ pub const LEGACY_HOST_DETAIL_SECTION_VERSION: u32 = 1;
 /// `UNVERIFIED` host stand-in).
 pub const HOST_DETAIL_SECTION_VERSION: u32 = 2;
 
+/// Four-byte section tag introducing the optional additive Sanctuary Bank & Claptrap's Secret Stash
+/// storage section inside an `OWSV` v1 host-session snapshot before the trailing CRC-32 (Wave 13,
+/// `UNVERIFIED` host stand-in).
+pub const BANK_SECTION_MAGIC: [u8; 4] = *b"OWBK";
+
+/// Wire version of the optional `OWBK` Bank & Stash extension section (`UNVERIFIED` host stand-in).
+pub const BANK_SECTION_VERSION: u32 = 1;
+
+/// Four-byte section tag introducing the optional additive Badass Challenge progress section inside
+/// an `OWSV` v1 host-session snapshot before the trailing CRC-32 (Wave 13, `UNVERIFIED` host
+/// stand-in).
+pub const CHALLENGE_SECTION_MAGIC: [u8; 4] = *b"OWCH";
+
+/// Wire version of the optional `OWCH` Badass Challenge progress extension section (`UNVERIFIED`
+/// host stand-in).
+pub const CHALLENGE_SECTION_VERSION: u32 = 1;
+
+/// Maximum number of items stored in the Sanctuary Bank (`OWBK`, `UNVERIFIED`).
+pub const MAX_BANK_ITEMS: usize = 64;
+
+/// Maximum number of items stored in Claptrap's Secret Stash (`OWBK`, `UNVERIFIED`; matches BL2's
+/// 4-slot Secret Stash with headroom).
+pub const MAX_STASH_ITEMS: usize = 16;
+
+/// Maximum number of Badass Challenge progress entries persisted in `OWCH` (`UNVERIFIED`).
+pub const MAX_SAVED_CHALLENGES: usize = 256;
+
+/// Maximum UTF-8 byte length of a challenge identifier persisted in `OWCH` (`UNVERIFIED`).
+pub const MAX_CHALLENGE_ID_LEN: usize = 128;
+
+/// Maximum completed tier persisted per Badass Challenge (`0..=5`, `UNVERIFIED`).
+pub const MAX_CHALLENGE_TIER: u8 = 5;
+
 /// Current schema and wire version of the OpenWillow host-session snapshot codec (`OWSV` v1).
 pub const HOST_SESSION_VERSION: u32 = 1;
 
@@ -840,6 +873,46 @@ const CANONICAL_LOAD_ORDER: [LoadStage; 7] = [
     LoadStage::WorldAndTeleporters,
 ];
 
+/// One stored weapon or non-weapon gear item persisted inside the optional `OWBK` Sanctuary Bank
+/// or Claptrap's Secret Stash section (Wave 13; `UNVERIFIED` host stand-in).
+///
+/// Reuses [`SaveWeaponRecord`] / [`SaveGearRecord`] (including their optional `OWHD` detail
+/// payloads) with `equipped_slot = None` / `equipped = false`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HostStoredItem {
+    Weapon(SaveWeaponRecord),
+    Gear(SaveGearRecord),
+}
+
+impl HostStoredItem {
+    fn tag(&self) -> u8 {
+        match self {
+            Self::Weapon(_) => 0,
+            Self::Gear(_) => 1,
+        }
+    }
+}
+
+/// Persisted progress counter and completed tier (`0..=5`) for one Badass Challenge inside the
+/// optional `OWCH` extension section (Wave 13; `UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SavedChallengeProgress {
+    pub id: String,
+    pub current_value: u64,
+    pub completed_tier: u8,
+}
+
+impl SavedChallengeProgress {
+    /// Construct a saved challenge progress record.
+    pub fn new(id: impl Into<String>, current_value: u64, completed_tier: u8) -> Self {
+        Self {
+            id: id.into(),
+            current_value,
+            completed_tier,
+        }
+    }
+}
+
 /// Complete clean-room player save snapshot for the OpenWillow host.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
@@ -858,6 +931,15 @@ pub struct PlayerSaveGame {
     /// stand-in). Defaults to [`CampaignSaveState::default`] when absent in legacy `OWSV` v1
     /// snapshots.
     pub campaign: CampaignSaveState,
+    /// Optional Sanctuary Bank vault items persisted in trailing `OWBK` section (Wave 13;
+    /// `UNVERIFIED` host stand-in). Empty when absent in legacy `OWSV`/`OWHD` snapshots.
+    pub bank_items: Vec<HostStoredItem>,
+    /// Optional Claptrap's Secret Stash items persisted in trailing `OWBK` section (Wave 13;
+    /// `UNVERIFIED` host stand-in). Empty when absent in legacy `OWSV`/`OWHD` snapshots.
+    pub stash_items: Vec<HostStoredItem>,
+    /// Optional Badass Challenge progress counters/tiers persisted in trailing `OWCH` section
+    /// (Wave 13; `UNVERIFIED` host stand-in). Empty when absent in legacy `OWSV`/`OWHD` snapshots.
+    pub challenge_progress: Vec<SavedChallengeProgress>,
 }
 
 impl Default for PlayerSaveGame {
@@ -874,6 +956,9 @@ impl Default for PlayerSaveGame {
             missions: Vec::new(),
             world: SaveWorldState::default(),
             campaign: CampaignSaveState::default(),
+            bank_items: Vec::new(),
+            stash_items: Vec::new(),
+            challenge_progress: Vec::new(),
         }
     }
 }
@@ -1064,6 +1149,32 @@ impl PlayerSaveGame {
             .validate()
             .map_err(SaveError::InvalidCampaign)?;
 
+        // Sanctuary Bank & Claptrap's Secret Stash (`OWBK`).
+        check_collection_len("bank_items", self.bank_items.len(), MAX_BANK_ITEMS)?;
+        for item in &self.bank_items {
+            validate_stored_item("bank_items[]", item)?;
+        }
+        check_collection_len("stash_items", self.stash_items.len(), MAX_STASH_ITEMS)?;
+        for item in &self.stash_items {
+            validate_stored_item("stash_items[]", item)?;
+        }
+
+        // Badass Challenge progress (`OWCH`).
+        check_collection_len(
+            "challenge_progress",
+            self.challenge_progress.len(),
+            MAX_SAVED_CHALLENGES,
+        )?;
+        for ch in &self.challenge_progress {
+            check_str_len_max("challenge_progress[].id", &ch.id, MAX_CHALLENGE_ID_LEN)?;
+            if ch.completed_tier > MAX_CHALLENGE_TIER {
+                return Err(SaveError::InvalidTag {
+                    field: "challenge_progress[].completed_tier",
+                    value: ch.completed_tier,
+                });
+            }
+        }
+
         Ok(())
     }
 
@@ -1211,6 +1322,56 @@ impl PlayerSaveGame {
                 self.world.last_travel_station.clear();
             }
         }
+
+        // Normalize stored Bank / Stash items: clamp levels, clear equipped markers, canonicalize
+        // optional `OWHD` details, and enforce collection caps.
+        self.bank_items.truncate(MAX_BANK_ITEMS);
+        for item in &mut self.bank_items {
+            canonicalize_stored_item(item);
+        }
+        self.stash_items.truncate(MAX_STASH_ITEMS);
+        for item in &mut self.stash_items {
+            canonicalize_stored_item(item);
+        }
+
+        // Normalize Badass Challenge progress: trim/deduplicate IDs (case-insensitive, keeping
+        // the furthest `(completed_tier, current_value)` entry), clamp tier `0..=5`, and cap count.
+        let mut challenge_indices: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        let mut clean_challenges: Vec<SavedChallengeProgress> =
+            Vec::with_capacity(self.challenge_progress.len().min(MAX_SAVED_CHALLENGES));
+        for mut ch in self.challenge_progress.drain(..) {
+            let trimmed = ch.id.trim();
+            if trimmed.is_empty() || trimmed.len() > MAX_CHALLENGE_ID_LEN {
+                continue;
+            }
+            ch.completed_tier = ch.completed_tier.min(MAX_CHALLENGE_TIER);
+            let key = trimmed.to_ascii_lowercase();
+            if let Some(&existing_idx) = challenge_indices.get(&key) {
+                let existing = &mut clean_challenges[existing_idx];
+                if (ch.completed_tier, ch.current_value)
+                    > (existing.completed_tier, existing.current_value)
+                {
+                    existing.current_value = ch.current_value;
+                    existing.completed_tier = ch.completed_tier;
+                }
+            } else if clean_challenges.len() < MAX_SAVED_CHALLENGES {
+                ch.id = trimmed.to_owned();
+                challenge_indices.insert(key, clean_challenges.len());
+                clean_challenges.push(ch);
+            }
+        }
+        self.challenge_progress = clean_challenges;
+    }
+
+    /// True when any optional `OWBK` Bank / Secret Stash storage items are present.
+    pub fn has_bank_section(&self) -> bool {
+        !self.bank_items.is_empty() || !self.stash_items.is_empty()
+    }
+
+    /// True when any optional `OWCH` Badass Challenge progress records are present.
+    pub fn has_challenge_section(&self) -> bool {
+        !self.challenge_progress.is_empty()
     }
 
     /// True when any optional `OWHD` host-detail extension field carries non-default data.
@@ -1379,6 +1540,26 @@ impl PlayerSaveGame {
             write_u32(&mut out, HOST_DETAIL_SECTION_VERSION);
             write_len(&mut out, detail_bytes.len())?;
             out.extend_from_slice(&detail_bytes);
+        }
+
+        // Optional additive Sanctuary Bank & Claptrap's Secret Stash section (`OWBK`, Wave 13,
+        // UNVERIFIED). Omitted when both vectors are empty for full backward compatibility.
+        if self.has_bank_section() {
+            let bank_bytes = encode_bank_section(&self.bank_items, &self.stash_items)?;
+            out.extend_from_slice(&BANK_SECTION_MAGIC);
+            write_u32(&mut out, BANK_SECTION_VERSION);
+            write_len(&mut out, bank_bytes.len())?;
+            out.extend_from_slice(&bank_bytes);
+        }
+
+        // Optional additive Badass Challenge progress section (`OWCH`, Wave 13, UNVERIFIED).
+        // Omitted when empty for full backward compatibility.
+        if self.has_challenge_section() {
+            let challenge_bytes = encode_challenge_section(&self.challenge_progress)?;
+            out.extend_from_slice(&CHALLENGE_SECTION_MAGIC);
+            write_u32(&mut out, CHALLENGE_SECTION_VERSION);
+            write_len(&mut out, challenge_bytes.len())?;
+            out.extend_from_slice(&challenge_bytes);
         }
 
         let total_size = out.len().saturating_add(TRAILER_LEN);
@@ -1637,15 +1818,21 @@ pub fn decode_host_session(bytes: &[u8]) -> Result<PlayerSaveGame, SaveError> {
     let badass_rank = cur.read_u32("world.badass_rank")?;
     let badass_tokens = cur.read_u32("world.badass_tokens")?;
 
-    // Optional additive extension sections (`OWCM` campaign KV + `OWHD` host details).
-    // Legacy `OWSV` v1 files end cleanly here; each optional section may appear at most once in
-    // either order, and duplicates or unknown trailing bytes are strictly rejected.
+    // Optional additive extension sections (`OWCM` campaign KV, `OWHD` host details, `OWBK`
+    // bank/stash items, `OWCH` challenge progress). Legacy `OWSV` v1/`OWHD` v1/v2 files end cleanly
+    // here; each optional section may appear at most once in any order, and duplicates or unknown
+    // trailing bytes are strictly rejected.
     let mut campaign_opt: Option<CampaignSaveState> = None;
     let mut saw_host_detail = false;
+    let mut saw_bank_section = false;
+    let mut saw_challenge_section = false;
     let mut backpack_sdu_level: u8 = 0;
     let mut bank_sdu_level: u8 = 0;
     let mut badass_bonuses_enabled = true;
     let mut badass_stat_bonuses_pct = [0.0_f32; BADASS_STAT_COUNT];
+    let mut bank_items: Vec<HostStoredItem> = Vec::new();
+    let mut stash_items: Vec<HostStoredItem> = Vec::new();
+    let mut challenge_progress: Vec<SavedChallengeProgress> = Vec::new();
 
     while let Some(tag) = cur.peek_magic() {
         if tag == CAMPAIGN_SECTION_MAGIC && campaign_opt.is_none() {
@@ -1704,6 +1891,54 @@ pub fn decode_host_session(bytes: &[u8]) -> Result<PlayerSaveGame, SaveError> {
                 &mut badass_stat_bonuses_pct,
             )?;
             saw_host_detail = true;
+        } else if tag == BANK_SECTION_MAGIC && !saw_bank_section {
+            let _ = cur.read_exact(4, "bank.magic")?;
+            let sec_version = cur.read_u32("bank.version")?;
+            if sec_version != BANK_SECTION_VERSION {
+                return Err(SaveError::UnsupportedSchemaVersion {
+                    found: sec_version,
+                    expected: BANK_SECTION_VERSION,
+                });
+            }
+            let sec_len_u32 = cur.read_u32("bank.len")?;
+            let sec_len = usize::try_from(sec_len_u32).map_err(|_| SaveError::PayloadTooLarge {
+                size: usize::MAX,
+                max: MAX_SESSION_BYTES,
+            })?;
+            if sec_len > MAX_SESSION_BYTES {
+                return Err(SaveError::PayloadTooLarge {
+                    size: sec_len,
+                    max: MAX_SESSION_BYTES,
+                });
+            }
+            let raw_sec = cur.read_exact(sec_len, "bank.body")?;
+            let (decoded_bank, decoded_stash) = decode_bank_section(raw_sec)?;
+            bank_items = decoded_bank;
+            stash_items = decoded_stash;
+            saw_bank_section = true;
+        } else if tag == CHALLENGE_SECTION_MAGIC && !saw_challenge_section {
+            let _ = cur.read_exact(4, "challenges.magic")?;
+            let sec_version = cur.read_u32("challenges.version")?;
+            if sec_version != CHALLENGE_SECTION_VERSION {
+                return Err(SaveError::UnsupportedSchemaVersion {
+                    found: sec_version,
+                    expected: CHALLENGE_SECTION_VERSION,
+                });
+            }
+            let sec_len_u32 = cur.read_u32("challenges.len")?;
+            let sec_len = usize::try_from(sec_len_u32).map_err(|_| SaveError::PayloadTooLarge {
+                size: usize::MAX,
+                max: MAX_SESSION_BYTES,
+            })?;
+            if sec_len > MAX_SESSION_BYTES {
+                return Err(SaveError::PayloadTooLarge {
+                    size: sec_len,
+                    max: MAX_SESSION_BYTES,
+                });
+            }
+            let raw_sec = cur.read_exact(sec_len, "challenges.body")?;
+            challenge_progress = decode_challenge_section(raw_sec)?;
+            saw_challenge_section = true;
         } else {
             break;
         }
@@ -1742,6 +1977,9 @@ pub fn decode_host_session(bytes: &[u8]) -> Result<PlayerSaveGame, SaveError> {
             badass_stat_bonuses_pct,
         },
         campaign,
+        bank_items,
+        stash_items,
+        challenge_progress,
     };
     save.validate()?;
     Ok(save)
@@ -2213,54 +2451,7 @@ fn encode_host_detail_section(save: &PlayerSaveGame) -> Result<Vec<u8>, SaveErro
             None => out.push(0),
             Some(d) => {
                 out.push(1);
-                write_f64(&mut out, d.damage);
-                write_f64(&mut out, d.fire_interval);
-                write_opt_f64(&mut out, d.projectiles);
-                write_opt_f64(&mut out, d.range);
-                write_i32(&mut out, d.automatic_burst_count);
-                write_f64(&mut out, d.burst_interval);
-                write_f64(&mut out, d.spread_degrees);
-                write_opt_i32(&mut out, d.clip_size);
-                write_i32(&mut out, d.shot_cost);
-                write_opt_f64(&mut out, d.reload_time);
-                write_f64(&mut out, d.reload_complete_percent);
-                write_opt_i32(&mut out, d.in_clip);
-                write_opt_str(&mut out, d.card_element.as_deref())?;
-                write_opt_f32(&mut out, d.card_status_dps);
-                write_opt_f32(&mut out, d.card_status_chance);
-                write_opt_f32(&mut out, d.card_accuracy);
-                write_len(&mut out, d.card_text_lines.len())?;
-                for line in &d.card_text_lines {
-                    write_str(&mut out, line)?;
-                }
-                write_opt_str(&mut out, d.card_fun_stats_markup.as_deref())?;
-                out.push(u8::from(d.mission_weapon));
-                write_i32(&mut out, d.grade_index);
-                write_opt_str(&mut out, d.gestalt_def_path.as_deref())?;
-                write_len(&mut out, d.nongestalt_meshes.len())?;
-                for mesh in &d.nongestalt_meshes {
-                    write_str(&mut out, mesh)?;
-                }
-                write_opt_str(&mut out, d.skin_material_path.as_deref())?;
-                write_len(&mut out, d.part_vector_overrides.len())?;
-                for (name, rgba) in &d.part_vector_overrides {
-                    write_str(&mut out, name)?;
-                    for &c in rgba {
-                        write_f32(&mut out, c);
-                    }
-                }
-                out.push(d.fire_kind);
-                write_f64(&mut out, d.speed_uu_s);
-                write_f64(&mut out, d.air_friction);
-                write_f64(&mut out, d.gravity_scale);
-                write_f64(&mut out, d.trace_extent_uu);
-                write_f64(&mut out, d.max_lifetime_s);
-                write_f64(&mut out, d.zoom_fire_interval_scale);
-                write_f64(&mut out, d.zoom_spread_scale);
-                write_f64(&mut out, d.zoomed_recoil_anim_scale);
-                write_opt_f64(&mut out, d.splash_radius);
-                write_f64(&mut out, d.splash_damage_scale);
-                out.push(u8::from(d.splash_full_damage));
+                write_weapon_detail_body(&mut out, d)?;
             }
         }
     }
@@ -2271,28 +2462,85 @@ fn encode_host_detail_section(save: &PlayerSaveGame) -> Result<Vec<u8>, SaveErro
             None => out.push(0),
             Some(d) => {
                 out.push(1);
-                write_len(&mut out, d.stats.len())?;
-                for row in &d.stats {
-                    write_str(&mut out, &row.key)?;
-                    write_str(&mut out, &row.label)?;
-                    write_f32(&mut out, row.value);
-                    write_str(&mut out, &row.display)?;
-                    out.push(row.decimals);
-                    write_opt_bool(&mut out, row.higher_is_better);
-                }
-                write_opt_str(&mut out, d.flavor.as_deref())?;
-                write_i32(&mut out, d.grade_index);
-                write_opt_str(&mut out, d.element.as_deref())?;
-                write_opt_str(&mut out, d.fun_stats_markup.as_deref())?;
-                write_opt_str(&mut out, d.gestalt_def_path.as_deref())?;
-                write_opt_str(&mut out, d.gestalt_mesh_path.as_deref())?;
-                write_opt_str(&mut out, d.skeletal_mesh_path.as_deref())?;
-                write_opt_str(&mut out, d.material_path.as_deref())?;
+                write_gear_detail_body(&mut out, d)?;
             }
         }
     }
 
     Ok(out)
+}
+
+fn write_weapon_detail_body(out: &mut Vec<u8>, d: &SaveWeaponDetail) -> Result<(), SaveError> {
+    write_f64(out, d.damage);
+    write_f64(out, d.fire_interval);
+    write_opt_f64(out, d.projectiles);
+    write_opt_f64(out, d.range);
+    write_i32(out, d.automatic_burst_count);
+    write_f64(out, d.burst_interval);
+    write_f64(out, d.spread_degrees);
+    write_opt_i32(out, d.clip_size);
+    write_i32(out, d.shot_cost);
+    write_opt_f64(out, d.reload_time);
+    write_f64(out, d.reload_complete_percent);
+    write_opt_i32(out, d.in_clip);
+    write_opt_str(out, d.card_element.as_deref())?;
+    write_opt_f32(out, d.card_status_dps);
+    write_opt_f32(out, d.card_status_chance);
+    write_opt_f32(out, d.card_accuracy);
+    write_len(out, d.card_text_lines.len())?;
+    for line in &d.card_text_lines {
+        write_str(out, line)?;
+    }
+    write_opt_str(out, d.card_fun_stats_markup.as_deref())?;
+    out.push(u8::from(d.mission_weapon));
+    write_i32(out, d.grade_index);
+    write_opt_str(out, d.gestalt_def_path.as_deref())?;
+    write_len(out, d.nongestalt_meshes.len())?;
+    for mesh in &d.nongestalt_meshes {
+        write_str(out, mesh)?;
+    }
+    write_opt_str(out, d.skin_material_path.as_deref())?;
+    write_len(out, d.part_vector_overrides.len())?;
+    for (name, rgba) in &d.part_vector_overrides {
+        write_str(out, name)?;
+        for &c in rgba {
+            write_f32(out, c);
+        }
+    }
+    out.push(d.fire_kind);
+    write_f64(out, d.speed_uu_s);
+    write_f64(out, d.air_friction);
+    write_f64(out, d.gravity_scale);
+    write_f64(out, d.trace_extent_uu);
+    write_f64(out, d.max_lifetime_s);
+    write_f64(out, d.zoom_fire_interval_scale);
+    write_f64(out, d.zoom_spread_scale);
+    write_f64(out, d.zoomed_recoil_anim_scale);
+    write_opt_f64(out, d.splash_radius);
+    write_f64(out, d.splash_damage_scale);
+    out.push(u8::from(d.splash_full_damage));
+    Ok(())
+}
+
+fn write_gear_detail_body(out: &mut Vec<u8>, d: &SaveGearDetail) -> Result<(), SaveError> {
+    write_len(out, d.stats.len())?;
+    for row in &d.stats {
+        write_str(out, &row.key)?;
+        write_str(out, &row.label)?;
+        write_f32(out, row.value);
+        write_str(out, &row.display)?;
+        out.push(row.decimals);
+        write_opt_bool(out, row.higher_is_better);
+    }
+    write_opt_str(out, d.flavor.as_deref())?;
+    write_i32(out, d.grade_index);
+    write_opt_str(out, d.element.as_deref())?;
+    write_opt_str(out, d.fun_stats_markup.as_deref())?;
+    write_opt_str(out, d.gestalt_def_path.as_deref())?;
+    write_opt_str(out, d.gestalt_mesh_path.as_deref())?;
+    write_opt_str(out, d.skeletal_mesh_path.as_deref())?;
+    write_opt_str(out, d.material_path.as_deref())?;
+    Ok(())
 }
 
 fn decode_host_detail_section(
@@ -2341,120 +2589,7 @@ fn decode_host_detail_section(
         match cur.read_u8("host_detail.weapons[].present")? {
             0 => weapon.detail = None,
             1 => {
-                let damage = cur.read_f64("weapons[].detail.damage")?;
-                let fire_interval = cur.read_f64("weapons[].detail.fire_interval")?;
-                let projectiles = cur.read_opt_f64("weapons[].detail.projectiles")?;
-                let range = cur.read_opt_f64("weapons[].detail.range")?;
-                let automatic_burst_count =
-                    cur.read_i32("weapons[].detail.automatic_burst_count")?;
-                let burst_interval = cur.read_f64("weapons[].detail.burst_interval")?;
-                let spread_degrees = cur.read_f64("weapons[].detail.spread_degrees")?;
-                let clip_size = cur.read_opt_i32("weapons[].detail.clip_size")?;
-                let shot_cost = cur.read_i32("weapons[].detail.shot_cost")?;
-                let reload_time = cur.read_opt_f64("weapons[].detail.reload_time")?;
-                let reload_complete_percent =
-                    cur.read_f64("weapons[].detail.reload_complete_percent")?;
-                let in_clip = cur.read_opt_i32("weapons[].detail.in_clip")?;
-                let card_element = cur.read_opt_string("weapons[].detail.card_element")?;
-                let card_status_dps = cur.read_opt_f32("weapons[].detail.card_status_dps")?;
-                let card_status_chance =
-                    cur.read_opt_f32("weapons[].detail.card_status_chance")?;
-                let card_accuracy = cur.read_opt_f32("weapons[].detail.card_accuracy")?;
-                let line_count = cur.read_bounded_count(
-                    "weapons[].detail.card_text_lines",
-                    MAX_CARD_TEXT_LINES,
-                    4,
-                )?;
-                let mut card_text_lines = Vec::with_capacity(line_count);
-                for _ in 0..line_count {
-                    card_text_lines.push(cur.read_string("weapons[].detail.card_text_lines[]")?);
-                }
-                let card_fun_stats_markup = cur.read_opt_string_capped(
-                    "weapons[].detail.card_fun_stats_markup",
-                    MAX_MARKUP_LEN,
-                )?;
-                let mission_weapon = cur.read_bool("weapons[].detail.mission_weapon")?;
-                let grade_index = cur.read_i32("weapons[].detail.grade_index")?;
-                let gestalt_def_path =
-                    cur.read_opt_string("weapons[].detail.gestalt_def_path")?;
-                let ng_count = cur.read_bounded_count(
-                    "weapons[].detail.nongestalt_meshes",
-                    MAX_PARTS_PER_ITEM,
-                    4,
-                )?;
-                let mut nongestalt_meshes = Vec::with_capacity(ng_count);
-                for _ in 0..ng_count {
-                    nongestalt_meshes
-                        .push(cur.read_string("weapons[].detail.nongestalt_meshes[]")?);
-                }
-                let skin_material_path =
-                    cur.read_opt_string("weapons[].detail.skin_material_path")?;
-                let ov_count = cur.read_bounded_count(
-                    "weapons[].detail.part_vector_overrides",
-                    MAX_VECTOR_OVERRIDES,
-                    20,
-                )?;
-                let mut part_vector_overrides = Vec::with_capacity(ov_count);
-                for _ in 0..ov_count {
-                    let name = cur.read_string("weapons[].detail.part_vector_overrides[].name")?;
-                    let r = cur.read_f32("weapons[].detail.part_vector_overrides[].r")?;
-                    let g = cur.read_f32("weapons[].detail.part_vector_overrides[].g")?;
-                    let b = cur.read_f32("weapons[].detail.part_vector_overrides[].b")?;
-                    let a = cur.read_f32("weapons[].detail.part_vector_overrides[].a")?;
-                    part_vector_overrides.push((name, [r, g, b, a]));
-                }
-                let fire_kind = cur.read_u8("weapons[].detail.fire_kind")?;
-                let speed_uu_s = cur.read_f64("weapons[].detail.speed_uu_s")?;
-                let air_friction = cur.read_f64("weapons[].detail.air_friction")?;
-                let gravity_scale = cur.read_f64("weapons[].detail.gravity_scale")?;
-                let trace_extent_uu = cur.read_f64("weapons[].detail.trace_extent_uu")?;
-                let max_lifetime_s = cur.read_f64("weapons[].detail.max_lifetime_s")?;
-                let zoom_fire_interval_scale =
-                    cur.read_f64("weapons[].detail.zoom_fire_interval_scale")?;
-                let zoom_spread_scale = cur.read_f64("weapons[].detail.zoom_spread_scale")?;
-                let zoomed_recoil_anim_scale =
-                    cur.read_f64("weapons[].detail.zoomed_recoil_anim_scale")?;
-                let splash_radius = cur.read_opt_f64("weapons[].detail.splash_radius")?;
-                let splash_damage_scale = cur.read_f64("weapons[].detail.splash_damage_scale")?;
-                let splash_full_damage = cur.read_bool("weapons[].detail.splash_full_damage")?;
-                weapon.detail = Some(SaveWeaponDetail {
-                    damage,
-                    fire_interval,
-                    projectiles,
-                    range,
-                    automatic_burst_count,
-                    burst_interval,
-                    spread_degrees,
-                    clip_size,
-                    shot_cost,
-                    reload_time,
-                    reload_complete_percent,
-                    in_clip,
-                    card_element,
-                    card_status_dps,
-                    card_status_chance,
-                    card_accuracy,
-                    card_text_lines,
-                    card_fun_stats_markup,
-                    mission_weapon,
-                    grade_index,
-                    gestalt_def_path,
-                    nongestalt_meshes,
-                    skin_material_path,
-                    part_vector_overrides,
-                    fire_kind,
-                    speed_uu_s,
-                    air_friction,
-                    gravity_scale,
-                    trace_extent_uu,
-                    max_lifetime_s,
-                    zoom_fire_interval_scale,
-                    zoom_spread_scale,
-                    zoomed_recoil_anim_scale,
-                    splash_radius,
-                    splash_damage_scale,
-                    splash_full_damage,
-                });
+                weapon.detail = Some(read_weapon_detail_body(&mut cur)?);
             }
             value => {
                 return Err(SaveError::InvalidTag {
@@ -2477,50 +2612,7 @@ fn decode_host_detail_section(
         match cur.read_u8("host_detail.gear[].present")? {
             0 => item.detail = None,
             1 => {
-                // Min stat row size: 3*4B str lens + 4B f32 + 1B decimals + 1B opt_bool tag = 18B.
-                let stat_count =
-                    cur.read_bounded_count("gear[].detail.stats", MAX_GEAR_STATS, 18)?;
-                let mut stats = Vec::with_capacity(stat_count);
-                for _ in 0..stat_count {
-                    let key = cur.read_string("gear[].detail.stats[].key")?;
-                    let label = cur.read_string("gear[].detail.stats[].label")?;
-                    let value = cur.read_f32("gear[].detail.stats[].value")?;
-                    let display = cur.read_string("gear[].detail.stats[].display")?;
-                    let decimals = cur.read_u8("gear[].detail.stats[].decimals")?;
-                    let higher_is_better =
-                        cur.read_opt_bool("gear[].detail.stats[].higher_is_better")?;
-                    stats.push(SaveGearStatRow {
-                        key,
-                        label,
-                        value,
-                        display,
-                        decimals,
-                        higher_is_better,
-                    });
-                }
-                let flavor = cur.read_opt_string("gear[].detail.flavor")?;
-                let grade_index = cur.read_i32("gear[].detail.grade_index")?;
-                let element = cur.read_opt_string("gear[].detail.element")?;
-                let fun_stats_markup = cur.read_opt_string_capped(
-                    "gear[].detail.fun_stats_markup",
-                    MAX_MARKUP_LEN,
-                )?;
-                let gestalt_def_path = cur.read_opt_string("gear[].detail.gestalt_def_path")?;
-                let gestalt_mesh_path = cur.read_opt_string("gear[].detail.gestalt_mesh_path")?;
-                let skeletal_mesh_path =
-                    cur.read_opt_string("gear[].detail.skeletal_mesh_path")?;
-                let material_path = cur.read_opt_string("gear[].detail.material_path")?;
-                item.detail = Some(SaveGearDetail {
-                    stats,
-                    flavor,
-                    grade_index,
-                    element,
-                    fun_stats_markup,
-                    gestalt_def_path,
-                    gestalt_mesh_path,
-                    skeletal_mesh_path,
-                    material_path,
-                });
+                item.detail = Some(read_gear_detail_body(&mut cur)?);
             }
             value => {
                 return Err(SaveError::InvalidTag {
@@ -2536,6 +2628,453 @@ fn decode_host_detail_section(
             remaining: cur.remaining(),
         });
     }
+    Ok(())
+}
+
+fn read_weapon_detail_body(cur: &mut DecoderCursor<'_>) -> Result<SaveWeaponDetail, SaveError> {
+    let damage = cur.read_f64("weapons[].detail.damage")?;
+    let fire_interval = cur.read_f64("weapons[].detail.fire_interval")?;
+    let projectiles = cur.read_opt_f64("weapons[].detail.projectiles")?;
+    let range = cur.read_opt_f64("weapons[].detail.range")?;
+    let automatic_burst_count = cur.read_i32("weapons[].detail.automatic_burst_count")?;
+    let burst_interval = cur.read_f64("weapons[].detail.burst_interval")?;
+    let spread_degrees = cur.read_f64("weapons[].detail.spread_degrees")?;
+    let clip_size = cur.read_opt_i32("weapons[].detail.clip_size")?;
+    let shot_cost = cur.read_i32("weapons[].detail.shot_cost")?;
+    let reload_time = cur.read_opt_f64("weapons[].detail.reload_time")?;
+    let reload_complete_percent = cur.read_f64("weapons[].detail.reload_complete_percent")?;
+    let in_clip = cur.read_opt_i32("weapons[].detail.in_clip")?;
+    let card_element = cur.read_opt_string("weapons[].detail.card_element")?;
+    let card_status_dps = cur.read_opt_f32("weapons[].detail.card_status_dps")?;
+    let card_status_chance = cur.read_opt_f32("weapons[].detail.card_status_chance")?;
+    let card_accuracy = cur.read_opt_f32("weapons[].detail.card_accuracy")?;
+    let line_count =
+        cur.read_bounded_count("weapons[].detail.card_text_lines", MAX_CARD_TEXT_LINES, 4)?;
+    let mut card_text_lines = Vec::with_capacity(line_count);
+    for _ in 0..line_count {
+        card_text_lines.push(cur.read_string("weapons[].detail.card_text_lines[]")?);
+    }
+    let card_fun_stats_markup =
+        cur.read_opt_string_capped("weapons[].detail.card_fun_stats_markup", MAX_MARKUP_LEN)?;
+    let mission_weapon = cur.read_bool("weapons[].detail.mission_weapon")?;
+    let grade_index = cur.read_i32("weapons[].detail.grade_index")?;
+    let gestalt_def_path = cur.read_opt_string("weapons[].detail.gestalt_def_path")?;
+    let ng_count =
+        cur.read_bounded_count("weapons[].detail.nongestalt_meshes", MAX_PARTS_PER_ITEM, 4)?;
+    let mut nongestalt_meshes = Vec::with_capacity(ng_count);
+    for _ in 0..ng_count {
+        nongestalt_meshes.push(cur.read_string("weapons[].detail.nongestalt_meshes[]")?);
+    }
+    let skin_material_path = cur.read_opt_string("weapons[].detail.skin_material_path")?;
+    let ov_count = cur.read_bounded_count(
+        "weapons[].detail.part_vector_overrides",
+        MAX_VECTOR_OVERRIDES,
+        20,
+    )?;
+    let mut part_vector_overrides = Vec::with_capacity(ov_count);
+    for _ in 0..ov_count {
+        let name = cur.read_string("weapons[].detail.part_vector_overrides[].name")?;
+        let r = cur.read_f32("weapons[].detail.part_vector_overrides[].r")?;
+        let g = cur.read_f32("weapons[].detail.part_vector_overrides[].g")?;
+        let b = cur.read_f32("weapons[].detail.part_vector_overrides[].b")?;
+        let a = cur.read_f32("weapons[].detail.part_vector_overrides[].a")?;
+        part_vector_overrides.push((name, [r, g, b, a]));
+    }
+    let fire_kind = cur.read_u8("weapons[].detail.fire_kind")?;
+    let speed_uu_s = cur.read_f64("weapons[].detail.speed_uu_s")?;
+    let air_friction = cur.read_f64("weapons[].detail.air_friction")?;
+    let gravity_scale = cur.read_f64("weapons[].detail.gravity_scale")?;
+    let trace_extent_uu = cur.read_f64("weapons[].detail.trace_extent_uu")?;
+    let max_lifetime_s = cur.read_f64("weapons[].detail.max_lifetime_s")?;
+    let zoom_fire_interval_scale = cur.read_f64("weapons[].detail.zoom_fire_interval_scale")?;
+    let zoom_spread_scale = cur.read_f64("weapons[].detail.zoom_spread_scale")?;
+    let zoomed_recoil_anim_scale = cur.read_f64("weapons[].detail.zoomed_recoil_anim_scale")?;
+    let splash_radius = cur.read_opt_f64("weapons[].detail.splash_radius")?;
+    let splash_damage_scale = cur.read_f64("weapons[].detail.splash_damage_scale")?;
+    let splash_full_damage = cur.read_bool("weapons[].detail.splash_full_damage")?;
+    Ok(SaveWeaponDetail {
+        damage,
+        fire_interval,
+        projectiles,
+        range,
+        automatic_burst_count,
+        burst_interval,
+        spread_degrees,
+        clip_size,
+        shot_cost,
+        reload_time,
+        reload_complete_percent,
+        in_clip,
+        card_element,
+        card_status_dps,
+        card_status_chance,
+        card_accuracy,
+        card_text_lines,
+        card_fun_stats_markup,
+        mission_weapon,
+        grade_index,
+        gestalt_def_path,
+        nongestalt_meshes,
+        skin_material_path,
+        part_vector_overrides,
+        fire_kind,
+        speed_uu_s,
+        air_friction,
+        gravity_scale,
+        trace_extent_uu,
+        max_lifetime_s,
+        zoom_fire_interval_scale,
+        zoom_spread_scale,
+        zoomed_recoil_anim_scale,
+        splash_radius,
+        splash_damage_scale,
+        splash_full_damage,
+    })
+}
+
+fn read_gear_detail_body(cur: &mut DecoderCursor<'_>) -> Result<SaveGearDetail, SaveError> {
+    // Min stat row size: 3*4B str lens + 4B f32 + 1B decimals + 1B opt_bool tag = 18B.
+    let stat_count = cur.read_bounded_count("gear[].detail.stats", MAX_GEAR_STATS, 18)?;
+    let mut stats = Vec::with_capacity(stat_count);
+    for _ in 0..stat_count {
+        let key = cur.read_string("gear[].detail.stats[].key")?;
+        let label = cur.read_string("gear[].detail.stats[].label")?;
+        let value = cur.read_f32("gear[].detail.stats[].value")?;
+        let display = cur.read_string("gear[].detail.stats[].display")?;
+        let decimals = cur.read_u8("gear[].detail.stats[].decimals")?;
+        let higher_is_better = cur.read_opt_bool("gear[].detail.stats[].higher_is_better")?;
+        stats.push(SaveGearStatRow {
+            key,
+            label,
+            value,
+            display,
+            decimals,
+            higher_is_better,
+        });
+    }
+    let flavor = cur.read_opt_string("gear[].detail.flavor")?;
+    let grade_index = cur.read_i32("gear[].detail.grade_index")?;
+    let element = cur.read_opt_string("gear[].detail.element")?;
+    let fun_stats_markup =
+        cur.read_opt_string_capped("gear[].detail.fun_stats_markup", MAX_MARKUP_LEN)?;
+    let gestalt_def_path = cur.read_opt_string("gear[].detail.gestalt_def_path")?;
+    let gestalt_mesh_path = cur.read_opt_string("gear[].detail.gestalt_mesh_path")?;
+    let skeletal_mesh_path = cur.read_opt_string("gear[].detail.skeletal_mesh_path")?;
+    let material_path = cur.read_opt_string("gear[].detail.material_path")?;
+    Ok(SaveGearDetail {
+        stats,
+        flavor,
+        grade_index,
+        element,
+        fun_stats_markup,
+        gestalt_def_path,
+        gestalt_mesh_path,
+        skeletal_mesh_path,
+        material_path,
+    })
+}
+
+fn validate_stored_item(field: &'static str, item: &HostStoredItem) -> Result<(), SaveError> {
+    match item {
+        HostStoredItem::Weapon(weapon) => {
+            check_str_len(field, &weapon.balance_path)?;
+            check_str_len(field, &weapon.definition_path)?;
+            check_str_len(field, &weapon.manufacturer)?;
+            check_str_len(field, &weapon.title)?;
+            check_str_len(field, &weapon.rarity_name)?;
+            if !(MIN_LEVEL..=MAX_LEVEL).contains(&weapon.level) {
+                return Err(SaveError::InvalidLevel {
+                    level: weapon.level,
+                    min: MIN_LEVEL,
+                    max: MAX_LEVEL,
+                });
+            }
+            check_collection_len(field, weapon.part_paths.len(), MAX_PARTS_PER_ITEM)?;
+            for part in &weapon.part_paths {
+                check_str_len(field, part)?;
+            }
+            if let Some(ref detail) = weapon.detail {
+                validate_weapon_detail(detail)?;
+            }
+        }
+        HostStoredItem::Gear(gear) => {
+            check_str_len(field, &gear.balance_path)?;
+            check_str_len(field, &gear.definition_path)?;
+            check_str_len(field, &gear.manufacturer)?;
+            check_str_len(field, &gear.title)?;
+            check_str_len(field, &gear.rarity_name)?;
+            if !(MIN_LEVEL..=MAX_LEVEL).contains(&gear.level) {
+                return Err(SaveError::InvalidLevel {
+                    level: gear.level,
+                    min: MIN_LEVEL,
+                    max: MAX_LEVEL,
+                });
+            }
+            check_collection_len(field, gear.part_paths.len(), MAX_PARTS_PER_ITEM)?;
+            for part in &gear.part_paths {
+                check_str_len(field, part)?;
+            }
+            if let Some(ref detail) = gear.detail {
+                validate_gear_detail(detail)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn canonicalize_stored_item(item: &mut HostStoredItem) {
+    match item {
+        HostStoredItem::Weapon(weapon) => {
+            weapon.level = weapon.level.clamp(MIN_LEVEL, MAX_LEVEL);
+            weapon.equipped_slot = None;
+            if let Some(ref mut detail) = weapon.detail {
+                canonicalize_weapon_detail(detail);
+            }
+        }
+        HostStoredItem::Gear(gear) => {
+            gear.level = gear.level.clamp(MIN_LEVEL, MAX_LEVEL);
+            gear.equipped = false;
+            if let Some(ref mut detail) = gear.detail {
+                canonicalize_gear_detail(detail);
+            }
+        }
+    }
+}
+
+fn write_stored_item(out: &mut Vec<u8>, item: &HostStoredItem) -> Result<(), SaveError> {
+    out.push(item.tag());
+    match item {
+        HostStoredItem::Weapon(weapon) => {
+            write_str(out, &weapon.balance_path)?;
+            write_str(out, &weapon.definition_path)?;
+            write_str(out, &weapon.manufacturer)?;
+            write_str(out, &weapon.title)?;
+            out.push(weapon.weapon_family);
+            write_u32(out, weapon.level);
+            write_str(out, &weapon.rarity_name)?;
+            write_i32(out, weapon.monetary_value);
+            write_len(out, weapon.part_paths.len())?;
+            for part in &weapon.part_paths {
+                write_str(out, part)?;
+            }
+            out.push(weapon.mark.to_u8());
+            match weapon.detail.as_ref() {
+                None => out.push(0),
+                Some(d) => {
+                    out.push(1);
+                    write_weapon_detail_body(out, d)?;
+                }
+            }
+        }
+        HostStoredItem::Gear(gear) => {
+            out.push(gear.slot_kind.to_u8());
+            write_str(out, &gear.balance_path)?;
+            write_str(out, &gear.definition_path)?;
+            write_str(out, &gear.manufacturer)?;
+            write_str(out, &gear.title)?;
+            write_u32(out, gear.level);
+            write_str(out, &gear.rarity_name)?;
+            write_i32(out, gear.monetary_value);
+            write_len(out, gear.part_paths.len())?;
+            for part in &gear.part_paths {
+                write_str(out, part)?;
+            }
+            out.push(gear.mark.to_u8());
+            match gear.detail.as_ref() {
+                None => out.push(0),
+                Some(d) => {
+                    out.push(1);
+                    write_gear_detail_body(out, d)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn read_stored_item(
+    cur: &mut DecoderCursor<'_>,
+    field: &'static str,
+) -> Result<HostStoredItem, SaveError> {
+    match cur.read_u8(field)? {
+        0 => {
+            let balance_path = cur.read_string("bank.weapon.balance_path")?;
+            let definition_path = cur.read_string("bank.weapon.definition_path")?;
+            let manufacturer = cur.read_string("bank.weapon.manufacturer")?;
+            let title = cur.read_string("bank.weapon.title")?;
+            let weapon_family = cur.read_u8("bank.weapon.weapon_family")?;
+            let level = cur.read_u32("bank.weapon.level")?;
+            let rarity_name = cur.read_string("bank.weapon.rarity_name")?;
+            let monetary_value = cur.read_i32("bank.weapon.monetary_value")?;
+            let part_count =
+                cur.read_bounded_count("bank.weapon.part_paths", MAX_PARTS_PER_ITEM, 4)?;
+            let mut part_paths = Vec::with_capacity(part_count);
+            for _ in 0..part_count {
+                part_paths.push(cur.read_string("bank.weapon.part_paths[]")?);
+            }
+            let mark = SaveItemMark::from_u8(cur.read_u8("bank.weapon.mark")?, "bank.weapon.mark")?;
+            let detail = match cur.read_u8("bank.weapon.detail.present")? {
+                0 => None,
+                1 => Some(read_weapon_detail_body(cur)?),
+                value => {
+                    return Err(SaveError::InvalidTag {
+                        field: "bank.weapon.detail.present",
+                        value,
+                    });
+                }
+            };
+            Ok(HostStoredItem::Weapon(SaveWeaponRecord {
+                balance_path,
+                definition_path,
+                manufacturer,
+                title,
+                weapon_family,
+                level,
+                rarity_name,
+                monetary_value,
+                part_paths,
+                equipped_slot: None,
+                mark,
+                detail,
+            }))
+        }
+        1 => {
+            let slot_kind = SaveGearSlotKind::from_u8(
+                cur.read_u8("bank.gear.slot_kind")?,
+                "bank.gear.slot_kind",
+            )?;
+            let balance_path = cur.read_string("bank.gear.balance_path")?;
+            let definition_path = cur.read_string("bank.gear.definition_path")?;
+            let manufacturer = cur.read_string("bank.gear.manufacturer")?;
+            let title = cur.read_string("bank.gear.title")?;
+            let level = cur.read_u32("bank.gear.level")?;
+            let rarity_name = cur.read_string("bank.gear.rarity_name")?;
+            let monetary_value = cur.read_i32("bank.gear.monetary_value")?;
+            let part_count =
+                cur.read_bounded_count("bank.gear.part_paths", MAX_PARTS_PER_ITEM, 4)?;
+            let mut part_paths = Vec::with_capacity(part_count);
+            for _ in 0..part_count {
+                part_paths.push(cur.read_string("bank.gear.part_paths[]")?);
+            }
+            let mark = SaveItemMark::from_u8(cur.read_u8("bank.gear.mark")?, "bank.gear.mark")?;
+            let detail = match cur.read_u8("bank.gear.detail.present")? {
+                0 => None,
+                1 => Some(read_gear_detail_body(cur)?),
+                value => {
+                    return Err(SaveError::InvalidTag {
+                        field: "bank.gear.detail.present",
+                        value,
+                    });
+                }
+            };
+            Ok(HostStoredItem::Gear(SaveGearRecord {
+                slot_kind,
+                balance_path,
+                definition_path,
+                manufacturer,
+                title,
+                level,
+                rarity_name,
+                monetary_value,
+                part_paths,
+                equipped: false,
+                mark,
+                detail,
+            }))
+        }
+        value => Err(SaveError::InvalidTag { field, value }),
+    }
+}
+
+fn encode_bank_section(
+    bank_items: &[HostStoredItem],
+    stash_items: &[HostStoredItem],
+) -> Result<Vec<u8>, SaveError> {
+    let mut out = Vec::with_capacity(64);
+    write_len(&mut out, bank_items.len())?;
+    for item in bank_items {
+        write_stored_item(&mut out, item)?;
+    }
+    write_len(&mut out, stash_items.len())?;
+    for item in stash_items {
+        write_stored_item(&mut out, item)?;
+    }
+    Ok(out)
+}
+
+fn decode_bank_section(
+    raw: &[u8],
+) -> Result<(Vec<HostStoredItem>, Vec<HostStoredItem>), SaveError> {
+    let mut cur = DecoderCursor::new(raw);
+    // Min serialized stored item size: 1B tag + 5*4B str lens + 1B fam/kind + 4B lvl + 4B val +
+    // 4B parts count + 1B mark + 1B detail present = 36B.
+    let bank_count = cur.read_bounded_count("bank_items", MAX_BANK_ITEMS, 36)?;
+    let mut bank_items = Vec::with_capacity(bank_count);
+    for _ in 0..bank_count {
+        bank_items.push(read_stored_item(&mut cur, "bank_items[].tag")?);
+    }
+    let stash_count = cur.read_bounded_count("stash_items", MAX_STASH_ITEMS, 36)?;
+    let mut stash_items = Vec::with_capacity(stash_count);
+    for _ in 0..stash_count {
+        stash_items.push(read_stored_item(&mut cur, "stash_items[].tag")?);
+    }
+    if cur.remaining() != 0 {
+        return Err(SaveError::TrailingBytes {
+            remaining: cur.remaining(),
+        });
+    }
+    Ok((bank_items, stash_items))
+}
+
+fn encode_challenge_section(challenges: &[SavedChallengeProgress]) -> Result<Vec<u8>, SaveError> {
+    let mut out = Vec::with_capacity(16 + challenges.len() * 24);
+    write_len(&mut out, challenges.len())?;
+    for ch in challenges {
+        write_str_capped(&mut out, &ch.id, MAX_CHALLENGE_ID_LEN, "challenge_progress[].id")?;
+        write_u64(&mut out, ch.current_value);
+        out.push(ch.completed_tier);
+    }
+    Ok(out)
+}
+
+fn decode_challenge_section(raw: &[u8]) -> Result<Vec<SavedChallengeProgress>, SaveError> {
+    let mut cur = DecoderCursor::new(raw);
+    // Min serialized challenge record size: 4B id len + 8B current_value + 1B completed_tier = 13B.
+    let count = cur.read_bounded_count("challenge_progress", MAX_SAVED_CHALLENGES, 13)?;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let id = cur.read_string_capped("challenge_progress[].id", MAX_CHALLENGE_ID_LEN)?;
+        let current_value = cur.read_u64("challenge_progress[].current_value")?;
+        let completed_tier = cur.read_u8("challenge_progress[].completed_tier")?;
+        if completed_tier > MAX_CHALLENGE_TIER {
+            return Err(SaveError::InvalidTag {
+                field: "challenge_progress[].completed_tier",
+                value: completed_tier,
+            });
+        }
+        out.push(SavedChallengeProgress {
+            id,
+            current_value,
+            completed_tier,
+        });
+    }
+    if cur.remaining() != 0 {
+        return Err(SaveError::TrailingBytes {
+            remaining: cur.remaining(),
+        });
+    }
+    Ok(out)
+}
+
+fn write_str_capped(
+    out: &mut Vec<u8>,
+    value: &str,
+    max: usize,
+    field: &'static str,
+) -> Result<(), SaveError> {
+    check_str_len_max(field, value, max)?;
+    write_len(out, value.len())?;
+    out.extend_from_slice(value.as_bytes());
     Ok(())
 }
 
@@ -2932,6 +3471,9 @@ mod tests {
                 badass_stat_bonuses_pct: [0.0; BADASS_STAT_COUNT],
             },
             campaign: CampaignSaveState::default(),
+            bank_items: Vec::new(),
+            stash_items: Vec::new(),
+            challenge_progress: Vec::new(),
         }
     }
 
