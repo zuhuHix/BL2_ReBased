@@ -2139,7 +2139,16 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let v_ts_lm = view_to_tangent_space(unit, view_dir, dp1, dp2, duv1, duv2);
 
         let has_lm = in.l2.w > 0.5;
+        // Separated sun vs `SkyLight` occlusion flags encoded in `in.l3.w`:
+        // - `3.0`: sun-only occluded (`ShadowMode::Occluded`; direct sun `visible = 0.0`,
+        //   lightmapped outdoor walls/alcoves/alleys retain outdoor `SkyLight`).
+        // - `5.0`: sun + `SkyLight` occluded (`visible = 0.0`, `SkyLight` suppressed).
+        // - `6.0`: `SkyLight`-only occluded (`visible = 1.0`, `SkyLight` suppressed).
+        // (`UNVERIFIED` host-side sky-vs-sun separation).
         let sun_occluded = in.l3.w > 2.5 && in.l3.w < 3.5;
+        let sun_and_sky_occluded = in.l3.w > 4.5 && in.l3.w < 5.5;
+        let direct_sun_occluded = sun_occluded || sun_and_sky_occluded;
+        let sky_occluded = in.l3.w > 4.5 && in.l3.w < 6.5;
         // Exact compiled D3D9 quadratic SkyLight hemisphere (`basepass_fog_sky_spec.md` §1.4)
         // on lightmapped world geometry using raw cooked SkyLight; linear hemisphere for unlightmapped
         // movers/dynamic fallback (`LightMode::None`).
@@ -2151,10 +2160,13 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let raw_sky_lo = sanitize_hdr_rgb(globals.raw_sky_lower.rgb, 1e6);
         let sky_up = sanitize_hdr_rgb(globals.sky_upper.rgb, 1e6);
         let sky_lo = sanitize_hdr_rgb(globals.sky_lower.rgb, 1e6);
-        // Zero outdoor SkyLight hemisphere on `sun_occluded` fallback static meshes (both
-        // lightmapped and `LightMode::None` indoor doors/movers/props) and honor optional
-        // `raw_sky_lower.w` indoor sky attenuation (`0.0` = outdoor/disabled, `1.0` = full
-        // occlusion) while guarding zero/NaN sky uniforms (`UNVERIFIED` indoor sky fallback).
+        // Honor optional `raw_sky_lower.w` indoor sky attenuation (`0.0` = outdoor/disabled,
+        // `1.0` = full occlusion) while guarding zero/NaN sky uniforms. On lightmapped world
+        // geometry (`has_lm`), decouple `sky_hemi_lm` from sun-only `sun_occluded` so outdoor
+        // shadowed plaza walls/alcoves/alleys keep outdoor `SkyLight` and suppress it only when
+        // explicitly `sky_occluded` or indoor-attenuated (`UNVERIFIED` host-side sky-vs-sun
+        // separation). Unlightmapped `LightMode::None` indoor doors/movers/props still zero
+        // outdoor sky wash via `sky_keep` when `sun_occluded || sky_occluded`.
         let indoor_sky_atten = select(
             0.0,
             clamp(globals.raw_sky_lower.w, 0.0, 1.0),
@@ -2164,9 +2176,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let sky_hemi_lm = select(
             (w_up * raw_sky_up + w_down * raw_sky_lo) * (1.0 - indoor_sky_atten),
             vec3<f32>(0.0),
-            sun_occluded,
+            sky_occluded,
         );
-        var indirect = (w_up * sky_up + w_down * sky_lo) * sky_keep;
+        var indirect = (w_up * sky_up + w_down * sky_lo) * select(sky_keep, 0.0, sky_occluded);
         var l_spec_lm = vec3<f32>(0.0);
         let has_spec = max(spec_albedo.r, max(spec_albedo.g, spec_albedo.b)) > 1e-6;
         if (has_lm) {
@@ -2203,19 +2215,21 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         // Exact BL2 ShadowMap2D SDF decode: pow(saturate((d + P_x) * P_y), P_z),
         // non-SDF Factor ShadowMap2D, and per-vertex ShadowMap1D (`basepass_fog_sky_spec.md` §1.5).
         var visible = 1.0;
-        if (in.l3.w > 3.5) {
+        if (in.l3.w > 3.5 && in.l3.w < 4.5) {
             if (in.shadow_1d.y > 0.5) {
                 visible = clamp(in.shadow_1d.x, 0.0, 1.0);
             }
         } else if (sun_occluded) {
             visible = 0.0;
-        } else if (in.l3.w > 1.5) {
+        } else if (sun_and_sky_occluded) {
+            visible = 0.0;
+        } else if (in.l3.w > 1.5 && in.l3.w < 2.5) {
             let p_x = globals.sdf_sky_ctrl.x;
             let p_y = globals.sdf_sky_ctrl.y;
             let p_z = max(globals.tod_spec_sdf.w, 0.25);
             let s_lin = clamp((shadow_texel + p_x) * p_y, 0.0, 1.0);
             visible = select(0.0, pow(max(s_lin, 1e-6), p_z), s_lin > 0.0);
-        } else if (in.l3.w > 0.5) {
+        } else if (in.l3.w > 0.5 && in.l3.w < 1.5) {
             visible = shadow_texel;
         }
 
@@ -2229,7 +2243,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         if (sun_len > 1e-6) {
             let sun_dir = globals.sun_dir.xyz / sun_len;
             let sun_ndotl = dot(shaded_n, sun_dir);
-            if (!sun_occluded && shadow_strength > 0.0 && globals.shadow_params.w > 0.5) {
+            if (!direct_sun_occluded && shadow_strength > 0.0 && globals.shadow_params.w > 0.5) {
                 rt_shadow = sample_directional_shadow(in.world_pos, unit, sun_dir);
             }
             // Linear UE3 `LightAttenuationTexture` shadow visibility (avoids squaring PCF penumbras).
@@ -2640,6 +2654,65 @@ pub fn capture_order(format: wgpu::TextureFormat) -> Option<bool> {
 /// Whether `format` is supported as a world scene render-pass colour attachment (8-bit RGBA/BGRA or HDR `Rgba16Float`).
 pub fn supports_scene_target(format: wgpu::TextureFormat) -> bool {
     capture_order(format).is_some() || format == SCENE_HDR_FORMAT
+}
+
+/// Encoded `in.l3.w` value for sun-only occlusion (`ShadowMode::Occluded`; lightmapped meshes
+/// preserve outdoor `SkyLight` hemisphere radiance; `UNVERIFIED` host-side sky-vs-sun separation).
+pub const SHADOW_MODE_SUN_ONLY_OCCLUDED: f32 = 3.0;
+/// Encoded `in.l3.w` value for combined sun + `SkyLight` occlusion (`UNVERIFIED` host-side).
+pub const SHADOW_MODE_SUN_AND_SKY_OCCLUDED: f32 = 5.0;
+/// Encoded `in.l3.w` value for `SkyLight`-only occlusion (`UNVERIFIED` host-side).
+pub const SHADOW_MODE_SKY_ONLY_OCCLUDED: f32 = 6.0;
+
+/// Pure-CPU mirror of `SHADER` (`fs_main`) `sky_hemi_lm` evaluation for lightmapped meshes
+/// (`UNVERIFIED` host-side sky-vs-sun separation).
+///
+/// - Preserves full quadratic D3D9 `SkyLight` hemisphere radiance on outdoor sun-only occluded
+///   meshes (`sun_occluded == true && sky_occluded == false`).
+/// - Suppresses `SkyLight` to `[0.0; 3]` when `sky_occluded == true` and scales by
+///   `1.0 - clamp(indoor_sky_atten, 0.0, 1.0)` when `indoor_sky_atten` is finite and positive.
+/// - Guards NaN/Inf/negative inputs cleanly to finite non-negative linear RGB.
+pub fn evaluate_lightmapped_sky_hemi(
+    normal_z: f32,
+    raw_sky_upper: [f32; 3],
+    raw_sky_lower: [f32; 3],
+    indoor_sky_atten: f32,
+    _sun_occluded: bool,
+    sky_occluded: bool,
+) -> [f32; 3] {
+    if sky_occluded {
+        return [0.0; 3];
+    }
+    let nz = if normal_z.is_finite() {
+        normal_z.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let n_up = 0.5 * nz + 0.5;
+    let n_down = 0.5 - 0.5 * nz;
+    let w_up = n_up * n_up;
+    let w_down = n_down * n_down;
+    let sanitize_ch = |v: f32| -> f32 {
+        if v.is_finite() && v > 0.0 {
+            v.min(1.0e6)
+        } else {
+            0.0
+        }
+    };
+    let atten = if indoor_sky_atten.is_finite()
+        && indoor_sky_atten > 0.0
+        && indoor_sky_atten <= 3.0e38
+    {
+        indoor_sky_atten.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let keep = 1.0 - atten;
+    [
+        (w_up * sanitize_ch(raw_sky_upper[0]) + w_down * sanitize_ch(raw_sky_lower[0])) * keep,
+        (w_up * sanitize_ch(raw_sky_upper[1]) + w_down * sanitize_ch(raw_sky_lower[1])) * keep,
+        (w_up * sanitize_ch(raw_sky_upper[2]) + w_down * sanitize_ch(raw_sky_lower[2])) * keep,
+    ]
 }
 
 /// Sanitizes a linear RGB triple: falls back to `default` if any component is non-finite or negative.
