@@ -1446,7 +1446,9 @@ impl Vm {
     }
 
     /// Reads the represented World's stored float TimeSeconds; zero only for an explicitly absent world.
-    /// UNVERIFIED in game (NATIVE_RESOURCE_POOL_IDLE.md); this does not advance or substitute the VM clock.
+    /// In `ParityMode::Off`, validates finiteness on `World.TimeSeconds` and falls back to the VM's finite
+    /// [`SimClock::time_seconds`] when the represented world has no scalar float `TimeSeconds` property
+    /// (UNVERIFIED in game, NATIVE_RESOURCE_POOL_IDLE.md). `ParityMode::Reference` remains strictly unchanged.
     pub fn world_time_seconds(&self) -> Result<f32, VmError> {
         let query = self.service::<WorldTimeQuery>().ok_or_else(|| {
             NotYet::layer_absent("the engine world-time query", "the world owner", "NATIVE_RESOURCE_POOL_IDLE.md")
@@ -1454,10 +1456,29 @@ impl Vm {
         let query = query.try_borrow().map_err(|_| VmError::ServiceBorrowed("WorldTimeQuery"))?.0;
         let Some(world) = query(self)? else { return Ok(0.0) };
         let class = self.space.heap.get(world)?.class;
-        if let Some(prop) = self.space.prop(class, "TimeSeconds")
-            && let Value::Float(time) = self.space.read(world, ow_object::ids::PropAddr::scalar(prop))?
-        {
-            return Ok(*time);
+        if let Some(prop) = self.space.prop(class, "TimeSeconds") {
+            let is_scalar = self.space.classes.decl(prop).is_some_and(|d| d.array_dim == 1);
+            if (self.parity == ParityMode::Reference || is_scalar)
+                && let Value::Float(time) = self.space.read(world, ow_object::ids::PropAddr::scalar(prop))?
+            {
+                if self.parity == ParityMode::Off && !time.is_finite() {
+                    return Err(VmError::Script {
+                        function: "World.TimeSeconds".into(),
+                        message: format!("World.TimeSeconds is not finite ({time})"),
+                    });
+                }
+                return Ok(*time);
+            }
+        }
+        if self.parity == ParityMode::Off {
+            let time = self.clock.time_seconds();
+            if !time.is_finite() {
+                return Err(VmError::Script {
+                    function: "World.TimeSeconds".into(),
+                    message: format!("VM clock TimeSeconds is not finite ({time})"),
+                });
+            }
+            return Ok(time);
         }
         Err(NotYet::not_ported("the represented World's float TimeSeconds", "NATIVE_RESOURCE_POOL_IDLE.md").into())
     }
@@ -1927,8 +1948,15 @@ impl AttrWorld for Vm {
     }
 
     /// The VM's clock: the running world's `TimeSeconds` (decision 2026-11-16-80).
+    /// In `ParityMode::Off`, rejects non-finite clock values (UNVERIFIED in game).
     fn time_seconds(&mut self) -> Result<Option<f32>, AttrError> {
-        Ok(Some(self.clock.time_seconds()))
+        let time = self.clock.time_seconds();
+        if self.parity == ParityMode::Off && !time.is_finite() {
+            return Err(AttrError::BadData {
+                reason: format!("VM clock TimeSeconds is not finite ({time})").into(),
+            });
+        }
+        Ok(Some(time))
     }
 
     /// Calls `GetCurrencyOnHand(form)` on `info` (virtual lookup on its loaded class code, in its state, as

@@ -142,7 +142,15 @@ impl Vm {
         let class = self.space.heap.get(this)?.class;
         let mut cursor = Some(class);
         let mut rule = None;
+        let mut steps = self.space.classes.len();
         while let Some(c) = cursor {
+            if steps == 0 {
+                return Err(VmError::Script {
+                    function: "Object.QueryInterface".to_string(),
+                    message: "the class chain has a cycle or exceeds the class table size".to_string(),
+                });
+            }
+            steps = steps.saturating_sub(1);
             if let Some(f) = self.read_only_interface_rules.get(&c) {
                 rule = Some(f.clone());
                 break;
@@ -154,7 +162,13 @@ impl Vm {
                 )
                 .into());
             }
-            cursor = self.space.classes.layout(c).super_class();
+            let Some(layout) = self.space.classes.get_layout(c) else {
+                return Err(VmError::Script {
+                    function: "Object.QueryInterface".to_string(),
+                    message: format!("class {} has no layout", self.path_of(c)),
+                });
+            };
+            cursor = layout.super_class();
         }
         let Some(rule) = rule else {
             return self.plain_interface_read_only(this, iface);
