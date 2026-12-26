@@ -1258,6 +1258,153 @@ pub fn group_missions_by_chapter_or_map(
     groups
 }
 
+/// Chapter-level tracking badge summary separating Main Story vs Optional and Turn-In Ready vs
+/// Active missions inside a [`MissionChapterGroup`] (`UNVERIFIED` host summary).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissionChapterSummary {
+    pub group_label: String,
+    pub main_active: usize,
+    pub main_turn_in: usize,
+    pub optional_active: usize,
+    pub optional_turn_in: usize,
+    pub has_pinned: bool,
+}
+
+impl MissionChapterSummary {
+    /// Concise plain-text chapter summary badge (`UNVERIFIED` host wording).
+    pub fn badge_text(&self) -> String {
+        let mut parts: Vec<String> = Vec::with_capacity(4);
+        if self.main_turn_in > 0 {
+            parts.push(format!("MAIN TURN-IN {}", self.main_turn_in));
+        }
+        if self.main_active > 0 {
+            parts.push(format!("MAIN {}", self.main_active));
+        }
+        if self.optional_turn_in > 0 {
+            parts.push(format!("OPT TURN-IN {}", self.optional_turn_in));
+        }
+        if self.optional_active > 0 {
+            parts.push(format!("OPT {}", self.optional_active));
+        }
+        if parts.is_empty() {
+            return String::new();
+        }
+        let prefix = if self.has_pinned { "* " } else { "" };
+        format!("{prefix}[{}]", parts.join(" | "))
+    }
+
+    /// Escaped Flash `$WillowBody` HTML badge string (`UNVERIFIED`).
+    pub fn badge_html(&self) -> String {
+        let mut spans: Vec<String> = Vec::with_capacity(5);
+        if self.has_pinned {
+            spans.push("<font color=\"#FFD100\">*</font>".to_string());
+        }
+        if self.main_turn_in > 0 {
+            spans.push(format!(
+                "<font color=\"#66FF00\">{}</font>",
+                escape_flash_html(&format!("[MAIN TURN-IN {}]", self.main_turn_in))
+            ));
+        }
+        if self.main_active > 0 {
+            spans.push(format!(
+                "<font color=\"#6ED4FF\">{}</font>",
+                escape_flash_html(&format!("[MAIN {}]", self.main_active))
+            ));
+        }
+        if self.optional_turn_in > 0 {
+            spans.push(format!(
+                "<font color=\"#66FF00\">{}</font>",
+                escape_flash_html(&format!("[OPT TURN-IN {}]", self.optional_turn_in))
+            ));
+        }
+        if self.optional_active > 0 {
+            spans.push(format!(
+                "<font color=\"#A4E8F3\">{}</font>",
+                escape_flash_html(&format!("[OPT {}]", self.optional_active))
+            ));
+        }
+        if spans.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<font face=\"$WillowBody\" size=\"12\">{}</font>",
+                spans.join(" ")
+            )
+        }
+    }
+}
+
+/// Computes a [`MissionChapterSummary`] for a chapter/map group (`UNVERIFIED`).
+pub fn summarize_mission_chapter_group(group: &MissionChapterGroup) -> MissionChapterSummary {
+    let mut main_active = 0usize;
+    let mut main_turn_in = 0usize;
+    let mut optional_active = 0usize;
+    let mut optional_turn_in = 0usize;
+    for m in &group.missions {
+        match (m.plot, m.status) {
+            (true, MissionStatus::TurnIn) => main_turn_in = main_turn_in.saturating_add(1),
+            (true, MissionStatus::Active | MissionStatus::RequiredDone) => {
+                main_active = main_active.saturating_add(1);
+            }
+            (false, MissionStatus::TurnIn) => optional_turn_in = optional_turn_in.saturating_add(1),
+            (false, MissionStatus::Active | MissionStatus::RequiredDone) => {
+                optional_active = optional_active.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    MissionChapterSummary {
+        group_label: group.group_label.clone(),
+        main_active,
+        main_turn_in,
+        optional_active,
+        optional_turn_in,
+        has_pinned: group.pinned_count > 0,
+    }
+}
+
+/// Formats a chapter header combining the region/chapter label with its mission summary badge
+/// (`UNVERIFIED` host markup).
+pub fn format_mission_chapter_header_html(group: &MissionChapterGroup) -> String {
+    let summary = summarize_mission_chapter_group(group);
+    let badge = summary.badge_html();
+    let label = escape_flash_html(group.group_label.trim());
+    if badge.is_empty() {
+        format!("<font face=\"$WillowCompact\" size=\"18\" color=\"#DFFBFF\">{label}</font>")
+    } else {
+        format!(
+            "<font face=\"$WillowCompact\" size=\"18\" color=\"#DFFBFF\">{label}</font>  {badge}"
+        )
+    }
+}
+
+/// Formats a concise mission tracking badge distinguishing Main Story vs Optional and Turn-In
+/// Ready vs Active/Complete/Failed (`UNVERIFIED` host markup).
+pub fn format_mission_tracking_badge_html(mission: &MissionRecord) -> String {
+    let (kind_label, kind_color) = if mission.plot {
+        ("MAIN STORY", "#6ED4FF")
+    } else {
+        ("OPTIONAL", "#A4E8F3")
+    };
+    let (state_label, state_color) = match mission.status {
+        MissionStatus::TurnIn => ("TURN-IN READY", "#66FF00"),
+        MissionStatus::Active | MissionStatus::RequiredDone => ("ACTIVE", "#FFD100"),
+        MissionStatus::Complete => ("COMPLETE", "#8A929A"),
+        MissionStatus::Failed => ("FAILED", "#FF6B6B"),
+        MissionStatus::NotStarted => ("UNDISCOVERED", "#8A929A"),
+    };
+    let pin = if mission.tracked {
+        "<font color=\"#FFD100\">*</font> "
+    } else {
+        ""
+    };
+    format!(
+        "<font face=\"$WillowBody\" size=\"12\">{pin}<font color=\"{kind_color}\">[{}]</font> <font color=\"{state_color}\">[{}]</font></font>",
+        escape_flash_html(kind_label),
+        escape_flash_html(state_label),
+    )
+}
+
 /// Structured preview snapshot for the currently selected Mission Log entry, combining checklist,
 /// difficulty tag, level, XP/Cash/Item reward preview, and active waypoint badge (`UNVERIFIED`).
 #[derive(Debug, Clone, PartialEq, Eq)]

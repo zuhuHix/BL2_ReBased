@@ -1672,6 +1672,308 @@ pub fn format_challenges_tooltip_html(view: &BadassRankTabView) -> String {
     )
 }
 
+// ------------------------------------------------------------------------------------------------ live tier progress banner & category summary (UNVERIFIED)
+
+/// Canonical 5-tier Badass Rank reward progression (`+1 / +5 / +10 / +25 / +100`; `UNVERIFIED`
+/// host display scale). Existing [`DEFAULT_TIER_REWARD_POINTS`] stays unchanged for backwards
+/// compatibility with vertical-slice tests.
+pub const BADASS_TIER_REWARD_SCALE: [u32; CHALLENGE_TIER_COUNT] = [1, 5, 10, 25, 100];
+
+/// Returns the canonical BAR reward for a 1-based tier (`T1..=T5` -> `1/5/10/25/100`, otherwise
+/// `0`; `UNVERIFIED`).
+pub const fn badass_tier_reward_for_tier(tier_1_based: u8) -> u32 {
+    match tier_1_based {
+        1 => BADASS_TIER_REWARD_SCALE[0],
+        2 => BADASS_TIER_REWARD_SCALE[1],
+        3 => BADASS_TIER_REWARD_SCALE[2],
+        4 => BADASS_TIER_REWARD_SCALE[3],
+        5 => BADASS_TIER_REWARD_SCALE[4],
+        _ => 0,
+    }
+}
+
+/// Computes `(prev_threshold, next_threshold, ratio_01)` for the player's next Badass Token
+/// milestone, strictly finite and clamped to `0.0..=1.0` against zero-span / `u32::MAX` overflow
+/// (`UNVERIFIED`).
+pub fn next_badass_token_progress_ratio(badass_rank: u32) -> (u32, u32, f64) {
+    let earned = badass_tokens_earned_for_rank(badass_rank);
+    let prev = badass_rank_threshold_for_token(earned);
+    let next = badass_rank_threshold_for_token(earned.saturating_add(1));
+    if next <= prev {
+        return (prev, next, 1.0);
+    }
+    let span = f64::from(next.saturating_sub(prev));
+    let done = f64::from(badass_rank.saturating_sub(prev));
+    let raw = if span.is_finite() && span > 0.0 && done.is_finite() {
+        done / span
+    } else {
+        0.0
+    };
+    let ratio = if raw.is_finite() {
+        raw.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (prev, next, ratio)
+}
+
+/// Live Badass Challenge progress banner snapshot combining active tier (`T1..T5`), `current / target`,
+/// BAR reward (`+1/+5/+10/+25/+100`), and next-token threshold bar (`UNVERIFIED` host formatting).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChallengeProgressBannerView {
+    pub title: String,
+    pub category: String,
+    pub tier: u8,
+    pub tier_label: String,
+    pub current: u32,
+    pub target: u32,
+    pub progress_label: String,
+    pub bar_reward_points: u32,
+    pub bar_reward_label: String,
+    pub ratio_01: f64,
+    pub percent_u32: u32,
+    pub completed: bool,
+    pub badass_rank: u32,
+    pub next_token_prev_threshold: u32,
+    pub next_token_target_threshold: u32,
+    pub next_token_ratio_01: f64,
+    pub points_to_next_token: u32,
+    pub tokens_available: u32,
+}
+
+/// Builds a [`ChallengeProgressBannerView`] using the row's own `reward_points` when nonzero or
+/// falling back to [`BADASS_TIER_REWARD_SCALE`] (`UNVERIFIED`).
+pub fn build_challenge_progress_banner(
+    row: &ChallengeRowView,
+    badass_rank: u32,
+    tokens_available: u32,
+) -> ChallengeProgressBannerView {
+    build_challenge_progress_banner_with_scale(row, badass_rank, tokens_available, false)
+}
+
+/// Builds a [`ChallengeProgressBannerView`], optionally overriding the displayed tier reward with
+/// the canonical `+1/+5/+10/+25/+100` [`BADASS_TIER_REWARD_SCALE`] (`UNVERIFIED`).
+pub fn build_challenge_progress_banner_with_scale(
+    row: &ChallengeRowView,
+    badass_rank: u32,
+    tokens_available: u32,
+    use_canonical_scale: bool,
+) -> ChallengeProgressBannerView {
+    let tp = ChallengeTierProgress::from_row_view(row);
+    let tier = tp.tier.clamp(1, CHALLENGE_TIER_COUNT as u8);
+    let bar_reward_points = if row.completed {
+        0
+    } else if use_canonical_scale || tp.next_bar_reward == 0 {
+        badass_tier_reward_for_tier(tier)
+    } else {
+        tp.next_bar_reward
+    };
+    let bar_reward_label = if row.completed {
+        "MAX".to_string()
+    } else {
+        format!("+{bar_reward_points} BAR")
+    };
+    let (next_token_prev_threshold, next_token_target_threshold, next_token_ratio_01) =
+        next_badass_token_progress_ratio(badass_rank);
+    let title = if row.title.trim().is_empty() {
+        "Challenge".to_string()
+    } else {
+        row.title.trim().to_string()
+    };
+    let category = if row.category.trim().is_empty() {
+        "General".to_string()
+    } else {
+        row.category.trim().to_string()
+    };
+    ChallengeProgressBannerView {
+        title,
+        category,
+        tier,
+        tier_label: format!("T{tier}"),
+        current: tp.current,
+        target: tp.target,
+        progress_label: format!("{} / {}", tp.current, tp.target),
+        bar_reward_points,
+        bar_reward_label,
+        ratio_01: if tp.ratio_01.is_finite() {
+            tp.ratio_01.clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+        percent_u32: tp.percent_u32(),
+        completed: row.completed,
+        badass_rank,
+        next_token_prev_threshold,
+        next_token_target_threshold,
+        next_token_ratio_01,
+        points_to_next_token: next_token_target_threshold.saturating_sub(badass_rank),
+        tokens_available,
+    }
+}
+
+/// Formats a [`ChallengeProgressBannerView`] as concise plain text (`UNVERIFIED`).
+pub fn format_challenge_progress_banner_text(banner: &ChallengeProgressBannerView) -> String {
+    let token_part = if banner.tokens_available > 0 {
+        format!(
+            "Next Token: {} / {} ({} pts, {} ready)",
+            banner.badass_rank,
+            banner.next_token_target_threshold,
+            banner.points_to_next_token,
+            banner.tokens_available
+        )
+    } else {
+        format!(
+            "Next Token: {} / {} ({} pts)",
+            banner.badass_rank, banner.next_token_target_threshold, banner.points_to_next_token
+        )
+    };
+    format!(
+        "{} [{}] {} ({}) | {token_part}",
+        banner.title, banner.tier_label, banner.progress_label, banner.bar_reward_label
+    )
+}
+
+/// Formats a [`ChallengeProgressBannerView`] as escaped Flash `$WillowBody` HTML (`UNVERIFIED`).
+pub fn format_challenge_progress_banner_html(banner: &ChallengeProgressBannerView) -> String {
+    let reward_color = if banner.completed {
+        "#FFD100"
+    } else {
+        "#66FF77"
+    };
+    let bar_pct = ((if banner.ratio_01.is_finite() {
+        banner.ratio_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }) * 100.0)
+        .round() as u32;
+    let token_pct = ((if banner.next_token_ratio_01.is_finite() {
+        banner.next_token_ratio_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }) * 100.0)
+        .round() as u32;
+    format!(
+        "<font face=\"$WillowBody\" size=\"14\" color=\"#DFFBFF\">{} <font color=\"#FFD100\">[{}]</font> {} ({bar_pct}%) <font color=\"{reward_color}\">{}</font></font>\n<font face=\"$WillowBody\" size=\"12\" color=\"#A4E8F3\">Token: {} / {} ({token_pct}%, {} pts left)</font>",
+        escape_flash_html(&banner.title),
+        escape_flash_html(&banner.tier_label),
+        escape_flash_html(&banner.progress_label),
+        escape_flash_html(&banner.bar_reward_label),
+        banner.badass_rank,
+        banner.next_token_target_threshold,
+        banner.points_to_next_token,
+    )
+}
+
+/// Aggregated completion summary for a single Challenges category (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChallengeCategorySummary {
+    pub category: String,
+    pub total_challenges: usize,
+    pub completed_challenges: usize,
+    pub total_tiers_completed: u32,
+    pub total_tiers_possible: u32,
+    pub completion_ratio_01: f64,
+}
+
+impl ChallengeCategorySummary {
+    /// Clamped integer completion percentage (`0..=100`).
+    pub const fn percent_u32(&self) -> u32 {
+        let denom = if self.total_tiers_possible == 0 {
+            1
+        } else {
+            self.total_tiers_possible
+        };
+        let done = if self.total_tiers_completed > denom {
+            denom
+        } else {
+            self.total_tiers_completed
+        };
+        ((done as u64 * 100) / denom as u64) as u32
+    }
+}
+
+/// Summarizes [`ChallengeRowView`] entries by category in deterministic first-seen order
+/// (case-insensitive grouping, overflow-safe; `UNVERIFIED`).
+pub fn summarize_challenge_categories(
+    challenges: &[ChallengeRowView],
+) -> Vec<ChallengeCategorySummary> {
+    let mut out: Vec<ChallengeCategorySummary> = Vec::new();
+    for ch in challenges {
+        let cat = if ch.category.trim().is_empty() {
+            "General"
+        } else {
+            ch.category.trim()
+        };
+        let max_tiers = u32::from(ch.max_tiers.max(1).min(CHALLENGE_TIER_COUNT as u8));
+        let done_tiers = if ch.completed {
+            max_tiers
+        } else {
+            u32::from(ch.current_tier).min(max_tiers)
+        };
+        if let Some(entry) = out
+            .iter_mut()
+            .find(|e| e.category.eq_ignore_ascii_case(cat))
+        {
+            entry.total_challenges = entry.total_challenges.saturating_add(1);
+            if ch.completed {
+                entry.completed_challenges = entry.completed_challenges.saturating_add(1);
+            }
+            entry.total_tiers_completed = entry.total_tiers_completed.saturating_add(done_tiers);
+            entry.total_tiers_possible = entry.total_tiers_possible.saturating_add(max_tiers);
+        } else {
+            out.push(ChallengeCategorySummary {
+                category: cat.to_string(),
+                total_challenges: 1,
+                completed_challenges: usize::from(ch.completed),
+                total_tiers_completed: done_tiers,
+                total_tiers_possible: max_tiers,
+                completion_ratio_01: 0.0,
+            });
+        }
+    }
+    for entry in &mut out {
+        let raw = if entry.total_tiers_possible == 0 {
+            0.0
+        } else {
+            f64::from(entry.total_tiers_completed) / f64::from(entry.total_tiers_possible)
+        };
+        entry.completion_ratio_01 = if raw.is_finite() {
+            raw.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+    out
+}
+
+/// Formats category summaries as escaped Flash `$WillowBody` HTML (`UNVERIFIED`).
+pub fn format_challenge_category_summary_html(summaries: &[ChallengeCategorySummary]) -> String {
+    if summaries.is_empty() {
+        return "<font face=\"$WillowBody\" size=\"13\" color=\"#8A929A\">No challenges tracked</font>".to_string();
+    }
+    let lines: Vec<String> = summaries
+        .iter()
+        .map(|s| {
+            let pct = s.percent_u32();
+            let color = if s.completed_challenges == s.total_challenges {
+                "#66FF77"
+            } else {
+                "#DFFBFF"
+            };
+            format!(
+                "<font color=\"{color}\">{}: {}/{} ({pct}%)</font>",
+                escape_flash_html(&s.category),
+                s.completed_challenges,
+                s.total_challenges
+            )
+        })
+        .collect();
+    format!(
+        "<textformat leading=\"-1\"><font face=\"$WillowBody\" size=\"13\">{}</font></textformat>",
+        lines.join("\n")
+    )
+}
+
 // ------------------------------------------------------------------------------------------------ hit-testing types
 
 /// Interactive hit-test targets sampled via `getBounds(_root)` on the native `"challenges"` frame.

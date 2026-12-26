@@ -1384,6 +1384,166 @@ impl MapPoiMarker {
     }
 }
 
+/// Per-map mission tracking summary for the 4 First-Hour ECHO maps (`Glacial_P`,
+/// `SouthernShelf_P`, `Ice_P`, `Sanctuary_P`), separating Main Story vs Optional and Turn-In Ready
+/// vs Active markers (`UNVERIFIED` host summary).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstHourMapMissionSummary {
+    pub map_id: String,
+    pub main_active: usize,
+    pub main_turn_in: usize,
+    pub optional_active: usize,
+    pub optional_turn_in: usize,
+}
+
+impl FirstHourMapMissionSummary {
+    /// Total turn-in ready markers across main and optional missions.
+    pub const fn total_turn_in(&self) -> usize {
+        self.main_turn_in.saturating_add(self.optional_turn_in)
+    }
+
+    /// Total active (in-progress) mission markers across main and optional missions.
+    pub const fn total_active(&self) -> usize {
+        self.main_active.saturating_add(self.optional_active)
+    }
+
+    /// Concise plain-text mission tracking badge (`UNVERIFIED` host wording).
+    pub fn format_badge_text(&self) -> String {
+        let mut parts: Vec<String> = Vec::with_capacity(4);
+        if self.main_turn_in > 0 {
+            parts.push(format!("MAIN TURN-IN {}", self.main_turn_in));
+        }
+        if self.main_active > 0 {
+            parts.push(format!("MAIN {}", self.main_active));
+        }
+        if self.optional_turn_in > 0 {
+            parts.push(format!("OPT TURN-IN {}", self.optional_turn_in));
+        }
+        if self.optional_active > 0 {
+            parts.push(format!("OPT {}", self.optional_active));
+        }
+        if parts.is_empty() {
+            "NO ACTIVE MISSIONS".to_string()
+        } else {
+            parts.join(" | ")
+        }
+    }
+
+    /// Escaped Flash `$WillowBody` HTML mission tracking badge (`UNVERIFIED`).
+    pub fn format_badge_html(&self) -> String {
+        let mut spans: Vec<String> = Vec::with_capacity(4);
+        if self.main_turn_in > 0 {
+            spans.push(format!(
+                "<font color=\"#66FF00\">{}</font>",
+                escape_flash_html(&format!("[MAIN TURN-IN {}]", self.main_turn_in))
+            ));
+        }
+        if self.main_active > 0 {
+            spans.push(format!(
+                "<font color=\"#6ED4FF\">{}</font>",
+                escape_flash_html(&format!("[MAIN {}]", self.main_active))
+            ));
+        }
+        if self.optional_turn_in > 0 {
+            spans.push(format!(
+                "<font color=\"#66FF00\">{}</font>",
+                escape_flash_html(&format!("[OPT TURN-IN {}]", self.optional_turn_in))
+            ));
+        }
+        if self.optional_active > 0 {
+            spans.push(format!(
+                "<font color=\"#A4E8F3\">{}</font>",
+                escape_flash_html(&format!("[OPT {}]", self.optional_active))
+            ));
+        }
+        if spans.is_empty() {
+            "<font face=\"$WillowBody\" size=\"13\" color=\"#8A929A\">No Active Missions</font>"
+                .to_string()
+        } else {
+            format!(
+                "<font face=\"$WillowBody\" size=\"13\">{}</font>",
+                spans.join(" ")
+            )
+        }
+    }
+}
+
+/// Returns `true` when `kind` represents a mission ready to turn in (`UNVERIFIED`).
+pub const fn is_mission_turn_in_marker(kind: MapPoiKind) -> bool {
+    matches!(kind, MapPoiKind::MissionTurnIn)
+}
+
+/// Classifies mission POI markers on `map_id` into Main Story vs Optional and Turn-In Ready vs
+/// Active counts (`UNVERIFIED` host heuristic from marker kind + optional `subtitle`/`id` hints).
+pub fn summarize_map_mission_markers(
+    map_id: &str,
+    markers: &[MapPoiMarker],
+) -> FirstHourMapMissionSummary {
+    let mut main_active = 0usize;
+    let mut main_turn_in = 0usize;
+    let mut optional_active = 0usize;
+    let mut optional_turn_in = 0usize;
+
+    for m in markers {
+        let hint_lower = format!(
+            "{} {} {}",
+            m.id.to_ascii_lowercase(),
+            m.label.to_ascii_lowercase(),
+            m.subtitle.to_ascii_lowercase()
+        );
+        let explicitly_optional =
+            hint_lower.contains("optional") || hint_lower.contains("side");
+        let explicitly_main = hint_lower.contains("main")
+            || hint_lower.contains("story")
+            || hint_lower.contains("plot");
+
+        match m.kind {
+            MapPoiKind::MissionTurnIn => {
+                if explicitly_optional && !explicitly_main {
+                    optional_turn_in = optional_turn_in.saturating_add(1);
+                } else {
+                    main_turn_in = main_turn_in.saturating_add(1);
+                }
+            }
+            MapPoiKind::MissionWaypoint | MapPoiKind::BossArena => {
+                if explicitly_optional && !explicitly_main {
+                    optional_active = optional_active.saturating_add(1);
+                } else {
+                    main_active = main_active.saturating_add(1);
+                }
+            }
+            MapPoiKind::MissionAvailable => {
+                if explicitly_main && !explicitly_optional {
+                    main_active = main_active.saturating_add(1);
+                } else {
+                    optional_active = optional_active.saturating_add(1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    FirstHourMapMissionSummary {
+        map_id: map_id.trim().to_string(),
+        main_active,
+        main_turn_in,
+        optional_active,
+        optional_turn_in,
+    }
+}
+
+/// Formats a compact map header combining normalized zone title and First-Hour mission tracking
+/// badges (`UNVERIFIED` host markup).
+pub fn format_first_hour_map_header_html(map_id: &str, markers: &[MapPoiMarker]) -> String {
+    let title = normalize_zone_title(map_id);
+    let summary = summarize_map_mission_markers(map_id, markers);
+    format!(
+        "<font face=\"$WillowCompact\" size=\"22\" color=\"#DFFBFF\">{}</font>  {}",
+        escape_flash_html(&title),
+        summary.format_badge_html()
+    )
+}
+
 /// Projected map-movie and `map.landmarkContainer` coordinates for one typed [`MapPoiMarker`]
 /// (`UNVERIFIED` host projection used for hover/selection hit-testing and tooltip readout).
 #[derive(Debug, Clone, PartialEq)]

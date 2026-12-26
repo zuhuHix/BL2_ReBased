@@ -1489,6 +1489,369 @@ pub fn format_compare_summary_badge_html(summary: &VendorStatCompareSummary) -> 
     )
 }
 
+// ------------------------------------------------------------------------------------------------ first-hour shield & grenade archetype badges (UNVERIFIED)
+
+/// Concise shield behavior archetype tag surfaced on vendor & HUD stat cards (`UNVERIFIED`
+/// host taxonomy and display colors; zero Gearbox prose).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GearShieldArchetype {
+    Amp,
+    Nova,
+    Spike,
+    Turtle,
+    Booster,
+    FastRecharge,
+}
+
+impl GearShieldArchetype {
+    /// All supported shield behavior archetypes in deterministic display order.
+    pub const ALL: [Self; 6] = [
+        Self::Amp,
+        Self::Nova,
+        Self::Spike,
+        Self::Turtle,
+        Self::Booster,
+        Self::FastRecharge,
+    ];
+
+    /// Short uppercase archetype label (`UNVERIFIED`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Amp => "AMP",
+            Self::Nova => "NOVA",
+            Self::Spike => "SPIKE",
+            Self::Turtle => "TURTLE",
+            Self::Booster => "BOOSTER",
+            Self::FastRecharge => "FAST-RECHARGE",
+        }
+    }
+
+    /// Compact bracketed badge tag suited for narrow list rows & stat cards (`UNVERIFIED`).
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            Self::Amp => "[AMP]",
+            Self::Nova => "[NOVA]",
+            Self::Spike => "[SPIKE]",
+            Self::Turtle => "[TURTLE]",
+            Self::Booster => "[BOOSTER]",
+            Self::FastRecharge => "[FAST-RECH]",
+        }
+    }
+
+    /// High-contrast `0xRRGGBB` badge accent tint (`UNVERIFIED` host stand-in palette).
+    pub const fn color_hex(self) -> u32 {
+        match self {
+            Self::Amp => 0xFFD100,
+            Self::Nova => 0xFF7B29,
+            Self::Spike => 0xE05BFF,
+            Self::Turtle => 0x4FC3F7,
+            Self::Booster => 0x66FF77,
+            Self::FastRecharge => 0x64E8FF,
+        }
+    }
+
+    /// Concise own-words one-line behavior hint (`UNVERIFIED`, zero Gearbox prose).
+    pub const fn summary_hint(self) -> &'static str {
+        match self {
+            Self::Amp => "Drains shield for boosted shot damage",
+            Self::Nova => "Emits radial blast when depleted",
+            Self::Spike => "Damages melee attackers while active",
+            Self::Turtle => "High capacity with lower max health",
+            Self::Booster => "Chance to drop shield booster cells",
+            Self::FastRecharge => "Rapid recharge rate and short delay",
+        }
+    }
+
+    /// Classifies a shield archetype from lowercase ASCII-folded haystack text (`UNVERIFIED`).
+    pub fn from_keywords(haystack: &str) -> Option<Self> {
+        let lower = haystack.to_ascii_lowercase();
+        if lower.contains("amp shot")
+            || lower.contains("amp damage")
+            || lower.contains("amp shield")
+            || contains_word_ascii(&lower, "amp")
+        {
+            Some(Self::Amp)
+        } else if lower.contains("nova") {
+            Some(Self::Nova)
+        } else if lower.contains("spike") || lower.contains("roid") {
+            Some(Self::Spike)
+        } else if lower.contains("turtle") {
+            Some(Self::Turtle)
+        } else if lower.contains("booster") {
+            Some(Self::Booster)
+        } else if lower.contains("fast-recharge")
+            || lower.contains("fast recharge")
+            || lower.contains("quick recharge")
+            || lower.contains("rapid recharge")
+        {
+            Some(Self::FastRecharge)
+        } else {
+            None
+        }
+    }
+
+    /// Infers a shield archetype from card type/title/perk lines, returning `None` for non-shield
+    /// items (`UNVERIFIED`).
+    pub fn infer_from_card(
+        type_icon: Option<&str>,
+        title: &str,
+        fun_stats: &[VendorFunStatLine],
+    ) -> Option<Self> {
+        let is_shield = type_icon.is_some_and(|t| t.to_ascii_lowercase().contains("shield"))
+            || title.to_ascii_lowercase().contains("shield");
+        if !is_shield {
+            return None;
+        }
+        if let Some(hit) = Self::from_keywords(title) {
+            return Some(hit);
+        }
+        for line in fun_stats {
+            if let Some(hit) = Self::from_keywords(&line.text) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+}
+
+/// Concise grenade delivery mode tag surfaced on vendor & HUD stat cards (`UNVERIFIED`
+/// host taxonomy and display colors; zero Gearbox prose).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GearGrenadeDelivery {
+    Lobbed,
+    Longbow,
+    Rubberized,
+    Homing,
+    Mirv,
+}
+
+impl GearGrenadeDelivery {
+    /// All supported grenade delivery modes in deterministic display order.
+    pub const ALL: [Self; 5] = [
+        Self::Lobbed,
+        Self::Longbow,
+        Self::Rubberized,
+        Self::Homing,
+        Self::Mirv,
+    ];
+
+    /// Short uppercase delivery label (`UNVERIFIED`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Lobbed => "LOBBED",
+            Self::Longbow => "LONGBOW",
+            Self::Rubberized => "RUBBERIZED",
+            Self::Homing => "HOMING",
+            Self::Mirv => "MIRV",
+        }
+    }
+
+    /// Compact bracketed badge tag suited for narrow list rows & stat cards (`UNVERIFIED`).
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            Self::Lobbed => "[LOBBED]",
+            Self::Longbow => "[LONGBOW]",
+            Self::Rubberized => "[RUBBER]",
+            Self::Homing => "[HOMING]",
+            Self::Mirv => "[MIRV]",
+        }
+    }
+
+    /// High-contrast `0xRRGGBB` badge accent tint (`UNVERIFIED` host stand-in palette).
+    pub const fn color_hex(self) -> u32 {
+        match self {
+            Self::Lobbed => 0xB8C7D9,
+            Self::Longbow => 0x64E8FF,
+            Self::Rubberized => 0xFFAA33,
+            Self::Homing => 0x7CFF6B,
+            Self::Mirv => 0xFF5D5D,
+        }
+    }
+
+    /// Concise own-words one-line delivery behavior hint (`UNVERIFIED`, zero Gearbox prose).
+    pub const fn summary_hint(self) -> &'static str {
+        match self {
+            Self::Lobbed => "Standard arcing throw trajectory",
+            Self::Longbow => "Teleports directly to aimed surface",
+            Self::Rubberized => "Bounces repeatedly before detonation",
+            Self::Homing => "Steers automatically toward nearby foes",
+            Self::Mirv => "Splits into multiple child grenades",
+        }
+    }
+
+    /// Classifies a grenade delivery mode from keyword text (`UNVERIFIED`).
+    pub fn from_keywords(haystack: &str) -> Option<Self> {
+        let lower = haystack.to_ascii_lowercase();
+        if lower.contains("longbow") {
+            Some(Self::Longbow)
+        } else if lower.contains("rubberized") || lower.contains("bounc") {
+            Some(Self::Rubberized)
+        } else if lower.contains("homing") {
+            Some(Self::Homing)
+        } else if lower.contains("mirv") || lower.contains("cluster") || lower.contains("splits") {
+            Some(Self::Mirv)
+        } else if lower.contains("lobbed") {
+            Some(Self::Lobbed)
+        } else {
+            None
+        }
+    }
+
+    /// Infers a grenade delivery mode from card type/title/perk lines, returning `None` for
+    /// non-grenade items (`UNVERIFIED`).
+    pub fn infer_from_card(
+        type_icon: Option<&str>,
+        title: &str,
+        fun_stats: &[VendorFunStatLine],
+    ) -> Option<Self> {
+        let is_grenade = type_icon.is_some_and(|t| t.to_ascii_lowercase().contains("grenade"))
+            || title.to_ascii_lowercase().contains("grenade");
+        if !is_grenade {
+            return None;
+        }
+        if let Some(hit) = Self::from_keywords(title) {
+            return Some(hit);
+        }
+        for line in fun_stats {
+            if let Some(hit) = Self::from_keywords(&line.text) {
+                return Some(hit);
+            }
+        }
+        None
+    }
+}
+
+/// Unified vendor/HUD archetype badge for shields and grenade mods (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GearArchetypeBadge {
+    Shield(GearShieldArchetype),
+    Grenade(GearGrenadeDelivery),
+}
+
+impl GearArchetypeBadge {
+    /// Short uppercase label.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Shield(s) => s.label(),
+            Self::Grenade(g) => g.label(),
+        }
+    }
+
+    /// Compact bracketed badge tag (`"[AMP]"`, `"[LONGBOW]"`, etc.).
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            Self::Shield(s) => s.short_tag(),
+            Self::Grenade(g) => g.short_tag(),
+        }
+    }
+
+    /// High-contrast `0xRRGGBB` accent tint (`UNVERIFIED`).
+    pub const fn color_hex(self) -> u32 {
+        match self {
+            Self::Shield(s) => s.color_hex(),
+            Self::Grenade(g) => g.color_hex(),
+        }
+    }
+
+    /// Concise own-words behavior hint (`UNVERIFIED`).
+    pub const fn summary_hint(self) -> &'static str {
+        match self {
+            Self::Shield(s) => s.summary_hint(),
+            Self::Grenade(g) => g.summary_hint(),
+        }
+    }
+
+    /// True when this badge describes a shield behavior archetype.
+    pub const fn is_shield(self) -> bool {
+        matches!(self, Self::Shield(_))
+    }
+
+    /// Infers a shield or grenade badge from a vendor row and optional card detail (`UNVERIFIED`).
+    pub fn infer_from_vendor_card(
+        row: &VendorRowView,
+        detail: Option<&VendorCardDetail>,
+    ) -> Option<Self> {
+        let type_icon = detail
+            .and_then(|d| d.type_icon.as_deref())
+            .or_else(|| (!row.subtitle.trim().is_empty()).then_some(row.subtitle.as_str()));
+        let empty_stats: [VendorFunStatLine; 0] = [];
+        let fun_stats = detail.map(|d| d.fun_stats.as_slice()).unwrap_or(&empty_stats);
+        let title = if row.subtitle.trim().is_empty() {
+            row.title.as_str()
+        } else {
+            // Check subtitle too via a quick combined scan when detail has no type_icon.
+            row.title.as_str()
+        };
+        if let Some(shield) = GearShieldArchetype::infer_from_card(type_icon, title, fun_stats)
+            .or_else(|| GearShieldArchetype::infer_from_card(type_icon, &row.subtitle, fun_stats))
+        {
+            return Some(Self::Shield(shield));
+        }
+        if let Some(grenade) = GearGrenadeDelivery::infer_from_card(type_icon, title, fun_stats)
+            .or_else(|| GearGrenadeDelivery::infer_from_card(type_icon, &row.subtitle, fun_stats))
+        {
+            return Some(Self::Grenade(grenade));
+        }
+        None
+    }
+
+    /// Formats this badge as escaped Flash `$WillowBody` HTML (`UNVERIFIED` host markup).
+    pub fn format_html(self) -> String {
+        format_gear_archetype_badge_html(&self)
+    }
+}
+
+fn contains_word_ascii(lower_haystack: &str, needle: &str) -> bool {
+    let h = lower_haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(pos) = lower_haystack
+        .get(start..)
+        .and_then(|tail| tail.find(needle))
+    {
+        let abs = start + pos;
+        let end = abs + n.len();
+        let before_ok = abs == 0
+            || h.get(abs - 1)
+                .is_none_or(|b| !b.is_ascii_alphanumeric());
+        let after_ok = h.get(end).is_none_or(|b| !b.is_ascii_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+        if !lower_haystack.is_char_boundary(start) {
+            while start < h.len() && !lower_haystack.is_char_boundary(start) {
+                start += 1;
+            }
+        }
+    }
+    false
+}
+
+/// Formats a [`GearArchetypeBadge`] as an escaped Flash HTML tag (`UNVERIFIED` host markup,
+/// UTF-8 safe).
+pub fn format_gear_archetype_badge_html(badge: &GearArchetypeBadge) -> String {
+    let color = hex_u32_to_css(badge.color_hex());
+    format!(
+        "<font face=\"$WillowBody\" size=\"12\" color=\"{color}\">{}</font>",
+        escape_flash_html(badge.short_tag())
+    )
+}
+
+/// Formats a compact stat-card HTML line pairing a shield/grenade archetype badge with its
+/// concise own-words hint (`UNVERIFIED` host markup, UTF-8 safe).
+pub fn format_gear_archetype_card_line_html(badge: &GearArchetypeBadge) -> String {
+    let color = hex_u32_to_css(badge.color_hex());
+    format!(
+        "<font face=\"$WillowBody\" size=\"13\" color=\"{color}\">{}</font> <font face=\"$WillowBody\" size=\"12\" color=\"#DFFBFF\">{}</font>",
+        escape_flash_html(badge.short_tag()),
+        escape_flash_html(badge.summary_hint())
+    )
+}
+
 /// Outcome of handling `[Esc]` inside [`VendorMovieState`] (`UNVERIFIED` layered cancel hierarchy):
 /// exits `[F]` 3D Inspect first, then `[E]` Compare mode, and signals vendor close otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3190,6 +3553,20 @@ pub fn format_vendor_row_html(row: &VendorRowView, selected: bool) -> String {
         escape_flash_html(&row.title),
         escape_flash_html(&price_str),
     )
+}
+
+/// Additive variant of [`format_vendor_row_html`] that appends a compact shield/grenade archetype
+/// badge (`[AMP]`, `[NOVA]`, `[LONGBOW]`, etc.) when one is inferred (`UNVERIFIED` host markup).
+pub fn format_vendor_row_html_with_archetype(
+    row: &VendorRowView,
+    detail: Option<&VendorCardDetail>,
+    selected: bool,
+) -> String {
+    let base = format_vendor_row_html(row, selected);
+    match GearArchetypeBadge::infer_from_vendor_card(row, detail) {
+        Some(badge) => format!("{base}  {}", format_gear_archetype_badge_html(&badge)),
+        None => base,
+    }
 }
 
 fn format_card_font(html_body: &str, size: u32, tint: u32) -> String {
