@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use ow_assets::terrain::{MAX_BLEND_LAYERS, TerrainLayerInfo, TerrainMesh, TerrainVertex};
 use ow_assets::texture::{CompressedFormat, CompressedTextureAsset, GpuTexture, TextureAsset};
-use ow_core::num::{cos_f64, sin_f64};
+use ow_core::num::{cos_f64, exp_f64, ln_f64, pow_f64, sin_f64, sqrt_f64};
 use wgpu::util::DeviceExt;
 
 use crate::draw::Sm3MaterialData;
@@ -29,8 +29,8 @@ use crate::frame::Mat4;
 use crate::lighting::DynamicLight;
 use crate::render::{
     CLEAR, DEFAULT_RIM_COLOR_BLEND, DEPTH_FORMAT, FRONT_FACE, FogLayerParams, FogParams, Frustum,
-    LIGHTS_BUFFER_BYTES, Lighting, capture_order, pack_dynamic_lights, pack_dynamic_lights_capped,
-    sanitize_rim_color, supports_scene_target,
+    LIGHTS_BUFFER_BYTES, Lighting, SCENE_HDR_FORMAT, capture_order, pack_dynamic_lights,
+    pack_dynamic_lights_capped, sanitize_rim_color, supports_scene_target,
 };
 use crate::sm3_runtime::{
     Sm3FallbackViews, Sm3FrameUniforms, Sm3ShaderLibrary, Sm3TerrainBindStats,
@@ -43,8 +43,8 @@ use crate::sm3_runtime::{
 /// + `tangent: vec4<f32>` (16, UV-aligned `TangentX.xyz` + binormal sign `.w`) = 80 bytes.
 pub const TERRAIN_VERTEX_BYTES: usize = 80;
 
-/// Bytes of the per-frame terrain uniform buffer (`view_proj` + 11 `vec4<f32>` rows = 240 bytes).
-pub const TERRAIN_FRAME_UNIFORM_BYTES: usize = 240;
+/// Bytes of the per-frame terrain uniform buffer (`view_proj` + 13 `vec4<f32>` rows = 272 bytes).
+pub const TERRAIN_FRAME_UNIFORM_BYTES: usize = 272;
 
 /// Bytes of the per-mesh layer UV parameter uniform buffer (8 `vec4<f32>` rows = 128 bytes).
 pub const TERRAIN_LAYER_PARAMS_BYTES: usize = 128;
@@ -52,6 +52,24 @@ pub const TERRAIN_LAYER_PARAMS_BYTES: usize = 128;
 /// Bytes of the directional sun shadow uniform buffer: `shadow_view_proj: mat4x4<f32>` (64)
 /// + `shadow_params: vec4<f32>` (16) = 80 bytes (16-byte aligned).
 pub const TERRAIN_SHADOW_UNIFORM_BYTES: usize = 80;
+
+/// Exact BL2 BasePass linear HDR clamp (`SkyLight + baked static fill`; matches `#1491` & `render/shaders.rs`).
+pub const TERRAIN_BASEPASS_HDR_CEILING: f32 = 4.0;
+
+/// Finite linear HDR safety ceiling for additive direct sun, dynamic lights, and HeightFog
+/// (`>= TonemapperRange = 14.0`; matches `#1491` & `render/shaders.rs`; **UNVERIFIED** safety ceiling).
+pub const TERRAIN_HDR_SAFETY_CEILING: f32 = 16.0;
+
+/// Exact BL2 classic `HeightFogComponent` inscattering scale `1.0 / ln(2.0)` (`render/shaders.rs`).
+pub const TERRAIN_FOG_INV_LN2: f32 = 1.442_695_04;
+
+/// Lower world-Z bound (uu) of classic BL2 horizontal `HeightFogComponent` slabs (`render/shaders.rs`).
+pub const TERRAIN_FOG_SLAB_BOTTOM_Z: f32 = -262_144.0;
+
+const _: () = assert!(TERRAIN_FRAME_UNIFORM_BYTES.is_multiple_of(16));
+const _: () = assert!(TERRAIN_FRAME_UNIFORM_BYTES == 272);
+const _: () = assert!(TERRAIN_LAYER_PARAMS_BYTES.is_multiple_of(16));
+const _: () = assert!(TERRAIN_SHADOW_UNIFORM_BYTES.is_multiple_of(16));
 
 /// World-space XY span threshold (uu) above which multi-triangle terrain meshes split into spatial
 /// frustum-cullable index chunks (**UNVERIFIED** host performance heuristic).
@@ -120,6 +138,12 @@ struct FrameUniforms {
     // x = fog2_is_slab (0/1), y = fog2_extinction_distance (uu), z = twilight_weight (0..1),
     // w = sun_occluded (1.0 = indoor/sun-occluded terrain sky guard, 0.0 = outdoor)
     fog2_extra: vec4<f32>,
+    // xyz = unit camera forward for exact BL2 z_view classic slab & linear fog (zero falls back to Euclidean dist),
+    // w = raw_ue3_units (1.0 = raw UE3 ExponentialHeightFogComponent density*0.001 / height_falloff*0.001 / exp2)
+    cam_fwd_raw_ue3: vec4<f32>,
+    // x = skip_inline_fog (>0.5 disables inline height fog for Pass 2 HDR + Pass 4 fullscreen HeightFog),
+    // yzw = reserved (0.0)
+    fog_ctrl: vec4<f32>,
 };
 
 struct GpuLight {
@@ -212,17 +236,65 @@ fn layer_uv(base_uv: vec2<f32>, slot: u32) -> vec2<f32> {
     return vec2<f32>(rx, ry) + sp.zw;
 }
 
-// Exact BL2 HeightFogComponent (disjoint horizontal slabs, sharp ceiling at Height,
-// ExtinctionDistance forcing T = 0.0, and 1/ln(2) inscattering) + ExponentialHeightFogComponent
-// matching `render/shaders.rs` (`basepass_fog_sky_spec.md` §4.1-4.2; zero-cost bypass when
-// `FogParams::disabled()` is used under `SceneRenderer`; UNVERIFIED).
+// Exact BL2 HeightFogComponent (disjoint horizontal slabs with camera-forward z_view, sharp ceiling at Height,
+// ExtinctionDistance forcing T = 0.0, and 1/ln(2) inscattering) + ExponentialHeightFogComponent (raw_ue3_units exp2
+// + calibrated exp) + sun-directional Mie/horizon phase scattering matching `render/shaders.rs` (`#1503`;
+// `basepass_fog_sky_spec.md` §4.1-4.2; zero-cost bypass via `skip_inline_fog` or `FogParams::disabled()`; UNVERIFIED).
 const INV_LN2: f32 = 1.44269504;
 const SLAB_BOTTOM_Z: f32 = -262144.0;
+const TERRAIN_HDR_SAFETY_CEILING: f32 = 16.0;
+
+fn safe_terrain_normalize3(v: vec3<f32>, fallback: vec3<f32>) -> vec3<f32> {
+    let len = length(v);
+    let ok = len > 1e-6 && len <= 3.0e38;
+    return select(fallback, v / max(len, 1e-6), ok);
+}
+
+fn sanitize_terrain_hdr_rgb(c: vec3<f32>) -> vec3<f32> {
+    let r = select(0.0, min(c.r, TERRAIN_HDR_SAFETY_CEILING), c.r >= 0.0 && c.r <= 3.0e38);
+    let g = select(0.0, min(c.g, TERRAIN_HDR_SAFETY_CEILING), c.g >= 0.0 && c.g <= 3.0e38);
+    let b = select(0.0, min(c.b, TERRAIN_HDR_SAFETY_CEILING), c.b >= 0.0 && c.b <= 3.0e38);
+    return vec3<f32>(r, g, b);
+}
+
+fn apply_terrain_fog_sun_inscatter(
+    inscatter: vec3<f32>,
+    t_total: f32,
+    view_dir: vec3<f32>,
+    sun_dir_raw: vec3<f32>,
+    sun_strength_raw: f32,
+) -> vec3<f32> {
+    let base_insc = sanitize_terrain_hdr_rgb(inscatter);
+    let sun_len = length(sun_dir_raw);
+    if (!(sun_strength_raw > 0.0 && sun_strength_raw <= 3.0e38)
+        || !(sun_len > 0.001 && sun_len <= 3.0e38))
+    {
+        return base_insc;
+    }
+    let sun_dir = sun_dir_raw / max(sun_len, 1e-6);
+    let unit_view = safe_terrain_normalize3(view_dir, vec3<f32>(1.0, 0.0, 0.0));
+    let cos_theta = clamp(dot(unit_view, sun_dir), -1.0, 1.0);
+    let fwd = max(cos_theta, 0.0);
+    if (fwd <= 1e-6) {
+        return base_insc;
+    }
+    // Host-tuned forward Mie/horizon phase curve matching `render/shaders.rs` (`#1503`, UNVERIFIED).
+    let broad = pow(max(fwd, 1e-6), 2.5);
+    let tight = pow(max(fwd, 1e-6), 10.0);
+    let phase = clamp(broad * 0.65 + tight * 0.85, 0.0, 1.5);
+    let horizon_bias = 0.55 + 0.45 * (1.0 - clamp(abs(unit_view.z), 0.0, 1.0));
+    let fog_opacity = clamp(1.0 - clamp(t_total, 0.0, 1.0), 0.0, 1.0);
+    let strength = clamp(sun_strength_raw, 0.0, 2.0);
+    let base_luma = dot(base_insc, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let warm_tint = vec3<f32>(1.18, 0.96, 0.72);
+    let scatter_amp = max(base_luma, fog_opacity * 0.12) * strength * phase * horizon_bias;
+    return sanitize_terrain_hdr_rgb(base_insc + warm_tint * scatter_amp);
+}
 
 fn eval_classic_slab_transmittance(
     eye_z: f32,
     dz: f32,
-    dist: f32,
+    z_view: f32,
     h_min: f32,
     h_max: f32,
     start_dist: f32,
@@ -232,11 +304,11 @@ fn eval_classic_slab_transmittance(
     if (density <= 0.0 || h_max <= h_min) {
         return 1.0;
     }
-    let safe_dz = select(dz, 1.0, abs(dz) < 0.001);
+    let safe_dz = select(dz, 0.001, abs(dz) < 0.001);
     let inv_dz = select(1.0 / safe_dz, 1000.0, abs(dz) < 0.001);
     let t_min = clamp((h_min - eye_z) * inv_dz, 0.0, 1.0);
     let t_max = clamp((h_max - eye_z) * inv_dz, 0.0, 1.0);
-    let path = abs(t_max - t_min) * max(dist - start_dist, 0.0);
+    let path = abs(t_max - t_min) * max(z_view - start_dist, 0.0);
     if (path <= 0.0) {
         return 1.0;
     }
@@ -256,9 +328,21 @@ fn eval_exp_fog_transmittance(
     height: f32,
     height_falloff: f32,
     max_opacity: f32,
+    raw_ue3_units: bool,
 ) -> f32 {
     if (density <= 0.0 || max_opacity <= 0.0 || euclid_dist <= start_dist) {
         return 1.0;
+    }
+    if (raw_ue3_units) {
+        let d0 = density * 0.001;
+        let hf = max(height_falloff, 0.0) * 0.001;
+        let d_cam = d0 * exp2(-clamp(hf * (eye_z - height), -20.0, 20.0));
+        let vz_safe = select(dz, 0.01, abs(dz) < 0.01);
+        let x = clamp(vz_safe * hf, -20.0, 20.0);
+        let x_safe = select(x, 1.0, abs(x) < 1e-4);
+        let i_line = select((1.0 - exp2(-x_safe)) / x_safe, 0.69314718, abs(x) < 1e-4);
+        let tau = max(euclid_dist - start_dist, 0.0) * d_cam * i_line;
+        return max(clamp(exp2(-min(max(tau, 0.0), 40.0)), 0.0, 1.0), 1.0 - clamp(max_opacity, 0.0, 1.0));
     }
     let d_eff = max(euclid_dist - start_dist, 0.0);
     let hf = max(height_falloff, 0.0);
@@ -275,15 +359,23 @@ struct CombinedFog {
     inscatter: vec3<f32>,
 };
 
-fn eval_combined_height_fog(eye_z: f32, frag_z: f32, dist: f32) -> CombinedFog {
+fn eval_combined_height_fog(
+    eye_z: f32,
+    frag_z: f32,
+    z_view: f32,
+    euclid_dist: f32,
+    ray_dir: vec3<f32>,
+) -> CombinedFog {
     let fog_start = frame.sun_dir_fog_start.w;
     let fog_end = frame.sun_color_fog_end.w;
     let fog_max = clamp(frame.sky_upper_fog_max.w, 0.0, 1.0);
     let fog_height = frame.sky_lower.w;
     let fog_density = frame.fog_color.w;
     let fog_falloff = frame.fog_height_params.x;
+    let sun_inscatter = frame.fog_height_params.y;
     let fog_is_slab = frame.fog_height_params.z > 0.5;
     let fog_extinction = frame.fog_height_params.w;
+    let sun_dir_raw = frame.sun_dir_fog_start.xyz;
 
     let fog2_max = clamp(frame.fog2_color_max.w, 0.0, 1.0);
     let fog2_active = fog2_max > 0.0 && frame.fog2_params.y > 0.0;
@@ -293,11 +385,19 @@ fn eval_combined_height_fog(eye_z: f32, frag_z: f32, dist: f32) -> CombinedFog {
 
     let dz = frag_z - eye_z;
     if (fog_density <= 0.0 && !fog2_active) {
-        if (fog_end <= fog_start || dist <= fog_start) {
+        if (fog_end <= fog_start || z_view <= fog_start) {
             return CombinedFog(1.0, vec3<f32>(0.0));
         }
-        let f = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0) * fog_max;
-        return CombinedFog(1.0 - f, frame.fog_color.rgb * f);
+        let f = clamp((z_view - fog_start) / (fog_end - fog_start), 0.0, 1.0) * fog_max;
+        let t_lin = 1.0 - f;
+        let lin_insc = apply_terrain_fog_sun_inscatter(
+            frame.fog_color.rgb * f,
+            t_lin,
+            ray_dir,
+            sun_dir_raw,
+            sun_inscatter,
+        );
+        return CombinedFog(t_lin, lin_insc);
     }
 
     let fog2_is_slab = fog2_active && frame.fog2_extra.x > 0.5;
@@ -314,8 +414,8 @@ fn eval_combined_height_fog(eye_z: f32, frag_z: f32, dist: f32) -> CombinedFog {
         let bot_ext = select(frame.fog2_extra.y, fog_extinction, swap_order);
         let bot_col = select(frame.fog2_color_max.rgb, frame.fog_color.rgb, swap_order);
 
-        let t_top = eval_classic_slab_transmittance(eye_z, dz, dist, h_bot, h_top, top_start, top_dens, top_ext);
-        let t_bot = eval_classic_slab_transmittance(eye_z, dz, dist, SLAB_BOTTOM_Z, h_bot, bot_start, bot_dens, bot_ext);
+        let t_top = eval_classic_slab_transmittance(eye_z, dz, z_view, h_bot, h_top, top_start, top_dens, top_ext);
+        let t_bot = eval_classic_slab_transmittance(eye_z, dz, z_view, SLAB_BOTTOM_Z, h_bot, bot_start, bot_dens, bot_ext);
         let t_total = t_top * t_bot;
         var insc = vec3<f32>(0.0);
         if (eye_z >= h_bot) {
@@ -323,21 +423,23 @@ fn eval_combined_height_fog(eye_z: f32, frag_z: f32, dist: f32) -> CombinedFog {
         } else {
             insc = INV_LN2 * ((1.0 - t_bot) * bot_col + t_bot * (1.0 - t_top) * top_col);
         }
-        return CombinedFog(t_total, insc);
+        let out_insc = apply_terrain_fog_sun_inscatter(insc, t_total, ray_dir, sun_dir_raw, sun_inscatter);
+        return CombinedFog(t_total, out_insc);
     }
 
+    let raw_ue3_exp = frame.cam_fwd_raw_ue3.w > 0.5;
     var t_total = 1.0;
     var insc = vec3<f32>(0.0);
     if (fog_max > 0.0 && fog_density > 0.0) {
         if (fog_is_slab) {
             let t0 = eval_classic_slab_transmittance(
-                eye_z, dz, dist, SLAB_BOTTOM_Z, fog_height, fog_start, fog_density, fog_extinction,
+                eye_z, dz, z_view, SLAB_BOTTOM_Z, fog_height, fog_start, fog_density, fog_extinction,
             );
             t_total = t0;
             insc = INV_LN2 * (1.0 - t0) * frame.fog_color.rgb;
         } else {
             let t0 = eval_exp_fog_transmittance(
-                eye_z, dz, dist, fog_start, fog_density, fog_height, fog_falloff, fog_max,
+                eye_z, dz, euclid_dist, fog_start, fog_density, fog_height, fog_falloff, fog_max, raw_ue3_exp,
             );
             t_total = t0;
             insc = (1.0 - t0) * frame.fog_color.rgb;
@@ -350,7 +452,7 @@ fn eval_combined_height_fog(eye_z: f32, frag_z: f32, dist: f32) -> CombinedFog {
             t1 = eval_classic_slab_transmittance(
                 eye_z,
                 dz,
-                dist,
+                z_view,
                 SLAB_BOTTOM_Z,
                 frame.fog2_params.z,
                 frame.fog2_params.x,
@@ -362,19 +464,21 @@ fn eval_combined_height_fog(eye_z: f32, frag_z: f32, dist: f32) -> CombinedFog {
             t1 = eval_exp_fog_transmittance(
                 eye_z,
                 dz,
-                dist,
+                euclid_dist,
                 frame.fog2_params.x,
                 frame.fog2_params.y,
                 frame.fog2_params.z,
                 frame.fog2_params.w,
                 fog2_max,
+                raw_ue3_exp,
             );
             insc1 = (1.0 - t1) * frame.fog2_color_max.rgb;
         }
         insc = insc + t_total * insc1;
         t_total = t_total * t1;
     }
-    return CombinedFog(t_total, insc);
+    let out_insc = apply_terrain_fog_sun_inscatter(insc, t_total, ray_dir, sun_dir_raw, sun_inscatter);
+    return CombinedFog(t_total, out_insc);
 }
 
 // Clean-room guarded screen-space cotangent perturbation matching render.rs (UNVERIFIED).
@@ -674,18 +778,33 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let additive_light = max(sun_term, vec3<f32>(0.0)) * exposure + dyn_exposed;
     var lit = clamp(base_pass + safe_albedo * additive_light, vec3<f32>(0.0), vec3<f32>(16.0));
 
+    let skip_inline_fog = frame.fog_ctrl.x > 0.5;
     let fog_max = clamp(frame.sky_upper_fog_max.w, 0.0, 1.0);
     let fog2_max = clamp(frame.fog2_color_max.w, 0.0, 1.0);
-    if (fog_max > 0.0 || fog2_max > 0.0) {
+    if (!skip_inline_fog && (fog_max > 0.0 || fog2_max > 0.0)) {
         let to_frag = in.world_pos - frame.camera_pos_exposure.xyz;
-        let dist = length(to_frag);
-        let fog_res = eval_combined_height_fog(frame.camera_pos_exposure.z, in.world_pos.z, dist);
+        let euclid_dist = length(to_frag);
+        let cam_fwd_raw = frame.cam_fwd_raw_ue3.xyz;
+        let cam_fwd_len = length(cam_fwd_raw);
+        let has_cam_fwd = cam_fwd_len > 0.5 && cam_fwd_len <= 3.0e38;
+        let cam_fwd = select(
+            vec3<f32>(1.0, 0.0, 0.0),
+            cam_fwd_raw / max(cam_fwd_len, 1e-6),
+            has_cam_fwd,
+        );
+        let z_view = select(euclid_dist, max(dot(to_frag, cam_fwd), 0.0), has_cam_fwd);
+        let ray_dir = safe_terrain_normalize3(to_frag, cam_fwd);
+        let fog_res = eval_combined_height_fog(
+            frame.camera_pos_exposure.z,
+            in.world_pos.z,
+            z_view,
+            euclid_dist,
+            ray_dir,
+        );
         if (fog_res.transmittance < 0.99999) {
-            lit = clamp(
-                lit * fog_res.transmittance + max(fog_res.inscatter, vec3<f32>(0.0)),
-                vec3<f32>(0.0),
-                vec3<f32>(16.0),
-            );
+            let safe_t = clamp(fog_res.transmittance, 0.0, 1.0);
+            let safe_insc = sanitize_terrain_hdr_rgb(fog_res.inscatter);
+            lit = sanitize_terrain_hdr_rgb(lit * safe_t + safe_insc);
         }
     }
     return vec4<f32>(lit, 1.0);
@@ -1538,6 +1657,606 @@ pub fn pack_terrain_indices(
     Ok(out)
 }
 
+/// Optional fog and camera-forward controls for [`pack_frame_uniforms_with_options`] and
+/// [`eval_terrain_combined_height_fog`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TerrainFrameFogOptions {
+    /// Active twilight near-fog weight (`0.0..=1.0`, bit-invariant at `0.0`).
+    pub twilight_weight: f32,
+    /// Indoor/sun-occluded `SkyLight` bleed guard flag.
+    pub sun_occluded: bool,
+    /// `true` for raw UE3 `ExponentialHeightFogComponent` units (`density * 0.001`,
+    /// `height_falloff * 0.001`, `exp2`) matching `render/shaders.rs`; `false` for calibrated `1/uu`.
+    pub raw_ue3_units: bool,
+    /// `true` to suppress inline fragment-shader height fog (preventing double-fogging when
+    /// composed ahead of `SceneRenderer`'s fullscreen Pass 4 `HeightFog`).
+    pub skip_inline_fog: bool,
+    /// Optional explicit camera-forward direction for exact BL2 `z_view` projection; when `None`,
+    /// extracted automatically from `camera.view_proj` row 3 (`[cols[0][3], cols[1][3], cols[2][3]]`).
+    pub camera_forward_override: Option<[f32; 3]>,
+}
+
+impl TerrainFrameFogOptions {
+    /// Derives terrain fog options from shared [`FogParams`] (`raw_ue3_units = fog.has_scene_fog`).
+    pub fn from_fog_params(fog: &FogParams) -> Self {
+        let tw = if fog.sky_twilight_weight.is_finite() {
+            fog.sky_twilight_weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Self {
+            twilight_weight: tw,
+            sun_occluded: false,
+            raw_ue3_units: fog.has_scene_fog,
+            skip_inline_fog: false,
+            camera_forward_override: None,
+        }
+    }
+}
+
+/// CPU-evaluated combined terrain height fog result matching WGSL `CombinedFog`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TerrainCombinedFog {
+    /// Multiplicative scene transmittance in `[0.0, 1.0]`.
+    pub transmittance: f32,
+    /// Additive linear HDR inscatter RGB clamped to `[0.0, TERRAIN_HDR_SAFETY_CEILING]`.
+    pub inscatter: [f32; 3],
+}
+
+impl Default for TerrainCombinedFog {
+    fn default() -> Self {
+        Self {
+            transmittance: 1.0,
+            inscatter: [0.0; 3],
+        }
+    }
+}
+
+/// Extracts the unit camera-forward vector from a perspective `view_proj` matrix
+/// (`[cols[0][3], cols[1][3], cols[2][3]]`, matching `render/cache.rs::extract_camera_orientation`).
+/// Returns `None` for non-finite, identity, or orthographic matrices where row 3 has zero XYZ norm.
+pub fn extract_terrain_camera_forward(view_proj: &Mat4) -> Option<[f32; 3]> {
+    if !view_proj.is_finite() {
+        return None;
+    }
+    let fx = f64::from(view_proj.cols[0][3]);
+    let fy = f64::from(view_proj.cols[1][3]);
+    let fz = f64::from(view_proj.cols[2][3]);
+    let len_sq = fx * fx + fy * fy + fz * fz;
+    if !len_sq.is_finite() || len_sq <= 1e-12 {
+        return None;
+    }
+    let inv = 1.0 / sqrt_f64(len_sq);
+    let out = [(fx * inv) as f32, (fy * inv) as f32, (fz * inv) as f32];
+    if out.iter().all(|v| v.is_finite()) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn safe_normalize3_cpu(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    if !v.iter().all(|c| c.is_finite()) {
+        return fallback;
+    }
+    let dx = f64::from(v[0]);
+    let dy = f64::from(v[1]);
+    let dz = f64::from(v[2]);
+    let len_sq = dx * dx + dy * dy + dz * dz;
+    if !len_sq.is_finite() || len_sq <= 1e-12 {
+        return fallback;
+    }
+    let inv = 1.0 / sqrt_f64(len_sq);
+    let out = [(dx * inv) as f32, (dy * inv) as f32, (dz * inv) as f32];
+    if out.iter().all(|c| c.is_finite()) {
+        out
+    } else {
+        fallback
+    }
+}
+
+fn sanitize_terrain_hdr_rgb_cpu(c: [f32; 3]) -> [f32; 3] {
+    [
+        if c[0].is_finite() && c[0] >= 0.0 {
+            c[0].min(TERRAIN_HDR_SAFETY_CEILING)
+        } else {
+            0.0
+        },
+        if c[1].is_finite() && c[1] >= 0.0 {
+            c[1].min(TERRAIN_HDR_SAFETY_CEILING)
+        } else {
+            0.0
+        },
+        if c[2].is_finite() && c[2] >= 0.0 {
+            c[2].min(TERRAIN_HDR_SAFETY_CEILING)
+        } else {
+            0.0
+        },
+    ]
+}
+
+/// Evaluates exact BL2 classic `HeightFogComponent` transmittance `T` for one horizontal slab
+/// `[h_min, h_max]` using camera-forward `z_view` (matching `render/shaders.rs` & WGSL
+/// `eval_classic_slab_transmittance`).
+#[allow(clippy::too_many_arguments)]
+pub fn eval_terrain_classic_slab_transmittance(
+    eye_z: f32,
+    dz: f32,
+    z_view: f32,
+    h_min: f32,
+    h_max: f32,
+    start_dist: f32,
+    density: f32,
+    ext_dist: f32,
+) -> f32 {
+    if !eye_z.is_finite()
+        || !dz.is_finite()
+        || !z_view.is_finite()
+        || !h_min.is_finite()
+        || !h_max.is_finite()
+        || !start_dist.is_finite()
+        || !density.is_finite()
+        || density <= 0.0
+        || h_max <= h_min
+    {
+        return 1.0;
+    }
+    let dz64 = f64::from(dz);
+    let inv_dz = if dz64.abs() < 0.001 { 1000.0 } else { 1.0 / dz64 };
+    let t_min = ((f64::from(h_min) - f64::from(eye_z)) * inv_dz).clamp(0.0, 1.0);
+    let t_max = ((f64::from(h_max) - f64::from(eye_z)) * inv_dz).clamp(0.0, 1.0);
+    let path = (t_max - t_min).abs() * (f64::from(z_view) - f64::from(start_dist)).max(0.0);
+    if !path.is_finite() || path <= 0.0 {
+        return 1.0;
+    }
+    if ext_dist.is_finite() && ext_dist > 0.0 && path >= f64::from(ext_dist) {
+        return 0.0;
+    }
+    let base = (1.0 - f64::from(density).min(0.999_999)).max(1e-6);
+    let log2_t = (path * (ln_f64(base) / std::f64::consts::LN_2)).max(-60.0);
+    let t = exp_f64(log2_t * std::f64::consts::LN_2);
+    if t.is_finite() {
+        (t as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Evaluates exact BL2 `ExponentialHeightFogComponent` transmittance `T` (both `raw_ue3_units`
+/// `density * 0.001` / `height_falloff * 0.001` / `exp2` and calibrated `1/uu` `exp`, matching
+/// `render/shaders.rs` & WGSL `eval_exp_fog_transmittance`).
+#[allow(clippy::too_many_arguments)]
+pub fn eval_terrain_exp_fog_transmittance(
+    eye_z: f32,
+    dz: f32,
+    euclid_dist: f32,
+    start_dist: f32,
+    density: f32,
+    height: f32,
+    height_falloff: f32,
+    max_opacity: f32,
+    raw_ue3_units: bool,
+) -> f32 {
+    if !eye_z.is_finite()
+        || !dz.is_finite()
+        || !euclid_dist.is_finite()
+        || !start_dist.is_finite()
+        || !density.is_finite()
+        || !height.is_finite()
+        || !height_falloff.is_finite()
+        || !max_opacity.is_finite()
+        || density <= 0.0
+        || max_opacity <= 0.0
+        || euclid_dist <= start_dist
+    {
+        return 1.0;
+    }
+    let min_t = 1.0 - f64::from(max_opacity.clamp(0.0, 1.0));
+    if raw_ue3_units {
+        let ln2 = std::f64::consts::LN_2;
+        let d0 = f64::from(density) * 0.001;
+        let hf = f64::from(height_falloff.max(0.0)) * 0.001;
+        let d_cam = d0 * exp_f64(-(hf * (f64::from(eye_z) - f64::from(height))).clamp(-20.0, 20.0) * ln2);
+        let dz64 = f64::from(dz);
+        let vz_safe = if dz64.abs() < 0.01 { 0.01 } else { dz64 };
+        let x = (vz_safe * hf).clamp(-20.0, 20.0);
+        let i_line = if x.abs() < 1e-4 {
+            ln2
+        } else {
+            (1.0 - exp_f64(-x * ln2)) / x
+        };
+        let tau = (f64::from(euclid_dist) - f64::from(start_dist)).max(0.0) * d_cam * i_line;
+        let t = exp_f64(-tau.clamp(0.0, 40.0) * ln2).clamp(0.0, 1.0);
+        return if t.is_finite() {
+            (t.max(min_t) as f32).clamp(0.0, 1.0)
+        } else {
+            (min_t as f32).clamp(0.0, 1.0)
+        };
+    }
+    let d_eff = (f64::from(euclid_dist) - f64::from(start_dist)).max(0.0);
+    let hf = f64::from(height_falloff.max(0.0));
+    let d_cam = f64::from(density)
+        * exp_f64(-(hf * (f64::from(eye_z) - f64::from(height))).clamp(-20.0, 20.0));
+    let x = (f64::from(dz) * hf).clamp(-20.0, 20.0);
+    let i_line = if x.abs() < 1e-4 {
+        1.0
+    } else {
+        (1.0 - exp_f64(-x)) / x
+    };
+    let tau = d_eff * d_cam * i_line;
+    let t = exp_f64(-tau.clamp(0.0, 40.0)).clamp(0.0, 1.0);
+    if t.is_finite() {
+        (t.max(min_t) as f32).clamp(0.0, 1.0)
+    } else {
+        (min_t as f32).clamp(0.0, 1.0)
+    }
+}
+
+/// Evaluates directional sun inscattering phase for terrain height fog matching
+/// `render/shaders.rs::apply_fog_sun_inscatter` (`#1503`; zero-op when `sun_inscatter_strength <= 0`,
+/// `sun_dir` is zero/non-finite, or `dot(view_dir, sun_dir) <= 0`; **UNVERIFIED** phase constants).
+pub fn apply_terrain_fog_sun_inscatter(
+    inscatter: [f32; 3],
+    t_total: f32,
+    view_dir: [f32; 3],
+    sun_dir: [f32; 3],
+    sun_inscatter_strength: f32,
+) -> [f32; 3] {
+    let base_insc = sanitize_terrain_hdr_rgb_cpu(inscatter);
+    if !sun_inscatter_strength.is_finite()
+        || sun_inscatter_strength <= 0.0
+        || !sun_dir.iter().all(|c| c.is_finite())
+    {
+        return base_insc;
+    }
+    let sun_len_sq = f64::from(sun_dir[0]) * f64::from(sun_dir[0])
+        + f64::from(sun_dir[1]) * f64::from(sun_dir[1])
+        + f64::from(sun_dir[2]) * f64::from(sun_dir[2]);
+    if !sun_len_sq.is_finite() || sun_len_sq <= 1e-6 {
+        return base_insc;
+    }
+    let inv_sun = 1.0 / sqrt_f64(sun_len_sq);
+    let sun_u = [
+        f64::from(sun_dir[0]) * inv_sun,
+        f64::from(sun_dir[1]) * inv_sun,
+        f64::from(sun_dir[2]) * inv_sun,
+    ];
+    let unit_view = safe_normalize3_cpu(view_dir, [1.0, 0.0, 0.0]);
+    let cos_theta = (f64::from(unit_view[0]) * sun_u[0]
+        + f64::from(unit_view[1]) * sun_u[1]
+        + f64::from(unit_view[2]) * sun_u[2])
+        .clamp(-1.0, 1.0);
+    let fwd = cos_theta.max(0.0);
+    if !fwd.is_finite() || fwd <= 1e-6 {
+        return base_insc;
+    }
+    let broad = pow_f64(fwd.max(1e-6), 2.5);
+    let tight = pow_f64(fwd.max(1e-6), 10.0);
+    let phase = (broad * 0.65 + tight * 0.85).clamp(0.0, 1.5);
+    let horizon_bias = 0.55 + 0.45 * (1.0 - f64::from(unit_view[2]).abs().clamp(0.0, 1.0));
+    let safe_t = if t_total.is_finite() {
+        f64::from(t_total).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let fog_opacity = (1.0 - safe_t).clamp(0.0, 1.0);
+    let strength = f64::from(sun_inscatter_strength).clamp(0.0, 2.0);
+    let base_luma = 0.2126 * f64::from(base_insc[0])
+        + 0.7152 * f64::from(base_insc[1])
+        + 0.0722 * f64::from(base_insc[2]);
+    let scatter_amp = base_luma.max(fog_opacity * 0.12) * strength * phase * horizon_bias;
+    let warm_tint = [1.18_f64, 0.96_f64, 0.72_f64];
+    sanitize_terrain_hdr_rgb_cpu([
+        (f64::from(base_insc[0]) + warm_tint[0] * scatter_amp) as f32,
+        (f64::from(base_insc[1]) + warm_tint[1] * scatter_amp) as f32,
+        (f64::from(base_insc[2]) + warm_tint[2] * scatter_amp) as f32,
+    ])
+}
+
+/// Evaluates combined terrain height fog on CPU matching WGSL `eval_combined_height_fog` and
+/// `fs_main` (`skip_inline_fog`, camera-forward `z_view`, `raw_ue3_units` `exp2`, and
+/// sun-directional phase scattering).
+pub fn eval_terrain_combined_height_fog(
+    camera: &TerrainCameraUniform,
+    lighting: &TerrainLightingUniform,
+    world_pos: [f32; 3],
+    options: TerrainFrameFogOptions,
+) -> TerrainCombinedFog {
+    if options.skip_inline_fog
+        || !camera.camera_pos.iter().all(|c| c.is_finite())
+        || !world_pos.iter().all(|c| c.is_finite())
+    {
+        return TerrainCombinedFog::default();
+    }
+    let fog_max = if lighting.fog_max_opacity.is_finite() {
+        lighting.fog_max_opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let fog2 = lighting.fog_secondary.map(FogLayerParams::sanitized);
+    let fog2_active = fog2.is_some_and(|l2| l2.max_opacity > 0.0 && l2.density > 0.0);
+    if fog_max <= 0.0 && !fog2_active {
+        return TerrainCombinedFog::default();
+    }
+
+    let to_frag = [
+        world_pos[0] - camera.camera_pos[0],
+        world_pos[1] - camera.camera_pos[1],
+        world_pos[2] - camera.camera_pos[2],
+    ];
+    let euclid_sq = f64::from(to_frag[0]) * f64::from(to_frag[0])
+        + f64::from(to_frag[1]) * f64::from(to_frag[1])
+        + f64::from(to_frag[2]) * f64::from(to_frag[2]);
+    let euclid_dist = if euclid_sq.is_finite() && euclid_sq > 0.0 {
+        sqrt_f64(euclid_sq) as f32
+    } else {
+        0.0
+    };
+
+    let cam_fwd_opt = options
+        .camera_forward_override
+        .and_then(|v| {
+            let norm = safe_normalize3_cpu(v, [0.0; 3]);
+            let len_sq = f64::from(norm[0]) * f64::from(norm[0])
+                + f64::from(norm[1]) * f64::from(norm[1])
+                + f64::from(norm[2]) * f64::from(norm[2]);
+            if len_sq > 0.25 { Some(norm) } else { None }
+        })
+        .or_else(|| extract_terrain_camera_forward(&camera.view_proj));
+
+    let (z_view, fallback_dir) = match cam_fwd_opt {
+        Some(fwd) => {
+            let dot_f = f64::from(to_frag[0]) * f64::from(fwd[0])
+                + f64::from(to_frag[1]) * f64::from(fwd[1])
+                + f64::from(to_frag[2]) * f64::from(fwd[2]);
+            let zv = if dot_f.is_finite() {
+                (dot_f.max(0.0)) as f32
+            } else {
+                0.0
+            };
+            (zv, fwd)
+        }
+        None => (euclid_dist, [1.0, 0.0, 0.0]),
+    };
+    let ray_dir = safe_normalize3_cpu(to_frag, fallback_dir);
+
+    let eye_z = camera.camera_pos[2];
+    let dz = world_pos[2] - eye_z;
+    let fog_start = if lighting.fog_start.is_finite() {
+        lighting.fog_start
+    } else {
+        0.0
+    };
+    let fog_end = if lighting.fog_end.is_finite() {
+        lighting.fog_end
+    } else {
+        0.0
+    };
+    let fog_height = if lighting.fog_height.is_finite() {
+        lighting.fog_height
+    } else {
+        0.0
+    };
+    let fog_density = if lighting.fog_density.is_finite() {
+        lighting.fog_density.max(0.0)
+    } else {
+        0.0
+    };
+    let fog_falloff = if lighting.fog_height_falloff.is_finite() {
+        lighting.fog_height_falloff.max(0.0)
+    } else {
+        0.0
+    };
+    let fog_extinction = if lighting.fog_extinction_distance.is_finite() {
+        lighting.fog_extinction_distance.max(fog_start)
+    } else {
+        fog_start
+    };
+    let fog_color = sanitize_terrain_hdr_rgb_cpu(lighting.fog_color);
+    let sun_inscatter = if lighting.fog_inscatter_strength.is_finite() {
+        lighting.fog_inscatter_strength.clamp(0.0, 2.0)
+    } else {
+        0.0
+    };
+
+    if fog_density <= 0.0 && !fog2_active {
+        if fog_end <= fog_start || z_view <= fog_start {
+            return TerrainCombinedFog::default();
+        }
+        let f = ((z_view - fog_start) / (fog_end - fog_start)).clamp(0.0, 1.0) * fog_max;
+        let t_lin = (1.0 - f).clamp(0.0, 1.0);
+        let insc = apply_terrain_fog_sun_inscatter(
+            [fog_color[0] * f, fog_color[1] * f, fog_color[2] * f],
+            t_lin,
+            ray_dir,
+            lighting.sun_direction,
+            sun_inscatter,
+        );
+        return TerrainCombinedFog {
+            transmittance: t_lin,
+            inscatter: insc,
+        };
+    }
+
+    let fog2_is_slab = fog2_active && fog2.is_some_and(|l2| l2.is_slab);
+    if lighting.fog_is_slab
+        && fog2_is_slab
+        && let Some(l2) = fog2
+    {
+        let l2_col = sanitize_terrain_hdr_rgb_cpu(l2.color);
+        let swap_order = l2.height > fog_height;
+        let (h_top, top_start, top_dens, top_ext, top_col) = if swap_order {
+            (l2.height, l2.start, l2.density, l2.extinction_distance, l2_col)
+        } else {
+            (fog_height, fog_start, fog_density, fog_extinction, fog_color)
+        };
+        let (h_bot, bot_start, bot_dens, bot_ext, bot_col) = if swap_order {
+            (fog_height, fog_start, fog_density, fog_extinction, fog_color)
+        } else {
+            (l2.height, l2.start, l2.density, l2.extinction_distance, l2_col)
+        };
+        let t_top = eval_terrain_classic_slab_transmittance(
+            eye_z, dz, z_view, h_bot, h_top, top_start, top_dens, top_ext,
+        );
+        let t_bot = eval_terrain_classic_slab_transmittance(
+            eye_z,
+            dz,
+            z_view,
+            TERRAIN_FOG_SLAB_BOTTOM_Z,
+            h_bot,
+            bot_start,
+            bot_dens,
+            bot_ext,
+        );
+        let t_total = (t_top * t_bot).clamp(0.0, 1.0);
+        let mut insc = [0.0f32; 3];
+        for k in 0..3 {
+            insc[k] = if eye_z >= h_bot {
+                TERRAIN_FOG_INV_LN2 * ((1.0 - t_top) * top_col[k] + t_top * (1.0 - t_bot) * bot_col[k])
+            } else {
+                TERRAIN_FOG_INV_LN2 * ((1.0 - t_bot) * bot_col[k] + t_bot * (1.0 - t_top) * top_col[k])
+            };
+        }
+        let out_insc = apply_terrain_fog_sun_inscatter(
+            insc,
+            t_total,
+            ray_dir,
+            lighting.sun_direction,
+            sun_inscatter,
+        );
+        return TerrainCombinedFog {
+            transmittance: t_total,
+            inscatter: out_insc,
+        };
+    }
+
+    let mut t_total = 1.0f32;
+    let mut insc = [0.0f32; 3];
+    if fog_max > 0.0 && fog_density > 0.0 {
+        if lighting.fog_is_slab {
+            let t0 = eval_terrain_classic_slab_transmittance(
+                eye_z,
+                dz,
+                z_view,
+                TERRAIN_FOG_SLAB_BOTTOM_Z,
+                fog_height,
+                fog_start,
+                fog_density,
+                fog_extinction,
+            );
+            t_total = t0;
+            for k in 0..3 {
+                insc[k] = TERRAIN_FOG_INV_LN2 * (1.0 - t0) * fog_color[k];
+            }
+        } else {
+            let t0 = eval_terrain_exp_fog_transmittance(
+                eye_z,
+                dz,
+                euclid_dist,
+                fog_start,
+                fog_density,
+                fog_height,
+                fog_falloff,
+                fog_max,
+                options.raw_ue3_units,
+            );
+            t_total = t0;
+            for k in 0..3 {
+                insc[k] = (1.0 - t0) * fog_color[k];
+            }
+        }
+    }
+    if fog2_active && let Some(l2) = fog2 {
+        let l2_col = sanitize_terrain_hdr_rgb_cpu(l2.color);
+        let (t1, insc1) = if l2.is_slab {
+            let t = eval_terrain_classic_slab_transmittance(
+                eye_z,
+                dz,
+                z_view,
+                TERRAIN_FOG_SLAB_BOTTOM_Z,
+                l2.height,
+                l2.start,
+                l2.density,
+                l2.extinction_distance,
+            );
+            (
+                t,
+                [
+                    TERRAIN_FOG_INV_LN2 * (1.0 - t) * l2_col[0],
+                    TERRAIN_FOG_INV_LN2 * (1.0 - t) * l2_col[1],
+                    TERRAIN_FOG_INV_LN2 * (1.0 - t) * l2_col[2],
+                ],
+            )
+        } else {
+            let t = eval_terrain_exp_fog_transmittance(
+                eye_z,
+                dz,
+                euclid_dist,
+                l2.start,
+                l2.density,
+                l2.height,
+                l2.height_falloff,
+                l2.max_opacity,
+                options.raw_ue3_units,
+            );
+            (
+                t,
+                [
+                    (1.0 - t) * l2_col[0],
+                    (1.0 - t) * l2_col[1],
+                    (1.0 - t) * l2_col[2],
+                ],
+            )
+        };
+        for k in 0..3 {
+            insc[k] += t_total * insc1[k];
+        }
+        t_total = (t_total * t1).clamp(0.0, 1.0);
+    }
+
+    let out_insc = apply_terrain_fog_sun_inscatter(
+        insc,
+        t_total,
+        ray_dir,
+        lighting.sun_direction,
+        sun_inscatter,
+    );
+    TerrainCombinedFog {
+        transmittance: t_total,
+        inscatter: out_insc,
+    }
+}
+
+/// Evaluates terrain BasePass-only `[0.0, 4.0]` clamp + additive `[0.0, 16.0]` HDR headroom +
+/// HeightFog composite on CPU matching WGSL `fs_main` (`#1491` + Wave 38).
+pub fn eval_terrain_hdr_composite(
+    albedo: [f32; 3],
+    base_pass_light: [f32; 3],
+    additive_light: [f32; 3],
+    fog: TerrainCombinedFog,
+) -> [f32; 3] {
+    let safe_chan = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let mut lit = [0.0f32; 3];
+    for k in 0..3 {
+        let a = safe_chan(albedo[k]);
+        let bp = (a * safe_chan(base_pass_light[k])).clamp(0.0, TERRAIN_BASEPASS_HDR_CEILING);
+        let add = a * safe_chan(additive_light[k]);
+        lit[k] = (bp + add).clamp(0.0, TERRAIN_HDR_SAFETY_CEILING);
+    }
+    let safe_t = if fog.transmittance.is_finite() {
+        fog.transmittance.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if safe_t < 0.999_99 {
+        let safe_insc = sanitize_terrain_hdr_rgb_cpu(fog.inscatter);
+        for k in 0..3 {
+            lit[k] = (lit[k] * safe_t + safe_insc[k]).clamp(0.0, TERRAIN_HDR_SAFETY_CEILING);
+        }
+    }
+    sanitize_terrain_hdr_rgb_cpu(lit)
+}
+
 /// Packs [`TerrainCameraUniform`] and [`TerrainLightingUniform`] into the
 /// [`TERRAIN_FRAME_UNIFORM_BYTES`]-byte WGSL `FrameUniforms` layout, refusing any non-finite float.
 ///
@@ -1570,6 +2289,28 @@ pub fn pack_frame_uniforms_with_twilight_and_occlusion(
     twilight_weight: f32,
     sun_occluded: bool,
 ) -> Result<[u8; TERRAIN_FRAME_UNIFORM_BYTES], TerrainDrawError> {
+    pack_frame_uniforms_with_options(
+        camera,
+        lighting,
+        TerrainFrameFogOptions {
+            twilight_weight,
+            sun_occluded,
+            raw_ue3_units: false,
+            skip_inline_fog: false,
+            camera_forward_override: None,
+        },
+    )
+}
+
+/// Packs [`TerrainCameraUniform`], [`TerrainLightingUniform`], and [`TerrainFrameFogOptions`] into
+/// the [`TERRAIN_FRAME_UNIFORM_BYTES`]-byte WGSL `FrameUniforms` layout, refusing any non-finite float.
+pub fn pack_frame_uniforms_with_options(
+    camera: &TerrainCameraUniform,
+    lighting: &TerrainLightingUniform,
+    options: TerrainFrameFogOptions,
+) -> Result<[u8; TERRAIN_FRAME_UNIFORM_BYTES], TerrainDrawError> {
+    let twilight_weight = options.twilight_weight;
+    let sun_occluded = options.sun_occluded;
     if !camera.view_proj.is_finite()
         || !camera.camera_pos.iter().all(|v| v.is_finite())
         || !lighting.sun_direction.iter().all(|v| v.is_finite())
@@ -1587,6 +2328,9 @@ pub fn pack_frame_uniforms_with_twilight_and_occlusion(
         || !lighting.fog_inscatter_strength.is_finite()
         || !lighting.fog_extinction_distance.is_finite()
         || !twilight_weight.is_finite()
+        || options
+            .camera_forward_override
+            .is_some_and(|c| !c.iter().all(|v| v.is_finite()))
         || lighting.fog_secondary.is_some_and(|l2| {
             !l2.color.iter().all(|v| v.is_finite())
                 || !l2.start.is_finite()
@@ -1603,6 +2347,17 @@ pub fn pack_frame_uniforms_with_twilight_and_occlusion(
         return Err(TerrainDrawError::NonFiniteData("frame uniform"));
     }
     let twilight = twilight_weight.clamp(0.0, 1.0);
+    let cam_fwd = options
+        .camera_forward_override
+        .and_then(|v| {
+            let norm = safe_normalize3_cpu(v, [0.0; 3]);
+            let len_sq = f64::from(norm[0]) * f64::from(norm[0])
+                + f64::from(norm[1]) * f64::from(norm[1])
+                + f64::from(norm[2]) * f64::from(norm[2]);
+            if len_sq > 0.25 { Some(norm) } else { None }
+        })
+        .or_else(|| extract_terrain_camera_forward(&camera.view_proj))
+        .unwrap_or([0.0; 3]);
     let mut out = [0u8; TERRAIN_FRAME_UNIFORM_BYTES];
     let mut pos = 0usize;
     let mut push = |v: f32| {
@@ -1645,7 +2400,7 @@ pub fn pack_frame_uniforms_with_twilight_and_occlusion(
     push(lighting.fog_density.max(0.0));
 
     push(lighting.fog_height_falloff.max(0.0));
-    push(lighting.fog_inscatter_strength.clamp(0.0, 1.0));
+    push(lighting.fog_inscatter_strength.clamp(0.0, 2.0));
     push(if lighting.fog_is_slab { 1.0 } else { 0.0 });
     push(lighting.fog_extinction_distance.max(lighting.fog_start));
 
@@ -1688,6 +2443,18 @@ pub fn pack_frame_uniforms_with_twilight_and_occlusion(
             push(occ_flag);
         }
     }
+
+    // Row 12 (offset 240..256): cam_fwd_raw_ue3
+    push(cam_fwd[0]);
+    push(cam_fwd[1]);
+    push(cam_fwd[2]);
+    push(if options.raw_ue3_units { 1.0 } else { 0.0 });
+
+    // Row 13 (offset 256..272): fog_ctrl
+    push(if options.skip_inline_fog { 1.0 } else { 0.0 });
+    push(0.0);
+    push(0.0);
+    push(0.0);
 
     debug_assert_eq!(pos, TERRAIN_FRAME_UNIFORM_BYTES);
     Ok(out)
@@ -2391,6 +3158,8 @@ pub struct TerrainRenderer {
     dynamic_light_count: usize,
     twilight_weight: f32,
     sun_occluded: bool,
+    skip_inline_fog: bool,
+    raw_ue3_fog_units: bool,
     sm3_runtime: Option<Sm3TerrainRuntime>,
     sm3_shaders_enabled: bool,
     sm3_sun_active: bool,
@@ -3197,6 +3966,8 @@ impl TerrainRenderer {
             dynamic_light_count: 0,
             twilight_weight: 0.0,
             sun_occluded: false,
+            skip_inline_fog: format == SCENE_HDR_FORMAT,
+            raw_ue3_fog_units: false,
             sm3_runtime: None,
             sm3_shaders_enabled,
             sm3_sun_active: true,
@@ -3443,6 +4214,30 @@ impl TerrainRenderer {
         self.sun_occluded
     }
 
+    /// Controls whether inline fragment-shader height fog is skipped during fallback `fs_main`
+    /// shading. Defaults to `true` on [`SCENE_HDR_FORMAT`] (`Rgba16Float`) targets composed ahead
+    /// of Pass 4 `fullscreen_height_fog` (preventing double-fogging in live `--play`), and `false`
+    /// on standalone 8-bit SDR targets.
+    pub fn set_skip_inline_fog(&mut self, skip: bool) {
+        self.skip_inline_fog = skip;
+    }
+
+    /// Whether inline fragment-shader height fog is currently skipped for Pass 2 HDR radiance output.
+    pub fn skip_inline_fog(&self) -> bool {
+        self.skip_inline_fog
+    }
+
+    /// Controls whether exponential height fog uses raw UE3 `ExponentialHeightFogComponent` units
+    /// (`density * 0.001`, `height_falloff * 0.001`, `exp2`) matching `render/shaders.rs`.
+    pub fn set_raw_ue3_fog_units(&mut self, raw: bool) {
+        self.raw_ue3_fog_units = raw;
+    }
+
+    /// Whether exponential height fog uses raw UE3 `ExponentialHeightFogComponent` `exp2` units.
+    pub fn raw_ue3_fog_units(&self) -> bool {
+        self.raw_ue3_fog_units
+    }
+
     /// Writes `camera`, `lighting`, and this renderer's twilight weight into the GPU frame uniform
     /// buffer after validating all floats are finite.
     pub fn update_uniforms(
@@ -3464,11 +4259,16 @@ impl TerrainRenderer {
         lighting: &TerrainLightingUniform,
         twilight_weight: f32,
     ) -> Result<(), TerrainDrawError> {
-        let bytes = pack_frame_uniforms_with_twilight_and_occlusion(
+        let bytes = pack_frame_uniforms_with_options(
             camera,
             lighting,
-            twilight_weight,
-            self.sun_occluded,
+            TerrainFrameFogOptions {
+                twilight_weight,
+                sun_occluded: self.sun_occluded,
+                raw_ue3_units: self.raw_ue3_fog_units,
+                skip_inline_fog: self.skip_inline_fog,
+                camera_forward_override: None,
+            },
         )?;
         queue.write_buffer(&self.frame_buffer, 0, &bytes);
         let frustum = extract_frustum(&camera.view_proj);
