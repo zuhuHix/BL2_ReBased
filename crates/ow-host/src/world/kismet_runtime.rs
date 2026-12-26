@@ -4059,6 +4059,33 @@ impl KismetRuntime {
                 Value::Object(Some(o)) => Some(o),
                 _ => None,
             });
+
+        // Read-only mission condition ops (`SeqCond_Mission*` / `MissionCondition` / `*Status*`)
+        // delegate to the VM `MissionConditions` service and branch outputs WITHOUT emitting any
+        // mutating `KismetMissionCommand` side effects (`UNVERIFIED` host guard).
+        if cls_path.contains("SeqCond_")
+            || leaf.contains("Cond")
+            || leaf.contains("Condition")
+            || leaf.contains("Status")
+        {
+            let complete = mission_obj
+                .and_then(|m| {
+                    ow_vm::mission_conditions::answers(vm)
+                        .ok()
+                        .flatten()
+                        .and_then(|a| a.mission_complete(vm, m).ok())
+                })
+                .unwrap_or(false);
+            if output_index_by_desc(&vm.space, op, "Not Started").is_some() {
+                self.fire_named_output(vm, op, if complete { "Complete" } else { "Not Started" });
+            } else if output_index_by_desc(&vm.space, op, "True").is_some() {
+                self.fire_named_output(vm, op, if complete { "True" } else { "False" });
+            } else {
+                self.fire_named_or_zero(vm, op, "Out");
+            }
+            return;
+        }
+
         let mission_path = mission_obj.map(|m| object_full_path(vm, m));
         let objective_name = read_text_prop(&vm.space, op, "ObjectiveName")
             .or_else(|| read(&vm.space, op, "Objective").and_then(|v| object_full_path_from_value(vm, &v)));
@@ -4076,32 +4103,11 @@ impl KismetRuntime {
                 } else {
                     input_desc.to_string()
                 },
-                mission_path: mission_path.clone(),
+                mission_path,
                 objective_name,
-                event_name: event_name.clone(),
+                event_name,
             },
         );
-
-        // If this is a mission condition op (`SeqCond_Mission*` / `MissionCondition`), delegate to VM
-        // `MissionConditions` service when installed.
-        if leaf.contains("Cond") || leaf.contains("Condition") || leaf.contains("Status") {
-            let complete = mission_obj
-                .and_then(|m| {
-                    ow_vm::mission_conditions::answers(vm)
-                        .ok()
-                        .flatten()
-                        .and_then(|a| a.mission_complete(vm, m).ok())
-                })
-                .unwrap_or(false);
-            if output_index_by_desc(&vm.space, op, "Not Started").is_some() {
-                self.fire_named_output(vm, op, if complete { "Complete" } else { "Not Started" });
-                return;
-            }
-            if output_index_by_desc(&vm.space, op, "True").is_some() {
-                self.fire_named_output(vm, op, if complete { "True" } else { "False" });
-                return;
-            }
-        }
 
         self.fire_named_or_zero(vm, op, "Out");
     }

@@ -21,7 +21,8 @@ use ow_host::fast_travel_station::{LevelTravelPortal, LevelTravelPortalSet};
 use ow_host::overlay::{MAX_WORLD_MISSION_MARKERS, WorldMissionMarker, WorldMissionMarkerKind};
 use ow_save::campaign::{
     FLAG_BOOM_BEWM_DEFEATED, FLAG_CAPTAIN_FLYNT_DEFEATED, FLAG_CLAPTRAP_EYE_RETURNED,
-    FLAG_KNUCKLE_DRAGGER_DEFEATED, FLAG_LIARS_BERG_POWER_ON, FLAG_SANCTUARY_POWER_CORE_INSTALLED,
+    FLAG_HUD_BOOTED, FLAG_KNUCKLE_DRAGGER_DEFEATED, FLAG_LIARS_BERG_POWER_ON,
+    FLAG_SANCTUARY_POWER_CORE_INSTALLED,
 };
 use ow_save::{CampaignChapter, CampaignSaveState, MissionSaveStatus, decode_campaign_kv, encode_campaign_kv};
 
@@ -138,15 +139,34 @@ fn wave16_four_map_continuity_markers_and_handoff_audit() {
     assert!(blockers_ch1.contains(&"first_gun_not_looted"));
     assert!(blockers_ch1.contains(&"knuckle_dragger_not_defeated"));
 
-    let ch1_markers = ch1.active_chapter_world_mission_markers(origin, 0.25);
-    assert_markers_valid(&ch1_markers, "Glacial_P initial");
+    // Wave 44 opening-act / pre-HUD contract: no 3D world markers before ECHO HUD bootup completes.
+    let ch1_pre_boot_markers = ch1.active_chapter_world_mission_markers(origin, 0.25);
+    assert!(
+        ch1_pre_boot_markers.is_empty(),
+        "Glacial_P pre-boot opening must suppress 3D mission markers until HUD boot completes"
+    );
+
+    // Once opening + `p1.init` HUD boot completes, emit ONLY the single active objective marker
+    // ("Claptrap") without spoiling downstream Pistol Cabinet / Knuckle Dragger / Southern Shelf Exit.
+    let mut booted_save = ch1.save_state().clone();
+    booted_save.mark_story_flag(FLAG_HUD_BOOTED);
+    let ch1_booted = EarlyCampaignController::for_map(
+        "Glacial_P",
+        origin,
+        booted_save,
+        LevelTravelPortalSet::empty(),
+    );
+    let ch1_markers = ch1_booted.active_chapter_world_mission_markers(origin, 0.25);
+    assert_markers_valid(&ch1_markers, "Glacial_P post-opening");
+    assert_eq!(ch1_markers.len(), 1);
     assert!(has_label(&ch1_markers, "Claptrap"));
-    assert!(has_label(&ch1_markers, "Pistol Cabinet"));
-    assert!(has_label(&ch1_markers, "Knuckle Dragger"));
-    assert!(has_label(&ch1_markers, "Southern Shelf Exit"));
+    assert!(!has_label(&ch1_markers, "Pistol Cabinet"));
+    assert!(!has_label(&ch1_markers, "Knuckle Dragger"));
+    assert!(!has_label(&ch1_markers, "Southern Shelf Exit"));
 
     // Verify non-finite player position and bob phase stay finite.
-    let nan_markers = ch1.chapter1_world_mission_markers([f32::NAN, 0.0, f32::INFINITY], f32::NAN);
+    let nan_markers =
+        ch1_booted.chapter1_world_mission_markers([f32::NAN, 0.0, f32::INFINITY], f32::NAN);
     assert_markers_valid(&nan_markers, "Glacial_P non-finite input");
 
     // Simulate out-of-order / mid-mission save reload: eye returned without earlier flags set.
