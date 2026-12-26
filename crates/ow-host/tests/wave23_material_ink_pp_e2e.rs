@@ -87,7 +87,7 @@ fn ink_distance_profile_default_endpoints_and_monotonicity() {
     }
 
     // Crisp 1.0 up to near_fade_start_uu.
-    for d in [-100.0f32, 0.0, 1.0, 500.0, 1999.9, 2000.0] {
+    for d in [-100.0f32, 0.0, 1.0, 500.0, profile.near_fade_start_uu - 0.1, profile.near_fade_start_uu] {
         assert_eq!(profile.evaluate_ink_distance_weight(d), 1.0);
     }
 
@@ -96,7 +96,7 @@ fn ink_distance_profile_default_endpoints_and_monotonicity() {
     assert!((profile.evaluate_ink_distance_weight(mid) - 0.5).abs() < 1e-6);
 
     // Clean far_floor past far_fade_end_uu (distant snowy peaks / Sanctuary skyline).
-    for d in [8000.0f32, 8001.0, 20_000.0, 65_000.0, 1_000_000.0] {
+    for d in [profile.far_fade_end_uu, profile.far_fade_end_uu + 1.0, 20_000.0, 65_000.0, 1_000_000.0] {
         assert_eq!(profile.evaluate_ink_distance_weight(d), 0.0);
     }
 
