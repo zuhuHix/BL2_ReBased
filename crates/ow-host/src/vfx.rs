@@ -6534,6 +6534,573 @@ impl VfxState {
         true
     }
 
+    /// Spawns Maya's pulsing cyan/magenta Siren Phaselock orb burst plus orbiting plasma tendrils
+    /// and rising rune sparks (**UNVERIFIED** clean-room host palette/counts/timings).
+    ///
+    /// Rejects non-finite `origin` or non-finite / non-positive `scale` (`false`).
+    pub fn spawn_phaselock_orb_fx(&mut self, origin: [f32; 3], scale: f32) -> bool {
+        if !is_finite_3(origin) || !scale.is_finite() || scale <= 0.0 {
+            return false;
+        }
+        let s = scale.clamp(0.25, 4.0);
+        let cyan = PHASELOCK_TENDRIL_CYAN_RGB;
+        let magenta = PHASELOCK_TENDRIL_MAGENTA_RGB;
+        self.push_spark(SparkEffect {
+            position: origin, velocity: [0.0, 0.0, 12.0 * s], half_size: 22.0 * s,
+            color: cyan, shape: SHAPE_BEACON_FLARE, age: 0.0, duration: 0.42,
+        });
+        self.push_burst_ring(origin, 72.0 * s, magenta, 0.44, false);
+        self.push_burst_ring(origin, 52.0 * s, cyan, 0.34, false);
+        for i in 0..4usize {
+            let phase_seed = self.next_unit() * std::f32::consts::TAU;
+            let orbit_angle = (i as f32) * std::f32::consts::FRAC_PI_2;
+            let orbit_speed = if i % 2 == 0 { 4.2 } else { -3.8 };
+            let orbit_tilt = if i % 2 == 0 { 0.48 } else { -0.52 };
+            let color = if i % 2 == 0 { magenta } else { cyan };
+            self.push_tendril(TendrilArcEffect {
+                mode: TendrilMode::Orbiting, start: origin, end: origin,
+                orbit_radius: 42.0 * s, orbit_angle, orbit_speed, orbit_tilt,
+                half_width: (3.8 * s).clamp(2.0, 10.0), color, shape: SHAPE_TENDRIL_ARC,
+                phase_seed, age: 0.0, duration: 0.65,
+            });
+        }
+        let up = [0.0, 0.0, 1.0];
+        let (t1, t2) = orthonormal_basis(up);
+        self.emit_spark_cone_spec(
+            origin, up, t1, t2,
+            SparkConeSpec {
+                count: 10, colors: [magenta, cyan], elev_range: (0.35, 0.96),
+                speed_range: (65.0 * f64::from(s), 175.0 * f64::from(s)),
+                half_size_range: (2.2 * s, 4.6 * s), dur_range: (0.32, 0.64),
+            },
+        );
+        true
+    }
+
+    /// Spawns Maya's **Converge** inward radial singularity pull streaks and imploding vortex rings
+    /// (**UNVERIFIED** clean-room host palette/counts/timings).
+    ///
+    /// Rejects non-finite `origin` or non-finite / non-positive `radius_uu` (`false`).
+    pub fn spawn_converge_singularity_fx(&mut self, origin: [f32; 3], radius_uu: f32) -> bool {
+        if !is_finite_3(origin) || !radius_uu.is_finite() || radius_uu <= 0.0 {
+            return false;
+        }
+        let r = radius_uu.clamp(32.0, 900.0);
+        if !self.spawn_converge_pull(origin, r, &[]) {
+            return false;
+        }
+        self.push_burst_ring(origin, r * 0.68, PHASELOCK_TENDRIL_CYAN_RGB, 0.32, true);
+        self.push_spark(SparkEffect {
+            position: origin, velocity: [0.0, 0.0, 6.0], half_size: (r * 0.14).clamp(10.0, 42.0),
+            color: CONVERGE_PULL_RGB, shape: SHAPE_BEACON_FLARE, age: 0.0, duration: 0.28,
+        });
+        true
+    }
+
+    /// Spawns Maya's **Helios** fiery orange fireball burst and expanding ember wave
+    /// (**UNVERIFIED** clean-room host palette/counts/timings).
+    ///
+    /// Rejects non-finite `origin` or non-finite / non-positive `scale` (`false`).
+    pub fn spawn_helios_fireball_fx(&mut self, origin: [f32; 3], scale: f32) -> bool {
+        if !is_finite_3(origin) || !scale.is_finite() || scale <= 0.0 {
+            return false;
+        }
+        let s = scale.clamp(0.25, 4.0);
+        let fire_rgb = VfxElement::Fire.element_color_rgb();
+        let solar_rgb = [3.85, 2.05, 0.42];
+        let up = [0.0, 0.0, 1.0];
+        let (t1, t2) = orthonormal_basis(up);
+
+        let _ = self.spawn_muzzle_flash(origin, 32.0 * s);
+        self.push_burst_ring(origin, 125.0 * s, fire_rgb, 0.40, false);
+        self.push_burst_ring(origin, 78.0 * s, solar_rgb, 0.26, false);
+        for i in 0..6usize {
+            let az = (i as f64 / 6.0) * std::f64::consts::TAU + f64::from(self.next_unit()) * 0.4;
+            let (sa, ca) = (sin_f64(az), cos_f64(az));
+            let spd = (95.0 + f64::from(self.next_unit()) * 115.0) * f64::from(s);
+            let vz = (75.0 + self.next_unit() * 90.0) * s;
+            let half_size = (6.5 + self.next_unit() * 4.0) * s;
+            let dur = 0.34 + self.next_unit() * 0.22;
+            self.push_spark(SparkEffect {
+                position: origin, velocity: [(ca * spd) as f32, (sa * spd) as f32, vz],
+                half_size, color: if i % 2 == 0 { fire_rgb } else { solar_rgb },
+                shape: SHAPE_FLAME_WISP, age: 0.0, duration: dur,
+            });
+        }
+        self.emit_spark_cone_spec(
+            origin, up, t1, t2,
+            SparkConeSpec {
+                count: 14, colors: [fire_rgb, solar_rgb], elev_range: (0.05, 0.92),
+                speed_range: (95.0 * f64::from(s), 245.0 * f64::from(s)),
+                half_size_range: (2.8 * s, 5.6 * s), dur_range: (0.34, 0.68),
+            },
+        );
+        self.emit_alpha_cone_spec(
+            origin, up, t1, t2,
+            AlphaConeSpec {
+                count: 8, shape: SHAPE_SMOKE_WISP, colors: [[0.24, 0.14, 0.10], [0.42, 0.20, 0.10]],
+                elev_range: (0.30, 0.95), speed_range: (35.0 * f64::from(s), 95.0 * f64::from(s)),
+                gravity_z: -48.0, drag: 1.6, start_sz_range: (12.0 * s, 20.0 * s),
+                end_sz_range: (28.0 * s, 46.0 * s), base_alpha: 0.54, spin_range: 1.8, dur_range: (0.55, 1.05),
+            },
+        );
+        true
+    }
+
+    /// Spawns Maya's **Ruin** simultaneous tri-elemental capstone detonation combining Slag violet,
+    /// Shock cyan, and Corrosive acid green rings, arcs, and shards (**UNVERIFIED** clean-room host
+    /// palette/counts/timings).
+    ///
+    /// Rejects non-finite `origin` or non-finite / non-positive `scale` (`false`).
+    pub fn spawn_ruin_tri_element_fx(&mut self, origin: [f32; 3], scale: f32) -> bool {
+        if !is_finite_3(origin) || !scale.is_finite() || scale <= 0.0 {
+            return false;
+        }
+        let s = scale.clamp(0.25, 4.0);
+        let radius = (115.0 * s).clamp(32.0, 640.0);
+        let tri: [(VfxElement, f32, f32); 3] = [
+            (VfxElement::Slag, 1.00, 0.44),
+            (VfxElement::Shock, 0.86, 0.36),
+            (VfxElement::Corrosive, 0.72, 0.40),
+        ];
+
+        for (layer_idx, (elem, r_mul, dur)) in tri.into_iter().enumerate() {
+            let color = elem.element_color_rgb();
+            self.push_burst_ring(origin, radius * r_mul, color, dur, false);
+            let arc_shape = if elem == VfxElement::Shock { SHAPE_SHOCK_ARC } else { SHAPE_TENDRIL_ARC };
+            for arc in 0..2usize {
+                let az = ((layer_idx * 2 + arc) as f64 / 6.0) * std::f64::consts::TAU
+                    + f64::from(self.next_unit()) * 0.35;
+                let elev = -0.15 + f64::from(self.next_unit()) * 0.70;
+                let (sa, ca) = (sin_f64(az), cos_f64(az));
+                let horiz = sqrt_f64((1.0 - elev * elev).max(0.0));
+                let reach = f64::from(radius) * (0.70 + f64::from(self.next_unit()) * 0.35);
+                let end = [
+                    (f64::from(origin[0]) + ca * horiz * reach) as f32,
+                    (f64::from(origin[1]) + sa * horiz * reach) as f32,
+                    (f64::from(origin[2]) + elev * reach) as f32,
+                ];
+                let phase_seed = self.next_unit() * std::f32::consts::TAU;
+                self.push_tendril(TendrilArcEffect {
+                    mode: TendrilMode::StaticArc, start: origin, end,
+                    orbit_radius: 0.0, orbit_angle: 0.0, orbit_speed: 0.0, orbit_tilt: 0.0,
+                    half_width: (3.2 * s).clamp(2.2, 10.5), color, shape: arc_shape,
+                    phase_seed, age: 0.0, duration: dur,
+                });
+            }
+            let spark_shape = match elem {
+                VfxElement::Slag => SHAPE_SLAG_CRYSTAL,
+                VfxElement::Corrosive => SHAPE_DRIP,
+                _ => SHAPE_SPARK,
+            };
+            for k in 0..4usize {
+                let az = ((layer_idx * 4 + k) as f64 / 12.0) * std::f64::consts::TAU
+                    + f64::from(self.next_unit()) * 0.3;
+                let elev = -0.10 + f64::from(self.next_unit()) * 0.85;
+                let (sa, ca) = (sin_f64(az), cos_f64(az));
+                let radial = sqrt_f64((1.0 - elev * elev).max(0.0));
+                let spd = (f64::from(radius) * 1.45).clamp(95.0, 440.0)
+                    * (0.65 + f64::from(self.next_unit()) * 0.50);
+                let half_size = (3.0 + self.next_unit() * 2.2) * s;
+                let spark_dur = dur * (0.85 + self.next_unit() * 0.35);
+                self.push_spark(SparkEffect {
+                    position: origin,
+                    velocity: [(ca * radial * spd) as f32, (sa * radial * spd) as f32, (elev * spd) as f32],
+                    half_size, color, shape: spark_shape, age: 0.0, duration: spark_dur,
+                });
+            }
+        }
+        true
+    }
+
+    /// Spawns Maya's **Sweet Release** glowing emerald-cyan healing orbs and rising healing motes
+    /// (**UNVERIFIED** clean-room host palette/counts/timings).
+    ///
+    /// Rejects non-finite `origin` or non-finite `target_hint` (`false`). When `target_hint` is
+    /// `None`, orbs arc cleanly upward above `origin`.
+    pub fn spawn_sweet_release_orb_fx(
+        &mut self,
+        origin: [f32; 3],
+        target_hint: Option<[f32; 3]>,
+    ) -> bool {
+        if !is_finite_3(origin) {
+            return false;
+        }
+        let target = match target_hint {
+            Some(t) if is_finite_3(t) => t,
+            Some(_) => return false,
+            None => [origin[0], origin[1], origin[2] + 96.0],
+        };
+        if !is_finite_3(target) {
+            return false;
+        }
+        let emerald_rgb = [0.35, 3.25, 1.85];
+        let cyan_mote_rgb = [0.42, 2.95, 3.35];
+        let dir = [
+            f64::from(target[0] - origin[0]),
+            f64::from(target[1] - origin[1]),
+            f64::from(target[2] - origin[2]),
+        ];
+        let fwd = normalize_f64(dir).unwrap_or([0.0, 0.0, 1.0]);
+        let (t1, t2) = orthonormal_basis(fwd);
+
+        for i in 0..3usize {
+            let fan = ((i as f64 / 2.0) - 0.5) * 1.8;
+            let (sa, ca) = (sin_f64(fan), cos_f64(fan));
+            let spread = 48.0 + f64::from(self.next_unit()) * 32.0;
+            let lift = 42.0 + f64::from(self.next_unit()) * 28.0;
+            let mid = [
+                (f64::from(origin[0]) + f64::from(target[0])) * 0.5,
+                (f64::from(origin[1]) + f64::from(target[1])) * 0.5,
+                (f64::from(origin[2]) + f64::from(target[2])) * 0.5,
+            ];
+            let control = [
+                (mid[0] + (t1[0] * sa + t2[0] * ca) * spread) as f32,
+                (mid[1] + (t1[1] * sa + t2[1] * ca) * spread) as f32,
+                (mid[2] + (t1[2] * sa + t2[2] * ca) * spread + lift) as f32,
+            ];
+            if !is_finite_3(control) {
+                continue;
+            }
+            if self.healing_orbs.len() >= MAX_HEALING_ORBS {
+                self.healing_orbs.remove(0);
+            }
+            let phase_seed = self.next_unit() * std::f32::consts::TAU;
+            let duration = 0.85 + self.next_unit() * 0.25;
+            let half_size = 8.5 + self.next_unit() * 2.2;
+            self.healing_orbs.push(SweetReleaseOrbEffect {
+                origin, control, target, position: origin, prev_position: origin,
+                half_size, color: if i % 2 == 0 { emerald_rgb } else { cyan_mote_rgb },
+                phase_seed, age: 0.0, duration,
+            });
+        }
+        self.push_burst_ring(origin, 54.0, emerald_rgb, 0.32, false);
+        let up = [0.0, 0.0, 1.0];
+        let (u1, u2) = orthonormal_basis(up);
+        self.emit_spark_cone_spec(
+            origin, up, u1, u2,
+            SparkConeSpec {
+                count: 8, colors: [emerald_rgb, cyan_mote_rgb], elev_range: (0.35, 0.96),
+                speed_range: (50.0, 135.0), half_size_range: (2.4, 4.4), dur_range: (0.35, 0.68),
+            },
+        );
+        true
+    }
+
+    /// Spawns Maya's **Cloud Kill** bubbling lingering corrosive acid cloud (**UNVERIFIED**
+    /// clean-room host palette/counts/timings).
+    ///
+    /// Rejects non-finite `origin` or non-finite / non-positive `radius_uu` (`false`).
+    pub fn spawn_cloud_kill_acid_fx(&mut self, origin: [f32; 3], radius_uu: f32) -> bool {
+        if !is_finite_3(origin) || !radius_uu.is_finite() || radius_uu <= 0.0 {
+            return false;
+        }
+        let r = radius_uu.clamp(24.0, 480.0);
+        if !self.spawn_cloud_kill(origin, r, 5.0) {
+            return false;
+        }
+        let acid = CLOUD_KILL_ACID_RGB;
+        let mist = [0.36, 1.45, 0.16];
+        let up = [0.0, 0.0, 1.0];
+        let (t1, t2) = orthonormal_basis(up);
+        self.push_burst_ring_shaped(
+            origin, r, acid, 0.65, false, SHAPE_ACID_CLOUD, Some([0.0, 0.0, 1.0]),
+        );
+        self.emit_alpha_cone_spec(
+            origin, up, t1, t2,
+            AlphaConeSpec {
+                count: 8, shape: SHAPE_DRIP, colors: [acid, [1.40, 3.40, 0.38]],
+                elev_range: (0.25, 0.92), speed_range: (45.0, 130.0),
+                gravity_z: 185.0, drag: 0.7, start_sz_range: (2.6, 4.6), end_sz_range: (1.6, 2.8),
+                base_alpha: 0.80, spin_range: 0.8, dur_range: (0.40, 0.75),
+            },
+        );
+        self.emit_alpha_cone_spec(
+            origin, up, t1, t2,
+            AlphaConeSpec {
+                count: 6, shape: SHAPE_SMOKE_WISP, colors: [acid, mist],
+                elev_range: (0.15, 0.80), speed_range: (22.0, 68.0),
+                gravity_z: -22.0, drag: 1.8, start_sz_range: (14.0, 24.0), end_sz_range: (34.0, 56.0),
+                base_alpha: 0.52, spin_range: 1.2, dur_range: (0.80, 1.50),
+            },
+        );
+        true
+    }
+
+    /// Spawns a pressurized hissing elemental barrel leak jet along `dir` (**UNVERIFIED**
+    /// clean-room host palette/counts/timings).
+    ///
+    /// Rejects non-finite `origin` or `dir` (`false`); a zero-length `dir` falls back safely to `+Z`.
+    pub fn spawn_barrel_leak_jet_fx(
+        &mut self,
+        origin: [f32; 3],
+        dir: [f32; 3],
+        element: VfxElement,
+    ) -> bool {
+        if !is_finite_3(origin) || !is_finite_3(dir) {
+            return false;
+        }
+        let n = normalize_or_default(dir, [0.0, 0.0, 1.0]);
+        let (t1, t2) = orthonormal_basis(n);
+        let rgb = element.element_color_rgb();
+        let hot = element.muzzle_color_rgb();
+        let jet_end = [
+            (f64::from(origin[0]) + n[0] * 74.0) as f32,
+            (f64::from(origin[1]) + n[1] * 74.0) as f32,
+            (f64::from(origin[2]) + n[2] * 74.0) as f32,
+        ];
+        let _ = self.spawn_tracer(origin, jet_end, hot);
+        self.emit_spark_cone_spec(
+            origin, n, t1, t2,
+            SparkConeSpec {
+                count: 8, colors: [rgb, hot], elev_range: (0.76, 0.99),
+                speed_range: (170.0, 340.0), half_size_range: (2.0, 3.8), dur_range: (0.16, 0.30),
+            },
+        );
+        let plume_shape = if element == VfxElement::Corrosive { SHAPE_DRIP } else { SHAPE_SMOKE_WISP };
+        self.emit_alpha_cone_spec(
+            origin, n, t1, t2,
+            AlphaConeSpec {
+                count: 6, shape: plume_shape, colors: [rgb, hot],
+                elev_range: (0.72, 0.98), speed_range: (110.0, 220.0),
+                gravity_z: if element == VfxElement::Corrosive { 140.0 } else { -30.0 },
+                drag: 1.5, start_sz_range: (5.0, 9.0), end_sz_range: (16.0, 26.0),
+                base_alpha: 0.56, spin_range: 1.6, dur_range: (0.24, 0.46),
+            },
+        );
+        if element == VfxElement::Shock {
+            for i in 0..2usize {
+                let jitter = (i as f64 - 0.5) * 14.0;
+                let arc_end = [
+                    (f64::from(jet_end[0]) + t1[0] * jitter) as f32,
+                    (f64::from(jet_end[1]) + t1[1] * jitter) as f32,
+                    (f64::from(jet_end[2]) + t1[2] * jitter) as f32,
+                ];
+                let phase_seed = self.next_unit() * std::f32::consts::TAU;
+                self.push_tendril(TendrilArcEffect {
+                    mode: TendrilMode::StaticArc, start: origin, end: arc_end,
+                    orbit_radius: 0.0, orbit_angle: 0.0, orbit_speed: 0.0, orbit_tilt: 0.0,
+                    half_width: 2.2, color: rgb, shape: SHAPE_SHOCK_ARC,
+                    phase_seed, age: 0.0, duration: 0.18,
+                });
+            }
+        }
+        true
+    }
+
+    /// Spawns a per-element barrel detonation blast, shockwave ring, and element-distinct accents
+    /// (**UNVERIFIED** clean-room host palette/counts/timings).
+    ///
+    /// Rejects non-finite `origin` or non-finite / non-positive `radius_uu` (`false`).
+    pub fn spawn_barrel_detonation_fx(
+        &mut self,
+        origin: [f32; 3],
+        radius_uu: f32,
+        element: VfxElement,
+    ) -> bool {
+        if !is_finite_3(origin) || !radius_uu.is_finite() || radius_uu <= 0.0 {
+            return false;
+        }
+        let r = radius_uu.clamp(32.0, 960.0);
+        let s = (r / 220.0).clamp(0.4, 3.0);
+        let rgb = element.element_color_rgb();
+        let hot = element.muzzle_color_rgb();
+        let up = [0.0, 0.0, 1.0];
+        let (t1, t2) = orthonormal_basis(up);
+
+        let _ = self.spawn_muzzle_flash(origin, 36.0 * s);
+        let ring_shape = match element {
+            VfxElement::Shock => SHAPE_SHIELD_RING,
+            VfxElement::Corrosive => SHAPE_ACID_CLOUD,
+            _ => SHAPE_NOVA_RING,
+        };
+        self.push_burst_ring_shaped(origin, r, rgb, 0.42, false, ring_shape, Some([0.0, 0.0, 1.0]));
+        self.push_burst_ring(origin, r * 0.58, hot, 0.24, false);
+
+        self.emit_spark_cone_spec(
+            origin, up, t1, t2,
+            SparkConeSpec {
+                count: 16, colors: [rgb, hot], elev_range: (-0.10, 0.92),
+                speed_range: (120.0 * f64::from(s), 310.0 * f64::from(s)),
+                half_size_range: (2.8 * s, 5.6 * s), dur_range: (0.28, 0.58),
+            },
+        );
+        self.emit_alpha_cone_spec(
+            origin, up, t1, t2,
+            AlphaConeSpec {
+                count: 10, shape: SHAPE_SMOKE_WISP, colors: [blend_rgb([0.22, 0.20, 0.20], rgb, 0.25), [0.30, 0.26, 0.24]],
+                elev_range: (0.15, 0.92), speed_range: (45.0 * f64::from(s), 135.0 * f64::from(s)),
+                gravity_z: -42.0, drag: 1.6, start_sz_range: (14.0 * s, 24.0 * s),
+                end_sz_range: (36.0 * s, 62.0 * s), base_alpha: 0.62, spin_range: 1.9, dur_range: (0.55, 1.15),
+            },
+        );
+        match element {
+            VfxElement::Shock => {
+                let reach = f64::from((r * 0.72).clamp(28.0, 340.0));
+                for i in 0..6usize {
+                    let az = (i as f64 / 6.0) * std::f64::consts::TAU + f64::from(self.next_unit()) * 0.45;
+                    let (sa, ca) = (sin_f64(az), cos_f64(az));
+                    let end = [
+                        (f64::from(origin[0]) + ca * reach) as f32,
+                        (f64::from(origin[1]) + sa * reach) as f32,
+                        origin[2] + (18.0 + self.next_unit() * 44.0) * s,
+                    ];
+                    let phase_seed = self.next_unit() * std::f32::consts::TAU;
+                    self.push_tendril(TendrilArcEffect {
+                        mode: TendrilMode::StaticArc, start: origin, end,
+                        orbit_radius: 0.0, orbit_angle: 0.0, orbit_speed: 0.0, orbit_tilt: 0.0,
+                        half_width: 2.8 * s, color: rgb, shape: SHAPE_SHOCK_ARC,
+                        phase_seed, age: 0.0, duration: 0.28,
+                    });
+                }
+            }
+            VfxElement::Corrosive => {
+                let _ = self.spawn_cloud_kill(origin, (r * 0.72).clamp(24.0, 360.0), 2.5);
+                self.emit_alpha_cone_spec(
+                    origin, up, t1, t2,
+                    AlphaConeSpec {
+                        count: 6, shape: SHAPE_DRIP, colors: [rgb, hot],
+                        elev_range: (0.20, 0.88), speed_range: (65.0 * f64::from(s), 160.0 * f64::from(s)),
+                        gravity_z: 210.0, drag: 0.65, start_sz_range: (2.8 * s, 4.6 * s),
+                        end_sz_range: (1.6 * s, 2.8 * s), base_alpha: 0.82, spin_range: 0.8, dur_range: (0.40, 0.72),
+                    },
+                );
+            }
+            VfxElement::Slag => {
+                for i in 0..6usize {
+                    let az = (i as f64 / 6.0) * std::f64::consts::TAU + f64::from(self.next_unit()) * 0.45;
+                    let (sa, ca) = (sin_f64(az), cos_f64(az));
+                    let spd = (105.0 + f64::from(self.next_unit()) * 120.0) * f64::from(s);
+                    let vz = (85.0 + self.next_unit() * 95.0) * s;
+                    let half_size = (4.4 + self.next_unit() * 2.6) * s;
+                    let duration = 0.44 + self.next_unit() * 0.22;
+                    self.push_spark(SparkEffect {
+                        position: origin, velocity: [(ca * spd) as f32, (sa * spd) as f32, vz],
+                        half_size, color: if i % 2 == 0 { rgb } else { hot },
+                        shape: SHAPE_SLAG_CRYSTAL, age: 0.0, duration,
+                    });
+                }
+            }
+            VfxElement::Fire | VfxElement::Explosive => {
+                for i in 0..6usize {
+                    let az = (i as f64 / 6.0) * std::f64::consts::TAU + f64::from(self.next_unit()) * 0.45;
+                    let (sa, ca) = (sin_f64(az), cos_f64(az));
+                    let spd = (90.0 + f64::from(self.next_unit()) * 115.0) * f64::from(s);
+                    let vz = (90.0 + self.next_unit() * 95.0) * s;
+                    let half_size = (6.0 + self.next_unit() * 3.8) * s;
+                    let duration = 0.36 + self.next_unit() * 0.22;
+                    self.push_spark(SparkEffect {
+                        position: origin, velocity: [(ca * spd) as f32, (sa * spd) as f32, vz],
+                        half_size, color: if i % 2 == 0 { rgb } else { hot },
+                        shape: SHAPE_FLAME_WISP, age: 0.0, duration,
+                    });
+                }
+            }
+            VfxElement::Kinetic => {
+                for i in 0..4usize {
+                    let az = (i as f64 / 4.0) * std::f64::consts::TAU + f64::from(self.next_unit()) * 0.4;
+                    let (sa, ca) = (sin_f64(az), cos_f64(az));
+                    let reach = f64::from((r * 0.65).clamp(28.0, 260.0));
+                    let end = [
+                        (f64::from(origin[0]) + ca * reach) as f32,
+                        (f64::from(origin[1]) + sa * reach) as f32,
+                        origin[2] + (20.0 + self.next_unit() * 35.0) * s,
+                    ];
+                    let _ = self.spawn_tracer(origin, end, hot);
+                }
+            }
+        }
+        true
+    }
+
+    /// Spawns destructible pile smash debris VFX: `0` = ice shards, `1` = bone chunks, `_` = rock
+    /// puffs (**UNVERIFIED** clean-room host palette/counts/timings).
+    ///
+    /// Rejects non-finite `origin` (`false`).
+    pub fn spawn_pile_smash_debris_fx(&mut self, origin: [f32; 3], pile_kind_idx: u8) -> bool {
+        if !is_finite_3(origin) {
+            return false;
+        }
+        let (primary, accent, puff, shard_shape) = match pile_kind_idx {
+            0 => ([0.78, 2.35, 3.40], [1.85, 2.85, 3.60], [0.72, 0.88, 1.05], SHAPE_SLAG_CRYSTAL),
+            1 => ([2.45, 2.15, 1.65], [1.75, 1.45, 1.02], [0.58, 0.50, 0.40], SHAPE_SPARK),
+            _ => ([1.45, 1.25, 1.02], [0.92, 0.78, 0.64], [0.46, 0.40, 0.34], SHAPE_SPARK),
+        };
+        let up = [0.0, 0.0, 1.0];
+        let (t1, t2) = orthonormal_basis(up);
+
+        self.push_burst_ring_shaped(
+            origin, 64.0, primary, 0.28, false, SHAPE_NOVA_RING, Some([0.0, 0.0, 1.0]),
+        );
+        for i in 0..6usize {
+            let az = (i as f64 / 6.0) * std::f64::consts::TAU + f64::from(self.next_unit()) * 0.5;
+            let (sa, ca) = (sin_f64(az), cos_f64(az));
+            let spd = 85.0 + f64::from(self.next_unit()) * 115.0;
+            let vz = 95.0 + self.next_unit() * 90.0;
+            let half_size = 3.8 + self.next_unit() * 2.4;
+            let duration = 0.36 + self.next_unit() * 0.24;
+            self.push_spark(SparkEffect {
+                position: origin, velocity: [(ca * spd) as f32, (sa * spd) as f32, vz],
+                half_size, color: if i % 2 == 0 { primary } else { accent },
+                shape: shard_shape, age: 0.0, duration,
+            });
+        }
+        self.emit_spark_cone_spec(
+            origin, up, t1, t2,
+            SparkConeSpec {
+                count: 8, colors: [primary, accent], elev_range: (0.15, 0.90),
+                speed_range: (70.0, 195.0), half_size_range: (2.0, 3.8), dur_range: (0.24, 0.48),
+            },
+        );
+        self.emit_alpha_cone_spec(
+            origin, up, t1, t2,
+            AlphaConeSpec {
+                count: 8, shape: SHAPE_SMOKE_WISP, colors: [puff, accent],
+                elev_range: (0.20, 0.92), speed_range: (30.0, 92.0),
+                gravity_z: -24.0, drag: 1.8, start_sz_range: (10.0, 18.0), end_sz_range: (26.0, 44.0),
+                base_alpha: 0.55, spin_range: 1.5, dur_range: (0.45, 0.90),
+            },
+        );
+        true
+    }
+
+    /// Spawns Suicide Psycho pulsing red-orange warning fuse sparks and thin charcoal fuse smoke
+    /// (**UNVERIFIED** clean-room host palette/counts/timings).
+    ///
+    /// Rejects non-finite `origin` (`false`).
+    pub fn spawn_suicide_psycho_fuse_fx(&mut self, origin: [f32; 3]) -> bool {
+        if !is_finite_3(origin) {
+            return false;
+        }
+        let red_warn = [3.90, 0.42, 0.12];
+        let orange_spark = [3.85, 1.65, 0.22];
+        let up = [0.0, 0.0, 1.0];
+        let (t1, t2) = orthonormal_basis(up);
+
+        self.push_spark(SparkEffect {
+            position: origin, velocity: [0.0, 0.0, 10.0], half_size: 12.0,
+            color: red_warn, shape: SHAPE_BEACON_FLARE, age: 0.0, duration: 0.20,
+        });
+        self.push_burst_ring(origin, 44.0, red_warn, 0.24, false);
+        self.emit_spark_cone_spec(
+            origin, up, t1, t2,
+            SparkConeSpec {
+                count: 10, colors: [red_warn, orange_spark], elev_range: (0.25, 0.96),
+                speed_range: (90.0, 225.0), half_size_range: (1.8, 3.4), dur_range: (0.16, 0.34),
+            },
+        );
+        self.emit_alpha_cone_spec(
+            origin, up, t1, t2,
+            AlphaConeSpec {
+                count: 4, shape: SHAPE_SMOKE_WISP, colors: [[0.20, 0.16, 0.14], [0.32, 0.18, 0.12]],
+                elev_range: (0.55, 0.98), speed_range: (28.0, 68.0),
+                gravity_z: -32.0, drag: 1.7, start_sz_range: (5.0, 9.0), end_sz_range: (14.0, 24.0),
+                base_alpha: 0.48, spin_range: 1.4, dur_range: (0.30, 0.58),
+            },
+        );
+        true
+    }
+
     /// Deterministic xorshift32 step returning a value in `[0.0, 1.0)`.
     fn next_unit(&mut self) -> f32 {
         let mut x = self.seed.wrapping_add(0x9E37_79B9);
