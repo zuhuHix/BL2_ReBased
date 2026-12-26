@@ -30,9 +30,15 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
 use lewton::inside_ogg::OggStreamReader;
 use lewton::samples::InterleavedSamples;
+use ow_assets::sound_volumes::compute_sound_volume_occlusion as compute_sound_volume_occlusion_impl;
 use ow_assets::wwise::{
     SWITCH_FIRST_PERSON, WwiseAudioStore, WwiseError, WwiseLayerMeta, WwiseSourceRef,
     WwiseVoCatalog, fnv1_32, parse_wem_header,
+};
+
+pub use ow_assets::sound_volumes::{
+    DEFAULT_DIFFERENT_ROOM_OCCLUSION, DEFAULT_INDOOR_OUTDOOR_OCCLUSION,
+    compute_sound_volume_occlusion,
 };
 use ow_core::num::{cos_f64, sin_f64, sqrt_f64};
 use ww2ogg::{CodebookLibrary, ForcePacketFormat, WwiseRiffVorbis};
@@ -1183,6 +1189,76 @@ fn default_bus_for_loop_tag(tag: &str) -> AudioBus {
     }
 }
 
+/// Time constant (seconds) for smooth per-sample per-voice occlusion transitions so wall/doorway
+/// damping never clicks or pops (**UNVERIFIED** host DSP tuning).
+pub const OCCLUSION_RAMP_TAU_SEC: f32 = 0.050;
+
+/// Minimum one-pole low-pass cutoff (Hz) at full wall occlusion (`occlusion == 1.0`; **UNVERIFIED**).
+pub const OCCLUSION_LPF_MIN_HZ: f32 = 900.0;
+
+/// Maximum one-pole low-pass cutoff (Hz) at zero occlusion (`occlusion == 0.0`; dry bypass; **UNVERIFIED**).
+pub const OCCLUSION_LPF_MAX_HZ: f32 = 20_000.0;
+
+/// Minimum linear gain scale at full wall occlusion (`occlusion == 1.0`; **UNVERIFIED** host DSP tuning).
+pub const OCCLUSION_MIN_GAIN_SCALE: f32 = 0.45;
+
+/// Sanitizes an occlusion factor into `0.0..=1.0` (`NaN`/`Inf` -> `0.0`).
+#[inline]
+pub fn sanitize_occlusion(occlusion: f32) -> f32 {
+    if occlusion.is_finite() {
+        occlusion.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Maps a normalized wall/doorway occlusion factor (`0.0..=1.0`) to a one-pole LPF cutoff frequency (Hz)
+/// using a smooth cubic curve from `20_000 Hz` (dry) down to `900 Hz` (heavy wall damping; **UNVERIFIED**).
+#[inline]
+pub fn occlusion_lpf_cutoff_hz(occlusion: f32) -> f32 {
+    let o = sanitize_occlusion(occlusion);
+    let inv = 1.0 - o;
+    (OCCLUSION_LPF_MIN_HZ + (OCCLUSION_LPF_MAX_HZ - OCCLUSION_LPF_MIN_HZ) * inv * inv * inv)
+        .clamp(OCCLUSION_LPF_MIN_HZ, OCCLUSION_LPF_MAX_HZ)
+}
+
+/// Maps a normalized wall/doorway occlusion factor (`0.0..=1.0`) to a linear gain scale in
+/// `[OCCLUSION_MIN_GAIN_SCALE, 1.0]` (**UNVERIFIED** host DSP tuning).
+#[inline]
+pub fn occlusion_gain_scale(occlusion: f32) -> f32 {
+    let o = sanitize_occlusion(occlusion);
+    (1.0 - o * (1.0 - OCCLUSION_MIN_GAIN_SCALE)).clamp(OCCLUSION_MIN_GAIN_SCALE, 1.0)
+}
+
+/// Voice priority tier for [`AudioMixer`] polyphony budget enforcement (**UNVERIFIED** host policy).
+///
+/// Higher-priority voices (`CriticalUi`, `Dialogue`, `PlayerCombat`) are never evicted by
+/// lower-priority bursts (`FootstepFoley`, `WorldAmbient`) when [`MAX_ONESHOT_VOICES`] is full.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum VoicePriority {
+    FootstepFoley = 0,
+    WorldAmbient = 1,
+    BossAndThreat = 2,
+    #[default]
+    PlayerCombat = 3,
+    Dialogue = 4,
+    CriticalUi = 5,
+}
+
+impl VoicePriority {
+    /// Concise diagnostic label for this voice priority tier.
+    pub const fn label(self) -> &'static str {
+        match self {
+            VoicePriority::FootstepFoley => "footstep_foley",
+            VoicePriority::WorldAmbient => "world_ambient",
+            VoicePriority::BossAndThreat => "boss_and_threat",
+            VoicePriority::PlayerCombat => "player_combat",
+            VoicePriority::Dialogue => "dialogue",
+            VoicePriority::CriticalUi => "critical_ui",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ActiveVoice {
     clip: Arc<PcmClip>,
@@ -1193,6 +1269,53 @@ struct ActiveVoice {
     /// channel gains (e.g. equal-power 3D spatialization via [`equal_power_pan_gains`]).
     stereo_gains: Option<(f32, f32)>,
     bus: AudioBus,
+    priority: VoicePriority,
+    /// Target per-emitter wall/doorway occlusion in `0.0..=1.0` (`0.0` = unoccluded dry).
+    occlusion_target: f32,
+    /// Smoothed per-sample occlusion in `0.0..=1.0` (ramped smoothly toward `occlusion_target`).
+    occlusion_current: f32,
+    /// Zero-alloc one-pole low-pass filter state for left channel occlusion damping.
+    occlusion_lpf_l: f32,
+    /// Zero-alloc one-pole low-pass filter state for right channel occlusion damping.
+    occlusion_lpf_r: f32,
+}
+
+impl ActiveVoice {
+    #[inline]
+    fn apply_occlusion_sample(
+        &mut self,
+        l: f32,
+        r: f32,
+        sample_rate: u32,
+        ramp_alpha: f32,
+    ) -> (f32, f32) {
+        if self.occlusion_current <= 1e-4 && self.occlusion_target <= 1e-4 {
+            self.occlusion_current = 0.0;
+            self.occlusion_lpf_l = 0.0;
+            self.occlusion_lpf_r = 0.0;
+            return (l, r);
+        }
+        self.occlusion_current = ramp_toward(self.occlusion_current, self.occlusion_target, ramp_alpha);
+        if self.occlusion_current <= 1e-4 && self.occlusion_target <= 1e-4 {
+            self.occlusion_current = 0.0;
+            self.occlusion_lpf_l = 0.0;
+            self.occlusion_lpf_r = 0.0;
+            return (l, r);
+        }
+        let cutoff_hz = occlusion_lpf_cutoff_hz(self.occlusion_current);
+        let alpha = one_pole_lpf_alpha(cutoff_hz, sample_rate);
+        let clean_l = flush_denormal(l);
+        let clean_r = flush_denormal(r);
+        self.occlusion_lpf_l =
+            flush_denormal(self.occlusion_lpf_l + alpha * (clean_l - self.occlusion_lpf_l));
+        self.occlusion_lpf_r =
+            flush_denormal(self.occlusion_lpf_r + alpha * (clean_r - self.occlusion_lpf_r));
+        let occ_gain = occlusion_gain_scale(self.occlusion_current);
+        (
+            flush_denormal(self.occlusion_lpf_l * occ_gain),
+            flush_denormal(self.occlusion_lpf_r * occ_gain),
+        )
+    }
 }
 
 /// Applies a subtle ECHO radio voice filter (1-pole high-pass at ~300 Hz + gentle upper-mid presence boost +
@@ -1790,6 +1913,11 @@ impl VoiceOverBus {
             pan: 0.0,
             stereo_gains: None,
             bus: AudioBus::Dialogue,
+            priority: VoicePriority::Dialogue,
+            occlusion_target: 0.0,
+            occlusion_current: 0.0,
+            occlusion_lpf_l: 0.0,
+            occlusion_lpf_r: 0.0,
         });
         self.active_line_id = Some(line_id);
         self.external_active = false;
@@ -1915,12 +2043,18 @@ pub struct AudioMixer {
     loops: BTreeMap<String, ActiveVoice>,
     voice_over: VoiceOverBus,
     indoor_reverb: IndoorReverbProcessor,
+    occlusion_ramp_alpha: f32,
+    dropped_low_priority_voices: u64,
+    evicted_voices: u64,
 }
 
 impl AudioMixer {
     /// Creates an empty stereo mixer running at `output_sample_rate` Hz with unity (`1.0`) bus gains.
     pub fn new(output_sample_rate: u32) -> Self {
         let sr = output_sample_rate.max(1);
+        let dt = 1.0 / f64::from(sr);
+        let occlusion_ramp_alpha =
+            (dt / (f64::from(OCCLUSION_RAMP_TAU_SEC) + dt)).clamp(1e-5, 1.0) as f32;
         Self {
             output_sample_rate: sr,
             master_gain: 1.0,
@@ -1930,6 +2064,9 @@ impl AudioMixer {
             loops: BTreeMap::new(),
             voice_over: VoiceOverBus::new(),
             indoor_reverb: IndoorReverbProcessor::new(sr),
+            occlusion_ramp_alpha,
+            dropped_low_priority_voices: 0,
+            evicted_voices: 0,
         }
     }
 
@@ -1994,35 +2131,41 @@ impl AudioMixer {
     /// Triggers a one-shot stereo clip on [`AudioBus::Sfx`] (expects `clip.channels == 2` and
     /// `clip.sample_rate == self.output_sample_rate`).
     ///
-    /// If [`MAX_ONESHOT_VOICES`] are already active, evicts the oldest active one-shot voice.
+    /// Uses [`VoicePriority::PlayerCombat`] and enforces priority-aware polyphony capping at [`MAX_ONESHOT_VOICES`].
     pub fn push_oneshot(&mut self, clip: Arc<PcmClip>, gain: f32, pan: f32) {
         self.push_oneshot_on_bus(clip, gain, pan, AudioBus::Sfx);
     }
 
-    /// Triggers a one-shot stereo clip routed to an explicit [`AudioBus`].
-    ///
-    /// If [`MAX_ONESHOT_VOICES`] are already active, evicts the oldest active one-shot voice.
+    /// Triggers a one-shot stereo clip routed to an explicit [`AudioBus`] at [`VoicePriority::PlayerCombat`].
     pub fn push_oneshot_on_bus(&mut self, clip: Arc<PcmClip>, gain: f32, pan: f32, bus: AudioBus) {
-        if clip.frame_count() == 0 {
-            return;
-        }
-        if self.oneshots.len() >= MAX_ONESHOT_VOICES {
-            self.oneshots.remove(0);
-        }
-        self.oneshots.push(ActiveVoice {
+        let _ = self.push_oneshot_internal(
             clip,
-            frame_cursor: 0,
-            gain: sanitize_gain(gain, MAX_VOICE_GAIN),
-            pan: sanitize_pan(pan),
-            stereo_gains: None,
+            gain,
+            pan,
+            None,
             bus,
-        });
+            VoicePriority::PlayerCombat,
+            0.0,
+        );
+    }
+
+    /// Triggers a one-shot stereo clip on an explicit [`AudioBus`] and [`VoicePriority`].
+    ///
+    /// Returns `true` if queued, or `false` if dropped because [`MAX_ONESHOT_VOICES`] is full of
+    /// strictly higher-priority voices (or `clip` is empty).
+    pub fn push_oneshot_with_priority(
+        &mut self,
+        clip: Arc<PcmClip>,
+        gain: f32,
+        pan: f32,
+        bus: AudioBus,
+        priority: VoicePriority,
+    ) -> bool {
+        self.push_oneshot_internal(clip, gain, pan, None, bus, priority, 0.0)
     }
 
     /// Triggers a one-shot stereo clip on [`AudioBus::Sfx`] with explicit per-channel `(gain_left, gain_right)`
     /// multipliers (such as equal-power 3D spatial gains computed by [`compute_spatial_3d`]).
-    ///
-    /// If [`MAX_ONESHOT_VOICES`] are already active, evicts the oldest active one-shot voice.
     pub fn push_oneshot_stereo_gains(&mut self, clip: Arc<PcmClip>, gain_left: f32, gain_right: f32) {
         self.push_oneshot_stereo_gains_on_bus(clip, gain_left, gain_right, AudioBus::Sfx);
     }
@@ -2035,22 +2178,107 @@ impl AudioMixer {
         gain_right: f32,
         bus: AudioBus,
     ) {
-        if clip.frame_count() == 0 {
-            return;
-        }
+        let _ = self.push_oneshot_spatial_occluded(
+            clip,
+            gain_left,
+            gain_right,
+            bus,
+            VoicePriority::PlayerCombat,
+            0.0,
+        );
+    }
+
+    /// Triggers a one-shot stereo clip with explicit stereo channel gains, [`AudioBus`], [`VoicePriority`],
+    /// and initial per-emitter wall/doorway `occlusion` (`0.0..=1.0`, **UNVERIFIED** host DSP curve).
+    ///
+    /// Returns `true` if queued, or `false` if dropped due to priority budget exhaustion or an empty clip.
+    pub fn push_oneshot_spatial_occluded(
+        &mut self,
+        clip: Arc<PcmClip>,
+        gain_left: f32,
+        gain_right: f32,
+        bus: AudioBus,
+        priority: VoicePriority,
+        occlusion: f32,
+    ) -> bool {
         let gl = sanitize_gain(gain_left, MAX_VOICE_GAIN);
         let gr = sanitize_gain(gain_right, MAX_VOICE_GAIN);
-        if self.oneshots.len() >= MAX_ONESHOT_VOICES {
-            self.oneshots.remove(0);
+        self.push_oneshot_internal(
+            clip,
+            gl.max(gr),
+            0.0,
+            Some((gl, gr)),
+            bus,
+            priority,
+            occlusion,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_oneshot_internal(
+        &mut self,
+        clip: Arc<PcmClip>,
+        gain: f32,
+        pan: f32,
+        stereo_gains: Option<(f32, f32)>,
+        bus: AudioBus,
+        priority: VoicePriority,
+        occlusion: f32,
+    ) -> bool {
+        if clip.frame_count() == 0 {
+            return false;
         }
+        if self.oneshots.len() >= MAX_ONESHOT_VOICES {
+            // Find the lowest-priority active voice (earliest index wins ties = oldest FIFO).
+            let mut victim_idx: Option<usize> = None;
+            let mut lowest_prio = VoicePriority::CriticalUi;
+            for (idx, v) in self.oneshots.iter().enumerate() {
+                if victim_idx.is_none() || v.priority < lowest_prio {
+                    lowest_prio = v.priority;
+                    victim_idx = Some(idx);
+                }
+            }
+            if let Some(idx) = victim_idx {
+                if lowest_prio > priority {
+                    self.dropped_low_priority_voices =
+                        self.dropped_low_priority_voices.saturating_add(1);
+                    return false;
+                }
+                self.oneshots.remove(idx);
+                self.evicted_voices = self.evicted_voices.saturating_add(1);
+            }
+        }
+        let clean_occ = sanitize_occlusion(occlusion);
         self.oneshots.push(ActiveVoice {
             clip,
             frame_cursor: 0,
-            gain: gl.max(gr),
-            pan: 0.0,
-            stereo_gains: Some((gl, gr)),
+            gain: sanitize_gain(gain, MAX_VOICE_GAIN),
+            pan: sanitize_pan(pan),
+            stereo_gains,
             bus,
+            priority,
+            occlusion_target: clean_occ,
+            occlusion_current: clean_occ,
+            occlusion_lpf_l: 0.0,
+            occlusion_lpf_r: 0.0,
         });
+        true
+    }
+
+    /// Number of incoming lower-priority one-shot voices dropped because [`MAX_ONESHOT_VOICES`]
+    /// was full of higher-priority voices.
+    pub fn dropped_low_priority_count(&self) -> u64 {
+        self.dropped_low_priority_voices
+    }
+
+    /// Number of active one-shot voices evicted to admit equal-or-higher priority voices.
+    pub fn evicted_voice_count(&self) -> u64 {
+        self.evicted_voices
+    }
+
+    /// Number of currently active one-shot voices matching `priority`.
+    pub fn oneshot_count_with_priority(&self, priority: VoicePriority) -> usize {
+        self.oneshots.iter().filter(|v| v.priority == priority).count()
     }
 
     /// Starts or replaces a named looping voice (capped at [`MAX_LOOP_VOICES`]), automatically routing music loop
@@ -2070,6 +2298,8 @@ impl AudioMixer {
         {
             self.loops.remove(&evict_key);
         }
+        let prev_occ = self.loops.get(tag).map(|v| (v.occlusion_current, v.occlusion_target));
+        let (occ_cur, occ_tgt) = prev_occ.unwrap_or((0.0, 0.0));
         self.loops.insert(
             tag.to_string(),
             ActiveVoice {
@@ -2079,6 +2309,11 @@ impl AudioMixer {
                 pan: sanitize_pan(pan),
                 stereo_gains: None,
                 bus,
+                priority: VoicePriority::WorldAmbient,
+                occlusion_target: occ_tgt,
+                occlusion_current: occ_cur,
+                occlusion_lpf_l: 0.0,
+                occlusion_lpf_r: 0.0,
             },
         );
     }
@@ -2103,6 +2338,41 @@ impl AudioMixer {
         } else {
             false
         }
+    }
+
+    /// Updates the target wall/doorway occlusion (`0.0..=1.0`) on an active named looping voice
+    /// (smoothly ramped per sample in [`Self::mix_into_channels`] to avoid clicks; **UNVERIFIED**).
+    pub fn set_loop_occlusion(&mut self, tag: &str, occlusion: f32) -> bool {
+        if let Some(v) = self.loops.get_mut(tag) {
+            v.occlusion_target = sanitize_occlusion(occlusion);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Atomically updates gain, stereo pan (`-1.0..=1.0`), and wall/doorway occlusion (`0.0..=1.0`)
+    /// on an active named looping voice; returns `true` if the tag existed.
+    pub fn set_loop_gain_pan_occlusion(
+        &mut self,
+        tag: &str,
+        gain: f32,
+        pan: f32,
+        occlusion: f32,
+    ) -> bool {
+        if let Some(v) = self.loops.get_mut(tag) {
+            v.gain = sanitize_gain(gain, MAX_VOICE_GAIN);
+            v.pan = sanitize_pan(pan);
+            v.occlusion_target = sanitize_occlusion(occlusion);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns the current target occlusion (`0.0..=1.0`) on an active named looping voice.
+    pub fn loop_occlusion(&self, tag: &str) -> Option<f32> {
+        self.loops.get(tag).map(|v| v.occlusion_target)
     }
 
     /// Returns `true` if a named looping voice with `tag` is currently active in the mixer.
@@ -2238,6 +2508,7 @@ impl AudioMixer {
         let music_bus = self.music_gain;
         let dialogue_bus = self.voice_over.bus_gain();
         let sample_rate = self.output_sample_rate;
+        let occ_ramp_alpha = self.occlusion_ramp_alpha;
 
         let mut vo_energy_sq: f64 = 0.0;
         for frame in 0..frames {
@@ -2254,7 +2525,9 @@ impl AudioMixer {
             for voice in &mut self.oneshots {
                 let total = voice.clip.frame_count();
                 if voice.frame_cursor < total {
-                    let (l, r) = read_stereo_frame(&voice.clip, voice.frame_cursor);
+                    let (raw_l, raw_r) = read_stereo_frame(&voice.clip, voice.frame_cursor);
+                    let (l, r) =
+                        voice.apply_occlusion_sample(raw_l, raw_r, sample_rate, occ_ramp_alpha);
                     let bus_mult = match voice.bus {
                         AudioBus::Sfx => sfx_bus,
                         AudioBus::Music => music_bus,
@@ -2274,7 +2547,9 @@ impl AudioMixer {
                 let total = voice.clip.frame_count();
                 if total > 0 {
                     let idx = voice.frame_cursor % total;
-                    let (l, r) = read_stereo_frame(&voice.clip, idx);
+                    let (raw_l, raw_r) = read_stereo_frame(&voice.clip, idx);
+                    let (l, r) =
+                        voice.apply_occlusion_sample(raw_l, raw_r, sample_rate, occ_ramp_alpha);
                     let bus_mult = match voice.bus {
                         AudioBus::Sfx => sfx_bus,
                         AudioBus::Music => music_bus,
@@ -2922,6 +3197,8 @@ struct PendingOneshotPlayback {
     pan: f32,
     stereo_gains: Option<(f32, f32)>,
     bus: AudioBus,
+    priority: VoicePriority,
+    occlusion: f32,
     max_staleness_sec: f64,
     enqueued_at: Instant,
 }
@@ -3768,13 +4045,26 @@ impl AudioEngine {
                                 let layer_gl = gl * layer_scale;
                                 let layer_gr = gr * layer_scale;
                                 for clip in clips {
-                                    mixer.push_oneshot_stereo_gains_on_bus(clip, layer_gl, layer_gr, req.bus);
+                                    let _ = mixer.push_oneshot_spatial_occluded(
+                                        clip,
+                                        layer_gl,
+                                        layer_gr,
+                                        req.bus,
+                                        req.priority,
+                                        req.occlusion,
+                                    );
                                 }
                             }
                             None => {
                                 let layer_gain = req.gain * layer_scale;
                                 for clip in clips {
-                                    mixer.push_oneshot_on_bus(clip, layer_gain, req.pan, req.bus);
+                                    let _ = mixer.push_oneshot_with_priority(
+                                        clip,
+                                        layer_gain,
+                                        req.pan,
+                                        req.bus,
+                                        req.priority,
+                                    );
                                 }
                             }
                         }
@@ -4178,6 +4468,27 @@ impl AudioEngine {
         pan: f32,
         bus: AudioBus,
     ) -> bool {
+        self.play_event_panned_on_bus_with_priority(
+            event_name,
+            switches,
+            gain,
+            pan,
+            bus,
+            VoicePriority::PlayerCombat,
+        )
+    }
+
+    /// Resolves and plays a one-shot Wwise event routed to an explicit [`AudioBus`] and [`VoicePriority`]
+    /// with zero-heap-allocation cache hits and capped non-blocking async decode on cache misses.
+    pub fn play_event_panned_on_bus_with_priority(
+        &mut self,
+        event_name: &str,
+        switches: &[u32],
+        gain: f32,
+        pan: f32,
+        bus: AudioBus,
+        priority: VoicePriority,
+    ) -> bool {
         if self.async_decode_enabled {
             let (inline_sources, inline_len, overflow) = self.select_next_layer_sources_inline(event_name, switches);
             let selected_slice: &[WwiseSourceRef] = match overflow.as_deref() {
@@ -4206,12 +4517,15 @@ impl AudioEngine {
                         gain
                     };
                     return if let Ok(mut mixer) = self.mixer.lock() {
+                        let mut any_pushed = false;
                         for slot in stack_clips.iter_mut().take(count) {
-                            if let Some(clip) = slot.take() {
-                                mixer.push_oneshot_on_bus(clip, layer_gain, pan, bus);
+                            if let Some(clip) = slot.take()
+                                && mixer.push_oneshot_with_priority(clip, layer_gain, pan, bus, priority)
+                            {
+                                any_pushed = true;
                             }
                         }
-                        true
+                        any_pushed
                     } else {
                         false
                     };
@@ -4229,10 +4543,13 @@ impl AudioEngine {
                     gain
                 };
                 return if let Ok(mut mixer) = self.mixer.lock() {
+                    let mut any_pushed = false;
                     for clip in clips {
-                        mixer.push_oneshot_on_bus(clip, layer_gain, pan, bus);
+                        if mixer.push_oneshot_with_priority(clip, layer_gain, pan, bus, priority) {
+                            any_pushed = true;
+                        }
                     }
-                    true
+                    any_pushed
                 } else {
                     false
                 };
@@ -4260,6 +4577,8 @@ impl AudioEngine {
                 pan,
                 stereo_gains: None,
                 bus,
+                priority,
+                occlusion: 0.0,
                 max_staleness_sec: if is_cinematic {
                     ASYNC_CINEMATIC_PLAYBACK_STALENESS_SEC
                 } else {
@@ -4294,12 +4613,15 @@ impl AudioEngine {
                     gain
                 };
                 return if let Ok(mut mixer) = self.mixer.lock() {
+                    let mut any_pushed = false;
                     for slot in stack_clips.iter_mut().take(count) {
-                        if let Some(clip) = slot.take() {
-                            mixer.push_oneshot_on_bus(clip, layer_gain, pan, bus);
+                        if let Some(clip) = slot.take()
+                            && mixer.push_oneshot_with_priority(clip, layer_gain, pan, bus, priority)
+                        {
+                            any_pushed = true;
                         }
                     }
-                    true
+                    any_pushed
                 } else {
                     false
                 };
@@ -4316,10 +4638,58 @@ impl AudioEngine {
             gain
         };
         if let Ok(mut mixer) = self.mixer.lock() {
+            let mut any_pushed = false;
             for clip in clips {
-                mixer.push_oneshot_on_bus(clip, layer_gain, pan, bus);
+                if mixer.push_oneshot_with_priority(clip, layer_gain, pan, bus, priority) {
+                    any_pushed = true;
+                }
             }
-            true
+            any_pushed
+        } else {
+            false
+        }
+    }
+
+    /// Plays a pre-built stereo [`PcmClip`] directly (such as a cached procedural synth fallback clip)
+    /// on `bus` with `priority` (zero audio-thread allocation).
+    pub fn play_pcm_clip_on_bus_with_priority(
+        &mut self,
+        clip: Arc<PcmClip>,
+        gain: f32,
+        pan: f32,
+        bus: AudioBus,
+        priority: VoicePriority,
+    ) -> bool {
+        let ready = if clip.channels == 2 && clip.sample_rate == self.output_sample_rate {
+            clip
+        } else {
+            Arc::new(clip.to_stereo_at_rate(self.output_sample_rate))
+        };
+        if let Ok(mut mixer) = self.mixer.lock() {
+            mixer.push_oneshot_with_priority(ready, gain, pan, bus, priority)
+        } else {
+            false
+        }
+    }
+
+    /// Plays a pre-built stereo [`PcmClip`] directly with explicit stereo channel gains, [`AudioBus`],
+    /// [`VoicePriority`], and wall/doorway `occlusion` (`0.0..=1.0`; zero audio-thread allocation).
+    pub fn play_pcm_clip_spatial_occluded(
+        &mut self,
+        clip: Arc<PcmClip>,
+        gain_left: f32,
+        gain_right: f32,
+        bus: AudioBus,
+        priority: VoicePriority,
+        occlusion: f32,
+    ) -> bool {
+        let ready = if clip.channels == 2 && clip.sample_rate == self.output_sample_rate {
+            clip
+        } else {
+            Arc::new(clip.to_stereo_at_rate(self.output_sample_rate))
+        };
+        if let Ok(mut mixer) = self.mixer.lock() {
+            mixer.push_oneshot_spatial_occluded(ready, gain_left, gain_right, bus, priority, occlusion)
         } else {
             false
         }
@@ -4347,11 +4717,36 @@ impl AudioEngine {
         gain_right: f32,
         bus: AudioBus,
     ) -> bool {
+        self.play_event_stereo_gains_occluded(
+            event_name,
+            switches,
+            gain_left,
+            gain_right,
+            bus,
+            VoicePriority::PlayerCombat,
+            0.0,
+        )
+    }
+
+    /// Resolves and plays a one-shot Wwise event with explicit stereo channel gains, [`AudioBus`],
+    /// [`VoicePriority`], and wall/doorway `occlusion` (`0.0..=1.0`, **UNVERIFIED** host DSP curve).
+    #[allow(clippy::too_many_arguments)]
+    pub fn play_event_stereo_gains_occluded(
+        &mut self,
+        event_name: &str,
+        switches: &[u32],
+        gain_left: f32,
+        gain_right: f32,
+        bus: AudioBus,
+        priority: VoicePriority,
+        occlusion: f32,
+    ) -> bool {
         let gl = sanitize_gain(gain_left, MAX_VOICE_GAIN);
         let gr = sanitize_gain(gain_right, MAX_VOICE_GAIN);
         if gl.max(gr) <= SPATIAL_SILENCE_GAIN_EPS {
             return false;
         }
+        let clean_occ = sanitize_occlusion(occlusion);
         if self.async_decode_enabled {
             let (inline_sources, inline_len, overflow) = self.select_next_layer_sources_inline(event_name, switches);
             let selected_slice: &[WwiseSourceRef] = match overflow.as_deref() {
@@ -4380,17 +4775,22 @@ impl AudioEngine {
                         1.0
                     };
                     return if let Ok(mut mixer) = self.mixer.lock() {
+                        let mut any_pushed = false;
                         for slot in stack_clips.iter_mut().take(count) {
-                            if let Some(clip) = slot.take() {
-                                mixer.push_oneshot_stereo_gains_on_bus(
+                            if let Some(clip) = slot.take()
+                                && mixer.push_oneshot_spatial_occluded(
                                     clip,
                                     gl * layer_scale,
                                     gr * layer_scale,
                                     bus,
-                                );
+                                    priority,
+                                    clean_occ,
+                                )
+                            {
+                                any_pushed = true;
                             }
                         }
-                        true
+                        any_pushed
                     } else {
                         false
                     };
@@ -4408,10 +4808,20 @@ impl AudioEngine {
                     1.0
                 };
                 return if let Ok(mut mixer) = self.mixer.lock() {
+                    let mut any_pushed = false;
                     for clip in clips {
-                        mixer.push_oneshot_stereo_gains_on_bus(clip, gl * layer_scale, gr * layer_scale, bus);
+                        if mixer.push_oneshot_spatial_occluded(
+                            clip,
+                            gl * layer_scale,
+                            gr * layer_scale,
+                            bus,
+                            priority,
+                            clean_occ,
+                        ) {
+                            any_pushed = true;
+                        }
                     }
-                    true
+                    any_pushed
                 } else {
                     false
                 };
@@ -4439,6 +4849,8 @@ impl AudioEngine {
                 pan: 0.0,
                 stereo_gains: Some((gl, gr)),
                 bus,
+                priority,
+                occlusion: clean_occ,
                 max_staleness_sec: if is_cinematic {
                     ASYNC_CINEMATIC_PLAYBACK_STALENESS_SEC
                 } else {
@@ -4473,17 +4885,22 @@ impl AudioEngine {
                     1.0
                 };
                 return if let Ok(mut mixer) = self.mixer.lock() {
+                    let mut any_pushed = false;
                     for slot in stack_clips.iter_mut().take(count) {
-                        if let Some(clip) = slot.take() {
-                            mixer.push_oneshot_stereo_gains_on_bus(
+                        if let Some(clip) = slot.take()
+                            && mixer.push_oneshot_spatial_occluded(
                                 clip,
                                 gl * layer_scale,
                                 gr * layer_scale,
                                 bus,
-                            );
+                                priority,
+                                clean_occ,
+                            )
+                        {
+                            any_pushed = true;
                         }
                     }
-                    true
+                    any_pushed
                 } else {
                     false
                 };
@@ -4500,10 +4917,20 @@ impl AudioEngine {
             1.0
         };
         if let Ok(mut mixer) = self.mixer.lock() {
+            let mut any_pushed = false;
             for clip in clips {
-                mixer.push_oneshot_stereo_gains_on_bus(clip, gl * layer_scale, gr * layer_scale, bus);
+                if mixer.push_oneshot_spatial_occluded(
+                    clip,
+                    gl * layer_scale,
+                    gr * layer_scale,
+                    bus,
+                    priority,
+                    clean_occ,
+                ) {
+                    any_pushed = true;
+                }
             }
-            true
+            any_pushed
         } else {
             false
         }
@@ -4548,25 +4975,28 @@ impl AudioEngine {
         self.listener
     }
 
-    /// Plays a 3D spatialized Wwise event at `world_pos` relative to the engine's stored listener pose
-    /// ([`Self::set_listener_pose`]) using equal-power stereo panning and smooth inverse-quadratic distance rolloff
-    /// ([`compute_spatial_3d`], **UNVERIFIED**), preserving zero-stutter async decode compatibility.
-    ///
-    /// Events matching [`is_cinematic_2d_event_name`] bypass 3D attenuation and play at full-volume 2D center `gain`.
-    pub fn play_event_3d(
+    /// Plays a 3D spatialized Wwise event at `world_pos` with explicit [`VoicePriority`] and
+    /// wall/doorway `occlusion` (`0.0..=1.0`, **UNVERIFIED** host DSP curve).
+    #[allow(clippy::too_many_arguments)]
+    pub fn play_event_3d_occluded(
         &mut self,
         event_name: &str,
         switches: &[u32],
         world_pos: [f32; 3],
         max_dist_uu: f32,
         gain: f32,
+        priority: VoicePriority,
+        occlusion: f32,
     ) -> bool {
         if is_cinematic_2d_event_name(event_name) {
             let clean_gain = sanitize_gain(gain, MAX_VOICE_GAIN);
             if clean_gain <= SPATIAL_SILENCE_GAIN_EPS {
                 return false;
             }
-            return self.play_event_panned_with_switches(event_name, switches, clean_gain, 0.0);
+            let bus = Self::default_bus_for_event(event_name);
+            return self.play_event_panned_on_bus_with_priority(
+                event_name, switches, clean_gain, 0.0, bus, priority,
+            );
         }
         if !max_dist_uu.is_finite() || max_dist_uu <= 0.0 || !world_pos.iter().all(|c| c.is_finite()) {
             return false;
@@ -4582,7 +5012,40 @@ impl AudioEngine {
         if !mix.is_audible() {
             return false;
         }
-        self.play_event_stereo_gains_with_switches(event_name, switches, mix.left_gain, mix.right_gain)
+        let bus = Self::default_bus_for_event(event_name);
+        self.play_event_stereo_gains_occluded(
+            event_name,
+            switches,
+            mix.left_gain,
+            mix.right_gain,
+            bus,
+            priority,
+            occlusion,
+        )
+    }
+
+    /// Plays a 3D spatialized Wwise event at `world_pos` relative to the engine's stored listener pose
+    /// ([`Self::set_listener_pose`]) using equal-power stereo panning and smooth inverse-quadratic distance rolloff
+    /// ([`compute_spatial_3d`], **UNVERIFIED**), preserving zero-stutter async decode compatibility.
+    ///
+    /// Events matching [`is_cinematic_2d_event_name`] bypass 3D attenuation and play at full-volume 2D center `gain`.
+    pub fn play_event_3d(
+        &mut self,
+        event_name: &str,
+        switches: &[u32],
+        world_pos: [f32; 3],
+        max_dist_uu: f32,
+        gain: f32,
+    ) -> bool {
+        self.play_event_3d_occluded(
+            event_name,
+            switches,
+            world_pos,
+            max_dist_uu,
+            gain,
+            VoicePriority::PlayerCombat,
+            0.0,
+        )
     }
 
     /// Plays a high-level [`cues::PlayAudioCue`] spatialized at `world_pos` relative to the stored listener pose
@@ -4762,6 +5225,8 @@ impl AudioEngine {
                 pan: clean_pan,
                 stereo_gains: None,
                 bus,
+                priority: VoicePriority::WorldAmbient,
+                occlusion: 0.0,
                 max_staleness_sec: ASYNC_PLAYBACK_STALENESS_SEC,
                 enqueued_at: Instant::now(),
             });
@@ -4987,6 +5452,15 @@ impl AudioEngine {
             updated = true;
         }
         updated
+    }
+
+    /// Updates target wall/doorway occlusion (`0.0..=1.0`, smoothly ramped) on an active named looping voice.
+    pub fn set_loop_occlusion(&mut self, tag: &str, occlusion: f32) -> bool {
+        if let Ok(mut mixer) = self.mixer.lock() {
+            mixer.set_loop_occlusion(tag, occlusion)
+        } else {
+            false
+        }
     }
 
     /// Stops a named looping ambience voice started via [`Self::play_looping_event`].
@@ -7178,6 +7652,12 @@ impl SoundVolumeManager {
     /// Returns `true` if `event_name` was permanently blacklisted after failing Wwise store resolution.
     pub fn is_event_blacklisted(&self, event_name: &str) -> bool {
         self.failed_events.contains(event_name)
+    }
+
+    /// Computes wall/doorway occlusion in `0.0..=1.0` between `listener_pos` and `emitter_pos`
+    /// using this manager's loaded `WwiseSoundVolume` zones (**UNVERIFIED** host acoustic heuristic).
+    pub fn compute_emitter_occlusion(&self, listener_pos: [f64; 3], emitter_pos: [f64; 3]) -> f32 {
+        compute_sound_volume_occlusion_impl(&self.volumes, listener_pos, emitter_pos)
     }
 
     /// Advances acoustic zone membership, interior/exterior crossfades, and multi-layer ambient voices.

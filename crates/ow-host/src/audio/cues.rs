@@ -68,9 +68,9 @@ pub use crate::audio::{
 };
 use crate::audio::{
     AsyncDecodeResult, AudioBus, AudioBusVolumes, AudioEngine, DEFAULT_SPATIAL_INNER_RADIUS_UU,
-    DEFAULT_SPATIAL_REF_DISTANCE_UU, FootstepSurface, SpatialAudioListener, compute_spatial_3d,
-    compute_spatial_gain_pan, decode_clip_from_sources, footstep_cue_for_surface,
-    footstep_surface_for_map,
+    DEFAULT_SPATIAL_REF_DISTANCE_UU, FootstepSurface, PcmClip, SpatialAudioListener, VoicePriority,
+    compute_spatial_3d, compute_spatial_gain_pan, decode_clip_from_sources,
+    footstep_cue_for_surface, footstep_surface_for_map,
 };
 use crate::doors::DoorAudioCue;
 use crate::down::DownPhase;
@@ -392,6 +392,21 @@ pub enum PlayAudioCue {
     BulletImpactIce,
     FfylHeartbeat,
     LowHealthWarning,
+    // Wave 14 combat, shield, hitmarker, progression & hub cues.
+    HitmarkerShield,
+    HitmarkerBlocked,
+    ShieldAbsorb,
+    ShieldSpikeZap,
+    ShieldBoosterDrop,
+    RiotShieldRicochet,
+    FlyntFlameGrateWhoosh,
+    LevelUpFanfare,
+    BadassRankUp,
+    ChallengeCompleted,
+    SlotMachineSpin,
+    SlotMachineJackpot,
+    GoldenChestOpen,
+    MoxxiTipChime,
 }
 
 impl PlayAudioCue {
@@ -528,6 +543,102 @@ impl PlayAudioCue {
     /// Wave 10 [`PlayAudioCue`] variants added beyond [`Self::ALL`], [`Self::ALL_CH2`], [`Self::ALL_WD6`],
     /// and [`Self::ALL_P5_13`].
     pub const ALL_W10: &'static [PlayAudioCue] = &[PlayAudioCue::LowHealthWarning];
+
+    /// Wave 14 [`PlayAudioCue`] variants (shield/blocked hitmarkers, shield traits, Bad Maw ricochet,
+    /// Captain Flynt flame grate, progression fanfares, and Sanctuary hub interactions).
+    pub const ALL_W14: &'static [PlayAudioCue] = &[
+        PlayAudioCue::HitmarkerShield,
+        PlayAudioCue::HitmarkerBlocked,
+        PlayAudioCue::ShieldAbsorb,
+        PlayAudioCue::ShieldSpikeZap,
+        PlayAudioCue::ShieldBoosterDrop,
+        PlayAudioCue::RiotShieldRicochet,
+        PlayAudioCue::FlyntFlameGrateWhoosh,
+        PlayAudioCue::LevelUpFanfare,
+        PlayAudioCue::BadassRankUp,
+        PlayAudioCue::ChallengeCompleted,
+        PlayAudioCue::SlotMachineSpin,
+        PlayAudioCue::SlotMachineJackpot,
+        PlayAudioCue::GoldenChestOpen,
+        PlayAudioCue::MoxxiTipChime,
+    ];
+
+    /// All 15 Wave 12-14 combat, shield, hitmarker, progression, and hub cues that provide dedicated
+    /// procedural stereo synth fallbacks via [`synthesize_cue_fallback_clip`] when Wwise banks are absent
+    /// or lack a matching event (**UNVERIFIED** host synth stand-in).
+    pub const WAVE14_SYNTH_CUES: &'static [PlayAudioCue] = &[
+        PlayAudioCue::HitmarkerCrit,
+        PlayAudioCue::HitmarkerShield,
+        PlayAudioCue::HitmarkerBlocked,
+        PlayAudioCue::ShieldAbsorb,
+        PlayAudioCue::ShieldSpikeZap,
+        PlayAudioCue::ShieldBoosterDrop,
+        PlayAudioCue::RiotShieldRicochet,
+        PlayAudioCue::FlyntFlameGrateWhoosh,
+        PlayAudioCue::LevelUpFanfare,
+        PlayAudioCue::BadassRankUp,
+        PlayAudioCue::ChallengeCompleted,
+        PlayAudioCue::SlotMachineSpin,
+        PlayAudioCue::SlotMachineJackpot,
+        PlayAudioCue::GoldenChestOpen,
+        PlayAudioCue::MoxxiTipChime,
+    ];
+
+    /// Maps this cue to its [`VoicePriority`] tier for [`crate::audio::AudioMixer`] polyphony capping
+    /// (**UNVERIFIED** host policy).
+    pub const fn voice_priority(self) -> VoicePriority {
+        match self {
+            PlayAudioCue::SecondWind
+            | PlayAudioCue::FfylEnter
+            | PlayAudioCue::ShieldDepleted
+            | PlayAudioCue::LevelUp
+            | PlayAudioCue::LevelUpFanfare
+            | PlayAudioCue::BadassRankUp
+            | PlayAudioCue::ChallengeCompleted
+            | PlayAudioCue::MissionAccept
+            | PlayAudioCue::MissionObjective
+            | PlayAudioCue::MissionComplete
+            | PlayAudioCue::LowHealthWarning
+            | PlayAudioCue::SlotMachineSpin
+            | PlayAudioCue::SlotMachineJackpot
+            | PlayAudioCue::GoldenChestOpen
+            | PlayAudioCue::MoxxiTipChime
+            | PlayAudioCue::RespawnWarp
+            | PlayAudioCue::SkillSpend
+            | PlayAudioCue::FastTravelWarp => VoicePriority::CriticalUi,
+            c if c.is_ui_menu() => VoicePriority::CriticalUi,
+            c if c.is_npc_voice() => VoicePriority::Dialogue,
+            PlayAudioCue::EyeRipCinematic | PlayAudioCue::BossIntroFreezeStinger => VoicePriority::Dialogue,
+            PlayAudioCue::BullymongRoar
+            | PlayAudioCue::BullymongIceSmash
+            | PlayAudioCue::BullymongGrabTear
+            | PlayAudioCue::ClaptrapPanicSparks
+            | PlayAudioCue::FlyntFlameGrateWhoosh => VoicePriority::BossAndThreat,
+            c if c.is_footstep() => VoicePriority::FootstepFoley,
+            PlayAudioCue::Jump | PlayAudioCue::Land => VoicePriority::FootstepFoley,
+            PlayAudioCue::DoorOpen
+            | PlayAudioCue::DoorClose
+            | PlayAudioCue::ChestOpen
+            | PlayAudioCue::LootCrateOpen
+            | PlayAudioCue::LootLockerOpen
+            | PlayAudioCue::LootIcePileBreak
+            | PlayAudioCue::PickupCash
+            | PlayAudioCue::PickupAmmo
+            | PlayAudioCue::PickupHealth
+            | PlayAudioCue::PickupWeapon
+            | PlayAudioCue::PickupEridium
+            | PlayAudioCue::XpGain
+            | PlayAudioCue::SanctuaryAmbience
+            | PlayAudioCue::GlacialAmbience
+            | PlayAudioCue::MenumapMusic
+            | PlayAudioCue::SanctuaryMusic
+            | PlayAudioCue::GlacialMusic
+            | PlayAudioCue::SouthernShelfMusic
+            | PlayAudioCue::CombatMusic => VoicePriority::WorldAmbient,
+            c if c.is_bullet_impact() => VoicePriority::WorldAmbient,
+            _ => VoicePriority::PlayerCombat,
+        }
+    }
 
     /// Returns `true` if this cue is a menu / UI feedback cue (`MenuHover`, `MenuSelect`, `MenuBack`, `MenuError`,
     /// `UiClick`, `PauseOpen`, `PauseClose`, `Vendor*`, `Inventory*`, `Echo*`, `FastTravelOpen`).
@@ -756,6 +867,20 @@ impl PlayAudioCue {
             PlayAudioCue::BulletImpactIce => "bullet_impact_ice",
             PlayAudioCue::FfylHeartbeat => "ffyl_heartbeat",
             PlayAudioCue::LowHealthWarning => "low_health_warning",
+            PlayAudioCue::HitmarkerShield => "hitmarker_shield",
+            PlayAudioCue::HitmarkerBlocked => "hitmarker_blocked",
+            PlayAudioCue::ShieldAbsorb => "shield_absorb",
+            PlayAudioCue::ShieldSpikeZap => "shield_spike_zap",
+            PlayAudioCue::ShieldBoosterDrop => "shield_booster_drop",
+            PlayAudioCue::RiotShieldRicochet => "riot_shield_ricochet",
+            PlayAudioCue::FlyntFlameGrateWhoosh => "flynt_flame_grate_whoosh",
+            PlayAudioCue::LevelUpFanfare => "level_up_fanfare",
+            PlayAudioCue::BadassRankUp => "badass_rank_up",
+            PlayAudioCue::ChallengeCompleted => "challenge_completed",
+            PlayAudioCue::SlotMachineSpin => "slot_machine_spin",
+            PlayAudioCue::SlotMachineJackpot => "slot_machine_jackpot",
+            PlayAudioCue::GoldenChestOpen => "golden_chest_open",
+            PlayAudioCue::MoxxiTipChime => "moxxi_tip_chime",
         }
     }
 }
@@ -1336,6 +1461,72 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
             "Ak_Play_UI_Alert_CoOp_Buddy_Down",
             "Ak_Play_UI_Shield_Power_Down",
         ],
+        // Wave 14 combat, shield, hitmarker, progression & hub cues (primary Wwise names + bank-verified
+        // fallbacks; pairs with dedicated procedural synth fallbacks in `synthesize_cue_fallback_clip`, UNVERIFIED).
+        PlayAudioCue::HitmarkerShield => &[
+            "Ak_Play_UI_Shield_Impact",
+            "Ak_Play_Imp_Bullets",
+        ],
+        PlayAudioCue::HitmarkerBlocked => &[
+            "Ak_Play_Imp_Debris_Metal_Med",
+            "Ak_Play_Imp_Bullets",
+        ],
+        PlayAudioCue::ShieldAbsorb => &[
+            "Ak_Play_UI_Player_Shield_Absorption",
+            "Ak_Play_UI_Shield_Confirm",
+        ],
+        PlayAudioCue::ShieldSpikeZap => &[
+            "Ak_Play_FX_Player_Shield_Spike",
+            "Ak_Play_FX_Player_Shield_Nova_Power_On",
+            "Ak_Play_UI_Shield_Roid_Buff_Hit",
+        ],
+        PlayAudioCue::ShieldBoosterDrop => &[
+            "Ak_Play_UI_Shield_Booster",
+            "Ak_Play_Obj_Drop_Ammo",
+        ],
+        PlayAudioCue::RiotShieldRicochet => &[
+            "Ak_Play_Imp_Bullet_Ricochet_Metal",
+            "Ak_Play_Imp_Debris_Metal_Med",
+            "Ak_Play_Imp_Bullets",
+        ],
+        PlayAudioCue::FlyntFlameGrateWhoosh => &[
+            "Ak_Play_FX_Flynt_Flame_Grate",
+            "Ak_Play_Amb_Fire_Medium_04",
+            "Ak_Play_Exp_Elemental_Explosive_MED",
+        ],
+        PlayAudioCue::LevelUpFanfare => &[
+            "Ak_Play_UI_Alert_Level_Up",
+            "Ak_Play_UI_Badass_Rank_Up",
+        ],
+        PlayAudioCue::BadassRankUp => &[
+            "Ak_Play_UI_Badass_Rank_Up",
+            "Ak_Play_UI_HUD_Token_Unlocked",
+            "Ak_Play_UI_Alert_Level_Up",
+        ],
+        PlayAudioCue::ChallengeCompleted => &[
+            "Ak_Play_UI_HUD_Challenge_Completed",
+            "Ak_Play_UI_HUD_Objective_Success",
+            "Ak_Play_UI_HUD_Token_Unlocked",
+        ],
+        PlayAudioCue::SlotMachineSpin => &[
+            "Ak_Play_Obj_SlotMachine_Spin",
+            "Ak_Play_UI_Generic_InGame_Movement",
+        ],
+        PlayAudioCue::SlotMachineJackpot => &[
+            "Ak_Play_Obj_SlotMachine_Jackpot",
+            "Ak_Play_UI_Mission_Reward",
+            "Ak_Play_UI_Alert_Level_Up",
+        ],
+        PlayAudioCue::GoldenChestOpen => &[
+            "Ak_Play_Obj_Golden_Chest_Open",
+            "Ak_Play_Chest_Open_01",
+            "Ak_Play_UI_Mission_Reward",
+        ],
+        PlayAudioCue::MoxxiTipChime => &[
+            "Ak_Play_Obj_Moxxi_Tip_Jar",
+            "Ak_Play_Obj_Pickup_Cash",
+            "Ak_Play_UI_Vending_Buy",
+        ],
     }
 }
 
@@ -1457,7 +1648,285 @@ pub const fn cue_default_gain(cue: PlayAudioCue) -> f32 {
         PlayAudioCue::BulletImpactIce => 0.46,
         PlayAudioCue::FfylHeartbeat => 0.56,
         PlayAudioCue::LowHealthWarning => 0.58,
+        // Wave 14 combat, shield, hitmarker, progression & hub stand-in gains (UNVERIFIED).
+        PlayAudioCue::HitmarkerShield => 0.50,
+        PlayAudioCue::HitmarkerBlocked => 0.48,
+        PlayAudioCue::ShieldAbsorb => 0.52,
+        PlayAudioCue::ShieldSpikeZap => 0.54,
+        PlayAudioCue::ShieldBoosterDrop => 0.48,
+        PlayAudioCue::RiotShieldRicochet => 0.54,
+        PlayAudioCue::FlyntFlameGrateWhoosh => 0.62,
+        PlayAudioCue::LevelUpFanfare => 0.66,
+        PlayAudioCue::BadassRankUp => 0.62,
+        PlayAudioCue::ChallengeCompleted => 0.56,
+        PlayAudioCue::SlotMachineSpin => 0.46,
+        PlayAudioCue::SlotMachineJackpot => 0.64,
+        PlayAudioCue::GoldenChestOpen => 0.60,
+        PlayAudioCue::MoxxiTipChime => 0.50,
     }
+}
+
+/// Minimum dedup/cooldown window (seconds) for rapid-fire Wave 14 combat and hub cues so shotgun pellets,
+/// rapid ricochets, or repeated UI triggers never spam-stack identical voices (**UNVERIFIED** host tuning).
+///
+/// Pre-Wave-14 cues return `0.0` for full backwards compatibility.
+pub const fn cue_cooldown_sec(cue: PlayAudioCue) -> f32 {
+    match cue {
+        PlayAudioCue::HitmarkerShield | PlayAudioCue::HitmarkerBlocked => 0.035,
+        PlayAudioCue::RiotShieldRicochet => 0.045,
+        PlayAudioCue::ShieldAbsorb
+        | PlayAudioCue::ShieldSpikeZap
+        | PlayAudioCue::ShieldBoosterDrop => 0.080,
+        PlayAudioCue::SlotMachineSpin | PlayAudioCue::MoxxiTipChime => 0.150,
+        PlayAudioCue::FlyntFlameGrateWhoosh => 0.250,
+        PlayAudioCue::LevelUpFanfare
+        | PlayAudioCue::BadassRankUp
+        | PlayAudioCue::ChallengeCompleted
+        | PlayAudioCue::SlotMachineJackpot
+        | PlayAudioCue::GoldenChestOpen => 0.300,
+        _ => 0.0,
+    }
+}
+
+#[inline]
+fn lcg_noise(state: &mut u32) -> f64 {
+    *state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+    let u = ((*state >> 8) as f64) / 16_777_216.0;
+    u * 2.0 - 1.0
+}
+
+#[inline]
+fn synth_env_ad(t: f64, attack: f64, duration: f64) -> f64 {
+    if t < 0.0 || t >= duration || duration <= 0.0 {
+        return 0.0;
+    }
+    let a = if attack > 0.0 && t < attack {
+        t / attack
+    } else {
+        1.0
+    };
+    let rem = ((duration - t) / (duration - attack).max(1e-6)).clamp(0.0, 1.0);
+    a * rem * rem
+}
+
+/// Synthesizes a distinct, finite-clamped stereo `f32` fallback [`PcmClip`] for each of the 15
+/// [`PlayAudioCue::WAVE14_SYNTH_CUES`] when no installed Wwise bank event resolves (**UNVERIFIED**
+/// pure-Rust procedural stand-in; zero external crates, zero panics).
+///
+/// Returns `None` for cues outside [`PlayAudioCue::WAVE14_SYNTH_CUES`] or when `sample_rate == 0`.
+pub fn synthesize_cue_fallback_clip(cue: PlayAudioCue, sample_rate: u32) -> Option<PcmClip> {
+    if sample_rate == 0 {
+        return None;
+    }
+    let sr = sample_rate.clamp(8_000, 192_000);
+    let duration_sec: f64 = match cue {
+        PlayAudioCue::HitmarkerCrit => 0.085,
+        PlayAudioCue::HitmarkerShield => 0.095,
+        PlayAudioCue::HitmarkerBlocked => 0.090,
+        PlayAudioCue::ShieldAbsorb => 0.140,
+        PlayAudioCue::ShieldSpikeZap => 0.150,
+        PlayAudioCue::ShieldBoosterDrop => 0.135,
+        PlayAudioCue::RiotShieldRicochet => 0.185,
+        PlayAudioCue::FlyntFlameGrateWhoosh => 0.380,
+        PlayAudioCue::LevelUpFanfare => 0.520,
+        PlayAudioCue::BadassRankUp => 0.420,
+        PlayAudioCue::ChallengeCompleted => 0.340,
+        PlayAudioCue::SlotMachineSpin => 0.320,
+        PlayAudioCue::SlotMachineJackpot => 0.560,
+        PlayAudioCue::GoldenChestOpen => 0.540,
+        PlayAudioCue::MoxxiTipChime => 0.250,
+        _ => return None,
+    };
+    let frames = ((duration_sec * f64::from(sr)).round() as usize).clamp(64, 96_000);
+    let mut samples = Vec::with_capacity(frames * 2);
+    let tau = std::f64::consts::TAU;
+    let dt = 1.0 / f64::from(sr);
+    let mut rng: u32 = 0x5EED_1401 ^ (cue as u32).wrapping_mul(0x9E37_79B9);
+    let mut phase_a: f64 = 0.0;
+    let mut phase_b: f64 = 0.0;
+    let mut lp_state: f64 = 0.0;
+
+    for i in 0..frames {
+        let t = (i as f64) * dt;
+        let (l, r): (f64, f64) = match cue {
+            // Crisp high-pitched dual-harmonic crit chime (1760 Hz + 2637 Hz).
+            PlayAudioCue::HitmarkerCrit => {
+                let env = synth_env_ad(t, 0.002, duration_sec);
+                let s = 0.58 * sin_f64(tau * 1760.0 * t)
+                    + 0.32 * sin_f64(tau * 2637.0 * t)
+                    + 0.10 * sin_f64(tau * 3520.0 * t);
+                let v = s * env * 0.85;
+                (v, v)
+            }
+            // Glassy metallic shield ping (1180 Hz + 1770 Hz with subtle FM shimmer).
+            PlayAudioCue::HitmarkerShield => {
+                let env = synth_env_ad(t, 0.003, duration_sec);
+                let fm = 18.0 * sin_f64(tau * 340.0 * t);
+                let s = 0.55 * sin_f64(tau * 1180.0 * t + fm * 0.02)
+                    + 0.35 * sin_f64(tau * 1770.0 * t)
+                    + 0.10 * cos_f64(tau * 2360.0 * t);
+                let v = s * env * 0.82;
+                (v * 0.98, v * 1.02)
+            }
+            // Dull low-mid armored clank (220 Hz + 311 Hz + damped metallic noise).
+            PlayAudioCue::HitmarkerBlocked => {
+                let env = synth_env_ad(t, 0.002, duration_sec);
+                let n = lcg_noise(&mut rng);
+                lp_state += 0.14 * (n - lp_state);
+                let thud = 0.55 * sin_f64(tau * 220.0 * t)
+                    + 0.30 * sin_f64(tau * 311.0 * t)
+                    + 0.40 * lp_state;
+                let v = thud * env * 0.80;
+                (v, v)
+            }
+            // Rising energy gulp sweep (420 Hz -> 980 Hz).
+            PlayAudioCue::ShieldAbsorb => {
+                let frac = (t / duration_sec).clamp(0.0, 1.0);
+                let freq = 420.0 + 560.0 * frac * frac;
+                phase_a += tau * freq * dt;
+                phase_b += tau * (freq * 1.5) * dt;
+                let env = synth_env_ad(t, 0.012, duration_sec);
+                let v = (0.65 * sin_f64(phase_a) + 0.35 * sin_f64(phase_b)) * env * 0.80;
+                (v * 0.96, v * 1.04)
+            }
+            // Electric arc crackle (880 Hz buzz + high-passed noise + 2200 Hz snap).
+            PlayAudioCue::ShieldSpikeZap => {
+                let env = synth_env_ad(t, 0.002, duration_sec);
+                let n = lcg_noise(&mut rng);
+                lp_state += 0.25 * (n - lp_state);
+                let hp = n - lp_state;
+                let buzz = 0.45 * sin_f64(tau * 880.0 * t)
+                    + 0.25 * sin_f64(tau * 2200.0 * t)
+                    + 0.45 * hp;
+                let v = buzz * env * 0.82;
+                (v * 1.03, v * 0.97)
+            }
+            // Bouncy two-note crystalline booster chime (1320 Hz -> 990 Hz).
+            PlayAudioCue::ShieldBoosterDrop => {
+                let note1 = synth_env_ad(t, 0.003, 0.075) * sin_f64(tau * 1320.0 * t);
+                let note2 = synth_env_ad(t - 0.050, 0.003, 0.085) * sin_f64(tau * 990.0 * (t - 0.050));
+                let v = (note1 * 0.65 + note2 * 0.70) * 0.82;
+                (v, v)
+            }
+            // High-velocity metallic bullet deflect whine (2400 Hz -> 780 Hz + 1480 Hz steel ring).
+            PlayAudioCue::RiotShieldRicochet => {
+                let frac = (t / duration_sec).clamp(0.0, 1.0);
+                let inv = 1.0 - frac;
+                let freq = 780.0 + 1620.0 * inv * inv;
+                phase_a += tau * freq * dt;
+                let env = synth_env_ad(t, 0.002, duration_sec);
+                let ring = 0.28 * sin_f64(tau * 1480.0 * t) * synth_env_ad(t, 0.001, 0.11);
+                let v = (0.68 * sin_f64(phase_a) * env + ring) * 0.84;
+                (v * 1.05, v * 0.95)
+            }
+            // Low-passed roaring flame ignition sweep (filtered noise + sub-rumble swell).
+            PlayAudioCue::FlyntFlameGrateWhoosh => {
+                let frac = (t / duration_sec).clamp(0.0, 1.0);
+                let swell = sin_f64(std::f64::consts::PI * frac);
+                let n = lcg_noise(&mut rng);
+                let cutoff_alpha = 0.04 + 0.16 * swell;
+                lp_state += cutoff_alpha * (n - lp_state);
+                let rumble_freq = 110.0 - 45.0 * frac;
+                phase_a += tau * rumble_freq * dt;
+                let v = (0.72 * lp_state + 0.35 * sin_f64(phase_a)) * swell * 0.85;
+                (v * 0.97, v * 1.03)
+            }
+            // Triumphant 4-note major arpeggio chord (C5, E5, G5, C6).
+            PlayAudioCue::LevelUpFanfare => {
+                let n0 = synth_env_ad(t, 0.008, 0.24) * sin_f64(tau * 523.25 * t);
+                let n1 = synth_env_ad(t - 0.085, 0.008, 0.26) * sin_f64(tau * 659.25 * (t - 0.085));
+                let n2 = synth_env_ad(t - 0.170, 0.008, 0.28) * sin_f64(tau * 783.99 * (t - 0.170));
+                let n3 = synth_env_ad(t - 0.255, 0.010, 0.265)
+                    * (0.7 * sin_f64(tau * 1046.50 * (t - 0.255))
+                        + 0.3 * sin_f64(tau * 1567.98 * (t - 0.255)));
+                let v = (n0 * 0.42 + n1 * 0.45 + n2 * 0.48 + n3 * 0.62) * 0.80;
+                (v * 0.98, v * 1.02)
+            }
+            // Punchy brassy power-fifth fanfare (A4 -> E5 -> A5 with warm odd harmonics).
+            PlayAudioCue::BadassRankUp => {
+                let brass = |f: f64, tt: f64| -> f64 {
+                    0.62 * sin_f64(tau * f * tt)
+                        + 0.24 * sin_f64(tau * 2.0 * f * tt)
+                        + 0.14 * sin_f64(tau * 3.0 * f * tt)
+                };
+                let n0 = synth_env_ad(t, 0.006, 0.16) * brass(440.0, t);
+                let n1 = synth_env_ad(t - 0.10, 0.006, 0.18) * brass(659.25, t - 0.10);
+                let n2 = synth_env_ad(t - 0.20, 0.008, 0.22) * brass(880.0, t - 0.20);
+                let v = (n0 * 0.48 + n1 * 0.52 + n2 * 0.60) * 0.78;
+                (v, v)
+            }
+            // Clean 3-note ascending chime (G5 -> B5 -> D6).
+            PlayAudioCue::ChallengeCompleted => {
+                let n0 = synth_env_ad(t, 0.005, 0.14) * sin_f64(tau * 783.99 * t);
+                let n1 = synth_env_ad(t - 0.085, 0.005, 0.16) * sin_f64(tau * 987.77 * (t - 0.085));
+                let n2 = synth_env_ad(t - 0.170, 0.006, 0.17) * sin_f64(tau * 1174.66 * (t - 0.170));
+                let v = (n0 * 0.48 + n1 * 0.52 + n2 * 0.62) * 0.80;
+                (v * 1.02, v * 0.98)
+            }
+            // Rapid mechanical reel clicks/ticks decelerating gently across 320 ms.
+            PlayAudioCue::SlotMachineSpin => {
+                let tick_period = 0.036 + 0.024 * (t / duration_sec);
+                let local_t = t % tick_period;
+                let click_env = synth_env_ad(local_t, 0.001, 0.012);
+                let n = lcg_noise(&mut rng);
+                let v = (0.55 * sin_f64(tau * 1400.0 * local_t) + 0.45 * n) * click_env * 0.76;
+                (v, v)
+            }
+            // Sparkling cascading coin/bell jackpot arpeggio (C6, E6, G6, B6, C7).
+            PlayAudioCue::SlotMachineJackpot => {
+                let notes = [
+                    (0.00, 1046.50),
+                    (0.07, 1318.51),
+                    (0.14, 1567.98),
+                    (0.21, 1975.53),
+                    (0.28, 2093.00),
+                ];
+                let mut sum = 0.0;
+                for &(start, freq) in &notes {
+                    let lt = t - start;
+                    if lt >= 0.0 {
+                        let e = synth_env_ad(lt, 0.004, 0.28);
+                        sum += e * (0.72 * sin_f64(tau * freq * lt) + 0.28 * sin_f64(tau * freq * 2.0 * lt));
+                    }
+                }
+                let l_out = (sum * 0.36).clamp(-1.0, 1.0);
+                let r_out = (sum * 0.36 * (0.95 + 0.05 * sin_f64(tau * 12.0 * t))).clamp(-1.0, 1.0);
+                (l_out, r_out)
+            }
+            // Hydraulic latch thump + shimmering golden chord swell (D4, F#4, A4, D5, A5).
+            PlayAudioCue::GoldenChestOpen => {
+                let latch = synth_env_ad(t, 0.003, 0.09) * sin_f64(tau * 145.0 * t) * 0.55;
+                let swell_t = (t - 0.06).max(0.0);
+                let swell = synth_env_ad(swell_t, 0.06, 0.48);
+                let chord = 0.26 * sin_f64(tau * 293.66 * swell_t)
+                    + 0.24 * sin_f64(tau * 369.99 * swell_t)
+                    + 0.24 * sin_f64(tau * 440.00 * swell_t)
+                    + 0.26 * sin_f64(tau * 587.33 * swell_t)
+                    + 0.18 * sin_f64(tau * 880.00 * swell_t);
+                let v = (latch + chord * swell * 0.65).clamp(-1.0, 1.0);
+                (v * 0.98, v * 1.02)
+            }
+            // Warm classy bell/coin clink (G6 + C7 with gentle shimmer).
+            PlayAudioCue::MoxxiTipChime => {
+                let vib = 1.0 + 0.004 * sin_f64(tau * 8.0 * t);
+                let b1 = synth_env_ad(t, 0.003, 0.18) * sin_f64(tau * 1567.98 * vib * t);
+                let b2 = synth_env_ad(t - 0.045, 0.003, 0.205) * sin_f64(tau * 2093.00 * (t - 0.045));
+                let v = (b1 * 0.52 + b2 * 0.58) * 0.80;
+                (v * 1.02, v * 0.98)
+            }
+            _ => (0.0, 0.0),
+        };
+        let fl = if l.is_finite() { (l as f32).clamp(-1.0, 1.0) } else { 0.0 };
+        let fr = if r.is_finite() { (r as f32).clamp(-1.0, 1.0) } else { 0.0 };
+        samples.push(fl);
+        samples.push(fr);
+    }
+
+    Some(PcmClip {
+        sample_rate: sr,
+        channels: 2,
+        samples,
+    })
 }
 
 /// Preferred Wwise switch IDs (priority order) for resolving `cue` through bank-v62 `SwitchCntr` (`0x06`) objects.
@@ -1482,6 +1951,11 @@ pub const fn cue_switches(cue: PlayAudioCue) -> &'static [u32] {
         PlayAudioCue::BulletImpactMetal => &[SWITCH_FIRST_PERSON, SWITCH_PM_METAL_SOLID],
         PlayAudioCue::BulletImpactSnow => &[SWITCH_FIRST_PERSON, SWITCH_PM_SNOW],
         PlayAudioCue::BulletImpactIce => &[SWITCH_FIRST_PERSON, SWITCH_PM_ICE],
+        PlayAudioCue::HitmarkerShield => &[SWITCH_FIRST_PERSON, SWITCH_PM_SHIELD],
+        PlayAudioCue::HitmarkerBlocked | PlayAudioCue::RiotShieldRicochet => {
+            &[SWITCH_FIRST_PERSON, SWITCH_PM_ARMOR]
+        }
+        PlayAudioCue::FlyntFlameGrateWhoosh => &[],
         // Cinematic, monster, and Claptrap world/cutscene cues are not FirstPerson player foley.
         PlayAudioCue::EyeRipCinematic
         | PlayAudioCue::BullymongRoar
@@ -3545,6 +4019,8 @@ pub struct PlayAudioBridge {
     reload_scheduler: ReloadNotifyScheduler,
     spatial_ambient: crate::audio::SpatialAmbientLoopManager,
     sound_volumes: crate::audio::SoundVolumeManager,
+    synth_fallback_cache: BTreeMap<PlayAudioCue, Arc<PcmClip>>,
+    cue_cooldowns: BTreeMap<PlayAudioCue, f32>,
 }
 
 impl PlayAudioBridge {
@@ -3622,6 +4098,8 @@ impl PlayAudioBridge {
             reload_scheduler: ReloadNotifyScheduler::new(),
             spatial_ambient: crate::audio::SpatialAmbientLoopManager::new(),
             sound_volumes: crate::audio::SoundVolumeManager::new(),
+            synth_fallback_cache: BTreeMap::new(),
+            cue_cooldowns: BTreeMap::new(),
         };
         if sync_prewarm {
             bridge.prewarm_core_cues();
@@ -4168,6 +4646,82 @@ impl PlayAudioBridge {
         false
     }
 
+    /// Advances per-cue dedup cooldown timers by `dt` seconds (clamped to finite non-negative values).
+    pub fn tick_cue_cooldowns(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        self.cue_cooldowns.retain(|_, rem| {
+            *rem -= dt;
+            rem.is_finite() && *rem > 1e-6
+        });
+    }
+
+    /// Clears all active per-cue dedup cooldown timers immediately.
+    pub fn reset_cue_cooldowns(&mut self) {
+        self.cue_cooldowns.clear();
+    }
+
+    /// Returns the remaining cooldown duration (seconds) for `cue`, or `0.0` if ready.
+    pub fn cue_cooldown_remaining(&self, cue: PlayAudioCue) -> f32 {
+        self.cue_cooldowns.get(&cue).copied().unwrap_or(0.0).max(0.0)
+    }
+
+    fn is_cue_on_cooldown(&self, cue: PlayAudioCue) -> bool {
+        self.cue_cooldowns.get(&cue).is_some_and(|&rem| rem.is_finite() && rem > 1e-6)
+    }
+
+    fn arm_cue_cooldown(&mut self, cue: PlayAudioCue) {
+        let cd = cue_cooldown_sec(cue);
+        if cd > 0.0 {
+            self.cue_cooldowns.insert(cue, cd);
+        }
+    }
+
+    fn should_auto_synth_fallback(&self, cue: PlayAudioCue) -> bool {
+        if PlayAudioCue::ALL_W14.contains(&cue) {
+            true
+        } else {
+            cue == PlayAudioCue::HitmarkerCrit && self.engine.store().is_some()
+        }
+    }
+
+    fn get_or_build_synth_fallback(&mut self, cue: PlayAudioCue) -> Option<Arc<PcmClip>> {
+        if let Some(cached) = self.synth_fallback_cache.get(&cue) {
+            return Some(Arc::clone(cached));
+        }
+        let sr = self.engine.output_sample_rate();
+        let clip = Arc::new(synthesize_cue_fallback_clip(cue, sr)?);
+        self.synth_fallback_cache.insert(cue, Arc::clone(&clip));
+        Some(clip)
+    }
+
+    /// Triggers `cue` via Wwise bank lookup first, falling back to its cached procedural synth clip
+    /// (for all 15 [`PlayAudioCue::WAVE14_SYNTH_CUES`], including [`PlayAudioCue::HitmarkerCrit`]) even
+    /// when running headless without Wwise archives.
+    pub fn trigger_with_synth_fallback(&mut self, cue: PlayAudioCue) -> bool {
+        if self.trigger(cue) {
+            return true;
+        }
+        if self.is_cue_on_cooldown(cue) {
+            return false;
+        }
+        let gain = cue_default_gain(cue);
+        let bus = cue.audio_bus();
+        let priority = cue.voice_priority();
+        if let Some(synth_clip) = self.get_or_build_synth_fallback(cue)
+            && self
+                .engine
+                .play_pcm_clip_on_bus_with_priority(synth_clip, gain, 0.0, bus, priority)
+        {
+            self.arm_cue_cooldown(cue);
+            self.last_triggered_event = Some(cue.label());
+            self.total_triggered = self.total_triggered.saturating_add(1);
+            return true;
+        }
+        false
+    }
+
     /// Triggers `cue` at [`cue_default_gain`], caching the winning BL2 event name for fast repeat playback.
     ///
     /// Returns `true` if a voice was queued in [`AudioEngine`].
@@ -4323,26 +4877,42 @@ impl PlayAudioBridge {
         }
 
         let bus = cue.audio_bus();
+        let priority = cue.voice_priority();
+        if self.is_cue_on_cooldown(cue) {
+            return false;
+        }
         if let Some(&cached) = self.resolved_cues.get(&cue)
-            && self
-                .engine
-                .play_event_panned_on_bus_with_switches(cached, switches, gain, 0.0, bus)
+            && self.engine.play_event_panned_on_bus_with_priority(
+                cached, switches, gain, 0.0, bus, priority,
+            )
         {
+            self.arm_cue_cooldown(cue);
             self.last_triggered_event = Some(cached);
             self.total_triggered = self.total_triggered.saturating_add(1);
             return true;
         }
 
         for &candidate in cue_candidates(cue) {
-            if self
-                .engine
-                .play_event_panned_on_bus_with_switches(candidate, switches, gain, 0.0, bus)
-            {
+            if self.engine.play_event_panned_on_bus_with_priority(
+                candidate, switches, gain, 0.0, bus, priority,
+            ) {
+                self.arm_cue_cooldown(cue);
                 self.resolved_cues.insert(cue, candidate);
                 self.last_triggered_event = Some(candidate);
                 self.total_triggered = self.total_triggered.saturating_add(1);
                 return true;
             }
+        }
+        if self.should_auto_synth_fallback(cue)
+            && let Some(synth_clip) = self.get_or_build_synth_fallback(cue)
+            && self
+                .engine
+                .play_pcm_clip_on_bus_with_priority(synth_clip, gain, 0.0, bus, priority)
+        {
+            self.arm_cue_cooldown(cue);
+            self.last_triggered_event = Some(cue.label());
+            self.total_triggered = self.total_triggered.saturating_add(1);
+            return true;
         }
         false
     }
@@ -4445,15 +5015,20 @@ impl PlayAudioBridge {
     }
 
     /// Plays `cue` spatialized at 3D `world_pos` relative to the engine's stored listener pose using equal-power
-    /// stereo panning and smooth inverse-quadratic rolloff (**UNVERIFIED**), preserving async decode compatibility.
-    pub fn play_cue_3d(
+    /// stereo panning, smooth inverse-quadratic rolloff, [`VoicePriority`], and wall/doorway `occlusion`
+    /// (`0.0..=1.0`, **UNVERIFIED**), preserving async decode compatibility and procedural synth fallbacks.
+    pub fn play_cue_3d_occluded(
         &mut self,
         cue: PlayAudioCue,
         world_pos: [f32; 3],
         max_dist_uu: f32,
         gain: f32,
+        occlusion: f32,
     ) -> bool {
         if !max_dist_uu.is_finite() || max_dist_uu <= 0.0 || !world_pos.iter().all(|c| c.is_finite()) {
+            return false;
+        }
+        if self.is_cue_on_cooldown(cue) {
             return false;
         }
         let listener = self.engine.listener_pose();
@@ -4470,39 +5045,90 @@ impl PlayAudioBridge {
         }
         let switches = cue_switches_for_surface(cue, self.footstep_surface);
         let bus = cue.audio_bus();
+        let priority = cue.voice_priority();
         if let Some(&cached) = self.resolved_cues.get(&cue)
-            && self.engine.play_event_stereo_gains_on_bus_with_switches(
+            && self.engine.play_event_stereo_gains_occluded(
                 cached,
                 switches,
                 mix.left_gain,
                 mix.right_gain,
                 bus,
+                priority,
+                occlusion,
             )
         {
+            self.arm_cue_cooldown(cue);
             self.last_triggered_event = Some(cached);
             self.total_triggered = self.total_triggered.saturating_add(1);
             return true;
         }
         for &candidate in cue_candidates(cue) {
-            if self.engine.play_event_stereo_gains_on_bus_with_switches(
+            if self.engine.play_event_stereo_gains_occluded(
                 candidate,
                 switches,
                 mix.left_gain,
                 mix.right_gain,
                 bus,
+                priority,
+                occlusion,
             ) {
+                self.arm_cue_cooldown(cue);
                 self.resolved_cues.insert(cue, candidate);
                 self.last_triggered_event = Some(candidate);
                 self.total_triggered = self.total_triggered.saturating_add(1);
                 return true;
             }
         }
+        if self.should_auto_synth_fallback(cue)
+            && let Some(synth_clip) = self.get_or_build_synth_fallback(cue)
+            && self.engine.play_pcm_clip_spatial_occluded(
+                synth_clip,
+                mix.left_gain,
+                mix.right_gain,
+                bus,
+                priority,
+                occlusion,
+            )
+        {
+            self.arm_cue_cooldown(cue);
+            self.last_triggered_event = Some(cue.label());
+            self.total_triggered = self.total_triggered.saturating_add(1);
+            return true;
+        }
         false
+    }
+
+    /// Plays `cue` spatialized at 3D `world_pos` relative to the engine's stored listener pose using equal-power
+    /// stereo panning and smooth inverse-quadratic rolloff (**UNVERIFIED**), preserving async decode compatibility.
+    pub fn play_cue_3d(
+        &mut self,
+        cue: PlayAudioCue,
+        world_pos: [f32; 3],
+        max_dist_uu: f32,
+        gain: f32,
+    ) -> bool {
+        self.play_cue_3d_occluded(cue, world_pos, max_dist_uu, gain, 0.0)
     }
 
     /// Convenience wrapper for [`Self::play_cue_3d`] using [`cue_default_gain`].
     pub fn trigger_cue_3d(&mut self, cue: PlayAudioCue, world_pos: [f32; 3], max_dist_uu: f32) -> bool {
         self.play_cue_3d(cue, world_pos, max_dist_uu, cue_default_gain(cue))
+    }
+
+    /// Plays `cue` spatialized at 3D `world_pos`, automatically computing wall/doorway occlusion from
+    /// the bridge's loaded `WwiseSoundVolume` zones (`SoundVolumeManager::compute_emitter_occlusion`).
+    pub fn trigger_cue_3d_with_sound_volumes(
+        &mut self,
+        cue: PlayAudioCue,
+        world_pos: [f32; 3],
+        max_dist_uu: f32,
+    ) -> bool {
+        let listener = self.engine.listener_pose();
+        let occlusion = self.sound_volumes.compute_emitter_occlusion(
+            listener.eye,
+            [f64::from(world_pos[0]), f64::from(world_pos[1]), f64::from(world_pos[2])],
+        );
+        self.play_cue_3d_occluded(cue, world_pos, max_dist_uu, cue_default_gain(cue), occlusion)
     }
 
     /// Assigns the dual-slot ambient/exploration and combat music tracks on [`AudioEngine`] without restarting
@@ -4630,6 +5256,7 @@ impl PlayAudioBridge {
         F: FnMut(&StoryActorDrawInstance) -> FootstepSurface,
     {
         let _ = self.poll_async_decodes();
+        self.tick_cue_cooldowns(dt);
         self.last_frame_cues.clear();
         self.last_reload_notifies.clear();
 
