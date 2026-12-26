@@ -1435,10 +1435,19 @@ pub fn assemble_gear_visual_with_cache(
                     }
                 }
             };
+        let is_non_siren_classmod_mesh = {
+            let lower = normalize_mesh_path_tail(mesh_path).to_ascii_lowercase();
+            lower.starts_with("item_classmods.meshes.")
+                && !mesh_path.eq_ignore_ascii_case(SIREN_CLASSMOD_MESH)
+        };
         let native = match load_non_gestalt(mesh_path, defs, space, &mut startup_pkg, base_cache) {
             Ok(n) => n,
             Err(primary_err) if mesh_path.eq_ignore_ascii_case(CASH_PICKUP_MESH) => {
                 load_non_gestalt(CASH_PICKUP_FALLBACK_MESH, defs, space, &mut startup_pkg, base_cache)
+                    .map_err(|_| primary_err)?
+            }
+            Err(primary_err) if is_non_siren_classmod_mesh => {
+                load_non_gestalt(SIREN_CLASSMOD_MESH, defs, space, &mut startup_pkg, base_cache)
                     .map_err(|_| primary_err)?
             }
             Err(err) => return Err(err),
@@ -2368,11 +2377,15 @@ fn extract_gear_visual_spec(
                     material_path: chosen_material.or(default_spec.material_path),
                 }
             } else {
+                let def_class_mesh = class_mod_fallback_mesh_for_def(&rolled.definition, data)
+                    .map(str::to_string);
                 GearVisualSpec {
                     gestalt_def_path: None,
                     gestalt_mesh_path: None,
                     gestalt_fragments: Vec::new(),
-                    skeletal_mesh_path: skeletal_mesh_path.or(default_spec.skeletal_mesh_path),
+                    skeletal_mesh_path: skeletal_mesh_path
+                        .or(def_class_mesh)
+                        .or(default_spec.skeletal_mesh_path),
                     material_path: chosen_material.or(default_spec.material_path),
                 }
             }
@@ -3806,6 +3819,31 @@ fn balance_has_part_slots(record: &Pv) -> bool {
     record.at("variants").items().iter().any(|v| {
         matches!(v.at("slots"), Pv::Map(m) if !m.is_empty())
     })
+}
+
+fn class_mod_fallback_mesh_for_def(def_path: &str, data: &RollData) -> Option<&'static str> {
+    let mut hint = def_path.to_ascii_lowercase();
+    if let Some(props) = data.get(def_path)
+        && let Some(req) = props.at("RequiredPlayerClass").as_str()
+    {
+        hint.push(' ');
+        hint.push_str(&req.to_ascii_lowercase());
+    }
+    if hint.contains("siren") {
+        Some(SIREN_CLASSMOD_MESH)
+    } else if hint.contains("soldier") {
+        Some("Item_ClassMods.Meshes.SoldierClassmod01")
+    } else if hint.contains("assassin") {
+        Some("Item_ClassMods.Meshes.AssassinClassmod01")
+    } else if hint.contains("mercenary") {
+        Some("Item_ClassMods.Meshes.MercenaryClassmod01")
+    } else if hint.contains("mechromancer") {
+        Some("Item_ClassMods.Meshes.MechromancerClassmod01")
+    } else if hint.contains("psycho") {
+        Some("Item_ClassMods.Meshes.PsychoClassmod01")
+    } else {
+        None
+    }
 }
 
 fn is_siren_class_mod_definition(def_path: &str, data: &RollData) -> bool {

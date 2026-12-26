@@ -874,25 +874,36 @@ impl PickupBounceArc {
     }
 
     pub fn progress(&self) -> f32 {
+        if !self.duration.is_finite() || self.duration <= 0.0 || !self.elapsed.is_finite() {
+            return 1.0;
+        }
         (self.elapsed / self.duration).clamp(0.0, 1.0)
     }
 
     pub fn is_settled(&self) -> bool {
-        self.elapsed >= self.duration
+        !self.duration.is_finite()
+            || self.duration <= 0.0
+            || !self.elapsed.is_finite()
+            || self.elapsed >= self.duration
     }
 
     /// Evaluates the parabolic arc position: linear XY + chord Z plus `4 * apex * t * (1 - t)`.
     pub fn position_at(&self) -> [f32; 3] {
+        let safe_rest = sanitize_finite_vec3(self.rest_pos, [0.0; 3]);
         let t = self.progress();
-        if t >= 1.0 {
-            return self.rest_pos;
+        if t >= 1.0 || !self.spawn_pos.iter().all(|c| c.is_finite()) {
+            return safe_rest;
         }
-        let arc_z = 4.0 * self.apex_uu * t * (1.0 - t);
-        [
-            self.spawn_pos[0] + (self.rest_pos[0] - self.spawn_pos[0]) * t,
-            self.spawn_pos[1] + (self.rest_pos[1] - self.spawn_pos[1]) * t,
-            self.spawn_pos[2] + (self.rest_pos[2] - self.spawn_pos[2]) * t + arc_z,
-        ]
+        let apex = if self.apex_uu.is_finite() && self.apex_uu >= 0.0 {
+            self.apex_uu.min(MAX_PICKUP_ARC_APEX_UU)
+        } else { 0.0 };
+        let arc_z = 4.0 * apex * t * (1.0 - t);
+        let pos = [
+            self.spawn_pos[0] + (safe_rest[0] - self.spawn_pos[0]) * t,
+            self.spawn_pos[1] + (safe_rest[1] - self.spawn_pos[1]) * t,
+            self.spawn_pos[2] + (safe_rest[2] - self.spawn_pos[2]) * t + arc_z,
+        ];
+        sanitize_finite_vec3(pos, safe_rest)
     }
 }
 
@@ -1072,14 +1083,23 @@ impl LootPickup {
 
     /// Current live yaw in degrees (spins gently while airborne, settling cleanly onto [`Self::yaw_deg`]).
     pub fn current_yaw_deg(&self) -> f32 {
+        let base = if self.yaw_deg.is_finite() { self.yaw_deg.rem_euclid(360.0) } else { 0.0 };
         if let Some(arc) = self.bounce_arc {
             let spin = (1.0 - arc.progress()) * 180.0;
-            (self.yaw_deg + spin).rem_euclid(360.0)
+            if spin.is_finite() {
+                (base + spin).rem_euclid(360.0)
+            } else {
+                base
+            }
         } else if let Some(flight) = self.ballistic {
-            let spin = flight.elapsed * 320.0;
-            (self.yaw_deg + spin).rem_euclid(360.0)
+            let spin = if flight.elapsed.is_finite() { flight.elapsed * 320.0 } else { 0.0 };
+            if spin.is_finite() {
+                (base + spin).rem_euclid(360.0)
+            } else {
+                base
+            }
         } else {
-            self.yaw_deg
+            base
         }
     }
 
@@ -4811,7 +4831,7 @@ fn reflect_damped_velocity(vel: [f32; 3], normal: V3, restitution: f32) -> [f32;
     let nz = normal[2];
     let vn = vx * nx + vy * ny + vz * nz;
     if !vn.is_finite() || vn >= 0.0 {
-        return vel;
+        return sanitize_scatter_velocity(vel);
     }
     let vnx = vn * nx;
     let vny = vn * ny;
@@ -4838,6 +4858,10 @@ fn step_ballistic_flight(
     let Some(mut flight) = pickup.ballistic else {
         return false;
     };
+    if !dt.is_finite() || dt <= 0.0 {
+        return false;
+    }
+    let dt = dt.min(MAX_LOOT_STEP_DT_SEC);
     let safe_floor_z = if flight.floor_z_fallback.is_finite() {
         flight.floor_z_fallback
     } else if pickup.position[2].is_finite() {
@@ -5023,6 +5047,15 @@ fn step_bounce_arc_with_collision(
     let Some(mut arc) = pickup.bounce_arc else {
         return false;
     };
+    if !dt.is_finite() || dt <= 0.0 {
+        return false;
+    }
+    let dt = dt.min(MAX_LOOT_STEP_DT_SEC);
+    if !pickup.position.iter().all(|c| c.is_finite()) {
+        pickup.position = sanitize_finite_vec3(arc.rest_pos, [0.0; 3]);
+        pickup.bounce_arc = None;
+        return true;
+    }
     let raw_steps = (dt / LOOT_BALLISTIC_SUBSTEP_SEC).ceil() as usize;
     let steps = raw_steps.clamp(1, LOOT_MAX_SUBSTEPS_PER_STEP);
     let sub_dt = dt / (steps as f32);
@@ -5031,7 +5064,7 @@ fn step_bounce_arc_with_collision(
         let prev_pos = pickup.position;
         arc.elapsed += sub_dt;
         let next_pos = if arc.is_settled() {
-            arc.rest_pos
+            sanitize_finite_vec3(arc.rest_pos, prev_pos)
         } else {
             arc.position_at()
         };
@@ -5046,6 +5079,11 @@ fn step_bounce_arc_with_collision(
             f64::from(next_pos[2]),
         ];
         let hit = world.trace(&LOOT_COLLISION_SHAPE, start, end);
+        if !hit.end.iter().all(|c| c.is_finite()) {
+            pickup.position = sanitize_finite_vec3(arc.rest_pos, prev_pos);
+            pickup.bounce_arc = None;
+            return true;
+        }
         if hit.blocked() {
             pickup.position = [hit.end[0] as f32, hit.end[1] as f32, hit.end[2] as f32];
             if hit.normal[2] >= LOOT_FLOOR_NORMAL_Z_MIN {
@@ -6420,7 +6458,17 @@ pub fn roll_first_hour_boss_drops(
                 Some(StaticPickupFlavor::EridiumBar),
             ));
         }
-        _ => {}
+        _ => {
+            // Non-exhaustive fallback: emit a bounded procedural weapon, ammo, and cash burst.
+            let rarity = roll_rarity_for_pool(pool, &mut rng);
+            let wep = roll_procedural_weapon(lvl, rarity, None, None, &mut rng);
+            raw.push((LootPickupKind::Weapon { slot: Box::new(wep) }, None));
+            raw.push((
+                LootPickupKind::Ammo { family: WeaponFamily::Pistol, amount: 18 },
+                Some(StaticPickupFlavor::AmmoBox(WeaponFamily::Pistol)),
+            ));
+            raw.push(cash_drop(&mut rng, 14.0, 16));
+        }
     }
 
     let total = raw.len();
