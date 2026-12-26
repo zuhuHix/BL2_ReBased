@@ -3750,6 +3750,7 @@ impl Simulation for PlayWorld {
                             || ft_aim
                             || wd2_container_aim.is_some()
                             || ec_accum.interact_prompt.is_some()
+                            || self.sanctuary_living_world_interact_prompt().is_some()
                             || self.campaign_npc_interact_prompt().is_some()
                             || (!self.doors.is_empty()
                                 && self.doors.update_aim(&self.world, eye, rot).is_some());
