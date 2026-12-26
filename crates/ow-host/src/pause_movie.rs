@@ -2170,6 +2170,16 @@ pub struct OptionsMenuState {
     pub options: HostUserOptions,
     pub config_path: Option<std::path::PathBuf>,
     options_dirty: bool,
+    /// Tracks whether [`Self::options`] has unsaved changes awaiting persistence to
+    /// [`Self::config_path`] (separate from `options_dirty` so live-apply drains never drop
+    /// pending disk flushes and clean exits never touch disk; **UNVERIFIED**;
+    /// AI-assisted (Antigravity / remote zuhuPC worker)).
+    persist_dirty: bool,
+    /// When `true` (default for standalone `OptionsMenuState::load_from_path` /
+    /// `PauseMovieState::load_from_config`), mutations auto-flush immediately. When `false`
+    /// (`set_options_persist_path`), edits mark `persist_dirty` and flush cleanly on Apply /
+    /// Options-Back / Pause-close / Reset-Defaults without per-frame disk spam.
+    auto_persist_on_edit: bool,
 }
 
 impl Default for OptionsMenuState {
@@ -2187,13 +2197,73 @@ impl OptionsMenuState {
             options: options.sanitized(),
             config_path: None,
             options_dirty: false,
+            persist_dirty: false,
+            auto_persist_on_edit: true,
         }
     }
 
-    /// Attaches an auto-save config path (best-effort written on option changes and exit).
+    /// Attaches an auto-save config path (best-effort written on option changes and dirty exit).
     pub fn with_config_path(mut self, path: impl Into<std::path::PathBuf>) -> Self {
         self.config_path = Some(path.into());
+        self.auto_persist_on_edit = true;
         self
+    }
+
+    /// Configures an optional dirty-tracked options persistence path (`None` disables disk flush)
+    /// without touching disk or marking options dirty. Edits accumulate in memory and flush
+    /// atomically via [`HostUserOptions::save_to_path`] on [`Self::flush_options_if_dirty`],
+    /// `ResetDefaults`, or leaving Options/Pause (**UNVERIFIED**;
+    /// AI-assisted (Antigravity / remote zuhuPC worker)).
+    pub fn set_options_persist_path(&mut self, path: Option<std::path::PathBuf>) {
+        self.config_path = path;
+        self.auto_persist_on_edit = false;
+    }
+
+    /// Returns the currently configured options persistence path, if any.
+    pub fn options_persist_path(&self) -> Option<&std::path::Path> {
+        self.config_path.as_deref()
+    }
+
+    /// Returns `true` when unsaved option edits are waiting to be flushed to disk.
+    pub const fn is_persist_dirty(&self) -> bool {
+        self.persist_dirty
+    }
+
+    /// Marks the current sanitized options as dirty for the next persistence flush.
+    pub fn mark_persist_dirty(&mut self) {
+        self.persist_dirty = true;
+    }
+
+    /// Clears the pending persistence dirty flag without writing to disk.
+    pub fn clear_persist_dirty(&mut self) {
+        self.persist_dirty = false;
+    }
+
+    /// Flushes sanitized [`Self::options`] atomically via [`HostUserOptions::save_to_path`] ONLY
+    /// when `persist_dirty` is `true` and [`Self::config_path`] is set.
+    ///
+    /// Returns `Ok(false)` with zero disk I/O when clean or when no path is configured,
+    /// `Ok(true)` after a clean write (clearing `persist_dirty`), and `Err(io::Error)` without
+    /// panicking if the target path is unwritable.
+    pub fn flush_options_if_dirty(&mut self) -> std::io::Result<bool> {
+        if !self.persist_dirty {
+            return Ok(false);
+        }
+        let Some(path) = self.config_path.as_deref() else {
+            return Ok(false);
+        };
+        self.options.sanitized().save_to_path(path)?;
+        self.persist_dirty = false;
+        Ok(true)
+    }
+
+    /// Best-effort wrapper around [`Self::flush_options_if_dirty`] that gracefully ignores unset
+    /// or unwritable paths with zero panics and zero disk writes when clean.
+    pub fn flush_options_best_effort(&mut self) -> bool {
+        if !self.persist_dirty || self.config_path.is_none() {
+            return false;
+        }
+        self.flush_options_if_dirty().unwrap_or(false)
     }
 
     /// Loads options from `path` (falling back to defaults if absent/corrupt) and binds `path` for
@@ -2465,19 +2535,16 @@ impl OptionsMenuState {
         self.options.save_to_path(target)
     }
 
-    fn persist_best_effort(&self) {
-        if let Some(path) = self.config_path.as_deref() {
-            let _ = self.options.save_to_path(path);
-        }
-    }
-
     fn record_option_mutation(&mut self, changed: bool) -> Option<OptionsMenuAction> {
         if !changed {
             return None;
         }
         self.options = self.options.sanitized();
         self.options_dirty = true;
-        self.persist_best_effort();
+        self.persist_dirty = true;
+        if self.auto_persist_on_edit {
+            let _ = self.flush_options_best_effort();
+        }
         Some(OptionsMenuAction::OptionsChanged(self.options))
     }
 
@@ -2564,11 +2631,15 @@ impl OptionsMenuState {
             | OptionsRow::SubtitlesEnabled => self.adjust_row(row, 1),
             OptionsRow::ResetDefaults => {
                 let changed = self.options.reset_defaults();
-                self.record_option_mutation(changed)
+                let act = self.record_option_mutation(changed);
+                if changed {
+                    let _ = self.flush_options_best_effort();
+                }
+                act
             }
             OptionsRow::Keybind(_) => None,
             OptionsRow::Back => {
-                self.persist_best_effort();
+                let _ = self.flush_options_best_effort();
                 Some(OptionsMenuAction::Back)
             }
         }
@@ -2599,7 +2670,7 @@ impl OptionsMenuState {
                 self.activate_row(row)
             }
             PauseNavInput::Back => {
-                self.persist_best_effort();
+                let _ = self.flush_options_best_effort();
                 Some(OptionsMenuAction::Back)
             }
             PauseNavInput::PageUp => {
@@ -2833,10 +2904,12 @@ impl PauseMovieState {
         self.quit_confirm = PauseSaveQuitConfirm::closed();
     }
 
-    /// Closes the Pause Menu and cleanly resets modal sub-panels (`Options` category/focus,
-    /// `QuitConfirm`, and transient status note) while preserving persistent user options
-    /// (`UNVERIFIED` host lifecycle helper).
+    /// Closes the Pause Menu, flushes any pending dirty options cleanly (no-op if clean or path
+    /// unset), and resets modal sub-panels (`Options` category/focus, `QuitConfirm`, and
+    /// transient status note) while preserving persistent user options (`UNVERIFIED` host
+    /// lifecycle helper).
     pub fn close_pause(&mut self) {
+        let _ = self.options_menu.flush_options_best_effort();
         self.pause.open = false;
         self.pause.selected = 0;
         self.pause.status_note = None;
@@ -2847,9 +2920,11 @@ impl PauseMovieState {
     }
 
     /// Resets transient pause, options sub-tab, and quit-confirm state on map transition while
-    /// preserving persistent user options, config path, network mode, and quit target
-    /// (**UNVERIFIED** host lifecycle helper so menus never reopen stuck on a sub-tab).
+    /// flushing any dirty options and preserving persistent user options, config path, network
+    /// mode, and quit target (**UNVERIFIED** host lifecycle helper so menus never reopen stuck
+    /// on a sub-tab).
     pub fn reset_for_map_transition(&mut self, map_label: impl Into<String>) {
+        let _ = self.options_menu.flush_options_best_effort();
         self.pause.open = false;
         self.pause.selected = 0;
         self.pause.map_label = map_label.into();
@@ -2913,6 +2988,33 @@ impl PauseMovieState {
     /// Persists [`HostUserOptions`] to the attached `config_path` (or `local/config/options.cfg`).
     pub fn save_options(&self) -> std::io::Result<()> {
         self.options_menu.save_options()
+    }
+
+    /// Configures an optional dirty-tracked options persistence path on the embedded
+    /// [`OptionsMenuState`] without writing immediately (**UNVERIFIED**).
+    pub fn set_options_persist_path(&mut self, path: Option<std::path::PathBuf>) {
+        self.options_menu.set_options_persist_path(path);
+    }
+
+    /// Returns the configured options persistence path, if any.
+    pub fn options_persist_path(&self) -> Option<&std::path::Path> {
+        self.options_menu.options_persist_path()
+    }
+
+    /// Returns `true` when options edits are waiting for disk persistence.
+    pub const fn is_persist_dirty(&self) -> bool {
+        self.options_menu.is_persist_dirty()
+    }
+
+    /// Flushes options atomically via [`HostUserOptions::save_to_path`] only when dirty and a
+    /// persistence path is configured.
+    pub fn flush_options_if_dirty(&mut self) -> std::io::Result<bool> {
+        self.options_menu.flush_options_if_dirty()
+    }
+
+    /// Best-effort flush of dirty options ignoring unset or unwritable paths with zero panics.
+    pub fn flush_options_best_effort(&mut self) -> bool {
+        self.options_menu.flush_options_best_effort()
     }
 
     /// Active Options submenu category (`Gameplay / Video`, `Audio`, or `Controls`).
@@ -3621,6 +3723,10 @@ pub struct FrontEndMenuState {
     pub motd_body: String,
     /// Optional localized Main Menu caption overrides read at runtime from `WillowMenu.int`.
     pub localized_labels: BTreeMap<FrontEndMenuEntry, String>,
+    /// Non-blocking New Game intro-video handoff state (`Idle` / `Playing` / `Skipped` /
+    /// `Completed` / `FallbackUnavailable`; **UNVERIFIED** host flow state;
+    /// AI-assisted (Antigravity / remote zuhuPC worker)).
+    pub intro_transition: crate::bink_video::IntroVideoTransitionState,
 }
 
 impl Default for FrontEndMenuState {
@@ -3662,6 +3768,7 @@ impl FrontEndMenuState {
             motd_body: "Live 3D Menumap active. Press [N] for Network Mode or [C] to select a character."
                 .to_string(),
             localized_labels: BTreeMap::new(),
+            intro_transition: crate::bink_video::IntroVideoTransitionState::Idle,
         }
     }
 
@@ -3972,6 +4079,7 @@ impl FrontEndMenuState {
         self.selected_class = VaultHunterClass::Siren;
         self.new_game_select = false;
         self.status_hint = None;
+        self.intro_transition.reset();
     }
 
     /// Navigates back from a sub-page to [`FrontEndPage::Main`],
@@ -11578,6 +11686,58 @@ mod tests {
         // Reloading from cfg_path confirms auto-persistence wrote the live values.
         let reloaded = PauseMovieState::load_from_config(&cfg_path);
         assert_eq!(*reloaded.options(), emitted_vsync);
+
+        let _ = std::fs::remove_dir_all(&root_tmp);
+    }
+
+    #[test]
+    fn options_menu_deferred_dirty_flush_skips_clean_writes_and_handles_unwritable() {
+        let unique = format!(
+            "ow_w9b_dirty_flush_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let root_tmp = std::env::temp_dir().join(unique);
+        let cfg_path = root_tmp.join("options.cfg");
+
+        let mut opts = OptionsMenuState::default();
+        opts.set_options_persist_path(Some(cfg_path.clone()));
+        assert!(!opts.is_persist_dirty());
+        assert_eq!(opts.flush_options_if_dirty().unwrap(), false);
+        assert!(!cfg_path.exists());
+
+        // Pressing Back without editing writes nothing.
+        assert_eq!(
+            opts.handle_key_input(PauseMenuKey::Escape),
+            Some(OptionsMenuAction::Back)
+        );
+        assert!(!cfg_path.exists());
+
+        // Editing FOV marks dirty without immediate disk write; Back flushes once cleanly.
+        opts.set_category(OptionsCategory::Video);
+        assert!(opts.select_row(OptionsRow::Fov));
+        assert!(opts.handle_key_input(PauseMenuKey::Right).is_some());
+        assert!(opts.is_persist_dirty());
+        assert!(!cfg_path.exists());
+
+        assert_eq!(
+            opts.handle_key_input(PauseMenuKey::Escape),
+            Some(OptionsMenuAction::Back)
+        );
+        assert!(!opts.is_persist_dirty());
+        assert!(cfg_path.is_file());
+        assert_eq!(HostUserOptions::load_from_path(&cfg_path).fov_deg, 92.0);
+        assert_eq!(opts.flush_options_if_dirty().unwrap(), false);
+
+        // Unwritable directory path fails cleanly without panicking.
+        let bad_dir = root_tmp.join("dir_target");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        opts.set_options_persist_path(Some(bad_dir));
+        assert!(opts.handle_key_input(PauseMenuKey::Right).is_some());
+        assert!(opts.flush_options_if_dirty().is_err());
+        assert!(!opts.flush_options_best_effort());
 
         let _ = std::fs::remove_dir_all(&root_tmp);
     }
