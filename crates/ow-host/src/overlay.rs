@@ -159,6 +159,7 @@ const STATUS_BADGE_TEXT: [u8; 4] = [12, 14, 18, 255];
 // (AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED host stand-in dimensions, colors, fade curves,
 // radar scaling, and indicator geometry).
 const MAX_MINIMAP_BLIPS: usize = 128;
+const MAX_MINIMAP_RECTS: usize = 3584;
 const MINIMAP_ELEVATION_THRESHOLD_UU: f32 = 180.0;
 const MINIMAP_BG: [u8; 4] = [8, 16, 28, 184];
 const MINIMAP_INNER_SHADE: [u8; 4] = [4, 10, 18, 152];
@@ -182,6 +183,17 @@ const MINIMAP_BLIP_LOOT_RARE: [u8; 4] = [184, 96, 255, 255];
 const MINIMAP_BLIP_LOOT_LEGENDARY: [u8; 4] = [255, 154, 34, 255];
 const MINIMAP_BLIP_LOOT_CORE: [u8; 4] = [255, 240, 170, 255];
 const MINIMAP_BLIP_COMPANION: [u8; 4] = [104, 194, 255, 255];
+// Wave 10 First-Hour POI stand-in palettes (UNVERIFIED host presentation).
+const MINIMAP_BLIP_CATCH_A_RIDE: [u8; 4] = [32, 214, 198, 255];
+const MINIMAP_BLIP_CATCH_A_RIDE_CORE: [u8; 4] = [182, 250, 244, 255];
+const MINIMAP_BLIP_BOUNTY_BOARD: [u8; 4] = [234, 174, 52, 255];
+const MINIMAP_BLIP_BOUNTY_BOARD_CORE: [u8; 4] = [54, 36, 16, 255];
+const MINIMAP_BLIP_QUICK_CHANGE: [u8; 4] = [228, 92, 232, 255];
+const MINIMAP_BLIP_QUICK_CHANGE_ACCENT: [u8; 4] = [88, 236, 248, 255];
+const MINIMAP_BLIP_LEVEL_TRANSITION: [u8; 4] = [255, 128, 24, 255];
+const MINIMAP_BLIP_MISSION_TURN_IN: [u8; 4] = [255, 192, 32, 255];
+const MINIMAP_BLIP_MISSION_AVAILABLE: [u8; 4] = [250, 238, 64, 255];
+const MINIMAP_BLIP_GLYPH_DARK: [u8; 4] = [18, 16, 10, 255];
 
 const HITMARKER_NORMAL_RGB: [u8; 3] = [248, 248, 252];
 const HITMARKER_CRIT_RGB: [u8; 3] = [242, 42, 42];
@@ -3186,6 +3198,18 @@ pub enum MinimapBlipKind {
     LootRare,
     LootLegendary,
     TurretOrCompanion,
+    /// Catch-A-Ride vehicle station badge (`Ice_P`, `Sanctuary_P`; **UNVERIFIED** icon geometry/palette).
+    CatchARide,
+    /// Bounty Board mission terminal badge (`SouthernShelf_P`, `Sanctuary_P`; **UNVERIFIED** icon geometry/palette).
+    BountyBoard,
+    /// Quick-Change customization station badge (`Sanctuary_P`; **UNVERIFIED** icon geometry/palette).
+    QuickChange,
+    /// Level transition portal chevron (first-hour maps; **UNVERIFIED** icon geometry/palette).
+    LevelTransition,
+    /// Mission turn-in gold diamond with `?` glyph (**UNVERIFIED** icon geometry/palette).
+    MissionTurnIn,
+    /// Mission available yellow badge with `!` glyph (**UNVERIFIED** icon geometry/palette).
+    MissionAvailable,
 }
 
 /// World-space entity blip projected onto the rotating top-right minimap
@@ -3591,6 +3615,142 @@ fn push_radar_elevation_caret(out: &mut Vec<Rect>, cx: f32, cy: f32, up: bool, s
     }
 }
 
+/// Outward-pointing directional chevron placed along `(dir_x, dir_y)` at the minimap perimeter
+/// for clamped off-radar objectives (**UNVERIFIED** host icon geometry).
+fn push_radar_edge_arrow(
+    out: &mut Vec<Rect>,
+    cx: f32,
+    cy: f32,
+    dir_x: f32,
+    dir_y: f32,
+    start_offset: f32,
+    size: f32,
+    fill: [u8; 4],
+    outline: [u8; 4],
+) {
+    let len = sqrt_f64(f64::from(dir_x) * f64::from(dir_x) + f64::from(dir_y) * f64::from(dir_y));
+    if !len.is_finite() || len < 1.0e-4 || !start_offset.is_finite() || !size.is_finite() || size <= 0.0 {
+        return;
+    }
+    let nx = (f64::from(dir_x) / len) as f32;
+    let ny = (f64::from(dir_y) / len) as f32;
+    let px = -ny;
+    let py = nx;
+
+    let half_px = (size * 0.24).clamp(0.75, 1.8);
+    let o = half_px + 0.7;
+    let tip_d = start_offset + size;
+    let mid_d = start_offset + size * 0.50;
+    let base_d = start_offset + size * 0.08;
+    let mid_w = size * 0.42;
+    let base_w = size * 0.80;
+
+    let pts = [
+        (tip_d, 0.0),
+        (mid_d, -mid_w),
+        (mid_d, mid_w),
+        (base_d, -base_w),
+        (base_d, base_w),
+    ];
+    for &(along, across) in &pts {
+        let qx = cx + nx * along + px * across;
+        let qy = cy + ny * along + py * across;
+        out.push(Rect::new(qx - o, qy - o, qx + o, qy + o, outline));
+    }
+    for &(along, across) in &pts {
+        let qx = cx + nx * along + px * across;
+        let qy = cy + ny * along + py * across;
+        out.push(Rect::new(qx - half_px, qy - half_px, qx + half_px, qy + half_px, fill));
+    }
+}
+
+/// Teal/cyan wheel-car badge for Catch-A-Ride stations (**UNVERIFIED** host icon geometry/palette).
+fn push_radar_catch_a_ride(out: &mut Vec<Rect>, cx: f32, cy: f32, half: f32, outline: [u8; 4]) {
+    let o = half + 1.0;
+    let body_h = (half * 0.46).max(1.2);
+    let cab_w = (half * 0.58).max(1.5);
+    let cab_h = (half * 0.44).max(1.1);
+    let wheel_r = (half * 0.30).max(0.9);
+    // Outline backing for car silhouette.
+    out.push(Rect::new(cx - o, cy - body_h * 0.4 - 1.0, cx + o, cy + half * 0.72 + 1.0, outline));
+    out.push(Rect::new(cx - cab_w - 1.0, cy - body_h * 0.4 - cab_h - 1.0, cx + cab_w + 1.0, cy, outline));
+    // Lower chassis + raised cabin.
+    out.push(Rect::new(cx - half, cy - body_h * 0.4, cx + half, cy + body_h * 0.75, MINIMAP_BLIP_CATCH_A_RIDE));
+    out.push(Rect::new(cx - cab_w, cy - body_h * 0.4 - cab_h, cx + cab_w, cy - body_h * 0.3, MINIMAP_BLIP_CATCH_A_RIDE));
+    // Two wheel hubs at base.
+    let wx = half * 0.54;
+    let wy = body_h * 0.72;
+    out.push(Rect::new(cx - wx - wheel_r, cy + wy - wheel_r, cx - wx + wheel_r, cy + wy + wheel_r, MINIMAP_BLIP_CATCH_A_RIDE_CORE));
+    out.push(Rect::new(cx + wx - wheel_r, cy + wy - wheel_r, cx + wx + wheel_r, cy + wy + wheel_r, MINIMAP_BLIP_CATCH_A_RIDE_CORE));
+}
+
+/// Amber/gold notice board badge for Bounty Boards (**UNVERIFIED** host icon geometry/palette).
+fn push_radar_bounty_board(out: &mut Vec<Rect>, cx: f32, cy: f32, half: f32, outline: [u8; 4]) {
+    let hw = (half * 0.86).max(2.0);
+    let hh = half;
+    out.push(Rect::new(cx - hw - 1.0, cy - hh - 1.0, cx + hw + 1.0, cy + hh + 1.0, outline));
+    out.push(Rect::new(cx - hw, cy - hh, cx + hw, cy + hh, MINIMAP_BLIP_BOUNTY_BOARD));
+    // Dark header bar + two pinned notice lines.
+    let bar_h = (hh * 0.30).max(0.8);
+    out.push(Rect::new(cx - hw * 0.76, cy - hh * 0.76, cx + hw * 0.76, cy - hh * 0.76 + bar_h, MINIMAP_BLIP_BOUNTY_BOARD_CORE));
+    let line_h = (hh * 0.22).max(0.7);
+    out.push(Rect::new(cx - hw * 0.70, cy + hh * 0.02, cx + hw * 0.70, cy + hh * 0.02 + line_h, MINIMAP_BLIP_BOUNTY_BOARD_CORE));
+    out.push(Rect::new(cx - hw * 0.70, cy + hh * 0.40, cx + hw * 0.42, cy + hh * 0.40 + line_h, MINIMAP_BLIP_BOUNTY_BOARD_CORE));
+}
+
+/// Magenta/cyan silhouette badge for Quick-Change stations (**UNVERIFIED** host icon geometry/palette).
+fn push_radar_quick_change(out: &mut Vec<Rect>, cx: f32, cy: f32, half: f32, outline: [u8; 4]) {
+    let hw = (half * 0.88).max(2.0);
+    out.push(Rect::new(cx - hw - 1.0, cy - half - 1.0, cx + hw + 1.0, cy + half + 1.0, outline));
+    // Cyan accent rails on left/right edges.
+    let rail = (half * 0.24).max(0.8);
+    out.push(Rect::new(cx - hw, cy - half, cx - hw + rail, cy + half, MINIMAP_BLIP_QUICK_CHANGE_ACCENT));
+    out.push(Rect::new(cx + hw - rail, cy - half, cx + hw, cy + half, MINIMAP_BLIP_QUICK_CHANGE_ACCENT));
+    // Inner dark backing.
+    out.push(Rect::new(cx - hw + rail, cy - half, cx + hw - rail, cy + half, outline));
+    // Magenta head + shoulders silhouette.
+    let head_r = (half * 0.28).max(0.9);
+    out.push(Rect::new(cx - head_r, cy - half * 0.72, cx + head_r, cy - half * 0.72 + head_r * 2.0, MINIMAP_BLIP_QUICK_CHANGE));
+    let torso_w = (half * 0.48).max(1.2);
+    out.push(Rect::new(cx - torso_w, cy + half * 0.04, cx + torso_w, cy + half * 0.86, MINIMAP_BLIP_QUICK_CHANGE));
+}
+
+/// Amber/orange portal chevron badge for level transitions (**UNVERIFIED** host icon geometry/palette).
+fn push_radar_level_transition(out: &mut Vec<Rect>, cx: f32, cy: f32, half: f32, outline: [u8; 4]) {
+    let pillar = (half * 0.28).max(0.9);
+    let o = half + 1.0;
+    // Portal doorway backing & amber frame.
+    out.push(Rect::new(cx - o, cy - o, cx + o, cy + o, outline));
+    out.push(Rect::new(cx - half, cy - half, cx - half + pillar, cy + half, MINIMAP_BLIP_LEVEL_TRANSITION));
+    out.push(Rect::new(cx + half - pillar, cy - half, cx + half, cy + half, MINIMAP_BLIP_LEVEL_TRANSITION));
+    out.push(Rect::new(cx - half, cy - half, cx + half, cy - half + pillar, MINIMAP_BLIP_LEVEL_TRANSITION));
+    // Bright inner upward travel chevron.
+    let inner_h = (half * 0.56).max(1.6);
+    push_radar_chevron_up(out, cx, cy + half * 0.14, inner_h * 0.75, MINIMAP_BLIP_LOOT_CORE, MINIMAP_BLIP_LEVEL_TRANSITION);
+}
+
+/// Dark `?` glyph centered on a gold turn-in diamond (**UNVERIFIED** host icon geometry).
+fn push_radar_question_glyph(out: &mut Vec<Rect>, cx: f32, cy: f32, half: f32) {
+    let t = (half * 0.26).max(0.85);
+    // Top bar
+    out.push(Rect::new(cx - t * 1.15, cy - t * 2.15, cx + t * 1.15, cy - t * 1.25, MINIMAP_BLIP_GLYPH_DARK));
+    // Right curl
+    out.push(Rect::new(cx + t * 0.25, cy - t * 1.35, cx + t * 1.15, cy - t * 0.15, MINIMAP_BLIP_GLYPH_DARK));
+    // Center stem
+    out.push(Rect::new(cx - t * 0.45, cy - t * 0.30, cx + t * 0.45, cy + t * 0.75, MINIMAP_BLIP_GLYPH_DARK));
+    // Bottom dot
+    out.push(Rect::new(cx - t * 0.48, cy + t * 1.25, cx + t * 0.48, cy + t * 2.15, MINIMAP_BLIP_GLYPH_DARK));
+}
+
+/// Dark `!` glyph centered on a yellow available-mission badge (**UNVERIFIED** host icon geometry).
+fn push_radar_exclamation_glyph(out: &mut Vec<Rect>, cx: f32, cy: f32, half: f32) {
+    let t = (half * 0.28).max(0.85);
+    // Upper stem
+    out.push(Rect::new(cx - t * 0.50, cy - t * 2.05, cx + t * 0.50, cy + t * 0.55, MINIMAP_BLIP_GLYPH_DARK));
+    // Bottom dot
+    out.push(Rect::new(cx - t * 0.52, cy + t * 1.10, cx + t * 0.52, cy + t * 2.05, MINIMAP_BLIP_GLYPH_DARK));
+}
+
 /// Builds the top-right live rotating Borderlands-style minimap rectangles
 /// (lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS; AI-assisted (Antigravity / Gemini 4 Neon);
 /// **UNVERIFIED** host stand-in layout, dimensions, radar scaling, and blip styling).
@@ -3633,7 +3793,7 @@ fn push_minimap_into(out: &mut Vec<Rect>, width: u32, height: u32, state: &Minim
     let half_map = actual_w.min(actual_h) * 0.5;
 
     let start_len = out.len();
-    out.reserve(256 + state.blips.len().min(MAX_MINIMAP_BLIPS) * 12);
+    out.reserve(256 + state.blips.len().min(MAX_MINIMAP_BLIPS) * 18);
 
     // 1. Sleek translucent dark-blue ECHO slate interior + subtle radar rings & cardinal ticks.
     out.push(Rect::new(x0, y0, x1, y1, MINIMAP_BG));
@@ -3726,7 +3886,7 @@ fn push_minimap_into(out: &mut Vec<Rect>, width: u32, height: u32, state: &Minim
         let mut rendered = 0usize;
 
         for blip in &state.blips {
-            if rendered >= MAX_MINIMAP_BLIPS {
+            if rendered >= MAX_MINIMAP_BLIPS || out.len().saturating_sub(start_len) + 32 >= MAX_MINIMAP_RECTS {
                 break;
             }
             if !blip.world_pos.iter().all(|v| v.is_finite()) {
@@ -3748,31 +3908,39 @@ fn push_minimap_into(out: &mut Vec<Rect>, width: u32, height: u32, state: &Minim
             if !dist.is_finite() {
                 continue;
             }
-            if dist > 1.0 {
+            let clamped = dist > 1.0;
+            if clamped {
                 u /= dist;
                 v /= dist;
             }
 
             let bx = cx + (u as f32) * blip_radius;
             let by = cy - (v as f32) * blip_radius;
+            let dir_x = u as f32;
+            let dir_y = -(v as f32);
+
+            let maybe_push_elev_caret = |out: &mut Vec<Rect>, offset_y: f32| {
+                if dz.is_finite() && dz.abs() > MINIMAP_ELEVATION_THRESHOLD_UU {
+                    let up = dz > 0.0;
+                    let elev_y = if up {
+                        by - offset_y - 2.6 * vp_scale
+                    } else {
+                        by + offset_y + 2.6 * vp_scale
+                    };
+                    push_radar_elevation_caret(out, bx, elev_y, up, vp_scale);
+                }
+            };
 
             match blip.kind {
                 MinimapBlipKind::Enemy => {
                     let r = (3.4 * vp_scale).clamp(2.2, 5.5);
                     push_radar_dot(out, bx, by, r, MINIMAP_BLIP_ENEMY, MINIMAP_BLIP_OUTLINE);
-                    if dz.is_finite() && dz.abs() > MINIMAP_ELEVATION_THRESHOLD_UU {
-                        let up = dz > 0.0;
-                        let elev_y = if up {
-                            by - r - 2.6 * vp_scale
-                        } else {
-                            by + r + 2.6 * vp_scale
-                        };
-                        push_radar_elevation_caret(out, bx, elev_y, up, vp_scale);
-                    }
+                    maybe_push_elev_caret(out, r);
                 }
                 MinimapBlipKind::FriendlyNpc => {
                     let r = (3.2 * vp_scale).clamp(2.0, 5.0);
                     push_radar_dot(out, bx, by, r, MINIMAP_BLIP_FRIENDLY, MINIMAP_BLIP_OUTLINE);
+                    maybe_push_elev_caret(out, r);
                 }
                 MinimapBlipKind::Vendor => {
                     let half = (3.6 * vp_scale).clamp(2.4, 5.5);
@@ -3781,10 +3949,25 @@ fn push_minimap_into(out: &mut Vec<Rect>, width: u32, height: u32, state: &Minim
                 MinimapBlipKind::FastTravel => {
                     let half = (4.4 * vp_scale).clamp(2.8, 6.5);
                     push_radar_diamond(out, bx, by, half, MINIMAP_BLIP_FAST_TRAVEL, MINIMAP_BLIP_OUTLINE);
+                    maybe_push_elev_caret(out, half);
                 }
                 MinimapBlipKind::MissionObjective => {
                     let half = (5.0 * vp_scale).clamp(3.2, 7.5);
                     push_radar_diamond(out, bx, by, half, MINIMAP_BLIP_OBJECTIVE, MINIMAP_BLIP_OUTLINE);
+                    if clamped {
+                        push_radar_edge_arrow(
+                            out,
+                            bx,
+                            by,
+                            dir_x,
+                            dir_y,
+                            half + 1.0 * vp_scale,
+                            4.2 * vp_scale,
+                            MINIMAP_BLIP_OBJECTIVE,
+                            MINIMAP_BLIP_OUTLINE,
+                        );
+                    }
+                    maybe_push_elev_caret(out, half);
                 }
                 MinimapBlipKind::LootRare => {
                     let half = (4.2 * vp_scale).clamp(2.6, 6.5);
@@ -3813,6 +3996,74 @@ fn push_minimap_into(out: &mut Vec<Rect>, width: u32, height: u32, state: &Minim
                 MinimapBlipKind::TurretOrCompanion => {
                     let half = (3.8 * vp_scale).clamp(2.4, 6.0);
                     push_radar_chevron_up(out, bx, by, half, MINIMAP_BLIP_COMPANION, MINIMAP_BLIP_OUTLINE);
+                }
+                MinimapBlipKind::CatchARide => {
+                    let half = (4.2 * vp_scale).clamp(2.6, 6.4);
+                    push_radar_catch_a_ride(out, bx, by, half, MINIMAP_BLIP_OUTLINE);
+                    maybe_push_elev_caret(out, half);
+                }
+                MinimapBlipKind::BountyBoard => {
+                    let half = (4.2 * vp_scale).clamp(2.6, 6.4);
+                    push_radar_bounty_board(out, bx, by, half, MINIMAP_BLIP_OUTLINE);
+                }
+                MinimapBlipKind::QuickChange => {
+                    let half = (4.2 * vp_scale).clamp(2.6, 6.4);
+                    push_radar_quick_change(out, bx, by, half, MINIMAP_BLIP_OUTLINE);
+                }
+                MinimapBlipKind::LevelTransition => {
+                    let half = (4.6 * vp_scale).clamp(2.8, 6.8);
+                    push_radar_level_transition(out, bx, by, half, MINIMAP_BLIP_OUTLINE);
+                    if clamped {
+                        push_radar_edge_arrow(
+                            out,
+                            bx,
+                            by,
+                            dir_x,
+                            dir_y,
+                            half + 1.0 * vp_scale,
+                            4.2 * vp_scale,
+                            MINIMAP_BLIP_LEVEL_TRANSITION,
+                            MINIMAP_BLIP_OUTLINE,
+                        );
+                    }
+                }
+                MinimapBlipKind::MissionTurnIn => {
+                    let half = (5.0 * vp_scale).clamp(3.2, 7.5);
+                    push_radar_diamond(out, bx, by, half, MINIMAP_BLIP_MISSION_TURN_IN, MINIMAP_BLIP_OUTLINE);
+                    push_radar_question_glyph(out, bx, by, half);
+                    if clamped {
+                        push_radar_edge_arrow(
+                            out,
+                            bx,
+                            by,
+                            dir_x,
+                            dir_y,
+                            half + 1.0 * vp_scale,
+                            4.2 * vp_scale,
+                            MINIMAP_BLIP_MISSION_TURN_IN,
+                            MINIMAP_BLIP_OUTLINE,
+                        );
+                    }
+                    maybe_push_elev_caret(out, half);
+                }
+                MinimapBlipKind::MissionAvailable => {
+                    let half = (4.8 * vp_scale).clamp(3.0, 7.2);
+                    push_radar_diamond(out, bx, by, half, MINIMAP_BLIP_MISSION_AVAILABLE, MINIMAP_BLIP_OUTLINE);
+                    push_radar_exclamation_glyph(out, bx, by, half);
+                    if clamped {
+                        push_radar_edge_arrow(
+                            out,
+                            bx,
+                            by,
+                            dir_x,
+                            dir_y,
+                            half + 1.0 * vp_scale,
+                            4.2 * vp_scale,
+                            MINIMAP_BLIP_MISSION_AVAILABLE,
+                            MINIMAP_BLIP_OUTLINE,
+                        );
+                    }
+                    maybe_push_elev_caret(out, half);
                 }
             }
             rendered += 1;
