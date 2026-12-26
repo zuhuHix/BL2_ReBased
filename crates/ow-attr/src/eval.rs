@@ -1973,8 +1973,18 @@ pub(crate) fn random_between(
     }
     let draw = f64::from(cx.world.rng(CrtStream::AttributeVariance)?.rand15()) / 32768.0;
     if !integer {
+        let span = high - low;
+        // UNVERIFIED defensive guard (`ParityMode::Off` only): when finite bounds overflow `f32`
+        // subtraction, compute in `f64` so `draw == 0.0` does not evaluate `0.0 * inf = NaN`.
+        if parity(cx) == ow_core::ParityMode::Off
+            && !span.is_finite()
+            && low.is_finite()
+            && high.is_finite()
+        {
+            return Ok((draw * (f64::from(high) - f64::from(low)) + f64::from(low)) as f32);
+        }
         // progression.cpp: low + float(draw) * (high - low), single precision.
-        return Ok(low + (draw as f32) * (high - low));
+        return Ok(low + (draw as f32) * span);
     }
     // progression.cpp: the span and the pick in double, the result rounded to single.
     let first = f64::from(low).ceil();

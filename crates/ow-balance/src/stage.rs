@@ -310,6 +310,8 @@ fn region_entry(
 }
 
 /// An `AttributeInitializationData` bound or boost, evaluated with the controller and truncated toward zero.
+/// In `ParityMode::Off`, refuses NaN or out-of-`i32` values as [`BalanceError::OutOfRange`] instead of saturating
+/// to `i32::MIN` (UNVERIFIED defensive guard). `ParityMode::Reference` keeps `trunc_i32` unchanged.
 fn bound(
     sys: &AttributeSystem,
     cx: &mut EvalCx<'_>,
@@ -318,6 +320,17 @@ fn bound(
 ) -> Result<i32, BalanceError> {
     let data = init_data(cx.world.parts().space, v)?;
     let x = sys.evaluate_init(&data, controller, None, cx)?;
+    let is_reference = cx
+        .world
+        .parts()
+        .defs
+        .is_some_and(|d| d.mode() == ParityMode::Reference);
+    if !is_reference && !(x.is_finite() && (-2_147_483_648.0..2_147_483_648.0).contains(&x)) {
+        return Err(BalanceError::OutOfRange {
+            what: "region stage bound (NaN or outside the i32 range)",
+            value: 0,
+        });
+    }
     Ok(trunc_i32(x))
 }
 
@@ -665,5 +678,77 @@ mod tests {
         assert_eq!(got, RegionStage::new(GameStage(8)));
         assert_eq!(got.awesome, None);
         assert_eq!(stages.get(listed, Playthrough::NORMAL), Some(got));
+    }
+
+    #[test]
+    fn non_finite_and_out_of_range_bounds_refuse_in_off_and_keep_reference() {
+        use crate::offline::OfflineWorld;
+        use crate::types::{BalanceSnapshot, LevelCapUpgrades, OpLevel, PlayerCount};
+        use ow_defs::DefStore;
+        use ow_defs::identity::IdentityPolicy;
+        use ow_package::store::PackageStore;
+
+        fn const_aid(space: &ow_object::heap::ObjectSpace, value: f32) -> Value {
+            let ty = space
+                .classes
+                .struct_by_path("Test.AID")
+                .or_else(|| {
+                    space
+                        .classes
+                        .struct_by_path("Engine.AttributeInitializationDefinition.AttributeInitializationData")
+                })
+                .unwrap();
+            let mut v = space.classes.struct_defaults(ty).unwrap();
+            let layout = space.classes.struct_layout(ty).unwrap();
+            let bc = layout.field(space.names.find("BaseValueConstant").unwrap()).unwrap().0 as usize;
+            let sc = layout
+                .field(space.names.find("BaseValueScaleConstant").unwrap())
+                .unwrap()
+                .0 as usize;
+            let sv = v.struct_mut().unwrap();
+            sv.fields[bc] = Value::Float(value);
+            sv.fields[sc] = Value::Float(1.0);
+            v
+        }
+
+        for (bad_val, label) in [
+            (f32::NAN, "nan"),
+            (f32::INFINITY, "pos_inf"),
+            (f32::NEG_INFINITY, "neg_inf"),
+            (3_000_000_000.0, "above_i32_max"),
+        ] {
+            let fx = Fx::new();
+            let v = const_aid(&fx.space, bad_val);
+            let (sys, mut world) = fx.into_world();
+            let mut cx = EvalCx::new(&mut world);
+            let err = bound(&sys, &mut cx, &v, None);
+            assert!(
+                matches!(err, Err(BalanceError::OutOfRange { .. })),
+                "{label} in Off (no store) must be OutOfRange, got {err:?}"
+            );
+        }
+
+        // With an explicit ParityMode::Reference DefStore, trunc_i32 behavior is unchanged.
+        let fx = Fx::new();
+        let v = const_aid(&fx.space, f32::NAN);
+        let defs = DefStore::new(
+            PackageStore::new_empty(),
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Reference,
+        );
+        let snap = BalanceSnapshot::new(
+            Playthrough::NORMAL,
+            OpLevel::NONE,
+            PlayerCount::SINGLE,
+            ExpLevel::new(8),
+            DEFAULT_STAGE,
+            DEFAULT_AWESOME,
+            LevelCapUpgrades::NONE,
+        )
+        .unwrap();
+        let sys = AttributeSystem::standard().unwrap();
+        let mut world = OfflineWorld::new(fx.space_only(), Some(defs), snap).unwrap();
+        let mut cx = EvalCx::new(&mut world);
+        assert_eq!(bound(&sys, &mut cx, &v, None).unwrap(), i32::MIN);
     }
 }
