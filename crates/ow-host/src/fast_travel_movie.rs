@@ -985,6 +985,136 @@ pub fn group_first_hour_regions(stations: &[FastTravelStationMeta]) -> Vec<First
     groups
 }
 
+/// Summary of the 4-map First-Hour Fast Travel network (`Glacial_P`, `SouthernShelf_P`, `Ice_P`,
+/// `Sanctuary_P`), exposing unlocked station counts and the active-mission destination highlight
+/// (`UNVERIFIED` host summary).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstHourFastTravelNetworkSummary {
+    pub unlocked_count: usize,
+    pub total_count: usize,
+    pub current_region: Option<String>,
+    pub active_mission_destination: Option<String>,
+    pub active_mission_is_turn_in: bool,
+}
+
+impl FirstHourFastTravelNetworkSummary {
+    /// Finite clamped unlock fraction in `0.0..=1.0` (returns `0.0` when `total_count == 0`).
+    pub fn ratio_01(&self) -> f64 {
+        if self.total_count == 0 {
+            return 0.0;
+        }
+        let raw = (self.unlocked_count.min(self.total_count) as f64) / (self.total_count as f64);
+        if raw.is_finite() {
+            raw.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Concise plain-text header badge (`"STATIONS 2/4 | TRACKED: Sanctuary"`; `UNVERIFIED`).
+    pub fn format_header_badge(&self) -> String {
+        let mut out = format!("STATIONS {}/{}", self.unlocked_count, self.total_count);
+        if let Some(dest) = self.active_mission_destination.as_deref() {
+            let tag = if self.active_mission_is_turn_in {
+                "TURN IN"
+            } else {
+                "TRACKED"
+            };
+            out.push_str(&format!(" | {tag}: {dest}"));
+        }
+        out
+    }
+
+    /// Escaped Flash `$WillowBody` HTML header badge (`UNVERIFIED`).
+    pub fn format_header_badge_html(&self) -> String {
+        let count_html = format!(
+            "<font color=\"#51AAD6\">{}</font>",
+            escape_flash_html(&format!("STATIONS {}/{}", self.unlocked_count, self.total_count))
+        );
+        let dest_html = match self.active_mission_destination.as_deref() {
+            Some(dest) => {
+                let (tag, color) = if self.active_mission_is_turn_in {
+                    ("TURN IN", "#66FF00")
+                } else {
+                    ("TRACKED", "#FFD100")
+                };
+                format!(
+                    "  <font color=\"{color}\">{}</font>",
+                    escape_flash_html(&format!("[{tag}: {dest}]"))
+                )
+            }
+            None => String::new(),
+        };
+        format!("<font face=\"$WillowBody\" size=\"14\">{count_html}{dest_html}</font>")
+    }
+}
+
+/// Computes a [`FirstHourFastTravelNetworkSummary`] across `Glacial_P`, `SouthernShelf_P`,
+/// `Ice_P`, and `Sanctuary_P` (`UNVERIFIED`).
+pub fn summarize_first_hour_fast_travel(
+    stations: &[FastTravelStationMeta],
+) -> FirstHourFastTravelNetworkSummary {
+    let groups = group_first_hour_regions(stations);
+    let total_count = groups.len();
+    let unlocked_count = groups.iter().filter(|g| g.discovered).count();
+    let current_region = groups
+        .iter()
+        .find(|g| g.is_current)
+        .map(|g| g.region_name.clone());
+
+    let mut active_mission_destination: Option<String> = None;
+    let mut active_mission_is_turn_in = false;
+    let mut fallback_mission_dest: Option<(String, bool)> = None;
+
+    for st in stations {
+        if !is_first_hour_station(st) || st.send_only || !st.discovered {
+            continue;
+        }
+        if let Some(badge) = resolve_destination_mission_badge(&st.entry) {
+            let is_turn_in = badge.icon == FastTravelMissionIcon::TurnIn;
+            if badge.is_tracked_waypoint {
+                if active_mission_destination.is_none() || (is_turn_in && !active_mission_is_turn_in) {
+                    active_mission_destination = Some(st.entry.display_name.clone());
+                    active_mission_is_turn_in = is_turn_in;
+                }
+            } else if fallback_mission_dest.is_none()
+                || (is_turn_in && !fallback_mission_dest.as_ref().is_some_and(|(_, t)| *t))
+            {
+                fallback_mission_dest = Some((st.entry.display_name.clone(), is_turn_in));
+            }
+        }
+    }
+
+    if active_mission_destination.is_none()
+        && let Some((dest, is_turn_in)) = fallback_mission_dest
+    {
+        active_mission_destination = Some(dest);
+        active_mission_is_turn_in = is_turn_in;
+    }
+
+    FirstHourFastTravelNetworkSummary {
+        unlocked_count,
+        total_count,
+        current_region,
+        active_mission_destination,
+        active_mission_is_turn_in,
+    }
+}
+
+/// Additive Fast Travel row label clearly distinguishing Main Story destination highlights,
+/// Turn-In Ready badges, Optional mission badges, and Locked/Current status (`UNVERIFIED`).
+pub fn format_first_hour_station_row_badge(
+    loc: &FastTravelLocationEntry,
+    status: FastTravelDestinationStatus,
+    is_story_destination: bool,
+) -> String {
+    let mut out = format_fast_travel_location_badge_label(loc, status);
+    if status != FastTravelDestinationStatus::Locked && is_story_destination {
+        out.push_str(" [STORY]");
+    }
+    out
+}
+
 /// Core vertical-slice maps `(map_stem, station_id, display_name)` covered seamlessly by the
 /// Fast Travel UI (`Glacial_P`, `SouthernShelf_P`, `Ice_P`, `Sanctuary_P`; **UNVERIFIED** host list).
 pub const VERTICAL_SLICE_MAPS: [(&str, &str, &str); 4] = [

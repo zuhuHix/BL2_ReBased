@@ -1518,6 +1518,126 @@ pub fn rects_status_toast(width: u32, height: u32, text: &str) -> Vec<OverlayRec
     out
 }
 
+/// Overlay snapshot for a live Badass Challenge tier progress banner with a next-token threshold
+/// bar (`UNVERIFIED` host UI stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChallengeBannerOverlayView {
+    pub title: String,
+    pub tier_label: String,
+    pub progress_label: String,
+    pub reward_label: String,
+    /// Clamped challenge tier fill ratio in `0.0..=1.0` (non-finite maps to `0.0`).
+    pub progress_frac: f32,
+    /// Clamped next-token Badass Rank bar fill ratio in `0.0..=1.0` (non-finite maps to `0.0`).
+    pub next_token_frac: f32,
+    pub next_token_label: String,
+    pub completed: bool,
+}
+
+/// Builds a compact top-center Badass Challenge live progress card displaying tier (`T1..T5`),
+/// `current / target`, BAR reward label, tier progress bar, and next-token threshold bar
+/// (`UNVERIFIED` host stand-in layout; strictly bounded and NaN/Inf safe).
+pub fn rects_challenge_progress_banner(
+    width: u32,
+    height: u32,
+    view: &ChallengeBannerOverlayView,
+) -> Vec<OverlayRect> {
+    let title = view.title.trim();
+    if width < 160 || height < 90 || title.is_empty() {
+        return Vec::new();
+    }
+    let (w, h) = (width as f32, height as f32);
+    let scale: f32 = if width >= 960 { 1.5 } else { 1.0 };
+    let char_adv = 6.0 * scale;
+    let glyph_h = 7.0 * scale;
+    let pad_x = (12.0 * (scale / 1.5)).max(6.0);
+    let pad_y = (7.0 * (scale / 1.5)).max(4.0);
+    let bar_h = (6.0 * (scale / 1.5)).max(4.0);
+
+    let safe_prog = if view.progress_frac.is_finite() {
+        view.progress_frac.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let safe_tok = if view.next_token_frac.is_finite() {
+        view.next_token_frac.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let banner_w = (w * 0.44).clamp(148.0_f32.min(w), 460.0_f32.min(w));
+    let banner_h = (pad_y * 2.0 + glyph_h * 2.0 + bar_h * 2.0 + 14.0).min(h);
+    let x0 = ((w - banner_w) * 0.5).max(0.0);
+    let x1 = (x0 + banner_w).min(w);
+    let y0 = (h * 0.04).clamp(4.0, 34.0).min((h - banner_h).max(0.0));
+    let y1 = (y0 + banner_h).min(h);
+
+    let accent = if view.completed {
+        VENDOR_GOLD
+    } else {
+        INV_COMPARE_GREEN
+    };
+    let mut out = Vec::with_capacity(256);
+    out.push(Rect::new(x0, y0, x1, y1, TOAST_BG));
+    out.push(Rect::new(x0, y0, x1, y0 + 2.0, TOAST_BORDER));
+    out.push(Rect::new(x0, y1 - 1.0, x1, y1, TOAST_BORDER));
+    out.push(Rect::new(x0, y0, x0 + 4.0, y1, accent));
+
+    let inner_x0 = (x0 + pad_x + 2.0).min(x1);
+    let inner_x1 = (x1 - pad_x).max(inner_x0);
+    let inner_w = (inner_x1 - inner_x0).max(1.0);
+    let max_chars = (((inner_w + scale) / char_adv).floor().max(1.0)) as usize;
+
+    let header_raw = format!(
+        "{} [{}] {} {}",
+        title,
+        view.tier_label.trim(),
+        view.progress_label.trim(),
+        view.reward_label.trim()
+    );
+    let header_fit = fit_text(header_raw.trim(), max_chars);
+    let mut cy = y0 + pad_y;
+    push_bitmap_text(&mut out, inner_x0, cy, scale, &header_fit, HUD_TEXT_MAIN);
+    cy += glyph_h + 4.0;
+
+    // Tier progress bar.
+    out.push(Rect::new(inner_x0, cy, inner_x1, cy + bar_h, BAR_BG));
+    if safe_prog > 0.0 {
+        out.push(Rect::new(
+            inner_x0,
+            cy,
+            inner_x0 + inner_w * safe_prog,
+            cy + bar_h,
+            accent,
+        ));
+    }
+    cy += bar_h + 5.0;
+
+    // Next Badass Token threshold bar + label.
+    let tok_label = if view.next_token_label.trim().is_empty() {
+        "NEXT TOKEN"
+    } else {
+        view.next_token_label.trim()
+    };
+    let tok_fit = fit_text(tok_label, max_chars);
+    push_bitmap_text(&mut out, inner_x0, cy, scale, &tok_fit, HUD_TEXT_SUB);
+    cy += glyph_h + 3.0;
+
+    out.push(Rect::new(inner_x0, cy, inner_x1, cy + bar_h, BAR_BG));
+    if safe_tok > 0.0 {
+        out.push(Rect::new(
+            inner_x0,
+            cy,
+            inner_x0 + inner_w * safe_tok,
+            cy + bar_h,
+            VENDOR_CYAN,
+        ));
+    }
+
+    clamp_rects_to_viewport(&mut out, width, height);
+    out
+}
+
 /// Builds a crisp Borderlands-style interactive Vending Machine shop overlay (dark-slate panel, cyan/amber borders,
 /// `ITEM OF THE DAY` header, rarity-colored rows, `$` wallet balance, `MM:SS` restock countdown, feedback toast,
 /// and keybind footer; lane I2, **UNVERIFIED** host UI stand-in).

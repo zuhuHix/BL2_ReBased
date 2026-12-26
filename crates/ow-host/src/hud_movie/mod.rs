@@ -2174,6 +2174,120 @@ impl Default for GroundLootCardSnapshot {
     }
 }
 
+/// Compact shield/grenade archetype badge projected onto HUD ground-loot & compare cards,
+/// delegating classification to [`crate::vendor_movie::GearArchetypeBadge`] (`UNVERIFIED`
+/// host taxonomy and display palette; zero Gearbox prose).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HudGearArchetypeTag {
+    pub tag: &'static str,
+    pub label: &'static str,
+    pub hint: &'static str,
+    pub color_hex: u32,
+    pub is_shield: bool,
+}
+
+/// Truncates `text` cleanly on Unicode scalar boundaries to at most `max_chars` characters
+/// (never panics on multi-byte UTF-8 input; `UNVERIFIED`).
+pub fn truncate_utf8_chars(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let trimmed = text.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed.to_string();
+    }
+    if max_chars <= 3 {
+        return trimmed.chars().take(max_chars).collect();
+    }
+    let mut out: String = trimmed.chars().take(max_chars - 3).collect();
+    out.push_str("...");
+    out
+}
+
+/// Infers a shield behavior or grenade delivery archetype tag from HUD loot card metadata
+/// (`UNVERIFIED`).
+pub fn infer_hud_gear_archetype_tag(
+    item_kind: &str,
+    title: &str,
+    stat_labels: &[&str],
+) -> Option<HudGearArchetypeTag> {
+    use crate::vendor_movie::{GearGrenadeDelivery, GearShieldArchetype};
+    let kind_lower = item_kind.to_ascii_lowercase();
+    let title_lower = title.to_ascii_lowercase();
+    let is_shield = kind_lower.contains("shield") || title_lower.contains("shield");
+    let is_grenade = kind_lower.contains("grenade") || title_lower.contains("grenade");
+
+    if is_shield {
+        let hit = GearShieldArchetype::from_keywords(title)
+            .or_else(|| GearShieldArchetype::from_keywords(item_kind))
+            .or_else(|| {
+                stat_labels
+                    .iter()
+                    .find_map(|s| GearShieldArchetype::from_keywords(s))
+            });
+        if let Some(s) = hit {
+            return Some(HudGearArchetypeTag {
+                tag: s.short_tag(),
+                label: s.label(),
+                hint: s.summary_hint(),
+                color_hex: s.color_hex(),
+                is_shield: true,
+            });
+        }
+    }
+
+    if is_grenade {
+        let hit = GearGrenadeDelivery::from_keywords(title)
+            .or_else(|| GearGrenadeDelivery::from_keywords(item_kind))
+            .or_else(|| {
+                stat_labels
+                    .iter()
+                    .find_map(|s| GearGrenadeDelivery::from_keywords(s))
+            });
+        if let Some(g) = hit {
+            return Some(HudGearArchetypeTag {
+                tag: g.short_tag(),
+                label: g.label(),
+                hint: g.summary_hint(),
+                color_hex: g.color_hex(),
+                is_shield: false,
+            });
+        }
+    }
+
+    None
+}
+
+/// Infers an optional archetype tag from a [`HudGroundLootCardView`] (`UNVERIFIED`).
+pub fn hud_ground_loot_archetype_tag(card: &HudGroundLootCardView) -> Option<HudGearArchetypeTag> {
+    let labels: Vec<&str> = card.stat_rows.iter().map(|r| r.label.as_str()).collect();
+    infer_hud_gear_archetype_tag(&card.item_kind_label, &card.title, &labels)
+}
+
+/// Infers an optional archetype tag from a [`GroundLootCardSnapshot`] (`UNVERIFIED`).
+pub fn ground_loot_snapshot_archetype_tag(
+    snapshot: &GroundLootCardSnapshot,
+) -> Option<HudGearArchetypeTag> {
+    let labels: Vec<&str> = snapshot
+        .stat_rows
+        .iter()
+        .map(|r| r.label.as_str())
+        .collect();
+    infer_hud_gear_archetype_tag(&snapshot.item_type, &snapshot.title, &labels)
+}
+
+/// Formats a [`HudGearArchetypeTag`] as Flash `TextField.htmlText`-safe markup using
+/// [`encode_html_text`] (strictly ASCII-safe for non-ASCII/HTML characters; `UNVERIFIED`).
+pub fn format_hud_gear_archetype_badge_html(tag: &HudGearArchetypeTag) -> String {
+    let rgb = tag.color_hex & 0x00FF_FFFF;
+    let safe_tag = encode_html_text(tag.tag);
+    let safe_hint = encode_html_text(&truncate_utf8_chars(tag.hint, 64));
+    format!(
+        "<font face=\"$WillowBody\" size=\"12\" color=\"#{rgb:06X}\">{safe_tag}</font> <font face=\"$WillowBody\" size=\"11\" color=\"#DFFBFF\">{safe_hint}</font>"
+    )
+}
+
 fn infer_element_rgb_u32(label: &str) -> u32 {
     const FIRE_RGB: u32 = 0xFF7624;
     const SHOCK_RGB: u32 = 0x58CEFF;

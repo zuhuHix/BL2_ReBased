@@ -1770,14 +1770,15 @@ impl SanctuarySkeletalProps {
                     Blend::Modulate => 4,
                 };
                 if blend_idx < plan.stats.by_blend.len() {
-                    plan.stats.by_blend[blend_idx] += 1;
+                    plan.stats.by_blend[blend_idx] =
+                        plan.stats.by_blend[blend_idx].saturating_add(1);
                 }
-                added_sections += 1;
+                added_sections = added_sections.saturating_add(1);
             }
 
             if added_sections > 0 {
-                plan.stats.drawn += 1;
-                plan.stats.instances += added_sections;
+                plan.stats.drawn = plan.stats.drawn.saturating_add(1);
+                plan.stats.instances = plan.stats.instances.saturating_add(added_sections);
             }
         }
     }
