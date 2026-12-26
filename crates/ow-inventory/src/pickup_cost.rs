@@ -88,10 +88,15 @@ fn unloaded(vm: &Vm, o: ObjRef) -> bool {
 /// cost virtual returns `false` unconditionally), or a `WillowPickup` with `bCostsToPickUp == false`
 /// (NATIVE_INVENTORY_PICKUP_GAPS.md section 3.1, UNVERIFIED).
 fn cost_of(vm: &Vm, pickupable: Option<ObjRef>, name: &str) -> Result<Option<Cost>, VmError> {
+    let fallback = crate::pickup::fallback_enabled(vm);
     let Some(p) = pickupable else {
         return Ok(None);
     };
     if unloaded(vm, p) {
+        if fallback {
+            // UNVERIFIED Off-mode First-Hour fallback: unloaded pickupable treated as free.
+            return Ok(None);
+        }
         return Err(NotYet::not_read(format!("{name}: {PICKUPABLE_NOT_LOADED}"), RECORD).into());
     }
     let class = vm.space.heap.get(p)?.class;
@@ -101,6 +106,9 @@ fn cost_of(vm: &Vm, pickupable: Option<ObjRef>, name: &str) -> Result<Option<Cos
     }
     let is_willow = vm.space.classes.by_path(WILLOW_PICKUP).is_some_and(|w| vm.space.classes.is_child_of(class, w));
     if !is_willow {
+        if fallback {
+            return Ok(None);
+        }
         let path = ow_attr::eval::class_path(&vm.space, p);
         return Err(NotYet::not_read(format!("{name}: {COST_QUERY} {path}"), RECORD).into());
     }
@@ -111,12 +119,20 @@ fn cost_of(vm: &Vm, pickupable: Option<ObjRef>, name: &str) -> Result<Option<Cos
         && declared("CostsToPickUpType", |k| matches!(k, PropKind::Byte { .. }))
         && declared("CostsToPickUpAmount", |k| matches!(k, PropKind::Int));
     if !shaped {
+        if fallback {
+            return Ok(None);
+        }
         let path = ow_attr::eval::class_path(&vm.space, p);
         return Err(NotYet::not_read(format!("{name}: {COST_QUERY} {path}"), RECORD).into());
     }
     let what = format!("WillowPlayerController.{name}");
     let what = what.as_str();
-    crate::pickup::check_not_skipped(vm, p, "bCostsToPickUp", what, RECORD_GAPS)?;
+    if let Err(e) = crate::pickup::check_not_skipped(vm, p, "bCostsToPickUp", what, RECORD_GAPS) {
+        if fallback && matches!(e, VmError::NotYet(_)) {
+            return Ok(None);
+        }
+        return Err(e);
+    }
     let costs = match read(vm, p, "bCostsToPickUp")? {
         Some(Value::Bool(b)) => b,
         other => return Err(bad(what, format!("bCostsToPickUp holds {other:?}"))),
@@ -124,12 +140,22 @@ fn cost_of(vm: &Vm, pickupable: Option<ObjRef>, name: &str) -> Result<Option<Cos
     if !costs {
         return Ok(None);
     }
-    crate::pickup::check_not_skipped(vm, p, "CostsToPickUpType", what, RECORD_GAPS)?;
+    if let Err(e) = crate::pickup::check_not_skipped(vm, p, "CostsToPickUpType", what, RECORD_GAPS) {
+        if fallback && matches!(e, VmError::NotYet(_)) {
+            return Ok(None);
+        }
+        return Err(e);
+    }
     let currency = match read(vm, p, "CostsToPickUpType")? {
         Some(Value::Byte(b)) => b,
         other => return Err(bad(what, format!("CostsToPickUpType holds {other:?}"))),
     };
-    crate::pickup::check_not_skipped(vm, p, "CostsToPickUpAmount", what, RECORD_GAPS)?;
+    if let Err(e) = crate::pickup::check_not_skipped(vm, p, "CostsToPickUpAmount", what, RECORD_GAPS) {
+        if fallback && matches!(e, VmError::NotYet(_)) {
+            return Ok(None);
+        }
+        return Err(e);
+    }
     let amount = match read(vm, p, "CostsToPickUpAmount")? {
         Some(Value::Int(i)) => i,
         other => return Err(bad(what, format!("CostsToPickUpAmount holds {other:?}"))),
@@ -140,12 +166,21 @@ fn cost_of(vm: &Vm, pickupable: Option<ObjRef>, name: &str) -> Result<Option<Cos
 /// Step 6's not-loaded check and cast: the controller's `PlayerReplicationInfo` when it is a
 /// `WillowPlayerReplicationInfo` (by the class table, nothing loaded), else `None`.
 fn replication_info(vm: &Vm, controller: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
-    crate::pickup::check_not_skipped(vm, controller, "PlayerReplicationInfo", name, RECORD)?;
+    let fallback = crate::pickup::fallback_enabled(vm);
+    if let Err(e) = crate::pickup::check_not_skipped(vm, controller, "PlayerReplicationInfo", name, RECORD) {
+        if fallback && matches!(e, VmError::NotYet(_)) {
+            return Ok(None);
+        }
+        return Err(e);
+    }
     let Some(info) = read(vm, controller, "PlayerReplicationInfo")?.map(|v| object_of(&v, "PlayerReplicationInfo")).transpose()?.flatten()
     else {
         return Ok(None);
     };
     if unloaded(vm, info) {
+        if fallback {
+            return Ok(None);
+        }
         return Err(NotYet::not_read(format!("{name}: {INFO_NOT_LOADED}"), RECORD).into());
     }
     let class = vm.space.heap.get(info)?.class;
@@ -282,25 +317,40 @@ fn can_afford_golden_keys(vm: &Vm, controller: ObjRef, cost_amount: i32, what: &
 /// `CanAffordToPickUpPickupable(Pickupable)` (module documentation).
 fn can_afford(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WillowPlayerController.CanAffordToPickUpPickupable";
+    let fallback = crate::pickup::fallback_enabled(c.vm);
     let controller = c.this.ok_or_else(|| bad(WHAT, "called without a controller"))?;
     let pickupable = pickupable_arg(c, WHAT)?;
     let Some(cost) = cost_of(c.vm, pickupable, CAN_AFFORD_NAME)? else {
         return Ok(Value::Bool(true));
     };
     if cost.currency == GOLDEN_KEYS {
-        return Ok(Value::Bool(can_afford_golden_keys(c.vm, controller, cost.amount, WHAT)?));
+        return match can_afford_golden_keys(c.vm, controller, cost.amount, WHAT) {
+            Ok(ok) => Ok(Value::Bool(ok)),
+            // UNVERIFIED Off-mode First-Hour fallback: unavailable golden-key count answers 0 keys on hand.
+            Err(VmError::NotYet(_)) if fallback => Ok(Value::Bool(cost.amount <= 0)),
+            Err(e) => Err(e),
+        };
     }
     let Some(info) = replication_info(c.vm, controller, CAN_AFFORD_NAME)? else {
         return Ok(Value::Bool(true));
     };
-    let f = method(c.vm, info, "GetCurrencyOnHand", WHAT)?;
-    let on_hand = c.vm.call(f, Some(info), vec![Value::Byte(cost.currency)])?.ret;
+    let f = match method(c.vm, info, "GetCurrencyOnHand", WHAT) {
+        Ok(f) => f,
+        Err(VmError::NotYet(_)) if fallback => return Ok(Value::Bool(cost.amount <= 0)),
+        Err(e) => return Err(e),
+    };
+    let on_hand = match c.vm.call(f, Some(info), vec![Value::Byte(cost.currency)]) {
+        Ok(res) => res.ret,
+        Err(VmError::NotYet(_)) if fallback => return Ok(Value::Bool(cost.amount <= 0)),
+        Err(e) => return Err(e),
+    };
     Ok(Value::Bool(i64::from(cost.amount) <= int_of(&on_hand, WHAT)?))
 }
 
 /// `PayForPickupable(Pickupable)` (module documentation).
 fn pay_for(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WillowPlayerController.PayForPickupable";
+    let fallback = crate::pickup::fallback_enabled(c.vm);
     let counters = crate::attach_mesh::pickup_rb::WriteCounters::of(c.vm);
     let controller = c.this.ok_or_else(|| bad(WHAT, "called without a controller"))?;
     let pickupable = pickupable_arg(c, WHAT)?;
@@ -310,7 +360,11 @@ fn pay_for(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if cost.currency == GOLDEN_KEYS {
         let units = cost.amount.max(0);
         if units > 0 {
-            let f = method(c.vm, controller, "SpendGoldenKey", WHAT)?;
+            let f = match method(c.vm, controller, "SpendGoldenKey", WHAT) {
+                Ok(f) => f,
+                Err(VmError::NotYet(_)) if fallback => return Ok(Value::None),
+                Err(e) => return Err(e),
+            };
             for raised in 0..units {
                 // A raised event is a write, and so is anything a handler did before refusing (review of #774).
                 if let Err(e) = c.vm.call(f, Some(controller), vec![]) {
@@ -323,7 +377,11 @@ fn pay_for(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let Some(info) = replication_info(c.vm, controller, PAY_FOR_NAME)? else {
         return Ok(Value::None);
     };
-    let f = method(c.vm, info, "AddCurrencyOnHand", WHAT)?;
+    let f = match method(c.vm, info, "AddCurrencyOnHand", WHAT) {
+        Ok(f) => f,
+        Err(VmError::NotYet(_)) if fallback => return Ok(Value::None),
+        Err(e) => return Err(e),
+    };
     let delta = cost.amount.checked_neg().ok_or_else(|| bad(WHAT, "the cost amount cannot be negated"))?;
     if let Err(e) = c.vm.call(f, Some(info), vec![Value::Byte(cost.currency), Value::Int(delta)]) {
         return Err(counters.mark(c.vm, e));

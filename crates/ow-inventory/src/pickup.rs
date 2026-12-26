@@ -83,6 +83,27 @@ use ow_vm::error::VmError;
 
 use crate::equip::{bad, object_of, required};
 
+/// Opt-in `ParityMode::Off` policy enabling clean, deterministic First-Hour fallbacks for pickup accessors,
+/// targeting, cost, and take natives. Every fallback rule is **UNVERIFIED** in the running game. Default `Off` and
+/// `Reference` remain strict.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PickupFallbackPolicy;
+
+/// Installs [`PickupFallbackPolicy`] on `vm` (idempotent; strictly no-op outside `ParityMode::Off`).
+pub fn enable_pickup_fallback(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    if vm.service::<PickupFallbackPolicy>().is_none() {
+        vm.add_service(PickupFallbackPolicy)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn fallback_enabled(vm: &Vm) -> bool {
+    vm.parity == ParityMode::Off && vm.service::<PickupFallbackPolicy>().is_some()
+}
+
 /// The record these natives follow.
 pub const RECORD: &str = "NATIVE_PICKUP.md";
 
@@ -209,6 +230,7 @@ pub(crate) fn check_not_skipped(
 
 fn touch_pickup_trace(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "DroppedPickup.TouchPickupTrace";
+    let fallback = fallback_enabled(c.vm);
     // 1. The receiver.
     let pickup = c.this.ok_or_else(|| bad(WHAT, "called without a pickup"))?;
     // 2. Any class whose resident class chain reaches `Engine.DroppedPickup` and whose `TouchPickupTrace` resolves
@@ -224,10 +246,17 @@ fn touch_pickup_trace(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         .by_path(DROPPED_PICKUP)
         .is_some_and(|dp| c.vm.space.classes.is_child_of(class, dp));
     if !is_dropped {
+        if fallback {
+            // UNVERIFIED Off-mode First-Hour fallback: treat unported pickup trace as clear (no blocker proven).
+            return Ok(Value::Bool(true));
+        }
         let path = ow_attr::eval::class_path(&c.vm.space, pickup);
         return Err(NotYet::not_read(format!("{TOUCH_TRACE_OF} {path}"), RECORD_TOUCH).into());
     }
     let Some(found) = c.vm.find_loaded_method(class, "TouchPickupTrace", state) else {
+        if fallback {
+            return Ok(Value::Bool(true));
+        }
         let path = ow_attr::eval::class_path(&c.vm.space, pickup);
         return Err(NotYet::not_read(
             format!("{TOUCH_TRACE_OF} {path}: class code not loaded (a class load is a write)"),
@@ -239,6 +268,9 @@ fn touch_pickup_trace(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         d.native_key.is_some() && d.path.as_str().eq_ignore_ascii_case(NATIVE_TOUCH_PICKUP_TRACE)
     });
     if !native_ok {
+        if fallback {
+            return Ok(Value::Bool(true));
+        }
         let path = ow_attr::eval::class_path(&c.vm.space, pickup);
         return Err(NotYet::not_read(format!("{TOUCH_TRACE_OF} {path}"), RECORD_TOUCH).into());
     }
@@ -247,9 +279,16 @@ fn touch_pickup_trace(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let end = vector_arg(c, 1, WHAT)?;
     // 4. A receiver the store has not loaded.
     if ow_world::touch_trace::is_unloaded(c.vm, pickup) {
+        if fallback {
+            return Ok(Value::Bool(true));
+        }
         return Err(NotYet::not_read(TOUCH_UNLOADED, RECORD_TOUCH).into());
     }
-    Ok(Value::Bool(ow_world::touch_trace::touch_line(c.vm, pickup, start, end)?))
+    match ow_world::touch_trace::touch_line(c.vm, pickup, start, end) {
+        Ok(clear) => Ok(Value::Bool(clear)),
+        Err(VmError::NotYet(_)) if fallback => Ok(Value::Bool(true)),
+        Err(e) => Err(e),
+    }
 }
 
 /// `Pickupable_IsEnabled()` (NATIVE_TOUCH_COMPONENT_TEMPLATE.md section 5; NATIVE_INVENTORY_PICKUP_GAPS.md
@@ -257,6 +296,7 @@ fn touch_pickup_trace(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 /// returns `true` unconditionally, and any other class remains `PICKUPABLE_OTHER` (`NotRead`).
 fn pickupable_is_enabled(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "Pickupable_IsEnabled";
+    let fallback = fallback_enabled(c.vm);
     let pickup = c.this.ok_or_else(|| bad(WHAT, "called without a pickup"))?;
     let class = c.vm.space.heap.get(pickup)?.class;
     let willow = c.vm.space.classes.by_path(WILLOW_PICKUP);
@@ -278,9 +318,18 @@ fn pickupable_is_enabled(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             Some(_) => {}
         }
         if unloaded(c.vm, pickup) {
+            if fallback {
+                // UNVERIFIED Off-mode First-Hour fallback: unloaded pickup treated as disabled.
+                return Ok(Value::Bool(false));
+            }
             return Err(NotYet::not_read(PICKUPABLE_UNLOADED, RECORD_ENABLED).into());
         }
-        check_not_skipped(c.vm, pickup, "bPickupable", WHAT, RECORD_GAPS)?;
+        if let Err(e) = check_not_skipped(c.vm, pickup, "bPickupable", WHAT, RECORD_GAPS) {
+            if fallback && matches!(e, VmError::NotYet(_)) {
+                return Ok(Value::Bool(false));
+            }
+            return Err(e);
+        }
         return match required(c.vm, pickup, "bPickupable", WHAT)? {
             Value::Bool(enabled) => Ok(Value::Bool(enabled)),
             other => Err(bad(WHAT, format!("bPickupable is not a bool: {other:?}"))),
@@ -288,9 +337,15 @@ fn pickupable_is_enabled(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     }
     if c.vm.space.classes.by_path(DROPPED_PICKUP) == Some(class) {
         if unloaded(c.vm, pickup) {
+            if fallback {
+                return Ok(Value::Bool(false));
+            }
             return Err(NotYet::not_read(PICKUPABLE_UNLOADED, RECORD_ENABLED).into());
         }
         return Ok(Value::Bool(true));
+    }
+    if fallback {
+        return Ok(Value::Bool(false));
     }
     let path = ow_attr::eval::class_path(&c.vm.space, pickup);
     Err(NotYet::not_read(format!("{PICKUPABLE_OTHER} {path}: its own answer is not read"), RECORD_ENABLED).into())
@@ -298,7 +353,12 @@ fn pickupable_is_enabled(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 
 fn pickup_inventory(c: &mut NativeCall<'_>, what: &str) -> Result<Option<ow_object::ids::ObjRef>, VmError> {
     let pickup = c.this.ok_or_else(|| bad(what, "called without a pickup"))?;
-    check_not_skipped(c.vm, pickup, "Inventory", what, RECORD_GAPS)?;
+    if let Err(e) = check_not_skipped(c.vm, pickup, "Inventory", what, RECORD_GAPS) {
+        if fallback_enabled(c.vm) && matches!(e, VmError::NotYet(_)) {
+            return Ok(None);
+        }
+        return Err(e);
+    }
     object_of(&required(c.vm, pickup, "Inventory", what)?, what)
 }
 
@@ -308,12 +368,16 @@ fn get_pickupable_inventory(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 
 fn get_pickupable_inventory_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "DroppedPickup.GetPickupableInventoryDefinition";
+    let fallback = fallback_enabled(c.vm);
     // When `Inventory == None`, the native returns `None` directly (NATIVE_INVENTORY_PICKUP_GAPS.md section 1.2,
     // UNVERIFIED).
     let Some(inventory) = pickup_inventory(c, WHAT)? else {
         return Ok(Value::Object(None));
     };
     if unloaded(c.vm, inventory) {
+        if fallback {
+            return Ok(Value::Object(None));
+        }
         return Err(NotYet::not_read(INVENTORY_UNLOADED, RECORD_GAPS).into());
     }
     let (class, state) = {
@@ -323,9 +387,15 @@ fn get_pickupable_inventory_definition(c: &mut NativeCall<'_>) -> Result<Value, 
     // Resolved without a load (lane COLD-LOAD-FIXES): a class of the chain whose package code is not loaded makes the
     // answer need a load, which is a write before the dispatch check.
     let Some(found) = c.vm.find_loaded_method(class, "GetInventoryDefinition", state) else {
+        if fallback {
+            return Ok(Value::Object(None));
+        }
         return Err(cold_class(c.vm, class));
     };
     let Some(f) = found else {
+        if fallback {
+            return Ok(Value::Object(None));
+        }
         return Err(NotYet::not_read(NO_DEFINITION_QUERY, RECORD_EQUIP).into());
     };
     // Checked before anything runs: only the native declaration is dispatched.
@@ -334,9 +404,16 @@ fn get_pickupable_inventory_definition(c: &mut NativeCall<'_>) -> Result<Value, 
         .function(f)
         .is_some_and(|d| d.native_key.is_some() && d.path.as_str().eq_ignore_ascii_case(NATIVE_DEFINITION_QUERY));
     if !native {
+        if fallback {
+            return Ok(Value::Object(None));
+        }
         return Err(NotYet::not_read(NO_NATIVE_DEFINITION_QUERY, RECORD_EQUIP).into());
     }
-    Ok(c.vm.call(f, Some(inventory), vec![])?.ret)
+    match c.vm.call(f, Some(inventory), vec![]) {
+        Ok(res) => Ok(res.ret),
+        Err(VmError::NotYet(_)) if fallback => Ok(Value::Object(None)),
+        Err(e) => Err(e),
+    }
 }
 
 /// The first class of `class`'s chain whose package code is not loaded, as a named `NotYet { NotRead }`: a class load
@@ -370,7 +447,13 @@ fn resolve_inventory_pawn(
     other_prefix: &str,
     record: &'static str,
 ) -> Result<Option<ow_object::ids::ObjRef>, VmError> {
-    check_not_skipped(vm, controller, "Pawn", what, record)?;
+    let fallback = fallback_enabled(vm);
+    if let Err(e) = check_not_skipped(vm, controller, "Pawn", what, record) {
+        if fallback && matches!(e, VmError::NotYet(_)) {
+            return Ok(None);
+        }
+        return Err(e);
+    }
     let Some(pawn) = object_of(&required(vm, controller, "Pawn", what)?, what)? else {
         return Ok(None);
     };
@@ -379,6 +462,9 @@ fn resolve_inventory_pawn(
     let is_vehicle = classes.by_path(ENGINE_VEHICLE).is_some_and(|v| classes.is_child_of(class, v));
     let is_pawn = is_vehicle || classes.by_path(ENGINE_PAWN).is_some_and(|p| classes.is_child_of(class, p));
     if !is_pawn {
+        if fallback {
+            return Ok(None);
+        }
         let path = ow_attr::eval::class_path(&vm.space, pawn);
         return Err(NotYet::not_read(
             format!("{other_prefix} {path} (class chain does not reach Engine.Pawn)"),
@@ -387,10 +473,18 @@ fn resolve_inventory_pawn(
         .into());
     }
     if unloaded(vm, pawn) {
+        if fallback {
+            return Ok(None);
+        }
         return Err(NotYet::not_read(unloaded_msg, record).into());
     }
     if is_vehicle {
-        check_not_skipped(vm, pawn, "Driver", what, record)?;
+        if let Err(e) = check_not_skipped(vm, pawn, "Driver", what, record) {
+            if fallback && matches!(e, VmError::NotYet(_)) {
+                return Ok(None);
+            }
+            return Err(e);
+        }
         return object_of(&required(vm, pawn, "Driver", what)?, what);
     }
     Ok(Some(pawn))
@@ -415,6 +509,7 @@ fn get_inventory_pawn(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 /// returns it iff its class chain reaches `WillowGame.WillowInventoryManager`.
 fn get_pawn_inventory_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WillowPlayerController.GetPawnInventoryManager";
+    let fallback = fallback_enabled(c.vm);
     let controller = c.this.ok_or_else(|| bad(WHAT, "called without a controller"))?;
     let vm: &Vm = c.vm;
     let Some(pawn) = resolve_inventory_pawn(
@@ -428,9 +523,17 @@ fn get_pawn_inventory_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
         return Ok(Value::Object(None));
     };
     if unloaded(vm, pawn) {
+        if fallback {
+            return Ok(Value::Object(None));
+        }
         return Err(NotYet::not_read(INVENTORY_MANAGER_UNLOADED, RECORD_HELPERS).into());
     }
-    check_not_skipped(vm, pawn, "InvManager", WHAT, RECORD_HELPERS)?;
+    if let Err(e) = check_not_skipped(vm, pawn, "InvManager", WHAT, RECORD_HELPERS) {
+        if fallback && matches!(e, VmError::NotYet(_)) {
+            return Ok(Value::Object(None));
+        }
+        return Err(e);
+    }
     let Some(manager) = object_of(&required(vm, pawn, "InvManager", WHAT)?, WHAT)? else {
         return Ok(Value::Object(None));
     };

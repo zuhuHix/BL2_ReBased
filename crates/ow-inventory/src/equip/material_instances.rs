@@ -331,8 +331,18 @@ fn mesh_family(vm: &Vm, component: ObjRef) -> Result<MeshFamily, VmError> {
 
 /// `GetMaterial`'s rule (module documentation), read only.
 pub fn get_material(vm: &Vm, component: ObjRef, index: i32) -> Result<Option<ObjRef>, VmError> {
-    let family = mesh_family(vm, component)?;
-    resident(vm, component, GET_WHAT)?;
+    let fallback = super::fallback_enabled(vm);
+    let family = match mesh_family(vm, component) {
+        Ok(f) => f,
+        Err(VmError::NotYet(_)) if fallback => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if let Err(e) = resident(vm, component, GET_WHAT) {
+        if matches!(e, VmError::NotYet(_)) && fallback {
+            return Ok(None);
+        }
+        return Err(e);
+    }
     match family {
         MeshFamily::Skeletal => {
             let own = objects(vm, component, "Materials", GET_WHAT)?;
@@ -346,7 +356,12 @@ pub fn get_material(vm: &Vm, component: ObjRef, index: i32) -> Result<Option<Obj
             let Some(mesh) = mesh else {
                 return Ok(None);
             };
-            resident(vm, mesh, GET_WHAT)?;
+            if let Err(e) = resident(vm, mesh, GET_WHAT) {
+                if matches!(e, VmError::NotYet(_)) && fallback {
+                    return Ok(None);
+                }
+                return Err(e);
+            }
             Ok(objects(vm, mesh, "Materials", GET_WHAT)?.get(i).copied().flatten())
         }
         MeshFamily::Static => {
@@ -360,13 +375,25 @@ pub fn get_material(vm: &Vm, component: ObjRef, index: i32) -> Result<Option<Obj
             let Some(mesh) = mesh else {
                 return Ok(None);
             };
-            resident(vm, mesh, GET_WHAT)?;
+            if let Err(e) = resident(vm, mesh, GET_WHAT) {
+                if matches!(e, VmError::NotYet(_)) && fallback {
+                    return Ok(None);
+                }
+                return Err(e);
+            }
+            if fallback {
+                // UNVERIFIED Off-mode First-Hour fallback: StaticMesh LOD 0 material table not decoded.
+                return Ok(None);
+            }
             Err(NotYet::not_ported(STATIC_MESH_LOD_MATERIALS, GAPS_RECORD).into())
         }
         MeshFamily::Apex => {
             let own = objects(vm, component, "Materials", GET_WHAT)?;
             let asset = object(vm, component, "Asset", GET_WHAT)?;
             let Ok(i) = usize::try_from(index) else {
+                if fallback {
+                    return Ok(None);
+                }
                 return Err(NotYet::not_ported(NEGATIVE_INDEX_ASSERT, GAPS_RECORD).into());
             };
             if let Some(Some(m)) = own.get(i) {
@@ -375,12 +402,24 @@ pub fn get_material(vm: &Vm, component: ObjRef, index: i32) -> Result<Option<Obj
             let Some(asset) = asset else {
                 return Ok(None);
             };
-            resident(vm, asset, GET_WHAT)?;
+            if let Err(e) = resident(vm, asset, GET_WHAT) {
+                if matches!(e, VmError::NotYet(_)) && fallback {
+                    return Ok(None);
+                }
+                return Err(e);
+            }
+            if fallback {
+                // UNVERIFIED Off-mode First-Hour fallback: ApexAsset material lookup not ported.
+                return Ok(None);
+            }
             Err(NotYet::not_ported(APEX_ASSET_MATERIALS, GAPS_RECORD).into())
         }
         MeshFamily::Base => {
             let own = objects(vm, component, "Materials", GET_WHAT)?;
             let Ok(i) = usize::try_from(index) else {
+                if fallback {
+                    return Ok(None);
+                }
                 return Err(NotYet::not_ported(NEGATIVE_INDEX_ASSERT, GAPS_RECORD).into());
             };
             Ok(own.get(i).copied().flatten())
@@ -470,7 +509,15 @@ fn plan_set_parent(vm: &Vm, instance: ObjRef, parent: Option<ObjRef>) -> Result<
 
 /// `SetParent`'s rule (module documentation).
 pub fn set_parent(vm: &mut Vm, instance: ObjRef, parent: Option<ObjRef>) -> Result<(), VmError> {
-    if let Some(p) = plan_set_parent(vm, instance, parent)? {
+    let prop = match plan_set_parent(vm, instance, parent) {
+        Ok(p) => p,
+        Err(VmError::NotYet(_)) if super::fallback_enabled(vm) => {
+            // UNVERIFIED Off-mode First-Hour fallback: skip unported/unloaded MaterialInstance.SetParent.
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    if let Some(p) = prop {
         vm.space.write(instance, PropAddr::scalar(p), Value::Object(parent))?;
     }
     Ok(())
@@ -567,7 +614,9 @@ fn vector_layout(vm: &Vm, instance: ObjRef, time_varying: bool) -> Result<Vector
     let (value, color_kind) =
         expect_struct_field(vm, entry, owner, "ParameterValue", |k| matches!(k, PropKind::Struct(_)))?;
     expect_struct_field(vm, entry, owner, "ExpressionGUID", |k| matches!(k, PropKind::Struct(_)))?;
-    let PropKind::Struct(color_ty) = color_kind else { unreachable!("checked as a struct") };
+    let PropKind::Struct(color_ty) = color_kind else {
+        return Err(bad(VECTOR_WHAT, "ParameterValue is declared as a non-struct"));
+    };
     let mut color = [0; 4];
     for (slot, c) in color.iter_mut().zip(COLOR) {
         let (i, _) = expect_struct_field(vm, color_ty, "ParameterValue", c, |k| matches!(k, PropKind::Float))?;
@@ -586,7 +635,9 @@ fn vector_layout(vm: &Vm, instance: ObjRef, time_varying: bool) -> Result<Vector
             expect_struct_field(vm, entry, owner, "bOffsetFromEnd", |k| matches!(k, PropKind::Bool))?;
         let (curve, curve_kind) =
             expect_struct_field(vm, entry, owner, "ParameterValueCurve", |k| matches!(k, PropKind::Struct(_)))?;
-        let PropKind::Struct(curve_ty) = curve_kind else { unreachable!("checked as a struct") };
+        let PropKind::Struct(curve_ty) = curve_kind else {
+            return Err(bad(VECTOR_WHAT, "ParameterValueCurve is declared as a non-struct"));
+        };
         let (curve_points, _) =
             expect_struct_field(vm, curve_ty, "ParameterValueCurve", "Points", |k| matches!(k, PropKind::Array(_)))?;
         let (curve_interp_method, _) = expect_struct_field(
@@ -758,7 +809,15 @@ pub fn set_vector_parameter_value(c: &mut NativeCall<'_>) -> Result<Value, VmErr
         other => return Err(bad(VECTOR_WHAT, format!("ParameterName holds {}, not a name", other.kind_name()))),
     };
     let color = color_arg(c.vm, c.arg(1)?)?;
-    if let Some((prop, entries)) = plan_set_vector(c.vm, instance, &name, color)? {
+    let planned = match plan_set_vector(c.vm, instance, &name, color) {
+        Ok(p) => p,
+        Err(VmError::NotYet(_)) if super::fallback_enabled(c.vm) => {
+            // UNVERIFIED Off-mode First-Hour fallback: skip unported/unloaded SetVectorParameterValue.
+            return Ok(Value::None);
+        }
+        Err(e) => return Err(e),
+    };
+    if let Some((prop, entries)) = planned {
         c.vm.space.write(instance, PropAddr::scalar(prop), Value::array(entries))?;
     }
     Ok(Value::None)
@@ -821,9 +880,14 @@ fn create(vm: &mut Vm, component: ObjRef, index: i32, plan: Creation) -> Result<
 pub fn get_instanced(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let component = c.this.ok_or_else(|| bad(INSTANCED_WHAT, "called without a component"))?;
     let index = int_arg(c, INSTANCED_WHAT)?;
-    let plan = match plan_instanced(c.vm, component, index)? {
-        Err(owned) => return Ok(Value::Object(Some(owned))),
-        Ok(plan) => plan,
+    let plan = match plan_instanced(c.vm, component, index) {
+        Ok(Err(owned)) => return Ok(Value::Object(Some(owned))),
+        Ok(Ok(plan)) => plan,
+        Err(VmError::NotYet(_)) if super::fallback_enabled(c.vm) => {
+            // UNVERIFIED Off-mode First-Hour fallback: cannot create MIC while class/layer is unready.
+            return Ok(Value::Object(None));
+        }
+        Err(e) => return Err(e),
     };
     let before = marks(c.vm);
     match create(c.vm, component, index, plan) {

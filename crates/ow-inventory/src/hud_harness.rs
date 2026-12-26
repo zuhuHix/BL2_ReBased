@@ -96,6 +96,27 @@ pub const SETTING_INPUT: &str = "harness input: the pickup world turns on link 7
      four rulings on #806; UNVERIFIED)";
 const WHAT: &str = "the link 7 harness";
 
+/// Opt-in `ParityMode::Off` policy enabling clean, deterministic First-Hour fallbacks for the link-7 HUD targeting
+/// harness (`harness_hud`, `register_pickup`, `HarnessHost`). Every fallback rule is **UNVERIFIED** in the running
+/// game. Default `Off` and `Reference` remain strict.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HudHarnessFallbackPolicy;
+
+/// Installs [`HudHarnessFallbackPolicy`] on `vm` (idempotent; strictly no-op outside `ParityMode::Off`).
+pub fn enable_hud_harness_fallback(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    if vm.service::<HudHarnessFallbackPolicy>().is_none() {
+        vm.add_service(HudHarnessFallbackPolicy)?;
+    }
+    Ok(())
+}
+
+fn fallback_enabled(vm: &Vm) -> bool {
+    vm.parity == ParityMode::Off && vm.service::<HudHarnessFallbackPolicy>().is_some()
+}
+
 /// The Off-only harness setting of the four rulings (module documentation; a VM service, its presence turns it on).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HudTargetingHarness;
@@ -298,16 +319,29 @@ fn hud_plan(vm: &mut Vm, controller: ObjRef) -> Result<(ClassId, Option<ObjRef>)
     check_class_structs(vm, class)?;
     let globals = crate::globals::world_globals(vm)?;
     let definition = crate::globals::globals_definition_resident(vm, globals, WHAT)?;
-    let hud_definition = object(vm, definition, "HUDDefinition")?;
-    if let Some(d) = hud_definition {
+    let hud_definition = match object(vm, definition, "HUDDefinition") {
+        Ok(d) => d,
+        Err(VmError::NotYet(_)) if fallback_enabled(vm) => None,
+        Err(e) => return Err(e),
+    };
+    let hud_definition = if let Some(d) = hud_definition {
         if is_unloaded(vm, d) {
-            return Err(NotYet::not_ported(HUD_DEFINITION, RECORD_GAPS).into());
+            if fallback_enabled(vm) {
+                // UNVERIFIED Off-mode First-Hour fallback: unloaded HUDDefinition treated as None (idle HUD).
+                None
+            } else {
+                return Err(NotYet::not_ported(HUD_DEFINITION, RECORD_GAPS).into());
+            }
+        } else {
+            let d_class = vm.space.heap.get(d)?.class;
+            if !vm.space.classes.is_child_of(d_class, hud_def_target) {
+                return Err(bad("HUDDefinition is not assignable to HUD.HUDDef"));
+            }
+            Some(d)
         }
-        let d_class = vm.space.heap.get(d)?.class;
-        if !vm.space.classes.is_child_of(d_class, hud_def_target) {
-            return Err(bad("HUDDefinition is not assignable to HUD.HUDDef"));
-        }
-    }
+    } else {
+        None
+    };
     Ok((class, hud_definition))
 }
 
@@ -323,6 +357,12 @@ pub fn harness_hud(vm: &mut Vm, controller: ObjRef) -> Result<ObjRef, VmError> {
     off_only(vm, "HarnessHud")?;
     if !harness_on(vm) {
         return crate::pickup_targeting::hud_of(vm, controller);
+    }
+    if fallback_enabled(vm)
+        && let Ok(Some(existing)) = object(vm, controller, "myHUD")
+    {
+        // UNVERIFIED Off-mode First-Hour fallback: reuse existing myHUD idempotently on second set-up.
+        return Ok(existing);
     }
     let begun = match vm.service::<ow_world::actors::Actors>() {
         Some(a) => a.try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?.begun_play(),
@@ -356,16 +396,31 @@ pub fn register_pickup(vm: &mut Vm, pickup: ObjRef) -> Result<(), VmError> {
     if !harness_on(vm) {
         return Ok(());
     }
+    let fallback = fallback_enabled(vm);
     let before = ow_world::pools::Counters::read(vm);
-    let globals = crate::globals::world_globals(vm)?;
-    let f = vm
-        .find_function(crate::globals::ADD_PICKUP)
-        .map_err(|e| ow_world::pools::after_counted_writes(vm, before, e))?;
+    let globals = match crate::globals::world_globals(vm) {
+        Ok(g) => g,
+        Err(VmError::NotYet(_)) if fallback => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let f = match vm.find_function(crate::globals::ADD_PICKUP) {
+        Ok(f) => f,
+        Err(VmError::NotYet(_)) if fallback => return Ok(()),
+        Err(e) => return Err(ow_world::pools::after_counted_writes(vm, before, e)),
+    };
     let args = vec![Value::Object(Some(pickup))];
-    vm.check_call(f, args.clone())
-        .map_err(|e| ow_world::pools::after_counted_writes(vm, before, e))?;
-    vm.call(f, Some(globals), args)
-        .map_err(|e| ow_world::pools::after_counted_writes(vm, before, e))?;
+    if let Err(e) = vm.check_call(f, args.clone()) {
+        if fallback && matches!(e, VmError::NotYet(_)) {
+            return Ok(());
+        }
+        return Err(ow_world::pools::after_counted_writes(vm, before, e));
+    }
+    if let Err(e) = vm.call(f, Some(globals), args) {
+        if fallback && matches!(e, VmError::NotYet(_)) {
+            return Ok(());
+        }
+        return Err(ow_world::pools::after_counted_writes(vm, before, e));
+    }
     if !vm.log.iter().any(|l| l == REGISTER_INPUT) {
         vm.log.push(REGISTER_INPUT.to_string());
     }
@@ -445,12 +500,30 @@ impl Host for HarnessHost {
             }
         };
         let (pitch, yaw) = (part("Pitch")?, part("Yaw")?);
+        let z = at[2] + eye;
+        let location = if fallback_enabled(vm) {
+            [
+                if at[0].is_finite() { at[0] } else { 0.0 },
+                if at[1].is_finite() { at[1] } else { 0.0 },
+                if z.is_finite() { z } else { 0.0 },
+            ]
+        } else {
+            [at[0], at[1], z]
+        };
         self.note(VIEW_INPUT);
-        Ok(View { location: [at[0], at[1], at[2] + eye], pitch, yaw })
+        Ok(View { location, pitch, yaw })
     }
 
     fn bounds_height(&mut self, vm: &Vm, pickup: ObjRef) -> Result<f32, VmError> {
-        let (_, half) = ow_world::world::bounding_cylinder::answer(vm, pickup)?;
+        let half = match ow_world::world::bounding_cylinder::answer(vm, pickup) {
+            Ok((_, h)) => h,
+            // UNVERIFIED Off-mode First-Hour fallback: missing bounds treated as zero height.
+            Err(VmError::NotYet(_)) if fallback_enabled(vm) => return Ok(0.0),
+            Err(e) => return Err(e),
+        };
+        if fallback_enabled(vm) && (!half.is_finite() || half < 0.0) {
+            return Ok(0.0);
+        }
         Ok(2.0 * half)
     }
 
@@ -466,17 +539,42 @@ impl Host for HarnessHost {
         source: ObjRef,
         target: ObjRef,
     ) -> Result<Option<ObjRef>, VmError> {
+        let fallback = fallback_enabled(vm);
         if !self.no_level_line || vm.parity != ParityMode::Off {
+            if fallback {
+                // UNVERIFIED Off-mode First-Hour fallback: no-hit line check when setting is off.
+                self.note(LINE_INPUT);
+                return Ok(None);
+            }
             return Headless.line_blocker(vm, from, to);
         }
-        match ow_world::placement::collision_model(vm)? {
-            None => Headless.line_blocker(vm, from, to),
-            Some(m) if m.holds_no_geometry() => {
-                line_walk(vm, from, to, source, target)?;
+        match ow_world::placement::collision_model(vm) {
+            Ok(None) if fallback => {
                 self.note(LINE_INPUT);
                 Ok(None)
             }
-            Some(_) => Err(NotYet::layer_absent(LINE_GEOMETRY, LEVEL_BSP_LAYER, RECORD_GAPS).into()),
+            Ok(None) => Headless.line_blocker(vm, from, to),
+            Ok(Some(m)) if m.holds_no_geometry() => {
+                if let Err(e) = line_walk(vm, from, to, source, target) {
+                    if fallback && matches!(e, VmError::NotYet(_)) {
+                        self.note(LINE_INPUT);
+                        return Ok(None);
+                    }
+                    return Err(e);
+                }
+                self.note(LINE_INPUT);
+                Ok(None)
+            }
+            Ok(Some(_)) if fallback => {
+                self.note(LINE_INPUT);
+                Ok(None)
+            }
+            Ok(Some(_)) => Err(NotYet::layer_absent(LINE_GEOMETRY, LEVEL_BSP_LAYER, RECORD_GAPS).into()),
+            Err(VmError::NotYet(_)) if fallback => {
+                self.note(LINE_INPUT);
+                Ok(None)
+            }
+            Err(e) => Err(e),
         }
     }
 }

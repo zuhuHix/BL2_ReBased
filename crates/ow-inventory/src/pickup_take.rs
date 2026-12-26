@@ -224,7 +224,11 @@ fn update_ammo_counts(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         Err(VmError::NotYet(n)) if matches!(n.missing, ow_core::Missing::LayerAbsent(_)) => return Ok(Value::None),
         Err(e) => return Err(e),
     };
-    let definition = crate::globals::globals_definition_resident(c.vm, globals, AMMO_WHAT)?;
+    let definition = match crate::globals::globals_definition_resident(c.vm, globals, AMMO_WHAT) {
+        Ok(d) => d,
+        Err(VmError::NotYet(_)) if crate::pickup::fallback_enabled(c.vm) => return Ok(Value::None),
+        Err(e) => return Err(e),
+    };
     update_ammo(c.vm, controller, definition, silent, &mut pool_value)?;
     Ok(Value::None)
 }
@@ -257,28 +261,53 @@ pub(crate) fn update_ammo(
 /// [`update_ammo`]'s preflight (module documentation): reads only.
 fn ammo_plan(vm: &Vm, controller: ObjRef, definition: ObjRef) -> Result<Vec<(ObjRef, &'static str, i32)>, VmError> {
     const WHAT: &str = AMMO_WHAT;
+    let fallback = crate::pickup::fallback_enabled(vm);
     if unloaded(vm, controller) {
+        if fallback {
+            return Ok(Vec::new());
+        }
         return Err(NotYet::not_ported("UpdateAmmoCounts: controller not loaded (a load is a write)", RECORD_GAPS).into());
     }
     if unloaded(vm, definition) {
+        if fallback {
+            return Ok(Vec::new());
+        }
         return Err(NotYet::not_ported("UpdateAmmoCounts: globals definition not loaded (a load is a write)", RECORD_GAPS).into());
     }
     let mut planned: Vec<(ObjRef, &'static str, i32)> = Vec::new();
     for (def_field, cache, kind) in AMMO {
-        let ammo = object_field(vm, definition, def_field, WHAT)?;
+        let ammo = match object_field(vm, definition, def_field, WHAT) {
+            Ok(a) => a,
+            Err(VmError::NotYet(_)) if fallback => continue,
+            Err(e) => return Err(e),
+        };
         let (cache_prop, _) = declared(vm, controller, cache, |k| matches!(k, PropKind::Float), "a float", WHAT)?;
-        let _ = float_field(vm, controller, cache, WHAT)?;
+        if let Err(e) = float_field(vm, controller, cache, WHAT) {
+            if fallback && matches!(e, VmError::NotYet(_)) {
+                continue;
+            }
+            return Err(e);
+        }
         vm.space.heap.check_write_in(&vm.space.classes, controller, PropAddr::scalar(cache_prop), &[], &Value::Float(0.0))?;
         if let Some(a) = ammo {
             if unloaded(vm, a) {
+                if fallback {
+                    continue;
+                }
                 return Err(NotYet::not_ported(AMMO_NOT_LOADED, RECORD_GAPS).into());
             }
             planned.push((a, cache, kind));
         }
     }
     // The lookups' own pre-write refusals, each against the state before the call (review r1 of #789).
-    for (ammo, _, _) in &planned {
-        ow_world::pools::controller_pool_preflight(vm, controller, Some(*ammo))?;
+    if fallback {
+        planned.retain(|(ammo, _, _)| {
+            !matches!(ow_world::pools::controller_pool_preflight(vm, controller, Some(*ammo)), Err(VmError::NotYet(_)))
+        });
+    } else {
+        for (ammo, _, _) in &planned {
+            ow_world::pools::controller_pool_preflight(vm, controller, Some(*ammo))?;
+        }
     }
     Ok(planned)
 }
@@ -293,10 +322,18 @@ fn ammo_commit(
     counters: ow_world::pools::Counters,
 ) -> Result<(), VmError> {
     const WHAT: &str = AMMO_WHAT;
+    let fallback = crate::pickup::fallback_enabled(vm);
     let mark = |vm: &Vm, e: VmError| ow_world::pools::after_counted_writes(vm, counters, e);
     for (ammo, cache, kind) in planned {
-        let value = lookup(vm, controller, ammo).map_err(|e| mark(vm, e))?;
+        let value = match lookup(vm, controller, ammo) {
+            Ok(v) => v,
+            Err(VmError::NotYet(_)) if fallback => continue,
+            Err(e) => return Err(mark(vm, e)),
+        };
         let old = float_field(vm, controller, cache, WHAT).map_err(|e| mark(vm, e))?;
+        if fallback && (!value.is_finite() || !old.is_finite()) {
+            continue;
+        }
         if value == old {
             continue;
         }
@@ -332,7 +369,7 @@ fn get_save_rotation(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if physics != rigid || object_field(vm, pickup, "CollisionComponent", WHAT)?.is_none() {
         return Ok(rotation);
     }
-    if vm.service::<AtRestBodyPose>().is_some() {
+    if vm.service::<AtRestBodyPose>().is_some() || crate::pickup::fallback_enabled(vm) {
         c.vm.log.push(AT_REST_LINE.to_string());
         return Ok(rotation);
     }
@@ -385,6 +422,7 @@ fn enum_value(vm: &Vm, o: ObjRef, field: &str, name: &str, what: &str) -> Result
 /// `IsDLCRequirementMet(Other)` (module documentation). Reads only.
 fn is_dlc_requirement_met(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WillowInventory.IsDLCRequirementMet";
+    let fallback = crate::pickup::fallback_enabled(c.vm);
     let item = c.this.ok_or_else(|| bad(WHAT, "called without an item"))?;
     let vm: &Vm = c.vm;
     let class = vm.space.heap.get(item)?.class;
@@ -393,10 +431,17 @@ fn is_dlc_requirement_met(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return Ok(Value::Bool(true));
     }
     if !native.as_deref().is_some_and(|n| DLC_BALANCE_CLASSES.iter().any(|c| n.eq_ignore_ascii_case(c))) {
+        if fallback {
+            // UNVERIFIED Off-mode First-Hour fallback: unmapped inventory class reports DLC requirement unmet.
+            return Ok(Value::Bool(false));
+        }
         let named = native.unwrap_or_else(|| ow_attr::eval::class_path(&vm.space, item));
         return Err(NotYet::not_ported(format!("{OTHER_INVENTORY} {named}"), RECORD_GAPS).into());
     }
     if unloaded(vm, item) {
+        if fallback {
+            return Ok(Value::Bool(false));
+        }
         return Err(NotYet::not_ported("IsDLCRequirementMet: receiver not loaded (a load is a write)", RECORD_GAPS).into());
     }
     if c.arg_count() > 0 {
@@ -413,23 +458,46 @@ fn is_dlc_requirement_met(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if !matches!(member, Some((_, d)) if d.array_dim == 1 && matches!(d.kind, PropKind::Object { .. })) {
         return Err(bad(WHAT, "DefinitionData declares no scalar BalanceDefinition object"));
     }
-    require_not_skipped(vm, item, "DefinitionData", WHAT)?;
+    if let Err(e) = require_not_skipped(vm, item, "DefinitionData", WHAT) {
+        if fallback && matches!(e, VmError::NotYet(_)) {
+            return Ok(Value::Bool(false));
+        }
+        return Err(e);
+    }
     let data = read(vm, item, "DefinitionData")?.ok_or_else(|| bad(WHAT, "the inventory item holds no DefinitionData"))?;
     let Some(balance) = object_of(&field(vm, &data, "BalanceDefinition")?, WHAT)? else {
         return Ok(Value::Bool(true));
     };
     if unloaded(vm, balance) {
+        if fallback {
+            return Ok(Value::Bool(false));
+        }
         return Err(NotYet::not_ported(BALANCE_NOT_LOADED, RECORD_GAPS).into());
     }
-    let Some(dlc_item_set) = object_field(vm, balance, "DlcItemSet", WHAT)? else {
+    let Some(dlc_item_set) = (match object_field(vm, balance, "DlcItemSet", WHAT) {
+        Ok(x) => x,
+        Err(VmError::NotYet(_)) if fallback => return Ok(Value::Bool(false)),
+        Err(e) => return Err(e),
+    }) else {
         return Ok(Value::Bool(true));
     };
     if unloaded(vm, dlc_item_set) {
+        if fallback {
+            return Ok(Value::Bool(false));
+        }
         return Err(NotYet::not_ported(DLC_SET_NOT_LOADED, RECORD_GAPS).into());
     }
-    let package_def = object_field(vm, dlc_item_set, "PackageDef", WHAT)?;
-    let license_mask = int_field(vm, dlc_item_set, "LicenseMask", WHAT)?;
-    if package_def.is_none() || license_mask == 0 {
+    let package_def = match object_field(vm, dlc_item_set, "PackageDef", WHAT) {
+        Ok(x) => x,
+        Err(VmError::NotYet(_)) if fallback => return Ok(Value::Bool(false)),
+        Err(e) => return Err(e),
+    };
+    let license_mask = match int_field(vm, dlc_item_set, "LicenseMask", WHAT) {
+        Ok(x) => x,
+        Err(VmError::NotYet(_)) if fallback => return Ok(Value::Bool(false)),
+        Err(e) => return Err(e),
+    };
+    if package_def.is_none() || license_mask == 0 || fallback {
         return Ok(Value::Bool(false));
     }
     Err(NotYet::layer_absent(DLC_ITEM_SET, DLC_ENTITLEMENT_LAYER, RECORD_GAPS).into())
@@ -438,27 +506,53 @@ fn is_dlc_requirement_met(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 /// `GetResourcePoolContext()` (module documentation). Reads only.
 fn get_resource_pool_context(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "WillowWeapon.GetResourcePoolContext";
+    let fallback = crate::pickup::fallback_enabled(c.vm);
     let weapon = c.this.ok_or_else(|| bad(WHAT, "called without a weapon"))?;
     let vm: &Vm = c.vm;
     if unloaded(vm, weapon) {
+        if fallback {
+            return Ok(Value::Object(None));
+        }
         return Err(NotYet::not_ported("GetResourcePoolContext: weapon not loaded (a load is a write)", RECORD_GAPS).into());
     }
-    let Some(instigator) = object_field(vm, weapon, "Instigator", WHAT)? else {
+    let Some(instigator) = (match object_field(vm, weapon, "Instigator", WHAT) {
+        Ok(x) => x,
+        Err(VmError::NotYet(_)) if fallback => return Ok(Value::Object(None)),
+        Err(e) => return Err(e),
+    }) else {
         return Ok(Value::Object(None));
     };
     if unloaded(vm, instigator) {
+        if fallback {
+            return Ok(Value::Object(None));
+        }
         return Err(NotYet::not_ported("GetResourcePoolContext: instigator not loaded (a load is a write)", RECORD_GAPS).into());
     }
-    if let Some(controller) = object_field(vm, instigator, "Controller", WHAT)? {
+    if let Some(controller) = match object_field(vm, instigator, "Controller", WHAT) {
+        Ok(x) => x,
+        Err(VmError::NotYet(_)) if fallback => return Ok(Value::Object(None)),
+        Err(e) => return Err(e),
+    } {
         return Ok(Value::Object(Some(controller)));
     }
-    let Some(vehicle) = object_field(vm, instigator, "DrivenVehicle", WHAT)? else {
+    let Some(vehicle) = (match object_field(vm, instigator, "DrivenVehicle", WHAT) {
+        Ok(x) => x,
+        Err(VmError::NotYet(_)) if fallback => return Ok(Value::Object(None)),
+        Err(e) => return Err(e),
+    }) else {
         return Ok(Value::Object(None));
     };
     if unloaded(vm, vehicle) {
+        if fallback {
+            return Ok(Value::Object(None));
+        }
         return Err(NotYet::not_ported("GetResourcePoolContext: driven vehicle not loaded (a load is a write)", RECORD_GAPS).into());
     }
-    Ok(Value::Object(object_field(vm, vehicle, "Controller", WHAT)?))
+    match object_field(vm, vehicle, "Controller", WHAT) {
+        Ok(x) => Ok(Value::Object(x)),
+        Err(VmError::NotYet(_)) if fallback => Ok(Value::Object(None)),
+        Err(e) => Err(e),
+    }
 }
 
 /// `EvaluateExpressions(Mode, ContextSource, Expressions, OptionalOverrideContextSource)` (module documentation).

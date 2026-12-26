@@ -158,9 +158,15 @@ fn plan(vm: &Vm, collection: ObjRef) -> Result<Vec<Entry>, VmError> {
         let (e, fx) = (object(expression, "Expression")?, object(effect, "ParticleEffect")?);
         if let Some(e) = e {
             if vm.defs.is_failed(&vm.space, e) {
+                if super::fallback_enabled(vm) {
+                    continue;
+                }
                 return Err(bad(what, "an entry's evaluator failed to load"));
             }
             if vm.defs.is_unloaded(&vm.space, e) {
+                if super::fallback_enabled(vm) {
+                    continue;
+                }
                 return Err(NotYet::layer_absent(EVALUATOR_NOT_LOADED, DEFS_LAYER, RECORD).into());
             }
         }
@@ -455,20 +461,41 @@ fn evaluate_guarded(vm: &mut Vm, evaluator: ObjRef, context: Option<ObjRef>) -> 
 
 /// The native's body (module documentation).
 pub fn get_particle_effect(vm: &mut Vm, collection: ObjRef, context: Option<ObjRef>) -> Result<Option<ObjRef>, VmError> {
+    let fallback = super::fallback_enabled(vm);
     let start = counters(vm);
-    let entries = plan(vm, collection)?;
-    for &(e, _) in &entries {
-        if let Some(e) = e {
-            check_dispatch(vm, e, context)?;
+    let entries = match plan(vm, collection) {
+        Ok(entries) => entries,
+        Err(VmError::NotYet(_)) if fallback => {
+            // UNVERIFIED Off-mode First-Hour fallback: unloaded collection/evaluator yields no effect cleanly.
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let mut ready = Vec::with_capacity(entries.len());
+    for (e, fx) in entries {
+        if let Some(eval) = e {
+            match check_dispatch(vm, eval, context) {
+                Ok(()) => ready.push((Some(eval), fx)),
+                Err(VmError::NotYet(_)) if fallback => {
+                    // UNVERIFIED Off-mode First-Hour fallback: skip unready/unproven evaluator entry and continue.
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            ready.push((None, fx));
         }
     }
-    for (expression, effect) in entries {
+    for (expression, effect) in ready {
         let Some(evaluator) = expression else {
             return Ok(effect);
         };
         if counters(vm) != start
             && let Err(e) = check_dispatch(vm, evaluator, context)
         {
+            if matches!(e, VmError::NotYet(_)) && fallback {
+                continue;
+            }
             return Err(match e {
                 VmError::NotYet(n) => n.after_partial_writes().into(),
                 other => other,
@@ -477,6 +504,7 @@ pub fn get_particle_effect(vm: &mut Vm, collection: ObjRef, context: Option<ObjR
         match evaluate_guarded(vm, evaluator, context) {
             Ok(true) => return Ok(effect),
             Ok(false) => {}
+            Err(VmError::NotYet(_)) if fallback => continue,
             Err(VmError::NotYet(n)) if counters(vm) != start => return Err(n.after_partial_writes().into()),
             Err(e) => return Err(e),
         }

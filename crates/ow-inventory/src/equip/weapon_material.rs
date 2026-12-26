@@ -384,7 +384,7 @@ fn target_vector_layout(
     let (value, color_kind) = req("ParameterValue", &|k| matches!(k, PropKind::Struct(_)))?;
     req("ExpressionGUID", &|k| matches!(k, PropKind::Struct(_)))?;
     let PropKind::Struct(color_ty) = color_kind else {
-        unreachable!("checked as struct");
+        return Err(bad(WHAT, "VectorParameterValues entry.ParameterValue is not a struct"));
     };
     let color = color_slots(vm, color_ty, "VectorParameterValues entry.ParameterValue")?;
     let time_varying = if kind == InstanceKind::TimeVarying {
@@ -543,7 +543,14 @@ fn preflight(vm: &Vm, weapon: Option<ObjRef>, mesh: Option<ObjRef>, data: &Value
             resident(vm, m)?;
             Some(m)
         }
-        (None, Some(mesh_comp)) => fallback_mesh_material(vm, mesh_comp)?,
+        (None, Some(mesh_comp)) => match fallback_mesh_material(vm, mesh_comp) {
+            Ok(m) => m,
+            Err(VmError::NotYet(_)) if super::fallback_enabled(vm) => {
+                // UNVERIFIED Off-mode First-Hour fallback: non-skeletal/unloaded fallback mesh yields no parent.
+                None
+            }
+            Err(e) => return Err(e),
+        },
         (None, None) => None,
     };
     // 5. MaterialClass validation, abstract / null-weapon checks, CDO readiness, instance kind, Parent check.
@@ -601,8 +608,18 @@ fn preflight(vm: &Vm, weapon: Option<ObjRef>, mesh: Option<ObjRef>, data: &Value
         let Some(part) = data_object(vm, data, slot)? else {
             continue;
         };
-        resident(vm, part)?;
-        collect_part_vector_params(vm, part, &mut collected)?;
+        if let Err(e) = resident(vm, part) {
+            if matches!(e, VmError::NotYet(_)) && super::fallback_enabled(vm) {
+                continue;
+            }
+            return Err(e);
+        }
+        if let Err(e) = collect_part_vector_params(vm, part, &mut collected) {
+            if matches!(e, VmError::NotYet(_)) && super::fallback_enabled(vm) {
+                continue;
+            }
+            return Err(e);
+        }
     }
     let vector_params = if !collected.is_empty() && matches!(kind, InstanceKind::Constant | InstanceKind::TimeVarying) {
         plan_vector_params(vm, class, default_obj, kind, &collected)?
@@ -633,7 +650,14 @@ fn native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let weapon = object(c.arg(0)?, "Weapon")?;
     let mesh = object(c.arg(1)?, "Mesh")?;
     let data = c.arg(2)?.clone();
-    let Some(plan) = preflight(c.vm, weapon, mesh, &data)? else {
+    let Some(plan) = (match preflight(c.vm, weapon, mesh, &data) {
+        Ok(p) => p,
+        Err(VmError::NotYet(_)) if super::fallback_enabled(c.vm) => {
+            // UNVERIFIED Off-mode First-Hour fallback: return None write-free when material/class/CDO is unready.
+            return Ok(Value::Object(None));
+        }
+        Err(e) => return Err(e),
+    }) else {
         return Ok(Value::Object(None));
     };
     let entry = marks(c.vm);

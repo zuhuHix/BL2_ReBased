@@ -273,10 +273,14 @@ fn struct_named(vm: &Vm, s: StructId, short: &str) -> bool {
 /// `class.name`: a dynamic array of the struct named `short`; the struct.
 fn structs(vm: &Vm, class: ClassId, name: &str, short: &str) -> Result<StructId, Walk> {
     match declared(vm, class, name)? {
-        (PropKind::Array(inner), 1) if matches!(*inner, PropKind::Struct(s) if struct_named(vm, s, short)) => {
-            let PropKind::Struct(s) = *inner else { unreachable!() };
-            Ok(s)
-        }
+        (PropKind::Array(inner), 1) => match *inner {
+            PropKind::Struct(s) if struct_named(vm, s, short) => Ok(s),
+            other => Err(schema(format!(
+                "{}.{name} is (Array({other:?}), 1), not an array of {short}",
+                class_name(vm, class)
+            ))
+            .into()),
+        },
         other => Err(schema(format!("{}.{name} is {other:?}, not an array of {short}", class_name(vm, class))).into()),
     }
 }
