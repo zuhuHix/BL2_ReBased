@@ -12,6 +12,7 @@
 pub mod bl2_sav;
 pub mod campaign;
 pub mod model;
+pub mod profile;
 
 pub use campaign::{
     CampaignChapter, CampaignCodecError, CampaignSaveState, MissionSaveRecord, MissionSaveStatus,
@@ -21,6 +22,11 @@ pub use campaign::{
 pub use model::{
     PlayerSaveGame, SaveError, decode_host_session, read_host_session_file,
     write_host_session_file,
+};
+pub use profile::{
+    MAX_COSMETIC_ID_LEN, MAX_GOLDEN_KEYS, MAX_PROFILE_BYTES, MAX_UNLOCKED_COSMETICS,
+    PROFILE_BADASS_STAT_COUNT, PROFILE_MAGIC, PROFILE_VERSION, PlayerProfile, SECRET_STASH_SLOTS,
+    decode_profile, encode_profile, read_profile_file, write_profile_file,
 };
 
 #[cfg(test)]
