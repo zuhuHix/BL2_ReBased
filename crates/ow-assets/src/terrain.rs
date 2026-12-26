@@ -704,7 +704,10 @@ impl DecodedTerrain {
         };
         let ww = alpha.weight_width;
         let wh = alpha.weight_height;
-        if ww == 0 || wh == 0 || map.len() != ww.saturating_mul(wh) {
+        let Some(expected_len) = ww.checked_mul(wh) else {
+            return 0.0;
+        };
+        if ww == 0 || wh == 0 || map.len() != expected_len {
             return 0.0;
         }
         let tess = self.weightmap_tessellation.max(1) as f64;
@@ -716,10 +719,18 @@ impl DecodedTerrain {
         let y1 = (y0 + 1).min(wh - 1);
         let fx = gx - x0 as f64;
         let fy = gy - y0 as f64;
-        let s00 = f64::from(map[y0 * ww + x0]) / 255.0;
-        let s10 = f64::from(map[y0 * ww + x1]) / 255.0;
-        let s01 = f64::from(map[y1 * ww + x0]) / 255.0;
-        let s11 = f64::from(map[y1 * ww + x1]) / 255.0;
+        let sample_at = |sx: usize, sy: usize| -> Option<f64> {
+            let idx = sy.checked_mul(ww)?.checked_add(sx)?;
+            map.get(idx).map(|&b| f64::from(b) / 255.0)
+        };
+        let (Some(s00), Some(s10), Some(s01), Some(s11)) = (
+            sample_at(x0, y0),
+            sample_at(x1, y0),
+            sample_at(x0, y1),
+            sample_at(x1, y1),
+        ) else {
+            return 0.0;
+        };
         let val = ((1.0 - fy) * ((1.0 - fx) * s00 + fx * s10)
             + fy * ((1.0 - fx) * s01 + fx * s11))
             .clamp(0.0, 1.0);
@@ -1729,7 +1740,13 @@ pub fn decode_terrain(package: &Package, export_index: i32) -> Result<DecodedTer
             found: heights_len,
         });
     }
-    let mut heights = Vec::with_capacity(sample_count);
+    let mut heights = Vec::new();
+    heights
+        .try_reserve_exact(sample_count)
+        .map_err(|_| TerrainError::SampleBudgetExceeded {
+            samples: sample_count,
+            limit: MAX_SAMPLES,
+        })?;
     for _ in 0..sample_count {
         heights.push(read_u16_le(&mut r, "Heights sample")?);
     }
@@ -1832,7 +1849,13 @@ fn decode_alpha_maps_slice(
     if !count_ok {
         return None;
     }
-    let mut maps = Vec::with_capacity(header_layers);
+    let remaining = payload.len().saturating_sub(r.pos());
+    let per_map_bytes = count.checked_add(4)?;
+    if header_layers > remaining / per_map_bytes {
+        return None;
+    }
+    let mut maps = Vec::new();
+    maps.try_reserve_exact(header_layers).ok()?;
     for _ in 0..header_layers {
         let len = r.u32().ok()? as usize;
         if len != count {
@@ -1870,7 +1893,13 @@ fn decode_weighted_materials_slice(
     if entry_count == 0 || entry_count > MAX_WEIGHTED_MATERIALS {
         return None;
     }
-    let mut entries = Vec::with_capacity(entry_count);
+    let remaining = payload.len().saturating_sub(r.pos());
+    let min_entry_bytes = count.checked_add(20)?;
+    if entry_count > remaining / min_entry_bytes {
+        return None;
+    }
+    let mut entries = Vec::new();
+    entries.try_reserve_exact(entry_count).ok()?;
     for _ in 0..entry_count {
         let data_len = r.u32().ok()? as usize;
         if data_len != count {
@@ -1927,14 +1956,40 @@ pub fn verify_weightmap_bytes(
             "PF_G8 pixel buffer size mismatch",
         ));
     }
+    let expected_entry = entry
+        .size_x
+        .checked_mul(entry.size_y)
+        .ok_or(TerrainError::WeightmapVerificationFailed("weight dimensions overflow"))?;
+    if entry.data.len() != expected_entry {
+        return Err(TerrainError::WeightmapVerificationFailed(
+            "weight entry buffer size mismatch",
+        ));
+    }
     if texture_width < entry.size_x || texture_height < entry.size_y {
         return Err(TerrainError::WeightmapVerificationFailed(
             "weight grid exceeds weightmap texture dimensions",
         ));
     }
     for y in 0..entry.size_y {
-        let src_row = &g8_pixels[y * texture_width..y * texture_width + entry.size_x];
-        let dst_row = &entry.data[y * entry.size_x..(y + 1) * entry.size_x];
+        let src_start = y
+            .checked_mul(texture_width)
+            .ok_or(TerrainError::WeightmapVerificationFailed("texture row overflow"))?;
+        let src_end = src_start
+            .checked_add(entry.size_x)
+            .ok_or(TerrainError::WeightmapVerificationFailed("texture row overflow"))?;
+        let dst_start = y
+            .checked_mul(entry.size_x)
+            .ok_or(TerrainError::WeightmapVerificationFailed("weight row overflow"))?;
+        let dst_end = dst_start
+            .checked_add(entry.size_x)
+            .ok_or(TerrainError::WeightmapVerificationFailed("weight row overflow"))?;
+        let src_row = g8_pixels
+            .get(src_start..src_end)
+            .ok_or(TerrainError::WeightmapVerificationFailed("texture row out of bounds"))?;
+        let dst_row = entry
+            .data
+            .get(dst_start..dst_end)
+            .ok_or(TerrainError::WeightmapVerificationFailed("weight row out of bounds"))?;
         if src_row != dst_row {
             return Err(TerrainError::WeightmapVerificationFailed(
                 "cooked WeightedMaterials bytes differ from PF_G8 texture",
@@ -1987,7 +2042,13 @@ pub fn decode_terrain_component(
             what: "component bounds nodes",
         });
     }
-    let mut nodes = Vec::with_capacity(count);
+    let mut nodes = Vec::new();
+    nodes
+        .try_reserve_exact(count)
+        .map_err(|_| TerrainError::SampleBudgetExceeded {
+            samples: count,
+            limit: MAX_SAMPLES,
+        })?;
     for i in 0..count {
         let min_x = read_f32_le(&mut r, "node bounds")?;
         let min_y = read_f32_le(&mut r, "node bounds")?;
@@ -2185,7 +2246,13 @@ pub fn decode_component_geometry(
     {
         return Err(TerrainError::UnsupportedIndexStrip);
     }
-    let mut indices = Vec::with_capacity(strip_count);
+    let mut indices = Vec::new();
+    indices
+        .try_reserve_exact(strip_count)
+        .map_err(|_| TerrainError::SampleBudgetExceeded {
+            samples: strip_count,
+            limit: MAX_SAMPLES,
+        })?;
     for _ in 0..strip_count {
         let idx = read_u16_le(&mut r, "strip index")?;
         if usize::from(idx) >= vertex_count {
@@ -2224,7 +2291,9 @@ pub fn decode_component_geometry(
     let mut cells = Vec::new();
     for cy in 0..sy {
         for cx in 0..sx {
-            let flag = terrain.info_data[(y0 + cy) * terrain.width + (x0 + cx)];
+            let flag = terrain
+                .info_at(x0 + cx, y0 + cy)
+                .ok_or(TerrainError::SectionOutOfBounds)?;
             let tris = cell_tris.remove(&(cx, cy));
             if flag & INFO_FLAG_HOLE != 0 {
                 if tris.is_some() {
@@ -2365,7 +2434,14 @@ pub fn validate_component_bounds(
     let mut max_h = 0u16;
     for yy in y0..=y0 + sy {
         for xx in x0..=x0 + sx {
-            let h = terrain.heights[yy * terrain.width + xx];
+            let idx = yy
+                .checked_mul(terrain.width)
+                .and_then(|r| r.checked_add(xx))
+                .ok_or(TerrainError::SectionOutOfBounds)?;
+            let h = *terrain
+                .heights
+                .get(idx)
+                .ok_or(TerrainError::SectionOutOfBounds)?;
             if h < min_h {
                 min_h = h;
             }
@@ -2873,7 +2949,9 @@ fn resolve_weight_channels<'a>(
     terrain: &'a DecodedTerrain,
     resolved_layers: &[ResolvedTerrainLayer],
 ) -> (WeightSource, Vec<WeightChannel<'a>>) {
-    let weight_len = terrain.weight_width * terrain.weight_height;
+    let Some(weight_len) = terrain.weight_width.checked_mul(terrain.weight_height) else {
+        return (WeightSource::SingleLayerFallback, Vec::new());
+    };
 
     // 1. Primary: cooked WeightedMaterials (corroborated on all 8 installed Sanctuary terrains).
     if let Some(ref weighted) = terrain.weighted_materials {
@@ -2978,16 +3056,27 @@ fn resolve_weight_channels<'a>(
 /// finite-difference patch tangents through `affine` (handles rotation, non-uniform scale, and
 /// mirroring).
 fn vertex_world_normal(terrain: &DecodedTerrain, affine: &Affine, x: usize, y: usize) -> [f32; 3] {
+    if terrain.width == 0 || terrain.height == 0 {
+        return [0.0, 0.0, 1.0];
+    }
     let xl = x.saturating_sub(1);
-    let xr = (x + 1).min(terrain.width - 1);
+    let xr = x.saturating_add(1).min(terrain.width - 1);
     let yl = y.saturating_sub(1);
-    let yr = (y + 1).min(terrain.height - 1);
+    let yr = y.saturating_add(1).min(terrain.height - 1);
     let dx_span = (xr - xl).max(1) as f64;
     let dy_span = (yr - yl).max(1) as f64;
-    let h_xl = f64::from(terrain.heights[y * terrain.width + xl]);
-    let h_xr = f64::from(terrain.heights[y * terrain.width + xr]);
-    let h_yl = f64::from(terrain.heights[yl * terrain.width + x]);
-    let h_yr = f64::from(terrain.heights[yr * terrain.width + x]);
+    let height_at = |hx: usize, hy: usize| -> Option<f64> {
+        let idx = hy.checked_mul(terrain.width)?.checked_add(hx)?;
+        terrain.heights.get(idx).map(|&h| f64::from(h))
+    };
+    let (Some(h_xl), Some(h_xr), Some(h_yl), Some(h_yr)) = (
+        height_at(xl, y),
+        height_at(xr, y),
+        height_at(x, yl),
+        height_at(x, yr),
+    ) else {
+        return [0.0, 0.0, 1.0];
+    };
     let dz_dx = (h_xr - h_xl) / (HEIGHT_SCALE * dx_span);
     let dz_dy = (h_yr - h_yl) / (HEIGHT_SCALE * dy_span);
 
@@ -3138,15 +3227,25 @@ fn build_section_mesh(
         }
     }
 
-    let mut vertices = Vec::with_capacity(vertex_count);
+    let mut vertices = Vec::new();
+    vertices
+        .try_reserve_exact(vertex_count)
+        .map_err(|_| TerrainError::SampleBudgetExceeded {
+            samples: vertex_count,
+            limit: MAX_SAMPLES,
+        })?;
     let mut bounds_min = [f32::INFINITY; 3];
     let mut bounds_max = [f32::NEG_INFINITY; 3];
     let tess = terrain.weightmap_tessellation;
 
     for vy in y0..y0 + lh {
-        let wy = vy * tess;
+        let wy = vy
+            .checked_mul(tess)
+            .ok_or(TerrainError::SectionOutOfBounds)?;
         for vx in x0..x0 + lw {
-            let wx = vx * tess;
+            let wx = vx
+                .checked_mul(tess)
+                .ok_or(TerrainError::SectionOutOfBounds)?;
             let local_z = terrain
                 .local_z(vx, vy)
                 .ok_or(TerrainError::SectionOutOfBounds)?;
@@ -3168,9 +3267,11 @@ fn build_section_mesh(
             } else {
                 for (slot, &ci) in selected_indices.iter().enumerate() {
                     layer_indices[slot] = slot as u32;
-                    let sample = all_channels[ci]
-                        .data
-                        .get(wy * terrain.weight_width + wx)
+                    let w_idx = wy
+                        .checked_mul(terrain.weight_width)
+                        .and_then(|r| r.checked_add(wx));
+                    let sample = w_idx
+                        .and_then(|i| all_channels.get(ci)?.data.get(i))
                         .copied()
                         .unwrap_or(0);
                     raw_weights[slot] = f64::from(sample) / 255.0;
@@ -3211,7 +3312,16 @@ fn build_section_mesh(
     }
 
     let total_section_cells = sx.checked_mul(sy).ok_or(TerrainError::SectionOutOfBounds)?;
-    let mut indices = Vec::with_capacity(total_section_cells.saturating_mul(6));
+    let index_cap = total_section_cells
+        .checked_mul(6)
+        .ok_or(TerrainError::SectionOutOfBounds)?;
+    let mut indices = Vec::new();
+    indices
+        .try_reserve_exact(index_cap)
+        .map_err(|_| TerrainError::SampleBudgetExceeded {
+            samples: index_cap,
+            limit: MAX_SAMPLES,
+        })?;
     let mut visible_cells = 0usize;
 
     if let Some(cells) = explicit_cells {
@@ -3235,7 +3345,9 @@ fn build_section_mesh(
     } else {
         for cy in y0..y0 + sy {
             for cx in x0..x0 + sx {
-                let flag = terrain.info_data[cy * terrain.width + cx];
+                let flag = terrain
+                    .info_at(cx, cy)
+                    .ok_or(TerrainError::SectionOutOfBounds)?;
                 if flag & INFO_FLAG_HOLE != 0 {
                     continue;
                 }
@@ -3333,7 +3445,13 @@ pub fn decode_terrain_mesh(package: &Package, export_index: i32) -> Result<Terra
     let terrain = decode_terrain(package, export_index)?;
     let layers = resolve_terrain_layers(package, &terrain)?;
     if !terrain.components.is_empty() {
-        let mut geometries = Vec::with_capacity(terrain.components.len());
+        let mut geometries = Vec::new();
+        geometries
+            .try_reserve_exact(terrain.components.len())
+            .map_err(|_| TerrainError::SampleBudgetExceeded {
+                samples: terrain.components.len(),
+                limit: MAX_SAMPLES,
+            })?;
         for &comp_ref in &terrain.components {
             let comp = decode_terrain_component(package, comp_ref)?;
             let geom = decode_component_geometry(package, &terrain, &comp)?;

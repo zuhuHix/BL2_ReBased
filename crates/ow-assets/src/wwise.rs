@@ -303,7 +303,7 @@ impl<K: Ord, V> SortedIndex<K, V> {
         self.entries
             .binary_search_by(|(k, _)| k.cmp(key))
             .ok()
-            .map(|idx| &self.entries[idx].1)
+            .and_then(|idx| self.entries.get(idx).map(|e| &e.1))
     }
 
     fn contains_key(&self, key: &K) -> bool {
@@ -365,8 +365,9 @@ impl EventBankIndex {
 
     fn get(&self, event_id: u32) -> Option<&[usize]> {
         let idx = self.spans.binary_search_by_key(&event_id, |&(id, _, _)| id).ok()?;
-        let (_, start, len) = self.spans[idx];
-        Some(&self.bank_indices[start..start + len])
+        let &(_, start, len) = self.spans.get(idx)?;
+        let end = start.checked_add(len)?;
+        self.bank_indices.get(start..end)
     }
 }
 
@@ -870,20 +871,58 @@ impl PckArchive {
             context: "AKPK tables",
             detail: "table buffer too large for platform".to_string(),
         })?;
-        let mut tables = vec![0u8; tables_len];
+        let mut tables = alloc_zeroed_buf(tables_len, "AKPK tables")?;
         reader
             .read_exact(&mut tables)
             .map_err(|source| WwiseError::Io { path: path.to_path_buf(), source })?;
 
-        let lang_len = lang_size as usize;
-        let bank_len = bank_size as usize;
-        let sound_len = sound_size as usize;
-        let ext_len = ext_size as usize;
+        let lang_len = usize::try_from(lang_size).map_err(|_| WwiseError::Malformed {
+            context: "AKPK tables",
+            detail: "language table size overflow".to_string(),
+        })?;
+        let bank_len = usize::try_from(bank_size).map_err(|_| WwiseError::Malformed {
+            context: "AKPK tables",
+            detail: "bank table size overflow".to_string(),
+        })?;
+        let sound_len = usize::try_from(sound_size).map_err(|_| WwiseError::Malformed {
+            context: "AKPK tables",
+            detail: "streaming table size overflow".to_string(),
+        })?;
+        let ext_len = usize::try_from(ext_size).map_err(|_| WwiseError::Malformed {
+            context: "AKPK tables",
+            detail: "externals table size overflow".to_string(),
+        })?;
 
-        let lang_slice = &tables[0..lang_len];
-        let bank_slice = &tables[lang_len..lang_len + bank_len];
-        let sound_slice = &tables[lang_len + bank_len..lang_len + bank_len + sound_len];
-        let ext_slice = &tables[lang_len + bank_len + sound_len..lang_len + bank_len + sound_len + ext_len];
+        let bank_start = lang_len;
+        let sound_start = bank_start.checked_add(bank_len).ok_or_else(|| WwiseError::Malformed {
+            context: "AKPK tables",
+            detail: "bank table end overflow".to_string(),
+        })?;
+        let ext_start = sound_start.checked_add(sound_len).ok_or_else(|| WwiseError::Malformed {
+            context: "AKPK tables",
+            detail: "streaming table end overflow".to_string(),
+        })?;
+        let ext_end = ext_start.checked_add(ext_len).ok_or_else(|| WwiseError::Malformed {
+            context: "AKPK tables",
+            detail: "externals table end overflow".to_string(),
+        })?;
+
+        let lang_slice = tables.get(0..bank_start).ok_or_else(|| WwiseError::Malformed {
+            context: "AKPK tables",
+            detail: "language table slice out of bounds".to_string(),
+        })?;
+        let bank_slice = tables.get(bank_start..sound_start).ok_or_else(|| WwiseError::Malformed {
+            context: "AKPK tables",
+            detail: "bank table slice out of bounds".to_string(),
+        })?;
+        let sound_slice = tables.get(sound_start..ext_start).ok_or_else(|| WwiseError::Malformed {
+            context: "AKPK tables",
+            detail: "streaming table slice out of bounds".to_string(),
+        })?;
+        let ext_slice = tables.get(ext_start..ext_end).ok_or_else(|| WwiseError::Malformed {
+            context: "AKPK tables",
+            detail: "externals table slice out of bounds".to_string(),
+        })?;
 
         let languages = parse_language_map(lang_slice)?;
         let banks = parse_entry_table("AKPK bank table", bank_slice, header_end, file_size)?;
@@ -971,7 +1010,7 @@ impl PckArchive {
             let idx = self.inner.banks.partition_point(|e| e.id < bank_id);
             self.inner.banks.get(idx).filter(|e| e.id == bank_id)
         } else {
-            self.inner.bank_index.get(&bank_id).map(|&idx| &self.inner.banks[idx])
+            self.inner.bank_index.get(&bank_id).and_then(|&idx| self.inner.banks.get(idx))
         }
     }
 
@@ -980,7 +1019,7 @@ impl PckArchive {
             let idx = self.inner.streams.partition_point(|e| e.id < source_id);
             self.inner.streams.get(idx).filter(|e| e.id == source_id)
         } else {
-            self.inner.stream_index.get(&source_id).map(|&idx| &self.inner.streams[idx])
+            self.inner.stream_index.get(&source_id).and_then(|&idx| self.inner.streams.get(idx))
         }
     }
 
@@ -992,7 +1031,7 @@ impl PckArchive {
             self.inner
                 .external_index
                 .get(&external_id)
-                .map(|&idx| &self.inner.externals[idx])
+                .and_then(|&idx| self.inner.externals.get(idx))
         }
     }
 
@@ -1015,7 +1054,11 @@ impl PckArchive {
         })?;
         file.seek(SeekFrom::Start(offset))
             .map_err(|source| WwiseError::Io { path: self.path.clone(), source })?;
-        let mut buf = vec![0u8; size as usize];
+        let buf_len = usize::try_from(size).map_err(|_| WwiseError::Malformed {
+            context: "AKPK read_range",
+            detail: "range size overflow".to_string(),
+        })?;
+        let mut buf = alloc_zeroed_buf(buf_len, "AKPK read_range")?;
         file.read_exact(&mut buf)
             .map_err(|source| WwiseError::Io { path: self.path.clone(), source })?;
         Ok(buf)
@@ -1451,10 +1494,14 @@ impl WwiseBank {
         let mut pos = 0u64;
         let mut cur_pos: Option<u64> = None;
         while pos < bank_size {
-            if pos + 8 > bank_size {
+            let header_end = pos.checked_add(8).ok_or_else(|| WwiseError::Malformed {
+                context: "BNK chunk header",
+                detail: "chunk header offset overflow".to_string(),
+            })?;
+            if header_end > bank_size {
                 return Err(WwiseError::Truncated {
                     context: "BNK chunk header",
-                    needed: pos + 8,
+                    needed: header_end,
                     available: bank_size,
                 });
             }
@@ -1474,7 +1521,7 @@ impl WwiseBank {
             cur_pos = target.checked_add(8);
             let tag = [ch[0], ch[1], ch[2], ch[3]];
             let chunk_len = read_u32_le(&ch, 4);
-            let payload_start = pos + 8;
+            let payload_start = header_end;
             let payload_end = payload_start.checked_add(u64::from(chunk_len)).ok_or_else(|| {
                 WwiseError::Malformed {
                     context: "BNK chunk",
@@ -1508,7 +1555,11 @@ impl WwiseBank {
                     saw_bkhd = true;
                 }
                 b"DIDX" => {
-                    scratch.resize(chunk_len as usize, 0);
+                    let len = usize::try_from(chunk_len).map_err(|_| WwiseError::Malformed {
+                        context: "DIDX chunk",
+                        detail: "chunk size overflow".to_string(),
+                    })?;
+                    resize_scratch_checked(scratch, len, "DIDX chunk")?;
                     reader
                         .read_exact(scratch)
                         .map_err(|source| WwiseError::Io { path: path.to_path_buf(), source })?;
@@ -1519,7 +1570,11 @@ impl WwiseBank {
                     data_offset = Some(payload_start);
                     data_size = chunk_len;
                     if load_data {
-                        let mut buf = vec![0u8; chunk_len as usize];
+                        let len = usize::try_from(chunk_len).map_err(|_| WwiseError::Malformed {
+                            context: "DATA chunk",
+                            detail: "chunk size overflow".to_string(),
+                        })?;
+                        let mut buf = alloc_zeroed_buf(len, "DATA chunk")?;
                         reader
                             .read_exact(&mut buf)
                             .map_err(|source| WwiseError::Io { path: path.to_path_buf(), source })?;
@@ -1528,7 +1583,11 @@ impl WwiseBank {
                     }
                 }
                 b"HIRC" => {
-                    scratch.resize(chunk_len as usize, 0);
+                    let len = usize::try_from(chunk_len).map_err(|_| WwiseError::Malformed {
+                        context: "HIRC chunk",
+                        detail: "chunk size overflow".to_string(),
+                    })?;
+                    resize_scratch_checked(scratch, len, "HIRC chunk")?;
                     reader
                         .read_exact(scratch)
                         .map_err(|source| WwiseError::Io { path: path.to_path_buf(), source })?;
@@ -1549,7 +1608,11 @@ impl WwiseBank {
                     )?;
                 }
                 b"STID" => {
-                    scratch.resize(chunk_len as usize, 0);
+                    let len = usize::try_from(chunk_len).map_err(|_| WwiseError::Malformed {
+                        context: "STID chunk",
+                        detail: "chunk size overflow".to_string(),
+                    })?;
+                    resize_scratch_checked(scratch, len, "STID chunk")?;
                     reader
                         .read_exact(scratch)
                         .map_err(|source| WwiseError::Io { path: path.to_path_buf(), source })?;
@@ -1634,8 +1697,18 @@ impl WwiseBank {
             context: "WwiseBank::read_in_bank_wem",
             detail: "bank metadata was parsed without loading DATA; read through WwiseAudioStore::read_wem".to_string(),
         })?;
-        let start = entry.offset as usize;
-        let end = start + entry.size as usize;
+        let start = usize::try_from(entry.offset).map_err(|_| WwiseError::Malformed {
+            context: "DATA slice",
+            detail: "DIDX offset overflow".to_string(),
+        })?;
+        let size = usize::try_from(entry.size).map_err(|_| WwiseError::Malformed {
+            context: "DATA slice",
+            detail: "DIDX size overflow".to_string(),
+        })?;
+        let end = start.checked_add(size).ok_or_else(|| WwiseError::Malformed {
+            context: "DATA slice",
+            detail: "DIDX end overflow".to_string(),
+        })?;
         data.get(start..end).ok_or(WwiseError::Truncated {
             context: "DATA slice",
             needed: end as u64,
@@ -1967,7 +2040,7 @@ fn load_pck_banks_cached(pck: &PckArchive) -> Result<Vec<Arc<WwiseBank>>, WwiseE
             let chunk_size = by_offset.len().div_ceil(worker_count);
             let pck_path = pck.path();
 
-            let chunk_results: Vec<Vec<(usize, Result<WwiseBank, WwiseError>)>> =
+            let chunk_results: Result<Vec<Vec<(usize, Result<WwiseBank, WwiseError>)>>, WwiseError> =
                 std::thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(worker_count);
                     for chunk in by_offset.chunks(chunk_size) {
@@ -1990,7 +2063,16 @@ fn load_pck_banks_cached(pck: &PckArchive) -> Result<Vec<Arc<WwiseBank>>, WwiseE
                             };
                             let mut scratch = Vec::new();
                             for &idx in chunk {
-                                let entry = entries[idx];
+                                let Some(&entry) = entries.get(idx) else {
+                                    out.push((
+                                        idx,
+                                        Err(WwiseError::Malformed {
+                                            context: "load_pck_banks_cached",
+                                            detail: "bank index out of bounds".to_string(),
+                                        }),
+                                    ));
+                                    continue;
+                                };
                                 let res = WwiseBank::parse_from_reader_with_scratch(
                                     &mut file,
                                     entry.offset,
@@ -2004,11 +2086,19 @@ fn load_pck_banks_cached(pck: &PckArchive) -> Result<Vec<Arc<WwiseBank>>, WwiseE
                             out
                         }));
                     }
-                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    let mut results = Vec::with_capacity(handles.len());
+                    for h in handles {
+                        let batch = h.join().map_err(|_| WwiseError::Malformed {
+                            context: "load_pck_banks_cached",
+                            detail: "bank parse worker panicked".to_string(),
+                        })?;
+                        results.push(batch);
+                    }
+                    Ok(results)
                 });
 
             let mut all_items: Vec<(usize, Result<WwiseBank, WwiseError>)> =
-                chunk_results.into_iter().flatten().collect();
+                chunk_results?.into_iter().flatten().collect();
             all_items.sort_unstable_by_key(|(idx, _)| *idx);
             for (idx, res) in all_items {
                 newly_parsed.push((idx, Arc::new(res?)));
@@ -2053,11 +2143,21 @@ fn load_pck_banks_cached(pck: &PckArchive) -> Result<Vec<Arc<WwiseBank>>, WwiseE
         }
 
         for (idx, bank) in newly_parsed {
-            resolved[idx] = Some(bank);
+            if let Some(slot) = resolved.get_mut(idx) {
+                *slot = Some(bank);
+            }
         }
     }
 
-    Ok(resolved.into_iter().map(|b| b.expect("every bank slot resolved")).collect())
+    resolved
+        .into_iter()
+        .map(|b| {
+            b.ok_or_else(|| WwiseError::Malformed {
+                context: "load_pck_banks_cached",
+                detail: "missing resolved bank slot".to_string(),
+            })
+        })
+        .collect()
 }
 
 /// Loads one bank's metadata from `pck`, consulting and updating the shared bounded bank cache.
@@ -2343,7 +2443,8 @@ impl WwiseAudioStore {
         self.inner
             .bank_by_id
             .get(&bank_id)
-            .map(|&idx| self.inner.banks[idx].bank.as_ref())
+            .and_then(|&idx| self.inner.banks.get(idx))
+            .map(|b| b.bank.as_ref())
     }
 
     /// Looks up a bank by its name (hashed via [`fnv1_32`]).
@@ -2513,7 +2614,10 @@ impl WwiseAudioStore {
             return Vec::new();
         };
         for &bank_idx in bank_indices {
-            let metas = self.inner.banks[bank_idx]
+            let Some(indexed) = self.inner.banks.get(bank_idx) else {
+                continue;
+            };
+            let metas = indexed
                 .bank
                 .resolve_event_action_layer_metas(event_id, preferred_switches);
             if !metas.is_empty() {
@@ -2595,7 +2699,9 @@ impl WwiseAudioStore {
         let mut seen = DetSet::default();
         let mut out = Vec::new();
         for &bank_idx in bank_indices {
-            let indexed = &self.inner.banks[bank_idx];
+            let Some(indexed) = self.inner.banks.get(bank_idx) else {
+                continue;
+            };
             let sounds = indexed.bank.resolve_event_sounds_with_switches(event_id, preferred_switches);
             for snd in sounds {
                 if let Some(r) = self.sound_to_source_ref(indexed, snd)
@@ -2627,7 +2733,9 @@ impl WwiseAudioStore {
     ) -> Option<EventResolutionTrace> {
         let bank_indices = self.inner.event_to_banks.get(event_id)?;
         for &bank_idx in bank_indices {
-            let indexed = &self.inner.banks[bank_idx];
+            let Some(indexed) = self.inner.banks.get(bank_idx) else {
+                continue;
+            };
             let Some(event) = indexed.bank.events.get(&event_id) else {
                 continue;
             };
@@ -2727,7 +2835,11 @@ impl WwiseAudioStore {
                 .bank_by_id
                 .get(&src.bank_id)
                 .ok_or(WwiseError::NotFound { kind: "bank", id: src.bank_id })?;
-            let indexed = &self.inner.banks[bank_idx];
+            let indexed = self
+                .inner
+                .banks
+                .get(bank_idx)
+                .ok_or(WwiseError::NotFound { kind: "bank", id: src.bank_id })?;
             let didx_entry = indexed
                 .bank
                 .didx
@@ -2746,13 +2858,18 @@ impl WwiseAudioStore {
                     context: "read_wem",
                     detail: "in-bank wem offset overflow".to_string(),
                 })?;
-            self.inner.pcks[indexed.pck_index].read_range(abs_offset, didx_entry.size)
+            self.inner
+                .pcks
+                .get(indexed.pck_index)
+                .ok_or(WwiseError::NotFound { kind: "bank", id: src.bank_id })?
+                .read_range(abs_offset, didx_entry.size)
         } else {
             let lang_id = self
                 .inner
                 .bank_by_id
                 .get(&src.bank_id)
-                .map(|&idx| self.inner.banks[idx].pck_entry.lang_id)
+                .and_then(|&idx| self.inner.banks.get(idx))
+                .map(|b| b.pck_entry.lang_id)
                 .unwrap_or(0);
             let &(pck_idx, entry) = self
                 .inner
@@ -2761,7 +2878,11 @@ impl WwiseAudioStore {
                 .or_else(|| self.inner.streams_by_lang_id.get(&(0, src.source_id)))
                 .or_else(|| self.inner.streams_by_id.get(&src.source_id))
                 .ok_or(WwiseError::NotFound { kind: "stream source", id: src.source_id })?;
-            self.inner.pcks[pck_idx].read_range(entry.offset, entry.size)
+            self.inner
+                .pcks
+                .get(pck_idx)
+                .ok_or(WwiseError::NotFound { kind: "stream source", id: src.source_id })?
+                .read_range(entry.offset, entry.size)
         }
     }
 
@@ -2919,7 +3040,7 @@ impl WwiseVoCatalog {
                             .collect::<Vec<_>>()
                     }));
                 }
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
+                handles.into_iter().filter_map(|h| h.join().ok()).collect()
             });
             for slot in opened_chunks.into_iter().flatten().flatten() {
                 if catalog.archives.len() >= MAX_VO_DISCOVERY_ARCHIVES {
@@ -3066,7 +3187,11 @@ impl WwiseVoCatalog {
         let (slot, &entry) = self
             .find_bank(bank_id)
             .ok_or(WwiseError::NotFound { kind: "bank", id: bank_id })?;
-        let pck = &self.archives[slot].archive;
+        let pck = &self
+            .archives
+            .get(slot)
+            .ok_or(WwiseError::NotFound { kind: "bank", id: bank_id })?
+            .archive;
         let mut file_slot = None;
         let mut scratch = Vec::new();
         load_single_bank_cached(pck, entry, &mut file_slot, &mut scratch)
@@ -3088,10 +3213,20 @@ impl WwiseVoCatalog {
     /// Falls back to the 64-bit `externals` table (`u64::from(source_id)`) if not present in the streaming table.
     pub fn read_vo_wem_by_source_id(&self, source_id: u32) -> Result<Vec<u8>, WwiseError> {
         if let Some((slot, entry)) = self.find_stream(source_id) {
-            return self.archives[slot].archive.read_range(entry.offset, entry.size);
+            return self
+                .archives
+                .get(slot)
+                .ok_or(WwiseError::NotFound { kind: "VO stream", id: source_id })?
+                .archive
+                .read_range(entry.offset, entry.size);
         }
         if let Some((slot, ext)) = self.find_external(u64::from(source_id)) {
-            return self.archives[slot].archive.read_range(ext.offset, ext.size);
+            return self
+                .archives
+                .get(slot)
+                .ok_or(WwiseError::NotFound { kind: "VO stream", id: source_id })?
+                .archive
+                .read_range(ext.offset, ext.size);
         }
         Err(WwiseError::NotFound { kind: "VO stream", id: source_id })
     }
@@ -3102,7 +3237,14 @@ impl WwiseVoCatalog {
             kind: "VO external",
             id: external_id as u32,
         })?;
-        self.archives[slot].archive.read_range(ext.offset, ext.size)
+        self.archives
+            .get(slot)
+            .ok_or(WwiseError::NotFound {
+                kind: "VO external",
+                id: external_id as u32,
+            })?
+            .archive
+            .read_range(ext.offset, ext.size)
     }
 
     /// Reads the raw `.wem` bytes for a resolved [`WwiseSourceRef`] on demand (streamed or in-bank `DIDX`/`DATA`).
@@ -3113,7 +3255,11 @@ impl WwiseVoCatalog {
         let (slot, &pck_entry) = self
             .find_bank(src.bank_id)
             .ok_or(WwiseError::NotFound { kind: "bank", id: src.bank_id })?;
-        let pck = &self.archives[slot].archive;
+        let pck = &self
+            .archives
+            .get(slot)
+            .ok_or(WwiseError::NotFound { kind: "bank", id: src.bank_id })?
+            .archive;
         let mut file_slot = None;
         let mut scratch = Vec::new();
         let bank = load_single_bank_cached(pck, pck_entry, &mut file_slot, &mut scratch)?;
@@ -3442,11 +3588,22 @@ pub fn parse_wem_header(bytes: &[u8]) -> Result<WemHeaderInfo, WwiseError> {
     let mut vorbis_samples = None;
     let mut data_size = 0u32;
 
-    while pos + 8 <= bytes.len() {
-        let tag = &bytes[pos..pos + 4];
-        let len = read_u32_le(bytes, pos + 4) as usize;
-        let body_start = pos + 8;
-        let body_end = body_start.saturating_add(len);
+    while pos.checked_add(8).is_some_and(|e| e <= bytes.len()) {
+        let Some(tag) = bytes.get(pos..pos + 4) else {
+            break;
+        };
+        let len = usize::try_from(read_u32_le(bytes, pos + 4)).map_err(|_| WwiseError::Malformed {
+            context: "RIFF chunk",
+            detail: "chunk size overflow".to_string(),
+        })?;
+        let body_start = pos.checked_add(8).ok_or_else(|| WwiseError::Malformed {
+            context: "RIFF chunk",
+            detail: "chunk body offset overflow".to_string(),
+        })?;
+        let body_end = body_start.checked_add(len).ok_or_else(|| WwiseError::Malformed {
+            context: "RIFF chunk",
+            detail: "chunk body end overflow".to_string(),
+        })?;
         if body_end > bytes.len() {
             return Err(WwiseError::Truncated {
                 context: "RIFF chunk",
@@ -3493,6 +3650,32 @@ pub fn parse_wem_header(bytes: &[u8]) -> Result<WemHeaderInfo, WwiseError> {
         data_size,
         vorbis_samples,
     })
+}
+
+fn alloc_zeroed_buf(len: usize, context: &'static str) -> Result<Vec<u8>, WwiseError> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| WwiseError::Malformed {
+        context,
+        detail: format!("allocation failed for {len} bytes"),
+    })?;
+    buf.resize(len, 0);
+    Ok(buf)
+}
+
+fn resize_scratch_checked(
+    scratch: &mut Vec<u8>,
+    len: usize,
+    context: &'static str,
+) -> Result<(), WwiseError> {
+    if len > scratch.len() {
+        let extra = len - scratch.len();
+        scratch.try_reserve_exact(extra).map_err(|_| WwiseError::Malformed {
+            context,
+            detail: format!("scratch allocation failed for {len} bytes"),
+        })?;
+    }
+    scratch.resize(len, 0);
+    Ok(())
 }
 
 fn read_u16_le(buf: &[u8], off: usize) -> u16 {
@@ -3612,7 +3795,11 @@ fn parse_entry_table(
         });
     }
 
-    let mut entries = Vec::with_capacity(count);
+    let mut entries = Vec::new();
+    entries.try_reserve_exact(count).map_err(|_| WwiseError::Malformed {
+        context,
+        detail: format!("allocation failed for {count} table entries"),
+    })?;
     for i in 0..count {
         let base = 4 + i * 20;
         let id = read_u32_le(data, base);
@@ -3685,7 +3872,11 @@ fn parse_externals_table(
             available: data.len() as u64,
         });
     }
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::new();
+    out.try_reserve_exact(count).map_err(|_| WwiseError::Malformed {
+        context: "AKPK externals table",
+        detail: format!("allocation failed for {count} external entries"),
+    })?;
     for i in 0..count {
         let base = 4 + i * 24;
         let id = read_u64_le(data, base);
@@ -3752,25 +3943,33 @@ fn parse_stid(data: &[u8], out: &mut BTreeMap<u32, String>) -> Result<(), WwiseE
     let count = read_u32_le(data, 4) as usize;
     let mut pos = 8usize;
     for _ in 0..count {
-        if pos + 5 > data.len() {
+        let header_end = pos.checked_add(5).ok_or_else(|| WwiseError::Malformed {
+            context: "STID entry",
+            detail: "offset overflow".to_string(),
+        })?;
+        if header_end > data.len() {
             return Err(WwiseError::Truncated {
                 context: "STID entry",
-                needed: (pos + 5) as u64,
+                needed: header_end as u64,
                 available: data.len() as u64,
             });
         }
         let id = read_u32_le(data, pos);
-        let name_len = data[pos + 4] as usize;
-        pos += 5;
-        if pos + name_len > data.len() {
+        let name_len = usize::from(data.get(pos + 4).copied().unwrap_or(0));
+        pos = header_end;
+        let name_end = pos.checked_add(name_len).ok_or_else(|| WwiseError::Malformed {
+            context: "STID string",
+            detail: "offset overflow".to_string(),
+        })?;
+        let Some(name_bytes) = data.get(pos..name_end) else {
             return Err(WwiseError::Truncated {
                 context: "STID string",
-                needed: (pos + name_len) as u64,
+                needed: name_end as u64,
                 available: data.len() as u64,
             });
-        }
-        let name = String::from_utf8_lossy(&data[pos..pos + name_len]).into_owned();
-        pos += name_len;
+        };
+        let name = String::from_utf8_lossy(name_bytes).into_owned();
+        pos = name_end;
         out.insert(id, name);
     }
     Ok(())
@@ -3804,25 +4003,42 @@ fn parse_hirc(
     let count = read_u32_le(data, 0) as usize;
     let mut pos = 4usize;
     for _ in 0..count {
-        if pos + 5 > data.len() {
+        let header_end = pos.checked_add(5).ok_or_else(|| WwiseError::Malformed {
+            context: "HIRC object header",
+            detail: "offset overflow".to_string(),
+        })?;
+        if header_end > data.len() {
             return Err(WwiseError::Truncated {
                 context: "HIRC object header",
-                needed: (pos + 5) as u64,
+                needed: header_end as u64,
                 available: data.len() as u64,
             });
         }
-        let kind = data[pos];
-        let length = read_u32_le(data, pos + 1) as usize;
-        pos += 5;
-        if length < 4 || pos + length > data.len() {
+        let kind = data.get(pos).copied().unwrap_or(0);
+        let length = usize::try_from(read_u32_le(data, pos + 1)).map_err(|_| WwiseError::Malformed {
+            context: "HIRC object body",
+            detail: "length overflow".to_string(),
+        })?;
+        pos = header_end;
+        let body_end = pos.checked_add(length).ok_or_else(|| WwiseError::Malformed {
+            context: "HIRC object body",
+            detail: "body end overflow".to_string(),
+        })?;
+        if length < 4 || body_end > data.len() {
             return Err(WwiseError::Truncated {
                 context: "HIRC object body",
-                needed: (pos + length.max(4)) as u64,
+                needed: pos.saturating_add(length.max(4)) as u64,
                 available: data.len() as u64,
             });
         }
-        let body = &data[pos..pos + length];
-        pos += length;
+        let Some(body) = data.get(pos..body_end) else {
+            return Err(WwiseError::Truncated {
+                context: "HIRC object body",
+                needed: body_end as u64,
+                available: data.len() as u64,
+            });
+        };
+        pos = body_end;
         let id = read_u32_le(body, 0);
 
         match kind {
@@ -3849,14 +4065,20 @@ fn parse_hirc(
             }
             HIRC_EVENT => {
                 if body.len() >= 8 {
-                    let action_count = read_u32_le(body, 4) as usize;
-                    let needed = 8usize.saturating_add(action_count.saturating_mul(4));
-                    if needed <= body.len() {
-                        let mut action_ids = Vec::with_capacity(action_count);
-                        for i in 0..action_count {
-                            action_ids.push(read_u32_le(body, 8 + i * 4));
+                    let action_count = usize::try_from(read_u32_le(body, 4)).unwrap_or(usize::MAX);
+                    let needed = action_count
+                        .checked_mul(4)
+                        .and_then(|b| b.checked_add(8));
+                    if let Some(end) = needed
+                        && end <= body.len()
+                    {
+                        let mut action_ids = Vec::new();
+                        if action_ids.try_reserve_exact(action_count).is_ok() {
+                            for i in 0..action_count {
+                                action_ids.push(read_u32_le(body, 8 + i * 4));
+                            }
+                            events.insert(id, HircEvent { id, action_ids });
                         }
-                        events.insert(id, HircEvent { id, action_ids });
                     }
                 }
             }
@@ -4503,9 +4725,9 @@ pub fn parse_ran_seq_container_v62(body: &[u8]) -> Option<HircRanSeqContainer> {
         return None;
     }
     let loop_count = read_u16_le(body, pos);
-    let transition_mode = body[pos + 20];
-    let random_mode = body[pos + 21];
-    let mode = body[pos + 22];
+    let transition_mode = *body.get(pos + 20)?;
+    let random_mode = *body.get(pos + 21)?;
+    let mode = *body.get(pos + 22)?;
     pos = header_end;
 
     // Children: ulNumChilds (u32) + [u32; ulNumChilds].
