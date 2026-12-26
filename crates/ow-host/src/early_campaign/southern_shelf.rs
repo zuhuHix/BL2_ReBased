@@ -479,6 +479,9 @@ pub(super) fn init_chapter2_southern_shelf(
             alive,
         ));
     }
+    // Normalize any partial optional side-quest flags already present on reload (0 writes on clean saves).
+    let opt = SouthernShelfOptionalQuestState::from_save(save);
+    let _ = opt.sync_into_save(save);
 }
 
 
@@ -1231,6 +1234,7 @@ impl EarlyCampaignController {
         {
             repairs += 1;
         }
+        repairs += opt.sync_into_save(&mut self.save);
 
         repairs
     }
@@ -1411,6 +1415,59 @@ impl EarlyCampaignController {
         }
         SouthernShelfOptionalQuestState::from_save(&self.save).objective_summary()
     }
+
+    /// Returns `true` when Hammerlock's optional fur-collection branch has been accepted in
+    /// Chapter 2 (`SouthernShelf_P`; always `false` outside Chapter 2; **UNVERIFIED**).
+    pub fn chapter2_fur_quest_accepted(&self) -> bool {
+        self.mode == MapMode::Chapter2SouthernShelf
+            && SouthernShelfOptionalQuestState::from_save(&self.save).fur_quest_accepted
+    }
+
+    /// Returns the number of collected fur samples in Chapter 2 (`0..=4`; `0` outside Chapter 2;
+    /// **UNVERIFIED**).
+    pub fn chapter2_fur_samples_collected(&self) -> u8 {
+        if self.mode != MapMode::Chapter2SouthernShelf {
+            return 0;
+        }
+        SouthernShelfOptionalQuestState::from_save(&self.save).fur_samples_collected
+    }
+
+    /// Returns the target fur sample count in Chapter 2 (`0` outside Chapter 2; **UNVERIFIED**).
+    pub fn chapter2_fur_sample_target(&self) -> u8 {
+        if self.mode != MapMode::Chapter2SouthernShelf {
+            return 0;
+        }
+        SouthernShelfOptionalQuestState::from_save(&self.save).fur_sample_target
+    }
+
+    /// Returns a read-only snapshot `(accepted, samples_collected, sample_target, turn_in_choice,
+    /// midgemong_defeated)` of [`SouthernShelfOptionalQuestState`] while in Chapter 2, or `None`
+    /// on all other maps (**UNVERIFIED** host stand-in).
+    pub fn chapter2_optional_quest_snapshot(
+        &self,
+    ) -> Option<(bool, u8, u8, Option<&'static str>, bool)> {
+        if self.mode != MapMode::Chapter2SouthernShelf {
+            return None;
+        }
+        let opt = SouthernShelfOptionalQuestState::from_save(&self.save);
+        Some((
+            opt.fur_quest_accepted,
+            opt.fur_samples_collected,
+            opt.fur_sample_target,
+            opt.fur_turn_in_choice.map(|t| t.as_str()),
+            opt.midgemong_defeated,
+        ))
+    }
+
+    /// Per-tick Chapter 2 optional side-quest invariant sync (strict no-op outside Chapter 2;
+    /// zero writes on clean saves; **UNVERIFIED** host stand-in).
+    pub(super) fn tick_chapter2_optional_quest(&mut self) {
+        if self.mode != MapMode::Chapter2SouthernShelf {
+            return;
+        }
+        let opt = SouthernShelfOptionalQuestState::from_save(&self.save);
+        let _ = opt.sync_into_save(&mut self.save);
+    }
 }
 
 /// Host stand-in half-extents `[dx, dy]` (uu) of Captain Flynt's ship deck-grate fire hazard
@@ -1574,7 +1631,17 @@ const FLAG_CH2_OPT_FUR_ACCEPTED: &str = "ep2_opt_fur_accepted";
 const FLAG_CH2_OPT_FUR_TURNIN_HAMMERLOCK: &str = "ep2_opt_fur_turnin_hammerlock";
 const FLAG_CH2_OPT_FUR_TURNIN_CLAPTRAP: &str = "ep2_opt_fur_turnin_claptrap";
 const FLAG_CH2_OPT_MIDGEMONG_DEFEATED: &str = "ep2_opt_midgemong_defeated";
-const BOSS_ID_OPT_MIDGEMONG: &str = "midgemong";
+pub(super) const BOSS_ID_OPT_MIDGEMONG: &str = "midgemong";
+
+/// Returns `true` when an interactable prop ID represents a Chapter 2 optional fur-sample pickup
+/// (ASCII case-insensitive; **UNVERIFIED** host stand-in).
+pub(super) fn is_fur_sample_interactable_id(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    lower.starts_with("fur_sample")
+        || lower.starts_with("ch2_fur_sample")
+        || lower.starts_with("southern_shelf_fur_sample")
+        || lower.starts_with("ep2_opt_fur_sample")
+}
 
 const FUR_SAMPLE_FLAGS: [&str; 4] = [
     "ep2_opt_fur_sample_1",

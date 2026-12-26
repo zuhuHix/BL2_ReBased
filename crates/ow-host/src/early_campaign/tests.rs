@@ -5886,3 +5886,90 @@ fn wave32_live_kismet_intro_dig_handoff_cancels_cleanly_on_fire_skip_and_non_fin
         );
     }
 }
+
+#[test]
+fn wave36_fur_sample_story_interact_dispatch_and_isolation() {
+    let origin = [0.0_f32, 0.0, 0.0];
+    let mut doors = DoorsState::empty();
+
+    // Chapter 2: collecting fur_sample_1..4 via handle_story_interact_event advances
+    // SouthernShelfOptionalQuestState live and fires ReadyToTurnIn fanfare strictly once on 4/4.
+    let mut ch2 = EarlyCampaignController::for_map(
+        "SouthernShelf_P",
+        origin,
+        CampaignSaveState::default(),
+        LevelTravelPortalSet::empty(),
+    );
+    // Drain map-entry Accepted fanfare (dt is clamped to MAX_STEP_DT_SEC).
+    for _ in 0..60 {
+        let f0 = ch2.step(0.1, origin, 0.0, &mut doors);
+        if f0.mission_fanfare.is_none() {
+            break;
+        }
+    }
+    for (idx, id) in [
+        "fur_sample_1",
+        "CH2_FUR_SAMPLE_2",
+        "southern_shelf_fur_sample_3",
+        "ep2_opt_fur_sample_4",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let _ = ch2.handle_story_interact_event(
+            StoryInteractEvent::Collected {
+                id: id.to_string(),
+                item_tag: Some(id.to_string()),
+                target_door_tag: None,
+            },
+            &mut doors,
+        );
+        let expected = (idx + 1) as u8;
+        assert_eq!(ch2.chapter2_fur_samples_collected(), expected);
+        assert!(ch2.chapter2_fur_quest_accepted());
+        if expected < 4 {
+            assert!(!ch2.chapter2_fur_collection_ready());
+        } else {
+            assert!(ch2.chapter2_fur_collection_ready());
+        }
+    }
+    let f = ch2.step(0.05, origin, 0.0, &mut doors);
+    assert_eq!(
+        f.mission_fanfare.as_ref().map(|m| m.kind),
+        Some(MissionFanfareKind::ReadyToTurnIn)
+    );
+    assert_eq!(
+        ch2.chapter2_optional_quest_snapshot(),
+        Some((true, 4, 4, None, false))
+    );
+
+    // Extra pickup stays capped at 4 and does not disturb main story progression.
+    let _ = ch2.handle_story_interact_event(
+        StoryInteractEvent::Collected {
+            id: "fur_sample_5".to_string(),
+            item_tag: Some("fur_sample_5".to_string()),
+            target_door_tag: None,
+        },
+        &mut doors,
+    );
+    assert_eq!(ch2.chapter2_fur_samples_collected(), 4);
+    assert_eq!(ch2.chapter2_beat_index(), 1);
+
+    // Glacial_P strictly ignores fur_sample_* pickups.
+    let mut ch1 = EarlyCampaignController::for_map(
+        "Glacial_P",
+        origin,
+        CampaignSaveState::new_game_opening(),
+        LevelTravelPortalSet::empty(),
+    );
+    let _ = ch1.handle_story_interact_event(
+        StoryInteractEvent::Collected {
+            id: "fur_sample_1".to_string(),
+            item_tag: Some("fur_sample_1".to_string()),
+            target_door_tag: None,
+        },
+        &mut doors,
+    );
+    assert_eq!(ch1.chapter2_optional_quest_snapshot(), None);
+    assert!(!ch1.save_state().has_story_flag("ep2_opt_fur_accepted"));
+}
