@@ -968,7 +968,7 @@ impl CodeIndex {
     pub fn find_method(&self, class: ClassKey, name: &str) -> Option<i32> {
         let key = lower(name);
         self.super_chain(class)
-            .find_map(|c| self.classes[c.index()].functions.get(&key).copied())
+            .find_map(|c| self.classes.get(c.index())?.functions.get(&key).copied())
     }
 
     /// C++ `Runtime::implements`: `iface` is an interface class and the interface table of `class` or of a super
@@ -982,34 +982,59 @@ impl CodeIndex {
         class: ClassKey,
         iface: ClassKey,
     ) -> bool {
-        let decoded = self.classes[iface.index()].body_decoded()
+        let Some(iface_info) = self.classes.get(iface.index()) else {
+            return false;
+        };
+        let decoded = iface_info.body_decoded()
             && self
                 .super_chain(class)
-                .all(|c| self.classes[c.index()].body_decoded());
+                .all(|c| self.classes.get(c.index()).is_some_and(|i| i.body_decoded()));
         if !decoded {
             return self.implements_structurally(class, iface);
         }
-        if !self.classes[iface.index()].is_interface() {
+        if !iface_info.is_interface() {
             return false;
         }
         let chain: Vec<ClassKey> = self.super_chain(class).collect();
         for cursor in chain {
-            let entries = self.classes[cursor.index()].interface_targets.len();
+            let Some(entries) = self
+                .classes
+                .get(cursor.index())
+                .map(|info| info.interface_targets.len())
+            else {
+                continue;
+            };
             for entry in 0..entries {
-                let target = match self.classes[cursor.index()].interface_targets[entry] {
+                let Some(cached) = self
+                    .classes
+                    .get(cursor.index())
+                    .and_then(|info| info.interface_targets.get(entry).copied())
+                else {
+                    continue;
+                };
+                let target = match cached {
                     Some(target) => target,
                     None => {
-                        let info = &self.classes[cursor.index()];
-                        let (package, class_ref) = (
-                            info.package,
-                            info.body
-                                .as_ref()
-                                .ok()
-                                .and_then(|b| b.interfaces.get(entry))
-                                .map_or(0, |i| i.class_ref),
-                        );
+                        let Some((package, class_ref)) = self.classes.get(cursor.index()).map(|info| {
+                            (
+                                info.package,
+                                info.body
+                                    .as_ref()
+                                    .ok()
+                                    .and_then(|b| b.interfaces.get(entry))
+                                    .map_or(0, |i| i.class_ref),
+                            )
+                        }) else {
+                            continue;
+                        };
                         let target = self.class_at(store, package, class_ref).ok().flatten();
-                        self.classes[cursor.index()].interface_targets[entry] = Some(target);
+                        if let Some(slot) = self
+                            .classes
+                            .get_mut(cursor.index())
+                            .and_then(|info| info.interface_targets.get_mut(entry))
+                        {
+                            *slot = Some(target);
+                        }
                         target
                     }
                 };
@@ -1028,19 +1053,24 @@ impl CodeIndex {
     /// match), or would fall back to the
     /// structural rule (a chain whose bodies did not all decode). `iface` decoded but not an interface: `Some(false)`.
     pub fn implements_resolved(&self, class: ClassKey, iface: ClassKey) -> Option<bool> {
-        let decoded = self.classes[iface.index()].body_decoded()
-            && self.super_chain(class).all(|c| self.classes[c.index()].body_decoded());
+        self.classes.get(class.index())?;
+        let iface_info = self.classes.get(iface.index())?;
+        let decoded = iface_info.body_decoded()
+            && self
+                .super_chain(class)
+                .all(|c| self.classes.get(c.index()).is_some_and(|i| i.body_decoded()));
         if !decoded {
             return None;
         }
-        if !self.classes[iface.index()].is_interface() {
+        if !iface_info.is_interface() {
             return Some(false);
         }
         // In `implements`' own order (the class first, then its parents; each table in order): an entry not resolved
         // yet, met before any match, is where that method would resolve first, so there is no answer (review r1 of
         // #575, item 2: a cached hit further up must not answer over it).
         for cursor in self.super_chain(class) {
-            for target in &self.classes[cursor.index()].interface_targets {
+            let info = self.classes.get(cursor.index())?;
+            for target in &info.interface_targets {
                 match target {
                     Some(Some(t)) if self.is_child_of(*t, iface) => return Some(true),
                     Some(_) => {}
@@ -1059,17 +1089,26 @@ impl CodeIndex {
     /// entry not resolved yet, when no resolved entry answers yes (so the answer does not depend on table order). A
     /// chain whose bodies did not all decode answers [`CodeIndex::implements_structurally`], as `implements` does.
     pub fn implements_resolved_chain(&self, class: ClassKey, iface: ClassKey) -> Result<bool, ClassKey> {
-        let decoded = self.classes[iface.index()].body_decoded()
-            && self.super_chain(class).all(|c| self.classes[c.index()].body_decoded());
+        let Some(iface_info) = self.classes.get(iface.index()) else {
+            return Err(iface);
+        };
+        let decoded = iface_info.body_decoded()
+            && self
+                .super_chain(class)
+                .all(|c| self.classes.get(c.index()).is_some_and(|i| i.body_decoded()));
         if !decoded {
             return Ok(self.implements_structurally(class, iface));
         }
-        if !self.classes[iface.index()].is_interface() {
+        if !iface_info.is_interface() {
             return Ok(false);
         }
         let mut unresolved = None;
         for cursor in self.super_chain(class) {
-            for target in &self.classes[cursor.index()].interface_targets {
+            let Some(info) = self.classes.get(cursor.index()) else {
+                unresolved.get_or_insert(cursor);
+                continue;
+            };
+            for target in &info.interface_targets {
                 match target {
                     Some(Some(t)) if self.is_child_of(*t, iface) => return Ok(true),
                     Some(_) => {}
@@ -1087,14 +1126,19 @@ impl CodeIndex {
     /// only; `None` when there is none (review r1 of #667, item 3: a read-only caller must not take such an entry as a
     /// settled no).
     pub fn interface_target_missing(&self, class: ClassKey) -> Option<ClassKey> {
-        self.super_chain(class)
-            .find(|c| self.classes[c.index()].interface_targets.iter().any(|t| matches!(t, Some(None))))
+        self.super_chain(class).find(|c| {
+            self.classes
+                .get(c.index())
+                .is_some_and(|info| info.interface_targets.iter().any(|t| matches!(t, Some(None))))
+        })
     }
 
     /// Whether `class` declared a non-zero super-class export reference whose lookup failed or resolved to nothing
     /// (so its super chain in [`CodeIndex`] is truncated). Read-only, never loads.
     pub fn has_unresolved_super(&self, class: ClassKey) -> bool {
-        let info = &self.classes[class.index()];
+        let Some(info) = self.classes.get(class.index()) else {
+            return true;
+        };
         (info.super_declared && info.super_class.is_none()) || info.load_error.is_some()
     }
 
@@ -1126,7 +1170,10 @@ impl CodeIndex {
             return Some(bad);
         }
         for cursor in self.super_chain(class) {
-            for target in &self.classes[cursor.index()].interface_targets {
+            let Some(info) = self.classes.get(cursor.index()) else {
+                return Some(cursor);
+            };
+            for target in &info.interface_targets {
                 if let Some(Some(iface_key)) = target
                     && let Some(bad) = check_chain(*iface_key)
                 {
@@ -1143,22 +1190,43 @@ impl CodeIndex {
         let chain: Vec<ClassKey> = self.super_chain(class).collect();
         let mut resolved = 0;
         for cursor in chain {
-            for entry in 0..self.classes[cursor.index()].interface_targets.len() {
-                if self.classes[cursor.index()].interface_targets[entry].is_some() {
+            let Some(entries) = self
+                .classes
+                .get(cursor.index())
+                .map(|info| info.interface_targets.len())
+            else {
+                continue;
+            };
+            for entry in 0..entries {
+                if self
+                    .classes
+                    .get(cursor.index())
+                    .and_then(|info| info.interface_targets.get(entry))
+                    .is_some_and(Option::is_some)
+                {
                     continue;
                 }
-                let info = &self.classes[cursor.index()];
-                let (package, class_ref) = (
-                    info.package,
-                    info.body
-                        .as_ref()
-                        .ok()
-                        .and_then(|b| b.interfaces.get(entry))
-                        .map_or(0, |i| i.class_ref),
-                );
+                let Some((package, class_ref)) = self.classes.get(cursor.index()).map(|info| {
+                    (
+                        info.package,
+                        info.body
+                            .as_ref()
+                            .ok()
+                            .and_then(|b| b.interfaces.get(entry))
+                            .map_or(0, |i| i.class_ref),
+                    )
+                }) else {
+                    continue;
+                };
                 let target = self.class_at(store, package, class_ref).ok().flatten();
-                self.classes[cursor.index()].interface_targets[entry] = Some(target);
-                resolved += 1;
+                if let Some(slot) = self
+                    .classes
+                    .get_mut(cursor.index())
+                    .and_then(|info| info.interface_targets.get_mut(entry))
+                {
+                    *slot = Some(target);
+                    resolved += 1;
+                }
             }
         }
         resolved
@@ -1167,7 +1235,8 @@ impl CodeIndex {
     /// How many interface entries on the super chain of `class` are not resolved yet (read only).
     pub fn unresolved_interfaces(&self, class: ClassKey) -> usize {
         self.super_chain(class)
-            .map(|c| self.classes[c.index()].interface_targets.iter().filter(|t| t.is_none()).count())
+            .filter_map(|c| self.classes.get(c.index()))
+            .map(|info| info.interface_targets.iter().filter(|t| t.is_none()).count())
             .sum()
     }
 
@@ -1190,33 +1259,66 @@ impl CodeIndex {
         class: ClassKey,
         iface: ClassKey,
     ) -> Result<Option<bool>, ReflectError> {
-        if !self.classes[iface.index()].body_decoded() {
+        if self.classes.get(class.index()).is_none() {
             return Ok(None);
         }
-        if !self.classes[iface.index()].is_interface() {
+        let Some(iface_info) = self.classes.get(iface.index()) else {
+            return Ok(None);
+        };
+        if !iface_info.body_decoded() {
+            return Ok(None);
+        }
+        if !iface_info.is_interface() {
             return Ok(Some(false));
         }
         let chain: Vec<ClassKey> = self.super_chain(class).collect();
         let mut readable = self.chain_complete(store, class)
-            && chain.iter().all(|c| self.classes[c.index()].body_decoded());
+            && chain
+                .iter()
+                .all(|c| self.classes.get(c.index()).is_some_and(|i| i.body_decoded()));
         let mut present = false;
         for cursor in chain {
-            let entries = self.classes[cursor.index()].declared_targets.len();
+            let Some(entries) = self
+                .classes
+                .get(cursor.index())
+                .map(|info| info.declared_targets.len())
+            else {
+                readable = false;
+                continue;
+            };
             for entry in 0..entries {
-                let target = match self.classes[cursor.index()].declared_targets[entry].clone() {
+                let Some(cached) = self
+                    .classes
+                    .get(cursor.index())
+                    .and_then(|info| info.declared_targets.get(entry).cloned())
+                else {
+                    readable = false;
+                    continue;
+                };
+                let target = match cached {
                     Some(cached) => cached,
                     None => {
-                        let info = &self.classes[cursor.index()];
-                        let (package, class_ref) = (
-                            info.package,
-                            info.body
-                                .as_ref()
-                                .ok()
-                                .and_then(|b| b.interfaces.get(entry))
-                                .map_or(0, |i| i.class_ref),
-                        );
+                        let Some((package, class_ref)) = self.classes.get(cursor.index()).map(|info| {
+                            (
+                                info.package,
+                                info.body
+                                    .as_ref()
+                                    .ok()
+                                    .and_then(|b| b.interfaces.get(entry))
+                                    .map_or(0, |i| i.class_ref),
+                            )
+                        }) else {
+                            readable = false;
+                            continue;
+                        };
                         let resolved = self.class_at_strict(store, package, class_ref);
-                        self.classes[cursor.index()].declared_targets[entry] = Some(resolved.clone());
+                        if let Some(slot) = self
+                            .classes
+                            .get_mut(cursor.index())
+                            .and_then(|info| info.declared_targets.get_mut(entry))
+                        {
+                            *slot = Some(resolved.clone());
+                        }
                         resolved
                     }
                 }?;
@@ -1249,10 +1351,13 @@ impl CodeIndex {
         class: ClassKey,
         iface: ClassKey,
     ) -> Result<DeclaredReadOnly, ReflectError> {
-        if !self.classes[iface.index()].body_decoded() {
+        let Some(iface_info) = self.classes.get(iface.index()) else {
+            return Ok(DeclaredReadOnly::Unreadable(iface));
+        };
+        if !iface_info.body_decoded() {
             return Ok(DeclaredReadOnly::Unreadable(iface));
         }
-        if !self.classes[iface.index()].is_interface() {
+        if !iface_info.is_interface() {
             return Ok(DeclaredReadOnly::No);
         }
         let check_chain = |start: ClassKey, require_decoded: bool| -> Option<ClassKey> {
@@ -1277,16 +1382,19 @@ impl CodeIndex {
         let mut unresolved: Option<ClassKey> = None;
         let mut present = false;
         for cursor in self.super_chain(class) {
-            let info = &self.classes[cursor.index()];
+            let Some(info) = self.classes.get(cursor.index()) else {
+                unreadable.get_or_insert(cursor);
+                continue;
+            };
             if !info.body_decoded() {
                 unreadable.get_or_insert(cursor);
                 continue;
             }
             for entry in 0..info.declared_targets.len() {
-                let resolved_target = match &info.declared_targets[entry] {
-                    Some(Ok(opt)) => Some(*opt),
-                    Some(Err(err)) => return Err(err.clone()),
-                    None => info.interface_targets.get(entry).copied().flatten(),
+                let resolved_target = match info.declared_targets.get(entry) {
+                    Some(Some(Ok(opt))) => Some(*opt),
+                    Some(Some(Err(err))) => return Err(err.clone()),
+                    _ => info.interface_targets.get(entry).copied().flatten(),
                 };
                 match resolved_target {
                     None => {
@@ -1323,7 +1431,9 @@ impl CodeIndex {
     /// reference resolves to nothing).
     fn chain_complete(&self, store: &PackageStore, key: ClassKey) -> bool {
         self.super_chain(key).all(|c| {
-            let info = &self.classes[c.index()];
+            let Some(info) = self.classes.get(c.index()) else {
+                return false;
+            };
             info.load_error.is_none()
                 && (info.super_class.is_some()
                     || usize::try_from(info.export)
@@ -1409,7 +1519,10 @@ impl CodeIndex {
     /// C++ `implementsStructurally`, the earlier stand-in kept as the fallback and the comparison baseline: the
     /// interface is named `I<Upper>...`, declares at least one function, and the class chain defines every one.
     pub fn implements_structurally(&self, class: ClassKey, iface: ClassKey) -> bool {
-        let name = self.classes[iface.index()].name.as_bytes();
+        let Some(info) = self.classes.get(iface.index()) else {
+            return false;
+        };
+        let name = info.name.as_bytes();
         if name.len() < 2 || name[0] != b'I' || !name[1].is_ascii_uppercase() {
             return false;
         }
@@ -1418,7 +1531,10 @@ impl CodeIndex {
 
     /// The structural rule as NATIVE_CLASS_SERIAL_LAYOUT.md describes it (functions only, no name condition).
     pub fn functions_only(&self, class: ClassKey, iface: ClassKey) -> bool {
-        let functions = &self.classes[iface.index()].functions;
+        let Some(info) = self.classes.get(iface.index()) else {
+            return false;
+        };
+        let functions = &info.functions;
         !functions.is_empty()
             && functions
                 .keys()
@@ -1715,7 +1831,12 @@ impl CodeIndex {
         if let Some(outcome) = self.layouts.get(&key) {
             return outcome.clone();
         }
-        let path = self.classes[key.index()].path.clone();
+        let Some(path) = self.classes.get(key.index()).map(|info| info.path.clone()) else {
+            return Err(ReflectError::ClassNotFound(format!(
+                "class key {}",
+                key.index()
+            )));
+        };
         if !self.class_in_progress.insert(key) {
             return Err(ReflectError::SuperCycle(path));
         }
