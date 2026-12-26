@@ -88,6 +88,11 @@
 //!     - **Host stand-ins (`UNVERIFIED`):** `SanctuaryHubDirector` greeting/routing prose,
 //!       deterministic slot-machine reel table, automatic low-ammo top-up threshold, and
 //!       `elemental_immunity_mode` damage zeroing.
+//!   - **Wave 14 #2 Living-World Interactive Stations & Named NPC Parity:**
+//!     `MoxxiTipJarState` (`MO_Ep5_MoxxiTipJar`), `SlotMachineState` (`Pop_SlotMachine`),
+//!     `GoldenChestState` (`EpicChest_Golden`, `3.6086s` open hold), `NpcChatterCoordinator`,
+//!     and `MichaelMamarilSpawn` (`Pop_JohnMamaril`) — all host-tuned odds, cooldowns, and
+//!     own-words descriptors are `UNVERIFIED` stand-ins ready for Wave 14C live-glue.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
