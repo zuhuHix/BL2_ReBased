@@ -724,6 +724,20 @@ pub const fn item_mark_code(mark: ItemMark) -> i32 {
     }
 }
 
+/// Public alias exposing [`CompareArrow`] as `StatDeltaKind` (`Better`, `Worse`, `Equal`,
+/// `None`) for side-by-side stat comparison UI callers (`UNVERIFIED`).
+pub type StatDeltaKind = CompareArrow;
+
+/// Returns `(is_favorite, is_trash)` confirming that Favorite and Trash badges are strictly
+/// mutually exclusive (`UNVERIFIED` host integrity check).
+pub const fn validate_mark_badge_integrity(mark: ItemMarkBadge) -> (bool, bool) {
+    match mark {
+        ItemMarkBadge::FavoriteStar => (true, false),
+        ItemMarkBadge::TrashCross => (false, true),
+        ItemMarkBadge::None => (false, false),
+    }
+}
+
 /// Maps [`CompareArrow`] to Scaleform `ItemCard.SetTopStat` arrow label (`"up"`, `"down"`, `"blank"`).
 pub const fn compare_arrow_label(arrow: CompareArrow) -> &'static str {
     match arrow {
@@ -1198,6 +1212,24 @@ pub fn sort_backpack_card_indices(
     indices
 }
 
+/// Returns deterministic indices into `cards` sorted by `mode`, placing any item whose `id` is in
+/// `equipped_ids` ahead of backpack entries (`UNVERIFIED` host sort option).
+pub fn sort_backpack_with_equipped_first(
+    cards: &[InventoryItemCardView],
+    equipped_ids: &[u64],
+    mode: InventorySortMode,
+) -> Vec<usize> {
+    let mut indices: Vec<usize> = (0..cards.len()).collect();
+    indices.sort_by(|&a, &b| {
+        let a_eq = equipped_ids.contains(&cards[a].id);
+        let b_eq = equipped_ids.contains(&cards[b].id);
+        b_eq.cmp(&a_eq)
+            .then_with(|| compare_item_cards(&cards[a], &cards[b], mode))
+            .then_with(|| a.cmp(&b))
+    });
+    indices
+}
+
 /// Filters `cards` by `filter` and sorts the surviving indices deterministically by `sort`
 /// (`UNVERIFIED`).
 pub fn filter_and_sort_backpack_indices(
@@ -1603,6 +1635,11 @@ pub struct StatCompareDelta {
 }
 
 impl StatCompareDelta {
+    /// Returns the typed [`StatDeltaKind`] (`Better`, `Worse`, `Equal`, or `None`; `UNVERIFIED`).
+    pub const fn delta_kind(&self) -> StatDeltaKind {
+        self.arrow
+    }
+
     /// Crisp Unicode delta glyph (`"▲"` green upgrade, `"▼"` red downgrade, `"="` equal, `""` none;
     /// **UNVERIFIED**).
     pub const fn arrow_glyph(&self) -> &'static str {

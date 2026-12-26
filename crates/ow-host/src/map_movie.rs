@@ -143,6 +143,67 @@ pub const DEFAULT_FOG_REVEAL_RADIUS_CELLS: i32 = 2;
 /// Maximum circular fog-of-war reveal radius in grid cells (`UNVERIFIED` host allocation guard).
 pub const MAX_FOG_REVEAL_RADIUS_CELLS: i32 = 16;
 
+/// Fixed bounded side length of the default fog-of-war exploration grid (`64x64`, `UNVERIFIED`
+/// host memory bound).
+pub const DEFAULT_FOG_GRID_DIM: usize = 64;
+
+/// Maximum distinct cells stored inside a single [`FogOfWarGrid`] (`64 * 64 = 4096`; `UNVERIFIED`).
+pub const MAX_FOG_GRID_CELLS: usize = DEFAULT_FOG_GRID_DIM * DEFAULT_FOG_GRID_DIM;
+
+/// First-Hour campaign map package stems covered by the ECHO Map polish (`UNVERIFIED` host list).
+pub const FIRST_HOUR_MAP_IDS: [&str; 4] = [
+    "Glacial_P",
+    "SouthernShelf_P",
+    "Ice_P",
+    "Sanctuary_P",
+];
+
+/// Returns `true` when `map_id` matches one of the four First-Hour maps case-insensitively
+/// (`UNVERIFIED` host helper).
+pub fn is_first_hour_map(map_id: &str) -> bool {
+    let trimmed = map_id.trim();
+    FIRST_HOUR_MAP_IDS
+        .iter()
+        .any(|id| id.eq_ignore_ascii_case(trimmed))
+}
+
+/// Returns conservative unscaled overview [`ClipBounds`] for smooth zoom/pan clamping on each of
+/// the four First-Hour maps (`UNVERIFIED` host bounds).
+pub fn first_hour_map_bounds(map_id: &str) -> Option<ClipBounds> {
+    let trimmed = map_id.trim();
+    if trimmed.eq_ignore_ascii_case("Glacial_P") {
+        Some(ClipBounds {
+            x_min: -512.0,
+            x_max: 512.0,
+            y_min: -512.0,
+            y_max: 512.0,
+        })
+    } else if trimmed.eq_ignore_ascii_case("SouthernShelf_P") {
+        Some(ClipBounds {
+            x_min: -768.0,
+            x_max: 768.0,
+            y_min: -768.0,
+            y_max: 768.0,
+        })
+    } else if trimmed.eq_ignore_ascii_case("Ice_P") {
+        Some(ClipBounds {
+            x_min: -896.0,
+            x_max: 896.0,
+            y_min: -896.0,
+            y_max: 896.0,
+        })
+    } else if trimmed.eq_ignore_ascii_case("Sanctuary_P") {
+        Some(ClipBounds {
+            x_min: -640.0,
+            x_max: 640.0,
+            y_min: -640.0,
+            y_max: 640.0,
+        })
+    } else {
+        None
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ pure projection & clamping helpers
 
 /// Sanitizes world XY `(x, y)` by mapping non-finite (`NaN`/`Inf`) inputs to `0.0` and clamping
@@ -1031,14 +1092,60 @@ impl FogOfWarGrid {
         let mut newly_revealed = 0usize;
         for dx in -r..=r {
             for dy in -r..=r {
+                if self.visited.len() >= MAX_FOG_GRID_CELLS {
+                    break;
+                }
                 if dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)) <= r2
                     && self.visited.insert((cx.saturating_add(dx), cy.saturating_add(dy)))
                 {
                     newly_revealed += 1;
                 }
             }
+            if self.visited.len() >= MAX_FOG_GRID_CELLS {
+                break;
+            }
         }
         newly_revealed
+    }
+
+    /// Reveals grid cells within `radius_uu` Unreal units around `world_xy`, clamping radius to
+    /// `0..=MAX_FOG_REVEAL_RADIUS_CELLS` and capping stored cells at [`MAX_FOG_GRID_CELLS`]
+    /// (`64x64`). Returns `0` on `NaN`/`Inf` coordinates or non-positive/non-finite radius
+    /// (`UNVERIFIED`).
+    pub fn reveal_around(&mut self, world_xy: [f64; 2], radius_uu: f64) -> usize {
+        if !world_xy[0].is_finite()
+            || !world_xy[1].is_finite()
+            || !radius_uu.is_finite()
+            || radius_uu < 0.0
+        {
+            return 0;
+        }
+        let radius_cells = (radius_uu / self.cell_size).floor();
+        if !radius_cells.is_finite() {
+            return 0;
+        }
+        let clamped_cells = radius_cells
+            .clamp(0.0, f64::from(MAX_FOG_REVEAL_RADIUS_CELLS)) as i32;
+        self.reveal_at_world(world_xy[0], world_xy[1], clamped_cells)
+    }
+
+    /// Fixed maximum capacity of the bounded exploration grid ([`MAX_FOG_GRID_CELLS`], `UNVERIFIED`).
+    pub const fn max_cells(&self) -> usize {
+        MAX_FOG_GRID_CELLS
+    }
+
+    /// Finite explored fraction in `0.0..=1.0`, measured against `total_tracked_cells` when
+    /// configured or against [`MAX_FOG_GRID_CELLS`] (`64x64`) otherwise (`UNVERIFIED`).
+    pub fn explored_fraction(&self) -> f64 {
+        let denom = if self.total_tracked_cells > 0 {
+            self.total_tracked_cells as f64
+        } else {
+            MAX_FOG_GRID_CELLS as f64
+        };
+        if !denom.is_finite() || denom <= 0.0 {
+            return 0.0;
+        }
+        (self.visited.len() as f64 / denom).clamp(0.0, 1.0)
     }
 
     /// True if the cell containing `(world_x, world_y)` has been revealed (`false` on non-finite).
