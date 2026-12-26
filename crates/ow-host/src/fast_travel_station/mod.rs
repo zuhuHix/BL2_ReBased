@@ -573,6 +573,177 @@ pub struct HologramMarker {
     pub color_rgba: [f32; 4],
 }
 
+/// 3D Fast Travel kiosk hologram ring & warp-charge visual state (**UNVERIFIED** host curve).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum FastTravelKioskVisualState {
+    #[default]
+    Idle,
+    PlayerProximityGlow,
+    WarpCharging { progress_01: f32 },
+    WarpFlash,
+}
+
+/// Finite, deterministic visual outputs for the 3D Fast Travel kiosk hologram ring and warp beam
+/// (**UNVERIFIED** host calibration).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FastTravelKioskVisualOutput {
+    /// Hologram ring angular rotation in radians, wrapped into `[0.0, TAU)`.
+    pub ring_rotation_rad: f32,
+    /// Vertical hologram bob offset in UE units.
+    pub hologram_bob_uu: f32,
+    /// Non-negative HDR emissive intensity multiplier.
+    pub emissive_intensity: f32,
+    /// Vertical warp-beam stretch factor (`>= 1.0`).
+    pub warp_beam_stretch: f32,
+}
+
+impl FastTravelKioskVisualOutput {
+    /// Returns `true` when all output channels are finite and within expected physical bounds.
+    pub fn is_valid(&self) -> bool {
+        self.ring_rotation_rad.is_finite()
+            && self.hologram_bob_uu.is_finite()
+            && self.emissive_intensity.is_finite()
+            && self.emissive_intensity >= 0.0
+            && self.warp_beam_stretch.is_finite()
+            && self.warp_beam_stretch >= 1.0
+    }
+}
+
+impl FastTravelKioskVisualState {
+    /// Sanitizes `WarpCharging::progress_01` into finite `[0.0, 1.0]` (`NaN`/`±Inf` -> `0.0`).
+    pub fn sanitize(self) -> Self {
+        match self {
+            FastTravelKioskVisualState::WarpCharging { progress_01 } => {
+                let p = if progress_01.is_finite() {
+                    progress_01.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                FastTravelKioskVisualState::WarpCharging { progress_01: p }
+            }
+            other => other,
+        }
+    }
+
+    /// Angular spin speed (rad/s) for this kiosk visual state (`UNVERIFIED` host tuning).
+    pub fn angular_speed_rad_per_sec(self) -> f32 {
+        match self.sanitize() {
+            FastTravelKioskVisualState::Idle => 0.65,
+            FastTravelKioskVisualState::PlayerProximityGlow => 1.60,
+            FastTravelKioskVisualState::WarpCharging { progress_01 } => 1.60 + progress_01 * 8.40,
+            FastTravelKioskVisualState::WarpFlash => 10.00,
+        }
+    }
+
+    /// Evaluates deterministic hologram ring rotation, vertical bob, emissive intensity, and
+    /// warp-beam stretch at `time_sec` (non-finite `time_sec` is treated as `0.0`; `UNVERIFIED`).
+    pub fn sample(self, time_sec: f32) -> FastTravelKioskVisualOutput {
+        let t = if time_sec.is_finite() {
+            f64::from(time_sec)
+        } else {
+            0.0_f64
+        };
+        let state = self.sanitize();
+        let tau = core::f64::consts::TAU;
+        let speed = f64::from(state.angular_speed_rad_per_sec());
+        let ring_rotation_rad = (t * speed).rem_euclid(tau) as f32;
+
+        let (hologram_bob_uu, emissive_intensity, warp_beam_stretch) = match state {
+            FastTravelKioskVisualState::Idle => {
+                let bob = (sin_f64(t * 1.4) * 2.0) as f32;
+                let emissive = (1.0 + 0.12 * sin_f64(t * 2.2)) as f32;
+                (bob, emissive, 1.0)
+            }
+            FastTravelKioskVisualState::PlayerProximityGlow => {
+                let bob = (sin_f64(t * 2.4) * 3.5) as f32;
+                let emissive = (1.80 + 0.15 * sin_f64(t * 3.8)) as f32;
+                (bob, emissive, 1.25)
+            }
+            FastTravelKioskVisualState::WarpCharging { progress_01 } => {
+                let p = f64::from(progress_01);
+                let bob_amp = 3.5 * (1.0 - 0.75 * p);
+                let bob = (sin_f64(t * (3.0 + 7.0 * p)) * bob_amp) as f32;
+                let emissive = (1.95 + 2.25 * p + 0.25 * sin_f64(t * (6.0 + 12.0 * p))) as f32;
+                let stretch = (1.25 + 2.35 * p) as f32;
+                (bob, emissive.max(0.0), stretch.max(1.0))
+            }
+            FastTravelKioskVisualState::WarpFlash => (0.0, 6.0, 5.2),
+        };
+
+        FastTravelKioskVisualOutput {
+            ring_rotation_rad,
+            hologram_bob_uu,
+            emissive_intensity,
+            warp_beam_stretch,
+        }
+    }
+}
+
+/// Stateful, finite-guarded accumulator driving continuous 3D kiosk hologram ring spin and
+/// warp-charge pulses across variable frame steps (`UNVERIFIED` host tuning).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FastTravelKioskAnimator {
+    state: FastTravelKioskVisualState,
+    elapsed_sec: f32,
+    ring_angle_rad: f32,
+}
+
+impl Default for FastTravelKioskAnimator {
+    fn default() -> Self {
+        Self::new(FastTravelKioskVisualState::Idle)
+    }
+}
+
+impl FastTravelKioskAnimator {
+    pub fn new(initial: FastTravelKioskVisualState) -> Self {
+        Self {
+            state: initial.sanitize(),
+            elapsed_sec: 0.0,
+            ring_angle_rad: 0.0,
+        }
+    }
+
+    pub const fn state(&self) -> FastTravelKioskVisualState {
+        self.state
+    }
+
+    pub const fn elapsed_sec(&self) -> f32 {
+        self.elapsed_sec
+    }
+
+    pub const fn ring_angle_rad(&self) -> f32 {
+        self.ring_angle_rad
+    }
+
+    pub fn set_state(&mut self, next: FastTravelKioskVisualState) {
+        self.state = next.sanitize();
+    }
+
+    /// Advances the kiosk animation by `dt_sec`, ignoring `NaN`, `±Inf`, and `dt <= 0.0`.
+    pub fn advance(&mut self, dt_sec: f32) -> FastTravelKioskVisualOutput {
+        if dt_sec.is_finite() && dt_sec > 0.0 {
+            let dt = f64::from(dt_sec.min(10.0));
+            let next_elapsed = f64::from(self.elapsed_sec) + dt;
+            self.elapsed_sec = if next_elapsed.is_finite() {
+                next_elapsed as f32
+            } else {
+                0.0
+            };
+            let tau = core::f64::consts::TAU;
+            let next_angle = f64::from(self.ring_angle_rad)
+                + f64::from(self.state.angular_speed_rad_per_sec()) * dt;
+            self.ring_angle_rad = if next_angle.is_finite() {
+                next_angle.rem_euclid(tau) as f32
+            } else {
+                0.0
+            };
+        }
+        let mut out = self.state.sample(self.elapsed_sec);
+        out.ring_rotation_rad = self.ring_angle_rad;
+        out
+    }
+}
+
 /// Real-game-calibrated visual beacon hint for a placed Fast Travel station or New-U checkpoint
 /// (`01_real_fast_travel_station.png` & `02_real_fast_travel_menu.png`; host visual hints remain
 /// `UNVERIFIED` in the running game).
