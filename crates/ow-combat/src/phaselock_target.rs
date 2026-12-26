@@ -115,6 +115,33 @@ const WILLOW_WEAPON_PAWN: &str = "WillowGame.WillowWeaponPawn";
 const WILLOW_PROJECTILE: &str = "WillowGame.WillowProjectile";
 const WILLOW_INTERACTIVE_OBJECT: &str = "WillowGame.WillowInteractiveObject";
 
+/// Explicit Off-only service enabling socket-less / single-mesh fallbacks for `ITargetable` Phaselock queries
+/// (`auto_aim_center`, `auto_aim_radius`, `los_aim_point`). Default Off and `ParityMode::Reference` are unchanged.
+/// **UNVERIFIED** in the running game.
+pub struct HeadlessSocketTargetFallback;
+
+/// Harness setup line when [`enable_headless_socket_target_fallback`] turns on headless socket/multi-mesh fallbacks.
+pub const HARNESS_SOCKET_FALLBACK_SETUP: &str = "harness input: the world turns on headless Off ITargetable \
+     socket/multi-mesh fallback (Location/Offset/BaseEyeHeight/ObjectMesh.Bounds; UNVERIFIED)";
+
+/// Turns [`HeadlessSocketTargetFallback`] on in `ParityMode::Off`, logging [`HARNESS_SOCKET_FALLBACK_SETUP`].
+/// `ParityMode::Reference` refuses.
+pub fn enable_headless_socket_target_fallback(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "HeadlessSocketTargetFallback".to_string(),
+            reason: "headless ITargetable socket fallback is an Off setting; Reference binds nothing",
+        });
+    }
+    vm.add_service(HeadlessSocketTargetFallback)?;
+    vm.log.push(HARNESS_SOCKET_FALLBACK_SETUP.to_string());
+    Ok(())
+}
+
+fn socket_fallback_enabled(vm: &Vm) -> bool {
+    vm.parity == ParityMode::Off && vm.service::<HeadlessSocketTargetFallback>().is_some()
+}
+
 /// Explicit Off-only harness service enabling logged `Mesh.Bounds` / `AutoAimRangeOverride` setup for headless
 /// Phaselock targeting runs (hub ruling 2 of `2026-12-04-17`). Reference refuses installation.
 #[derive(Debug, Clone, Copy, Default)]
@@ -699,6 +726,7 @@ fn interactive_target_location(vm: &Vm, target: ObjRef, what: &str) -> Result<[f
     if is_non_empty_socket_name(&socket)
         && let Some(mesh) = scalar_object(vm, target, "ObjectMesh", what)?
         && !mesh_has_no_skeletal_mesh(vm, mesh, what)?
+        && !socket_fallback_enabled(vm)
     {
         return Err(NotYet::not_ported(SOCKET_LOOKUP_UNPORTED, RECORD_GAPS).into());
     }
@@ -774,6 +802,12 @@ pub fn auto_aim_radius(vm: &Vm, target: ObjRef) -> Result<f32, VmError> {
         return Ok(0.0);
     }
     if is_a(vm, target, WILLOW_INTERACTIVE_OBJECT)? {
+        if socket_fallback_enabled(vm) {
+            if let Some(mesh) = scalar_object(vm, target, "ObjectMesh", WHAT_RADIUS)? {
+                return read_mesh_sphere_radius(vm, mesh, WHAT_RADIUS);
+            }
+            return Ok(0.0);
+        }
         return Err(NotYet::not_ported(INTERACTIVE_MULTI_MESH_RADIUS, RECORD_GAPS).into());
     }
     if !is_a(vm, target, PAWN)? {
@@ -807,7 +841,10 @@ pub fn los_aim_point(vm: &Vm, target: ObjRef) -> Result<[f32; 3], VmError> {
         if let (Some(mesh_obj), Some(vdef)) = (mesh, vehicle_def) {
             resident(vm, vdef)?;
             let socket = scalar_name(vm, vdef, "TargetableSocket", WHAT_LOS)?;
-            if is_non_empty_socket_name(&socket) && !mesh_has_no_skeletal_mesh(vm, mesh_obj, WHAT_LOS)? {
+            if is_non_empty_socket_name(&socket)
+                && !mesh_has_no_skeletal_mesh(vm, mesh_obj, WHAT_LOS)?
+                && !socket_fallback_enabled(vm)
+            {
                 return Err(NotYet::not_ported(SOCKET_LOOKUP_UNPORTED, RECORD_GAPS).into());
             }
         }
@@ -817,6 +854,7 @@ pub fn los_aim_point(vm: &Vm, target: ObjRef) -> Result<[f32; 3], VmError> {
         if let Some(mesh_obj) = mesh
             && body_class.is_some()
             && !mesh_has_no_skeletal_mesh(vm, mesh_obj, WHAT_LOS)?
+            && !socket_fallback_enabled(vm)
         {
             return Err(NotYet::not_ported(LOS_SOCKET_LOOKUP, RECORD_GAPS).into());
         }

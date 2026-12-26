@@ -66,8 +66,74 @@ pub const SHIELD_DOWN_THREAT_LINE: &str = "harness input: CombatMusicManager.Add
      not modelled (no-op; hub ruling 2026-12-04-07 extending #801; UNVERIFIED)";
 pub const UNCLOAK_ACTIVE: &str = "WillowPawn.Uncloak: active cloak or vehicle-blocking body";
 pub const LOST_SHIELD_ANIM: &str = "WillowAIPawn.OnShieldDepleted: LostShieldAnim special move";
+pub const LOST_SHIELD_ANIM_HEADLESS_LINE: &str = "harness input: WillowAIPawn.OnShieldDepleted \
+     skipped LostShieldAnim special move (headless stand-in; Off only; UNVERIFIED)";
 pub const LOST_SHIELD_ANIM_CYCLE: &str = "WillowAIPawn.OnShieldDepleted: cyclic or overly deep AnimationParentBody chain";
 pub const SHIELD_VAR_NON_POSITIVE_MAX: &str = "AdjustDamage stage 10: ShieldVar hit with non-positive ShieldMaxVar";
+
+/// Explicit opt-in `ParityMode::Off` service allowing `WillowAIPawn.OnShieldDepleted` to skip the unported
+/// `LostShieldAnim` special move and log [`LOST_SHIELD_ANIM_HEADLESS_LINE`] on commit. Default Off and
+/// `ParityMode::Reference` are unchanged. **UNVERIFIED** in the running game.
+pub struct HeadlessLostShieldAnim;
+
+/// Enables [`HeadlessLostShieldAnim`] on `vm` (`ParityMode::Off` only; `ParityMode::Reference` refuses).
+pub fn enable_headless_lost_shield_anim(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "HeadlessLostShieldAnim".to_string(),
+            reason: "headless LostShieldAnim stand-in is Off-only; Reference binds nothing",
+        });
+    }
+    vm.add_service(HeadlessLostShieldAnim)?;
+    Ok(())
+}
+
+/// Explicit opt-in `ParityMode::Off` hook resolving `ShouldDamageSourcePenetrateShields` when
+/// `0.001 < chance < 100.0` (instead of refusing with `NotPorted(PENETRATION_ROLL)`). Default Off and
+/// `ParityMode::Reference` are unchanged. **UNVERIFIED** in the running game.
+#[derive(Clone, Copy)]
+pub struct ShieldPenetrationRollHookOff(
+    pub fn(source: Option<ClassId>, instigator: Option<ObjRef>, chance: f32) -> Result<bool, VmError>,
+);
+
+/// Installs [`ShieldPenetrationRollHookOff`] on `vm` (`ParityMode::Off` only; `ParityMode::Reference` refuses).
+pub fn install_shield_penetration_roll_hook_off(
+    vm: &mut Vm,
+    hook: fn(source: Option<ClassId>, instigator: Option<ObjRef>, chance: f32) -> Result<bool, VmError>,
+) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "ShieldPenetrationRollHookOff".to_string(),
+            reason: "shield penetration roll hook is Off-only; Reference binds nothing",
+        });
+    }
+    vm.add_service(ShieldPenetrationRollHookOff(hook))?;
+    Ok(())
+}
+
+/// Explicit opt-in `ParityMode::Off` hook receiving active skill notifications during `OnShieldDepleted`
+/// (`(active_skill_entry, skill_def, damage_type, notified_after_full)`), replacing the `ACTIVE_SKILL_EVENT`
+/// refusal only when installed in `ParityMode::Off`. Default Off and `ParityMode::Reference` are unchanged.
+/// **UNVERIFIED** in the running game.
+#[derive(Clone, Copy)]
+pub struct OffShieldSkillEventHook(
+    pub fn(entry: ObjRef, skill_def: ObjRef, damage_type: u8, notified_after_full: bool) -> Result<(), VmError>,
+);
+
+/// Installs [`OffShieldSkillEventHook`] on `vm` (`ParityMode::Off` only; `ParityMode::Reference` refuses).
+pub fn install_off_shield_skill_event_hook(
+    vm: &mut Vm,
+    hook: fn(entry: ObjRef, skill_def: ObjRef, damage_type: u8, notified_after_full: bool) -> Result<(), VmError>,
+) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "OffShieldSkillEventHook".to_string(),
+            reason: "shield-depleted active-skill event hook is Off-only; Reference binds nothing",
+        });
+    }
+    vm.add_service(OffShieldSkillEventHook(hook))?;
+    Ok(())
+}
 
 const WHAT_PENETRATE: &str = "WillowDamageSource.ShouldDamageSourcePenetrateShields";
 const WHAT_PRIMED: &str = "ShieldResourcePool.OnValueChanged";
@@ -232,6 +298,15 @@ pub fn should_penetrate_shields(vm: &Vm, source: Option<ClassId>, instigator: Op
     if chance >= 100.0 {
         return Ok(true);
     }
+    if vm.parity == ParityMode::Off
+        && let Some(hook_cell) = vm.service::<ShieldPenetrationRollHookOff>()
+    {
+        let hook = hook_cell
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("ShieldPenetrationRollHookOff"))?
+            .0;
+        return hook(Some(cls), Some(inst), chance);
+    }
     Err(NotYet::not_ported(PENETRATION_ROLL, PENETRATION_RECORD).into())
 }
 
@@ -327,7 +402,7 @@ pub fn commit_shield_primed(vm: &mut Vm, p: &PrimedWrite) -> Result<(), VmError>
 
 /// Write-free, load-free, dispatch-free preflight result for `WillowPawn.OnShieldDepleted` /
 /// `WillowAIPawn.OnShieldDepleted`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct DepletedPlan {
     /// Resident `GlobalSkillManager` and its `bAllowSkillActivation` property to write `true` (events 10 / 31).
     pub skill_manager_write: Option<(ObjRef, PropId)>,
@@ -336,6 +411,12 @@ pub struct DepletedPlan {
     /// Resident `GlobalCombatMusicManager`, its `LastTimeAddedShieldDownThreat` property, and new `TimeSeconds`
     /// under [`ThreatModelNoOp`].
     pub combat_music_write: Option<(ObjRef, PropId, f32)>,
+    /// Active skill `(entry, skill_def, damage_type)` notifications queued under [`OffShieldSkillEventHook`] in
+    /// `ParityMode::Off`.
+    pub active_skill_events: Vec<(ObjRef, ObjRef, u8)>,
+    /// Recorded `(body_class, damage_type)` when `LostShieldAnim` is skipped under [`HeadlessLostShieldAnim`] in
+    /// `ParityMode::Off`.
+    pub lost_shield_anim: Option<(ObjRef, u8)>,
 }
 
 fn is_human_controlled(vm: &Vm, pawn: ObjRef, controller: Option<ObjRef>) -> Result<bool, VmError> {
@@ -373,6 +454,8 @@ pub fn plan_on_shield_depleted(
     let mut skill_manager_write = None;
     let mut notified_after_full = false;
     let mut combat_music_write = None;
+    let mut active_skill_events: Vec<(ObjRef, ObjRef, u8)> = Vec::new();
+    let mut lost_shield_anim: Option<(ObjRef, u8)> = None;
 
     // 1. Skill events (10 & 31) and combat music: only when WorldInfo exists, WorldInfo.Game is a WillowGameInfo, and
     //    ShieldArmor resolved to a valid ResourcePool.
@@ -412,9 +495,19 @@ pub fn plan_on_shield_depleted(
                     let expected_struct = match vm.space.classes.decl(deferred_prop).map(|d| &d.kind) {
                         Some(PropKind::Array(inner)) => match **inner {
                             PropKind::Struct(ty) => ty,
-                            _ => unreachable!("checked above"),
+                            _ => {
+                                return Err(bad(
+                                    WHAT_DEPLETED,
+                                    "DeferredSkillActivationList element type is not a struct",
+                                ));
+                            }
                         },
-                        _ => unreachable!("checked above"),
+                        _ => {
+                            return Err(bad(
+                                WHAT_DEPLETED,
+                                "DeferredSkillActivationList is not declared as an array of structs",
+                            ));
+                        }
                     };
                     let canonical_struct = vm
                         .space
@@ -482,6 +575,8 @@ pub fn plan_on_shield_depleted(
                             ));
                         }
                     }
+                    let has_skill_hook = vm.parity == ParityMode::Off
+                        && vm.service::<OffShieldSkillEventHook>().is_some();
                     for entry in active {
                         let Some(entry) = entry else {
                             return Err(bad(WHAT_DEPLETED, "ActiveSkills contains a None entry"));
@@ -489,8 +584,14 @@ pub fn plan_on_shield_depleted(
                         resident(vm, entry)?;
                         let sk_inst = scalar_object(vm, entry, "SkillInstigator", WHAT_DEPLETED)?;
                         let sk_def = scalar_object(vm, entry, "Definition", WHAT_DEPLETED)?;
-                        if sk_inst == victim_ctrl && sk_def.is_some() {
-                            return Err(NotYet::not_ported(ACTIVE_SKILL_EVENT, DEPLETED_RECORD).into());
+                        if sk_inst == victim_ctrl
+                            && let Some(def) = sk_def
+                        {
+                            if has_skill_hook {
+                                active_skill_events.push((entry, def, damage_type));
+                            } else {
+                                return Err(NotYet::not_ported(ACTIVE_SKILL_EVENT, DEPLETED_RECORD).into());
+                            }
                         }
                     }
                     if !deferred_empty {
@@ -571,6 +672,12 @@ pub fn plan_on_shield_depleted(
                 let triggers = byte_array(vm, body, "LostShieldDamageTriggers", WHAT_DEPLETED)?;
                 if anim.is_some() {
                     if triggers.contains(&damage_type) {
+                        if vm.parity == ParityMode::Off
+                            && vm.service::<HeadlessLostShieldAnim>().is_some()
+                        {
+                            lost_shield_anim = Some((body, damage_type));
+                            break;
+                        }
                         return Err(NotYet::not_ported(LOST_SHIELD_ANIM, DEPLETED_RECORD).into());
                     }
                     break;
@@ -584,6 +691,8 @@ pub fn plan_on_shield_depleted(
         skill_manager_write,
         notified_after_full,
         combat_music_write,
+        active_skill_events,
+        lost_shield_anim,
     })
 }
 
@@ -616,6 +725,24 @@ pub fn commit_on_shield_depleted(vm: &mut Vm, plan: &DepletedPlan) -> Result<(),
         if let Some((cmm, last_prop, now)) = plan.combat_music_write {
             vm.space.write(cmm, PropAddr::scalar(last_prop), Value::Float(now))?;
             vm.log.push(SHIELD_DOWN_THREAT_LINE.to_string());
+        }
+        if vm.parity == ParityMode::Off
+            && !plan.active_skill_events.is_empty()
+            && let Some(hook_cell) = vm.service::<OffShieldSkillEventHook>()
+        {
+            let hook = hook_cell
+                .try_borrow()
+                .map_err(|_| VmError::ServiceBorrowed("OffShieldSkillEventHook"))?
+                .0;
+            for &(entry, def, damage_type) in &plan.active_skill_events {
+                hook(entry, def, damage_type, plan.notified_after_full)?;
+            }
+        }
+        if plan.lost_shield_anim.is_some()
+            && vm.parity == ParityMode::Off
+            && vm.service::<HeadlessLostShieldAnim>().is_some()
+        {
+            vm.log.push(LOST_SHIELD_ANIM_HEADLESS_LINE.to_string());
         }
         Ok(())
     })();

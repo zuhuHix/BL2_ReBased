@@ -2350,7 +2350,7 @@ fn effect_coordinator_pop(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     // Build updated Processes array with the matched active slot's bPendingDelete = true, preflight, then commit.
     let mut new_threads: Vec<Value> = threads_rc.iter().cloned().collect();
     let Value::Struct(ref old_t) = new_threads[t_idx] else {
-        unreachable!();
+        return Err(bad(WHAT, "Threads slot is not a struct"));
     };
     let mut t_fields = old_t.fields.clone();
     t_fields[pending_idx as usize] = Value::Bool(true);

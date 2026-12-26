@@ -608,7 +608,9 @@ fn hold(kind: &'static str, list: &'static str, movement: bool) -> NativeFn {
     Rc::new(move |c: &mut NativeCall<'_>| {
         let unit = format!("Hold{kind}");
         let (me, p, struct_info) = hold_list_prop(c.vm, c.this, COMPONENT, &unit, list, true, RECORD_HOLDS)?;
-        let (hold_ty, name_slot, tag_slot) = struct_info.expect("AIHoldData checked above");
+        let Some((hold_ty, name_slot, tag_slot)) = struct_info else {
+            return Err(error(format!("{unit}: {COMPONENT}.{list} is missing AIHoldData layout metadata")));
+        };
         let (name, tag) = pair(c)?;
         let Some(tag) = tag else {
             return Ok(Value::None);
@@ -659,7 +661,9 @@ fn release(kind: &'static str, list: &'static str) -> NativeFn {
     Rc::new(move |c: &mut NativeCall<'_>| {
         let unit = format!("Release{kind}");
         let (me, p, struct_info) = hold_list_prop(c.vm, c.this, COMPONENT, &unit, list, true, RECORD_HOLDS)?;
-        let (hold_ty, name_slot, tag_slot) = struct_info.expect("AIHoldData checked above");
+        let Some((hold_ty, name_slot, tag_slot)) = struct_info else {
+            return Err(error(format!("{unit}: {COMPONENT}.{list} is missing AIHoldData layout metadata")));
+        };
         let (name, tag) = pair(c)?;
         let Some(tag) = tag else {
             return Ok(Value::None);
@@ -746,7 +750,9 @@ fn hold_phase_lock(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const UNIT: &str = "HoldPhaseLock";
     let (me, p, struct_info) =
         hold_list_prop(c.vm, c.this, WILLOW_COMPONENT, UNIT, "PhaseLockHolds", true, RECORD_PHASE_LOCK)?;
-    let (hold_ty, name_slot, tag_slot) = struct_info.expect("AIHoldData checked above");
+    let Some((hold_ty, name_slot, tag_slot)) = struct_info else {
+        return Err(error(format!("{UNIT}: {WILLOW_COMPONENT}.PhaseLockHolds is missing AIHoldData layout metadata")));
+    };
     let (name, tag) = phase_lock_pair_arg(c, UNIT)?;
     let Some(tag) = tag else {
         return Ok(Value::None);
@@ -787,7 +793,9 @@ fn release_phase_lock(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const UNIT: &str = "ReleasePhaseLock";
     let (me, p, struct_info) =
         hold_list_prop(c.vm, c.this, WILLOW_COMPONENT, UNIT, "PhaseLockHolds", true, RECORD_PHASE_LOCK)?;
-    let (hold_ty, name_slot, tag_slot) = struct_info.expect("AIHoldData checked above");
+    let Some((hold_ty, name_slot, tag_slot)) = struct_info else {
+        return Err(error(format!("{UNIT}: {WILLOW_COMPONENT}.PhaseLockHolds is missing AIHoldData layout metadata")));
+    };
     let (name, tag) = phase_lock_pair_arg(c, UNIT)?;
     let Some(tag) = tag else {
         return Ok(Value::None);

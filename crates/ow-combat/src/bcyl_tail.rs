@@ -849,10 +849,12 @@ pub(crate) fn try_full_body_gib(
     resident(vm, pawn)?;
     let (p_gibbed, gibbed) = scalar_bool_prop(vm, pawn, "bGibbed", WHAT)?;
     let death = scalar_object(vm, pawn, "MyDeathDef", WHAT)?;
-    if gibbed || death.is_none() {
-        return Ok(gibbed);
+    if gibbed {
+        return Ok(true);
     }
-    let death_def = death.expect("checked Some above");
+    let Some(death_def) = death else {
+        return Ok(false);
+    };
     let (p_server_gibbed, server_gibbed) = scalar_bool_prop(vm, pawn, "bDidServerGibPawn", WHAT)?;
     if !damage.is_finite() {
         return Err(bad(WHAT, format!("Damage is non-finite ({damage})")));
