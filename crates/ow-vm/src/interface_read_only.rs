@@ -16,7 +16,7 @@
 
 use std::rc::Rc;
 
-use ow_core::NotYet;
+use ow_core::{NotYet, ParityMode};
 use ow_object::ids::{ClassId, ObjRef};
 
 use super::{InterfaceAsking, InterfaceRuleFn, MAX_INTERFACE_DEPTH, ReadOnlyInterfaceRuleFn, Vm};
@@ -31,6 +31,41 @@ pub const READ_ONLY_RECORD: &str = "docs/verification/NATIVE_GEARBOXMIND_QUERYIN
 /// can tell them from a rule's own refusal, which carries its rule's record.
 pub const DISPATCH_RECORD: &str =
     "docs/verification/NATIVE_GEARBOXMIND_QUERYINTERFACE.md, section 5 (the read-only dispatch's own refusals)";
+
+/// Registration key for [`ReadOnlyInterfaceFallback`].
+pub const RO_INTERFACE_FALLBACK_KEY: &str = "ReadOnlyInterfaceFallback";
+/// Harness input line logged when [`enable_read_only_interface_fallback`] is enabled in `ParityMode::Off`.
+pub const RO_INTERFACE_FALLBACK_ENABLED_LINE: &str =
+    "harness input: opt-in Off-mode read-only QueryInterface bounded fallback enabled (UNVERIFIED)";
+
+/// Opt-in `ParityMode::Off` policy for load-free, write-free `QueryInterface` fallbacks (**UNVERIFIED** in game):
+/// - in `plain_interface_read_only`, an unresolved interface-table entry conservatively returns `Ok(None)` instead of
+///   `NotYet::not_ported` (no loads, no cache writes);
+/// - in `query_interface_read_only`, a class whose registered rule lacks a read-only form is skipped so the bounded
+///   super-class walk continues to the nearest read-only ancestor or `plain_interface_read_only`.
+///
+/// Unloaded/failed object residency checks remain strictly enforced in all modes. Default off: both
+/// `ParityMode::Reference` and unconfigured `ParityMode::Off` preserve every existing `NotYet::not_ported` refusal.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReadOnlyInterfaceFallback;
+
+/// Enables [`ReadOnlyInterfaceFallback`] in `ParityMode::Off`, logging [`RO_INTERFACE_FALLBACK_ENABLED_LINE`].
+/// Refuses in `ParityMode::Reference` or if already enabled.
+pub fn enable_read_only_interface_fallback(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: RO_INTERFACE_FALLBACK_KEY.to_string(),
+            reason: "read-only QueryInterface fallback is Off-mode only; Reference binds nothing",
+        });
+    }
+    vm.add_service(ReadOnlyInterfaceFallback)?;
+    vm.log.push(RO_INTERFACE_FALLBACK_ENABLED_LINE.to_string());
+    Ok(())
+}
+
+fn read_only_interface_fallback(vm: &Vm) -> bool {
+    vm.parity == ParityMode::Off && vm.service::<ReadOnlyInterfaceFallback>().is_some()
+}
 
 impl Vm {
     /// Binds `class`'s read-only `QueryInterface` answer, and the same rule as its ordinary answer
@@ -108,14 +143,19 @@ impl Vm {
                 crate::interp::is_child(self, own, iface)?;
                 Ok(None)
             }
-            Err(at) => Err(NotYet::not_ported(
-                format!(
-                    "the interface table of {} has an entry not resolved at set-up (resolving it is a load)",
-                    code.class(at).path
-                ),
-                DISPATCH_RECORD,
-            )
-            .into()),
+            Err(at) => {
+                if read_only_interface_fallback(self) {
+                    return Ok(None);
+                }
+                Err(NotYet::not_ported(
+                    format!(
+                        "the interface table of {} has an entry not resolved at set-up (resolving it is a load)",
+                        code.class(at).path
+                    ),
+                    DISPATCH_RECORD,
+                )
+                .into())
+            }
         }
     }
 
@@ -155,7 +195,7 @@ impl Vm {
                 rule = Some(f.clone());
                 break;
             }
-            if self.interface_rules.contains_key(&c) {
+            if self.interface_rules.contains_key(&c) && !read_only_interface_fallback(self) {
                 return Err(NotYet::not_ported(
                     format!("{}'s QueryInterface rule is not ported read-only", self.path_of(c)),
                     DISPATCH_RECORD,

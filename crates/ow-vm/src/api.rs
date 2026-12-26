@@ -45,7 +45,10 @@ use crate::error::VmError;
 
 #[path = "interface_read_only.rs"]
 mod interface_read_only;
-pub use interface_read_only::{DISPATCH_RECORD, READ_ONLY_RECORD};
+pub use interface_read_only::{
+    DISPATCH_RECORD, READ_ONLY_RECORD, RO_INTERFACE_FALLBACK_ENABLED_LINE,
+    RO_INTERFACE_FALLBACK_KEY, ReadOnlyInterfaceFallback, enable_read_only_interface_fallback,
+};
 use crate::services::Services;
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -86,6 +89,54 @@ pub trait WorldHooks {
 /// infer absence from a missing service or from its simulation clock. UNVERIFIED: NATIVE_RESOURCE_POOL_IDLE.md.
 #[derive(Debug, Clone, Copy)]
 pub struct WorldTimeQuery(pub fn(&Vm) -> Result<Option<ObjRef>, VmError>);
+
+/// Registration key for [`GoldenKeyBalance`].
+pub const GOLDEN_KEY_BALANCE_KEY: &str = "GoldenKeyBalance";
+/// Harness input line logged when [`enable_golden_key_balance`] is enabled in `ParityMode::Off`.
+pub const GOLDEN_KEY_BALANCE_ENABLED_LINE: &str =
+    "harness input: opt-in Off-mode AttrWorld golden-key balance (form == 3) enabled (UNVERIFIED)";
+
+/// Opt-in `ParityMode::Off` service backing `AttrWorld` golden-key currency queries (`form == 3`,
+/// **UNVERIFIED** in game). Default off: both `ParityMode::Reference` and unconfigured `ParityMode::Off`
+/// keep their existing behavior (including `NotRead` / `NotPorted` refusals in `Off`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GoldenKeyBalance {
+    count: i32,
+}
+
+impl GoldenKeyBalance {
+    /// Creates a balance clamped to non-negative counts.
+    pub fn new(count: i32) -> Self {
+        GoldenKeyBalance {
+            count: count.max(0),
+        }
+    }
+
+    pub fn count(&self) -> i32 {
+        self.count
+    }
+
+    pub fn set(&mut self, count: i32) {
+        self.count = count.max(0);
+    }
+}
+
+/// Enables [`GoldenKeyBalance`] in `ParityMode::Off`, logging [`GOLDEN_KEY_BALANCE_ENABLED_LINE`].
+/// Refuses in `ParityMode::Reference` or if already enabled.
+pub fn enable_golden_key_balance(
+    vm: &mut Vm,
+    initial_keys: i32,
+) -> Result<Rc<RefCell<GoldenKeyBalance>>, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: GOLDEN_KEY_BALANCE_KEY.to_string(),
+            reason: "golden-key balance fallback is Off-mode only; Reference binds nothing",
+        });
+    }
+    let service = vm.add_service(GoldenKeyBalance::new(initial_keys))?;
+    vm.log.push(GOLDEN_KEY_BALANCE_ENABLED_LINE.to_string());
+    Ok(service)
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Policies and limits
@@ -1966,7 +2017,17 @@ impl AttrWorld for Vm {
     /// 2026-11-16-80).
     fn currency_on_hand(&mut self, info: ObjRef, form: u8) -> Result<i32, AttrError> {
         // The bound combat native still uses the Reference zero stand-in for keys. Off cannot
-        // answer until the owner controller's key count is represented (UNVERIFIED in game).
+        // answer until the owner controller's key count is represented (or opt-in GoldenKeyBalance
+        // is enabled; UNVERIFIED in game).
+        if self.parity == ParityMode::Off
+            && form == 3
+            && let Some(keys) = self.service::<GoldenKeyBalance>()
+        {
+            let balance = keys
+                .try_borrow()
+                .map_err(|_| self.attr_boundary(VmError::ServiceBorrowed(GOLDEN_KEY_BALANCE_KEY)))?;
+            return Ok(balance.count());
+        }
         if self.parity != ParityMode::Reference && form == 3 {
             return Err(NotYet::not_read(
                 "GetCurrencyOnHand: the owner controller's golden-key count is not represented",
@@ -1998,6 +2059,16 @@ impl AttrWorld for Vm {
     }
 
     fn set_currency_on_hand(&mut self, info: ObjRef, form: u8, amount: i32) -> Result<(), AttrError> {
+        if self.parity == ParityMode::Off
+            && form == 3
+            && let Some(keys) = self.service::<GoldenKeyBalance>()
+        {
+            let mut balance = keys
+                .try_borrow_mut()
+                .map_err(|_| self.attr_boundary(VmError::ServiceBorrowed(GOLDEN_KEY_BALANCE_KEY)))?;
+            balance.set(amount);
+            return Ok(());
+        }
         let (class, state) = {
             let o = self.space.heap.get(info)?;
             (o.class, o.state)
@@ -2017,7 +2088,12 @@ impl AttrWorld for Vm {
     }
 
     fn check_currency_write(&mut self, info: ObjRef, form: u8, needs_read: bool) -> Result<(), AttrError> {
-        if needs_read && self.parity != ParityMode::Reference && form == 3 {
+        let opt_in_keys = if self.parity == ParityMode::Off && form == 3 {
+            self.service::<GoldenKeyBalance>()
+        } else {
+            None
+        };
+        if needs_read && self.parity != ParityMode::Reference && form == 3 && opt_in_keys.is_none() {
             return Err(NotYet::not_ported(
                 "GetCurrencyOnHand: the owner controller's golden-key count is not wired in AttrWorld",
                 "NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md section 4.2",
@@ -2038,6 +2114,12 @@ impl AttrWorld for Vm {
                 "NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md section 4.2",
             )
             .into());
+        }
+        if let Some(keys) = opt_in_keys {
+            let _ = keys
+                .try_borrow_mut()
+                .map_err(|_| self.attr_boundary(VmError::ServiceBorrowed(GOLDEN_KEY_BALANCE_KEY)))?;
+            return Ok(());
         }
         if self.parity == ParityMode::Off
             && let Some(p) = self.space.prop(class, "Currency")

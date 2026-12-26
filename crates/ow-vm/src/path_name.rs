@@ -16,8 +16,9 @@
 //! stem (a map's `<Map>.TheWorld:PersistentLevel.<Actor>`); an import's chain already ends at its package. A class
 //! default object is `<class package>.Default__<class>`. An object made
 //! at run time uses the VM's outer links; a package with no outer is its name, any other object with no outer is
-//! `NotYet { NotPorted }`, since in the game its path starts at the transient package or a level, which the VM does not
-//! model (`NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md` section 4.2, UNVERIFIED in game). A None object
+//! `NotYet { NotPorted }` unless opt-in [`enable_unoutered_path_name_fallback`] is enabled in `ParityMode::Off`, since
+//! in the game its path starts at the transient package or a level, which the VM does not model
+//! (`NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md` section 4.2, UNVERIFIED in game). A None object
 //! returns `"None"` in `ParityMode::Off` (section 4.1, UNVERIFIED in game) and `NotYet { NotPorted }` in
 //! `ParityMode::Reference`. The callers this lane needs (`WillowPawn.GetInstancedDesignerAttribute`,
 //! `InstancedDesignerAttribute.Initialize`) pass a definition, store the string and compare it with the same call on
@@ -45,6 +46,40 @@ const PACKAGE_CLASS: &str = "Package";
 /// The longest outer chain followed (a Rust-only bound against cycles in data).
 const MAX_DEPTH: usize = 64;
 
+/// Registration key for [`UnouteredPathNameFallback`].
+pub const UNOUTERED_PATH_NAME_KEY: &str = "UnouteredPathNameFallback";
+/// Harness input line logged when [`enable_unoutered_path_name_fallback`] is enabled in `ParityMode::Off`.
+pub const UNOUTERED_PATH_NAME_ENABLED_LINE: &str =
+    "harness input: opt-in Off-mode Object.PathName fallback for outerless runtime/unpackaged CDO objects enabled (UNVERIFIED)";
+
+/// Opt-in `ParityMode::Off` service enabling `GetPathName`-style outerless fallbacks (**UNVERIFIED** in game):
+/// - unpackaged `Origin::Default { class }` emits `Default__<class>` (matching `GetPathName` with `Outer == None`,
+///   `NATIVE_WORLD_NAV_DATASTORE_LEVELUP_AND_PATH_NAME_GAPS.md` §4.2);
+/// - outerless non-package runtime objects emit their own `name`.
+///
+/// Default off: both `ParityMode::Reference` and unconfigured `ParityMode::Off` preserve their exact
+/// `NotYet::not_ported` refusals.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UnouteredPathNameFallback;
+
+/// Enables [`UnouteredPathNameFallback`] in `ParityMode::Off`, logging [`UNOUTERED_PATH_NAME_ENABLED_LINE`].
+/// Refuses in `ParityMode::Reference` or if already enabled.
+pub fn enable_unoutered_path_name_fallback(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: UNOUTERED_PATH_NAME_KEY.to_string(),
+            reason: "outerless Object.PathName fallback is Off-mode only; Reference binds nothing",
+        });
+    }
+    vm.add_service(UnouteredPathNameFallback)?;
+    vm.log.push(UNOUTERED_PATH_NAME_ENABLED_LINE.to_string());
+    Ok(())
+}
+
+fn unoutered_path_name_fallback(vm: &Vm) -> bool {
+    vm.parity == ParityMode::Off && vm.service::<UnouteredPathNameFallback>().is_some()
+}
+
 /// One link of an outer chain: the name and whether that object is a package.
 type Link = (String, bool);
 
@@ -52,14 +87,22 @@ type Link = (String, bool);
 fn package_chain(vm: &Vm, package: PackageId, index: i32) -> Result<Vec<Link>, VmError> {
     let p = vm.defs.packages().get(package);
     let mut links = Vec::new();
+    let mut visited = Vec::new();
     let mut at = index;
     while at != 0 {
+        if visited.contains(&at) {
+            return Err(VmError::Script {
+                function: "Object.PathName".into(),
+                message: "an outer chain contains a cycle".into(),
+            });
+        }
         if links.len() >= MAX_DEPTH {
             return Err(VmError::Script {
                 function: "Object.PathName".into(),
                 message: format!("an outer chain longer than {MAX_DEPTH} links"),
             });
         }
+        visited.push(at);
         let entry = p.object(at).map_err(|e| VmError::Script {
             function: "Object.PathName".into(),
             message: e.to_string(),
@@ -92,13 +135,20 @@ fn package_chain(vm: &Vm, package: PackageId, index: i32) -> Result<Vec<Link>, V
 }
 
 /// The chain of `o`, outermost first ([module documentation](self)).
-fn chain(vm: &Vm, o: ObjRef, depth: usize) -> Result<Vec<Link>, VmError> {
+fn chain(vm: &Vm, o: ObjRef, visited: &mut Vec<ObjRef>, depth: usize) -> Result<Vec<Link>, VmError> {
+    if visited.contains(&o) {
+        return Err(VmError::Script {
+            function: "Object.PathName".into(),
+            message: "an outer chain contains a cycle".into(),
+        });
+    }
     if depth > MAX_DEPTH {
         return Err(VmError::Script {
             function: "Object.PathName".into(),
             message: format!("an outer chain longer than {MAX_DEPTH} links"),
         });
     }
+    visited.push(o);
     let object = vm.space.heap.get(o)?;
     match object.origin {
         Origin::Export { package, index } | Origin::Resource { package, index } => {
@@ -117,6 +167,14 @@ fn chain(vm: &Vm, o: ObjRef, depth: usize) -> Result<Vec<Link>, VmError> {
                     (package.to_string(), true),
                     (format!("Default__{name}"), false),
                 ]),
+                None if unoutered_path_name_fallback(vm) => {
+                    let cdo_name = if path.is_empty() {
+                        "Default__".to_string()
+                    } else {
+                        format!("Default__{path}")
+                    };
+                    Ok(vec![(cdo_name, false)])
+                }
                 None => Err(NotYet::not_ported(
                     format!("Object.PathName of the class default object of {path}: its class has no package"),
                     RECORD_GAPS,
@@ -133,8 +191,8 @@ fn chain(vm: &Vm, o: ObjRef, depth: usize) -> Result<Vec<Link>, VmError> {
             let name = vm.space.names.text(object.name).into_owned();
             let Some(outer) = object.outer else {
                 // A top-level package has no outer: its path is its name.
-                if is_package {
-                    return Ok(vec![(name, true)]);
+                if is_package || unoutered_path_name_fallback(vm) {
+                    return Ok(vec![(name, is_package)]);
                 }
                 return Err(NotYet::not_ported(
                     format!(
@@ -145,7 +203,7 @@ fn chain(vm: &Vm, o: ObjRef, depth: usize) -> Result<Vec<Link>, VmError> {
                 )
                 .into());
             };
-            let mut links = chain(vm, outer, depth + 1)?;
+            let mut links = chain(vm, outer, visited, depth + 1)?;
             links.push((name, is_package));
             Ok(links)
         }
@@ -154,7 +212,8 @@ fn chain(vm: &Vm, o: ObjRef, depth: usize) -> Result<Vec<Link>, VmError> {
 
 /// The full path name of `o` ([module documentation](self)).
 pub fn path_name(vm: &Vm, o: ObjRef) -> Result<String, VmError> {
-    let links = chain(vm, o, 0)?;
+    let mut visited = Vec::new();
+    let links = chain(vm, o, &mut visited, 0)?;
     let mut out = String::new();
     for (i, (name, _)) in links.iter().enumerate() {
         if i > 0 {

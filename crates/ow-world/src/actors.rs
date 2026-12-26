@@ -404,6 +404,120 @@ fn gfx_manager_notifications_enabled(vm: &Vm) -> bool {
     vm.parity == ParityMode::Off && vm.service::<GfxManagerNotificationStub>().is_some()
 }
 
+/// Registration key for [`NetworkPcDestroyDetach`].
+pub const NETWORK_PC_DESTROY_KEY: &str = "NetworkPcDestroyDetach";
+/// Harness input line logged when [`enable_network_pc_destroy_detach`] is enabled in `ParityMode::Off`.
+pub const NETWORK_PC_DESTROY_ENABLED_LINE: &str =
+    "harness input: opt-in Off-mode network PlayerController destroy child-connection detach enabled (UNVERIFIED)";
+/// Per-call harness input line logged when a network `PlayerController.Player` is detached on destroy.
+pub const NETWORK_PC_DESTROY_DETACHED_LINE: &str =
+    "harness input: Actor.Destroy detached network PlayerController.Player (opt-in Off-mode stub; UNVERIFIED)";
+
+/// One bounded record of a detached network `PlayerController.Player` (`ParityMode::Off` only; **UNVERIFIED**).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkPcDetachRecord {
+    /// Monotonic 0-based sequence number assigned when accepted.
+    pub seq: u64,
+    /// Destroyed network `PlayerController`.
+    pub controller: ObjRef,
+    /// Detached `Player` connection handle observed at commit time.
+    pub connection: ObjRef,
+}
+
+/// Opt-in, bounded `ParityMode::Off` service allowing `Actor.Destroy` of a non-local network `PlayerController`
+/// by detaching `Player = None` and recording the event (**UNVERIFIED** in game).
+///
+/// Never installed automatically: default `ParityMode::Off` and `ParityMode::Reference` preserve the exact
+/// `NotYet::not_ported` refusal for network player controllers, and local player controller destroy remains
+/// strictly refused with `LayerAbsent` in all configurations.
+#[derive(Debug)]
+pub struct NetworkPcDestroyDetach {
+    max_records: usize,
+    next_seq: u64,
+    dropped_records: u64,
+    records: VecDeque<NetworkPcDetachRecord>,
+}
+
+impl NetworkPcDestroyDetach {
+    /// Creates an empty recorder with capacity clamped to `0..=HARD_MAX_EFFECT_RECORDS`.
+    pub fn new(max_records: usize) -> Self {
+        NetworkPcDestroyDetach {
+            max_records: max_records.min(HARD_MAX_EFFECT_RECORDS),
+            next_seq: 0,
+            dropped_records: 0,
+            records: VecDeque::new(),
+        }
+    }
+
+    pub fn max_records(&self) -> usize {
+        self.max_records
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    pub fn dropped_records(&self) -> u64 {
+        self.dropped_records
+    }
+
+    pub fn snapshot(&self) -> Vec<NetworkPcDetachRecord> {
+        self.records.iter().cloned().collect()
+    }
+
+    pub fn drain(&mut self) -> Vec<NetworkPcDetachRecord> {
+        self.records.drain(..).collect()
+    }
+
+    pub fn record_detach(&mut self, controller: ObjRef, connection: ObjRef) -> bool {
+        if self.records.len() >= self.max_records {
+            self.dropped_records = self.dropped_records.saturating_add(1);
+            return false;
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.records.push_back(NetworkPcDetachRecord {
+            seq,
+            controller,
+            connection,
+        });
+        true
+    }
+}
+
+/// Enables [`NetworkPcDestroyDetach`] in `ParityMode::Off`, logging [`NETWORK_PC_DESTROY_ENABLED_LINE`].
+/// Refuses in `ParityMode::Reference` or if already enabled.
+pub fn enable_network_pc_destroy_detach(
+    vm: &mut Vm,
+    max_records: usize,
+) -> Result<Rc<RefCell<NetworkPcDestroyDetach>>, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: NETWORK_PC_DESTROY_KEY.to_string(),
+            reason: "network PlayerController destroy detach is Off-mode only; Reference binds nothing",
+        });
+    }
+    let service = vm.add_service(NetworkPcDestroyDetach::new(max_records))?;
+    vm.log.push(NETWORK_PC_DESTROY_ENABLED_LINE.to_string());
+    Ok(service)
+}
+
+/// Returns the installed [`NetworkPcDestroyDetach`] service in `ParityMode::Off`, if any.
+pub fn network_pc_destroy_detach(vm: &Vm) -> Option<Rc<RefCell<NetworkPcDestroyDetach>>> {
+    if vm.parity != ParityMode::Off {
+        return None;
+    }
+    vm.service::<NetworkPcDestroyDetach>()
+}
+
+fn network_pc_destroy_detach_enabled(vm: &Vm) -> bool {
+    vm.parity == ParityMode::Off && vm.service::<NetworkPcDestroyDetach>().is_some()
+}
+
 /// `ROLE_Authority` (NATIVE_ENGINE_CORE.md, "Conventions": the value is 3).
 pub const ROLE_AUTHORITY: u8 = 3;
 /// `ROLE_SimulatedProxy`: 1, the stock UE3 `ENetRole` value. The map load's local-player spawn takes it as the remote
@@ -1042,6 +1156,42 @@ impl Actors {
         };
         let mut out = Vec::new();
         for &o in self.list.get(start..).unwrap_or(&[]) {
+            if is_destroyed(space, o)? || (dynamic && flag(space, o, "bStatic")?) {
+                continue;
+            }
+            out.push(o);
+        }
+        Ok(out)
+    }
+
+    /// Capped `ParityMode::Off` companion to [`Actors::walk`] (**UNVERIFIED** host safety guard): enforces
+    /// [`Actors::max_walk_iterations`] across `All`, `Dynamic`, and `LocalPlayers`. Leaves [`Actors::walk`]
+    /// unchanged for `ParityMode::Reference` and existing callers.
+    pub fn walk_capped(&self, space: &ObjectSpace, which: ActorWalk) -> Result<Vec<ObjRef>, VmError> {
+        let (start, dynamic) = match which {
+            ActorWalk::All => (0, false),
+            ActorWalk::Dynamic => (self.first_dynamic, true),
+            ActorWalk::LocalPlayers => {
+                let mut out = Vec::new();
+                for &o in self.local_players.iter().take(self.max_walk_iterations) {
+                    if !is_destroyed(space, o)? {
+                        out.push(o);
+                    }
+                }
+                return Ok(out);
+            }
+            other => {
+                return Err(NotYet::not_ported(format!("the actor walk {other:?}"), RECORD).into());
+            }
+        };
+        let mut out = Vec::new();
+        for &o in self
+            .list
+            .get(start..)
+            .unwrap_or(&[])
+            .iter()
+            .take(self.max_walk_iterations)
+        {
             if is_destroyed(space, o)? || (dynamic && flag(space, o, "bStatic")?) {
                 continue;
             }
@@ -2705,7 +2855,10 @@ pub(crate) fn destroy_preflight(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: Ob
             )
             .into());
         }
-        if class_named_in_chain(space, x.class, "PlayerController") && object(space, actor, "Player")?.is_some() {
+        if class_named_in_chain(space, x.class, "PlayerController")
+            && object(space, actor, "Player")?.is_some()
+            && !network_pc_destroy_detach_enabled(vm)
+        {
             return Err(NotYet::not_ported(
                 "the destroy of a network player's controller (its child connections)",
                 RECORD_CONTROLLER,
@@ -2809,6 +2962,8 @@ struct RuleEngineTeardown {
 pub(crate) struct WorldDrop {
     /// `PlayerController` pre-§1 clears (`CheatManager`, `PlayerInput`, `NavigationHandle`, when declared).
     pc_clears: Vec<PropId>,
+    /// Opt-in Off-mode detach of a non-local network `PlayerController.Player` at commit time.
+    detach_net_player: bool,
     /// The list the actor leaves, and its holder.
     list: Option<(WorldList, ObjRef)>,
     /// A controller: whether it is the authority (its pool manager is destroyed then).
@@ -3600,11 +3755,23 @@ pub(crate) fn plan_world_drop(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: ObjR
 
     // PlayerController pre-§1 clears (CheatManager, PlayerInput, NavigationHandle — all 3 required scalar objects).
     let mut pc_clears = Vec::new();
+    let mut detach_net_player = false;
     if class_named_in_chain(space, class, "PlayerController") {
         for field_name in ["CheatManager", "PlayerInput", "NavigationHandle"] {
             let (p, _) = strict_object(space, actor, field_name)?;
             dry_run_write(space, actor, p, &Value::Object(None))?;
             pc_clears.push(p);
+        }
+        if vm.parity == ParityMode::Off
+            && let Some(state) = network_pc_destroy_detach(vm)
+        {
+            let _ = state
+                .try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed(NETWORK_PC_DESTROY_KEY))?;
+            if let Some((player_prop, _)) = opt_strict_object(space, actor, "Player")? {
+                dry_run_write(space, actor, player_prop, &Value::Object(None))?;
+                detach_net_player = true;
+            }
         }
     }
 
@@ -3616,6 +3783,7 @@ pub(crate) fn plan_world_drop(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: ObjR
     let Some(list) = WorldList::of(space, actor)? else {
         return Ok(WorldDrop {
             pc_clears,
+            detach_net_player,
             list: None,
             authority: false,
             proxy: false,
@@ -3652,6 +3820,7 @@ pub(crate) fn plan_world_drop(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: ObjR
 
         return Ok(WorldDrop {
             pc_clears,
+            detach_net_player,
             list: Some((WorldList::Controllers, holder)),
             authority,
             proxy,
@@ -3660,6 +3829,7 @@ pub(crate) fn plan_world_drop(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: ObjR
 
     Ok(WorldDrop {
         pc_clears,
+        detach_net_player,
         list: Some((list, list_ready(space, actors, actor, list)?)),
         authority: false,
         proxy: false,
@@ -3693,6 +3863,20 @@ fn list_ready(space: &ObjectSpace, actors: &Rc<RefCell<Actors>>, actor: ObjRef, 
 pub(crate) fn world_drop(vm: &mut Vm, actor: ObjRef, drop: &WorldDrop) -> Result<(), VmError> {
     for &p in &drop.pc_clears {
         vm.space.write(actor, PropAddr::scalar(p), Value::Object(None))?;
+    }
+    if drop.detach_net_player
+        && network_pc_destroy_detach_enabled(vm)
+        && let Some((player_prop, Some(conn))) = opt_strict_object(&vm.space, actor, "Player")?
+    {
+        vm.space
+            .write(actor, PropAddr::scalar(player_prop), Value::Object(None))?;
+        if let Some(state) = network_pc_destroy_detach(vm) {
+            state
+                .try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed(NETWORK_PC_DESTROY_KEY))?
+                .record_detach(actor, conn);
+        }
+        vm.log.push(NETWORK_PC_DESTROY_DETACHED_LINE.to_string());
     }
     let live_notify = plan_engine_notification(vm, actor)?;
     if let Some((ec, proc_count)) = live_notify.record_effects_coordinator {
