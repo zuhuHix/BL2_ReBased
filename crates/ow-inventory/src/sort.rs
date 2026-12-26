@@ -235,8 +235,13 @@ fn cmp_zippy_frame(a: &str, b: &str) -> Ordering {
 }
 
 /// `IST_MajorTypeThenRarityThenSubtype` body after the equipped clause (`NATIVE_INVENTORY_SORT.md` section 4.1;
-/// `UNVERIFIED` in game). Note that two weapons of different category keys at equal rarity compare equal here
-/// because the native check only gates the level tie-break on equal category keys.
+/// `UNVERIFIED` in game).
+///
+/// **Total-order safety (`UNVERIFIED` host choice):** the native code gates `level_tie_break` behind equal category
+/// keys, which is non-transitive for weapons with `exp_level >= 51` at equal rarity (`pistol@60 == smg@55`,
+/// `smg@55 == pistol@52`, yet `pistol@60 < pistol@52`) and violates Rust's `slice::sort_by` contract. Calling
+/// `level_tie_break` unconditionally preserves the "do not sort by weapon type name" property while defining a true
+/// total preorder `(-rarity_level, -max(exp_level, 50))` matching the native for all level 1–50 gear.
 fn cmp_major_rarity_subtype_body(a: &SortItem, b: &SortItem) -> Ordering {
     match (a.is_weapon, b.is_weapon) {
         (true, false) => Ordering::Less,
@@ -244,14 +249,7 @@ fn cmp_major_rarity_subtype_body(a: &SortItem, b: &SortItem) -> Ordering {
         (true, true) => b
             .is_mission_weapon
             .cmp(&a.is_mission_weapon)
-            .then_with(|| b.rarity_level.cmp(&a.rarity_level))
-            .then_with(|| {
-                if cmp_ascii_ci(&a.category_key, &b.category_key) == Ordering::Equal {
-                    level_tie_break(a, b)
-                } else {
-                    Ordering::Equal
-                }
-            }),
+            .then_with(|| rarity_then_level(a, b)),
         (false, false) => cmp_ascii_ci(&a.category_key, &b.category_key)
             .then_with(|| cmp_zippy_frame(&a.zippy_frame, &b.zippy_frame))
             .then_with(|| rarity_then_level(a, b)),

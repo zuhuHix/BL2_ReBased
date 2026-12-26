@@ -193,13 +193,47 @@ fn sort_comparators_enforce_level_threshold_strict_weak_order_and_filters() {
     assert_eq!(level_tie_break(&c, &b), Ordering::Less);
     assert_eq!(level_tie_break(&b, &c), Ordering::Greater);
 
-    // ALL equal-rarity weapons of different types return Equal (gates L on matching category keys only).
-    let w_smg = weapon(10, "smg", 3, 60, false, None, 0, 100);
-    let w_ar = weapon(11, "ar", 3, 10, false, None, 0, 100);
+    // ALL equal-rarity weapons: level 1-50 weapons of different types stay Equal (do not sort by type name).
+    let w_smg_low = weapon(10, "smg", 3, 40, false, None, 0, 100);
+    let w_ar_low = weapon(11, "ar", 3, 10, false, None, 0, 100);
     assert_eq!(
-        compare_items(&w_smg, &w_ar, SortType::MajorTypeThenRarityThenSubtype),
+        compare_items(&w_smg_low, &w_ar_low, SortType::MajorTypeThenRarityThenSubtype),
         Ordering::Equal
     );
+
+    // Regression (#620): strict weak ordering for weapons with exp_level >= 51 at equal rarity.
+    let wa = weapon(21, "pistol", 2, 60, false, None, 0, 100);
+    let wb = weapon(22, "smg", 2, 55, false, None, 0, 100);
+    let wc = weapon(23, "pistol", 2, 52, false, None, 0, 100);
+    assert_eq!(compare_items(&wa, &wb, SortType::MajorTypeThenRarityThenSubtype), Ordering::Less);
+    assert_eq!(compare_items(&wb, &wc, SortType::MajorTypeThenRarityThenSubtype), Ordering::Less);
+    assert_eq!(compare_items(&wa, &wc, SortType::MajorTypeThenRarityThenSubtype), Ordering::Less);
+    // Antisymmetry and transitivity across all 3 items, and panic-free slice::sort_by over all 6 permutations.
+    let triple = [wa, wb, wc];
+    for x in &triple {
+        assert_eq!(compare_items(x, x, SortType::MajorTypeThenRarityThenSubtype), Ordering::Equal);
+        for y in &triple {
+            let xy = compare_items(x, y, SortType::MajorTypeThenRarityThenSubtype);
+            let yx = compare_items(y, x, SortType::MajorTypeThenRarityThenSubtype);
+            assert_eq!(xy, yx.reverse());
+            for z in &triple {
+                let yz = compare_items(y, z, SortType::MajorTypeThenRarityThenSubtype);
+                let xz = compare_items(x, z, SortType::MajorTypeThenRarityThenSubtype);
+                if xy == Ordering::Less && yz == Ordering::Less {
+                    assert_eq!(xz, Ordering::Less);
+                }
+                if xy == Ordering::Equal && yz == Ordering::Equal {
+                    assert_eq!(xz, Ordering::Equal);
+                }
+            }
+        }
+    }
+    for perm in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let mut v = vec![triple[perm[0]].clone(), triple[perm[1]].clone(), triple[perm[2]].clone()];
+        v.sort_by(|x, y| compare_items(x, y, SortType::MajorTypeThenRarityThenSubtype));
+        let ids: Vec<u64> = v.iter().map(|i| i.id).collect();
+        assert_eq!(ids, vec![21, 22, 23]);
+    }
 
     // Empty entries always sort after real entries.
     let empty = empty_slot(99);
