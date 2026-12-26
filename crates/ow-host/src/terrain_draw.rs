@@ -660,13 +660,19 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
 
     let exposure = max(frame.camera_pos_exposure.w, 0.0);
+    let safe_albedo = max(albedo, vec3<f32>(0.0));
     let dyn_exposed = max(dynamic_sum, vec3<f32>(0.0)) * exposure;
     let static_exposed = max(static_sum, vec3<f32>(0.0)) * (exposure * 0.25 * static_weight);
-    let light = max(sky_term + sun_term, vec3<f32>(0.0)) * exposure + dyn_exposed + static_exposed;
 
-    // Finite-guarded BL2 terrain BasePass linear HDR output (clamped to [0.0, 4.0]; zero invented
-    // matte snow/rock Fresnel specular; `basepass_fog_sky_spec.md` §1.4-1.5 & §2.1).
-    var lit = clamp(albedo * light, vec3<f32>(0.0), vec3<f32>(4.0));
+    // Clamp ONLY BasePass (SkyLight + baked static fill) to [0.0, 4.0]; let additive
+    // DominantDirectionalLight + DynamicLights + HeightFog accumulate above 4.0 up to a
+    // finite HDR safety ceiling of 16.0 (>= TonemapperRange = 14.0; UNVERIFIED safety ceiling)
+    // so sunlit snow and bright highlights reach Tonemapper_Customizable whitepoint cleanly.
+    // Zero invented matte snow/rock Fresnel specular (`basepass_fog_sky_spec.md` §1.4-1.5 & §2.1).
+    let base_pass_light = max(sky_term, vec3<f32>(0.0)) * exposure + static_exposed;
+    let base_pass = clamp(safe_albedo * base_pass_light, vec3<f32>(0.0), vec3<f32>(4.0));
+    let additive_light = max(sun_term, vec3<f32>(0.0)) * exposure + dyn_exposed;
+    var lit = clamp(base_pass + safe_albedo * additive_light, vec3<f32>(0.0), vec3<f32>(16.0));
 
     let fog_max = clamp(frame.sky_upper_fog_max.w, 0.0, 1.0);
     let fog2_max = clamp(frame.fog2_color_max.w, 0.0, 1.0);
@@ -678,7 +684,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             lit = clamp(
                 lit * fog_res.transmittance + max(fog_res.inscatter, vec3<f32>(0.0)),
                 vec3<f32>(0.0),
-                vec3<f32>(4.0),
+                vec3<f32>(16.0),
             );
         }
     }
@@ -830,10 +836,12 @@ fn fs_dynamic_lights(in: VertexOut, @builtin(front_facing) front: bool) -> @loca
         }
     }
     let exposure = max(frame.camera_pos_exposure.w, 0.0);
-    let diffuse_add = albedo
+    let diffuse_add = max(albedo, vec3<f32>(0.0))
         * (max(dynamic_sum, vec3<f32>(0.0)) * exposure
             + max(static_sum, vec3<f32>(0.0)) * (exposure * 0.25 * static_weight));
-    return vec4<f32>(clamp(diffuse_add, vec3<f32>(0.0), vec3<f32>(4.0)), 0.0);
+    // Additive dynamic-light pass over SM3 terrain BasePass: finite HDR safety ceiling 16.0
+    // (>= TonemapperRange = 14.0; UNVERIFIED safety ceiling).
+    return vec4<f32>(clamp(diffuse_add, vec3<f32>(0.0), vec3<f32>(16.0)), 0.0);
 }
 "#;
 
@@ -4294,7 +4302,9 @@ mod compiled_shader_tests {
         assert!(TERRAIN_SHADER.contains("@group(0) @binding(1) var<uniform> dynamic_lights: LightBuffer;"));
         assert!(TERRAIN_SHADER.contains("sample_terrain_directional_shadow("));
         assert!(TERRAIN_SHADER.contains("let eff_shadow_strength = clamp(shadow_u.shadow_params.x, 0.0, 1.0) * static_weight;"));
-        assert!(TERRAIN_SHADER.contains("clamp(albedo * light, vec3<f32>(0.0), vec3<f32>(4.0))"));
+        assert!(TERRAIN_SHADER.contains("let base_pass = clamp(safe_albedo * base_pass_light, vec3<f32>(0.0), vec3<f32>(4.0));"));
+        assert!(TERRAIN_SHADER.contains("var lit = clamp(base_pass + safe_albedo * additive_light, vec3<f32>(0.0), vec3<f32>(16.0));"));
+        assert!(TERRAIN_SHADER.contains("clamp(diffuse_add, vec3<f32>(0.0), vec3<f32>(16.0))"));
         assert!(TERRAIN_SHADER.contains("const INV_LN2: f32 = 1.44269504;"));
         assert!(TERRAIN_SHADER.contains("fn eval_classic_slab_transmittance("));
         assert!(TERRAIN_SHADER.contains("if (has_lm && is_static_baked)"));

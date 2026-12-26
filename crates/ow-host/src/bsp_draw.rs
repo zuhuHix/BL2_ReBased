@@ -613,19 +613,23 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
 
     let exposure = max(lighting.params.x, 0.0);
+    let albedo_rgb = max(diffuse.rgb, vec3<f32>(0.0)) * max(material.tint_and_strength.xyz, vec3<f32>(0.0));
     let dyn_exposed = max(dynamic_sum, vec3<f32>(0.0)) * exposure;
     let dyn_soft = dyn_exposed / (vec3<f32>(1.0) + dyn_exposed * 0.35);
     let static_exposed = max(static_sum, vec3<f32>(0.0)) * (exposure * 0.50);
     let static_soft = static_exposed / (vec3<f32>(1.0) + static_exposed * 0.75);
-    let light = max(indirect + sun_term * sun_visible, vec3<f32>(0.0)) * exposure + dyn_soft + static_soft;
 
     let raw_spec = vec3<f32>(spec_scale) * max(sun_spec + dynamic_spec + static_spec * 0.25, vec3<f32>(0.0)) * exposure;
     let spec_out = raw_spec / (vec3<f32>(1.0) + raw_spec * 0.35);
 
-    // Finite-guarded linear HDR BasePass output (clamped to [0.0, 4.0]; legacy 0.36 diffuse luma
-    // highlight crush removed for parity with render/shaders.rs and terrain_draw.rs; UNVERIFIED).
-    let diffuse_lit = diffuse.rgb * max(material.tint_and_strength.xyz, vec3<f32>(0.0)) * max(light, vec3<f32>(0.0));
-    let lit_rgb = clamp(diffuse_lit + spec_out, vec3<f32>(0.0), vec3<f32>(4.0));
+    // Clamp ONLY BasePass (SkyLight / LightMap + baked static fill) to [0.0, 4.0]; let additive
+    // DominantDirectionalLight + DynamicLights + Specular + HeightFog accumulate above 4.0 up to
+    // a finite HDR safety ceiling of 16.0 (>= TonemapperRange = 14.0; UNVERIFIED safety ceiling)
+    // so bright sunlit BSP surfaces reach Tonemapper_Customizable whitepoint cleanly.
+    let base_pass_light = max(indirect, vec3<f32>(0.0)) * exposure + static_soft;
+    let base_pass = clamp(albedo_rgb * base_pass_light, vec3<f32>(0.0), vec3<f32>(4.0));
+    let additive_light = max(sun_term * sun_visible, vec3<f32>(0.0)) * exposure + dyn_soft;
+    let lit_rgb = clamp(base_pass + albedo_rgb * additive_light + spec_out, vec3<f32>(0.0), vec3<f32>(16.0));
 
     let skip_inline_fog = lighting.fog2_extra.w > 0.5;
     let fog_max = clamp(lighting.fog_color_density.w, 0.0, 1.0);
@@ -706,7 +710,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             final_rgb = mix(lit_rgb, max(fog_rgb, vec3<f32>(0.0)), eff_fog_t);
         }
     }
-    return vec4<f32>(clamp(final_rgb, vec3<f32>(0.0), vec3<f32>(4.0)), 1.0);
+    // Finite HDR safety ceiling 16.0 (>= TonemapperRange = 14.0; UNVERIFIED safety ceiling).
+    return vec4<f32>(clamp(final_rgb, vec3<f32>(0.0), vec3<f32>(16.0)), 1.0);
 }
 "#;
 
@@ -4357,7 +4362,9 @@ mod compiled_shader_tests {
         assert!(SHADER.contains("let rt_vis = mix(1.0, rt_shadow, shadow_strength);"));
         assert!(SHADER.contains("let indoor_sky_scale = select(1.0, 0.0, sun_occluded);"));
         assert!(SHADER.contains("let surface_sun_occluded = sun_occluded || surface_sm_occluded || surface_lm_zero_sun;"));
-        assert!(SHADER.contains("let lit_rgb = clamp(diffuse_lit + spec_out, vec3<f32>(0.0), vec3<f32>(4.0));"));
+        assert!(SHADER.contains("let base_pass = clamp(albedo_rgb * base_pass_light, vec3<f32>(0.0), vec3<f32>(4.0));"));
+        assert!(SHADER.contains("let lit_rgb = clamp(base_pass + albedo_rgb * additive_light + spec_out, vec3<f32>(0.0), vec3<f32>(16.0));"));
+        assert!(SHADER.contains("clamp(final_rgb, vec3<f32>(0.0), vec3<f32>(16.0))"));
         assert!(SHADER.contains("let skip_inline_fog = lighting.fog2_extra.w > 0.5;"));
         assert!(SHADER.contains("smoothstep(0.14, 0.52, fog_t)"));
         assert!(SHADER.contains("vec3<f32>(0.02, 0.04, -0.62)"));

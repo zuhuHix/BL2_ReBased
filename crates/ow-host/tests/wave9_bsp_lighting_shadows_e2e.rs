@@ -799,7 +799,9 @@ fn bsp_hdr_uncrushed_radiance_preserves_linear_values_above_0_36_gpu() {
         "BSP HDR output must stay proportional to linear sun input [1.8, 1.2, 0.9]: got {px_hdr:?}"
     );
 
-    // 2. Super-bright HDR radiance clamps cleanly at 4.0 (matching render/shaders.rs & terrain_draw.rs).
+    // 2. Additive DominantDirectionalLight preserves HDR headroom above 4.0 up to the finite
+    //    safety ceiling 16.0 (>= TonemapperRange = 14.0; UNVERIFIED safety ceiling), while
+    //    BasePass-only SkyLight stays clamped at 4.0 and extreme additive inputs cap at 16.0.
     let mut bright_sun = dark_bsp_lighting();
     bright_sun.sun_direction = [-1.0, 0.0, 0.0];
     bright_sun.sun_color = [6.0, 5.0, 4.5];
@@ -807,10 +809,44 @@ fn bsp_hdr_uncrushed_radiance_preserves_linear_values_above_0_36_gpu() {
         render_bsp_hdr(&device, &queue, &hdr_renderer, &cam_u, &bright_sun, (32, 32));
     let px_bright = bright_pixels[16 * 32 + 16];
     assert!(
-        (px_bright[0] - 4.0).abs() < 0.05
-            && (px_bright[1] - 4.0).abs() < 0.05
-            && (px_bright[2] - 4.0).abs() < 0.05,
-        "BSP HDR output must clamp cleanly at 4.0 matching render/shaders.rs: got {px_bright:?}"
+        px_bright[0].is_finite()
+            && px_bright[1].is_finite()
+            && px_bright[2].is_finite()
+            && px_bright[0] > 5.8
+            && px_bright[1] > 4.8
+            && px_bright[2] > 4.3
+            && px_bright[0] <= 16.02
+            && px_bright[1] <= 16.02
+            && px_bright[2] <= 16.02,
+        "BSP additive HDR output must preserve sunlit radiance > 4.0 within <= 16.0 ceiling: got {px_bright:?}"
+    );
+
+    let mut huge_sky = dark_bsp_lighting();
+    huge_sky.sky_upper = [20.0, 20.0, 20.0];
+    huge_sky.sky_lower = [20.0, 20.0, 20.0];
+    let sky_pixels = render_bsp_hdr(&device, &queue, &hdr_renderer, &cam_u, &huge_sky, (32, 32));
+    let px_sky = sky_pixels[16 * 32 + 16];
+    assert!(
+        (px_sky[0] - 4.0).abs() < 0.05
+            && (px_sky[1] - 4.0).abs() < 0.05
+            && (px_sky[2] - 4.0).abs() < 0.05,
+        "BSP BasePass-only SkyLight must stay clamped at 4.0: got {px_sky:?}"
+    );
+
+    let mut extreme_sun = dark_bsp_lighting();
+    extreme_sun.sun_direction = [-1.0, 0.0, 0.0];
+    extreme_sun.sun_color = [24.0, 22.0, 20.0];
+    let extreme_pixels =
+        render_bsp_hdr(&device, &queue, &hdr_renderer, &cam_u, &extreme_sun, (32, 32));
+    let px_extreme = extreme_pixels[16 * 32 + 16];
+    assert!(
+        px_extreme[0].is_finite()
+            && px_extreme[1].is_finite()
+            && px_extreme[2].is_finite()
+            && (px_extreme[0] - 16.0).abs() < 0.1
+            && (px_extreme[1] - 16.0).abs() < 0.1
+            && (px_extreme[2] - 16.0).abs() < 0.1,
+        "BSP extreme additive HDR output must clamp cleanly at 16.0 safety ceiling: got {px_extreme:?}"
     );
 
     // 3. SDR Rgba8UnormSrgb target at linear 0.75 (> 0.36): uncrushed encodes to ~224 sRGB, whereas
