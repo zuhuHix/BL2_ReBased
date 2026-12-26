@@ -2566,3 +2566,478 @@ impl FovBlendController {
         clamped
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Wave 23 #1: Crouch/stand eye-height spring, crit-confirm micro-punch, and FFYL downed camera pose
+// AI-assisted (Antigravity / Gemini Helium). All curves and magnitudes below are **UNVERIFIED** host feel stand-ins.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Default critically-damped angular frequency (1/s) for [`EyeHeightSpring`] (**UNVERIFIED** host feel).
+pub const EYE_HEIGHT_SPRING_OMEGA_DEFAULT: f32 = 16.0;
+/// Minimum supported angular frequency (1/s) for [`EyeHeightSpring`] (**UNVERIFIED** safety bound).
+pub const EYE_HEIGHT_SPRING_OMEGA_MIN: f32 = 2.0;
+/// Maximum supported angular frequency (1/s) for [`EyeHeightSpring`] (**UNVERIFIED** safety bound).
+pub const EYE_HEIGHT_SPRING_OMEGA_MAX: f32 = 60.0;
+/// Default standing eye height above pawn center in uu for [`EyeHeightSpring`] (**UNVERIFIED** host feel).
+pub const EYE_HEIGHT_SPRING_STANDING_UU: f32 = 70.0;
+/// Default crouched eye height above pawn center in uu for [`EyeHeightSpring`] (**UNVERIFIED** host feel).
+pub const EYE_HEIGHT_SPRING_CROUCH_UU: f32 = 38.0;
+/// Minimum safe eye-height clamp in uu for [`EyeHeightSpring`] (**UNVERIFIED** safety bound).
+pub const EYE_HEIGHT_SPRING_MIN_UU: f32 = -500.0;
+/// Maximum safe eye-height clamp in uu for [`EyeHeightSpring`] (**UNVERIFIED** safety bound).
+pub const EYE_HEIGHT_SPRING_MAX_UU: f32 = 500.0;
+
+/// Duration in seconds of the crit/headshot micro-punch confirmation pulse (**UNVERIFIED** host feel).
+pub const CRIT_CONFIRM_PULSE_DURATION_SEC: f32 = 0.14;
+/// Peak upward pitch kick in degrees for a standard crit-confirm pulse (**UNVERIFIED** host feel).
+pub const CRIT_CONFIRM_PULSE_PITCH_DEG: f32 = 0.85;
+/// Peak roll kick in degrees for a standard crit-confirm pulse (**UNVERIFIED** host feel).
+pub const CRIT_CONFIRM_PULSE_ROLL_DEG: f32 = 0.55;
+/// Peak additive FOV micro-punch in degrees for a standard crit-confirm pulse (**UNVERIFIED** host feel).
+pub const CRIT_CONFIRM_PULSE_FOV_DEG: f32 = 0.90;
+/// Maximum stacked intensity multiplier for rapid consecutive crit hits (**UNVERIFIED** anti-nausea cap).
+pub const CRIT_CONFIRM_MAX_INTENSITY: f32 = 1.6;
+
+/// Target camera roll tilt in degrees while fully downed in FFYL (**UNVERIFIED** host feel).
+pub const FFYL_CAMERA_TILT_ROLL_DEG: f32 = 11.5;
+/// Downward eye-height offset in uu while fully downed in FFYL (**UNVERIFIED** host feel).
+pub const FFYL_CAMERA_LOW_EYE_OFFSET_UU: f32 = -42.0;
+/// Slow breathing/dizzy sway frequency in Hz while downed in FFYL (**UNVERIFIED** host feel).
+pub const FFYL_CAMERA_SWAY_HZ: f32 = 0.55;
+/// Slow sway roll amplitude in degrees while downed in FFYL (**UNVERIFIED** host feel).
+pub const FFYL_CAMERA_SWAY_ROLL_DEG: f32 = 2.2;
+/// Slow sway pitch amplitude in degrees while downed in FFYL (**UNVERIFIED** host feel).
+pub const FFYL_CAMERA_SWAY_PITCH_DEG: f32 = 1.1;
+/// Exponential blend rate (1/s) entering/exiting the FFYL downed camera pose (**UNVERIFIED** host feel).
+pub const FFYL_CAMERA_BLEND_RATE: f32 = 7.5;
+/// Base bleedout vignette intensity at full FFYL timer when fully downed (**UNVERIFIED** host feel).
+pub const FFYL_VIGNETTE_BASE: f32 = 0.35;
+/// Maximum bleedout vignette intensity near bleedout expiration (**UNVERIFIED** host feel).
+pub const FFYL_VIGNETTE_MAX: f32 = 1.0;
+
+/// Critically-damped eye-height spring for smooth crouch dip and stand recovery with zero instant
+/// pop and zero overshoot (**UNVERIFIED** host feel; AI-assisted (Antigravity / Gemini Helium)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EyeHeightSpring {
+    current_uu: f32,
+    target_uu: f32,
+    velocity_uu_s: f32,
+    omega: f32,
+}
+
+impl Default for EyeHeightSpring {
+    fn default() -> Self {
+        Self::new(EYE_HEIGHT_SPRING_STANDING_UU)
+    }
+}
+
+impl EyeHeightSpring {
+    /// Creates a settled eye-height spring at `initial_eye_height_uu` using the default angular
+    /// frequency ([`EYE_HEIGHT_SPRING_OMEGA_DEFAULT`]). Non-finite inputs fall back to
+    /// [`EYE_HEIGHT_SPRING_STANDING_UU`] (**UNVERIFIED**).
+    pub fn new(initial_eye_height_uu: f32) -> Self {
+        Self::with_omega(initial_eye_height_uu, EYE_HEIGHT_SPRING_OMEGA_DEFAULT)
+    }
+
+    /// Creates a settled eye-height spring with a custom angular frequency `omega` (1/s), clamped
+    /// to [`EYE_HEIGHT_SPRING_OMEGA_MIN`]..=[`EYE_HEIGHT_SPRING_OMEGA_MAX`] (**UNVERIFIED**).
+    pub fn with_omega(initial_eye_height_uu: f32, omega: f32) -> Self {
+        let pos = sanitize_finite(initial_eye_height_uu, EYE_HEIGHT_SPRING_STANDING_UU)
+            .clamp(EYE_HEIGHT_SPRING_MIN_UU, EYE_HEIGHT_SPRING_MAX_UU);
+        let safe_omega = sanitize_finite(omega, EYE_HEIGHT_SPRING_OMEGA_DEFAULT)
+            .clamp(EYE_HEIGHT_SPRING_OMEGA_MIN, EYE_HEIGHT_SPRING_OMEGA_MAX);
+        Self {
+            current_uu: pos,
+            target_uu: pos,
+            velocity_uu_s: 0.0,
+            omega: safe_omega,
+        }
+    }
+
+    /// Creates a spring settled at [`EYE_HEIGHT_SPRING_STANDING_UU`] (**UNVERIFIED**).
+    pub fn standing_and_crouch() -> Self {
+        Self::new(EYE_HEIGHT_SPRING_STANDING_UU)
+    }
+
+    /// Current smoothed eye height in uu.
+    pub fn current_uu(&self) -> f32 {
+        self.current_uu
+    }
+
+    /// Target eye height in uu.
+    pub fn target_uu(&self) -> f32 {
+        self.target_uu
+    }
+
+    /// Current vertical spring velocity in uu/s.
+    pub fn velocity_uu_s(&self) -> f32 {
+        self.velocity_uu_s
+    }
+
+    /// True when the eye height is effectively settled on its target with negligible velocity.
+    pub fn is_settled(&self) -> bool {
+        (self.current_uu - self.target_uu).abs() <= 1e-3 && self.velocity_uu_s.abs() <= 1e-2
+    }
+
+    /// Sets a new target eye height in uu without popping the current position. Non-finite inputs
+    /// are ignored (**UNVERIFIED**).
+    pub fn set_target_uu(&mut self, target_uu: f32) {
+        if !target_uu.is_finite() {
+            return;
+        }
+        self.target_uu = target_uu.clamp(EYE_HEIGHT_SPRING_MIN_UU, EYE_HEIGHT_SPRING_MAX_UU);
+    }
+
+    /// Sets target eye height to [`EYE_HEIGHT_SPRING_CROUCH_UU`] when `crouched` is `true`, or
+    /// [`EYE_HEIGHT_SPRING_STANDING_UU`] when `false`, preserving current velocity for smooth
+    /// mid-transition reversals (**UNVERIFIED**).
+    pub fn set_crouched(&mut self, crouched: bool) {
+        self.target_uu = if crouched {
+            EYE_HEIGHT_SPRING_CROUCH_UU
+        } else {
+            EYE_HEIGHT_SPRING_STANDING_UU
+        };
+    }
+
+    /// Immediately resets position and target to `eye_height_uu` with zero velocity (e.g. spawn or
+    /// teleport). Non-finite inputs are ignored (**UNVERIFIED**).
+    pub fn snap_to_uu(&mut self, eye_height_uu: f32) {
+        if !eye_height_uu.is_finite() {
+            return;
+        }
+        let clamped = eye_height_uu.clamp(EYE_HEIGHT_SPRING_MIN_UU, EYE_HEIGHT_SPRING_MAX_UU);
+        self.current_uu = clamped;
+        self.target_uu = clamped;
+        self.velocity_uu_s = 0.0;
+    }
+
+    /// Advances the exact closed-form critically-damped harmonic oscillator by `dt_sec` (clamped
+    /// to [`MAX_IMPULSE_DT_SEC`]). Non-finite or non-positive `dt_sec` leaves state unchanged.
+    /// Returns the finite current eye height in uu (**UNVERIFIED**).
+    pub fn tick(&mut self, dt_sec: f32) -> f32 {
+        let target = sanitize_finite(self.target_uu, EYE_HEIGHT_SPRING_STANDING_UU)
+            .clamp(EYE_HEIGHT_SPRING_MIN_UU, EYE_HEIGHT_SPRING_MAX_UU);
+        let current = sanitize_finite(self.current_uu, target)
+            .clamp(EYE_HEIGHT_SPRING_MIN_UU, EYE_HEIGHT_SPRING_MAX_UU);
+        let vel = sanitize_finite(self.velocity_uu_s, 0.0);
+        let omega = sanitize_finite(self.omega, EYE_HEIGHT_SPRING_OMEGA_DEFAULT)
+            .clamp(EYE_HEIGHT_SPRING_OMEGA_MIN, EYE_HEIGHT_SPRING_OMEGA_MAX);
+
+        self.target_uu = target;
+        self.omega = omega;
+
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            self.current_uu = current;
+            self.velocity_uu_s = vel;
+            return current;
+        }
+
+        let dt = f64::from(dt_sec.min(MAX_IMPULSE_DT_SEC));
+        let w = f64::from(omega);
+        let x0 = f64::from(current - target);
+        let v0 = f64::from(vel);
+        let exp_term = exp_f64(-(w * dt).min(40.0));
+        let c = (v0 + w * x0) * dt;
+        let next_x = (x0 + c) * exp_term;
+        let next_v = (v0 - w * c) * exp_term;
+
+        if !next_x.is_finite() || !next_v.is_finite() || (next_x.abs() <= 1e-3 && next_v.abs() <= 1e-2) {
+            self.current_uu = target;
+            self.velocity_uu_s = 0.0;
+        } else {
+            self.current_uu = (f64::from(target) + next_x)
+                .clamp(f64::from(EYE_HEIGHT_SPRING_MIN_UU), f64::from(EYE_HEIGHT_SPRING_MAX_UU))
+                as f32;
+            self.velocity_uu_s = (next_v as f32).clamp(-10_000.0, 10_000.0);
+        }
+        self.current_uu
+    }
+}
+
+/// Instantaneous headshot/crit camera micro-punch offsets sampled from [`CritConfirmCameraPulse`]
+/// (**UNVERIFIED** host feel; AI-assisted (Antigravity / Gemini Helium)).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CritConfirmSample {
+    /// Additive camera pitch kick in degrees (positive pitches upward).
+    pub pitch_offset_deg: f32,
+    /// Additive camera roll kick in degrees (alternates sign on consecutive crits).
+    pub roll_offset_deg: f32,
+    /// Additive camera FOV micro-punch in degrees.
+    pub fov_offset_deg: f32,
+    /// Normalized remaining pulse intensity in `0.0..=CRIT_CONFIRM_MAX_INTENSITY`.
+    pub intensity: f32,
+}
+
+impl CritConfirmSample {
+    /// True when every field in this sample is finite.
+    pub fn is_finite(&self) -> bool {
+        self.pitch_offset_deg.is_finite()
+            && self.roll_offset_deg.is_finite()
+            && self.fov_offset_deg.is_finite()
+            && self.intensity.is_finite()
+    }
+
+    /// True when the pulse still carries non-zero intensity.
+    pub fn is_active(&self) -> bool {
+        self.intensity > 0.0
+    }
+}
+
+/// Headshot/crit micro-punch confirmation kick controller (**UNVERIFIED** host feel;
+/// AI-assisted (Antigravity / Gemini Helium)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CritConfirmCameraPulse {
+    elapsed_sec: f32,
+    duration_sec: f32,
+    peak_intensity: f32,
+    roll_sign: f32,
+    active: bool,
+}
+
+impl Default for CritConfirmCameraPulse {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CritConfirmCameraPulse {
+    /// Creates an idle crit-confirm pulse controller.
+    pub fn new() -> Self {
+        Self {
+            elapsed_sec: 0.0,
+            duration_sec: CRIT_CONFIRM_PULSE_DURATION_SEC,
+            peak_intensity: 0.0,
+            roll_sign: 1.0,
+            active: false,
+        }
+    }
+
+    /// Triggers a standard crit/headshot micro-punch (`scale = 1.0`) (**UNVERIFIED**).
+    pub fn trigger_default(&mut self) {
+        self.trigger(1.0);
+    }
+
+    /// Triggers a scaled crit/headshot micro-punch. Stacks smoothly with any active pulse up to
+    /// [`CRIT_CONFIRM_MAX_INTENSITY`] and alternates roll direction on consecutive crits.
+    /// Non-finite or non-positive `scale` is ignored safely (**UNVERIFIED**).
+    pub fn trigger(&mut self, scale: f32) {
+        if !scale.is_finite() || scale <= 0.0 {
+            return;
+        }
+        let residual = if self.active {
+            self.current_intensity() * 0.45
+        } else {
+            0.0
+        };
+        let combined = (residual + scale).clamp(0.0, CRIT_CONFIRM_MAX_INTENSITY);
+        self.peak_intensity = combined;
+        self.elapsed_sec = 0.0;
+        self.duration_sec = CRIT_CONFIRM_PULSE_DURATION_SEC;
+        self.roll_sign = -self.roll_sign;
+        self.active = combined > 0.0;
+    }
+
+    /// True while the crit micro-punch is still decaying.
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Immediately clears any active crit micro-punch.
+    pub fn reset(&mut self) {
+        self.elapsed_sec = 0.0;
+        self.peak_intensity = 0.0;
+        self.active = false;
+    }
+
+    fn current_intensity(&self) -> f32 {
+        if !self.active || !self.duration_sec.is_finite() || self.duration_sec <= 0.0 {
+            return 0.0;
+        }
+        let u = (sanitize_finite(self.elapsed_sec, self.duration_sec) / self.duration_sec)
+            .clamp(0.0, 1.0);
+        let rem = 1.0 - u;
+        let peak = sanitize_finite(self.peak_intensity, 0.0).clamp(0.0, CRIT_CONFIRM_MAX_INTENSITY);
+        // Snappy quadratic ease-out so the impact reads immediately and settles cleanly.
+        (peak * rem * rem).clamp(0.0, CRIT_CONFIRM_MAX_INTENSITY)
+    }
+
+    /// Samples the current crit-confirm offsets without advancing timers (**UNVERIFIED**).
+    pub fn sample(&self) -> CritConfirmSample {
+        let intensity = self.current_intensity();
+        if intensity <= 0.0 {
+            return CritConfirmSample::default();
+        }
+        let sign = if self.roll_sign >= 0.0 { 1.0 } else { -1.0 };
+        CritConfirmSample {
+            pitch_offset_deg: sanitize_finite(intensity * CRIT_CONFIRM_PULSE_PITCH_DEG, 0.0),
+            roll_offset_deg: sanitize_finite(intensity * CRIT_CONFIRM_PULSE_ROLL_DEG * sign, 0.0),
+            fov_offset_deg: sanitize_finite(intensity * CRIT_CONFIRM_PULSE_FOV_DEG, 0.0),
+            intensity,
+        }
+    }
+
+    /// Advances the crit-confirm pulse by `dt_sec` and returns the sampled finite offsets.
+    /// Non-finite or non-positive `dt_sec` leaves timers unchanged (**UNVERIFIED**).
+    pub fn tick(&mut self, dt_sec: f32) -> CritConfirmSample {
+        if dt_sec.is_finite() && dt_sec > 0.0 && self.active {
+            let dt = dt_sec.min(MAX_IMPULSE_DT_SEC);
+            self.elapsed_sec = sanitize_finite(self.elapsed_sec, 0.0) + dt;
+            if self.elapsed_sec >= self.duration_sec {
+                self.elapsed_sec = self.duration_sec;
+                self.peak_intensity = 0.0;
+                self.active = false;
+            }
+        }
+        self.sample()
+    }
+}
+
+/// FFYL downed camera tilt, slow dizzy sway, low eye-height offset, and bleedout vignette
+/// intensity (`0.0..=1.0`) (**UNVERIFIED** host feel; AI-assisted (Antigravity / Gemini Helium)).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct FfylCameraPose {
+    /// Camera roll tilt in degrees (tilt + slow sway, scaled by [`Self::blend`]).
+    pub roll_deg: f32,
+    /// Camera pitch sway offset in degrees (scaled by [`Self::blend`]).
+    pub pitch_offset_deg: f32,
+    /// Downward eye-height offset in uu relative to standing eye height (negative when downed).
+    pub eye_offset_uu: f32,
+    /// Bleedout vignette intensity strictly clamped to `0.0..=1.0`.
+    pub bleedout_vignette: f32,
+    /// Smooth blend weight in `0.0..=1.0` (`0.0` = upright, `1.0` = fully downed).
+    pub blend: f32,
+    sway_time_sec: f32,
+}
+
+impl FfylCameraPose {
+    /// Creates an upright, zero-offset FFYL camera pose.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// True when every scalar field of this pose is finite.
+    pub fn is_finite(&self) -> bool {
+        self.roll_deg.is_finite()
+            && self.pitch_offset_deg.is_finite()
+            && self.eye_offset_uu.is_finite()
+            && self.bleedout_vignette.is_finite()
+            && self.blend.is_finite()
+            && self.sway_time_sec.is_finite()
+    }
+
+    /// True while the downed camera blend or vignette is visibly active.
+    pub fn is_active(&self) -> bool {
+        self.blend > 1e-4 || self.bleedout_vignette > 1e-4
+    }
+
+    /// Current wrapped internal sway clock in seconds.
+    pub fn sway_time_sec(&self) -> f32 {
+        self.sway_time_sec
+    }
+
+    /// Resets the pose immediately to upright with zero sway and zero vignette.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn compute_offsets(blend: f32, bleedout_remaining_frac: f32, sway_time_sec: f32) -> (f32, f32, f32, f32) {
+        let b = sanitize_finite(blend, 0.0).clamp(0.0, 1.0);
+        if b <= 0.0 {
+            return (0.0, 0.0, 0.0, 0.0);
+        }
+        let rem = sanitize_finite(bleedout_remaining_frac, 1.0).clamp(0.0, 1.0);
+        let t = f64::from(sanitize_finite(sway_time_sec, 0.0));
+        let omega = 2.0 * std::f64::consts::PI * f64::from(FFYL_CAMERA_SWAY_HZ);
+        let sway_roll = sin_f64(t * omega) as f32 * FFYL_CAMERA_SWAY_ROLL_DEG;
+        let sway_pitch = cos_f64(t * omega * 0.75) as f32 * FFYL_CAMERA_SWAY_PITCH_DEG;
+
+        let roll_deg = (FFYL_CAMERA_TILT_ROLL_DEG + sway_roll) * b;
+        let pitch_offset_deg = sway_pitch * b;
+        let eye_offset_uu = FFYL_CAMERA_LOW_EYE_OFFSET_UU * b;
+
+        let urgency = 1.0 - rem;
+        let base_vig = FFYL_VIGNETTE_BASE + (FFYL_VIGNETTE_MAX - FFYL_VIGNETTE_BASE) * urgency;
+        let pulse_amp = if rem < 0.35 {
+            ((0.35 - rem) / 0.35).clamp(0.0, 1.0) * 0.12
+        } else {
+            0.0
+        };
+        let pulse = (sin_f64(t * omega * 2.2) * 0.5 + 0.5) as f32 * pulse_amp;
+        let vignette = ((base_vig + pulse) * b).clamp(0.0, FFYL_VIGNETTE_MAX);
+
+        (
+            sanitize_finite(roll_deg, 0.0),
+            sanitize_finite(pitch_offset_deg, 0.0),
+            sanitize_finite(eye_offset_uu, 0.0),
+            sanitize_finite(vignette, 0.0).clamp(0.0, 1.0),
+        )
+    }
+
+    /// Pure stateless evaluation of [`FfylCameraPose`] at full downed blend (or zero when upright)
+    /// for a given `bleedout_remaining_frac` in `0.0..=1.0` and `time_sec` (**UNVERIFIED**).
+    pub fn evaluate(is_downed: bool, bleedout_remaining_frac: f32, time_sec: f32) -> Self {
+        let blend = if is_downed { 1.0 } else { 0.0 };
+        let sway_time_sec = sanitize_finite(time_sec, 0.0).rem_euclid(1024.0);
+        let (roll_deg, pitch_offset_deg, eye_offset_uu, bleedout_vignette) =
+            Self::compute_offsets(blend, bleedout_remaining_frac, sway_time_sec);
+        Self {
+            roll_deg,
+            pitch_offset_deg,
+            eye_offset_uu,
+            bleedout_vignette,
+            blend,
+            sway_time_sec,
+        }
+    }
+
+    /// Smoothly blends toward downed or upright pose by `dt_sec` and returns the updated pose.
+    /// Non-finite or non-positive `dt_sec` leaves timing unchanged (**UNVERIFIED**).
+    pub fn update(&mut self, is_downed: bool, bleedout_remaining_frac: f32, dt_sec: f32) -> Self {
+        let cur_blend = sanitize_finite(self.blend, 0.0).clamp(0.0, 1.0);
+        let target_blend = if is_downed { 1.0 } else { 0.0 };
+        let mut next_time = sanitize_finite(self.sway_time_sec, 0.0).rem_euclid(1024.0);
+        let mut next_blend = cur_blend;
+
+        if dt_sec.is_finite() && dt_sec > 0.0 {
+            let dt = dt_sec.min(MAX_IMPULSE_DT_SEC);
+            let alpha = (1.0 - exp_f64(-f64::from(FFYL_CAMERA_BLEND_RATE * dt))) as f32;
+            let safe_alpha = sanitize_finite(alpha, 1.0).clamp(0.0, 1.0);
+            next_blend = (cur_blend + (target_blend - cur_blend) * safe_alpha).clamp(0.0, 1.0);
+            if (target_blend - next_blend).abs() < 1e-4 {
+                next_blend = target_blend;
+            }
+            if next_blend > 0.0 {
+                next_time = (next_time + dt).rem_euclid(1024.0);
+            } else {
+                next_time = 0.0;
+            }
+        }
+
+        let (roll_deg, pitch_offset_deg, eye_offset_uu, bleedout_vignette) =
+            Self::compute_offsets(next_blend, bleedout_remaining_frac, next_time);
+        self.blend = next_blend;
+        self.sway_time_sec = next_time;
+        self.roll_deg = roll_deg;
+        self.pitch_offset_deg = pitch_offset_deg;
+        self.eye_offset_uu = eye_offset_uu;
+        self.bleedout_vignette = bleedout_vignette;
+        *self
+    }
+
+    /// Applies this FFYL tilt and sway onto `base`, clamping pitch to `[-PITCH_LIMIT, PITCH_LIMIT]`
+    /// and roll to `[-ROLL_LIMIT, ROLL_LIMIT]` (**UNVERIFIED**).
+    pub fn apply_to_rotator(&self, base: Rotator) -> Rotator {
+        let norm = frame::normalize(base);
+        let pitch_limit = PITCH_LIMIT as i32;
+        let roll_limit = ROLL_LIMIT as i32;
+        let pitch = norm
+            .pitch
+            .saturating_add(deg_to_rotator_units_i32(self.pitch_offset_deg))
+            .clamp(-pitch_limit, pitch_limit);
+        let roll = norm
+            .roll
+            .saturating_add(deg_to_rotator_units_i32(self.roll_deg))
+            .clamp(-roll_limit, roll_limit);
+        Rotator::new(pitch, norm.yaw, roll)
+    }
+}

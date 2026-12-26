@@ -5727,6 +5727,503 @@ fn commit_station_respawn(
     })
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Wave 23 #1: FFYL diminishing-returns tracker, Second Wind recovery pulse, and co-op revive progress state
+// AI-assisted (Antigravity / Gemini Helium). Host feel/recovery curves below are **UNVERIFIED** unless cited.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Default base FFYL bleedout duration in seconds for [`FfylDiminishingReturns`] (**UNVERIFIED**).
+pub const FFYL_DIMINISHING_BASE_SEC: f32 = HOST_PLAY_BASE_FFYL_DURATION_SEC;
+/// Default safe minimum FFYL bleedout duration floor in seconds (**UNVERIFIED**).
+pub const FFYL_DIMINISHING_FLOOR_SEC: f32 = HOST_PLAY_MIN_FFYL_DURATION_SEC;
+/// Default bleedout penalty added per consecutive down inside the recovery window (**UNVERIFIED**).
+pub const FFYL_DIMINISHING_STEP_SEC: f32 = HOST_PLAY_FFYL_DECAY_PER_DOWN_SEC;
+/// Default upright recovery duration in seconds to fully clear diminishing-returns penalty (**UNVERIFIED**).
+pub const FFYL_DIMINISHING_RECOVERY_WINDOW_SEC: f32 = HOST_PLAY_FFYL_DECAY_RESET_SEC;
+
+/// Default Second Wind burst invulnerability duration in seconds (**UNVERIFIED** host feel).
+pub const SECOND_WIND_RECOVERY_INVULN_SEC: f32 = HOST_PLAY_SECOND_WIND_INVULN_SEC;
+/// Default Second Wind full shield restore fraction descriptor (**UNVERIFIED** host feel;
+/// `COMBAT_DOWN_RESPAWN.md` observed `0.90` on the immediate frame before shield recharge).
+pub const SECOND_WIND_RECOVERY_SHIELD_FRAC: f32 = 1.0;
+/// Default Second Wind health restore fraction (confirmed live `0.25` in `COMBAT_DOWN_RESPAWN.md`).
+pub const SECOND_WIND_RECOVERY_HEALTH_FRAC: f32 = SECOND_WIND_HEALTH_FRACTION;
+/// Default Second Wind visual recovery pulse duration in seconds (**UNVERIFIED** host feel).
+pub const SECOND_WIND_RECOVERY_PULSE_SEC: f32 = 0.85;
+
+/// Default ally/co-op revive hold duration in seconds (**UNVERIFIED** host feel).
+pub const REVIVE_BASE_DURATION_SEC: f32 = 3.0;
+/// Default revive progress decay rate per second when an ally releases interact (**UNVERIFIED** host feel).
+pub const REVIVE_HOLD_DECAY_RATE: f32 = 0.55;
+/// Default maximum interact distance in uu for ally/co-op revives (**UNVERIFIED** host feel).
+pub const REVIVE_MAX_RANGE_UU: f32 = 250.0;
+
+/// Standalone FFYL diminishing-returns tracker: consecutive downs within the recovery window
+/// shorten bleedout duration down to a safe floor, and staying upright smoothly recovers the
+/// penalty between fights (**UNVERIFIED** host feel curve;
+/// AI-assisted (Antigravity / Gemini Helium)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FfylDiminishingReturns {
+    base_duration_sec: f32,
+    floor_duration_sec: f32,
+    step_decay_sec: f32,
+    recovery_window_sec: f32,
+    grace_downs: u32,
+    consecutive_downs: u32,
+    active_penalty_sec: f32,
+    recovery_elapsed_sec: f32,
+}
+
+impl Default for FfylDiminishingReturns {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FfylDiminishingReturns {
+    /// Creates a tracker using the host default `12.0 s -> 4.0 s` (`-2.5 s`/down, `45.0 s` smooth
+    /// recovery, `0` grace downs) (**UNVERIFIED**).
+    pub fn new() -> Self {
+        Self::with_tuning(
+            FFYL_DIMINISHING_BASE_SEC,
+            FFYL_DIMINISHING_FLOOR_SEC,
+            FFYL_DIMINISHING_STEP_SEC,
+            FFYL_DIMINISHING_RECOVERY_WINDOW_SEC,
+            0,
+        )
+    }
+
+    /// Creates a tracker matching the live-observed BL2 `12/12/8` s bleedout cadence (`1` grace
+    /// down, `-4.0 s`/subsequent down, `1.0 s` floor, `30.0 s` recovery window; **UNVERIFIED**
+    /// floor & upright smooth recovery).
+    pub fn bl2_classic() -> Self {
+        Self::with_tuning(12.0, 1.0, 4.0, 30.0, 1)
+    }
+
+    /// Creates a tracker with sanitized positive finite tuning parameters (**UNVERIFIED**).
+    pub fn with_tuning(
+        base_duration_sec: f32,
+        floor_duration_sec: f32,
+        step_decay_sec: f32,
+        recovery_window_sec: f32,
+        grace_downs: u32,
+    ) -> Self {
+        let floor = if floor_duration_sec.is_finite() && floor_duration_sec > 0.0 {
+            floor_duration_sec
+        } else {
+            FFYL_DIMINISHING_FLOOR_SEC
+        };
+        let base = if base_duration_sec.is_finite() && base_duration_sec > 0.0 {
+            base_duration_sec.max(floor)
+        } else {
+            FFYL_DIMINISHING_BASE_SEC.max(floor)
+        };
+        let step = if step_decay_sec.is_finite() && step_decay_sec >= 0.0 {
+            step_decay_sec
+        } else {
+            FFYL_DIMINISHING_STEP_SEC
+        };
+        let window = if recovery_window_sec.is_finite() && recovery_window_sec > 0.0 {
+            recovery_window_sec
+        } else {
+            FFYL_DIMINISHING_RECOVERY_WINDOW_SEC
+        };
+        Self {
+            base_duration_sec: base,
+            floor_duration_sec: floor,
+            step_decay_sec: step,
+            recovery_window_sec: window,
+            grace_downs,
+            consecutive_downs: 0,
+            active_penalty_sec: 0.0,
+            recovery_elapsed_sec: 0.0,
+        }
+    }
+
+    /// Number of consecutive downs currently tracked inside the recovery window.
+    pub fn consecutive_downs(&self) -> u32 {
+        self.consecutive_downs
+    }
+
+    /// Active bleedout duration penalty in seconds (in `0.0..=(base - floor)`).
+    pub fn active_penalty_sec(&self) -> f32 {
+        self.active_penalty_sec
+    }
+
+    /// Upright recovery time elapsed since the most recent down in seconds.
+    pub fn recovery_elapsed_sec(&self) -> f32 {
+        self.recovery_elapsed_sec
+    }
+
+    /// Bleedout duration in seconds that the next down will receive right now.
+    pub fn current_bleedout_duration_sec(&self) -> f32 {
+        let max_pen = (self.base_duration_sec - self.floor_duration_sec).max(0.0);
+        let pen = if self.active_penalty_sec.is_finite() {
+            self.active_penalty_sec.clamp(0.0, max_pen)
+        } else {
+            0.0
+        };
+        (self.base_duration_sec - pen).clamp(self.floor_duration_sec, self.base_duration_sec)
+    }
+
+    /// Records a new down, returning the bleedout duration granted to *this* down and updating the
+    /// active penalty for subsequent rapid downs (**UNVERIFIED**).
+    pub fn register_down(&mut self) -> f32 {
+        let granted = self.current_bleedout_duration_sec();
+        let max_pen = (self.base_duration_sec - self.floor_duration_sec).max(0.0);
+        self.consecutive_downs = self.consecutive_downs.saturating_add(1);
+        self.recovery_elapsed_sec = 0.0;
+        let penalized = self.consecutive_downs.saturating_sub(self.grace_downs);
+        let next_step_pen = (f64::from(penalized) * f64::from(self.step_decay_sec))
+            .min(f64::from(max_pen)) as f32;
+        self.active_penalty_sec = next_step_pen.clamp(0.0, max_pen);
+        granted
+    }
+
+    /// Smoothly recovers bleedout penalty while the player remains upright between fights.
+    /// Non-finite or non-positive `dt_sec` leaves state unchanged (**UNVERIFIED**).
+    pub fn tick_upright(&mut self, dt_sec: f32) {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return;
+        }
+        let window = if self.recovery_window_sec.is_finite() && self.recovery_window_sec > 0.0 {
+            self.recovery_window_sec
+        } else {
+            FFYL_DIMINISHING_RECOVERY_WINDOW_SEC
+        };
+        let max_pen = (self.base_duration_sec - self.floor_duration_sec).max(0.0);
+        if !self.active_penalty_sec.is_finite() || self.active_penalty_sec < 0.0 {
+            self.active_penalty_sec = 0.0;
+        }
+        if !self.recovery_elapsed_sec.is_finite() || self.recovery_elapsed_sec < 0.0 {
+            self.recovery_elapsed_sec = 0.0;
+        }
+
+        if self.consecutive_downs == 0 && self.active_penalty_sec == 0.0 {
+            return;
+        }
+
+        let dt = dt_sec.min(window);
+        self.recovery_elapsed_sec = (self.recovery_elapsed_sec + dt).min(window);
+        if max_pen > 0.0 {
+            let rate = max_pen / window;
+            self.active_penalty_sec = (self.active_penalty_sec - rate * dt).max(0.0);
+        } else {
+            self.active_penalty_sec = 0.0;
+        }
+        if self.recovery_elapsed_sec >= window || (self.active_penalty_sec <= 1e-4 && self.consecutive_downs <= self.grace_downs) {
+            self.active_penalty_sec = 0.0;
+            self.consecutive_downs = 0;
+            self.recovery_elapsed_sec = 0.0;
+        }
+    }
+
+    /// Clears all down stacks and restores full base bleedout duration (e.g. after New-U respawn).
+    pub fn reset(&mut self) {
+        self.consecutive_downs = 0;
+        self.active_penalty_sec = 0.0;
+        self.recovery_elapsed_sec = 0.0;
+    }
+}
+
+/// Second Wind burst invulnerability and full-shield restore descriptor
+/// (**UNVERIFIED** host feel; AI-assisted (Antigravity / Gemini Helium)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SecondWindRecoveryPulse {
+    /// Health restore fraction of max HP (live-observed `0.25`).
+    pub health_restore_frac: f32,
+    /// Shield restore fraction of max shield (`1.0` full-shield restore descriptor; **UNVERIFIED**).
+    pub shield_restore_frac: f32,
+    /// Burst invulnerability duration in seconds (**UNVERIFIED**).
+    pub invuln_duration_sec: f32,
+    /// Visual/HUD recovery pulse duration in seconds (**UNVERIFIED**).
+    pub pulse_duration_sec: f32,
+    invuln_remaining_sec: f32,
+    pulse_remaining_sec: f32,
+}
+
+impl Default for SecondWindRecoveryPulse {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SecondWindRecoveryPulse {
+    /// Creates an inactive recovery pulse descriptor with host defaults.
+    pub fn new() -> Self {
+        Self {
+            health_restore_frac: SECOND_WIND_RECOVERY_HEALTH_FRAC,
+            shield_restore_frac: SECOND_WIND_RECOVERY_SHIELD_FRAC,
+            invuln_duration_sec: SECOND_WIND_RECOVERY_INVULN_SEC,
+            pulse_duration_sec: SECOND_WIND_RECOVERY_PULSE_SEC,
+            invuln_remaining_sec: 0.0,
+            pulse_remaining_sec: 0.0,
+        }
+    }
+
+    /// Arms burst invulnerability and the recovery pulse timer (**UNVERIFIED**).
+    pub fn trigger(&mut self) {
+        self.invuln_remaining_sec = if self.invuln_duration_sec.is_finite() && self.invuln_duration_sec > 0.0 {
+            self.invuln_duration_sec
+        } else {
+            SECOND_WIND_RECOVERY_INVULN_SEC
+        };
+        self.pulse_remaining_sec = if self.pulse_duration_sec.is_finite() && self.pulse_duration_sec > 0.0 {
+            self.pulse_duration_sec
+        } else {
+            SECOND_WIND_RECOVERY_PULSE_SEC
+        };
+    }
+
+    /// Computes sanitized `(restored_health, restored_shield)` values for the given max pools.
+    /// Non-finite or non-positive pool maxima yield `0.0` (**UNVERIFIED**).
+    pub fn apply_restore(&self, max_health: f32, max_shield: f32) -> (f32, f32) {
+        let hp_frac = if self.health_restore_frac.is_finite() {
+            self.health_restore_frac.clamp(0.0, 1.0)
+        } else {
+            SECOND_WIND_RECOVERY_HEALTH_FRAC
+        };
+        let sh_frac = if self.shield_restore_frac.is_finite() {
+            self.shield_restore_frac.clamp(0.0, 1.0)
+        } else {
+            SECOND_WIND_RECOVERY_SHIELD_FRAC
+        };
+        let restored_hp = if max_health.is_finite() && max_health > 0.0 {
+            (max_health * hp_frac).clamp(0.0, max_health)
+        } else {
+            0.0
+        };
+        let restored_shield = if max_shield.is_finite() && max_shield > 0.0 {
+            (max_shield * sh_frac).clamp(0.0, max_shield)
+        } else {
+            0.0
+        };
+        (restored_hp, restored_shield)
+    }
+
+    /// True while the brief Second Wind invulnerability burst is active.
+    pub fn is_invulnerable(&self) -> bool {
+        self.invuln_remaining_sec.is_finite() && self.invuln_remaining_sec > 0.0
+    }
+
+    /// True while the recovery pulse intensity is still positive.
+    pub fn is_pulse_active(&self) -> bool {
+        self.pulse_remaining_sec.is_finite() && self.pulse_remaining_sec > 0.0
+    }
+
+    /// Remaining burst invulnerability time in seconds.
+    pub fn invuln_remaining_sec(&self) -> f32 {
+        if self.invuln_remaining_sec.is_finite() {
+            self.invuln_remaining_sec.max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Normalized recovery pulse intensity in `0.0..=1.0` with smooth quadratic ease-out.
+    pub fn pulse_intensity(&self) -> f32 {
+        if !self.pulse_duration_sec.is_finite() || self.pulse_duration_sec <= 0.0 {
+            return 0.0;
+        }
+        if !self.pulse_remaining_sec.is_finite() || self.pulse_remaining_sec <= 0.0 {
+            return 0.0;
+        }
+        let frac = (self.pulse_remaining_sec / self.pulse_duration_sec).clamp(0.0, 1.0);
+        (frac * frac).clamp(0.0, 1.0)
+    }
+
+    /// Advances invulnerability and pulse timers by `dt_sec`. Non-finite or non-positive `dt_sec`
+    /// leaves timers unchanged (**UNVERIFIED**).
+    pub fn tick(&mut self, dt_sec: f32) {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return;
+        }
+        if !self.invuln_remaining_sec.is_finite() {
+            self.invuln_remaining_sec = 0.0;
+        }
+        if !self.pulse_remaining_sec.is_finite() {
+            self.pulse_remaining_sec = 0.0;
+        }
+        let dt = dt_sec.min(10.0);
+        self.invuln_remaining_sec = (self.invuln_remaining_sec - dt).max(0.0);
+        self.pulse_remaining_sec = (self.pulse_remaining_sec - dt).max(0.0);
+    }
+
+    /// Immediately clears invulnerability and pulse timers.
+    pub fn reset(&mut self) {
+        self.invuln_remaining_sec = 0.0;
+        self.pulse_remaining_sec = 0.0;
+    }
+}
+
+/// Outcome returned by [`ReviveProgressState::tick`] (**UNVERIFIED** host feel).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ReviveTickOutcome {
+    /// Target is upright or no revive progress remains.
+    Idle,
+    /// An ally is actively reviving the downed target; payload is normalized progress `0.0..=1.0`.
+    InProgress(f32),
+    /// Revive was interrupted and partial progress is decaying; payload is remaining progress `0.0..=1.0`.
+    Paused(f32),
+    /// Revive reached `1.0` and completed.
+    Completed,
+}
+
+/// Ally/co-op revive progress state machine tracking hold-to-revive advancement, range check,
+/// smooth decay on release, and completion (**UNVERIFIED** host feel;
+/// AI-assisted (Antigravity / Gemini Helium)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReviveProgressState {
+    progress: f32,
+    duration_sec: f32,
+    decay_rate_per_sec: f32,
+    max_range_uu: f32,
+    is_being_revived: bool,
+    completed: bool,
+}
+
+impl Default for ReviveProgressState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReviveProgressState {
+    /// Creates an idle revive tracker using host defaults (`3.0 s` hold, `0.55/s` decay, `250 uu` range).
+    pub fn new() -> Self {
+        Self::with_tuning(
+            REVIVE_BASE_DURATION_SEC,
+            REVIVE_HOLD_DECAY_RATE,
+            REVIVE_MAX_RANGE_UU,
+        )
+    }
+
+    /// Creates a revive tracker with sanitized positive finite parameters (**UNVERIFIED**).
+    pub fn with_tuning(duration_sec: f32, decay_rate_per_sec: f32, max_range_uu: f32) -> Self {
+        let dur = if duration_sec.is_finite() && duration_sec > 0.0 {
+            duration_sec
+        } else {
+            REVIVE_BASE_DURATION_SEC
+        };
+        let decay = if decay_rate_per_sec.is_finite() && decay_rate_per_sec >= 0.0 {
+            decay_rate_per_sec
+        } else {
+            REVIVE_HOLD_DECAY_RATE
+        };
+        let range = if max_range_uu.is_finite() && max_range_uu > 0.0 {
+            max_range_uu
+        } else {
+            REVIVE_MAX_RANGE_UU
+        };
+        Self {
+            progress: 0.0,
+            duration_sec: dur,
+            decay_rate_per_sec: decay,
+            max_range_uu: range,
+            is_being_revived: false,
+            completed: false,
+        }
+    }
+
+    /// Normalized revive progress in `0.0..=1.0`.
+    pub fn progress(&self) -> f32 {
+        if self.progress.is_finite() {
+            self.progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// True while an ally is actively holding revive within range.
+    pub fn is_being_revived(&self) -> bool {
+        self.is_being_revived
+    }
+
+    /// True once revive progress has completed (`1.0`).
+    pub fn is_completed(&self) -> bool {
+        self.completed
+    }
+
+    /// Estimated seconds remaining to complete the revive at steady hold.
+    pub fn remaining_sec(&self) -> f32 {
+        if self.completed {
+            return 0.0;
+        }
+        ((1.0 - self.progress()) * self.duration_sec).max(0.0)
+    }
+
+    /// Clears the active hold flag without discarding accumulated progress.
+    pub fn cancel(&mut self) {
+        self.is_being_revived = false;
+    }
+
+    /// Resets revive progress, hold state, and completion flag to idle.
+    pub fn reset(&mut self) {
+        self.progress = 0.0;
+        self.is_being_revived = false;
+        self.completed = false;
+    }
+
+    /// Steps ally/co-op revive progress by `dt_sec`. Non-finite or non-positive `dt_sec` leaves
+    /// progress unchanged; out-of-range or non-finite `ally_distance_uu` pauses and decays progress
+    /// cleanly (**UNVERIFIED**).
+    pub fn tick(
+        &mut self,
+        ally_holding_revive: bool,
+        ally_distance_uu: f32,
+        target_is_downed: bool,
+        dt_sec: f32,
+    ) -> ReviveTickOutcome {
+        if !target_is_downed {
+            self.reset();
+            return ReviveTickOutcome::Idle;
+        }
+        if self.completed {
+            self.is_being_revived = false;
+            return ReviveTickOutcome::Completed;
+        }
+        if !self.progress.is_finite() {
+            self.progress = 0.0;
+        }
+        let in_range = ally_distance_uu.is_finite()
+            && ally_distance_uu >= 0.0
+            && ally_distance_uu <= self.max_range_uu;
+        let active = ally_holding_revive && in_range;
+        self.is_being_revived = active;
+
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return if active {
+                ReviveTickOutcome::InProgress(self.progress())
+            } else if self.progress() > 0.0 {
+                ReviveTickOutcome::Paused(self.progress())
+            } else {
+                ReviveTickOutcome::Idle
+            };
+        }
+
+        let dt = dt_sec.min(10.0);
+        if active {
+            let step = dt / self.duration_sec;
+            self.progress = (self.progress + step).clamp(0.0, 1.0);
+            if self.progress >= 1.0 - 1e-6 {
+                self.progress = 1.0;
+                self.completed = true;
+                self.is_being_revived = false;
+                ReviveTickOutcome::Completed
+            } else {
+                ReviveTickOutcome::InProgress(self.progress)
+            }
+        } else {
+            self.progress = (self.progress - self.decay_rate_per_sec * dt).max(0.0);
+            if self.progress > 0.0 {
+                ReviveTickOutcome::Paused(self.progress)
+            } else {
+                ReviveTickOutcome::Idle
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod health_gate_tests {
     use super::*;
