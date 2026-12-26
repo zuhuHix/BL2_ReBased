@@ -10814,3 +10814,980 @@ impl PlayWorld {
         })
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Wave 39: Live PlayWorld Integration of PR #1521 Sidequests (Southern Shelf Fur Collection),
+// Sanctuary 6-NPC Hub Tour Prompts/Rewards & Live Target/Boss Elemental Proc Snapshot
+//
+// AI-assisted (Antigravity / Gemini 4 Neon).
+// Uses `Weak`-liveness-pruned ABA-safe `thread_local!` state keyed to `self.mission_turn_in`
+// (mirroring `w36-qc-key-live`), strictly map-scoped to `SouthernShelf_P` and `Sanctuary_P`
+// without modifying `play/mod.rs` (`UNVERIFIED` host stand-in tunings).
+// ---------------------------------------------------------------------------------------------
+
+/// Default world interaction radius (uu) for Bullymong fur-sample interactables (`fur_sample_*`;
+/// Wave 39, **UNVERIFIED** host stand-in).
+pub const DEFAULT_FUR_SAMPLE_INTERACT_RADIUS_UU: f64 = 180.0;
+
+/// Fallback target fur-sample count before `early_campaign` initializes (`UNVERIFIED`).
+const DEFAULT_FUR_SAMPLE_TARGET_W39: u8 = 4;
+
+/// Maximum Bullymong fur-sample world interactables registered per [`PlayWorld`] (**UNVERIFIED**).
+const MAX_FUR_SAMPLE_INTERACTABLES_PER_WORLD: usize = 16;
+
+/// Maximum simultaneous per-enemy explosive proc flash timers tracked per [`PlayWorld`] (**UNVERIFIED**).
+const MAX_EXPLOSIVE_PROC_ENTRIES_PER_WORLD: usize = 64;
+
+/// Clean-room XP granted once per newly completed Sanctuary Hub Tour NPC beat (**UNVERIFIED**).
+pub const SANCTUARY_TOUR_BEAT_XP_REWARD: u32 = 50;
+
+/// Clean-room cash granted once per newly completed Sanctuary Hub Tour NPC beat (**UNVERIFIED**).
+pub const SANCTUARY_TOUR_BEAT_CASH_REWARD: u32 = 25;
+
+/// Clean-room bonus XP granted once when all 6 Sanctuary Hub Tour beats complete (**UNVERIFIED**).
+pub const SANCTUARY_TOUR_COMPLETE_BONUS_XP: u32 = 250;
+
+/// Clean-room bonus cash granted once when all 6 Sanctuary Hub Tour beats complete (**UNVERIFIED**).
+pub const SANCTUARY_TOUR_COMPLETE_BONUS_CASH: u32 = 125;
+
+/// Active elemental proc bitmask bit for Fire / Incendiary DoT (Wave 39, **UNVERIFIED**).
+pub const ELEMENTAL_PROC_BIT_FIRE: u8 = 1 << 0;
+/// Active elemental proc bitmask bit for Shock / Electrocute DoT (Wave 39, **UNVERIFIED**).
+pub const ELEMENTAL_PROC_BIT_SHOCK: u8 = 1 << 1;
+/// Active elemental proc bitmask bit for Corrosive DoT (Wave 39, **UNVERIFIED**).
+pub const ELEMENTAL_PROC_BIT_CORROSIVE: u8 = 1 << 2;
+/// Active elemental proc bitmask bit for Slag debuff (Wave 39, **UNVERIFIED**).
+pub const ELEMENTAL_PROC_BIT_SLAG: u8 = 1 << 3;
+/// Active elemental proc bitmask bit for Explosive status/blast proc (Wave 39, **UNVERIFIED**).
+pub const ELEMENTAL_PROC_BIT_EXPLOSIVE: u8 = 1 << 4;
+
+/// One world-placed Bullymong fur-sample interactable (`fur_sample_*`) registered on
+/// `SouthernShelf_P` for live `[E]` pickup (Wave 39; **UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FurSampleWorldInteractable {
+    pub id: String,
+    pub location: [f64; 3],
+    pub interact_radius_uu: f64,
+    pub collected: bool,
+}
+
+/// Live active elemental status proc booleans for a targeted world enemy or boss so HUD target
+/// ring & boss bar proc icons (`#1526`) can consume live combat status cleanly (Wave 39;
+/// **UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EnemyElementalProcFlags {
+    pub fire: bool,
+    pub shock: bool,
+    pub corrosive: bool,
+    pub slag: bool,
+    pub explosive: bool,
+}
+
+impl EnemyElementalProcFlags {
+    /// Returns an empty proc snapshot with all five elemental flags `false`.
+    pub const fn empty() -> Self {
+        Self {
+            fire: false,
+            shock: false,
+            corrosive: false,
+            slag: false,
+            explosive: false,
+        }
+    }
+
+    /// Encodes active status flags as a deterministic 5-bit mask:
+    /// bit 0 = Fire, bit 1 = Shock, bit 2 = Corrosive, bit 3 = Slag, bit 4 = Explosive.
+    pub const fn bitmask(self) -> u8 {
+        let mut mask = 0u8;
+        if self.fire {
+            mask |= ELEMENTAL_PROC_BIT_FIRE;
+        }
+        if self.shock {
+            mask |= ELEMENTAL_PROC_BIT_SHOCK;
+        }
+        if self.corrosive {
+            mask |= ELEMENTAL_PROC_BIT_CORROSIVE;
+        }
+        if self.slag {
+            mask |= ELEMENTAL_PROC_BIT_SLAG;
+        }
+        if self.explosive {
+            mask |= ELEMENTAL_PROC_BIT_EXPLOSIVE;
+        }
+        mask
+    }
+
+    /// Returns `true` when at least one elemental proc is currently active.
+    pub const fn any(self) -> bool {
+        self.bitmask() != 0
+    }
+
+    /// Returns how many elemental procs are simultaneously active (`0..=5`).
+    pub const fn count(self) -> u32 {
+        self.bitmask().count_ones()
+    }
+
+    /// Returns `(fire, shock, corrosive, slag, explosive)` as a plain boolean tuple.
+    pub const fn as_tuple(self) -> (bool, bool, bool, bool, bool) {
+        (self.fire, self.shock, self.corrosive, self.slag, self.explosive)
+    }
+
+    /// Combines two proc snapshots with bitwise OR across all five elements.
+    pub const fn merge(self, other: Self) -> Self {
+        Self {
+            fire: self.fire || other.fire,
+            shock: self.shock || other.shock,
+            corrosive: self.corrosive || other.corrosive,
+            slag: self.slag || other.slag,
+            explosive: self.explosive || other.explosive,
+        }
+    }
+}
+
+struct Wave39SidequestLiveEntry {
+    owner: std::rc::Weak<RefCell<crate::missions_movie::MissionTurnInState>>,
+    map_label_hash: u64,
+    prev_sim_time_sec: f32,
+    fur_samples: Vec<FurSampleWorldInteractable>,
+    fur_synced_from_save: bool,
+    fur_accepted_seen: bool,
+    fur_turnin_reward_item: Option<&'static str>,
+    sanctuary_tour_synced_from_save: bool,
+    sanctuary_tour_rewarded_mask: u8,
+    sanctuary_tour_completion_bonus_granted: bool,
+    last_quest_feedback: Option<String>,
+    explosive_proc_timers: BTreeMap<u64, f32>,
+}
+
+impl Wave39SidequestLiveEntry {
+    fn new(handle: &MissionTurnInHandle, map_label_hash: u64, sim_time_sec: f32) -> Self {
+        Self {
+            owner: Rc::downgrade(handle),
+            map_label_hash,
+            prev_sim_time_sec: if sim_time_sec.is_finite() { sim_time_sec } else { 0.0 },
+            fur_samples: Vec::new(),
+            fur_synced_from_save: false,
+            fur_accepted_seen: false,
+            fur_turnin_reward_item: None,
+            sanctuary_tour_synced_from_save: false,
+            sanctuary_tour_rewarded_mask: 0,
+            sanctuary_tour_completion_bonus_granted: false,
+            last_quest_feedback: None,
+            explosive_proc_timers: BTreeMap::new(),
+        }
+    }
+
+    fn is_live_for(&self, handle: &MissionTurnInHandle) -> bool {
+        self.owner.strong_count() > 0 && std::ptr::eq(self.owner.as_ptr(), Rc::as_ptr(handle))
+    }
+
+    fn reset(&mut self, map_label_hash: u64, sim_time_sec: f32) {
+        self.map_label_hash = map_label_hash;
+        self.prev_sim_time_sec = if sim_time_sec.is_finite() { sim_time_sec } else { 0.0 };
+        self.fur_samples.clear();
+        self.fur_synced_from_save = false;
+        self.fur_accepted_seen = false;
+        self.fur_turnin_reward_item = None;
+        self.sanctuary_tour_synced_from_save = false;
+        self.sanctuary_tour_rewarded_mask = 0;
+        self.sanctuary_tour_completion_bonus_granted = false;
+        self.last_quest_feedback = None;
+        self.explosive_proc_timers.clear();
+    }
+}
+
+thread_local! {
+    static WAVE39_SIDEQUEST_LIVE_MAP: RefCell<BTreeMap<usize, Wave39SidequestLiveEntry>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+fn normalized_map_stem_w39(label: &str) -> &str {
+    let trimmed = label.trim();
+    let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    leaf.strip_suffix(".upk")
+        .or_else(|| leaf.strip_suffix(".UPK"))
+        .unwrap_or(leaf)
+}
+
+fn is_southern_shelf_map_w39(label: &str) -> bool {
+    let stem = normalized_map_stem_w39(label);
+    stem.eq_ignore_ascii_case("SouthernShelf_P") || stem.eq_ignore_ascii_case("SouthernShelf")
+}
+
+fn is_sanctuary_hub_map_w39(label: &str) -> bool {
+    let stem = normalized_map_stem_w39(label);
+    stem.eq_ignore_ascii_case("Sanctuary_P") || stem.eq_ignore_ascii_case("Sanctuary")
+}
+
+fn is_fur_sample_id_w39(id: &str) -> bool {
+    let lower = id.trim().to_ascii_lowercase();
+    lower.starts_with("fur_sample")
+        || lower.starts_with("ch2_fur_sample")
+        || lower.starts_with("southern_shelf_fur_sample")
+        || lower.starts_with("ep2_opt_fur_sample")
+}
+
+fn sanctuary_tour_beat_label_w39(slug: &str) -> &'static str {
+    match slug {
+        "crimson_hq_briefing" => "Headquarters Briefing",
+        "marcus_target_practice" => "Firing Range Check-In",
+        "zed_med_intro" => "Clinic Introduction",
+        "scooter_garage_visit" => "Garage Visit",
+        "earl_eridium_shop" => "Black Market Door",
+        "moxxi_lounge_visit" => "Lounge Visit",
+        _ => "Hub Tour Beat",
+    }
+}
+
+impl PlayWorld {
+    /// Active elemental proc bitmask bit for Fire / Incendiary DoT.
+    pub const ELEMENTAL_PROC_BIT_FIRE: u8 = ELEMENTAL_PROC_BIT_FIRE;
+    /// Active elemental proc bitmask bit for Shock / Electrocute DoT.
+    pub const ELEMENTAL_PROC_BIT_SHOCK: u8 = ELEMENTAL_PROC_BIT_SHOCK;
+    /// Active elemental proc bitmask bit for Corrosive DoT.
+    pub const ELEMENTAL_PROC_BIT_CORROSIVE: u8 = ELEMENTAL_PROC_BIT_CORROSIVE;
+    /// Active elemental proc bitmask bit for Slag debuff.
+    pub const ELEMENTAL_PROC_BIT_SLAG: u8 = ELEMENTAL_PROC_BIT_SLAG;
+    /// Active elemental proc bitmask bit for Explosive status/blast proc.
+    pub const ELEMENTAL_PROC_BIT_EXPLOSIVE: u8 = ELEMENTAL_PROC_BIT_EXPLOSIVE;
+
+    fn with_wave39_sidequest_mut<R>(
+        &self,
+        f: impl FnOnce(&mut Wave39SidequestLiveEntry) -> R,
+    ) -> R {
+        let key = self.wave13_state_key();
+        let map_hash = fnv1a_hash_str_w36(&self.map_label);
+        let now_s = if self.sim_time_sec.is_finite() {
+            self.sim_time_sec
+        } else {
+            0.0
+        };
+        WAVE39_SIDEQUEST_LIVE_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, e| e.owner.strong_count() > 0);
+            let needs_fresh = guard
+                .get(&key)
+                .is_none_or(|e| !e.is_live_for(&self.mission_turn_in));
+            if needs_fresh {
+                guard.insert(
+                    key,
+                    Wave39SidequestLiveEntry::new(&self.mission_turn_in, map_hash, now_s),
+                );
+            }
+            let entry = guard.entry(key).or_insert_with(|| {
+                Wave39SidequestLiveEntry::new(&self.mission_turn_in, map_hash, now_s)
+            });
+            if entry.map_label_hash != map_hash || now_s + 1e-4 < entry.prev_sim_time_sec {
+                entry.reset(map_hash, now_s);
+            } else {
+                entry.prev_sim_time_sec = now_s;
+            }
+            f(entry)
+        })
+    }
+
+    fn with_wave39_sidequest_ref<R>(
+        &self,
+        f: impl FnOnce(Option<&Wave39SidequestLiveEntry>) -> R,
+    ) -> R {
+        let key = self.wave13_state_key();
+        let map_hash = fnv1a_hash_str_w36(&self.map_label);
+        WAVE39_SIDEQUEST_LIVE_MAP.with(|map| {
+            let guard = map.borrow();
+            let live = guard.get(&key).filter(|e| {
+                e.is_live_for(&self.mission_turn_in) && e.map_label_hash == map_hash
+            });
+            f(live)
+        })
+    }
+
+    /// Registers a world-space Bullymong fur-sample interactable (`fur_sample_*`) strictly on
+    /// `SouthernShelf_P` for live `[E]` pickup & HUD proximity prompt display (Wave 39;
+    /// **UNVERIFIED** host stand-in).
+    pub fn register_fur_sample_interactable(
+        &mut self,
+        id: impl Into<String>,
+        location: [f64; 3],
+        interact_radius_uu: f64,
+    ) -> bool {
+        if !is_southern_shelf_map_w39(&self.map_label) {
+            return false;
+        }
+        if !location.iter().all(|c| c.is_finite()) {
+            return false;
+        }
+        let raw_id = id.into();
+        let clean_id = raw_id.trim();
+        if clean_id.is_empty() || !is_fur_sample_id_w39(clean_id) {
+            return false;
+        }
+        let radius = if interact_radius_uu.is_finite() && interact_radius_uu > 0.0 {
+            interact_radius_uu.clamp(48.0, 1_000.0)
+        } else {
+            DEFAULT_FUR_SAMPLE_INTERACT_RADIUS_UU
+        };
+        let owned_id = clean_id.to_string();
+        self.with_wave39_sidequest_mut(|entry| {
+            if let Some(existing) = entry
+                .fur_samples
+                .iter_mut()
+                .find(|s| s.id.eq_ignore_ascii_case(&owned_id))
+            {
+                if !existing.collected {
+                    existing.location = location;
+                    existing.interact_radius_uu = radius;
+                }
+                return true;
+            }
+            if entry.fur_samples.len() >= MAX_FUR_SAMPLE_INTERACTABLES_PER_WORLD {
+                return false;
+            }
+            entry.fur_samples.push(FurSampleWorldInteractable {
+                id: owned_id,
+                location,
+                interact_radius_uu: radius,
+                collected: false,
+            });
+            true
+        })
+    }
+
+    /// Clears all world-space Bullymong fur-sample interactables registered on this world
+    /// (Wave 39; **UNVERIFIED**).
+    pub fn clear_fur_sample_interactables(&mut self) {
+        self.with_wave39_sidequest_mut(|entry| {
+            entry.fur_samples.clear();
+        });
+    }
+
+    /// Returns all registered Bullymong fur-sample world interactables on `SouthernShelf_P`
+    /// (empty outside `SouthernShelf_P`; Wave 39, **UNVERIFIED**).
+    pub fn fur_sample_interactables(&self) -> Vec<FurSampleWorldInteractable> {
+        if !is_southern_shelf_map_w39(&self.map_label) {
+            return Vec::new();
+        }
+        self.with_wave39_sidequest_ref(|entry| {
+            entry.map_or_else(Vec::new, |e| e.fur_samples.clone())
+        })
+    }
+
+    /// Returns the nearest uncollected `fur_sample_*` interactable currently within interaction
+    /// range of the player on `SouthernShelf_P`, or `None` outside `SouthernShelf_P` or once the
+    /// fur quota is complete / turned in (Wave 39; **UNVERIFIED**).
+    pub fn nearest_fur_sample_in_range(&self) -> Option<FurSampleWorldInteractable> {
+        if !is_southern_shelf_map_w39(&self.map_label) {
+            return None;
+        }
+        if let Some(ec) = self.early_campaign.as_ref() {
+            if ec.chapter2_fur_turn_in_choice().is_some() {
+                return None;
+            }
+            let target = ec.chapter2_fur_sample_target();
+            if target > 0 && ec.chapter2_fur_samples_collected() >= target {
+                return None;
+            }
+        }
+        let player_loc = self.mover.location;
+        if !player_loc.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        self.with_wave39_sidequest_ref(|entry| {
+            let e = entry?;
+            let mut best: Option<(f64, &FurSampleWorldInteractable)> = None;
+            for sample in &e.fur_samples {
+                if sample.collected
+                    || !sample.location.iter().all(|c| c.is_finite())
+                    || !sample.interact_radius_uu.is_finite()
+                    || sample.interact_radius_uu <= 0.0
+                {
+                    continue;
+                }
+                let dx = sample.location[0] - player_loc[0];
+                let dy = sample.location[1] - player_loc[1];
+                let dz = sample.location[2] - player_loc[2];
+                let dist_sq = dx * dx + dy * dy + dz * dz;
+                let max_sq = sample.interact_radius_uu * sample.interact_radius_uu;
+                if dist_sq.is_finite() && dist_sq <= max_sq {
+                    match best {
+                        Some((best_sq, _)) if dist_sq >= best_sq => {}
+                        _ => best = Some((dist_sq, sample)),
+                    }
+                }
+            }
+            best.map(|(_, s)| s.clone())
+        })
+    }
+
+    /// Returns the HUD `[E]` proximity prompt when standing near an uncollected Bullymong fur
+    /// sample on `SouthernShelf_P` (`None` outside `SouthernShelf_P`; Wave 39, **UNVERIFIED**).
+    pub fn fur_sample_interact_prompt(&self) -> Option<String> {
+        let _sample = self.nearest_fur_sample_in_range()?;
+        let (collected, target) = self
+            .early_campaign
+            .as_ref()
+            .map(|ec| {
+                let t = ec.chapter2_fur_sample_target();
+                (
+                    ec.chapter2_fur_samples_collected(),
+                    if t > 0 {
+                        t
+                    } else {
+                        DEFAULT_FUR_SAMPLE_TARGET_W39
+                    },
+                )
+            })
+            .unwrap_or((0, DEFAULT_FUR_SAMPLE_TARGET_W39));
+        let next = collected.saturating_add(1).min(target);
+        Some(format!("[E] Collect Bullymong Fur ({next}/{target})"))
+    }
+
+    /// Live `[E]` pickup handler for the nearest uncollected `fur_sample_*` interactable on
+    /// `SouthernShelf_P`, advancing `SouthernShelfOptionalQuestState` and emitting audio/HUD
+    /// quest-item feedback (Wave 39; **UNVERIFIED**).
+    pub(super) fn try_interact_nearest_fur_sample(&mut self) -> bool {
+        if !is_southern_shelf_map_w39(&self.map_label) {
+            return false;
+        }
+        let Some(sample) = self.nearest_fur_sample_in_range() else {
+            return false;
+        };
+        self.ensure_early_campaign_initialized();
+        let marked = self.with_wave39_sidequest_mut(|entry| {
+            if let Some(slot) = entry
+                .fur_samples
+                .iter_mut()
+                .find(|s| s.id.eq_ignore_ascii_case(&sample.id) && !s.collected)
+            {
+                slot.collected = true;
+                true
+            } else {
+                false
+            }
+        });
+        if !marked {
+            return false;
+        }
+        let (after, target, ready) = if let Some(ec) = self.early_campaign.as_mut() {
+            let count = ec.chapter2_collect_fur_sample();
+            let tgt = ec.chapter2_fur_sample_target().max(1);
+            let is_ready = ec.chapter2_fur_collection_ready();
+            self.saved_campaign_state = Some(ec.save_state().clone());
+            (count, tgt, is_ready)
+        } else {
+            (1, DEFAULT_FUR_SAMPLE_TARGET_W39, false)
+        };
+        let feedback = if ready {
+            format!(
+                "FUR COLLECTION READY ({after}/{target}) — RETURN TO SIR HAMMERLOCK OR CLAPTRAP"
+            )
+        } else {
+            format!("BULLYMONG FUR COLLECTED ({after}/{target})")
+        };
+        self.with_wave39_sidequest_mut(|entry| {
+            entry.fur_synced_from_save = true;
+            entry.fur_accepted_seen = true;
+            entry.last_quest_feedback = Some(feedback.clone());
+        });
+        self.set_status_toast(feedback);
+        self.push_audio_cue(PlayAudioCue::MissionObjective);
+        self.push_audio_cue(PlayAudioCue::PickupWeapon);
+        true
+    }
+
+    /// Per-step live sync for Wave 39 sidequest feedback/rewards (Southern Shelf fur-collection
+    /// accept & turn-in item feedback, Sanctuary 6-NPC Hub Tour per-beat & 6/6 completion rewards)
+    /// and explosive proc flash timer decay (Wave 39; **UNVERIFIED**).
+    pub(super) fn sync_wave39_sidequest_live_step(&mut self, dt_sec: f32) {
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.min(0.25)
+        } else {
+            0.0
+        };
+        // 1. Decay per-enemy explosive proc flash timers and prune dead enemies.
+        if dt > 0.0 {
+            let director_ref = self.world_encounters.as_ref();
+            self.with_wave39_sidequest_mut(|entry| {
+                entry.explosive_proc_timers.retain(|&eid, rem| {
+                    *rem -= dt;
+                    let alive = director_ref
+                        .and_then(|d| d.enemy(eid))
+                        .is_none_or(|e| e.is_alive());
+                    rem.is_finite() && *rem > 0.0 && alive
+                });
+            });
+        }
+
+        // 2. Strictly map-scoped Southern Shelf optional fur-collection live feedback sync.
+        if is_southern_shelf_map_w39(&self.map_label)
+            && let Some(ec) = self.early_campaign.as_ref()
+            && let Some((accepted, _samples, target, turn_in_choice, _midgemong)) =
+                ec.chapter2_optional_quest_snapshot()
+        {
+            let mut newly_accepted = false;
+            let mut newly_turned_in: Option<(&'static str, &'static str)> = None;
+            self.with_wave39_sidequest_mut(|entry| {
+                if !entry.fur_synced_from_save {
+                    entry.fur_synced_from_save = true;
+                    entry.fur_accepted_seen = accepted;
+                    entry.fur_turnin_reward_item = turn_in_choice.map(|c| {
+                        if c == "claptrap" {
+                            "claptrap_novelty_reward"
+                        } else {
+                            "hammerlock_precision_reward"
+                        }
+                    });
+                    return;
+                }
+                if accepted && !entry.fur_accepted_seen && turn_in_choice.is_none() {
+                    entry.fur_accepted_seen = true;
+                    newly_accepted = true;
+                }
+                if let Some(choice) = turn_in_choice
+                    && entry.fur_turnin_reward_item.is_none()
+                {
+                    let reward_tag = if choice == "claptrap" {
+                        "claptrap_novelty_reward"
+                    } else {
+                        "hammerlock_precision_reward"
+                    };
+                    entry.fur_accepted_seen = true;
+                    entry.fur_turnin_reward_item = Some(reward_tag);
+                    newly_turned_in = Some((choice, reward_tag));
+                }
+            });
+            if newly_accepted {
+                let msg = format!("SIDE QUEST ACCEPTED: FUR COLLECTION (0/{target})");
+                self.with_wave39_sidequest_mut(|entry| {
+                    entry.last_quest_feedback = Some(msg.clone());
+                });
+                self.set_status_toast(msg);
+                self.push_audio_cue(PlayAudioCue::MissionAccept);
+            }
+            if let Some((choice, reward_tag)) = newly_turned_in {
+                let giver = if choice == "claptrap" {
+                    "CLAPTRAP"
+                } else {
+                    "SIR HAMMERLOCK"
+                };
+                let msg = format!(
+                    "FUR COLLECTION COMPLETE — {giver} REWARD [{reward_tag}] (+150 XP, +$60)"
+                );
+                self.with_wave39_sidequest_mut(|entry| {
+                    entry.last_quest_feedback = Some(msg.clone());
+                });
+                self.set_status_toast(msg);
+                self.push_audio_cue(PlayAudioCue::MissionComplete);
+                self.push_audio_cue(PlayAudioCue::PickupCash);
+            }
+        }
+
+        // 3. Strictly map-scoped Sanctuary 6-NPC Hub Tour live per-beat & 6/6 completion rewards.
+        if is_sanctuary_hub_map_w39(&self.map_label)
+            && let Some(ec) = self.early_campaign.as_ref()
+        {
+            let checklist = ec.sanctuary_hub_tour_checklist();
+            if checklist.len() == 6 {
+                let mut cur_mask = 0u8;
+                for (idx, (_, done)) in checklist.iter().enumerate() {
+                    if *done {
+                        cur_mask |= 1u8 << idx;
+                    }
+                }
+                let full_mask = 0b0011_1111u8;
+                let mut newly_completed_beats: Vec<(&'static str, usize)> = Vec::new();
+                let mut grant_full_completion_bonus = false;
+                let done_count = cur_mask.count_ones() as usize;
+                self.with_wave39_sidequest_mut(|entry| {
+                    if !entry.sanctuary_tour_synced_from_save {
+                        entry.sanctuary_tour_synced_from_save = true;
+                        entry.sanctuary_tour_rewarded_mask = cur_mask;
+                        entry.sanctuary_tour_completion_bonus_granted = cur_mask == full_mask;
+                        return;
+                    }
+                    let delta = cur_mask & !entry.sanctuary_tour_rewarded_mask;
+                    if delta != 0 {
+                        for (idx, (slug, _)) in checklist.iter().enumerate() {
+                            let bit = 1u8 << idx;
+                            if (delta & bit) != 0 {
+                                entry.sanctuary_tour_rewarded_mask |= bit;
+                                newly_completed_beats.push((*slug, done_count));
+                            }
+                        }
+                    }
+                    if cur_mask == full_mask && !entry.sanctuary_tour_completion_bonus_granted {
+                        entry.sanctuary_tour_completion_bonus_granted = true;
+                        grant_full_completion_bonus = true;
+                    }
+                });
+
+                for (slug, count) in newly_completed_beats {
+                    self.award_player_xp_with_popup(SANCTUARY_TOUR_BEAT_XP_REWARD, false);
+                    self.player_money = self
+                        .player_money
+                        .saturating_add(SANCTUARY_TOUR_BEAT_CASH_REWARD);
+                    let label = sanctuary_tour_beat_label_w39(slug);
+                    let msg = format!(
+                        "SANCTUARY HUB TOUR ({count}/6): {label} (+{SANCTUARY_TOUR_BEAT_XP_REWARD} XP, +${SANCTUARY_TOUR_BEAT_CASH_REWARD})"
+                    );
+                    self.with_wave39_sidequest_mut(|entry| {
+                        entry.last_quest_feedback = Some(msg.clone());
+                    });
+                    self.set_status_toast(msg);
+                    self.push_audio_cue(PlayAudioCue::MissionObjective);
+                }
+
+                if grant_full_completion_bonus {
+                    self.award_player_xp_with_popup(SANCTUARY_TOUR_COMPLETE_BONUS_XP, false);
+                    self.player_money = self
+                        .player_money
+                        .saturating_add(SANCTUARY_TOUR_COMPLETE_BONUS_CASH);
+                    let msg = format!(
+                        "SANCTUARY HUB TOUR COMPLETE (6/6)! (+{SANCTUARY_TOUR_COMPLETE_BONUS_XP} XP, +${SANCTUARY_TOUR_COMPLETE_BONUS_CASH})"
+                    );
+                    self.with_wave39_sidequest_mut(|entry| {
+                        entry.last_quest_feedback = Some(msg.clone());
+                    });
+                    self.set_status_toast(msg);
+                    self.push_audio_cue(PlayAudioCue::MissionComplete);
+                    self.push_audio_cue(PlayAudioCue::PickupCash);
+                }
+            }
+        }
+    }
+
+    /// Clears this world's transient Wave 39 sidequest & explosive proc side-state on map travel
+    /// (Wave 39; **UNVERIFIED**).
+    pub(super) fn clear_wave39_sidequest_live_state_on_travel(&mut self) {
+        let key = self.wave13_state_key();
+        WAVE39_SIDEQUEST_LIVE_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.remove(&key);
+        });
+    }
+
+    /// Returns the live Southern Shelf optional quest snapshot
+    /// `(accepted, samples_collected, sample_target, turn_in_choice, midgemong_defeated)` when on
+    /// `SouthernShelf_P`, or `None` on all other maps (Wave 39; **UNVERIFIED**).
+    pub fn southern_shelf_optional_quest_live_snapshot(
+        &self,
+    ) -> Option<(bool, u8, u8, Option<&'static str>, bool)> {
+        if !is_southern_shelf_map_w39(&self.map_label) {
+            return None;
+        }
+        self.early_campaign
+            .as_ref()?
+            .chapter2_optional_quest_snapshot()
+    }
+
+    /// Returns the locked Southern Shelf Fur Collection clean-room quest reward item tag
+    /// (`"hammerlock_precision_reward"` or `"claptrap_novelty_reward"`) once turned in on
+    /// `SouthernShelf_P`, or `None` otherwise (Wave 39; **UNVERIFIED**).
+    pub fn southern_shelf_fur_reward_item(&self) -> Option<&'static str> {
+        if !is_southern_shelf_map_w39(&self.map_label) {
+            return None;
+        }
+        self.with_wave39_sidequest_ref(|entry| entry.and_then(|e| e.fur_turnin_reward_item))
+            .or_else(|| {
+                self.early_campaign
+                    .as_ref()
+                    .and_then(|ec| ec.chapter2_fur_turn_in_choice())
+                    .map(|choice| {
+                        if choice == "claptrap" {
+                            "claptrap_novelty_reward"
+                        } else {
+                            "hammerlock_precision_reward"
+                        }
+                    })
+            })
+    }
+
+    /// Returns the live Sanctuary 6-NPC Hub Tour snapshot
+    /// `(completed_count, total_count, is_complete, next_beat_slug, next_objective_summary)` when
+    /// on `Sanctuary_P`, or `None` on all other maps (Wave 39; **UNVERIFIED**).
+    pub fn sanctuary_hub_tour_live_snapshot(
+        &self,
+    ) -> Option<(usize, usize, bool, Option<&'static str>, &'static str)> {
+        if !is_sanctuary_hub_map_w39(&self.map_label) {
+            return None;
+        }
+        self.early_campaign.as_ref()?.sanctuary_hub_tour_snapshot()
+    }
+
+    /// Returns the most recent Wave 39 sidequest / Sanctuary Hub Tour quest-item or reward
+    /// feedback message emitted on this world, if any (Wave 39; **UNVERIFIED**).
+    pub fn sidequest_last_feedback(&self) -> Option<String> {
+        self.with_wave39_sidequest_ref(|entry| entry.and_then(|e| e.last_quest_feedback.clone()))
+    }
+
+    /// Returns the number of live (non-dropped) per-world Wave 39 sidequest state entries on the
+    /// current thread after pruning dead `Weak` owners (Wave 39 diagnostic helper).
+    pub fn live_sidequest_world_state_entries() -> usize {
+        WAVE39_SIDEQUEST_LIVE_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, e| e.owner.strong_count() > 0);
+            guard.len()
+        })
+    }
+
+    /// Records a bounded Explosive status/blast proc flash timer (`duration_sec` in `0.05..=10.0 s`)
+    /// on live world enemy `entity_id` so [`Self::active_target_elemental_proc_flags`] and
+    /// [`Self::active_boss_elemental_proc_flags`] reflect active Explosive procs alongside
+    /// Fire/Shock/Corrosive/Slag DoTs (Wave 39; **UNVERIFIED**).
+    pub fn record_enemy_explosive_proc(&mut self, entity_id: u64, duration_sec: f32) -> bool {
+        if !duration_sec.is_finite() || duration_sec <= 0.0 {
+            return false;
+        }
+        let alive = self
+            .world_encounters
+            .as_ref()
+            .and_then(|d| d.enemy(entity_id))
+            .is_some_and(|e| e.is_alive());
+        if !alive {
+            return false;
+        }
+        let clamped = duration_sec.clamp(0.05, 10.0);
+        self.with_wave39_sidequest_mut(|entry| {
+            if !entry.explosive_proc_timers.contains_key(&entity_id)
+                && entry.explosive_proc_timers.len() >= MAX_EXPLOSIVE_PROC_ENTRIES_PER_WORLD
+                && let Some(&oldest) = entry.explosive_proc_timers.keys().next()
+            {
+                entry.explosive_proc_timers.remove(&oldest);
+            }
+            let slot = entry.explosive_proc_timers.entry(entity_id).or_insert(0.0);
+            if clamped > *slot {
+                *slot = clamped;
+            }
+        });
+        true
+    }
+
+    /// Computes live [`EnemyElementalProcFlags`] for one alive world enemy (`entity_id`) by
+    /// combining `WorldEnemyInstance::active_dots`, `TargetStatusTracker::active_effects`, and
+    /// active per-enemy explosive proc timers (Wave 39; **UNVERIFIED**).
+    pub fn enemy_elemental_proc_flags(&self, entity_id: u64) -> EnemyElementalProcFlags {
+        let Some(enemy) = self.world_encounters.as_ref().and_then(|d| d.enemy(entity_id)) else {
+            return EnemyElementalProcFlags::empty();
+        };
+        if !enemy.is_alive() {
+            return EnemyElementalProcFlags::empty();
+        }
+        let mut flags = EnemyElementalProcFlags::empty();
+        for dot in &enemy.active_dots {
+            if !dot.remaining_sec.is_finite() || dot.remaining_sec <= 0.0 {
+                continue;
+            }
+            match dot.kind {
+                crate::ai::ElementalDotKind::Fire => flags.fire = true,
+                crate::ai::ElementalDotKind::Shock => flags.shock = true,
+                crate::ai::ElementalDotKind::Corrosive => flags.corrosive = true,
+                crate::ai::ElementalDotKind::Slag => flags.slag = true,
+            }
+        }
+        if let Some(obj) = self.world_enemy_target_obj(entity_id) {
+            for eff in self.status_tracker.active_effects(obj) {
+                if !eff.remaining_s.is_finite() || eff.remaining_s <= 0.0 {
+                    continue;
+                }
+                match eff.element {
+                    DamageElement::Fire => flags.fire = true,
+                    DamageElement::Shock => flags.shock = true,
+                    DamageElement::Corrosive => flags.corrosive = true,
+                    DamageElement::Slag => flags.slag = true,
+                    DamageElement::Explosive => flags.explosive = true,
+                    DamageElement::Normal => {}
+                }
+            }
+        }
+        let has_explosive_timer = self.with_wave39_sidequest_ref(|entry| {
+            entry
+                .and_then(|e| e.explosive_proc_timers.get(&entity_id))
+                .is_some_and(|&rem| rem.is_finite() && rem > 0.0)
+        });
+        if has_explosive_timer {
+            flags.explosive = true;
+        }
+        flags
+    }
+
+    /// Computes live [`EnemyElementalProcFlags`] (Fire / Shock / Corrosive / Slag / Explosive) for
+    /// the currently targeted enemy (crosshair LOS target with fallback to the recently damaged
+    /// linger target, matching `select_enemy_hud_bars`) so HUD target-ring proc icons (`#1526`)
+    /// can consume live combat status cleanly (Wave 39; **UNVERIFIED**).
+    pub fn active_target_elemental_proc_flags(&self) -> EnemyElementalProcFlags {
+        let eye = self.mover.eye();
+        if !eye.iter().all(|c| c.is_finite()) {
+            return EnemyElementalProcFlags::empty();
+        }
+        let [fwd, _, _] = rotator_axes(self.mover.view);
+        let min_cos = cos_f64(TARGET_ENEMY_AIM_MAX_ANGLE_DEG * (std::f64::consts::PI / 180.0));
+
+        #[derive(Clone, Copy)]
+        enum TargetPick {
+            World(u64),
+            Range(usize),
+        }
+
+        let mut best_aim: Option<(TargetPick, f64, f64)> = None;
+        let is_better = |cand_dot: f64, cand_dist: f64, prev: Option<(TargetPick, f64, f64)>| {
+            match prev {
+                None => true,
+                Some((_, best_dot, best_dist)) => {
+                    cand_dot > best_dot + 1e-6
+                        || ((cand_dot - best_dot).abs() <= 1e-6 && cand_dist < best_dist)
+                }
+            }
+        };
+
+        if let Some(director) = self.world_encounters.as_ref() {
+            for (&entity_id, enemy) in director.enemies() {
+                if !enemy.is_alive() {
+                    continue;
+                }
+                let spine_top = if enemy.is_boss { 140.0 } else { 100.0 };
+                if let Some((dot, dist)) = self.enemy_aim_dot_and_los(
+                    eye,
+                    fwd,
+                    enemy.location,
+                    spine_top,
+                    TARGET_ENEMY_AIM_MAX_DIST_UU,
+                    min_cos,
+                ) && is_better(dot, dist, best_aim)
+                {
+                    best_aim = Some((TargetPick::World(entity_id), dot, dist));
+                }
+            }
+        }
+        for (idx, c) in self.sanctuary_range.combatants().iter().enumerate() {
+            if !c.alive {
+                continue;
+            }
+            let spine_top = if c.capsule_half_height_uu.is_finite() && c.capsule_half_height_uu > 0.0 {
+                c.capsule_half_height_uu.max(64.0)
+            } else {
+                96.0
+            };
+            if let Some((dot, dist)) = self.enemy_aim_dot_and_los(
+                eye,
+                fwd,
+                c.location,
+                spine_top,
+                TARGET_ENEMY_AIM_MAX_DIST_UU,
+                min_cos,
+            ) && is_better(dot, dist, best_aim)
+            {
+                best_aim = Some((TargetPick::Range(idx), dot, dist));
+            }
+        }
+
+        let selected = best_aim.map(|(sel, _, _)| sel).or_else(|| {
+            let id = self.last_damaged_enemy_id?;
+            if self.last_damaged_enemy_linger_sec <= 0.0 {
+                return None;
+            }
+            if self.last_damaged_enemy_is_range {
+                let c = self.sanctuary_range.combatants().get(id as usize)?;
+                if !c.alive || !c.location.iter().all(|v| v.is_finite()) {
+                    return None;
+                }
+                let dx = c.location[0] - eye[0];
+                let dy = c.location[1] - eye[1];
+                let dz = c.location[2] - eye[2];
+                let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+                (dist.is_finite() && dist <= TARGET_ENEMY_LINGER_MAX_DIST_UU)
+                    .then_some(TargetPick::Range(id as usize))
+            } else {
+                let e = self.world_encounters.as_ref()?.enemy(id)?;
+                if !e.is_alive() || !e.location.iter().all(|v| v.is_finite()) {
+                    return None;
+                }
+                let dx = e.location[0] - eye[0];
+                let dy = e.location[1] - eye[1];
+                let dz = e.location[2] - eye[2];
+                let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+                (dist.is_finite() && dist <= TARGET_ENEMY_LINGER_MAX_DIST_UU)
+                    .then_some(TargetPick::World(id))
+            }
+        });
+
+        match selected {
+            Some(TargetPick::World(entity_id)) => self.enemy_elemental_proc_flags(entity_id),
+            Some(TargetPick::Range(idx)) => {
+                if let Some(c) = self.sanctuary_range.combatants().get(idx) {
+                    EnemyElementalProcFlags {
+                        fire: c.burn_dot.remaining_sec.is_finite() && c.burn_dot.remaining_sec > 0.0,
+                        shock: c.electrocute_dot.remaining_sec.is_finite()
+                            && c.electrocute_dot.remaining_sec > 0.0,
+                        corrosive: c.corrode_dot.remaining_sec.is_finite()
+                            && c.corrode_dot.remaining_sec > 0.0,
+                        slag: c.slag_remaining_sec.is_finite() && c.slag_remaining_sec > 0.0,
+                        explosive: false,
+                    }
+                } else {
+                    EnemyElementalProcFlags::empty()
+                }
+            }
+            None => EnemyElementalProcFlags::empty(),
+        }
+    }
+
+    /// Computes live [`EnemyElementalProcFlags`] (Fire / Shock / Corrosive / Slag / Explosive) for
+    /// the active boss enemy (alive `is_boss` within `BOSS_ENEMY_MAX_DIST_UU` with LOS or recent
+    /// damage linger, matching `select_enemy_hud_bars`) so HUD boss-bar proc icons (`#1526`) can
+    /// consume live combat status cleanly (Wave 39; **UNVERIFIED**).
+    pub fn active_boss_elemental_proc_flags(&self) -> EnemyElementalProcFlags {
+        let eye = self.mover.eye();
+        if !eye.iter().all(|c| c.is_finite()) {
+            return EnemyElementalProcFlags::empty();
+        }
+        let Some(director) = self.world_encounters.as_ref() else {
+            return EnemyElementalProcFlags::empty();
+        };
+        let mut best_boss: Option<(bool, f64, u64)> = None;
+        for (&entity_id, enemy) in director.enemies() {
+            if !enemy.is_alive() || !enemy.is_boss || !enemy.location.iter().all(|c| c.is_finite())
+            {
+                continue;
+            }
+            let dx = enemy.location[0] - eye[0];
+            let dy = enemy.location[1] - eye[1];
+            let dz = enemy.location[2] - eye[2];
+            let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+            if !dist.is_finite() || dist > BOSS_ENEMY_MAX_DIST_UU {
+                continue;
+            }
+            let recently_damaged = self.last_damaged_boss_id == Some(entity_id)
+                && self.last_damaged_boss_linger_sec > 0.0;
+            let boss_chest = [enemy.location[0], enemy.location[1], enemy.location[2] + 56.0];
+            let has_los = self.has_clear_los_to_point(eye, boss_chest);
+            if !has_los && !recently_damaged {
+                continue;
+            }
+            let replace = match best_boss {
+                None => true,
+                Some((prev_recent, prev_dist, _)) => {
+                    (recently_damaged && !prev_recent)
+                        || (recently_damaged == prev_recent && dist < prev_dist)
+                }
+            };
+            if replace {
+                best_boss = Some((recently_damaged, dist, entity_id));
+            }
+        }
+        match best_boss {
+            Some((_, _, entity_id)) => self.enemy_elemental_proc_flags(entity_id),
+            None => EnemyElementalProcFlags::empty(),
+        }
+    }
+
+    /// Convenience 5-bit mask wrapper over [`Self::active_target_elemental_proc_flags`]
+    /// (bit 0 = Fire, bit 1 = Shock, bit 2 = Corrosive, bit 3 = Slag, bit 4 = Explosive).
+    pub fn active_target_elemental_proc_bitmask(&self) -> u8 {
+        self.active_target_elemental_proc_flags().bitmask()
+    }
+
+    /// Convenience 5-bit mask wrapper over [`Self::active_boss_elemental_proc_flags`]
+    /// (bit 0 = Fire, bit 1 = Shock, bit 2 = Corrosive, bit 3 = Slag, bit 4 = Explosive).
+    pub fn active_boss_elemental_proc_bitmask(&self) -> u8 {
+        self.active_boss_elemental_proc_flags().bitmask()
+    }
+}

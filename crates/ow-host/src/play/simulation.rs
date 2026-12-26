@@ -2345,6 +2345,7 @@ impl Simulation for PlayWorld {
                     self.last_travel_station = req.target_station_id.clone();
                     let _ = self.clear_vendor_buyback_on_map_travel();
                     self.clear_live_phaselock_vfx_frame_sync();
+                    self.clear_wave39_sidequest_live_state_on_travel();
                     let carryover = self.export_host_save(
                         self.save_slot_id.unwrap_or(0),
                         &req.target_map_name,
@@ -3457,6 +3458,7 @@ impl Simulation for PlayWorld {
                 self.drain_and_apply_maya_combat_events(&skill_enemies);
             }
             let _ = self.step_live_phaselock_vfx_frame_sync(DEFAULT_STEP_SECONDS);
+            self.sync_wave39_sidequest_live_step(DEFAULT_STEP_SECONDS);
             if active_class != VaultHunterClass::Siren {
                 // Keep legacy `action_skill` timers mirrored without double-dealing damage or double-healing.
                 let mut empty_range = SanctuaryRangeCombatState::empty();
@@ -3868,6 +3870,7 @@ impl Simulation for PlayWorld {
                             || ec_accum.interact_prompt.is_some()
                             || self.quick_change_station_interact_prompt().is_some()
                             || self.sanctuary_living_world_interact_prompt().is_some()
+                            || self.fur_sample_interact_prompt().is_some()
                             || self.campaign_npc_interact_prompt().is_some()
                             || (!self.doors.is_empty()
                                 && self.doors.update_aim(&self.world, eye, rot).is_some());
@@ -4257,6 +4260,7 @@ impl Simulation for PlayWorld {
                     {
                         interact_consumed = true;
                         early_campaign_dirty_after_step = true;
+                        self.sync_wave39_sidequest_live_step(0.0);
                     }
 
                     // Priority #6a: World Quick-Change Station live `[E]` activation (Wave 36; UNVERIFIED).
@@ -4282,6 +4286,20 @@ impl Simulation for PlayWorld {
                             stats.interact_uses = stats.interact_uses.saturating_add(1);
                         }
                         interact_consumed = true;
+                    }
+
+                    // Priority #6c: Southern Shelf Bullymong fur-sample world interactables
+                    // (`fur_sample_*`; Wave 39 live wire, strictly `SouthernShelf_P`, UNVERIFIED).
+                    if actions.interact
+                        && !interact_consumed
+                        && self.try_interact_nearest_fur_sample()
+                    {
+                        {
+                            let mut stats = self.stats.borrow_mut();
+                            stats.interact_uses = stats.interact_uses.saturating_add(1);
+                        }
+                        interact_consumed = true;
+                        early_campaign_dirty_after_step = true;
                     }
 
                     // Priority #7: Interactive map doors (e.g. Sanctuary doors; checked before WD2
@@ -5318,6 +5336,8 @@ impl Simulation for PlayWorld {
                     Some(qc_prompt)
                 } else if let Some(hub_prompt) = self.sanctuary_living_world_interact_prompt() {
                     Some(hub_prompt)
+                } else if let Some(fur_prompt) = self.fur_sample_interact_prompt() {
+                    Some(fur_prompt)
                 } else if let Some(door_prompt) = if !self.doors.is_empty() {
                     self.doors.update_aim(&self.world, eye, view.rotation)
                 } else {
