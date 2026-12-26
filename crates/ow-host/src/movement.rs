@@ -1699,3 +1699,275 @@ mod tests {
         assert!(slope_ctrl.mover.location[2] < 130.0, "must not climb non-walkable 69 deg slope, z={:?}", slope_ctrl.mover.location[2]);
     }
 }
+
+// =================================================================================================
+// Wave 15B #3: JumpAssistWindow (Coyote-Time + Jump Buffer) & FootstepCadenceTracker
+// AI-assisted (Antigravity / Gemini Helium).
+//
+// Status: UNVERIFIED in the running game (AGENTS.md rules 4 & 7).
+// All coyote-time/buffer windows and footstep stride lengths are host movement feel stand-ins.
+// =================================================================================================
+
+/// Bounded coyote-time grace period after leaving a ledge (seconds; **UNVERIFIED** host feel).
+pub const JUMP_ASSIST_COYOTE_SEC: f64 = 0.085;
+/// Bounded pre-landing jump input buffer window (seconds; **UNVERIFIED** host feel).
+pub const JUMP_ASSIST_BUFFER_SEC: f64 = 0.095;
+
+/// Bounded, anti-double-jump coyote-time (`0.085 s`) and jump-input buffer (`0.095 s`) helper
+/// for crisp ledge/pipe/roof platforming (**UNVERIFIED** host feel;
+/// AI-assisted (Antigravity / Gemini Helium)).
+///
+/// Guarantees a single jump per ground contact: once a jump fires (grounded, coyote, or buffered),
+/// coyote-time is cleared and `has_jumped_since_ground` blocks any further mid-air jump until
+/// `on_ground` becomes `true` again.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct JumpAssistWindow {
+    coyote_remaining_sec: f64,
+    buffer_remaining_sec: f64,
+    is_grounded: bool,
+    has_jumped_since_ground: bool,
+}
+
+impl Default for JumpAssistWindow {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl JumpAssistWindow {
+    /// Creates a grounded jump-assist window ready for immediate jumping.
+    pub fn new() -> Self {
+        Self {
+            coyote_remaining_sec: JUMP_ASSIST_COYOTE_SEC,
+            buffer_remaining_sec: 0.0,
+            is_grounded: true,
+            has_jumped_since_ground: false,
+        }
+    }
+
+    /// Remaining coyote-time window in seconds (`0.0..=0.085`).
+    pub fn coyote_remaining_sec(&self) -> f64 {
+        self.coyote_remaining_sec
+    }
+
+    /// Remaining pre-landing jump buffer window in seconds (`0.0..=0.095`).
+    pub fn buffer_remaining_sec(&self) -> f64 {
+        self.buffer_remaining_sec
+    }
+
+    /// Last observed grounded state.
+    pub fn is_grounded(&self) -> bool {
+        self.is_grounded
+    }
+
+    /// True when a jump has already been consumed since the last grounded tick (blocks double-jumps).
+    pub fn has_jumped_since_ground(&self) -> bool {
+        self.has_jumped_since_ground
+    }
+
+    /// Resets the assist window to a grounded idle state.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Advances coyote-time and jump-buffer timers by `dt_sec` and returns `true` on the tick a
+    /// jump should fire (**UNVERIFIED** host feel).
+    ///
+    /// Non-finite or non-positive `dt_sec` is treated as `0.0` without poisoning timers.
+    pub fn update(&mut self, on_ground: bool, jump_pressed: bool, dt_sec: f64) -> bool {
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.min(MAX_MOVEMENT_DT_SEC)
+        } else {
+            0.0
+        };
+        if !self.coyote_remaining_sec.is_finite() || self.coyote_remaining_sec < 0.0 {
+            self.coyote_remaining_sec = 0.0;
+        }
+        if !self.buffer_remaining_sec.is_finite() || self.buffer_remaining_sec < 0.0 {
+            self.buffer_remaining_sec = 0.0;
+        }
+
+        self.is_grounded = on_ground;
+        if on_ground {
+            self.has_jumped_since_ground = false;
+            self.coyote_remaining_sec = JUMP_ASSIST_COYOTE_SEC;
+            if jump_pressed || self.buffer_remaining_sec > 0.0 {
+                self.coyote_remaining_sec = 0.0;
+                self.buffer_remaining_sec = 0.0;
+                self.has_jumped_since_ground = true;
+                return true;
+            }
+            return false;
+        }
+
+        // Airborne: consume coyote-time once if eligible, otherwise buffer the press for landing.
+        if jump_pressed {
+            if !self.has_jumped_since_ground && self.coyote_remaining_sec > 0.0 {
+                self.coyote_remaining_sec = 0.0;
+                self.buffer_remaining_sec = 0.0;
+                self.has_jumped_since_ground = true;
+                return true;
+            }
+            self.buffer_remaining_sec = JUMP_ASSIST_BUFFER_SEC;
+            self.coyote_remaining_sec = (self.coyote_remaining_sec - dt).max(0.0);
+            return false;
+        }
+
+        self.coyote_remaining_sec = (self.coyote_remaining_sec - dt).max(0.0);
+        self.buffer_remaining_sec = (self.buffer_remaining_sec - dt).max(0.0);
+        false
+    }
+}
+
+/// Movement stance driving [`FootstepCadenceTracker`] stride cadence (**UNVERIFIED** host feel).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FootStance {
+    Crouch,
+    #[default]
+    Walk,
+    Sprint,
+}
+
+/// Alternating foot side emitted by [`FootstepCadenceTracker`], aligned with Wave 9B snow
+/// footprints (`#1340`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FootSide {
+    #[default]
+    Left,
+    Right,
+}
+
+impl FootSide {
+    /// Returns the opposite foot side.
+    pub fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+}
+
+/// Stride distance (uu) between crouch footsteps (**UNVERIFIED** host feel).
+pub const FOOTSTEP_STRIDE_CROUCH_UU: f64 = 95.0;
+/// Stride distance (uu) between walk footsteps (**UNVERIFIED** host feel).
+pub const FOOTSTEP_STRIDE_WALK_UU: f64 = 130.0;
+/// Stride distance (uu) between sprint footsteps (**UNVERIFIED** host feel).
+pub const FOOTSTEP_STRIDE_SPRINT_UU: f64 = 155.0;
+/// Minimum planar speed (uu/s) required to accumulate footsteps (**UNVERIFIED** host feel).
+pub const FOOTSTEP_MIN_SPEED_UU_S: f64 = 15.0;
+
+/// Alternating footstep impulse event emitted by [`FootstepCadenceTracker`] (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FootstepImpulse {
+    pub side: FootSide,
+    pub stance: FootStance,
+    pub stride_uu: f64,
+    pub speed_uu_s: f64,
+    pub step_index: u64,
+}
+
+/// Speed- and stance-aware footstep accumulator emitting alternating [`FootSide::Left`] and
+/// [`FootSide::Right`] impulses aligned with Wave 9B's snow footprint cadence (**UNVERIFIED**
+/// host feel; AI-assisted (Antigravity / Gemini Helium)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FootstepCadenceTracker {
+    distance_accum_uu: f64,
+    next_side: FootSide,
+    step_count: u64,
+}
+
+impl Default for FootstepCadenceTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FootstepCadenceTracker {
+    /// Creates a cadence tracker starting on [`FootSide::Left`].
+    pub fn new() -> Self {
+        Self {
+            distance_accum_uu: 0.0,
+            next_side: FootSide::Left,
+            step_count: 0,
+        }
+    }
+
+    /// Returns the stride distance in uu for `stance` (**UNVERIFIED** host tuning).
+    pub fn stride_for_stance(stance: FootStance) -> f64 {
+        match stance {
+            FootStance::Crouch => FOOTSTEP_STRIDE_CROUCH_UU,
+            FootStance::Walk => FOOTSTEP_STRIDE_WALK_UU,
+            FootStance::Sprint => FOOTSTEP_STRIDE_SPRINT_UU,
+        }
+    }
+
+    /// Next foot side that will emit an impulse.
+    pub fn next_side(&self) -> FootSide {
+        self.next_side
+    }
+
+    /// Total footsteps emitted since creation or [`Self::reset`].
+    pub fn step_count(&self) -> u64 {
+        self.step_count
+    }
+
+    /// Current accumulated distance in uu toward the next footstep.
+    pub fn distance_accum_uu(&self) -> f64 {
+        self.distance_accum_uu
+    }
+
+    /// Resets distance accumulator, side alternation, and step count.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Advances the footstep accumulator by `dt_sec` at `horizontal_speed_uu_s`.
+    /// Returns `Some(FootstepImpulse)` with alternating `Left`/`Right` side each time a stride
+    /// completes while grounded. NaN/Inf/zero-dt safe (**UNVERIFIED** host feel).
+    pub fn tick(
+        &mut self,
+        horizontal_speed_uu_s: f64,
+        on_ground: bool,
+        stance: FootStance,
+        dt_sec: f64,
+    ) -> Option<FootstepImpulse> {
+        if !self.distance_accum_uu.is_finite() || self.distance_accum_uu < 0.0 {
+            self.distance_accum_uu = 0.0;
+        }
+        if !on_ground || !horizontal_speed_uu_s.is_finite() || horizontal_speed_uu_s < FOOTSTEP_MIN_SPEED_UU_S {
+            if !on_ground || !horizontal_speed_uu_s.is_finite() {
+                self.distance_accum_uu = 0.0;
+            }
+            return None;
+        }
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return None;
+        }
+        let dt = dt_sec.min(MAX_MOVEMENT_DT_SEC);
+        let speed = horizontal_speed_uu_s.min(4000.0);
+        let stride = Self::stride_for_stance(stance);
+        let next_accum = self.distance_accum_uu + speed * dt;
+        if !next_accum.is_finite() {
+            self.distance_accum_uu = 0.0;
+            return None;
+        }
+        self.distance_accum_uu = next_accum;
+        if self.distance_accum_uu >= stride {
+            // Keep fractional remainder strictly below one stride to prevent burst queuing.
+            let rem = self.distance_accum_uu - stride;
+            self.distance_accum_uu = rem.clamp(0.0, stride * 0.999);
+            let side = self.next_side;
+            self.next_side = side.opposite();
+            let step_index = self.step_count;
+            self.step_count = self.step_count.saturating_add(1);
+            return Some(FootstepImpulse {
+                side,
+                stance,
+                stride_uu: stride,
+                speed_uu_s: speed,
+                step_index,
+            });
+        }
+        None
+    }
+}
