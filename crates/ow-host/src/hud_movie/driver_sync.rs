@@ -634,8 +634,9 @@ impl Bl2HudDriver {
         const SUB_FG_NAME: &str = "__ow_sub_fg";
         // Bottom-aligned centered unbolded white `$WillowBody` size-22 subtitles anchored strictly
         // below `p1.init`'s horizontal cyan progress bar (`>= SUBTITLE_MIN_TOP_Y = 512.0 > 508.0`),
-        // inside `x = 110..1170` (`SUBTITLE_BOX_W = 1060.0`, centered at `640`) and anchored to
-        // `SUBTITLE_BOTTOM_Y = 560.0` (`SUBTITLE_BOX_H = 112.0`, 1-line `_y = 531.0`):
+        // inside `x = 190..1090` (`SUBTITLE_BOX_W = 900.0`, centered at `640`, 10 px clear of
+        // `Hud3dWarp` Region 4's `x1 = 180.0`) and anchored to `SUBTITLE_BOTTOM_Y = 560.0`
+        // (`SUBTITLE_BOX_H = 84.0`, 1-line `_y = 531.0`, `<= 2` lines):
         // - Continuous 8-direction opaque (`_alpha = 100.0`) crisp jet-black outline
         //   (`N/S/E/W` at `±1.75 px` + `NE/NW/SE/SW` at `±1.25 px` via `__ow_sub_shadow` + 7 extra
         //   fields) eliminating cardinal stem gaps and grey bleed (`ref_01.png`,
@@ -750,6 +751,7 @@ impl Bl2HudDriver {
                 let _ = self.set_bool(player, &format!("{field}.embedFonts"), true);
                 let _ = self.set_bool(player, &format!("{field}.multiline"), true);
                 let _ = self.set_bool(player, &format!("{field}.wordWrap"), true);
+                let _ = self.set_string(player, &format!("{field}.autoSize"), "none");
                 let _ = self.set_bool(player, &format!("{field}.html"), true);
                 let _ = self.set_bool(player, &format!("{field}.selectable"), false);
                 let _ = self.set_bool(player, &format!("{field}.border"), false);
@@ -791,7 +793,7 @@ impl Bl2HudDriver {
             rendered_page = page_text;
 
             // Verify live Flash/Ruffle `$WillowBody` metrics so even unusually wide uppercase or
-            // localized strings never overflow past 3 visible lines (`textHeight <= 92 px`) or clip
+            // localized strings never overflow past 2 visible lines (`textHeight <= 64 px`) or clip
             // inside `SUBTITLE_BOX_H`.
             let text_h = self
                 .get_number(player, &format!("{SUB_FG_NAME}.textHeight"))
@@ -827,12 +829,14 @@ impl Bl2HudDriver {
         }
 
         // Bottom-align against `SUBTITLE_BOTTOM_Y` clamped cleanly below `p1.init`
-        // (`SUBTITLE_MIN_TOP_Y`) and strictly above `HUD_XP_BAR_TOP_Y`. Explicitly set `_x` and
-        // `_y` because AVM1 `createTextField` truncates fractional coordinates to integers whereas
-        // `_x`/`_y` properties preserve exact 1/20-px twips.
+        // (`SUBTITLE_MIN_TOP_Y`) and strictly above `HUD_XP_BAR_TOP_Y`. Explicitly set `_x`,
+        // `_y`, and `_width` because AVM1 `createTextField` truncates fractional coordinates to
+        // integers whereas `_x`/`_y` preserve exact 1/20-px twips and locking `_width` prevents
+        // Ruffle from ever expanding a TextField past `x = 1090`.
         let box_y = subtitle_box_y_for_text_height(measured_text_h);
         let _ = self.set_number(player, &format!("{SUB_FG_NAME}._x"), SUBTITLE_BOX_X);
         let _ = self.set_number(player, &format!("{SUB_FG_NAME}._y"), box_y);
+        let _ = self.set_number(player, &format!("{SUB_FG_NAME}._width"), SUBTITLE_BOX_W);
         let _ = self.set_number(
             player,
             &format!("{SUB_SHADOW_NAME}._x"),
@@ -843,9 +847,11 @@ impl Bl2HudDriver {
             &format!("{SUB_SHADOW_NAME}._y"),
             box_y + SUBTITLE_STROKE_OFFSET_PX,
         );
+        let _ = self.set_number(player, &format!("{SUB_SHADOW_NAME}._width"), SUBTITLE_BOX_W);
         for &(name, _, dx, dy) in &SUB_OUTLINE_EXTRA {
             let _ = self.set_number(player, &format!("{name}._x"), SUBTITLE_BOX_X + dx);
             let _ = self.set_number(player, &format!("{name}._y"), box_y + dy);
+            let _ = self.set_number(player, &format!("{name}._width"), SUBTITLE_BOX_W);
             let _ = self.set_bool(player, &format!("{name}._visible"), true);
         }
         self.set_bool(player, &format!("{SUB_SHADOW_NAME}._visible"), true)?;

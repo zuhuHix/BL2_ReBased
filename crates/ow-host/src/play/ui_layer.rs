@@ -664,6 +664,14 @@ pub fn bl2_hud_state_from_sim_snapshot(snapshot: &Snapshot) -> Bl2HudState {
     state.hud_bootup = snapshot.hud_bootup;
     state.hud_booted = snapshot.hud_booted;
     state.level_up_count = snapshot.level_up_count;
+    // Defensively keep Level 1 / pre-ECHO / live `exp_level` campaign snapshots at empty XP bar
+    // (`0.0`, frame 1) instead of leaking `PLAY_FALLBACK_XP_FRACTION` (`0.35`; **UNVERIFIED**).
+    if state.level <= 1
+        || !snapshot.hud_booted
+        || snapshot.hud.as_ref().is_some_and(|h| h.exp_level.is_some())
+    {
+        state.xp_fraction = 0.0;
+    }
     if let Some(ref sub) = snapshot.dialog_subtitle {
         state.dialog_subtitle = Some((sub.speaker.clone(), sub.line.clone()));
         if sub.remaining_sec.is_finite() && sub.remaining_sec > 0.0 {
@@ -2004,6 +2012,31 @@ fn hud_state_non_waypoint_differs(
             != DiscreteHudKey::from_state_with_overlay(prev, hud, overlay, false, None)
 }
 
+/// Returns `true` when `WindowedUiLayer` must bypass [`Hud3dWarp`] and composite the HUD
+/// 100% pixel-flat (`Hud3dWarp::identity()`): during Boss Intro Title Cards, pre-ECHO opening
+/// frames (`!hud_booted`), or while `p1.init` `"health"` bootup is actively playing so subtitles
+/// and bootup bars are never warped or sliced (**UNVERIFIED** host guard).
+pub fn should_use_flat_hud_warp(
+    boss_intro_active: bool,
+    bl2_state: Option<&Bl2HudState>,
+    driver: Option<&Bl2HudDriver>,
+) -> bool {
+    boss_intro_active
+        || bl2_state.is_some_and(|s| !s.hud_booted)
+        || driver.is_some_and(Bl2HudDriver::is_health_bootup_playing)
+}
+
+/// Returns `true` when an active `p1.init` HUD bootup sequence requires [`CadenceMode::EveryFrame`]
+/// (never stalling on `HudCache`) so `p1.init` advances smoothly at 24–30 fps from Frame 2
+/// through Frame 368 (**UNVERIFIED** host guard).
+pub fn hud_bootup_forces_every_frame(
+    bl2_state: Option<&Bl2HudState>,
+    driver: Option<&Bl2HudDriver>,
+) -> bool {
+    bl2_state.is_some_and(|s| s.hud_bootup.is_some_and(|b| b.active))
+        || driver.is_some_and(Bl2HudDriver::is_hud_bootup_playing)
+}
+
 /// Returns `true` when gameplay HUD state has an active transient animation or continuous float
 /// delta that warrants `30-60 Hz` pacing instead of zero-churn event-driven idle caching
 /// ([`HUD_IDLE_REFRESH_INTERVAL_SEC`]; **UNVERIFIED** host heuristic).
@@ -2012,7 +2045,7 @@ fn hud_state_non_waypoint_differs(
 /// via [`quantize_world_waypoint_motion`], while a stationary camera (including sub-pixel float
 /// jitter below one quantized stage pixel/degree/percent) stays idle (`false` -> 0 Hz Ruffle work).
 #[allow(clippy::too_many_arguments)]
-fn hud_has_active_animation(
+pub fn hud_has_active_animation(
     state: Option<&Bl2HudState>,
     last_state: Option<&Bl2HudState>,
     hud: Option<&HudSnapshot>,
@@ -2832,10 +2865,22 @@ impl WindowedUiLayer {
     }
 
     /// Effective GPU 3D perspective [`Hud3dWarp`] used at composite time: bypasses `Hud3dWarp`
-    /// completely (returning [`Hud3dWarp::identity`]) whenever `boss_intro_active` is `true` so the
-    /// native 2x supersampled Boss Intro Title Card renders 100% pixel-flat and un-sheared.
+    /// completely (returning [`Hud3dWarp::identity`]) whenever `boss_intro_active` is `true` or
+    /// `p1.init` `"health"` bootup is actively playing so Boss Intro Title Cards and HUD bootup
+    /// frames render 100% pixel-flat and un-sheared.
     pub fn effective_hud_warp(&self) -> Hud3dWarp {
-        if self.boss_intro_active {
+        self.effective_hud_warp_for_state(None)
+    }
+
+    /// Effective GPU 3D perspective [`Hud3dWarp`] for a given [`Bl2HudState`]: returns
+    /// [`Hud3dWarp::identity`] whenever `boss_intro_active` is `true`, `!hud_booted` (pre-ECHO
+    /// opening), or `p1.init` `"health"` bootup is actively playing (**UNVERIFIED** host guard).
+    pub fn effective_hud_warp_for_state(&self, bl2_state: Option<&Bl2HudState>) -> Hud3dWarp {
+        if should_use_flat_hud_warp(
+            self.boss_intro_active,
+            bl2_state,
+            self.bl2_hud.as_ref(),
+        ) {
             Hud3dWarp::identity()
         } else {
             self.hud_warp.clone()
@@ -6695,21 +6740,25 @@ impl WindowedUiLayer {
                 }
             })
         } else if bl2_hud_booted {
-            let loot_tween_active = self.ground_loot_tween_remaining_sec.is_finite()
-                && self.ground_loot_tween_remaining_sec > 0.0;
-            let active_motion = hud_has_active_animation(
-                bl2_state,
-                self.hud_cache.last_hud_render_state.as_ref(),
-                hud,
-                self.hud_skill_class_overlay.as_ref(),
-                self.bl2_hud.as_ref(),
-                self.boss_intro_active,
-                self.ground_loot_tween_remaining_sec,
-            );
-            if loot_tween_active {
-                CadenceMode::HudTween60Hz
+            if hud_bootup_forces_every_frame(bl2_state, self.bl2_hud.as_ref()) {
+                CadenceMode::EveryFrame
             } else {
-                CadenceMode::HudThrottled { active_motion }
+                let loot_tween_active = self.ground_loot_tween_remaining_sec.is_finite()
+                    && self.ground_loot_tween_remaining_sec > 0.0;
+                let active_motion = hud_has_active_animation(
+                    bl2_state,
+                    self.hud_cache.last_hud_render_state.as_ref(),
+                    hud,
+                    self.hud_skill_class_overlay.as_ref(),
+                    self.bl2_hud.as_ref(),
+                    self.boss_intro_active,
+                    self.ground_loot_tween_remaining_sec,
+                );
+                if loot_tween_active {
+                    CadenceMode::HudTween60Hz
+                } else {
+                    CadenceMode::HudThrottled { active_motion }
+                }
             }
         } else {
             CadenceMode::EveryFrame
@@ -6723,7 +6772,11 @@ impl WindowedUiLayer {
             CadenceMode::HudThrottled { .. } | CadenceMode::HudTween60Hz
         );
         let flat_hud_warp = Hud3dWarp::identity();
-        let active_hud_warp = if self.boss_intro_active {
+        let active_hud_warp = if should_use_flat_hud_warp(
+            self.boss_intro_active,
+            bl2_state,
+            self.bl2_hud.as_ref(),
+        ) {
             &flat_hud_warp
         } else {
             &self.hud_warp
@@ -6942,8 +6995,13 @@ impl WindowedUiLayer {
                     );
                 }
             }
+            let use_flat_after_sync = should_use_flat_hud_warp(
+                self.boss_intro_active,
+                bl2_state,
+                self.bl2_hud.as_ref(),
+            );
             let wants_hud_warp = !inventory_open
-                && !self.boss_intro_active
+                && !use_flat_after_sync
                 && self.hud_warp.is_active()
                 && self
                     .bl2_hud
@@ -7000,6 +7058,15 @@ impl WindowedUiLayer {
         self.total_callbacks = self.total_callbacks.saturating_add(step_callbacks);
         self.post_widget_init_due = widget_init;
 
+        let post_sync_hud_warp = if should_use_flat_hud_warp(
+            self.boss_intro_active,
+            bl2_state,
+            self.bl2_hud.as_ref(),
+        ) {
+            &flat_hud_warp
+        } else {
+            &self.hud_warp
+        };
         if !next_entries.is_empty() {
             composite_cached_entries(
                 compositor,
@@ -7007,7 +7074,7 @@ impl WindowedUiLayer {
                 encoder,
                 target,
                 &next_entries,
-                active_hud_warp,
+                post_sync_hud_warp,
                 &resolve_entry,
             );
         }
@@ -11707,6 +11774,17 @@ mod tests {
                 );
             }
         }
+        // Subtitle box (`x = 190..1090, y = 512..596`) has mathematically zero overlap with all 5
+        // `Hud3dWarp::default_bl2_gameplay()` regions.
+        assert!(
+            warp.clears_stage_rect([
+                crate::hud_movie::SUBTITLE_BOX_X,
+                crate::hud_movie::SUBTITLE_MIN_TOP_Y,
+                crate::hud_movie::SUBTITLE_BOX_X + crate::hud_movie::SUBTITLE_BOX_W,
+                crate::hud_movie::SUBTITLE_MIN_TOP_Y + crate::hud_movie::SUBTITLE_BOX_H,
+            ]),
+            "subtitle box must clear every Hud3dWarp::default_bl2_gameplay() region"
+        );
         // Bottom HUD bars and `p1.character` (x = 20..102, y = 577..628) warp seamlessly.
         assert!(in_any_warp(140.0, 622.0), "p1.shield must stay inside bottom-left warp");
         assert!(in_any_warp(140.0, 665.0), "p1.health must stay inside bottom-left warp");

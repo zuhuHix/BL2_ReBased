@@ -1616,6 +1616,7 @@ impl Bl2HudDriver {
         //     `minimapEcho.minimap`, `MissionNotifications`, and `crosshairs` hidden so `p1.init`
         //     F2 -> F134 -> F229 -> F335 owns their progressive reveal with zero 1-frame pop.
         let health_bootup_starting = state.hud_booted
+            && !self.is_health_bootup_playing()
             && state.hud_bootup.as_ref().is_some_and(|b| {
                 b.active
                     && b.module == HudBootupModule::Health
@@ -1627,6 +1628,7 @@ impl Bl2HudDriver {
         let health_bootup_in_flight =
             state.hud_booted && (self.is_health_bootup_playing() || health_bootup_starting);
         let objective_bootup_starting = state.hud_booted
+            && !self.is_objective_bootup_playing()
             && state.hud_bootup.as_ref().is_some_and(|b| {
                 b.active
                     && b.module == HudBootupModule::Objective
