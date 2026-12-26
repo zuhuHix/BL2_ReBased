@@ -861,15 +861,17 @@ impl PlayWorld {
             VaultHunterClass::Psycho => "GD_Lilac_Psycho.Character.CharClass_Psycho",
         };
         let mut save = PlayerSaveGame::new(slot_id);
+        let qc = self.applied_quick_change_customization();
         save.schema_version = HOST_SESSION_VERSION;
         save.character.character_class = character_class.to_string();
-        save.character.character_name =
-            self.front_end_menu.selected_class.display_name().to_string();
+        save.character.character_name = qc
+            .custom_name
+            .unwrap_or_else(|| self.front_end_menu.selected_class.display_name().to_string());
         save.character.level = level;
         save.character.experience = experience;
         save.character.skill_points_unspent = self.saved_skill_points_unspent;
-        save.character.head_customization.clear();
-        save.character.skin_customization.clear();
+        save.character.head_customization = qc.head_id;
+        save.character.skin_customization = qc.skin_id;
         save.wallet.money = self.player_money;
         save.wallet.eridium = self.player_eridium;
         save.wallet.seraph_crystals = 0;
@@ -1174,6 +1176,17 @@ impl PlayWorld {
                     self.player_level = normalized.character.level.clamp(MIN_LEVEL, MAX_LEVEL);
                     self.player_experience = normalized.character.experience.max(0);
                     self.saved_skill_points_unspent = normalized.character.skill_points_unspent;
+                    let saved_name = normalized.character.character_name.trim();
+                    let custom_name = (!saved_name.is_empty()
+                        && !saved_name.eq_ignore_ascii_case(
+                            self.front_end_menu.selected_class.display_name(),
+                        ))
+                    .then(|| saved_name.to_string());
+                    self.set_applied_quick_change_customization(
+                        custom_name,
+                        normalized.character.head_customization.clone(),
+                        normalized.character.skin_customization.clone(),
+                    );
                     if let Some(director) = self.world_encounters.as_mut() {
                         director.set_enemy_level(self.player_level.max(1));
                     }
@@ -3085,6 +3098,7 @@ impl PlayWorld {
             return;
         }
         let hp_before = self.host_health;
+        let prev_bb_len = self.vendors.buy_back_entries().len();
         let mut ctx = VendorTransactionContext {
             player_money: &mut self.player_money,
             player_eridium: &mut self.player_eridium,
@@ -3096,6 +3110,7 @@ impl PlayWorld {
             inventory: Some(&mut self.inventory),
         };
         if let Some(outcome) = self.vendors.confirm(&mut ctx) {
+            self.sync_vendor_buyback_stack_delta(prev_bb_len);
             frame_world_audio_cues.push(outcome.audio_cue);
             if outcome.succeeded {
                 let mut stats = self.stats.borrow_mut();
@@ -3124,6 +3139,33 @@ impl PlayWorld {
                 );
             }
         }
+    }
+
+    /// Applies pending Quick-Change customizations (`#1402`), stores the applied head/skin/name
+    /// for OWSV save persistence (`export_host_save`), and unlocks the chosen head/skin in the
+    /// cross-character `profile.owpf` store (`UNVERIFIED` host stand-in).
+    pub fn apply_and_persist_quick_change(
+        &mut self,
+    ) -> Option<crate::char_select_movie::QuickChangeApplyResult> {
+        let result = self.quick_change_apply()?;
+        let default_name = self.front_end_menu.selected_class.display_name();
+        let custom_name = (!result.player_name.trim().is_empty()
+            && !result.player_name.eq_ignore_ascii_case(default_name))
+        .then(|| result.player_name.clone());
+        self.set_applied_quick_change_customization(
+            custom_name,
+            result.head_name.clone(),
+            result.skin_name.clone(),
+        );
+        let mut profile = self.player_profile_snapshot();
+        if !result.head_name.trim().is_empty() {
+            let _ = profile.unlock_cosmetic(&result.head_name);
+        }
+        if !result.skin_name.trim().is_empty() {
+            let _ = profile.unlock_cosmetic(&result.skin_name);
+        }
+        self.attach_player_profile(profile);
+        Some(result)
     }
 
     /// Handles the `[Delete]` Sell All Trash action while a non-Black-Market vending machine is

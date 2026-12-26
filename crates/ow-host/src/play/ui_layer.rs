@@ -5491,6 +5491,50 @@ impl WindowedUiLayer {
         driver.clear_boss_bars(player).map_err(|e| e.to_string())
     }
 
+    /// Pushes Wave 24 live combat feedback layers (`DirectionalDamageArcState`,
+    /// `HudVitalsAlertState`, and `MilestoneBannerQueue`) onto an [`crate::overlay::OverlayRenderer`]
+    /// for `viewport` and returns the number of emitted rects (`#1448`; **UNVERIFIED**).
+    pub fn push_wave24_hud_feedback_to_overlay(
+        overlay: &mut crate::overlay::OverlayRenderer,
+        viewport: (u32, u32),
+        damage_arcs: &crate::hud_movie::combat_feedback::DirectionalDamageArcState,
+        vitals_alerts: &crate::hud_movie::HudVitalsAlertState,
+        banner_queue: &crate::hud_movie::MilestoneBannerQueue,
+    ) -> usize {
+        if viewport.0 == 0 || viewport.1 == 0 {
+            return 0;
+        }
+        let before = overlay.rects().len();
+        overlay.push_directional_damage_state(viewport, damage_arcs);
+        overlay.push_vitals_alerts(viewport, vitals_alerts);
+        overlay.push_milestone_banner(viewport, banner_queue);
+        overlay.rects().len().saturating_sub(before)
+    }
+
+    /// Synchronizes Wave 24 HUD combat feedback (`DirectionalDamageArcState`,
+    /// `HudVitalsAlertState`, `MilestoneBannerQueue`) into `overlay` and invalidates the HUD
+    /// composite cache when any feedback rects are active (`#1448`; **UNVERIFIED**).
+    pub fn sync_wave24_hud_feedback(
+        &mut self,
+        overlay: &mut crate::overlay::OverlayRenderer,
+        viewport: (u32, u32),
+        damage_arcs: &crate::hud_movie::combat_feedback::DirectionalDamageArcState,
+        vitals_alerts: &crate::hud_movie::HudVitalsAlertState,
+        banner_queue: &crate::hud_movie::MilestoneBannerQueue,
+    ) -> usize {
+        let added = Self::push_wave24_hud_feedback_to_overlay(
+            overlay,
+            viewport,
+            damage_arcs,
+            vitals_alerts,
+            banner_queue,
+        );
+        if added > 0 {
+            self.hud_cache.invalidate();
+        }
+        added
+    }
+
     /// Loads `pending_bl2_inventory` into `self.player` (rewriting its stage rect to `1280x720`)
     /// and initializes [`Bl2InventoryDriver`] without stepping any boot ticks. Shared by both
     /// incremental [`Self::prewarm_inventory_step`] and on-open [`Self::ensure_inventory_loaded`]
