@@ -1189,11 +1189,12 @@ fn sun_occluded_fallback_static_mesh_drops_outdoor_sky_hemi_lm_blue_tint_gpu() {
         return;
     };
 
-    // Guard against regression in WGSL source.
+    // Guard against regression in WGSL source: lightmapped sky_hemi_lm is gated on
+    // explicit sky_occluded (5.0 / 6.0), NOT sun-only sun_occluded (3.0).
     let wgsl = SceneRenderer::default_scene_shader_wgsl();
     assert!(
-        wgsl.contains("let sky_hemi_lm = select(") && wgsl.contains("sun_occluded"),
-        "fallback static mesh shader must gate sky_hemi_lm on sun_occluded"
+        wgsl.contains("let sky_hemi_lm = select(\n            (w_up * raw_sky_up + w_down * raw_sky_lo) * (1.0 - indoor_sky_atten),\n            vec3<f32>(0.0),\n            sky_occluded,\n        );"),
+        "fallback static mesh shader must gate sky_hemi_lm on sky_occluded (not sun-only sun_occluded)"
     );
 
     let harness = ProdSceneShaderHarness::new(
@@ -1239,28 +1240,60 @@ fn sun_occluded_fallback_static_mesh_drops_outdoor_sky_hemi_lm_blue_tint_gpu() {
     let cobalt_upper = [0.02, 0.14, 1.40];
     let cobalt_lower = [0.01, 0.08, 0.85];
 
-    // l3.w = 0.0 -> outdoor (!sun_occluded); l3.w = 3.0 -> indoor (sun_occluded == true).
+    // l3.w = 0.0 -> outdoor; 3.0 -> sun-only occluded (keeps outdoor SkyLight);
+    // 5.0 -> sun+sky occluded; 6.0 -> sky-only occluded (both drop outdoor SkyLight).
     let outdoor_px = render_wall(0.0, cobalt_upper, cobalt_lower);
-    let indoor_occ_px = render_wall(3.0, cobalt_upper, cobalt_lower);
-    let indoor_zero_sky_ref = render_wall(3.0, [0.0; 3], [0.0; 3]);
+    let sun_only_occ_px = render_wall(
+        ow_host::render::SHADOW_MODE_SUN_ONLY_OCCLUDED,
+        cobalt_upper,
+        cobalt_lower,
+    );
+    let sun_and_sky_occ_px = render_wall(
+        ow_host::render::SHADOW_MODE_SUN_AND_SKY_OCCLUDED,
+        cobalt_upper,
+        cobalt_lower,
+    );
+    let sky_only_occ_px = render_wall(
+        ow_host::render::SHADOW_MODE_SKY_ONLY_OCCLUDED,
+        cobalt_upper,
+        cobalt_lower,
+    );
+    let zero_sky_ref = render_wall(
+        ow_host::render::SHADOW_MODE_SUN_AND_SKY_OCCLUDED,
+        [0.0; 3],
+        [0.0; 3],
+    );
 
-    // 1. Outdoor mesh (`!sun_occluded`) still receives full outdoor cobalt-blue SkyLight.
+    // 1. Outdoor mesh (0.0) AND sun-only occluded mesh (3.0, e.g. Sanctuary shaded wall)
+    //    both retain full outdoor cobalt-blue SkyLight!
     assert!(
         outdoor_px[2] > outdoor_px[0].saturating_add(20),
-        "outdoor unoccluded mesh must still absorb outdoor cobalt SkyLight, got {outdoor_px:?}"
+        "outdoor unoccluded mesh must absorb outdoor cobalt SkyLight, got {outdoor_px:?}"
     );
-    // 2. Indoor mesh (`sun_occluded == true`) drops 100% of outdoor sky_hemi_lm blue tint!
     assert_eq!(
-        indoor_occ_px, indoor_zero_sky_ref,
-        "sun_occluded indoor mesh must match zero-SkyLight reference bit-for-bit: occ={indoor_occ_px:?} ref={indoor_zero_sky_ref:?}"
+        sun_only_occ_px, outdoor_px,
+        "sun-only occluded (3.0) lightmapped mesh must preserve outdoor SkyLight identically to outdoor (0.0) when sun=0: sun_only={sun_only_occ_px:?} outdoor={outdoor_px:?}"
+    );
+    // 2. Truly sky-occluded meshes (5.0 sun+sky, 6.0 sky-only) drop 100% of outdoor sky_hemi_lm!
+    assert_eq!(
+        sun_and_sky_occ_px, zero_sky_ref,
+        "sun+sky occluded (5.0) indoor mesh must match zero-SkyLight reference bit-for-bit: occ={sun_and_sky_occ_px:?} ref={zero_sky_ref:?}"
+    );
+    assert_eq!(
+        sky_only_occ_px, zero_sky_ref,
+        "sky-only occluded (6.0) indoor mesh must match zero-SkyLight reference bit-for-bit: occ={sky_only_occ_px:?} ref={zero_sky_ref:?}"
     );
     assert!(
-        indoor_occ_px[0] > indoor_occ_px[1] && indoor_occ_px[1] > indoor_occ_px[2],
-        "sun_occluded warm indoor mesh must stay warm (R > G > B), got {indoor_occ_px:?}"
+        sun_and_sky_occ_px[0] > sun_and_sky_occ_px[1] && sun_and_sky_occ_px[1] > sun_and_sky_occ_px[2],
+        "sun+sky occluded warm indoor mesh must stay warm (R > G > B), got {sun_and_sky_occ_px:?}"
     );
     assert!(
-        outdoor_px[2] > indoor_occ_px[2].saturating_add(80),
-        "expected huge cobalt-blue drop indoors vs outdoors: outdoor={outdoor_px:?} indoor={indoor_occ_px:?}"
+        sky_only_occ_px[0] > sky_only_occ_px[1] && sky_only_occ_px[1] > sky_only_occ_px[2],
+        "sky-only occluded warm indoor mesh must stay warm (R > G > B), got {sky_only_occ_px:?}"
+    );
+    assert!(
+        outdoor_px[2] > sun_and_sky_occ_px[2].saturating_add(80),
+        "expected huge cobalt-blue drop when sky-occluded vs outdoor: outdoor={outdoor_px:?} indoor={sun_and_sky_occ_px:?}"
     );
 
     assert_no_gpu_errors(&errors);

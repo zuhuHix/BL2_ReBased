@@ -780,6 +780,53 @@ pub struct ComponentLight {
     pub override_colors: Option<Vec<[u8; 4]>>,
 }
 
+/// Separated direct-sun vs `SkyLight` occlusion flags for one placed `StaticMeshComponent`
+/// (`UNVERIFIED` host-side sky-vs-sun separation).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ComponentOcclusion {
+    /// Direct dominant directional sun/moon light is excluded (`IrrelevantLights` contains
+    /// `DominantDirectionalLight.LightGuid` with no overriding sun shadow map or sun `ShadowMap1D`).
+    pub sun_occluded: bool,
+    /// Outdoor `SkyLight` is explicitly excluded (`IrrelevantLights` contains a scene
+    /// `SkyLightComponent.LightGuid`). Defaults to `false` when `SkyLight` is not excluded.
+    pub sky_occluded: bool,
+}
+
+impl ComponentOcclusion {
+    /// Returns `true` when direct sun is occluded while outdoor `SkyLight` remains active
+    /// (e.g. outdoor shaded urban plaza walls, storefront alcoves, and alleyways).
+    pub const fn is_sun_only_occluded(self) -> bool {
+        self.sun_occluded && !self.sky_occluded
+    }
+}
+
+/// Classifies direct-sun and `SkyLight` occlusion from a component's `IrrelevantLights` list
+/// and baked sun shadow presence (`UNVERIFIED` host-side sky-vs-sun separation).
+///
+/// - `sun_occluded`: `true` iff `sun_guid` is non-zero, present in `irrelevant_lights`, and the
+///   component carries neither a sun `ShadowMap2D` nor a sun `ShadowMap1D`.
+/// - `sky_occluded`: `true` iff any non-zero `SkyLightComponent` GUID in `sky_guids` is explicitly
+///   listed in `irrelevant_lights` (defaults to `false` when `sky_guids` is empty or unlisted).
+pub fn classify_sun_and_sky_occlusion(
+    irrelevant_lights: &[[i32; 4]],
+    sun_guid: Option<[i32; 4]>,
+    sky_guids: &[[i32; 4]],
+    has_sun_shadow_2d: bool,
+    has_sun_shadow_1d: bool,
+) -> ComponentOcclusion {
+    let irrelevant_sun = sun_guid
+        .filter(|g| *g != [0; 4])
+        .is_some_and(|g| irrelevant_lights.contains(&g));
+    let sun_occluded = irrelevant_sun && !has_sun_shadow_2d && !has_sun_shadow_1d;
+    let sky_occluded = sky_guids
+        .iter()
+        .any(|g| *g != [0; 4] && irrelevant_lights.contains(g));
+    ComponentOcclusion {
+        sun_occluded,
+        sky_occluded,
+    }
+}
+
 /// What [`SceneLighting::read`] counted.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -815,6 +862,12 @@ pub struct LightingCensus {
     /// Components whose `IrrelevantLights` lists the dominant directional light's `LightGuid` (and carry no
     /// overriding sun shadow map or sun `ShadowMap1D`), so direct dominant sun/moon light is occluded (`visible = 0.0`).
     pub sun_occluded: usize,
+    /// Components whose `IrrelevantLights` explicitly lists a scene `SkyLightComponent`'s `LightGuid`
+    /// (`UNVERIFIED` host-side sky-vs-sun separation).
+    pub sky_occluded: usize,
+    /// Components that are `sun_occluded && !sky_occluded` (direct sun excluded while outdoor `SkyLight`
+    /// remains active; `UNVERIFIED` host-side sky-vs-sun separation).
+    pub sun_only_occluded: usize,
 }
 
 /// The scene's baked lighting.
@@ -826,6 +879,13 @@ pub struct SceneLighting {
     /// Placement keys whose `StaticMeshComponent.IrrelevantLights` lists the dominant directional light's
     /// `LightGuid` (with no overriding sun shadow map or sun `ShadowMap1D`), so direct dominant sun/moon light is occluded.
     pub sun_occluded: DetSet<ExportKey>,
+    /// Placement keys whose `StaticMeshComponent.IrrelevantLights` explicitly lists a scene
+    /// `SkyLightComponent`'s `LightGuid` (`UNVERIFIED` host-side sky-vs-sun separation).
+    pub sky_occluded: DetSet<ExportKey>,
+    /// Primary enabled `SkyLightComponent` `LightGuid` extracted from the scene's levels, if any.
+    pub sky_light_guid: Option<[i32; 4]>,
+    /// All distinct non-zero `LightGuid`s of enabled `SkyLightComponent`s across the scene's levels.
+    pub sky_light_guids: Vec<[i32; 4]>,
     /// Lighting textures by key ([`KEY_PREFIX`]), with their class and holder.
     pub textures: OrderedMap<String, (String, Holder)>,
     /// Decoded per-vertex `ShadowMap1D` exports across all loaded scene levels, keyed by `(level, export)`.
@@ -864,7 +924,15 @@ struct PlacementReadOutcome {
     /// Texture references discovered in exact visit order before completion or refusal:
     /// `(canonical_key, class_name, holder)`.
     discovered_textures: Vec<(String, String, Holder)>,
-    result: Result<(ComponentLight, Option<ShadowMap1D>, Vec<ShadowMap1D>, bool), String>,
+    result: Result<
+        (
+            ComponentLight,
+            Option<ShadowMap1D>,
+            Vec<ShadowMap1D>,
+            ComponentOcclusion,
+        ),
+        String,
+    >,
 }
 
 impl SceneLighting {
@@ -872,6 +940,37 @@ impl SceneLighting {
     /// (with no overriding sun shadow map or sun `ShadowMap1D`), so direct dominant sun/moon light is fully occluded.
     pub fn is_sun_occluded(&self, key: &ExportKey) -> bool {
         self.sun_occluded.contains(key)
+    }
+
+    /// Returns `true` when placement `key` explicitly lists a scene `SkyLightComponent` in
+    /// `IrrelevantLights` (`false` by default when `SkyLight` is not excluded; `UNVERIFIED`
+    /// host-side sky-vs-sun separation).
+    pub fn is_sky_occluded(&self, key: &ExportKey) -> bool {
+        self.sky_occluded.contains(key)
+    }
+
+    /// Returns `true` when placement `key` excludes direct sun (`is_sun_occluded`) while still
+    /// receiving outdoor `SkyLight` (`!is_sky_occluded`).
+    pub fn is_sun_only_occluded(&self, key: &ExportKey) -> bool {
+        self.is_sun_occluded(key) && !self.is_sky_occluded(key)
+    }
+
+    /// Returns both separated direct-sun and `SkyLight` occlusion flags for placement `key`.
+    pub fn occlusion_for(&self, key: &ExportKey) -> ComponentOcclusion {
+        ComponentOcclusion {
+            sun_occluded: self.is_sun_occluded(key),
+            sky_occluded: self.is_sky_occluded(key),
+        }
+    }
+
+    /// Returns the primary enabled `SkyLightComponent` `LightGuid` extracted from the scene, if any.
+    pub fn sky_light_guid(&self) -> Option<[i32; 4]> {
+        self.sky_light_guid
+    }
+
+    /// Returns all distinct non-zero `LightGuid`s of enabled `SkyLightComponent`s in the scene.
+    pub fn sky_light_guids(&self) -> &[[i32; 4]] {
+        &self.sky_light_guids
     }
 
     /// Returns the decoded dominant-sun per-vertex [`ShadowMap1D`] for placement `key`, if any.
@@ -914,6 +1013,9 @@ impl SceneLighting {
     ) -> SceneLighting {
         let mut out = SceneLighting::default();
         out.sun_sdf_params = read_sun_sdf_params(packages, scene, sun_guid);
+        let (primary_sky_guid, sky_light_guids) = extract_sky_light_guids(packages, scene);
+        out.sky_light_guid = primary_sky_guid;
+        out.sky_light_guids = sky_light_guids;
 
         // Decode all `ShadowMap1D` exports across loaded scene levels once (in deterministic order) so both
         // `SceneLighting::shadow_maps_1d` and per-component LOD 0 `shadow_vertex_buffers` share them cleanly.
@@ -1007,6 +1109,7 @@ impl SceneLighting {
         }
 
         let sm1d_map = &out.shadow_maps_1d;
+        let sky_guids = out.sky_light_guids.as_slice();
         let placement_outcomes = parallel_map_with_state(
             &placement_jobs,
             threshold,
@@ -1018,6 +1121,7 @@ impl SceneLighting {
                     key.level,
                     key.export,
                     sun_guid,
+                    sky_guids,
                     sm1d_map,
                     tex_cache,
                 )
@@ -1036,7 +1140,7 @@ impl SceneLighting {
                 }
             }
             match outcome.result {
-                Ok((light, shadow_1d, other_shadow_1ds, sun_occluded)) => {
+                Ok((light, shadow_1d, other_shadow_1ds, occlusion)) => {
                     out.census.parsed += 1;
                     match &light.light_map {
                         Some(LightMap::Texture { .. }) => out.census.texture_light_maps += 1,
@@ -1051,9 +1155,16 @@ impl SceneLighting {
                     if !other_shadow_1ds.is_empty() {
                         out.component_other_shadow_1ds.insert(key, other_shadow_1ds);
                     }
-                    if sun_occluded {
+                    if occlusion.sun_occluded {
                         out.census.sun_occluded += 1;
                         out.sun_occluded.insert(key);
+                    }
+                    if occlusion.sky_occluded {
+                        out.census.sky_occluded += 1;
+                        out.sky_occluded.insert(key);
+                    }
+                    if occlusion.is_sun_only_occluded() {
+                        out.census.sun_only_occluded += 1;
                     }
                     out.components.insert(key, light);
                 }
@@ -1397,8 +1508,74 @@ pub fn sdf_params_from_light_entries(entries: &[PropEntry]) -> SdfShadowParamete
     SdfShadowParameters::from_directional_light(angle, exponent)
 }
 
-/// Pure read-only parse of LOD 0 of component `export` of `package`, plus whether `IrrelevantLights` occludes the
-/// dominant sun.
+/// Extracts enabled `SkyLightComponent` `LightGuid`s across all loaded levels of `scene`.
+///
+/// Returns `(primary_guid, all_distinct_guids)`:
+/// - `primary_guid` prefers standalone `SkyLightComponent`s over `StaticLightCollectionActor`
+///   children and `*_Light` sublevels on ties (matching `crate::lighting::read_scene_lights`).
+/// - `all_distinct_guids` collects every distinct non-zero `LightGuid` from enabled persistent-level
+///   `SkyLightComponent` exports in deterministic level/export order so `StaticMeshComponent.IrrelevantLights`
+///   can be checked against baked or toggleable `SkyLight` GUIDs separately from the dominant sun GUID.
+pub fn extract_sky_light_guids(
+    packages: &PackageStore,
+    scene: &Scene,
+) -> (Option<[i32; 4]>, Vec<[i32; 4]>) {
+    let mut best_rank: Option<(bool, bool)> = None;
+    let mut primary: Option<[i32; 4]> = None;
+    let mut all_guids: Vec<[i32; 4]> = Vec::new();
+    for level in &scene.levels {
+        let pkg = packages.get(level.package);
+        let is_light_level = level.name.to_ascii_lowercase().ends_with("_light");
+        let export_count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+        for exp in 1..=export_count {
+            if !class_of(pkg, exp).is_ok_and(|c| c == "SkyLightComponent") {
+                continue;
+            }
+            if !pkg
+                .path_of(exp)
+                .is_ok_and(|p| p.starts_with("TheWorld.PersistentLevel."))
+            {
+                continue;
+            }
+            let Ok(tagged) = props::read_tagged(
+                pkg,
+                exp,
+                PropertyPrefix::Component.bytes(),
+                &NoArrayTypes,
+            ) else {
+                continue;
+            };
+            let enabled = !tagged
+                .entries
+                .iter()
+                .any(|e| e.name == "bEnabled" && matches!(e.value, PropValue::Bool(false)));
+            if !enabled {
+                continue;
+            }
+            let Some(guid) = guid_of(&tagged.entries, "LightGuid").filter(|g| *g != [0; 4]) else {
+                continue;
+            };
+            if !all_guids.contains(&guid) {
+                all_guids.push(guid);
+            }
+            let is_standalone = pkg
+                .object(exp)
+                .ok()
+                .and_then(|obj| (obj.outer > 0).then_some(obj.outer))
+                .and_then(|outer| class_of(pkg, outer).ok())
+                .is_none_or(|outer_cls| outer_cls != "StaticLightCollectionActor");
+            let rank = (is_standalone, is_light_level);
+            if best_rank.is_none_or(|cur| rank > cur) {
+                best_rank = Some(rank);
+                primary = Some(guid);
+            }
+        }
+    }
+    (primary, all_guids)
+}
+
+/// Pure read-only parse of LOD 0 of component `export` of `package`, plus separated direct-sun and
+/// `SkyLight` occlusion flags from `IrrelevantLights`.
 #[allow(clippy::too_many_arguments)]
 fn read_component_readonly(
     packages: &PackageStore,
@@ -1406,6 +1583,7 @@ fn read_component_readonly(
     level: u32,
     export: i32,
     sun_guid: Option<[i32; 4]>,
+    sky_guids: &[[i32; 4]],
     sm1d_map: &OrderedMap<ExportKey, ShadowMap1D>,
     tex_cache: &mut BTreeMap<(PackageId, i32), CachedTexMeta>,
 ) -> PlacementReadOutcome {
@@ -1415,7 +1593,12 @@ fn read_component_readonly(
         other_shadow_maps: 0,
         second_sun_shadow_maps: 0,
         discovered_textures: Vec::new(),
-        result: Ok((ComponentLight::default(), None, Vec::new(), false)),
+        result: Ok((
+            ComponentLight::default(),
+            None,
+            Vec::new(),
+            ComponentOcclusion::default(),
+        )),
     };
     outcome.result = read_component_body(
         packages,
@@ -1423,6 +1606,7 @@ fn read_component_readonly(
         level,
         export,
         sun_guid,
+        sky_guids,
         sm1d_map,
         tex_cache,
         &mut outcome,
@@ -1437,10 +1621,19 @@ fn read_component_body(
     level: u32,
     export: i32,
     sun_guid: Option<[i32; 4]>,
+    sky_guids: &[[i32; 4]],
     sm1d_map: &OrderedMap<ExportKey, ShadowMap1D>,
     tex_cache: &mut BTreeMap<(PackageId, i32), CachedTexMeta>,
     outcome: &mut PlacementReadOutcome,
-) -> Result<(ComponentLight, Option<ShadowMap1D>, Vec<ShadowMap1D>, bool), String> {
+) -> Result<
+    (
+        ComponentLight,
+        Option<ShadowMap1D>,
+        Vec<ShadowMap1D>,
+        ComponentOcclusion,
+    ),
+    String,
+> {
     let pkg = packages.get(package);
     let object = pkg.object(export).map_err(|e| e.to_string())?;
     let offset = usize::try_from(object.offset).map_err(|_| "a negative export offset")?;
@@ -1452,7 +1645,7 @@ fn read_component_body(
         &IrrelevantLightsTyper,
     )
     .map_err(|e| e.to_string())?;
-    let irrelevant_sun = sun_guid.is_some_and(|g| irrelevant_lights_of(&tagged.entries).contains(&g));
+    let irrelevant_lights = irrelevant_lights_of(&tagged.entries);
     let end = offset
         .checked_add(size)
         .ok_or("the export's end overflows")?;
@@ -1465,7 +1658,9 @@ fn read_component_body(
         .ok_or("the tail is past the data")?;
     let lods = parse_lods(tail, tail_at)?;
     let Some(lod) = lods.first() else {
-        return Ok((ComponentLight::default(), None, Vec::new(), irrelevant_sun));
+        let occlusion =
+            classify_sun_and_sky_occlusion(&irrelevant_lights, sun_guid, sky_guids, false, false);
+        return Ok((ComponentLight::default(), None, Vec::new(), occlusion));
     };
     outcome.shadow_vertex_buffers += lod.shadow_vertex_buffers.len();
     outcome.override_colors += usize::from(lod.override_colors.is_some());
@@ -1593,7 +1788,13 @@ fn read_component_body(
             }
         }
     }
-    let sun_occluded = irrelevant_sun && shadow.is_none() && shadow_1d.is_none();
+    let occlusion = classify_sun_and_sky_occlusion(
+        &irrelevant_lights,
+        sun_guid,
+        sky_guids,
+        shadow.is_some(),
+        shadow_1d.is_some(),
+    );
     let override_colors = lod.override_colors.clone();
     Ok((
         ComponentLight {
@@ -1603,7 +1804,7 @@ fn read_component_body(
         },
         shadow_1d,
         other_shadow_1ds,
-        sun_occluded,
+        occlusion,
     ))
 }
 
