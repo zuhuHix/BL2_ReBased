@@ -1971,3 +1971,442 @@ impl FootstepCadenceTracker {
         None
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Wave 23 #1: Knockback impulse accumulator, snow/ice surface traction, and sprint-to-fire transition
+// AI-assisted (Antigravity / Gemini Helium). All curves and multipliers below are **UNVERIFIED** host feel stand-ins.
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Default exponential decay rate (1/s) for grounded external knockback impulses (**UNVERIFIED** host feel).
+pub const KNOCKBACK_STATE_DECAY_RATE: f64 = 6.5;
+/// Default exponential decay rate (1/s) for airborne external knockback impulses (**UNVERIFIED** host feel).
+pub const KNOCKBACK_STATE_AIR_DECAY_RATE: f64 = 1.8;
+/// Default maximum horizontal knockback speed cap in uu/s (**UNVERIFIED** host safety cap).
+pub const KNOCKBACK_STATE_MAX_SPEED_UU_S: f64 = PLAYER_MAX_KNOCKBACK_HORIZ_UU_S;
+/// Default maximum vertical knockback speed cap in uu/s (**UNVERIFIED** host safety cap).
+pub const KNOCKBACK_STATE_MAX_UP_UU_S: f64 = PLAYER_MAX_KNOCKBACK_UP_UU_S;
+/// Speed threshold in uu/s below which residual knockback snaps cleanly to zero (**UNVERIFIED** host feel).
+pub const KNOCKBACK_STATE_STOP_SPEED_UU_S: f64 = PLAYER_KNOCKBACK_STOP_SPEED_UU_S;
+
+/// Subtle deceleration traction multiplier on dry ground (**UNVERIFIED** host feel).
+pub const TRACTION_DRY_DECEL_MULT: f64 = 1.0;
+/// Subtle deceleration traction multiplier on snow (e.g. Southern Shelf drifts; **UNVERIFIED** host feel).
+pub const TRACTION_SNOW_DECEL_MULT: f64 = 0.72;
+/// Deceleration traction multiplier on slick ice sheets (**UNVERIFIED** host feel).
+pub const TRACTION_ICE_DECEL_MULT: f64 = 0.38;
+
+/// Default smooth sprint-to-fire weapon-ready transition duration in seconds (**UNVERIFIED** host feel).
+pub const SPRINT_TO_FIRE_DURATION_SEC: f64 = 0.18;
+/// Starting speed fraction during sprint-to-fire raise transition (**UNVERIFIED** host feel).
+pub const SPRINT_TO_FIRE_MIN_SPEED_MULT: f64 = 0.65;
+
+/// Surface traction classification controlling subtle deceleration and friction scaling across
+/// Southern Shelf terrain (**UNVERIFIED** host feel; AI-assisted (Antigravity / Gemini Helium)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SurfaceTractionKind {
+    #[default]
+    Dry,
+    Snow,
+    Ice,
+}
+
+impl SurfaceTractionKind {
+    /// Deceleration multiplier applied to ground braking and knockback decay (**UNVERIFIED**).
+    pub const fn decel_multiplier(self) -> f64 {
+        match self {
+            Self::Dry => TRACTION_DRY_DECEL_MULT,
+            Self::Snow => TRACTION_SNOW_DECEL_MULT,
+            Self::Ice => TRACTION_ICE_DECEL_MULT,
+        }
+    }
+
+    /// Acceleration multiplier applied to steering changes on this surface (**UNVERIFIED**).
+    pub const fn accel_multiplier(self) -> f64 {
+        match self {
+            Self::Dry => 1.0,
+            Self::Snow => 0.88,
+            Self::Ice => 0.62,
+        }
+    }
+
+    /// Short lowercase identifier for telemetry/debug output.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dry => "dry",
+            Self::Snow => "snow",
+            Self::Ice => "ice",
+        }
+    }
+
+    /// Scales a base ground friction constant by this surface's deceleration multiplier.
+    /// Non-finite or non-positive `base_friction` returns `0.0` (**UNVERIFIED**).
+    pub fn effective_friction(self, base_friction: f64) -> f64 {
+        if !base_friction.is_finite() || base_friction <= 0.0 {
+            return 0.0;
+        }
+        base_friction * self.decel_multiplier()
+    }
+
+    /// Applies one deceleration step toward zero velocity scaled by [`Self::decel_multiplier`],
+    /// guaranteeing zero overshoot and NaN/Inf/zero-dt safety (**UNVERIFIED**).
+    pub fn apply_deceleration(self, velocity_uu_s: f64, base_decel_uu_s2: f64, dt_sec: f64) -> f64 {
+        if !velocity_uu_s.is_finite() {
+            return 0.0;
+        }
+        if !base_decel_uu_s2.is_finite() || base_decel_uu_s2 <= 0.0 || !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return velocity_uu_s;
+        }
+        let dt = dt_sec.min(MAX_MOVEMENT_DT_SEC);
+        let drop = base_decel_uu_s2 * self.decel_multiplier() * dt;
+        if !drop.is_finite() || drop <= 0.0 {
+            return velocity_uu_s;
+        }
+        let mag = velocity_uu_s.abs();
+        if drop >= mag {
+            0.0
+        } else if velocity_uu_s > 0.0 {
+            mag - drop
+        } else {
+            -(mag - drop)
+        }
+    }
+}
+
+/// External knockback impulse velocity accumulator and decay state for Knuckle Dragger leaps,
+/// Bullymong slaps, and Boom cannon blasts (**UNVERIFIED** host feel;
+/// AI-assisted (Antigravity / Gemini Helium)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KnockbackImpulseState {
+    velocity_uu_s: [f64; 3],
+    max_horiz_speed_uu_s: f64,
+    max_up_speed_uu_s: f64,
+    ground_decay_rate: f64,
+    air_decay_rate: f64,
+}
+
+impl Default for KnockbackImpulseState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KnockbackImpulseState {
+    /// Creates an idle knockback state with default speed caps and decay rates.
+    pub fn new() -> Self {
+        Self {
+            velocity_uu_s: [0.0; 3],
+            max_horiz_speed_uu_s: KNOCKBACK_STATE_MAX_SPEED_UU_S,
+            max_up_speed_uu_s: KNOCKBACK_STATE_MAX_UP_UU_S,
+            ground_decay_rate: KNOCKBACK_STATE_DECAY_RATE,
+            air_decay_rate: KNOCKBACK_STATE_AIR_DECAY_RATE,
+        }
+    }
+
+    /// Creates a knockback state with custom positive finite horizontal and vertical caps.
+    /// Non-finite or non-positive values fall back to the defaults (**UNVERIFIED**).
+    pub fn with_caps(max_horiz_speed_uu_s: f64, max_up_speed_uu_s: f64) -> Self {
+        let mut s = Self::new();
+        if max_horiz_speed_uu_s.is_finite() && max_horiz_speed_uu_s > 0.0 {
+            s.max_horiz_speed_uu_s = max_horiz_speed_uu_s;
+        }
+        if max_up_speed_uu_s.is_finite() && max_up_speed_uu_s > 0.0 {
+            s.max_up_speed_uu_s = max_up_speed_uu_s;
+        }
+        s
+    }
+
+    /// Current accumulated knockback velocity vector `(vx, vy, vz)` in uu/s.
+    pub fn velocity_uu_s(&self) -> [f64; 3] {
+        self.velocity_uu_s
+    }
+
+    /// Current horizontal knockback speed magnitude in uu/s.
+    pub fn horiz_speed_uu_s(&self) -> f64 {
+        let vx = if self.velocity_uu_s[0].is_finite() { self.velocity_uu_s[0] } else { 0.0 };
+        let vy = if self.velocity_uu_s[1].is_finite() { self.velocity_uu_s[1] } else { 0.0 };
+        sqrt_f64(vx * vx + vy * vy)
+    }
+
+    /// Current 3D knockback speed magnitude in uu/s.
+    pub fn speed_uu_s(&self) -> f64 {
+        let vx = if self.velocity_uu_s[0].is_finite() { self.velocity_uu_s[0] } else { 0.0 };
+        let vy = if self.velocity_uu_s[1].is_finite() { self.velocity_uu_s[1] } else { 0.0 };
+        let vz = if self.velocity_uu_s[2].is_finite() { self.velocity_uu_s[2] } else { 0.0 };
+        sqrt_f64(vx * vx + vy * vy + vz * vz)
+    }
+
+    /// True while non-zero knockback velocity remains.
+    pub fn is_active(&self) -> bool {
+        self.speed_uu_s() > 0.0
+    }
+
+    /// Clears all accumulated knockback velocity immediately.
+    pub fn reset(&mut self) {
+        self.velocity_uu_s = [0.0; 3];
+    }
+
+    fn sanitize(&mut self) {
+        for c in &mut self.velocity_uu_s {
+            if !c.is_finite() {
+                *c = 0.0;
+            }
+        }
+        if !self.max_horiz_speed_uu_s.is_finite() || self.max_horiz_speed_uu_s <= 0.0 {
+            self.max_horiz_speed_uu_s = KNOCKBACK_STATE_MAX_SPEED_UU_S;
+        }
+        if !self.max_up_speed_uu_s.is_finite() || self.max_up_speed_uu_s <= 0.0 {
+            self.max_up_speed_uu_s = KNOCKBACK_STATE_MAX_UP_UU_S;
+        }
+        let h_sq = self.velocity_uu_s[0] * self.velocity_uu_s[0]
+            + self.velocity_uu_s[1] * self.velocity_uu_s[1];
+        if h_sq.is_finite() {
+            let h = sqrt_f64(h_sq);
+            if h > self.max_horiz_speed_uu_s {
+                let s = self.max_horiz_speed_uu_s / h;
+                self.velocity_uu_s[0] *= s;
+                self.velocity_uu_s[1] *= s;
+            }
+        } else {
+            self.velocity_uu_s[0] = 0.0;
+            self.velocity_uu_s[1] = 0.0;
+        }
+        self.velocity_uu_s[2] = self.velocity_uu_s[2].clamp(-self.max_up_speed_uu_s, self.max_up_speed_uu_s);
+    }
+
+    /// Accumulates an external knockback velocity impulse `(vx, vy, vz)` in uu/s, clamping
+    /// horizontal magnitude to `max_horiz_speed_uu_s` and Z to `[-max_up_speed_uu_s, max_up_speed_uu_s]`.
+    /// Rejects non-finite or negligible impulses and returns `false` (**UNVERIFIED**).
+    pub fn add_impulse(&mut self, impulse_uu_s: [f64; 3]) -> bool {
+        self.sanitize();
+        if !impulse_uu_s.iter().all(|c| c.is_finite()) {
+            return false;
+        }
+        let mag_sq = impulse_uu_s[0] * impulse_uu_s[0]
+            + impulse_uu_s[1] * impulse_uu_s[1]
+            + impulse_uu_s[2] * impulse_uu_s[2];
+        if !mag_sq.is_finite() || mag_sq <= 1e-6 {
+            return false;
+        }
+        self.velocity_uu_s[0] += impulse_uu_s[0];
+        self.velocity_uu_s[1] += impulse_uu_s[1];
+        self.velocity_uu_s[2] += impulse_uu_s[2];
+        self.sanitize();
+        true
+    }
+
+    /// Adds a radial blast knockback impulse with quadratic distance falloff
+    /// `(1 - dist / radius)^2` (e.g. Boom's cannonball or grenade blast). Rejects non-finite
+    /// inputs, non-positive radius/peak speed, or targets outside `radius_uu` (**UNVERIFIED**).
+    pub fn add_radial_blast(
+        &mut self,
+        target_pos: [f64; 3],
+        blast_origin: [f64; 3],
+        radius_uu: f64,
+        peak_speed_uu_s: f64,
+        upward_boost_uu_s: f64,
+    ) -> bool {
+        if !target_pos.iter().all(|c| c.is_finite())
+            || !blast_origin.iter().all(|c| c.is_finite())
+            || !radius_uu.is_finite()
+            || radius_uu <= 0.0
+            || !peak_speed_uu_s.is_finite()
+            || peak_speed_uu_s <= 0.0
+            || !upward_boost_uu_s.is_finite()
+        {
+            return false;
+        }
+        let dx = target_pos[0] - blast_origin[0];
+        let dy = target_pos[1] - blast_origin[1];
+        let dz = target_pos[2] - blast_origin[2];
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        if !dist_sq.is_finite() {
+            return false;
+        }
+        let dist = sqrt_f64(dist_sq);
+        if !dist.is_finite() || dist >= radius_uu {
+            return false;
+        }
+        let lin = (1.0 - dist / radius_uu).clamp(0.0, 1.0);
+        let falloff = lin * lin;
+        let horiz_sq = dx * dx + dy * dy;
+        let (dir_x, dir_y) = if horiz_sq > 1e-6 && horiz_sq.is_finite() {
+            let h = sqrt_f64(horiz_sq);
+            (dx / h, dy / h)
+        } else {
+            (0.0, 0.0)
+        };
+        let impulse = [
+            dir_x * peak_speed_uu_s * falloff,
+            dir_y * peak_speed_uu_s * falloff,
+            upward_boost_uu_s.max(0.0) * falloff,
+        ];
+        self.add_impulse(impulse)
+    }
+
+    /// Decays accumulated knockback velocity on dry ground or in the air by `dt_sec` and returns
+    /// the resulting finite velocity vector (**UNVERIFIED**).
+    pub fn tick(&mut self, on_ground: bool, dt_sec: f64) -> [f64; 3] {
+        self.tick_with_traction(on_ground, SurfaceTractionKind::Dry, dt_sec)
+    }
+
+    /// Decays accumulated knockback velocity, scaling ground decay by `traction.decel_multiplier()`
+    /// so blasts slide subtly further on snow and ice (**UNVERIFIED**).
+    pub fn tick_with_traction(
+        &mut self,
+        on_ground: bool,
+        traction: SurfaceTractionKind,
+        dt_sec: f64,
+    ) -> [f64; 3] {
+        self.sanitize();
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return self.velocity_uu_s;
+        }
+        let dt = dt_sec.min(MAX_MOVEMENT_DT_SEC);
+        let rate = if on_ground {
+            self.ground_decay_rate * traction.decel_multiplier()
+        } else {
+            self.air_decay_rate
+        };
+        let prod = (rate * dt).clamp(0.0, 40.0);
+        let keep = ow_core::num::exp_f64(-prod);
+        if !keep.is_finite() {
+            self.velocity_uu_s = [0.0; 3];
+            return self.velocity_uu_s;
+        }
+        for c in &mut self.velocity_uu_s {
+            *c *= keep;
+        }
+        if self.speed_uu_s() < KNOCKBACK_STATE_STOP_SPEED_UU_S {
+            self.velocity_uu_s = [0.0; 3];
+        }
+        self.sanitize();
+        self.velocity_uu_s
+    }
+}
+
+/// Smooth sprint-to-fire transition timer so exiting sprint to shoot blends smoothly from sprint
+/// posture to combat-ready stance (**UNVERIFIED** host feel;
+/// AI-assisted (Antigravity / Gemini Helium)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SprintFireTransition {
+    duration_sec: f64,
+    remaining_sec: f64,
+    active: bool,
+    last_sprinting: bool,
+}
+
+impl Default for SprintFireTransition {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SprintFireTransition {
+    /// Creates an idle sprint-to-fire transition with [`SPRINT_TO_FIRE_DURATION_SEC`].
+    pub fn new() -> Self {
+        Self::with_duration(SPRINT_TO_FIRE_DURATION_SEC)
+    }
+
+    /// Creates a sprint-to-fire transition with a custom duration clamped to `0.02..=1.0` seconds.
+    /// Non-finite values fall back to [`SPRINT_TO_FIRE_DURATION_SEC`] (**UNVERIFIED**).
+    pub fn with_duration(duration_sec: f64) -> Self {
+        let dur = if duration_sec.is_finite() {
+            duration_sec.clamp(0.02, 1.0)
+        } else {
+            SPRINT_TO_FIRE_DURATION_SEC
+        };
+        Self {
+            duration_sec: dur,
+            remaining_sec: 0.0,
+            active: false,
+            last_sprinting: false,
+        }
+    }
+
+    /// Configured transition duration in seconds.
+    pub fn duration_sec(&self) -> f64 {
+        self.duration_sec
+    }
+
+    /// Remaining transition time in seconds (`0.0` when ready to fire).
+    pub fn remaining_sec(&self) -> f64 {
+        self.remaining_sec
+    }
+
+    /// True while exiting sprint toward firing posture.
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// True when the weapon is fully raised and ready to fire.
+    pub fn is_ready_to_fire(&self) -> bool {
+        !self.active || self.remaining_sec <= 0.0
+    }
+
+    /// Linear progress in `0.0..=1.0` (`0.0` at sprint break, `1.0` when settled ready to fire).
+    pub fn progress(&self) -> f64 {
+        if !self.active || !self.duration_sec.is_finite() || self.duration_sec <= 0.0 {
+            return 1.0;
+        }
+        let rem = if self.remaining_sec.is_finite() {
+            self.remaining_sec.clamp(0.0, self.duration_sec)
+        } else {
+            0.0
+        };
+        (1.0 - rem / self.duration_sec).clamp(0.0, 1.0)
+    }
+
+    /// Smoothstep-eased weapon-ready blend in `0.0..=1.0` (`1.0` when idle or completed).
+    pub fn weapon_ready_blend(&self) -> f64 {
+        let t = self.progress();
+        (t * t * (3.0 - 2.0 * t)).clamp(0.0, 1.0)
+    }
+
+    /// Smooth fire-rate/readiness speed multiplier interpolating from
+    /// [`SPRINT_TO_FIRE_MIN_SPEED_MULT`] at sprint break to `1.0` when settled (**UNVERIFIED**).
+    pub fn fire_speed_multiplier(&self) -> f64 {
+        let b = self.weapon_ready_blend();
+        SPRINT_TO_FIRE_MIN_SPEED_MULT + (1.0 - SPRINT_TO_FIRE_MIN_SPEED_MULT) * b
+    }
+
+    /// Manually starts a fresh sprint-to-fire transition.
+    pub fn trigger(&mut self) {
+        self.remaining_sec = self.duration_sec;
+        self.active = true;
+    }
+
+    /// Clears transition state immediately back to ready-to-fire.
+    pub fn reset(&mut self) {
+        self.remaining_sec = 0.0;
+        self.active = false;
+        self.last_sprinting = false;
+    }
+
+    /// Advances the transition timer by `dt_sec`. Automatically triggers when `fire_requested` is
+    /// asserted while sprinting (or on the frame immediately exiting sprint). Returns
+    /// [`Self::weapon_ready_blend`] in `0.0..=1.0`. NaN/Inf/zero-dt safe (**UNVERIFIED**).
+    pub fn tick(&mut self, is_sprinting: bool, fire_requested: bool, dt_sec: f64) -> f64 {
+        if !self.duration_sec.is_finite() || self.duration_sec <= 0.0 {
+            self.duration_sec = SPRINT_TO_FIRE_DURATION_SEC;
+        }
+        if !self.remaining_sec.is_finite() || self.remaining_sec < 0.0 {
+            self.remaining_sec = 0.0;
+            self.active = false;
+        }
+
+        if fire_requested && (is_sprinting || (self.last_sprinting && !self.active)) {
+            self.trigger();
+        }
+        self.last_sprinting = is_sprinting;
+
+        if self.active && dt_sec.is_finite() && dt_sec > 0.0 {
+            let dt = dt_sec.min(MAX_MOVEMENT_DT_SEC);
+            self.remaining_sec = (self.remaining_sec - dt).max(0.0);
+            if self.remaining_sec <= 1e-6 {
+                self.remaining_sec = 0.0;
+                self.active = false;
+            }
+        }
+        self.weapon_ready_blend()
+    }
+}
