@@ -66,6 +66,162 @@ pub fn effective_sm3_batch_light_cap(max_dynamic_lights: usize) -> usize {
     max_dynamic_lights.min(ceiling)
 }
 
+/// Sub-pass bucket for blended static-mesh draws (**UNVERIFIED** host pass-ordering rule):
+/// `Modulate` decals (wall grime, stains, graffiti) render first on the fogged opaque scene
+/// BEFORE world depth-edge comic ink (`post_fog_edge_apply`), while `Translucent` and `Additive`
+/// sheets (glass, fogsheets, water, `BorealisMesh` aurora) render AFTER `post_fog_edge_apply`
+/// so depth-edge cel-shading ink never darkens on top of aurora or translucent sheets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BlendedSubPass {
+    /// `Blend::Modulate` decals drawn before `post_fog_edge_apply` and before translucent/additive sheets.
+    ModulateDecals = 0,
+    /// `Blend::Translucent` and `Blend::Additive` sheets drawn after `post_fog_edge_apply`.
+    TranslucentAndAdditive = 1,
+}
+
+/// Maps a material [`Blend`] mode to its blended sub-pass bucket, or `None` for non-blended
+/// (`Opaque` / `Masked`) materials (**UNVERIFIED** host pass-ordering rule).
+pub fn blended_sub_pass_for_blend(blend: Blend) -> Option<BlendedSubPass> {
+    match blend {
+        Blend::Modulate => Some(BlendedSubPass::ModulateDecals),
+        Blend::Translucent | Blend::Additive => Some(BlendedSubPass::TranslucentAndAdditive),
+        _ => None,
+    }
+}
+
+/// Sanitizes a squared sort distance so non-finite values (`NaN`/`±Inf`) sort deterministically
+/// after finite distances without panicking (**UNVERIFIED** host sorting guard).
+fn sanitize_sort_distance(dist_sq: f64) -> f64 {
+    if dist_sq.is_finite() {
+        dist_sq
+    } else {
+        f64::NEG_INFINITY
+    }
+}
+
+/// Deterministic comparator for blended draw entries `(sub_pass, dist_sq, batch_idx, instance_idx)`:
+/// 1. [`BlendedSubPass::ModulateDecals`] always precedes [`BlendedSubPass::TranslucentAndAdditive`]
+///    regardless of camera distance so wall decals never sort in front of foreground glass/fogsheets.
+/// 2. Within each sub-pass, larger `dist_sq` (farther from eye) draws first (back-to-front);
+///    non-finite distances sort deterministically last.
+/// 3. Equal distances break ties deterministically by `(batch_idx, instance_idx)` ascending.
+///
+/// (**UNVERIFIED** against running `Borderlands2.exe`.)
+pub fn compare_blended_draw_order(
+    a: (BlendedSubPass, f64, usize, u32),
+    b: (BlendedSubPass, f64, usize, u32),
+) -> std::cmp::Ordering {
+    a.0.cmp(&b.0)
+        .then_with(|| sanitize_sort_distance(b.1).total_cmp(&sanitize_sort_distance(a.1)))
+        .then_with(|| a.2.cmp(&b.2))
+        .then_with(|| a.3.cmp(&b.3))
+}
+
+/// Stably partitions an already back-to-front-sorted blended draw slice `(dist_sq, batch_idx, instance_idx)`
+/// so all `Modulate` decals (`is_modulate(batch_idx) == true`) precede all `Translucent`/`Additive`
+/// draws (`is_modulate(batch_idx) == false`), preserving exact back-to-front distance order and
+/// deterministic tie-breaking within each sub-pass (**UNVERIFIED** host pass-ordering rule).
+///
+/// Returns `modulate_count`: `draws[..modulate_count]` is the `Modulate` sub-pass and
+/// `draws[modulate_count..]` is the `Translucent`/`Additive` sub-pass.
+pub fn partition_blended_draws_modulate_first<F>(
+    draws: &mut [(f64, usize, u32)],
+    mut is_modulate: F,
+) -> usize
+where
+    F: FnMut(usize) -> bool,
+{
+    if draws.is_empty() {
+        return 0;
+    }
+    let mut modulate_count = 0usize;
+    let mut saw_non_modulate = false;
+    let mut needs_partition = false;
+    for &(_, batch_idx, _) in draws.iter() {
+        if is_modulate(batch_idx) {
+            modulate_count += 1;
+            if saw_non_modulate {
+                needs_partition = true;
+            }
+        } else {
+            saw_non_modulate = true;
+        }
+    }
+    if needs_partition {
+        draws.sort_by_key(|&(_, batch_idx, _)| u8::from(!is_modulate(batch_idx)));
+    }
+    modulate_count
+}
+
+/// Ordered GPU render passes executed after Pass 2 (`scene` opaque/sky/masked) and before
+/// `viewmodel_pass` + `PostProcessPass` resolve (**UNVERIFIED** against running `Borderlands2.exe`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScenePostOpaquePass {
+    /// Pass 3: Fullscreen `HeightFog` over opaque depth.
+    FullscreenHeightFog,
+    /// Pass 4: `SceneColorCopy` + `SceneDepthCopy` for SM3 refraction/depth-reading shaders.
+    SceneColorDepthCopy,
+    /// Pass 5a: `Blend::Modulate` decals (wall grime/graffiti) drawn before world ink and translucents.
+    BlendedModulateDecals,
+    /// Pass 5b: Post-fog world `EdgeApply` comic ink drawn AFTER fog + modulate decals and BEFORE
+    /// translucent/additive sheets (`BorealisMesh` aurora, glass, fogsheets, smoke).
+    PostFogWorldEdgeApply,
+    /// Pass 6: `Blend::Translucent` and `Blend::Additive` static-mesh sheets (including `BorealisMesh`).
+    BlendedTranslucentAndAdditive,
+    /// Pass 7: Caller-supplied `hooks.post_ink_translucent` (VFX, rarity loot beams, lens splats).
+    PostInkTranslucentHook,
+}
+
+/// Inputs governing which post-opaque scene passes execute on a frame (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScenePostOpaquePassInputs {
+    pub debug_pass_mode: DebugPassMode,
+    pub ink_outlines_enabled: bool,
+    pub world_ink_strength: f32,
+    pub has_active_fog: bool,
+    pub has_inv_view_proj: bool,
+    pub has_scene_copy_bindings: bool,
+    pub modulate_draw_count: usize,
+    pub translucent_additive_draw_count: usize,
+    pub has_post_ink_translucent_hook: bool,
+}
+
+/// Computes the exact deterministic post-opaque render pass schedule for [`SceneRenderer::encode_with_hooks`]
+/// (**UNVERIFIED** against running `Borderlands2.exe`).
+pub fn plan_post_opaque_passes(inputs: ScenePostOpaquePassInputs) -> Vec<ScenePostOpaquePass> {
+    let mut passes = Vec::with_capacity(6);
+    let run_fog = matches!(
+        inputs.debug_pass_mode,
+        DebugPassMode::Final | DebugPassMode::NoOutline | DebugPassMode::NoPost
+    );
+    let use_fullscreen_fog = run_fog && inputs.has_active_fog && inputs.has_inv_view_proj;
+    if use_fullscreen_fog {
+        passes.push(ScenePostOpaquePass::FullscreenHeightFog);
+    }
+    let has_any_blended =
+        inputs.modulate_draw_count > 0 || inputs.translucent_additive_draw_count > 0;
+    if inputs.has_scene_copy_bindings && has_any_blended {
+        passes.push(ScenePostOpaquePass::SceneColorDepthCopy);
+    }
+    if inputs.modulate_draw_count > 0 {
+        passes.push(ScenePostOpaquePass::BlendedModulateDecals);
+    }
+    let run_world_edge = inputs.ink_outlines_enabled
+        && inputs.debug_pass_mode == DebugPassMode::Final
+        && inputs.world_ink_strength.is_finite()
+        && inputs.world_ink_strength > 0.0;
+    if run_world_edge {
+        passes.push(ScenePostOpaquePass::PostFogWorldEdgeApply);
+    }
+    if inputs.translucent_additive_draw_count > 0 {
+        passes.push(ScenePostOpaquePass::BlendedTranslucentAndAdditive);
+    }
+    if inputs.has_post_ink_translucent_hook {
+        passes.push(ScenePostOpaquePass::PostInkTranslucentHook);
+    }
+    passes
+}
+
 impl SceneRenderer {
     /// Uploads `plan` for drawing into `format` targets lit by `lighting`, decoding its textures through `textures`.
     /// `Err` for a target format the renderer does not draw into ([`capture_order`]), a buffer larger than the device
@@ -3950,9 +4106,12 @@ impl SceneRenderer {
     /// Full multi-pass scene render entry point exposing optional zero-allocation callbacks for:
     /// - Pass 0 (`directional_shadow_pass`, `Depth32Float`) via `hooks.shadow_casters`,
     /// - Pass 2 (`scene` opaque pass, HDR color + depth write) via `hooks.world_opaque`,
-    /// - Pass 7 (`post_ink_translucent`, HDR color + **read-only** scene depth test AFTER Pass 3
-    ///   `fullscreen_height_fog`, Pass 5 `scene_blended`, and Pass 6 `post_fog_edge_apply`) via
-    ///   `hooks.post_ink_translucent`, and
+    /// - Pass 5a (`scene_blended_modulate`, `Modulate` decals before world ink),
+    /// - Pass 5b (`post_fog_edge_apply`, world depth-edge comic ink after fog + modulate decals),
+    /// - Pass 6 (`scene_blended_translucent`, `Translucent`/`Additive` sheets & `BorealisMesh` aurora
+    ///   after world ink so depth edges do not darken on top of translucent/aurora sheets),
+    /// - Pass 7 (`post_ink_translucent`, HDR color + **read-only** scene depth test AFTER Pass 6)
+    ///   via `hooks.post_ink_translucent`, and
     /// - Foreground HDR viewmodel pass via `hooks.viewmodel_pass`.
     ///
     /// When `hooks.shadow_casters` and `hooks.post_ink_translucent` are `None`, no extra GPU
@@ -5448,205 +5607,51 @@ impl SceneRenderer {
             }
         }
 
-        // Pass 5: Blended batches (Translucent, Additive, Modulate, BorealisMesh) back-to-front
-        // depth-tested against opaque depth AFTER pre-fog EdgeApply & fullscreen HeightFog.
-        if !self.blended_scratch.is_empty() && self.instances.is_some() {
+        // Sort visible blended draws back-to-front and stably partition `Modulate` decals before
+        // `Translucent`/`Additive` sheets (`BorealisMesh`, glass, fogsheets) so wall decals never
+        // sort in front of foreground translucent sheets and `post_fog_edge_apply` runs strictly
+        // between `Modulate` decals and `Translucent`/`Additive` sheets (**UNVERIFIED** against
+        // running `Borderlands2.exe`).
+        let modulate_count = if !self.blended_scratch.is_empty() && self.instances.is_some() {
             crate::draw::back_to_front_into(
                 &self.blended_scratch,
                 eye,
                 &mut self.blended_sort_scratch,
             );
-        }
-        if let Some(instances) = &self.instances
-            && !self.blended_scratch.is_empty()
-        {
-            let mut bpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("scene_blended"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &scene_color_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &depth,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-            bpass.set_bind_group(0, &self.globals_group, &[]);
-            bpass.set_vertex_buffer(1, instances.slice(..));
-            let mut bound = Bound::default();
-            let sm3_active = if self.sm3_shaders_enabled {
-                self.sm3_runtime.as_ref()
-            } else {
-                None
-            };
-            let mut in_sm3_mode = false;
-            for &(_, i, k) in &self.blended_sort_scratch {
-                if let Some(b) = self.batches.get(i) {
-                    if let Some(sm3) = sm3_active
-                        && let Some(sm3_draw) = sm3.basepass(i)
-                    {
-                        let Some(mesh) = self.meshes.get(b.key.mesh as usize) else {
-                            continue;
-                        };
-                        if !in_sm3_mode {
-                            bpass.set_bind_group(2, &self.globals_group, &[]);
-                            bound.pipeline = None;
-                            bound.sm3_pipeline = None;
-                            bound.material = None;
-                            bound.lighting = None;
-                            in_sm3_mode = true;
-                        }
-                        let pipe_ptr = Arc::as_ptr(&sm3_draw.pipeline) as usize;
-                        if bound.sm3_pipeline != Some(pipe_ptr) {
-                            bpass.set_pipeline(&sm3_draw.pipeline.pipeline);
-                            bound.sm3_pipeline = Some(pipe_ptr);
-                            bound.stats.pipeline_binds += 1;
-                        }
-                        bpass.set_bind_group(0, &sm3_draw.uniform_group, &[]);
-                        bpass.set_bind_group(1, &sm3_draw.sampler_group, &[]);
-                        bound.stats.material_binds += 1;
-                        let resolved_vertex_light = b.resolved_vertex_light;
-                        if bound.vertex_light != Some(resolved_vertex_light) {
-                            match resolved_vertex_light
-                                .and_then(|l| self.vertex_lights.get(l as usize))
-                                .and_then(Option::as_ref)
-                            {
-                                Some(slice) => {
-                                    let vl = self.vertex_light_arenas[slice.arena]
-                                        .slice(slice.range.clone());
-                                    bpass.set_vertex_buffer(2, vl);
-                                }
-                                None => {
-                                    bpass.set_vertex_buffer(2, self.zero_light.slice(..));
-                                }
-                            }
-                            bound.vertex_light = Some(resolved_vertex_light);
-                            bound.stats.vertex_light_binds += 1;
-                        }
-                        if bound.mesh != Some(b.key.mesh) {
-                            let vslice = self.vertex_arenas[mesh.vertices.arena]
-                                .slice(mesh.vertices.range.clone());
-                            let islice = self.index_arenas[mesh.indices.arena]
-                                .slice(mesh.indices.range.clone());
-                            bpass.set_vertex_buffer(0, vslice);
-                            bpass.set_index_buffer(islice, wgpu::IndexFormat::Uint32);
-                            bound.mesh = Some(b.key.mesh);
-                            bound.stats.mesh_binds += 1;
-                        }
-                        let base = b.base_instance;
-                        let first = b.first_index;
-                        bpass.draw_indexed(first..first + b.index_count, 0, base + k..base + k + 1);
-                        visible_blended += 1;
-                        continue;
-                    }
-                    if b.pass == Pass::Translucent && b.resolved_material.is_none() {
-                        continue;
-                    }
-                    if in_sm3_mode {
-                        bpass.set_bind_group(0, &self.globals_group, &[]);
-                        bound.pipeline = None;
-                        bound.sm3_pipeline = None;
-                        bound.material = None;
-                        bound.lighting = None;
-                        in_sm3_mode = false;
-                    }
-                    let (Some(mesh), Some(pipeline)) = (
-                        self.meshes.get(b.key.mesh as usize),
-                        self.pipelines
-                            .get(&(b.pass, b.key.two_sided, b.key.mirrored)),
-                    ) else {
-                        continue;
-                    };
-                    let pipeline_key = (b.pass, b.key.two_sided, b.key.mirrored);
-                    if bound.pipeline != Some(pipeline_key) {
-                        bpass.set_pipeline(pipeline);
-                        bound.pipeline = Some(pipeline_key);
-                        bound.stats.pipeline_binds += 1;
-                    }
-                    let resolved_material = b.resolved_material;
-                    if bound.material != Some(resolved_material) {
-                        let group = resolved_material
-                            .and_then(|m| self.material_groups.get(m as usize))
-                            .unwrap_or(&self.default_group);
-                        bpass.set_bind_group(1, group, &[]);
-                        bound.material = Some(resolved_material);
-                        bound.stats.material_binds += 1;
-                    }
-                    let resolved_lighting = b.resolved_lighting;
-                    if bound.lighting != Some(resolved_lighting) {
-                        let light_group = resolved_lighting
-                            .and_then(|gid| self.lighting_groups.get(gid as usize))
-                            .unwrap_or(&self.default_lighting);
-                        bpass.set_bind_group(2, light_group, &[]);
-                        bound.lighting = Some(resolved_lighting);
-                        bound.stats.lighting_binds += 1;
-                    }
-                    let resolved_vertex_light = b.resolved_vertex_light;
-                    if bound.vertex_light != Some(resolved_vertex_light) {
-                        match resolved_vertex_light
-                            .and_then(|l| self.vertex_lights.get(l as usize))
-                            .and_then(Option::as_ref)
-                        {
-                            Some(slice) => {
-                                let vl = self.vertex_light_arenas[slice.arena].slice(slice.range.clone());
-                                bpass.set_vertex_buffer(2, vl);
-                            }
-                            None => {
-                                bpass.set_vertex_buffer(2, self.zero_light.slice(..));
-                            }
-                        }
-                        bound.vertex_light = Some(resolved_vertex_light);
-                        bound.stats.vertex_light_binds += 1;
-                    }
-                    if bound.mesh != Some(b.key.mesh) {
-                        let vslice = self.vertex_arenas[mesh.vertices.arena].slice(mesh.vertices.range.clone());
-                        let islice = self.index_arenas[mesh.indices.arena].slice(mesh.indices.range.clone());
-                        bpass.set_vertex_buffer(0, vslice);
-                        bpass.set_index_buffer(islice, wgpu::IndexFormat::Uint32);
-                        bound.mesh = Some(b.key.mesh);
-                        bound.stats.mesh_binds += 1;
-                    }
-                    let base = b.base_instance;
-                    let first = b.first_index;
-                    bpass.draw_indexed(
-                        first..first + b.index_count,
-                        0,
-                        base + k..base + k + 1,
-                    );
-                    visible_blended += 1;
-                }
-            }
-            state_binds.pipeline_binds += bound.stats.pipeline_binds;
-            state_binds.material_binds += bound.stats.material_binds;
-            state_binds.lighting_binds += bound.stats.lighting_binds;
-            state_binds.vertex_light_binds += bound.stats.vertex_light_binds;
-            state_binds.mesh_binds += bound.stats.mesh_binds;
+            partition_blended_draws_modulate_first(&mut self.blended_sort_scratch, |batch_idx| {
+                self.batches
+                    .get(batch_idx)
+                    .is_some_and(|b| b.pass == Pass::Modulate)
+            })
+        } else {
+            self.blended_sort_scratch.clear();
+            0
+        };
+        let total_blended_sorted = self.blended_sort_scratch.len();
+
+        // Pass 5a: `Modulate` decals (wall grime, stains, graffiti) drawn back-to-front onto the
+        // fogged opaque scene BEFORE world depth-edge comic ink and BEFORE translucent/additive sheets
+        // (**UNVERIFIED** against running `Borderlands2.exe`).
+        if modulate_count > 0 {
+            self.encode_blended_subpass(
+                encoder,
+                "scene_blended_modulate",
+                &scene_color_view,
+                &depth,
+                0..modulate_count,
+                &mut visible_blended,
+                &mut state_binds,
+            );
         }
 
-        self.last_depth_prepass_draws = depth_prepass_draws;
-        self.last_visible_draws = visible_draws;
-        self.last_culled_draws = culled_draws;
-        self.last_visible_blended = visible_blended;
-        self.last_culled_blended = culled_blended;
-        self.last_state_binds = state_binds;
-
-        // Allow caller-supplied HDR viewmodel rendering onto the HDR scene attachment before resolve,
-        // followed by exact post-fog world `EdgeDetectionPostProcessEffect_0` (applied AFTER
-        // `HeightFog` and BEFORE `UberPostProcess` tonemap/LUT, matching BL2's `WillowScenePostProcess`
-        // order so mid-distance silhouettes stay crisp `#000000` black with `FarDist = 65000.0`)
-        // and foreground DPG two-sided `EdgeApply` when viewmodel depth is provided.
+        // Pass 5b: Post-fog world `EdgeDetectionPostProcessEffect_0` (applied AFTER `HeightFog`
+        // and `Modulate` decals, and BEFORE `Translucent`/`Additive` sheets, `BorealisMesh` aurora,
+        // and `UberPostProcess` tonemap/LUT, so mid-distance opaque silhouettes keep crisp `#000000`
+        // comic ink while aurora/smoke/glass sheets are never darkened by background depth edges;
+        // **UNVERIFIED** against running `Borderlands2.exe`).
         let world_ink_strength = self.postprocess.config().ink_strength;
         if run_world_edge
+            && world_ink_strength.is_finite()
             && world_ink_strength > 0.0
             && let Some(cached) = self.cached_encode_bgs.as_ref()
         {
@@ -5687,13 +5692,36 @@ impl SceneRenderer {
             epass.draw(0..3, 0..1);
         }
 
+        // Pass 6: `Translucent` and `Additive` sheets (glass, fogsheets, water, `BorealisMesh`
+        // aurora) drawn back-to-front depth-tested against opaque depth AFTER `post_fog_edge_apply`
+        // so depth-edge cel-shading ink does not darken on top of translucent/aurora sheets
+        // (**UNVERIFIED** against running `Borderlands2.exe`).
+        if modulate_count < total_blended_sorted {
+            self.encode_blended_subpass(
+                encoder,
+                "scene_blended_translucent",
+                &scene_color_view,
+                &depth,
+                modulate_count..total_blended_sorted,
+                &mut visible_blended,
+                &mut state_binds,
+            );
+        }
+
+        self.last_depth_prepass_draws = depth_prepass_draws;
+        self.last_visible_draws = visible_draws;
+        self.last_culled_draws = culled_draws;
+        self.last_visible_blended = visible_blended;
+        self.last_culled_blended = culled_blended;
+        self.last_state_binds = state_binds;
+
         // Pass 7: Post-fog & post-ink translucent VFX / rarity loot beam / camera-lens splat pass.
-        // Executes AFTER Pass 3 (`fullscreen_height_fog`), Pass 5 (`scene_blended`), and
-        // `post_fog_edge_apply` targeting the HDR scene color attachment (`Load`/`Store`) with
-        // **read-only** reverse-Z scene depth testing (`depth_ops: None`) so near VFX & loot
-        // beams still occlude cleanly behind opaque geometry while staying immune to background-
-        // depth height fog attenuation and `#000000` Sobel comic ink outlines (**UNVERIFIED**
-        // against live `Borderlands2.exe` pass ordering).
+        // Executes AFTER Pass 3 (`fullscreen_height_fog`), Pass 5a (`scene_blended_modulate`),
+        // Pass 5b (`post_fog_edge_apply`), and Pass 6 (`scene_blended_translucent`) targeting the
+        // HDR scene color attachment (`Load`/`Store`) with **read-only** reverse-Z scene depth
+        // testing (`depth_ops: None`) so near VFX & loot beams still occlude cleanly behind opaque
+        // geometry while staying immune to background-depth height fog attenuation and `#000000`
+        // Sobel comic ink outlines (**UNVERIFIED** against live `Borderlands2.exe` pass ordering).
         if let Some(post_ink_translucent) = hooks.post_ink_translucent.as_deref_mut() {
             let mut tpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("post_ink_translucent"),
@@ -5805,6 +5833,201 @@ impl SceneRenderer {
         self.postprocess.set_ink_applied_pre_fog(prev_pre_fog);
         self.postprocess.config_mut().ink_strength = prev_ink;
         self.postprocess.config_mut().hdr_enabled = prev_hdr;
+    }
+
+    /// Encodes one blended static-mesh sub-pass (`scene_blended_modulate` or
+    /// `scene_blended_translucent`) over `self.blended_sort_scratch[draw_range]` using `Load`/`Store`
+    /// on both HDR scene color and reverse-Z depth (**UNVERIFIED** against running `Borderlands2.exe`).
+    #[allow(clippy::too_many_arguments)]
+    fn encode_blended_subpass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        label: &'static str,
+        scene_color_view: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        draw_range: std::ops::Range<usize>,
+        visible_blended: &mut usize,
+        state_binds: &mut StateBindStats,
+    ) {
+        let Some(instances) = self.instances.as_ref() else {
+            return;
+        };
+        let Some(draws) = self.blended_sort_scratch.get(draw_range) else {
+            return;
+        };
+        if draws.is_empty() {
+            return;
+        }
+        let mut bpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: scene_color_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        bpass.set_bind_group(0, &self.globals_group, &[]);
+        bpass.set_vertex_buffer(1, instances.slice(..));
+        let mut bound = Bound::default();
+        let sm3_active = if self.sm3_shaders_enabled {
+            self.sm3_runtime.as_ref()
+        } else {
+            None
+        };
+        let mut in_sm3_mode = false;
+        for &(_, i, k) in draws {
+            if let Some(b) = self.batches.get(i) {
+                if let Some(sm3) = sm3_active
+                    && let Some(sm3_draw) = sm3.basepass(i)
+                {
+                    let Some(mesh) = self.meshes.get(b.key.mesh as usize) else {
+                        continue;
+                    };
+                    if !in_sm3_mode {
+                        bpass.set_bind_group(2, &self.globals_group, &[]);
+                        bound.pipeline = None;
+                        bound.sm3_pipeline = None;
+                        bound.material = None;
+                        bound.lighting = None;
+                        in_sm3_mode = true;
+                    }
+                    let pipe_ptr = Arc::as_ptr(&sm3_draw.pipeline) as usize;
+                    if bound.sm3_pipeline != Some(pipe_ptr) {
+                        bpass.set_pipeline(&sm3_draw.pipeline.pipeline);
+                        bound.sm3_pipeline = Some(pipe_ptr);
+                        bound.stats.pipeline_binds += 1;
+                    }
+                    bpass.set_bind_group(0, &sm3_draw.uniform_group, &[]);
+                    bpass.set_bind_group(1, &sm3_draw.sampler_group, &[]);
+                    bound.stats.material_binds += 1;
+                    let resolved_vertex_light = b.resolved_vertex_light;
+                    if bound.vertex_light != Some(resolved_vertex_light) {
+                        match resolved_vertex_light
+                            .and_then(|l| self.vertex_lights.get(l as usize))
+                            .and_then(Option::as_ref)
+                        {
+                            Some(slice) => {
+                                let vl = self.vertex_light_arenas[slice.arena]
+                                    .slice(slice.range.clone());
+                                bpass.set_vertex_buffer(2, vl);
+                            }
+                            None => {
+                                bpass.set_vertex_buffer(2, self.zero_light.slice(..));
+                            }
+                        }
+                        bound.vertex_light = Some(resolved_vertex_light);
+                        bound.stats.vertex_light_binds += 1;
+                    }
+                    if bound.mesh != Some(b.key.mesh) {
+                        let vslice = self.vertex_arenas[mesh.vertices.arena]
+                            .slice(mesh.vertices.range.clone());
+                        let islice = self.index_arenas[mesh.indices.arena]
+                            .slice(mesh.indices.range.clone());
+                        bpass.set_vertex_buffer(0, vslice);
+                        bpass.set_index_buffer(islice, wgpu::IndexFormat::Uint32);
+                        bound.mesh = Some(b.key.mesh);
+                        bound.stats.mesh_binds += 1;
+                    }
+                    let base = b.base_instance;
+                    let first = b.first_index;
+                    bpass.draw_indexed(first..first + b.index_count, 0, base + k..base + k + 1);
+                    *visible_blended += 1;
+                    continue;
+                }
+                if b.pass == Pass::Translucent && b.resolved_material.is_none() {
+                    continue;
+                }
+                if in_sm3_mode {
+                    bpass.set_bind_group(0, &self.globals_group, &[]);
+                    bound.pipeline = None;
+                    bound.sm3_pipeline = None;
+                    bound.material = None;
+                    bound.lighting = None;
+                    in_sm3_mode = false;
+                }
+                let (Some(mesh), Some(pipeline)) = (
+                    self.meshes.get(b.key.mesh as usize),
+                    self.pipelines
+                        .get(&(b.pass, b.key.two_sided, b.key.mirrored)),
+                ) else {
+                    continue;
+                };
+                let pipeline_key = (b.pass, b.key.two_sided, b.key.mirrored);
+                if bound.pipeline != Some(pipeline_key) {
+                    bpass.set_pipeline(pipeline);
+                    bound.pipeline = Some(pipeline_key);
+                    bound.stats.pipeline_binds += 1;
+                }
+                let resolved_material = b.resolved_material;
+                if bound.material != Some(resolved_material) {
+                    let group = resolved_material
+                        .and_then(|m| self.material_groups.get(m as usize))
+                        .unwrap_or(&self.default_group);
+                    bpass.set_bind_group(1, group, &[]);
+                    bound.material = Some(resolved_material);
+                    bound.stats.material_binds += 1;
+                }
+                let resolved_lighting = b.resolved_lighting;
+                if bound.lighting != Some(resolved_lighting) {
+                    let light_group = resolved_lighting
+                        .and_then(|gid| self.lighting_groups.get(gid as usize))
+                        .unwrap_or(&self.default_lighting);
+                    bpass.set_bind_group(2, light_group, &[]);
+                    bound.lighting = Some(resolved_lighting);
+                    bound.stats.lighting_binds += 1;
+                }
+                let resolved_vertex_light = b.resolved_vertex_light;
+                if bound.vertex_light != Some(resolved_vertex_light) {
+                    match resolved_vertex_light
+                        .and_then(|l| self.vertex_lights.get(l as usize))
+                        .and_then(Option::as_ref)
+                    {
+                        Some(slice) => {
+                            let vl =
+                                self.vertex_light_arenas[slice.arena].slice(slice.range.clone());
+                            bpass.set_vertex_buffer(2, vl);
+                        }
+                        None => {
+                            bpass.set_vertex_buffer(2, self.zero_light.slice(..));
+                        }
+                    }
+                    bound.vertex_light = Some(resolved_vertex_light);
+                    bound.stats.vertex_light_binds += 1;
+                }
+                if bound.mesh != Some(b.key.mesh) {
+                    let vslice = self.vertex_arenas[mesh.vertices.arena]
+                        .slice(mesh.vertices.range.clone());
+                    let islice = self.index_arenas[mesh.indices.arena]
+                        .slice(mesh.indices.range.clone());
+                    bpass.set_vertex_buffer(0, vslice);
+                    bpass.set_index_buffer(islice, wgpu::IndexFormat::Uint32);
+                    bound.mesh = Some(b.key.mesh);
+                    bound.stats.mesh_binds += 1;
+                }
+                let base = b.base_instance;
+                let first = b.first_index;
+                bpass.draw_indexed(first..first + b.index_count, 0, base + k..base + k + 1);
+                *visible_blended += 1;
+            }
+        }
+        state_binds.pipeline_binds += bound.stats.pipeline_binds;
+        state_binds.material_binds += bound.stats.material_binds;
+        state_binds.lighting_binds += bound.stats.lighting_binds;
+        state_binds.vertex_light_binds += bound.stats.vertex_light_binds;
+        state_binds.mesh_binds += bound.stats.mesh_binds;
     }
 
     /// Draws one frame into a texture of its own and reads it back: `width` x `height` RGBA bytes, rows top first.
@@ -6189,9 +6412,10 @@ pub struct ScenePassHooks<'a> {
     pub world_opaque: Option<&'a mut dyn FnMut(&mut wgpu::RenderPass<'_>)>,
     /// Pass 7 (`post_ink_translucent`, HDR color `Load`/`Store` + **read-only** reverse-Z
     /// `Depth32Float` testing): translucent VFX, additive Borderlands rarity loot beams, and
-    /// camera-lens snow splats that execute AFTER Pass 3 (`fullscreen_height_fog`), Pass 5
-    /// (`scene_blended`), and `post_fog_edge_apply`, so they occlude cleanly behind opaque
-    /// geometry without background-depth fog attenuation or `#000000` Sobel comic ink lines.
+    /// camera-lens snow splats that execute AFTER Pass 3 (`fullscreen_height_fog`), Pass 5a
+    /// (`scene_blended_modulate`), Pass 5b (`post_fog_edge_apply`), and Pass 6
+    /// (`scene_blended_translucent`), so they occlude cleanly behind opaque geometry without
+    /// background-depth fog attenuation or `#000000` Sobel comic ink lines.
     pub post_ink_translucent: Option<&'a mut dyn FnMut(&mut wgpu::RenderPass<'_>)>,
     /// Foreground HDR first-person viewmodel pass invoked after `post_ink_translucent` and before
     /// `foreground_edge_apply` + `PostProcessPass` resolve, returning an optional foreground
