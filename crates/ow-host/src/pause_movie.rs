@@ -8389,6 +8389,363 @@ impl Bl2OptionsMovieDriver {
 
 // ------------------------------------------------------------------------------------------------ unit tests
 
+// ------------------------------------------------------------------------------------------------
+// Wave 23 Shell UX Polish: Typed Audio Mixer Sliders & Accessibility Options (`UNVERIFIED`)
+// ------------------------------------------------------------------------------------------------
+
+/// Minimum integer slider value (`0` = muted; **UNVERIFIED** host UI range).
+pub const AUDIO_SLIDER_MIN: u8 = 0;
+/// Maximum integer slider value (`100` = full linear gain; **UNVERIFIED** host UI range).
+pub const AUDIO_SLIDER_MAX: u8 = 100;
+/// Default master audio slider value matching [`HOST_OPTION_MASTER_VOLUME_DEFAULT`] (**UNVERIFIED**).
+pub const AUDIO_SLIDER_DEFAULT_MASTER: u8 = 85;
+/// Default music audio slider value matching [`HOST_OPTION_MUSIC_VOLUME_DEFAULT`] (**UNVERIFIED**).
+pub const AUDIO_SLIDER_DEFAULT_MUSIC: u8 = 70;
+/// Default SFX audio slider value matching [`HOST_OPTION_SFX_VOLUME_DEFAULT`] (**UNVERIFIED**).
+pub const AUDIO_SLIDER_DEFAULT_SFX: u8 = 85;
+/// Default dialogue audio slider value matching [`HOST_OPTION_VOICE_VOLUME_DEFAULT`] (**UNVERIFIED**).
+pub const AUDIO_SLIDER_DEFAULT_DIALOGUE: u8 = 90;
+
+/// Minimum accessibility FOV slider value in degrees (**UNVERIFIED** host range).
+pub const ACCESSIBILITY_FOV_MIN_DEG: f32 = 70.0;
+/// Maximum accessibility FOV slider value in degrees (**UNVERIFIED** host range).
+pub const ACCESSIBILITY_FOV_MAX_DEG: f32 = 110.0;
+/// Default accessibility FOV slider value in degrees (**UNVERIFIED** host default).
+pub const ACCESSIBILITY_FOV_DEFAULT_DEG: f32 = 90.0;
+/// Minimum camera shake scale (`0.0` = disabled; **UNVERIFIED** host range).
+pub const ACCESSIBILITY_CAMERA_SHAKE_MIN: f32 = 0.0;
+/// Maximum camera shake scale (`1.0` = full shake; **UNVERIFIED** host range).
+pub const ACCESSIBILITY_CAMERA_SHAKE_MAX: f32 = 1.0;
+/// Default camera shake scale (**UNVERIFIED** host default).
+pub const ACCESSIBILITY_CAMERA_SHAKE_DEFAULT: f32 = 1.0;
+
+/// Identifies one typed mixer slider channel in [`AudioMixerSliders`] (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AudioMixerChannel {
+    Master,
+    Music,
+    Sfx,
+    Dialogue,
+}
+
+impl AudioMixerChannel {
+    /// All four mixer channels in display order.
+    pub const ALL: [Self; 4] = [Self::Master, Self::Music, Self::Sfx, Self::Dialogue];
+
+    /// Display label for options rows (**UNVERIFIED** host copy).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Master => "MASTER VOLUME",
+            Self::Music => "MUSIC VOLUME",
+            Self::Sfx => "SFX VOLUME",
+            Self::Dialogue => "DIALOGUE VOLUME",
+        }
+    }
+}
+
+/// Converts a `0..=100` integer slider value into a finite linear gain in `0.0..=1.0` (**UNVERIFIED**).
+pub fn linear_gain_from_slider(value: u8) -> f32 {
+    let clamped = value.min(AUDIO_SLIDER_MAX);
+    let gain = f32::from(clamped) / f32::from(AUDIO_SLIDER_MAX);
+    if gain.is_finite() {
+        gain.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn slider_from_linear_gain(gain: f32, default_slider: u8) -> u8 {
+    if !gain.is_finite() {
+        return default_slider.min(AUDIO_SLIDER_MAX);
+    }
+    let scaled = gain.clamp(0.0, 1.0) * f32::from(AUDIO_SLIDER_MAX);
+    let rounded = (scaled + 0.5).floor();
+    if rounded.is_finite() {
+        (rounded as i32).clamp(i32::from(AUDIO_SLIDER_MIN), i32::from(AUDIO_SLIDER_MAX)) as u8
+    } else {
+        default_slider.min(AUDIO_SLIDER_MAX)
+    }
+}
+
+/// Typed `0..=100` audio mixer slider state with finite linear gain conversion (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioMixerSliders {
+    master: u8,
+    music: u8,
+    sfx: u8,
+    dialogue: u8,
+}
+
+impl Default for AudioMixerSliders {
+    fn default() -> Self {
+        Self {
+            master: AUDIO_SLIDER_DEFAULT_MASTER,
+            music: AUDIO_SLIDER_DEFAULT_MUSIC,
+            sfx: AUDIO_SLIDER_DEFAULT_SFX,
+            dialogue: AUDIO_SLIDER_DEFAULT_DIALOGUE,
+        }
+    }
+}
+
+impl AudioMixerSliders {
+    /// Creates clamped `0..=100` mixer sliders.
+    pub const fn new(master: u8, music: u8, sfx: u8, dialogue: u8) -> Self {
+        Self {
+            master: if master > AUDIO_SLIDER_MAX {
+                AUDIO_SLIDER_MAX
+            } else {
+                master
+            },
+            music: if music > AUDIO_SLIDER_MAX {
+                AUDIO_SLIDER_MAX
+            } else {
+                music
+            },
+            sfx: if sfx > AUDIO_SLIDER_MAX {
+                AUDIO_SLIDER_MAX
+            } else {
+                sfx
+            },
+            dialogue: if dialogue > AUDIO_SLIDER_MAX {
+                AUDIO_SLIDER_MAX
+            } else {
+                dialogue
+            },
+        }
+    }
+
+    pub const fn master(&self) -> u8 {
+        self.master
+    }
+
+    pub const fn music(&self) -> u8 {
+        self.music
+    }
+
+    pub const fn sfx(&self) -> u8 {
+        self.sfx
+    }
+
+    pub const fn dialogue(&self) -> u8 {
+        self.dialogue
+    }
+
+    /// Reads the `0..=100` integer slider value for `channel`.
+    pub const fn get(&self, channel: AudioMixerChannel) -> u8 {
+        match channel {
+            AudioMixerChannel::Master => self.master,
+            AudioMixerChannel::Music => self.music,
+            AudioMixerChannel::Sfx => self.sfx,
+            AudioMixerChannel::Dialogue => self.dialogue,
+        }
+    }
+
+    /// Sets `channel` to `value`, clamped into `0..=100`.
+    pub fn set(&mut self, channel: AudioMixerChannel, value: u8) {
+        let clamped = value.min(AUDIO_SLIDER_MAX);
+        match channel {
+            AudioMixerChannel::Master => self.master = clamped,
+            AudioMixerChannel::Music => self.music = clamped,
+            AudioMixerChannel::Sfx => self.sfx = clamped,
+            AudioMixerChannel::Dialogue => self.dialogue = clamped,
+        }
+    }
+
+    /// Nudges `channel` by `delta` and clamps cleanly into `0..=100`.
+    pub fn adjust(&mut self, channel: AudioMixerChannel, delta: i16) {
+        let cur = i16::from(self.get(channel));
+        let next = cur
+            .saturating_add(delta)
+            .clamp(i16::from(AUDIO_SLIDER_MIN), i16::from(AUDIO_SLIDER_MAX)) as u8;
+        self.set(channel, next);
+    }
+
+    /// Returns the raw finite linear gain (`0.0..=1.0`) for `channel`.
+    pub fn channel_gain(&self, channel: AudioMixerChannel) -> f32 {
+        linear_gain_from_slider(self.get(channel))
+    }
+
+    /// Returns the effective finite linear gain (`0.0..=1.0`) with master attenuation applied to
+    /// `Music`, `Sfx`, and `Dialogue`.
+    pub fn effective_gain(&self, channel: AudioMixerChannel) -> f32 {
+        let g = self.channel_gain(channel);
+        if channel == AudioMixerChannel::Master {
+            return g;
+        }
+        let m = self.channel_gain(AudioMixerChannel::Master);
+        let prod = m * g;
+        if prod.is_finite() {
+            prod.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Returns `[master, music, sfx, dialogue]` raw linear gains (`0.0..=1.0`).
+    pub fn all_gains(&self) -> [f32; 4] {
+        [
+            self.channel_gain(AudioMixerChannel::Master),
+            self.channel_gain(AudioMixerChannel::Music),
+            self.channel_gain(AudioMixerChannel::Sfx),
+            self.channel_gain(AudioMixerChannel::Dialogue),
+        ]
+    }
+
+    /// Returns `[master, music_eff, sfx_eff, dialogue_eff]` master-multiplied linear gains.
+    pub fn effective_gains(&self) -> [f32; 4] {
+        [
+            self.effective_gain(AudioMixerChannel::Master),
+            self.effective_gain(AudioMixerChannel::Music),
+            self.effective_gain(AudioMixerChannel::Sfx),
+            self.effective_gain(AudioMixerChannel::Dialogue),
+        ]
+    }
+
+    /// Converts sanitized [`HostUserOptions`] volume floats into `0..=100` integer sliders.
+    pub fn from_host_options(opts: &HostUserOptions) -> Self {
+        Self::new(
+            slider_from_linear_gain(opts.master_volume, AUDIO_SLIDER_DEFAULT_MASTER),
+            slider_from_linear_gain(opts.music_volume, AUDIO_SLIDER_DEFAULT_MUSIC),
+            slider_from_linear_gain(opts.sfx_volume, AUDIO_SLIDER_DEFAULT_SFX),
+            slider_from_linear_gain(opts.voice_volume, AUDIO_SLIDER_DEFAULT_DIALOGUE),
+        )
+    }
+
+    /// Writes finite linear gain curves back into `opts`.
+    pub fn apply_to_host_options(&self, opts: &mut HostUserOptions) {
+        opts.master_volume = self.channel_gain(AudioMixerChannel::Master);
+        opts.music_volume = self.channel_gain(AudioMixerChannel::Music);
+        opts.sfx_volume = self.channel_gain(AudioMixerChannel::Sfx);
+        opts.voice_volume = self.channel_gain(AudioMixerChannel::Dialogue);
+    }
+}
+
+/// Typed gameplay & accessibility settings (`fov_deg: 70..=110`, `camera_shake_scale: 0.0..=1.0`,
+/// `subtitles_enabled`; **UNVERIFIED** host defaults and ranges).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GameplayAccessibilityOptions {
+    pub fov_deg: f32,
+    pub camera_shake_scale: f32,
+    pub subtitles_enabled: bool,
+}
+
+impl Default for GameplayAccessibilityOptions {
+    fn default() -> Self {
+        Self {
+            fov_deg: ACCESSIBILITY_FOV_DEFAULT_DEG,
+            camera_shake_scale: ACCESSIBILITY_CAMERA_SHAKE_DEFAULT,
+            subtitles_enabled: true,
+        }
+    }
+}
+
+impl GameplayAccessibilityOptions {
+    /// Creates sanitized gameplay accessibility options, replacing `NaN`/`±Inf` with defaults
+    /// and clamping finite inputs inside their documented ranges.
+    pub fn new(fov_deg: f32, camera_shake_scale: f32, subtitles_enabled: bool) -> Self {
+        Self {
+            fov_deg,
+            camera_shake_scale,
+            subtitles_enabled,
+        }
+        .sanitized()
+    }
+
+    /// Returns a strictly finite, range-clamped copy.
+    pub fn sanitized(self) -> Self {
+        Self {
+            fov_deg: sanitize_host_option_f32(
+                self.fov_deg,
+                ACCESSIBILITY_FOV_MIN_DEG,
+                ACCESSIBILITY_FOV_MAX_DEG,
+                ACCESSIBILITY_FOV_DEFAULT_DEG,
+            ),
+            camera_shake_scale: sanitize_host_option_f32(
+                self.camera_shake_scale,
+                ACCESSIBILITY_CAMERA_SHAKE_MIN,
+                ACCESSIBILITY_CAMERA_SHAKE_MAX,
+                ACCESSIBILITY_CAMERA_SHAKE_DEFAULT,
+            ),
+            subtitles_enabled: self.subtitles_enabled,
+        }
+    }
+
+    /// Sets `fov_deg` safely (non-finite resets to default; finite clamps to `70.0..=110.0`).
+    pub fn set_fov_deg(&mut self, fov_deg: f32) {
+        self.fov_deg = sanitize_host_option_f32(
+            fov_deg,
+            ACCESSIBILITY_FOV_MIN_DEG,
+            ACCESSIBILITY_FOV_MAX_DEG,
+            ACCESSIBILITY_FOV_DEFAULT_DEG,
+        );
+    }
+
+    /// Nudges `fov_deg` by a finite `delta_deg`, clamped to `70.0..=110.0`.
+    pub fn adjust_fov_deg(&mut self, delta_deg: f32) {
+        if !delta_deg.is_finite() {
+            return;
+        }
+        let base = sanitize_host_option_f32(
+            self.fov_deg,
+            ACCESSIBILITY_FOV_MIN_DEG,
+            ACCESSIBILITY_FOV_MAX_DEG,
+            ACCESSIBILITY_FOV_DEFAULT_DEG,
+        );
+        self.set_fov_deg(base + delta_deg);
+    }
+
+    /// Sets `camera_shake_scale` safely (non-finite resets to default; finite clamps to `0.0..=1.0`).
+    pub fn set_camera_shake_scale(&mut self, scale: f32) {
+        self.camera_shake_scale = sanitize_host_option_f32(
+            scale,
+            ACCESSIBILITY_CAMERA_SHAKE_MIN,
+            ACCESSIBILITY_CAMERA_SHAKE_MAX,
+            ACCESSIBILITY_CAMERA_SHAKE_DEFAULT,
+        );
+    }
+
+    /// Nudges `camera_shake_scale` by a finite `delta`, clamped to `0.0..=1.0`.
+    pub fn adjust_camera_shake_scale(&mut self, delta: f32) {
+        if !delta.is_finite() {
+            return;
+        }
+        let base = sanitize_host_option_f32(
+            self.camera_shake_scale,
+            ACCESSIBILITY_CAMERA_SHAKE_MIN,
+            ACCESSIBILITY_CAMERA_SHAKE_MAX,
+            ACCESSIBILITY_CAMERA_SHAKE_DEFAULT,
+        );
+        self.set_camera_shake_scale(base + delta);
+    }
+
+    /// Scales a raw camera shake magnitude by `camera_shake_scale`, returning `0.0` for non-finite inputs.
+    pub fn scale_shake(&self, raw_shake: f32) -> f32 {
+        if !raw_shake.is_finite() {
+            return 0.0;
+        }
+        let scale = self.sanitized().camera_shake_scale;
+        let scaled = raw_shake * scale;
+        if scaled.is_finite() { scaled } else { 0.0 }
+    }
+
+    /// Extracts sanitized FOV and subtitle settings from [`HostUserOptions`] (camera shake uses
+    /// [`ACCESSIBILITY_CAMERA_SHAKE_DEFAULT`] until persisted).
+    pub fn from_host_options(opts: &HostUserOptions) -> Self {
+        Self::new(
+            opts.fov_deg,
+            ACCESSIBILITY_CAMERA_SHAKE_DEFAULT,
+            opts.subtitles_enabled,
+        )
+    }
+
+    /// Writes sanitized `fov_deg` and `subtitles_enabled` back into `opts`.
+    pub fn apply_to_host_options(&self, opts: &mut HostUserOptions) {
+        let s = self.sanitized();
+        opts.fov_deg = s.fov_deg;
+        opts.subtitles_enabled = s.subtitles_enabled;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

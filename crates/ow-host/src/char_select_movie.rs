@@ -4816,6 +4816,292 @@ impl QuickChangeSession {
 }
 
 // ------------------------------------------------------------------------------------------------
+// Wave 23 Shell UX Polish: Smooth Turntable Inertia & Clean-Room Archetype Card (`UNVERIFIED`)
+// ------------------------------------------------------------------------------------------------
+
+/// Angular velocity impulse applied per `[Q]` / `[E]` press in degrees/sec (**UNVERIFIED**).
+pub const CHAR_SELECT_TURNTABLE_KEY_IMPULSE_DEG_PER_SEC: f32 = 135.0;
+/// Pointer drag sensitivity in degrees per horizontal pixel (**UNVERIFIED**).
+pub const CHAR_SELECT_TURNTABLE_DRAG_SENSITIVITY_DEG_PER_PX: f32 = 0.45;
+/// Maximum turntable angular speed in degrees/sec (**UNVERIFIED**).
+pub const CHAR_SELECT_TURNTABLE_MAX_ANGULAR_VEL_DEG_PER_SEC: f32 = 360.0;
+/// Exponential-style angular damping coefficient (per second) during free spin (**UNVERIFIED**).
+pub const CHAR_SELECT_TURNTABLE_DAMPING_PER_SEC: f32 = 5.5;
+/// Maximum integration step accepted by [`CharSelectTurntable::step`] in seconds (**UNVERIFIED**).
+pub const CHAR_SELECT_TURNTABLE_MAX_DT_SEC: f32 = 0.25;
+/// Velocity magnitude below which free spin snaps cleanly to rest (**UNVERIFIED**).
+pub const CHAR_SELECT_TURNTABLE_STOP_EPS_DEG_PER_SEC: f32 = 0.25;
+
+/// Smooth, finite-guarded, angle-wrapped turntable yaw controller for the foreground 3D Vault
+/// Hunter stand-in (`[Q]`/`[E]` impulse or mouse drag with inertia; **UNVERIFIED** host tuning).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CharSelectTurntable {
+    yaw_deg: f32,
+    angular_velocity_deg_per_sec: f32,
+    dragging: bool,
+}
+
+impl Default for CharSelectTurntable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CharSelectTurntable {
+    /// Creates a stationary turntable facing `0.0` degrees yaw offset.
+    pub const fn new() -> Self {
+        Self {
+            yaw_deg: 0.0,
+            angular_velocity_deg_per_sec: 0.0,
+            dragging: false,
+        }
+    }
+
+    /// Creates a stationary turntable initialized at `yaw_deg` (sanitized and wrapped to `[0, 360)`).
+    pub fn with_yaw_deg(yaw_deg: f32) -> Self {
+        let mut t = Self::new();
+        t.set_yaw_deg(yaw_deg);
+        t
+    }
+
+    /// Current wrapped yaw offset in degrees (`[0.0, 360.0)`).
+    pub const fn yaw_deg(&self) -> f32 {
+        self.yaw_deg
+    }
+
+    /// Current angular velocity in degrees/sec (`[-MAX, +MAX]`).
+    pub const fn angular_velocity_deg_per_sec(&self) -> f32 {
+        self.angular_velocity_deg_per_sec
+    }
+
+    /// True while a mouse drag is actively controlling yaw.
+    pub const fn is_dragging(&self) -> bool {
+        self.dragging
+    }
+
+    /// True when angular inertia is still active.
+    pub fn is_moving(&self) -> bool {
+        self.angular_velocity_deg_per_sec.is_finite()
+            && self.angular_velocity_deg_per_sec.abs() >= CHAR_SELECT_TURNTABLE_STOP_EPS_DEG_PER_SEC
+    }
+
+    /// Resets yaw, velocity, and drag state back to rest.
+    pub fn reset(&mut self) {
+        self.yaw_deg = 0.0;
+        self.angular_velocity_deg_per_sec = 0.0;
+        self.dragging = false;
+    }
+
+    /// Sets yaw offset directly, ignoring non-finite values and wrapping to `[0.0, 360.0)`.
+    pub fn set_yaw_deg(&mut self, yaw_deg: f32) {
+        if yaw_deg.is_finite() {
+            self.yaw_deg = yaw_deg.rem_euclid(360.0);
+        }
+    }
+
+    /// Adds a finite angular velocity impulse (degrees/sec), clamped to the speed cap.
+    pub fn apply_impulse(&mut self, delta_deg_per_sec: f32) {
+        if !delta_deg_per_sec.is_finite() {
+            return;
+        }
+        let base = if self.angular_velocity_deg_per_sec.is_finite() {
+            self.angular_velocity_deg_per_sec
+        } else {
+            0.0
+        };
+        self.angular_velocity_deg_per_sec = (base + delta_deg_per_sec).clamp(
+            -CHAR_SELECT_TURNTABLE_MAX_ANGULAR_VEL_DEG_PER_SEC,
+            CHAR_SELECT_TURNTABLE_MAX_ANGULAR_VEL_DEG_PER_SEC,
+        );
+    }
+
+    /// Applies a `[Q]` counter-clockwise rotation impulse (**UNVERIFIED** tuning).
+    pub fn on_key_rotate_left(&mut self) {
+        self.dragging = false;
+        self.apply_impulse(-CHAR_SELECT_TURNTABLE_KEY_IMPULSE_DEG_PER_SEC);
+    }
+
+    /// Applies an `[E]` clockwise rotation impulse (**UNVERIFIED** tuning).
+    pub fn on_key_rotate_right(&mut self) {
+        self.dragging = false;
+        self.apply_impulse(CHAR_SELECT_TURNTABLE_KEY_IMPULSE_DEG_PER_SEC);
+    }
+
+    /// Begins an interactive mouse drag, arresting any leftover free-spin velocity.
+    pub fn begin_drag(&mut self) {
+        self.dragging = true;
+        self.angular_velocity_deg_per_sec = 0.0;
+    }
+
+    /// Applies horizontal mouse drag delta in pixels, updating yaw immediately and recording
+    /// release inertia when `dt_sec` is finite and positive (**UNVERIFIED** sensitivity).
+    pub fn drag_delta_px(&mut self, delta_x_px: f32, dt_sec: f32) {
+        if !delta_x_px.is_finite() {
+            return;
+        }
+        if !self.dragging {
+            self.begin_drag();
+        }
+        let delta_yaw = delta_x_px * CHAR_SELECT_TURNTABLE_DRAG_SENSITIVITY_DEG_PER_PX;
+        if !delta_yaw.is_finite() {
+            return;
+        }
+        let base = if self.yaw_deg.is_finite() {
+            self.yaw_deg
+        } else {
+            0.0
+        };
+        self.yaw_deg = (base + delta_yaw).rem_euclid(360.0);
+        if dt_sec.is_finite() && dt_sec > 1.0e-4 {
+            let clamped_dt = dt_sec.min(CHAR_SELECT_TURNTABLE_MAX_DT_SEC);
+            let vel = delta_yaw / clamped_dt;
+            if vel.is_finite() {
+                self.angular_velocity_deg_per_sec = vel.clamp(
+                    -CHAR_SELECT_TURNTABLE_MAX_ANGULAR_VEL_DEG_PER_SEC,
+                    CHAR_SELECT_TURNTABLE_MAX_ANGULAR_VEL_DEG_PER_SEC,
+                );
+            }
+        }
+    }
+
+    /// Ends an active mouse drag, allowing angular inertia to coast smoothly to rest.
+    pub fn end_drag(&mut self) {
+        self.dragging = false;
+    }
+
+    /// Advances turntable inertia by `dt_sec` seconds, ignoring non-finite or non-positive steps.
+    ///
+    /// Returns the wrapped yaw offset in `[0.0, 360.0)`.
+    pub fn step(&mut self, dt_sec: f32) -> f32 {
+        if !self.yaw_deg.is_finite() {
+            self.yaw_deg = 0.0;
+        }
+        if !self.angular_velocity_deg_per_sec.is_finite() {
+            self.angular_velocity_deg_per_sec = 0.0;
+        }
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return self.yaw_deg;
+        }
+        let dt = dt_sec.min(CHAR_SELECT_TURNTABLE_MAX_DT_SEC);
+        if self.dragging {
+            return self.yaw_deg;
+        }
+        if self.angular_velocity_deg_per_sec.abs() < CHAR_SELECT_TURNTABLE_STOP_EPS_DEG_PER_SEC {
+            self.angular_velocity_deg_per_sec = 0.0;
+            return self.yaw_deg;
+        }
+        let next_yaw = self.yaw_deg + self.angular_velocity_deg_per_sec * dt;
+        if next_yaw.is_finite() {
+            self.yaw_deg = next_yaw.rem_euclid(360.0);
+        }
+        // Deterministic rational Padé-like damping strictly inside (0, 1) — finite across all dt.
+        let d = (CHAR_SELECT_TURNTABLE_DAMPING_PER_SEC * dt).max(0.0);
+        let decay = 1.0 / (1.0 + d + 0.5 * d * d);
+        let next_vel = self.angular_velocity_deg_per_sec * decay;
+        self.angular_velocity_deg_per_sec = if next_vel.is_finite()
+            && next_vel.abs() >= CHAR_SELECT_TURNTABLE_STOP_EPS_DEG_PER_SEC
+        {
+            next_vel.clamp(
+                -CHAR_SELECT_TURNTABLE_MAX_ANGULAR_VEL_DEG_PER_SEC,
+                CHAR_SELECT_TURNTABLE_MAX_ANGULAR_VEL_DEG_PER_SEC,
+            )
+        } else {
+            0.0
+        };
+        self.yaw_deg
+    }
+
+    /// Synchronizes this turntable's wrapped yaw offset into [`CharacterSelectState`].
+    pub fn apply_to_state(&self, state: &mut CharacterSelectState) {
+        if !state.cancelled && self.yaw_deg.is_finite() {
+            state.turntable_yaw_offset_deg = self.yaw_deg.rem_euclid(360.0);
+        }
+    }
+}
+
+/// Clean-room starter action-skill & archetype metadata card summary for Character Select
+/// (**UNVERIFIED** own-words host copy; zero verbatim Gearbox quotes per `AGENTS.md` rule 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StarterArchetypeCard {
+    pub class: VaultHunterClass,
+    pub display_name: &'static str,
+    pub class_title: &'static str,
+    pub archetype_tag: &'static str,
+    pub action_skill_name: &'static str,
+    pub role_summary: &'static str,
+    pub starter_trees: [&'static str; 3],
+    /// Relative onboarding complexity from `1` (straightforward) to `3` (technical; **UNVERIFIED**).
+    pub difficulty_rating: u8,
+}
+
+impl StarterArchetypeCard {
+    /// Returns the clean-room starter archetype card for `class` (**UNVERIFIED**).
+    pub const fn for_class(class: VaultHunterClass) -> Self {
+        let preview = class.podium_preview();
+        let (archetype_tag, role_summary, difficulty_rating) = match class {
+            VaultHunterClass::Siren => (
+                "Crowd Control / Support",
+                "Suspends a target in place to isolate threats, revive allies, and amplify elemental bursts.",
+                1,
+            ),
+            VaultHunterClass::Commando => (
+                "Tactical / Area Control",
+                "Deploys an automated gun emplacement to hold chokepoints and draw enemy fire.",
+                1,
+            ),
+            VaultHunterClass::Gunzerker => (
+                "Brawler / Sustained Fire",
+                "Dual-wields two equipped firearms simultaneously while regenerating health and ammo.",
+                2,
+            ),
+            VaultHunterClass::Assassin => (
+                "Precision / Stealth",
+                "Projects a holographic decoy and cloaks briefly to line up critical strikes or escape.",
+                3,
+            ),
+            VaultHunterClass::Mechromancer => (
+                "Summoner / Close-Mid",
+                "Calls in a floating combat drone to pressure targets while trading accuracy for raw damage.",
+                2,
+            ),
+            VaultHunterClass::Psycho => (
+                "Melee / High Risk",
+                "Charges into close quarters with melee frenzy and explosive health-swing recovery.",
+                3,
+            ),
+        };
+        Self {
+            class,
+            display_name: preview.display_name,
+            class_title: preview.class_title,
+            archetype_tag,
+            action_skill_name: preview.action_skill_name,
+            role_summary,
+            starter_trees: preview.skill_trees,
+            difficulty_rating,
+        }
+    }
+
+    /// Formats a concise one-line card header suitable for status bars and compact UI slots.
+    pub fn summary_line(&self) -> String {
+        format!(
+            "{} — {} ({}) | Skill: {}",
+            self.display_name, self.class_title, self.archetype_tag, self.action_skill_name
+        )
+    }
+}
+
+/// Convenience helper returning the clean-room [`StarterArchetypeCard`] for `class` (**UNVERIFIED**).
+pub const fn starter_archetype_card(class: VaultHunterClass) -> StarterArchetypeCard {
+    StarterArchetypeCard::for_class(class)
+}
+
+/// Returns clean-room starter archetype cards for all six Vault Hunter classes (**UNVERIFIED**).
+pub fn all_starter_archetype_cards() -> [StarterArchetypeCard; 6] {
+    VaultHunterClass::ALL.map(StarterArchetypeCard::for_class)
+}
+
+// ------------------------------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
