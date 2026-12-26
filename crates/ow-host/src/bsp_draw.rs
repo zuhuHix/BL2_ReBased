@@ -20,6 +20,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ow_assets::bsp::{BspSurfaceBatch, BspVertex};
@@ -715,9 +716,61 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 }
 "#;
 
+/// Pass-0 depth-only directional sun shadow-caster shader for BSP surface batches matching
+/// `crate::render`'s `shadow_globals_layout` (`@group(0) @binding(0)` 64-byte `mat4x4<f32>`)
+/// and `TerrainRenderer`'s `TERRAIN_SHADOW_SHADER` contract (**UNVERIFIED**).
+const BSP_SHADOW_SHADER: &str = r#"
+struct BspShadowGlobals {
+    light_view_proj: mat4x4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> shadow_globals: BspShadowGlobals;
+
+@vertex
+fn vs_shadow_bsp(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
+    return shadow_globals.light_view_proj * vec4<f32>(position, 1.0);
+}
+"#;
+
 /// Returns the BSP renderer WGSL shader source for validation and testing.
 pub fn bsp_wgsl_source() -> &'static str {
     SHADER
+}
+
+/// Returns the BSP Pass-0 depth-only directional shadow-caster WGSL shader source for validation
+/// and testing (**UNVERIFIED**).
+pub fn bsp_shadow_wgsl_source() -> &'static str {
+    BSP_SHADOW_SHADER
+}
+
+/// Returns `false` for BSP material paths clearly flagged as sky, translucent/transparent,
+/// glass, fogsheet, decal, portal, additive, or explicit no-shadow surfaces, and `true` for
+/// opaque architectural BSP brushes and untextured fallback geometry (**UNVERIFIED** host
+/// shadow-caster heuristic).
+pub fn bsp_material_casts_shadow(material_path: Option<&str>) -> bool {
+    let Some(path) = material_path else {
+        return true;
+    };
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("no_shadow")
+        || lower.contains("noshadow")
+        || lower.contains("castnoshadow")
+        || lower.contains("fogsheet")
+        || lower.contains("skybox")
+        || lower.contains("skydome")
+        || lower.contains("translucent")
+        || lower.contains("transparent")
+        || lower.contains("lightcone")
+        || lower.contains("light_cone")
+    {
+        return false;
+    }
+    for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if matches!(token, "sky" | "portal" | "decal" | "decals" | "glass" | "additive") {
+            return false;
+        }
+    }
+    true
 }
 
 /// Why BSP GPU upload or uniform packing failed.
@@ -1257,6 +1310,10 @@ pub struct BspMaterialInput {
     /// Optional explicit `(specular_scale, specular_power)` override clamped to
     /// `([0.0, 0.5], [4.0, 128.0])` (`None` keeps bit-identical legacy `0.12 / 24.0`; **UNVERIFIED**).
     pub specular_override: Option<(f32, f32)>,
+    /// Whether this BSP material batch casts real-time directional sun shadows into Pass 0
+    /// (`true` by default; `false` skips the batch in [`BspRenderer::draw_shadow_pass`];
+    /// **UNVERIFIED**).
+    pub cast_shadow: bool,
 }
 
 impl Default for BspMaterialInput {
@@ -1281,6 +1338,7 @@ impl BspMaterialInput {
             lightmap_uvs: None,
             ambient_occlusion_strength: 1.0,
             specular_override: None,
+            cast_shadow: true,
         }
     }
 
@@ -1304,6 +1362,7 @@ impl BspMaterialInput {
             lightmap_uvs: None,
             ambient_occlusion_strength: 1.0,
             specular_override: None,
+            cast_shadow: true,
         }
     }
 
@@ -1328,12 +1387,20 @@ impl BspMaterialInput {
             lightmap_uvs: None,
             ambient_occlusion_strength: 1.0,
             specular_override: None,
+            cast_shadow: true,
         }
     }
 
     /// Marks this BSP material batch as indoor `sun_occluded` (suppressing direct sun diffuse + specular).
     pub fn with_sun_occluded(mut self, sun_occluded: bool) -> Self {
         self.sun_occluded = sun_occluded;
+        self
+    }
+
+    /// Controls whether this BSP material batch casts real-time directional shadows in Pass 0
+    /// (`false` skips sky/translucent/no-shadow surfaces cleanly; **UNVERIFIED**).
+    pub fn with_cast_shadow(mut self, cast_shadow: bool) -> Self {
+        self.cast_shadow = cast_shadow;
         self
     }
 
@@ -2880,6 +2947,8 @@ pub struct BspUploadStats {
     /// Number of uploaded source batches marked `sun_occluded` (explicit or derived from cooked
     /// BSP lightmaps/shadowmaps).
     pub sun_occluded_batches: usize,
+    /// Number of uploaded source batches opted into Pass-0 directional shadow casting.
+    pub shadow_caster_batches: usize,
 }
 
 struct GpuBspMaterialSlot {
@@ -2887,6 +2956,7 @@ struct GpuBspMaterialSlot {
     tint: [f32; 3],
     effective_normal_strength: f32,
     sun_occluded: bool,
+    cast_shadow: bool,
     ao_strength: f32,
     specular_override: Option<(f32, f32)>,
 }
@@ -2896,6 +2966,7 @@ struct GpuBspBatch {
     index_buffer: wgpu::Buffer,
     index_count: u32,
     two_sided: bool,
+    cast_shadow: bool,
     source_batch_index: usize,
     material_group: Arc<wgpu::BindGroup>,
     lighting_group: Arc<wgpu::BindGroup>,
@@ -2915,11 +2986,16 @@ pub struct BspRenderer {
     format: wgpu::TextureFormat,
     pipeline_one_sided: wgpu::RenderPipeline,
     pipeline_two_sided: wgpu::RenderPipeline,
+    shadow_caster_pipeline: wgpu::RenderPipeline,
     globals_layout: wgpu::BindGroupLayout,
     camera_buffer: wgpu::Buffer,
     lighting_buffer: wgpu::Buffer,
     lights_buffer: wgpu::Buffer,
     shadow_buffer: wgpu::Buffer,
+    shadow_caster_buffer: wgpu::Buffer,
+    shadow_caster_group: wgpu::BindGroup,
+    last_shadow_caster_vp_bytes: Mutex<Option<[u8; 64]>>,
+    last_shadow_pass_drawn: AtomicBool,
     _fallback_shadow_tex: wgpu::Texture,
     fallback_shadow_view: wgpu::TextureView,
     fallback_shadow_sampler: wgpu::Sampler,
@@ -3040,6 +3116,8 @@ impl BspRenderer {
                 sm.validate()?;
             }
             mat.sun_occluded = derive_bsp_batch_sun_occluded(&mat, Some(batch));
+            let cast_shadow =
+                mat.cast_shadow && bsp_material_casts_shadow(batch.material_path.as_deref());
             let clusters = build_spatial_clusters(
                 orig_i,
                 batch,
@@ -3062,7 +3140,7 @@ impl BspRenderer {
                     });
                 }
             }
-            prepared.push((batch.two_sided, clusters, mat));
+            prepared.push((batch.two_sided, cast_shadow, clusters, mat));
         }
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -3207,6 +3285,84 @@ impl BspRenderer {
 
         let pipeline_one_sided = make_pipeline(false);
         let pipeline_two_sided = make_pipeline(true);
+
+        // Pass-0 directional sun shadow-caster pipeline matching `SceneRenderer`'s
+        // `shadow_opaque_pipeline` (`Depth32Float`, `LessEqual`, `cull_mode: None` so single-sided
+        // BSP walls, arches, roofs, and overhangs never leak sunlight from behind) and
+        // `TerrainRenderer`'s `@group(0) @binding(0)` 64-byte `light_view_proj` uniform + slope
+        // bias contract (`constant: 4`, `slope_scale: 2.5`; UNVERIFIED host shadow-bias tuning).
+        let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("bsp directional shadow shader"),
+            source: wgpu::ShaderSource::Wgsl(BSP_SHADOW_SHADER.into()),
+        });
+        let shadow_caster_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("bsp shadow caster globals layout"),
+                entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX)],
+            });
+        let shadow_caster_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("bsp shadow caster pipeline layout"),
+                bind_group_layouts: &[Some(&shadow_caster_layout)],
+                immediate_size: 0,
+            });
+        let shadow_caster_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("bsp directional shadow caster pipeline"),
+                layout: Some(&shadow_caster_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shadow_shader,
+                    entry_point: Some("vs_shadow_bsp"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: BSP_VERTEX_BYTES as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+                    })],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: FRONT_FACE,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: wgpu::DepthBiasState {
+                        constant: 4,
+                        slope_scale: 2.5,
+                        clamp: 0.0,
+                    },
+                }),
+                multisample: Default::default(),
+                fragment: None,
+                multiview_mask: None,
+                cache: None,
+            });
+        let mut initial_shadow_caster_bytes = [0u8; 64];
+        let mut sc_pos = 0usize;
+        for col in &Mat4::IDENTITY.cols {
+            for &v in col {
+                initial_shadow_caster_bytes[sc_pos..sc_pos + 4].copy_from_slice(&v.to_le_bytes());
+                sc_pos += 4;
+            }
+        }
+        let shadow_caster_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("bsp directional shadow caster vp"),
+            contents: &initial_shadow_caster_bytes,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let shadow_caster_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bsp directional shadow caster group"),
+            layout: &shadow_caster_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: shadow_caster_buffer.as_entire_binding(),
+            }],
+        });
 
         let camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("bsp camera"),
@@ -3366,7 +3522,9 @@ impl BspRenderer {
         let mut gpu_batches = Vec::with_capacity(prepared.len());
         let mut next_lighting_id = 1u32;
 
-        for (source_batch_index, (two_sided, clusters, mat)) in prepared.into_iter().enumerate() {
+        for (source_batch_index, (two_sided, cast_shadow, clusters, mat)) in
+            prepared.into_iter().enumerate()
+        {
             let diffuse_outcome = if let Some(gpu_tex) = &mat.diffuse_gpu {
                 upload_or_reuse_gpu(
                     device,
@@ -3595,11 +3753,15 @@ impl BspRenderer {
             if mat.sun_occluded {
                 stats.sun_occluded_batches += 1;
             }
+            if cast_shadow {
+                stats.shadow_caster_batches += 1;
+            }
             material_slots.push(GpuBspMaterialSlot {
                 material_buffer: mat_buffer,
                 tint: mat.tint,
                 effective_normal_strength,
                 sun_occluded: mat.sun_occluded,
+                cast_shadow,
                 ao_strength: mat.ambient_occlusion_strength,
                 specular_override: mat.specular_override,
             });
@@ -3629,6 +3791,7 @@ impl BspRenderer {
                     index_buffer,
                     index_count: cluster.packed.index_count,
                     two_sided,
+                    cast_shadow,
                     source_batch_index,
                     material_group: Arc::clone(&material_group),
                     lighting_group: Arc::clone(&lighting_group),
@@ -3643,11 +3806,16 @@ impl BspRenderer {
             format,
             pipeline_one_sided,
             pipeline_two_sided,
+            shadow_caster_pipeline,
             globals_layout,
             camera_buffer,
             lighting_buffer,
             lights_buffer,
             shadow_buffer,
+            shadow_caster_buffer,
+            shadow_caster_group,
+            last_shadow_caster_vp_bytes: Mutex::new(Some(initial_shadow_caster_bytes)),
+            last_shadow_pass_drawn: AtomicBool::new(false),
             _fallback_shadow_tex: fallback_shadow_tex,
             fallback_shadow_view,
             fallback_shadow_sampler,
@@ -3730,9 +3898,10 @@ impl BspRenderer {
     }
 
     /// Updates the directional sun shadow matrix and parameters
-    /// `[shadow_strength, depth_bias, inv_dim, active]`. Degrades safely to `1.0` sunlit fallback
-    /// whenever no shadow map is bound via [`Self::set_directional_shadow_map`] or when inputs
-    /// contain non-finite values (**UNVERIFIED**).
+    /// `[shadow_strength, depth_bias, inv_dim, active]`, and keeps the Pass-0 shadow-caster
+    /// light-space projection synchronized when `shadow_view_proj` is finite. Degrades safely to
+    /// `1.0` sunlit fallback whenever no shadow map is bound via [`Self::set_directional_shadow_map`]
+    /// or when inputs contain non-finite values (**UNVERIFIED**).
     pub fn set_directional_shadow(&mut self, shadow_view_proj: Mat4, shadow_params: [f32; 4]) {
         self.directional_shadow = (shadow_view_proj, shadow_params);
         let bytes = pack_directional_shadow_uniform(
@@ -3741,11 +3910,15 @@ impl BspRenderer {
             self.directional_shadow_bound,
         );
         self.queue.write_buffer(&self.shadow_buffer, 0, &bytes);
+        if shadow_view_proj.is_finite() {
+            self.write_shadow_caster_vp_bytes(&self.queue, &shadow_view_proj);
+        }
     }
 
     /// Writes directional sun shadow uniforms on an explicit `queue` using `&self` (mirrors
     /// [`crate::terrain_draw::TerrainRenderer::update_directional_shadow`]; degrades safely to
-    /// `1.0` sunlit fallback whenever no shadow map is bound or inputs are non-finite; **UNVERIFIED**).
+    /// `1.0` sunlit fallback whenever no shadow map is bound or inputs are non-finite, and keeps
+    /// the Pass-0 shadow-caster `light_view_proj` synchronized when finite; **UNVERIFIED**).
     pub fn update_directional_shadow(
         &self,
         queue: &wgpu::Queue,
@@ -3758,6 +3931,160 @@ impl BspRenderer {
             self.directional_shadow_bound,
         );
         queue.write_buffer(&self.shadow_buffer, 0, &bytes);
+        if shadow_view_proj.is_finite() {
+            self.write_shadow_caster_vp_bytes(queue, shadow_view_proj);
+        }
+    }
+
+    fn write_shadow_caster_vp_bytes(&self, queue: &wgpu::Queue, light_view_proj: &Mat4) {
+        if !light_view_proj.is_finite() {
+            return;
+        }
+        let mut bytes = [0u8; 64];
+        let mut pos = 0usize;
+        for col in &light_view_proj.cols {
+            for &v in col {
+                bytes[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+                pos += 4;
+            }
+        }
+        let mut guard = self
+            .last_shadow_caster_vp_bytes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref() != Some(&bytes) {
+            queue.write_buffer(&self.shadow_caster_buffer, 0, &bytes);
+            *guard = Some(bytes);
+        }
+    }
+
+    /// Updates the light-space view-projection matrix used by [`Self::draw_shadow_pass`] for
+    /// Pass-0 directional sun shadow casting (**UNVERIFIED**).
+    pub fn set_shadow_caster_view_proj(&self, queue: &wgpu::Queue, light_view_proj: &Mat4) {
+        self.write_shadow_caster_vp_bytes(queue, light_view_proj);
+    }
+
+    /// Number of uploaded GPU BSP clusters opted into Pass-0 directional shadow casting.
+    pub fn shadow_caster_batch_count(&self) -> usize {
+        self.batches.iter().filter(|b| b.cast_shadow).count()
+    }
+
+    /// Returns whether uploaded source batch `batch_index` casts Pass-0 directional shadows.
+    pub fn batch_cast_shadow(&self, batch_index: usize) -> Option<bool> {
+        self.materials.get(batch_index).map(|m| m.cast_shadow)
+    }
+
+    /// Updates whether uploaded source batch `batch_index` (and all its spatial clusters) casts
+    /// Pass-0 directional shadows. Returns `true` if `batch_index` is in bounds.
+    pub fn set_batch_cast_shadow(&mut self, batch_index: usize, cast_shadow: bool) -> bool {
+        let Some(slot) = self.materials.get_mut(batch_index) else {
+            return false;
+        };
+        slot.cast_shadow = cast_shadow;
+        for batch in &mut self.batches {
+            if batch.source_batch_index == batch_index {
+                batch.cast_shadow = cast_shadow;
+            }
+        }
+        true
+    }
+
+    /// Draws all shadow-casting BSP clusters (`cast_shadow == true`) into a caller-owned Pass-0
+    /// `Depth32Float` directional sun shadow render pass using the light-space projection last
+    /// written by [`Self::set_shadow_caster_view_proj`] or [`Self::update_directional_shadow`]
+    /// (**UNVERIFIED**).
+    ///
+    /// Clean no-op when no shadow-casting BSP batches are uploaded. Draws all active shadow-caster
+    /// clusters unconditionally (not camera-frustum culled) so off-screen walls, arches, roofs,
+    /// and overhangs cast shadows into the camera view.
+    pub fn draw_shadow_pass<'pass>(&'pass self, pass: &mut wgpu::RenderPass<'pass>) {
+        let _ = self.draw_shadow_pass_with_frustum(pass, None);
+    }
+
+    /// Draws shadow-casting BSP clusters (`cast_shadow == true`) intersecting `shadow_frustum`
+    /// (or all active casters when `None`) into a caller-owned Pass-0 `Depth32Float` directional
+    /// sun shadow render pass, returning the number of clusters drawn (**UNVERIFIED**).
+    pub fn draw_shadow_pass_with_frustum<'pass>(
+        &'pass self,
+        pass: &mut wgpu::RenderPass<'pass>,
+        shadow_frustum: Option<&Frustum>,
+    ) -> usize {
+        if self.batches.is_empty() {
+            return 0;
+        }
+        let mut bound = false;
+        let mut drawn = 0usize;
+        for batch in &self.batches {
+            if !batch.cast_shadow || batch.index_count == 0 {
+                continue;
+            }
+            if let Some(f) = shadow_frustum
+                && !batch.bounds.intersects_frustum(f)
+            {
+                continue;
+            }
+            if !bound {
+                pass.set_pipeline(&self.shadow_caster_pipeline);
+                pass.set_bind_group(0, &self.shadow_caster_group, &[]);
+                bound = true;
+            }
+            pass.set_vertex_buffer(0, batch.vertex_buffer.slice(..));
+            pass.set_index_buffer(batch.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(0..batch.index_count, 0, 0..1);
+            drawn += 1;
+        }
+        if drawn > 0 {
+            self.last_shadow_pass_drawn.store(true, Ordering::Relaxed);
+        }
+        drawn
+    }
+
+    /// Convenience helper that writes `light_view_proj`, opens a depth-only `Depth32Float`
+    /// directional shadow render pass on `shadow_depth_view` (`Clear(1.0)` when `clear` is `true`,
+    /// otherwise `Load`), and draws all shadow-casting BSP clusters via [`Self::draw_shadow_pass`]
+    /// (**UNVERIFIED**).
+    pub fn draw_shadow_pass_into(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        shadow_depth_view: &wgpu::TextureView,
+        light_view_proj: &Mat4,
+        clear: bool,
+    ) {
+        if self.batches.is_empty()
+            || (self.shadow_caster_batch_count() == 0 && !clear)
+            || !light_view_proj.is_finite()
+        {
+            return;
+        }
+        self.set_shadow_caster_view_proj(queue, light_view_proj);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("bsp directional shadow pass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: shadow_depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: if clear {
+                        wgpu::LoadOp::Clear(1.0)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        self.draw_shadow_pass(&mut pass);
+    }
+
+    /// Whether Pass 0 recorded at least one BSP shadow-caster draw on the most recent frame.
+    pub fn last_shadow_pass_drawn(&self) -> bool {
+        self.last_shadow_pass_drawn.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_last_shadow_pass_drawn(&self, drawn: bool) {
+        self.last_shadow_pass_drawn.store(drawn, Ordering::Relaxed);
     }
 
     /// Clears active directional sun shadow parameters back to `1.0` sunlit fallback while

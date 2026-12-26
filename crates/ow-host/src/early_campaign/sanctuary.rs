@@ -832,10 +832,11 @@ impl EarlyCampaignController {
                             Some("Report to Lt. Davis at the Sanctuary gate"),
                         );
                     }
+                    // UNVERIFIED: Angel Sanctuary arrival briefing cue.
                     self.queue_dialog_with_event(
                         "Angel",
                         "Echo-Angel",
-                        "[UNVERIFIED] Angel briefs the Vault Hunter on Sanctuary and the Crimson Raiders upon arrival.",
+                        "",
                         DialogDelivery {
                             is_echo: true,
                             priority: 87,
@@ -853,10 +854,11 @@ impl EarlyCampaignController {
                     if let Some(davis) = self.actors.iter_mut().find(|a| a.id == "lt_davis") {
                         davis.talk_timer_sec = constants::VO_SANCTUARY_DAVIS_MOONSHOTS_DURATION_SEC;
                     }
+                    // UNVERIFIED: Lt. Davis moonshot alert cue at Sanctuary gate.
                     self.queue_dialog_with_event(
                         "Lt. Davis",
                         "Echo-Generic",
-                        "[UNVERIFIED] Lt. Davis calls out warning as Hyperion moonshots strike outside Sanctuary.",
+                        "",
                         DialogDelivery {
                             is_echo: false,
                             priority: 86,
@@ -881,10 +883,11 @@ impl EarlyCampaignController {
                         davis.wave_timer_sec = 1.6;
                         davis.talk_timer_sec = constants::VO_SANCTUARY_DAVIS_OPEN_GATE_DURATION_SEC;
                     }
+                    // UNVERIFIED: Lt. Davis opens Sanctuary main gate cue.
                     self.queue_dialog_with_event(
                         "Lt. Davis",
                         "Echo-Generic",
-                        "[UNVERIFIED] Lt. Davis clears the Vault Hunter and opens the main Sanctuary gate.",
+                        "",
                         DialogDelivery {
                             is_echo: false,
                             priority: 87,
@@ -907,10 +910,11 @@ impl EarlyCampaignController {
                         unlocked_doors.push(tag.to_string());
                     }
                     if self.save.mark_story_flag(FLAG_SANCTUARY_ARRIVAL_VO_PLAYED) {
+                        // UNVERIFIED: Angel Sanctuary Plaza arrival cue.
                         self.queue_dialog_with_event(
                             "Angel",
                             "Echo-Angel",
-                            "[UNVERIFIED] Angel welcomes the Vault Hunter upon first arriving in Sanctuary Plaza.",
+                            "",
                             DialogDelivery {
                                 is_echo: true,
                                 priority: 88,
@@ -919,10 +923,11 @@ impl EarlyCampaignController {
                             Some(VO_SANCTUARY_FIRST_ARRIVAL),
                         );
                     }
+                    // UNVERIFIED: Sir Hammerlock Sanctuary Plaza greeting cue.
                     self.queue_dialog_with_event(
                         "Sir Hammerlock",
                         "Echo-SirHammerlock",
-                        "[UNVERIFIED] Sir Hammerlock welcomes the Vault Hunter to Sanctuary's hub.",
+                        "",
                         DialogDelivery {
                             is_echo: false,
                             priority: 72,
@@ -946,10 +951,11 @@ impl EarlyCampaignController {
                         let _ = doors.set_open_by_tag(tag, true);
                         unlocked_doors.push(tag.to_string());
                     }
+                    // UNVERIFIED: Handsome Jack Sanctuary ECHO broadcast cue.
                     self.queue_dialog_with_event(
                         "Handsome Jack",
                         "Echo-HandsomeJack",
-                        "[UNVERIFIED] Handsome Jack hijacks ECHO to taunt the Vault Hunter upon reaching Sanctuary.",
+                        "",
                         DialogDelivery {
                             is_echo: true,
                             priority: 92,
@@ -981,10 +987,11 @@ impl EarlyCampaignController {
                         let _ = doors.set_open_by_tag(tag, true);
                         unlocked_doors.push(tag.to_string());
                     }
+                    // UNVERIFIED: Scooter garage doors open / Plan B cue.
                     self.queue_dialog_with_event(
                         "Scooter",
                         "Echo-Scooter",
-                        "[UNVERIFIED] Scooter waves the Vault Hunter over as his garage doors roll open for Plan B.",
+                        "",
                         DialogDelivery {
                             is_echo: false,
                             priority: 85,
@@ -1038,10 +1045,11 @@ impl EarlyCampaignController {
                             )),
                         );
                     }
+                    // UNVERIFIED: Roland Crimson Raiders HQ briefing cue.
                     self.queue_dialog_with_event(
                         "Roland",
                         "Echo-Roland",
-                        "[UNVERIFIED] Roland briefs the Vault Hunter at Crimson Raiders HQ in Sanctuary.",
+                        "",
                         DialogDelivery {
                             is_echo: true,
                             priority: 90,
@@ -1049,10 +1057,11 @@ impl EarlyCampaignController {
                         },
                         Some(constants::VO_SANCTUARY_ROLAND_HQ),
                     );
+                    // UNVERIFIED: Sanctuary hub free-roam handoff cue.
                     self.queue_dialog_with_event(
                         "Marcus",
                         "Echo-Generic",
-                        "[UNVERIFIED] Sanctuary hub is open for free roam across Marcus, Zed, Moxxi, Scooter, Hammerlock, and Claptrap.",
+                        "",
                         DialogDelivery {
                             is_echo: false,
                             priority: 65,
@@ -1089,7 +1098,7 @@ impl EarlyCampaignController {
                 "sanctuary_npc_intro_vo_lt_davis",
                 "Lt. Davis",
                 "Echo-Generic",
-                "[UNVERIFIED] Lt. Davis greets the Vault Hunter at Sanctuary's main gate.",
+                "", // UNVERIFIED: Sanctuary Lt. Davis intro cue.
                 DialogDelivery {
                     is_echo: false,
                     priority: 76,
@@ -1101,7 +1110,7 @@ impl EarlyCampaignController {
                 "sanctuary_npc_intro_vo_roland",
                 "Roland",
                 "Echo-Roland",
-                "[UNVERIFIED] Roland briefs the Vault Hunter from Crimson Raiders HQ.",
+                "", // UNVERIFIED: Sanctuary Roland HQ intro cue.
                 DialogDelivery {
                     is_echo: true,
                     priority: 82,
@@ -1113,7 +1122,7 @@ impl EarlyCampaignController {
                 "sanctuary_npc_intro_vo_scooter",
                 "Scooter",
                 "Echo-Scooter",
-                "[UNVERIFIED] Scooter introduces his Sanctuary garage and Plan B.",
+                "", // UNVERIFIED: Sanctuary Scooter garage intro cue.
                 DialogDelivery {
                     is_echo: false,
                     priority: 78,
@@ -1125,7 +1134,7 @@ impl EarlyCampaignController {
                 "sanctuary_npc_intro_vo_dr_zed",
                 "Dr. Zed",
                 "Echo-Generic",
-                "[UNVERIFIED] Dr. Zed welcomes the Vault Hunter to his Sanctuary clinic.",
+                "", // UNVERIFIED: Sanctuary Dr. Zed clinic intro cue.
                 DialogDelivery {
                     is_echo: false,
                     priority: 75,
@@ -1137,7 +1146,7 @@ impl EarlyCampaignController {
                 "sanctuary_npc_intro_vo_tannis",
                 "Patricia Tannis",
                 "Echo-Generic",
-                "[UNVERIFIED] Patricia Tannis addresses the Vault Hunter inside Sanctuary HQ.",
+                "", // UNVERIFIED: Sanctuary Tannis HQ intro cue.
                 DialogDelivery {
                     is_echo: false,
                     priority: 75,
@@ -1149,7 +1158,7 @@ impl EarlyCampaignController {
                 "sanctuary_npc_intro_vo_marcus",
                 "Marcus",
                 "Echo-Generic",
-                "[UNVERIFIED] Marcus introduces his Sanctuary munitions shop.",
+                "", // UNVERIFIED: Sanctuary Marcus munitions intro cue.
                 DialogDelivery {
                     is_echo: false,
                     priority: 75,
@@ -1161,7 +1170,7 @@ impl EarlyCampaignController {
                 "sanctuary_npc_intro_vo_moxxi",
                 "Moxxi",
                 "Echo-Generic",
-                "[UNVERIFIED] Moxxi greets the Vault Hunter inside her Sanctuary bar.",
+                "", // UNVERIFIED: Sanctuary Moxxi bar intro cue.
                 DialogDelivery {
                     is_echo: false,
                     priority: 75,
@@ -1173,7 +1182,7 @@ impl EarlyCampaignController {
                 "sanctuary_npc_intro_vo_crazy_earl",
                 "Crazy Earl",
                 "Echo-Generic",
-                "[UNVERIFIED] Crazy Earl barks at the Vault Hunter from his Black Market door.",
+                "", // UNVERIFIED: Sanctuary Crazy Earl Black Market intro cue.
                 DialogDelivery {
                     is_echo: false,
                     priority: 74,
@@ -1185,7 +1194,7 @@ impl EarlyCampaignController {
                 "sanctuary_npc_intro_vo_lilith",
                 "Lilith",
                 "Echo-Generic",
-                "[UNVERIFIED] Lilith greets the Vault Hunter in Sanctuary.",
+                "", // UNVERIFIED: Sanctuary Lilith intro cue.
                 DialogDelivery {
                     is_echo: false,
                     priority: 76,
@@ -1197,7 +1206,7 @@ impl EarlyCampaignController {
                 "sanctuary_npc_intro_vo_hammerlock",
                 "Sir Hammerlock",
                 "Echo-SirHammerlock",
-                "[UNVERIFIED] Sir Hammerlock greets the Vault Hunter in Sanctuary.",
+                "", // UNVERIFIED: Sanctuary Sir Hammerlock intro cue.
                 DialogDelivery {
                     is_echo: false,
                     priority: 74,
@@ -1209,7 +1218,7 @@ impl EarlyCampaignController {
                 "sanctuary_npc_intro_vo_claptrap",
                 "Claptrap",
                 "Echo-Claptrap",
-                "[UNVERIFIED] Claptrap greets the Vault Hunter in Sanctuary Plaza.",
+                "", // UNVERIFIED: Sanctuary Claptrap intro cue.
                 DialogDelivery {
                     is_echo: false,
                     priority: 74,

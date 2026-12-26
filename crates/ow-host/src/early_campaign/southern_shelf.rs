@@ -708,10 +708,11 @@ impl EarlyCampaignController {
                 max_distance_uu: 3_000.0,
             });
             if self.save.mark_story_flag("ep2_vo_claptrap_eye_repaired") {
+                // UNVERIFIED: Claptrap reacts to Hammerlock's optic repair in Liar's Berg.
                 self.queue_dialog_with_event(
                     "Claptrap",
                     "Echo-Claptrap",
-                    "[UNVERIFIED] Claptrap reacts as Sir Hammerlock repairs his optics in Liar's Berg.",
+                    "",
                     DialogDelivery {
                         is_echo: false,
                         priority: 85,
@@ -764,7 +765,7 @@ impl EarlyCampaignController {
                 "ep2_vo_liars_berg_welcome",
                 "Claptrap",
                 "Echo-Claptrap",
-                "[UNVERIFIED] Claptrap welcomes the Vault Hunter to Southern Shelf and mentions Captain Flynt and his boat.",
+                "", // UNVERIFIED: Ch2 Southern Shelf arrival cue.
                 DialogDelivery {
                     is_echo: true,
                     priority: 82,
@@ -776,7 +777,7 @@ impl EarlyCampaignController {
                 "ep2_vo_claptrap_eye_repaired",
                 "Claptrap",
                 "Echo-Claptrap",
-                "[UNVERIFIED] Claptrap reacts as Sir Hammerlock repairs his optics in Liar's Berg.",
+                "", // UNVERIFIED: Ch2 Claptrap optic repair cue.
                 DialogDelivery {
                     is_echo: false,
                     priority: 85,
@@ -788,7 +789,7 @@ impl EarlyCampaignController {
                 "ep2_vo_hammerlock_berg_cleared",
                 "Sir Hammerlock",
                 "Echo-SirHammerlock",
-                "[UNVERIFIED] Sir Hammerlock acknowledges Liar's Berg is cleared and power can be restored.",
+                "", // UNVERIFIED: Ch2 Liar's Berg cleared objective cue.
                 DialogDelivery {
                     is_echo: true,
                     priority: 84,
@@ -800,7 +801,7 @@ impl EarlyCampaignController {
                 "ep2_vo_hammerlock_shield_gift",
                 "Sir Hammerlock",
                 "Echo-SirHammerlock",
-                "[UNVERIFIED] Sir Hammerlock remarks on providing a protective shield for the road ahead.",
+                "", // UNVERIFIED: Ch2 Hammerlock starter shield reward cue.
                 DialogDelivery {
                     is_echo: true,
                     priority: 83,
@@ -812,7 +813,7 @@ impl EarlyCampaignController {
                 "ep2_vo_claptrap_fuse_box",
                 "Claptrap",
                 "Echo-Claptrap",
-                "[UNVERIFIED] Claptrap points out the electric fence fuse box blocking the exit from Liar's Berg.",
+                "", // UNVERIFIED: Ch2 Liar's Berg fuse box objective cue.
                 DialogDelivery {
                     is_echo: true,
                     priority: 84,
@@ -824,7 +825,7 @@ impl EarlyCampaignController {
                 "ep2_vo_boom_bewm_defeat",
                 "Claptrap",
                 "Echo-Claptrap",
-                "[UNVERIFIED] Claptrap celebrates the defeat of Boom and Bewm at the gate.",
+                "", // UNVERIFIED: Ch2 Boom & Bewm defeat objective cue.
                 DialogDelivery {
                     is_echo: true,
                     priority: 88,
@@ -836,7 +837,7 @@ impl EarlyCampaignController {
                 "ep2_vo_flynt_ship_elevator",
                 "Claptrap",
                 "Echo-Claptrap",
-                "[UNVERIFIED] Claptrap calls out the power hoist leading up to Captain Flynt's ship.",
+                "", // UNVERIFIED: Ch2 Flynt ship hoist objective cue.
                 DialogDelivery {
                     is_echo: true,
                     priority: 86,
@@ -848,7 +849,7 @@ impl EarlyCampaignController {
                 "ep2_vo_board_claptrap_boat",
                 "Claptrap",
                 "Echo-Claptrap",
-                "[UNVERIFIED] Claptrap invites the Vault Hunter aboard his boat to depart for Three Horns Divide.",
+                "", // UNVERIFIED: Ch2 Claptrap boat departure objective cue.
                 DialogDelivery {
                     is_echo: true,
                     priority: 90,
@@ -1195,6 +1196,10 @@ impl EarlyCampaignController {
                 repairs += 1;
             }
             if self.save.mark_story_flag(FLAG_SOUTHERN_SHELF_EXIT_UNLOCKED) {
+                repairs += 1;
+            }
+            if self.save.mission_status(MISSION_BEST_MINION_EVER) != MissionSaveStatus::Completed {
+                self.save.complete_mission(MISSION_BEST_MINION_EVER);
                 repairs += 1;
             }
             for actor in &mut self.actors {

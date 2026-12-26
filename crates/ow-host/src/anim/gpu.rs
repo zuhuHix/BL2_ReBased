@@ -79,6 +79,12 @@ pub const DEFAULT_SKINNED_RIM_COLOR: [f32; 4] = [0.55, 0.72, 0.96, 1.0];
 /// viewmodels (arms and held weapons) stay crisp and fog-free while world actors and loot containers
 /// blend into scene fog (`UNVERIFIED` host heuristic).
 pub const SKINNED_HEIGHT_FOG_MIN_DIST_UU: f32 = 140.0;
+/// BasePass (`SkyLight + baked ambient`) linear HDR safety cap on skinned meshes (`UNVERIFIED` host ceiling).
+pub const SKINNED_BASEPASS_HDR_CAP: f32 = 4.0;
+/// Additive linear HDR headroom safety ceiling on skinned meshes (`>= TonemapperRange = 14.0`, `UNVERIFIED`
+/// host ceiling matching scene/VFX HDR parity so sun speculars, dynamic point/spot lights, and emissives preserve
+/// crisp linear HDR headroom without NaN/Inf/negative blowups).
+pub const SKINNED_HDR_CEILING: f32 = 16.0;
 /// Bytes of the per-section material uniform (27 `vec4<f32>` rows = 432 bytes).
 const MATERIAL_BYTES: u64 = 432;
 /// Default grazing-angle comic ink contour strength on skinned meshes (`UNVERIFIED` host stylized shading).
@@ -197,7 +203,7 @@ struct Globals {
     fog2_color_max: vec4<f32>,
     // x = fog2_start (uu), y = fog2_density (1/uu), z = fog2_height (world Z uu), w = fog2_height_falloff (1/uu)
     fog2_params: vec4<f32>,
-    // x = fog2_is_slab (0/1), y = fog2_extinction_distance (uu), z = is_story_actor (0/1), w = unused
+    // x = fog2_is_slab (0/1), y = fog2_extinction_distance (uu), z = is_story_actor (0/1), w = skip_inline_fog (0/1)
     fog2_extra: vec4<f32>,
     // Reserved uniform slot (unused: RE-Shader-1 confirmed zero compiled BL2 shaders bind RimShader_Color).
     rim_color: vec4<f32>,
@@ -417,6 +423,26 @@ fn compute_decal_uv(uv1: vec2<f32>, sp: vec4<f32>, rot: f32) -> vec2<f32> {
     return r * sp.xy + (vec2<f32>(1.0, 1.0) - sp.xy) * 0.5;
 }
 
+// Clean-room HDR headroom constants and finite NaN/Inf/negative sanitization (`UNVERIFIED` host parity).
+const SKINNED_BASEPASS_HDR_CAP: f32 = 4.0;
+const SKINNED_HDR_CEILING: f32 = 16.0;
+
+fn sanitize_nonneg_rgb(c: vec3<f32>) -> vec3<f32> {
+    let r = select(0.0, c.r, (c.r >= 0.0) && (c.r <= 1e30));
+    let g = select(0.0, c.g, (c.g >= 0.0) && (c.g <= 1e30));
+    let b = select(0.0, c.b, (c.b >= 0.0) && (c.b <= 1e30));
+    return vec3<f32>(r, g, b);
+}
+
+fn clamp_hdr_rgb(c: vec3<f32>, ceiling: f32) -> vec3<f32> {
+    let clean = sanitize_nonneg_rgb(c);
+    let peak = max(clean.r, max(clean.g, clean.b));
+    if (peak > ceiling) {
+        return clean * (ceiling / peak);
+    }
+    return clean;
+}
+
 // Clean-room multi-layer UE3 Height Fog matching `crate::render` (`UNVERIFIED` host approximation).
 const SLAB_TAPER_RATE: f32 = 1.0 / 900.0;
 
@@ -433,7 +459,7 @@ fn eval_height_fog_factor(
     is_slab: f32,
     extinction_dist: f32,
 ) -> f32 {
-    if (fog_max <= 0.0 || dist <= fog_start) {
+    if (!(fog_max > 0.0) || !(dist > fog_start)) {
         return 0.0;
     }
     let eff_dist = select(dist, min(dist, extinction_dist), extinction_dist > fog_start);
@@ -531,6 +557,9 @@ struct CombinedFog {
 };
 
 fn eval_combined_height_fog(eye_z: f32, frag_z: f32, dist: f32, ray_dir: vec3<f32>) -> CombinedFog {
+    if (globals.fog2_extra.w > 0.5) {
+        return CombinedFog(0.0, globals.fog_color.rgb);
+    }
     let fog_start = globals.sun_dir.w;
     let fog_end = globals.sun.w;
     let fog_max = clamp(globals.sky_upper.w, 0.0, 1.0);
@@ -926,7 +955,11 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let is_creature_masks = material.mg_flags.x > 0.5 && material.mg_flags.y > 0.5 && masks_horiz;
     let crevice_ambient = select(1.0, mix(1.0, 0.78, creature_low_mask), is_creature_masks);
     let sun_exposed = sun * globals.params.x;
-    let eff_light = max(eff_light_raw - sun_exposed, vec3<f32>(0.0)) * crevice_ambient + sun_exposed;
+    let ambient_base = clamp_hdr_rgb(
+        max(eff_light_raw - sun_exposed, vec3<f32>(0.0)) * crevice_ambient,
+        SKINNED_BASEPASS_HDR_CAP,
+    );
+    let eff_light = ambient_base + clamp_hdr_rgb(sun_exposed, SKINNED_HDR_CEILING);
 
     // Compiled BL2 `FGPUSkinVertexFactory` Phong specular (`R.L`) + bevel/silhouette ink contours (UNVERIFIED).
     // `RimShader_Color` Fresnel rim lighting is removed on skinned actors (zero compiled BL2 shaders bind it).
@@ -995,16 +1028,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                         * spec_tint,
                     vec3<f32>(0.0),
                 );
-                // Chroma-preserving soft-knee shoulder above 0.85 linear so metallic gun receivers and
-                // creature specular lobes keep paint tint without white clipping (`UNVERIFIED`).
-                let mg_spec_peak = max(raw_mg_spec.r, max(raw_mg_spec.g, raw_mg_spec.b));
-                if (mg_spec_peak > 0.85) {
-                    let excess = mg_spec_peak - 0.85;
-                    let soft = 0.85 + excess / (1.0 + excess * 0.65);
-                    spec_rgb = raw_mg_spec * (soft / mg_spec_peak);
-                } else {
-                    spec_rgb = raw_mg_spec;
-                }
+                // Hue-preserving linear HDR specular headroom up to `SKINNED_HDR_CEILING` (16.0; `UNVERIFIED`).
+                spec_rgb = clamp_hdr_rgb(raw_mg_spec, SKINNED_HDR_CEILING);
                 dyn_spec_pow = spec_pow;
                 dyn_spec_scale = mg_spec_factor;
                 dyn_spec_tint = spec_tint;
@@ -1030,14 +1055,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                         * spec_tint,
                     vec3<f32>(0.0),
                 );
-                let std_spec_peak = max(raw_std_spec.r, max(raw_std_spec.g, raw_std_spec.b));
-                if (std_spec_peak > 0.85) {
-                    let excess = std_spec_peak - 0.85;
-                    let soft = 0.85 + excess / (1.0 + excess * 0.65);
-                    spec_rgb = raw_std_spec * (soft / std_spec_peak);
-                } else {
-                    spec_rgb = raw_std_spec;
-                }
+                spec_rgb = clamp_hdr_rgb(raw_std_spec, SKINNED_HDR_CEILING);
                 dyn_spec_pow = spec_pow;
                 dyn_spec_scale = std_spec_factor;
                 dyn_spec_tint = spec_tint;
@@ -1170,20 +1188,21 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             }
         }
         let exposure = max(globals.params.x, 0.0);
-        let dyn_exposed = dynamic_sum * exposure;
-        let dyn_soft = dyn_exposed / (vec3<f32>(1.0) + dyn_exposed * 0.35);
-        let static_exposed = static_sum * (exposure * 0.24);
-        let static_soft = static_exposed / (vec3<f32>(1.0) + static_exposed * 1.15);
-        dyn_light_rgb = dyn_soft + static_soft;
+        // Preserve full linear HDR headroom up to `SKINNED_HDR_CEILING` (16.0) for true dynamic
+        // lights (lanterns, muzzle flashes, flames) while keeping baked static fill bounded by
+        // `SKINNED_BASEPASS_HDR_CAP` (4.0; `UNVERIFIED`).
+        let dyn_exposed = clamp_hdr_rgb(dynamic_sum * exposure, SKINNED_HDR_CEILING);
+        let static_exposed = clamp_hdr_rgb(static_sum * (exposure * 0.24), SKINNED_BASEPASS_HDR_CAP);
+        dyn_light_rgb = clamp_hdr_rgb(dyn_exposed + static_exposed, SKINNED_HDR_CEILING);
         if (has_eye && dyn_spec_scale > 0.0) {
             let raw_dyn_spec = (dynamic_spec_sum + static_spec_sum * 0.25)
                 * (exposure * dyn_spec_scale)
                 * dyn_spec_tint;
-            dyn_spec_rgb = raw_dyn_spec / (vec3<f32>(1.0) + raw_dyn_spec * 0.35);
+            dyn_spec_rgb = clamp_hdr_rgb(raw_dyn_spec, SKINNED_HDR_CEILING);
         }
     }
 
-    // Emissive glow: hue-preserving HDR boost (> 1.0 linear ready for bloom, crisp in SDR; UNVERIFIED).
+    // Emissive glow: hue-preserving linear HDR headroom up to `SKINNED_HDR_CEILING` (16.0; `UNVERIFIED`).
     // On Master_Gun without a separate emissive texture, p_NormalScopesEmissive.b masks p_EmissiveColor.
     let emis_scale = max(globals.color.w, 0.0);
     var emis_rgb = vec3<f32>(0.0, 0.0, 0.0);
@@ -1191,9 +1210,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         if (material.mg_flags.x > 0.5 && material.flags.z <= 0.5) {
             if (masks_horiz) {
                 // Master_Creature emissive: soften low-res UV/BC1 mask bleed on `light_mask.b` with
-                // a wider quadratic soft-knee ramp before multiplying `p_EmissiveColor` and cap
-                // extreme HDR spikes so thin mask seams never blow out into hard stair-stepped red
-                // squares in close-ups (UNVERIFIED).
+                // a wider quadratic soft-knee ramp before multiplying `p_EmissiveColor`, preserving
+                // linear HDR headroom up to `SKINNED_HDR_CEILING` (16.0) while suppressing seam bleed
+                // (`UNVERIFIED`).
                 let mask_b = smoothstep(0.22, 0.72, light_mask.b);
                 let emis_w = mask_b * mask_b;
                 let emis_diff = select(vec3<f32>(1.0), diff_sample.rgb, material.flags.x > 0.5);
@@ -1201,33 +1220,15 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                     material.emissive_and_clip.rgb * emis_diff * emis_w * emis_scale,
                     vec3<f32>(0.0),
                 );
-                let peak_e = max(raw_mg_emis.r, max(raw_mg_emis.g, raw_mg_emis.b));
-                if (peak_e > 0.85) {
-                    let capped_peak = min(0.85 + (peak_e - 0.85) * 0.20, 1.35);
-                    emis_rgb = raw_mg_emis * (capped_peak / peak_e);
-                } else {
-                    emis_rgb = raw_mg_emis;
-                }
+                emis_rgb = clamp_hdr_rgb(raw_mg_emis, SKINNED_HDR_CEILING);
             } else if (material.flags.y > 0.5) {
                 let raw_mg_emis = max(material.emissive_and_clip.rgb * norm_sample.b * emis_scale, vec3<f32>(0.0));
-                let boosted = raw_mg_emis * 1.25;
-                let peak_e = max(boosted.r, max(boosted.g, boosted.b));
-                if (peak_e > 2.0) {
-                    emis_rgb = boosted * (min(2.0 + (peak_e - 2.0) * 0.42, 8.0) / peak_e);
-                } else {
-                    emis_rgb = boosted;
-                }
+                emis_rgb = clamp_hdr_rgb(raw_mg_emis * 1.25, SKINNED_HDR_CEILING);
             }
         } else {
             let emis_tex = select(vec3<f32>(1.0, 1.0, 1.0), emis_sample, material.flags.z > 0.5);
             let raw_emis = max(emis_tex * material.emissive_and_clip.rgb * emis_scale, vec3<f32>(0.0));
-            let boosted = raw_emis * 1.15;
-            let peak_e = max(boosted.r, max(boosted.g, boosted.b));
-            if (peak_e > 1.6) {
-                emis_rgb = boosted * (min(1.6 + (peak_e - 1.6) * 0.42, 8.0) / peak_e);
-            } else {
-                emis_rgb = boosted;
-            }
+            emis_rgb = clamp_hdr_rgb(raw_emis * 1.15, SKINNED_HDR_CEILING);
         }
     }
 
@@ -1331,9 +1332,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
     // World height fog gated on `eye_dist > 140.0` so first-person arms/weapons NEVER fog while
     // world actors and loot containers blend naturally into the active map's mist (UNVERIFIED).
+    // Skipped cleanly when `globals.fog2_extra.w > 0.5` (`skip_inline_fog`, active when fullscreen
+    // `HeightFog` pass handles world fog) to prevent double-fogging on skinned characters.
+    let skip_inline_fog = globals.fog2_extra.w > 0.5;
     let fog_max = clamp(globals.sky_upper.w, 0.0, 1.0);
     let fog2_max = clamp(globals.fog2_color_max.w, 0.0, 1.0);
-    if (has_eye && (fog_max > 0.0 || fog2_max > 0.0) && eye_dist > 140.0) {
+    if (!skip_inline_fog && has_eye && (fog_max > 0.0 || fog2_max > 0.0) && eye_dist > 140.0) {
         let fog = eval_combined_height_fog(globals.camera_pos.z, in.world_pos.z, eye_dist, -v_dir);
         if (fog.factor > 0.0) {
             // `globals.fog_color` carries un-exposed HDR horizon mist boosted for luminous arctic
@@ -1376,6 +1380,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             out_rgb = mix(out_rgb, final_fog_rgb, story_factor);
         }
     }
+    out_rgb = clamp_hdr_rgb(out_rgb, SKINNED_HDR_CEILING);
     return vec4<f32>(out_rgb, 1.0);
 }
 "#;
@@ -3784,6 +3789,7 @@ pub struct SkinnedMesh {
     depth: Option<(wgpu::TextureView, u32, u32)>,
     color: [f32; 3],
     height_fog: Option<crate::render::FogParams>,
+    skip_inline_fog: bool,
     rim_color: Option<[f32; 4]>,
     emissive_scale: f32,
     foot_ground_z: Option<f32>,
@@ -3920,6 +3926,7 @@ impl SkinnedMesh {
             depth: None,
             color: SKIN_COLOR,
             height_fog: None,
+            skip_inline_fog: false,
             rim_color: None,
             emissive_scale: 1.0,
             foot_ground_z: None,
@@ -4445,6 +4452,18 @@ impl SkinnedMesh {
         self.height_fog = fog;
     }
 
+    /// Enables or disables skipping inline height fog in the skinned fragment shader (`true` when
+    /// the fullscreen `HeightFog` pass is active, preventing double-fogging on skinned characters;
+    /// `false` by default for standalone inline fog; **UNVERIFIED**).
+    pub fn set_skip_inline_fog(&mut self, skip: bool) {
+        self.skip_inline_fog = skip;
+    }
+
+    /// Returns whether inline height fog is skipped for this skinned mesh.
+    pub fn skip_inline_fog(&self) -> bool {
+        self.skip_inline_fog
+    }
+
     /// Sets an explicit linear RGB grazing rim colour `[r, g, b, blend_weight]` (`None` inherits
     /// `lighting.rim_color()` or [`DEFAULT_SKINNED_RIM_COLOR`]; **UNVERIFIED**).
     pub fn set_rim_color(&mut self, rim_color: Option<[f32; 4]>) {
@@ -4612,32 +4631,40 @@ impl SkinnedMesh {
             None => (0.0f32, 0.0f32),
         };
 
+        let clean_nonneg = |v: f32| if v.is_finite() && v >= 0.0 { v } else { 0.0 };
+        let clean_finite = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let clean_twilight = if twilight.is_finite() {
+            twilight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
         let mut globals = palette_bytes(std::slice::from_ref(view_proj));
         globals.extend(floats(&[
-            lighting.sun_direction[0],
-            lighting.sun_direction[1],
-            lighting.sun_direction[2],
+            clean_finite(lighting.sun_direction[0]),
+            clean_finite(lighting.sun_direction[1]),
+            clean_finite(lighting.sun_direction[2]),
             fog.start,
-            lighting.sun[0],
-            lighting.sun[1],
-            lighting.sun[2],
+            clean_nonneg(lighting.sun[0]),
+            clean_nonneg(lighting.sun[1]),
+            clean_nonneg(lighting.sun[2]),
             fog.end,
-            lighting.sky_upper[0],
-            lighting.sky_upper[1],
-            lighting.sky_upper[2],
+            clean_nonneg(lighting.sky_upper[0]),
+            clean_nonneg(lighting.sky_upper[1]),
+            clean_nonneg(lighting.sky_upper[2]),
             fog.max_opacity,
-            lighting.sky_lower[0],
-            lighting.sky_lower[1],
-            lighting.sky_lower[2],
+            clean_nonneg(lighting.sky_lower[0]),
+            clean_nonneg(lighting.sky_lower[1]),
+            clean_nonneg(lighting.sky_lower[2]),
             fog.height,
-            lighting.exposure,
+            clean_nonneg(lighting.exposure),
             fog.density,
             fog.height_falloff,
             fog.inscatter_strength,
-            self.color[0],
-            self.color[1],
-            self.color[2],
-            self.emissive_scale,
+            clean_nonneg(self.color[0]),
+            clean_nonneg(self.color[1]),
+            clean_nonneg(self.color[2]),
+            clean_nonneg(self.emissive_scale),
             eye[0],
             eye[1],
             eye[2],
@@ -4649,7 +4676,7 @@ impl SkinnedMesh {
             if fog.is_slab { 1.0 } else { 0.0 },
             foot_z,
             foot_en,
-            twilight,
+            clean_twilight,
             fog2.map_or(0.0, |l| l.color[0]),
             fog2.map_or(0.0, |l| l.color[1]),
             fog2.map_or(0.0, |l| l.color[2]),
@@ -4661,7 +4688,7 @@ impl SkinnedMesh {
             fog2.map_or(0.0, |l| if l.is_slab { 1.0 } else { 0.0 }),
             fog2.map_or(0.0, |l| l.extinction_distance),
             if is_story_actor { 1.0 } else { 0.0 },
-            0.0,
+            if self.skip_inline_fog { 1.0 } else { 0.0 },
             rim_color[0],
             rim_color[1],
             rim_color[2],
@@ -6368,15 +6395,15 @@ pub(crate) mod sky_balance_tests {
             "skinned shader must suppress grazing silhouette double-inking on story actors while keeping interior bevel_ink"
         );
 
-        // 3. Master_Creature light_mask.b widened quadratic soft-knee gating + softened peak cap.
+        // 3. Master_Creature light_mask.b widened quadratic soft-knee gating + linear HDR headroom ceiling (16.0).
         assert!(
             SHADER.contains("let mask_b = smoothstep(0.22, 0.72, light_mask.b);")
                 && SHADER.contains("let emis_w = mask_b * mask_b;")
-                && SHADER.contains("let capped_peak = min(0.85 + (peak_e - 0.85) * 0.20, 1.35);"),
-            "Master_Creature emissive must gate close-up mask seams with smoothstep(0.22, 0.72, light_mask.b)^2 and cap spikes at 1.35"
+                && SHADER.contains("emis_rgb = clamp_hdr_rgb(raw_mg_emis, SKINNED_HDR_CEILING);"),
+            "Master_Creature emissive must gate close-up mask seams with smoothstep(0.22, 0.72, light_mask.b)^2 and preserve HDR headroom up to 16.0"
         );
 
-        // Numeric check of widened soft-knee smoothstep(0.22, 0.72, mask_b)^2 gating and 1.35 peak cap.
+        // Numeric check of widened soft-knee smoothstep(0.22, 0.72, mask_b)^2 gating and 16.0 HDR ceiling.
         let smoothstep = |edge0: f32, edge1: f32, x: f32| -> f32 {
             let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
             t * t * (3.0 - 2.0 * t)
@@ -6386,9 +6413,8 @@ pub(crate) mod sky_balance_tests {
             let emis_w = mask_b * mask_b;
             let raw = emissive_rgb.map(|c| (c * emis_w).max(0.0));
             let peak = raw[0].max(raw[1]).max(raw[2]);
-            if peak > 0.85 {
-                let capped = (0.85 + (peak - 0.85) * 0.20).min(1.35);
-                raw.map(|c| c * (capped / peak))
+            if peak > SKINNED_HDR_CEILING {
+                raw.map(|c| c * (SKINNED_HDR_CEILING / peak))
             } else {
                 raw
             }
@@ -6405,9 +6431,12 @@ pub(crate) mod sky_balance_tests {
         let mid = eval_creature_emissive([1.5, 0.2, 0.1], 0.47);
         assert!((mid[0] - 0.375).abs() < 1e-3, "mid ramp got {mid:?}");
 
-        // Genuine emissive mask (>= 0.72) stays vivid while extreme spikes cap cleanly at 1.35.
+        // Genuine emissive mask (>= 0.72) preserves linear HDR headroom while extreme spikes cap cleanly at 16.0.
         let spike = eval_creature_emissive([30.0, 1.5, 0.5], 0.85);
-        assert!((spike[0] - 1.35).abs() < 1e-5, "spike peak must cap at 1.35, got {spike:?}");
+        assert!(
+            (spike[0] - SKINNED_HDR_CEILING).abs() < 1e-5,
+            "spike peak must cap at {SKINNED_HDR_CEILING}, got {spike:?}"
+        );
         assert!(spike[0] > spike[1] && spike[1] > spike[2], "cap must preserve hue: {spike:?}");
 
         // Numeric check: lifted twilight fill increases ambient energy by ~+35% on twilight sky
@@ -7610,11 +7639,11 @@ mod template_cull_lod_batch_tests {
             "every runtime pow() in SHADER must guard its base with max(..., 1e-6)"
         );
 
-        // Direct specular soft-knee highlight shoulder above 0.85 linear preserves paint tint.
+        // Direct specular preserves hue-preserving linear HDR headroom up to `SKINNED_HDR_CEILING` (16.0).
         assert!(
-            SHADER.contains("if (mg_spec_peak > 0.85)")
-                && SHADER.contains("if (std_spec_peak > 0.85)"),
-            "direct specular on Master_Gun and standard skinned materials must soft-compress spikes above 0.85"
+            SHADER.contains("spec_rgb = clamp_hdr_rgb(raw_mg_spec, SKINNED_HDR_CEILING);")
+                && SHADER.contains("spec_rgb = clamp_hdr_rgb(raw_std_spec, SKINNED_HDR_CEILING);"),
+            "direct specular on Master_Gun and standard skinned materials must clamp hue-preservingly at SKINNED_HDR_CEILING"
         );
 
         // Blizzard HDR fog peak shoulder & blue balance keep Master_Creature / Master_Character legible

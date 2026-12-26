@@ -5654,10 +5654,108 @@ impl PlayWorld {
         let exact_fov = zoom_fov_for_sight_and_manufacturer(family, mfr_ref, sight);
         self.ads_state.set_zoom_fov_deg(exact_fov);
         self.sync_active_weapon_manufacturer_feel();
+        self.sync_muzzle_kick_spring_for_active_manufacturer();
         self.last_ads_weapon_key = self
             .loadout
             .as_ref()
             .map(|lo| (self.loadout_revision, lo.active_index()));
+    }
+
+    /// Re-calibrates [`Self::muzzle_kick_spring`] via `#1495`'s
+    /// [`crate::viewmodel::MuzzleKickSpring::for_manufacturer_name`] so all 8 BL2 manufacturers
+    /// feel distinct live in `--play` whenever equipped weapons switch (`UNVERIFIED` host feel).
+    pub(super) fn sync_muzzle_kick_spring_for_active_manufacturer(&mut self) {
+        let family = self.active_weapon_family();
+        let vm_class = crate::viewmodel::WeaponViewmodelClass::from_family(family);
+        let manufacturer = self
+            .loadout
+            .as_ref()
+            .and_then(PlayLoadout::active_slot)
+            .map(|s| s.manufacturer.as_str())
+            .map(str::trim)
+            .filter(|m| !m.is_empty());
+        self.muzzle_kick_spring =
+            crate::viewmodel::MuzzleKickSpring::for_manufacturer_name(vm_class, manufacturer);
+        self.last_muzzle_kick_offset = ([0.0; 3], [0.0; 3]);
+    }
+
+    /// Read-only access to the active weapon's [`crate::viewmodel::MuzzleKickSpring`]
+    /// (`UNVERIFIED` host gun-feel presentation).
+    pub fn muzzle_kick_spring(&self) -> &crate::viewmodel::MuzzleKickSpring {
+        &self.muzzle_kick_spring
+    }
+
+    /// Triggers one arms action onto `arms` using `#1495`'s graceful missing-clip fallback
+    /// helpers ([`crate::anim::arms::Arms::trigger_reload_or_fallback`] /
+    /// [`crate::anim::arms::Arms::trigger_action_or_fallback`]) so missing optional clips never
+    /// abort reload/equip/melee/Phaselock in `--play` (`UNVERIFIED` host fallback).
+    pub fn apply_snapshot_arms_action_or_fallback(
+        arms: &mut crate::anim::arms::Arms,
+        action: ArmsAction,
+        reload_duration_secs: Option<f32>,
+    ) -> crate::anim::arms::ArmsActionFallbackOutcome {
+        if action == ArmsAction::Reload
+            && let Some(dur) = reload_duration_secs.filter(|d| d.is_finite() && *d > 0.0)
+        {
+            arms.trigger_reload_or_fallback(dur)
+        } else {
+            arms.trigger_action_or_fallback(action)
+        }
+    }
+
+    /// Triggers one arms action onto `layer` using `#1495`'s graceful missing-clip fallback
+    /// helpers ([`crate::anim::arms::ArmsLayer::trigger_reload_or_fallback`] /
+    /// [`crate::anim::arms::ArmsLayer::trigger_action_or_fallback`]; `UNVERIFIED` host fallback).
+    pub fn apply_snapshot_arms_layer_action_or_fallback(
+        layer: &mut crate::anim::arms::ArmsLayer,
+        action: ArmsAction,
+        reload_duration_secs: Option<f32>,
+    ) -> crate::anim::arms::ArmsActionFallbackOutcome {
+        if action == ArmsAction::Reload
+            && let Some(dur) = reload_duration_secs.filter(|d| d.is_finite() && *d > 0.0)
+        {
+            layer.trigger_reload_or_fallback(dur)
+        } else {
+            layer.trigger_action_or_fallback(action)
+        }
+    }
+
+    /// Dispatches `snapshot.arms_action` (with `snapshot.active_reload_duration_secs`) into
+    /// `arms` via `#1495`'s graceful missing-clip fallback helpers, suppressing unarmed
+    /// `Fire`/`Reload` actions (`UNVERIFIED` host fallback).
+    pub fn dispatch_snapshot_arms_or_fallback(
+        &self,
+        snapshot: &Snapshot,
+        arms: &mut crate::anim::arms::Arms,
+    ) -> Option<crate::anim::arms::ArmsActionFallbackOutcome> {
+        let action = snapshot.arms_action?;
+        if self.is_unarmed() && matches!(action, ArmsAction::Fire | ArmsAction::Reload) {
+            return None;
+        }
+        Some(Self::apply_snapshot_arms_action_or_fallback(
+            arms,
+            action,
+            snapshot.active_reload_duration_secs,
+        ))
+    }
+
+    /// Dispatches `snapshot.arms_action` (with `snapshot.active_reload_duration_secs`) into
+    /// `layer` via `#1495`'s graceful missing-clip fallback helpers, suppressing unarmed
+    /// `Fire`/`Reload` actions (`UNVERIFIED` host fallback).
+    pub fn dispatch_snapshot_arms_layer_or_fallback(
+        &self,
+        snapshot: &Snapshot,
+        layer: &mut crate::anim::arms::ArmsLayer,
+    ) -> Option<crate::anim::arms::ArmsActionFallbackOutcome> {
+        let action = snapshot.arms_action?;
+        if self.is_unarmed() && matches!(action, ArmsAction::Fire | ArmsAction::Reload) {
+            return None;
+        }
+        Some(Self::apply_snapshot_arms_layer_action_or_fallback(
+            layer,
+            action,
+            snapshot.active_reload_duration_secs,
+        ))
     }
 
     pub(super) fn sync_active_slot_ammo(&mut self, in_clip: Option<i32>, total_ammo: Option<i32>) {

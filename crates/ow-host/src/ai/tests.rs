@@ -1550,3 +1550,81 @@ fn knockback_impulse_and_radial_blast_displace_respect_walls_and_decay_cleanly()
     assert_eq!(rad_dir.enemy(locked_id).unwrap().knockback_velocity_uu_s, [0.0, 0.0, 0.0]);
     assert_eq!(rad_dir.enemy(far_id).unwrap().knockback_velocity_uu_s, [0.0, 0.0, 0.0]);
 }
+
+#[test]
+fn wave33_non_finite_leap_cryo_and_wwise_route_guards() {
+    // 1. Non-finite Bl2FixedSpeedArc inputs clamp safely to finite defaults.
+    let bad_arc = Bl2FixedSpeedArc {
+        initial_velocity: [f64::NAN, f64::INFINITY, 0.0],
+        flight_time_sec: f64::NAN,
+        gravity_uu_s2: f64::NEG_INFINITY,
+        custom_gravity_scale: 1.0,
+        launch_angle_rad: 0.5,
+        apex_height_above_origin_uu: 100.0,
+    };
+    let (vel, g, t) = clamp_leap_arc_to_physical_bounds([0.0, 0.0, 0.0], [100.0, 0.0, 0.0], bad_arc);
+    assert!(vel.iter().all(|c| c.is_finite()) && g.is_finite() && t.is_finite());
+    assert!(g >= AI_GRAVITY_UU_S2 && t > 0.0);
+
+    // 2. Bad Maw gatekeeper spec sanitizes non-finite anchor and creates boss + Merry Midgets.
+    let spec = bad_maw_gatekeeper_encounter_spec([f64::NAN, 0.0, 0.0], 0);
+    assert_eq!(spec.encounter_tag, "bad_maw_gatekeeper");
+    assert_eq!(spec.initial_wave.len(), 4);
+    assert!(spec.initial_wave.iter().all(|s| s.location.iter().all(|c| c.is_finite())));
+    assert!(spec.initial_wave.iter().all(|s| s.level == 1));
+    assert_eq!(spec.reinforcement_waves.len(), 1);
+
+    // 3. NaN cryo slow factor never poisons effective_move_speed_uu.
+    let mut dir = WorldEncounterDirector::new(vec![], 3301);
+    let eid = dir
+        .spawn_scripted_enemy(
+            ScriptedEnemySpawn {
+                scripted_id: "synth_cryo_nan".to_string(),
+                level_name: "Ice_P".to_string(),
+                location: [0.0, 0.0, 0.0],
+                yaw_deg: 0.0,
+                archetype: WorldEnemyKind::PsychoMelee,
+                level: 2,
+                max_hp_override: Some(200.0),
+                max_shield_override: Some(0.0),
+                display_name_override: Some("Bandit Psycho".to_string()),
+                boss_id: None,
+                encounter_tag: None,
+                blueprint: None,
+            },
+            None,
+        )
+        .unwrap();
+    let e = dir.enemy(eid).unwrap();
+    assert!(e.effective_move_speed_uu().is_finite());
+    assert!(e.effective_move_speed_uu() > 0.0);
+
+    // 4. Clean-room Wwise bark routing metadata distinguishes boss vs standard voices.
+    let boss_route = wwise_route_for_bark(
+        EnemyBarkVoiceProfile::BossBadMaw,
+        EnemyCombatBarkKind::BossPhaseShift,
+        true,
+    );
+    assert_eq!(boss_route.wwise_bus, "bus_vo_boss");
+    assert_eq!(boss_route.voice_bank_tag, "vo_boss_bad_maw");
+    assert_eq!(boss_route.cue_id, "bark.boss_bad_maw.boss_phase_shift");
+    assert_eq!(boss_route.max_audible_distance_uu, BOSS_BARK_MAX_DISTANCE_UU);
+    assert!(boss_route.interrupt_lower_priority);
+    assert!(boss_route.duck_ambient_db < 0.0);
+
+    let std_route = wwise_route_for_bark(
+        EnemyBarkVoiceProfile::BanditMidget,
+        EnemyCombatBarkKind::TakingFire,
+        false,
+    );
+    assert_eq!(std_route.wwise_bus, "bus_vo_enemy_combat");
+    assert_eq!(std_route.voice_bank_tag, "vo_bandit_midget");
+    assert_eq!(std_route.max_audible_distance_uu, STANDARD_BARK_MAX_DISTANCE_UU);
+    assert!(!std_route.interrupt_lower_priority);
+
+    // 5. resolve_enemy_stagger_window returns finite duration on qualifying hit and None when phaselocked.
+    assert!(dir.resolve_stagger_window(eid, 50.0, EnemyHitImpactKind::CriticalHit).is_some());
+    assert!(dir.resolve_stagger_window(eid, f32::NAN, EnemyHitImpactKind::CriticalHit).is_none());
+    assert!(dir.apply_phaselock(eid, 2.0, DEFAULT_PHASELOCK_HOVER_LIFT_UU));
+    assert!(dir.resolve_stagger_window(eid, 200.0, EnemyHitImpactKind::ExplosiveHeavy).is_none());
+}

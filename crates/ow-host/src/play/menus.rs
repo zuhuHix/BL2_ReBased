@@ -4469,6 +4469,446 @@ impl PlayWorld {
         let summary = self.sanctuary_living_world_summary();
         format_sanctuary_hub_status_line(&summary)
     }
+
+    // --------------------------------------------------------------------------------------------
+    // Wave 35: Live #1486 Vendor Archetype Badges, Badass Challenge Banner & 4-Map Fast Travel Cards
+    // --------------------------------------------------------------------------------------------
+
+    /// Projects `#1486` shield/grenade archetype badges across all visible vendor rows in
+    /// `vendor_view` using `details` (`UNVERIFIED` host display helper).
+    pub fn vendor_row_archetype_badges(
+        &self,
+        vendor_view: &VendorOverlayView,
+        details: &VendorMovieDetails,
+    ) -> Vec<Option<crate::vendor_movie::GearArchetypeBadge>> {
+        vendor_view
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(idx, row)| {
+                let detail = details.row_details.get(idx).and_then(Option::as_ref);
+                crate::vendor_movie::GearArchetypeBadge::infer_from_vendor_card(row, detail)
+            })
+            .collect()
+    }
+
+    /// Computes a side-by-side shield/grenade archetype compare summary for `selected_index`
+    /// (plus the featured Item-of-the-Day badge) in the open vending machine (`UNVERIFIED`).
+    pub fn vendor_archetype_compare_summary(
+        &self,
+        vendor_view: &VendorOverlayView,
+        details: &VendorMovieDetails,
+        selected_index: usize,
+    ) -> VendorArchetypeCompareSummary {
+        let featured_badge = vendor_view
+            .rows
+            .iter()
+            .enumerate()
+            .find(|(_, row)| row.featured)
+            .and_then(|(idx, row)| {
+                let detail = details
+                    .featured_detail
+                    .as_ref()
+                    .or_else(|| details.row_details.get(idx).and_then(Option::as_ref));
+                crate::vendor_movie::GearArchetypeBadge::infer_from_vendor_card(row, detail)
+            })
+            .or_else(|| {
+                details.featured_detail.as_ref().and_then(|d| {
+                    let type_icon = d.type_icon.as_deref();
+                    crate::vendor_movie::GearShieldArchetype::infer_from_card(
+                        type_icon,
+                        "",
+                        &d.fun_stats,
+                    )
+                    .map(crate::vendor_movie::GearArchetypeBadge::Shield)
+                    .or_else(|| {
+                        crate::vendor_movie::GearGrenadeDelivery::infer_from_card(
+                            type_icon,
+                            "",
+                            &d.fun_stats,
+                        )
+                        .map(crate::vendor_movie::GearArchetypeBadge::Grenade)
+                    })
+                })
+            });
+
+        let selected_badge = vendor_view.rows.get(selected_index).and_then(|row| {
+            let detail = details
+                .row_details
+                .get(selected_index)
+                .and_then(Option::as_ref);
+            crate::vendor_movie::GearArchetypeBadge::infer_from_vendor_card(row, detail)
+        });
+
+        let selected_slot = details
+            .row_details
+            .get(selected_index)
+            .and_then(Option::as_ref)
+            .and_then(|d| d.type_icon.as_deref())
+            .and_then(crate::inventory::GearSlotKind::from_category_hint)
+            .or_else(|| {
+                vendor_view
+                    .rows
+                    .get(selected_index)
+                    .and_then(|r| crate::inventory::GearSlotKind::from_category_hint(&r.subtitle))
+            });
+
+        let equipped_badge = selected_slot
+            .and_then(|slot| self.inventory.equipped_gear[slot.index()].as_ref())
+            .and_then(infer_gear_archetype_badge);
+
+        let compare_readout = format_vendor_compare_archetype_line(selected_badge, equipped_badge);
+
+        VendorArchetypeCompareSummary {
+            featured_badge,
+            selected_badge,
+            equipped_badge,
+            compare_readout,
+        }
+    }
+
+    /// Builds a full live [`BadassRankTabView`] populated with all 14 canonical Badass Rank stat
+    /// bonuses from `self.badass_rank` plus tracked challenges (`UNVERIFIED` host projection).
+    pub fn build_badass_rank_tab_view(&self) -> BadassRankTabView {
+        let mut view = self.challenge_tracker.to_tab_view();
+        let existing = self.badass_rank_view.as_ref();
+
+        view.badass_rank = self
+            .badass_rank
+            .rank
+            .max(view.badass_rank)
+            .max(existing.map_or(0, |v| v.badass_rank));
+        let earned_tokens = crate::challenges_movie::badass_tokens_earned_for_rank(view.badass_rank);
+        let tracker_tokens = view.badass_tokens;
+        let existing_tokens = existing.map_or(0, |v| v.badass_tokens);
+        view.badass_tokens = tracker_tokens.max(existing_tokens).min(earned_tokens.max(existing_tokens));
+        view.bonus_stats_enabled = self.badass_rank.enabled;
+
+        let mut bonuses = build_badass_stat_bonuses_from_profile(&self.badass_rank);
+        if let Some(ex) = existing {
+            for row in &mut bonuses {
+                if row.bonus_percent_tenths == 0
+                    && let Some(prev) = ex
+                        .stat_bonuses
+                        .iter()
+                        .find(|b| b.stat_name.eq_ignore_ascii_case(&row.stat_name))
+                {
+                    row.bonus_percent_tenths = prev
+                        .bonus_percent_tenths
+                        .clamp(0, crate::challenges_movie::MAX_BADASS_STAT_BONUS_TENTHS);
+                }
+            }
+            if !ex.challenges.is_empty() && view.challenges.len() < ex.challenges.len() {
+                view.challenges = ex.challenges.clone();
+                view.challenges_completed = ex.challenges_completed;
+                view.challenges_total = ex.challenges_total.max(ex.challenges.len() as u32);
+            }
+        }
+        view.stat_bonuses = bonuses;
+        view
+    }
+
+    /// Synchronizes the live 14-stat [`BadassRankTabView`] into `ui` (revision-guarded inside
+    /// `StatusMenuTabState::set_badass_rank` so unchanged state causes 0 re-render churn;
+    /// `UNVERIFIED`).
+    pub fn sync_badass_rank_to_ui(&self, ui: &mut WindowedUiLayer) -> bool {
+        let view = self.build_badass_rank_tab_view();
+        ui.sync_badass_rank_tab_view(view)
+    }
+
+    /// Returns the active `#1486` [`crate::challenges_movie::ChallengeProgressBannerView`] using
+    /// the canonical `+1/+5/+10/+25/+100` tier reward scale, selecting the furthest-progressed
+    /// incomplete challenge (or the most recently completed one when all are maxed; `UNVERIFIED`).
+    pub fn active_challenge_progress_banner(
+        &self,
+    ) -> Option<crate::challenges_movie::ChallengeProgressBannerView> {
+        let tab_view = self.build_badass_rank_tab_view();
+        let selected = tab_view
+            .challenges
+            .iter()
+            .filter(|c| !c.completed)
+            .max_by(|a, b| {
+                let ra = if a.goal == 0 {
+                    0.0
+                } else {
+                    f64::from(a.progress) / f64::from(a.goal)
+                };
+                let rb = if b.goal == 0 {
+                    0.0
+                } else {
+                    f64::from(b.progress) / f64::from(b.goal)
+                };
+                ra.total_cmp(&rb)
+                    .then_with(|| a.current_tier.cmp(&b.current_tier))
+            })
+            .or_else(|| tab_view.challenges.iter().rev().find(|c| c.completed))?;
+
+        Some(
+            crate::challenges_movie::build_challenge_progress_banner_with_scale(
+                selected,
+                tab_view.badass_rank,
+                tab_view.badass_tokens,
+                true,
+            ),
+        )
+    }
+
+    /// Converts [`Self::active_challenge_progress_banner`] into an
+    /// [`crate::overlay::ChallengeBannerOverlayView`] ready for `WindowedUiLayer` (`UNVERIFIED`).
+    pub fn active_challenge_banner_overlay_view(
+        &self,
+    ) -> Option<crate::overlay::ChallengeBannerOverlayView> {
+        let banner = self.active_challenge_progress_banner()?;
+        let progress_frac = if banner.ratio_01.is_finite() {
+            banner.ratio_01.clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let next_token_frac = if banner.next_token_ratio_01.is_finite() {
+            banner.next_token_ratio_01.clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let next_token_label = if banner.tokens_available > 0 {
+            format!(
+                "NEXT TOKEN {} / {} ({} READY)",
+                banner.badass_rank, banner.next_token_target_threshold, banner.tokens_available
+            )
+        } else {
+            format!(
+                "NEXT TOKEN {} / {} ({} PTS LEFT)",
+                banner.badass_rank, banner.next_token_target_threshold, banner.points_to_next_token
+            )
+        };
+        Some(crate::overlay::ChallengeBannerOverlayView {
+            title: banner.title,
+            tier_label: banner.tier_label,
+            progress_label: banner.progress_label,
+            reward_label: banner.bar_reward_label,
+            progress_frac,
+            next_token_frac,
+            next_token_label,
+            completed: banner.completed,
+        })
+    }
+
+    /// Builds `#1486` First-Hour 4-map Fast Travel station summary cards for the current
+    /// [`PlayWorld`] state (`Glacial_P` Windshear Waste, `SouthernShelf_P` Liar's Berg,
+    /// `Ice_P` Three Horns - Divide, `Sanctuary_P` Sanctuary; `UNVERIFIED`).
+    ///
+    /// Discovered stations are derived strictly from the live `fast_travel_menu.locations` list
+    /// (or `installed_travel_destinations` when the menu has not been opened yet) so undiscovered
+    /// stations stay honestly `Locked` with a `locked_hint`.
+    pub fn build_first_hour_fast_travel_cards(&self) -> FirstHourFastTravelCardsSnapshot {
+        let installed_stems: Vec<&str> = if self.fast_travel_menu.locations.is_empty() {
+            self.installed_travel_destinations
+                .iter()
+                .map(|d| d.map_package_name.as_str())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        build_first_hour_fast_travel_cards_for_menu(
+            &self.fast_travel_menu,
+            &self.map_label,
+            &installed_stems,
+        )
+    }
+}
+
+/// Side-by-side shield/grenade archetype compare summary for a live vendor selection (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct VendorArchetypeCompareSummary {
+    pub featured_badge: Option<crate::vendor_movie::GearArchetypeBadge>,
+    pub selected_badge: Option<crate::vendor_movie::GearArchetypeBadge>,
+    pub equipped_badge: Option<crate::vendor_movie::GearArchetypeBadge>,
+    pub compare_readout: Option<String>,
+}
+
+/// Projects all 14 canonical Badass Rank bonus stat rows from [`crate::loadout::BadassRankProfile`]
+/// in `challenges_movie::DEFAULT_BADASS_BONUS_STAT_NAMES` order, clamped cleanly to
+/// `0..=MAX_BADASS_STAT_BONUS_TENTHS` (`UNVERIFIED` host projection).
+pub fn build_badass_stat_bonuses_from_profile(
+    profile: &crate::loadout::BadassRankProfile,
+) -> Vec<crate::inventory_movie::status_tabs::BadassStatBonusView> {
+    crate::challenges_movie::DEFAULT_BADASS_BONUS_STAT_NAMES
+        .iter()
+        .map(|name| {
+            let pct = BadassStat::ALL
+                .iter()
+                .find(|stat| stat.label().eq_ignore_ascii_case(name))
+                .map_or(0.0, |stat| profile.tokens_spent.get_pct(*stat));
+            let tenths = if pct.is_finite() && pct > 0.0 {
+                (f64::from(pct) * 10.0)
+                    .round()
+                    .clamp(0.0, f64::from(crate::challenges_movie::MAX_BADASS_STAT_BONUS_TENTHS))
+                    as i32
+            } else {
+                0
+            };
+            crate::inventory_movie::status_tabs::BadassStatBonusView {
+                stat_name: (*name).to_string(),
+                bonus_percent_tenths: tenths,
+            }
+        })
+        .collect()
+}
+
+/// Single `#1486` First-Hour Fast Travel station summary card (`UNVERIFIED` host display view).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstHourFastTravelCardView {
+    pub map_stem: String,
+    pub station_id: String,
+    pub display_name: String,
+    pub status: crate::fast_travel_movie::FastTravelDestinationStatus,
+    pub status_tag: &'static str,
+    pub row_badge_label: String,
+    pub difficulty_label: String,
+    pub biome_tag: &'static str,
+    pub min_level: u8,
+    pub max_level: u8,
+    pub is_current: bool,
+    pub is_discovered: bool,
+    pub is_send_only: bool,
+    pub is_self_travel_blocked: bool,
+    pub is_story_destination: bool,
+    pub travel_allowed: bool,
+    pub locked_hint: Option<String>,
+}
+
+/// Complete 4-map First-Hour Fast Travel network summary snapshot (`Glacial_P`, `SouthernShelf_P`,
+/// `Ice_P`, `Sanctuary_P`; `UNVERIFIED` host display view).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstHourFastTravelCardsSnapshot {
+    pub network_summary: crate::fast_travel_movie::FirstHourFastTravelNetworkSummary,
+    pub header_badge: String,
+    pub header_badge_html: String,
+    pub cards: Vec<FirstHourFastTravelCardView>,
+}
+
+fn canonical_first_hour_stem_for_text(text: &str) -> Option<&'static str> {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.contains("glacial") || lower.contains("windshear") || lower.contains("claptrap") {
+        Some("Glacial_P")
+    } else if lower.contains("southernshelf") || lower.contains("southern shelf") || lower.contains("liar") {
+        Some("SouthernShelf_P")
+    } else if lower.contains("threehorns") || lower.contains("three horns") || lower == "ice_p" || lower.ends_with("/ice_p") || lower.ends_with("\\ice_p") || lower == "ice" {
+        Some("Ice_P")
+    } else if lower.contains("sanctuary") {
+        Some("Sanctuary_P")
+    } else {
+        None
+    }
+}
+
+/// Builds 4-map First-Hour Fast Travel summary cards (`Glacial_P`, `SouthernShelf_P`, `Ice_P`,
+/// `Sanctuary_P`) combining [`FastTravelMenuState`], `current_map`, and explicit discovered stems
+/// via `#1486` helpers (`summarize_first_hour_fast_travel`, `guard_station_travel`,
+/// `fast_travel_zone_badge_for_key`, `format_first_hour_station_row_badge`; `UNVERIFIED`).
+pub fn build_first_hour_fast_travel_cards_for_menu(
+    menu: &FastTravelMenuState,
+    current_map: &str,
+    discovered_stems: &[&str],
+) -> FirstHourFastTravelCardsSnapshot {
+    let current_canonical = canonical_first_hour_stem_for_text(current_map);
+    let mut metas = Vec::with_capacity(crate::fast_travel_movie::VERTICAL_SLICE_MAPS.len());
+    let mut cards = Vec::with_capacity(crate::fast_travel_movie::VERTICAL_SLICE_MAPS.len());
+
+    for (idx, (map_stem, station_id, display_name)) in
+        crate::fast_travel_movie::VERTICAL_SLICE_MAPS.iter().enumerate()
+    {
+        let matched = menu.locations.iter().find(|loc| {
+            canonical_first_hour_stem_for_text(&loc.outpost_name) == Some(*map_stem)
+                || canonical_first_hour_stem_for_text(&loc.id) == Some(*map_stem)
+                || canonical_first_hour_stem_for_text(&loc.display_name) == Some(*map_stem)
+        });
+
+        let is_current = current_canonical == Some(*map_stem)
+            || matched.is_some_and(|loc| loc.is_current);
+        let explicitly_discovered = discovered_stems
+            .iter()
+            .any(|s| canonical_first_hour_stem_for_text(s) == Some(*map_stem));
+        let is_discovered = matched.is_some() || explicitly_discovered || is_current;
+        let missions = matched.map(|l| l.missions.clone()).unwrap_or_default();
+        let is_story_destination = missions
+            .iter()
+            .any(|m| {
+                matches!(
+                    m.icon,
+                    FastTravelMissionIcon::New
+                        | FastTravelMissionIcon::InProgressPlot
+                        | FastTravelMissionIcon::TurnIn
+                )
+            })
+            || matched.is_some_and(|l| l.is_waypoint);
+
+        let entry = FastTravelLocationEntry {
+            id: (*station_id).to_string(),
+            display_name: (*display_name).to_string(),
+            outpost_name: (*map_stem).to_string(),
+            category: "Borderlands 2".to_string(),
+            is_current,
+            is_waypoint: is_story_destination,
+            missions,
+        };
+        let meta = crate::fast_travel_movie::FastTravelStationMeta::new(entry.clone())
+            .with_discovered(is_discovered)
+            .with_send_only(false)
+            .with_discovery_order(idx as u32);
+
+        let guard = crate::fast_travel_movie::guard_station_travel(&meta, current_canonical);
+        let zone_badge =
+            crate::fast_travel_movie::fast_travel_zone_badge_for_key(map_stem, &entry.missions);
+        let difficulty_label = if *map_stem == "Sanctuary_P" && zone_badge.min_level == 0 {
+            "Hub".to_string()
+        } else if zone_badge.min_level == zone_badge.max_level {
+            format!("Lv {}", zone_badge.min_level)
+        } else {
+            format!("Lv {}-{}", zone_badge.min_level, zone_badge.max_level)
+        };
+        let row_badge_label = crate::fast_travel_movie::format_first_hour_station_row_badge(
+            &entry,
+            guard.status,
+            is_story_destination,
+        );
+        let locked_hint = (!guard.allowed && guard.status == crate::fast_travel_movie::FastTravelDestinationStatus::Locked)
+            .then(|| crate::fast_travel_movie::format_locked_destination_hint(&meta));
+
+        cards.push(FirstHourFastTravelCardView {
+            map_stem: (*map_stem).to_string(),
+            station_id: (*station_id).to_string(),
+            display_name: (*display_name).to_string(),
+            status: guard.status,
+            status_tag: guard.status_tag,
+            row_badge_label,
+            difficulty_label,
+            biome_tag: zone_badge.biome_tag,
+            min_level: zone_badge.min_level,
+            max_level: zone_badge.max_level,
+            is_current,
+            is_discovered,
+            is_send_only: meta.send_only,
+            is_self_travel_blocked: is_current && !guard.allowed,
+            is_story_destination,
+            travel_allowed: guard.allowed,
+            locked_hint,
+        });
+        metas.push(meta);
+    }
+
+    let network_summary = crate::fast_travel_movie::summarize_first_hour_fast_travel(&metas);
+    let header_badge = network_summary.format_header_badge();
+    let header_badge_html = network_summary.format_header_badge_html();
+
+    FirstHourFastTravelCardsSnapshot {
+        network_summary,
+        header_badge,
+        header_badge_html,
+        cards,
+    }
 }
 
 /// Double-click window for Inventory mouse clicks (`<= 350 ms`; lane P5, **UNVERIFIED**).
