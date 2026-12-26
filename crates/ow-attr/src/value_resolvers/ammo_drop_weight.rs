@@ -104,15 +104,26 @@ fn native(sys: &AttributeSystem, cx: &mut EvalCx<'_>, resolver: ObjRef, context:
             continue;
         }
         counted = true;
-        let top = pool_required(cx, pool, "MaxValue")? * threshold;
+        let max_val = pool_required(cx, pool, "MaxValue")?;
+        let top = max_val * threshold;
         let bottom = pool_required(cx, pool, "MinValue")?;
         let current = pool_required(cx, pool, "CurrentValue")?;
         let range = top - bottom;
-        if !(range > 0.0) || current < 0.0 || current > top {
+        // UNVERIFIED defensive guard: skip pools with non-finite values or range so NaN cannot
+        // pass unordered `<`/`>` checks and turn into `1.0` via `f32::min`.
+        if !(max_val.is_finite()
+            && top.is_finite()
+            && bottom.is_finite()
+            && current.is_finite()
+            && range.is_finite()
+            && range > 0.0)
+            || current < 0.0
+            || current > top
+        {
             continue;
         }
         let f = (top - current) / range;
-        if f < 0.0 {
+        if !(f.is_finite() && f >= 0.0) {
             continue;
         }
         sum += low + (high - low) * f.min(1.0);

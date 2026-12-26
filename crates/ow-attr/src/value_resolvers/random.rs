@@ -128,7 +128,14 @@ fn draw(sys: &AttributeSystem, cx: &mut EvalCx<'_>, resolver: ObjRef, context: O
         if crate::eval::parity(cx) == ow_core::ParityMode::Off {
             cx.note_writes();
         }
-        return Ok((r * RECIP_32767) * (high - low) + low);
+        let span = high - low;
+        // UNVERIFIED defensive guard: when finite bounds overflow `f32` subtraction (e.g.
+        // `-f32::MAX..f32::MAX`), compute in `f64` so `r == 0` does not evaluate `0.0 * inf = NaN`.
+        if !span.is_finite() && low.is_finite() && high.is_finite() {
+            let frac = f64::from(r) / 32767.0;
+            return Ok((frac * (f64::from(high) - f64::from(low)) + f64::from(low)) as f32);
+        }
+        return Ok((r * RECIP_32767) * span + low);
     }
     let (first, last) = (trunc("LowerBound", low)?, trunc("UpperBound", high)?);
     let span = last.wrapping_add(1i32.wrapping_sub(first));
@@ -168,11 +175,15 @@ fn set_field(space: &ow_object::heap::ObjectSpace, v: &mut Value, name: &str, x:
 /// The native's value with a lifetime (module documentation).
 fn native(sys: &AttributeSystem, cx: &mut EvalCx<'_>, resolver: ObjRef, context: ObjRef) -> Result<f32, AttrError> {
     let lifetime = bound(sys, cx, resolver, context, "ValueLifetime")?;
-    if f64::from(lifetime) <= KEEP_ABOVE {
+    // UNVERIFIED defensive guard: a non-finite lifetime (e.g. NaN) cannot safely populate an expiration time.
+    if !lifetime.is_finite() || f64::from(lifetime) <= KEEP_ABOVE {
         return draw(sys, cx, resolver, context);
     }
     let key = cx.world.parts().space.heap.get(context)?.name;
     let clock = cx.world.time_seconds()?.unwrap_or(0.0);
+    if !clock.is_finite() {
+        return draw(sys, cx, resolver, context);
+    }
     let saved = required(cx, resolver, "SavedRandomValues")?;
     check_not_skipped(cx, resolver, "SavedRandomValues")?;
     let mut list = elements("SavedRandomValues", &saved)?.to_vec();
@@ -183,7 +194,9 @@ fn native(sys: &AttributeSystem, cx: &mut EvalCx<'_>, resolver: ObjRef, context:
         let space = cx.world.parts().space;
         while i < list.len() {
             let entry = &list[i];
-            if number("ExpirationTime", field(space, entry, "ExpirationTime")?)? < clock {
+            let exp = number("ExpirationTime", field(space, entry, "ExpirationTime")?)?;
+            // UNVERIFIED defensive guard: evict NaN expiration entries so they cannot stay pinned forever.
+            if exp.is_nan() || exp < clock {
                 list.remove(i);
                 removed = true;
                 continue;
