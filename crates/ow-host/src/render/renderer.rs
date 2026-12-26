@@ -2434,10 +2434,11 @@ impl SceneRenderer {
             .sun[0]
             .max(eff_lighting.sun[1])
             .max(eff_lighting.sun[2]);
+        let has_terrain_shadow_casters = self.terrain.as_ref().is_some_and(|t| t.mesh_count() > 0);
         let shadow_vp_opt = if shadow_strength > 0.0
             && sun_peak.is_finite()
             && sun_peak > 1e-4
-            && self.instances.is_some()
+            && (self.instances.is_some() || has_terrain_shadow_casters)
             && size.0 > 0
             && size.1 > 0
         {
@@ -3399,6 +3400,23 @@ impl SceneRenderer {
         self.last_depth_prepass_draws
     }
 
+    /// Whether Pass 0 (`directional_shadow_pass`) rendered attached [`TerrainRenderer`] meshes
+    /// into the directional sun shadow map on the most recent frame (`UNVERIFIED` host diagnostic).
+    ///
+    /// Returns `false` before the first frame, when no terrain with meshes is attached, when
+    /// directional shadows are disabled (`shadow_strength <= 0.0`, `DebugPassMode::NoDShadowNoFogNoPost`,
+    /// or zero sun), or on zero-sized targets.
+    pub fn last_terrain_shadow_pass_drawn(&self) -> bool {
+        if !self.terrain.as_ref().is_some_and(|t| t.mesh_count() > 0) {
+            return false;
+        }
+        let Some(bytes) = self.last_terrain_shadow_bytes else {
+            return false;
+        };
+        let active = f32::from_le_bytes([bytes[76], bytes[77], bytes[78], bytes[79]]);
+        active > 0.5
+    }
+
     /// Number of opaque, masked, and sky instanced batches actually submitted in the most recent frame
     /// after frustum culling.
     pub fn last_visible_draws(&self) -> usize {
@@ -3650,7 +3668,8 @@ impl SceneRenderer {
             .sun[0]
             .max(eff_lighting.sun[1])
             .max(eff_lighting.sun[2]);
-        let has_shadow_casters = hooks.shadow_casters.is_some();
+        let has_terrain_shadow_casters = self.terrain.as_ref().is_some_and(|t| t.mesh_count() > 0);
+        let has_shadow_casters = hooks.shadow_casters.is_some() || has_terrain_shadow_casters;
         let shadow_vp_opt = if shadow_strength > 0.0
             && sun_peak.is_finite()
             && sun_peak > 1e-4
@@ -3822,6 +3841,11 @@ impl SceneRenderer {
             }
             if self.last_terrain_shadow_bytes.as_ref() != Some(&t_sh_bytes) {
                 terrain.update_directional_shadow(queue, &shadow_vp, shadow_params);
+                if shadow_active {
+                    // Keep terrain shadow-caster light-space VP in lockstep with Pass 0
+                    // (`UNVERIFIED` host directional shadow bias/cull tuning).
+                    terrain.set_shadow_caster_view_proj(queue, &shadow_vp);
+                }
                 self.last_terrain_shadow_bytes = Some(t_sh_bytes);
             }
             let twilight = if eff_lighting.fog.sky_twilight_weight.is_finite() {
@@ -3972,8 +3996,14 @@ impl SceneRenderer {
         // inside the texel-snapped orthographic shadow frustum; skips sky & blended geometry).
         // Uses pre-sorted `shadow_opaque_batches` (by mesh) and `shadow_masked_batches` (by
         // material, mesh) to minimize redundant GPU buffer/bind-group switches, then invokes any
-        // caller-supplied `shadow_casters` callback (e.g. real-time skinned character shadows).
-        if shadow_active && (self.instances.is_some() || hooks.shadow_casters.is_some()) {
+        // caller-supplied `shadow_casters` callback (e.g. real-time skinned character shadows) and
+        // any attached `TerrainRenderer` shadow-caster meshes in the same depth pass with zero
+        // extra render-pass clear/load overhead (`UNVERIFIED` host shadow bias/cull tuning).
+        if shadow_active
+            && (self.instances.is_some()
+                || hooks.shadow_casters.is_some()
+                || has_terrain_shadow_casters)
+        {
             let shadow_frustum = Frustum::from_view_proj(&shadow_vp);
             self.shadow_opaque_scratch.clear();
             self.shadow_masked_scratch.clear();
@@ -4069,6 +4099,11 @@ impl SceneRenderer {
             }
             if let Some(shadow_casters) = hooks.shadow_casters.as_deref_mut() {
                 shadow_casters(&mut spass, &shadow_vp);
+            }
+            if let Some(terrain) = &self.terrain
+                && terrain.mesh_count() > 0
+            {
+                terrain.draw_shadow_pass(&mut spass);
             }
         }
 
