@@ -2602,6 +2602,21 @@ pub struct WindowedUiLayer {
     /// Queued `ExternalInterface.call("PlaySpecialUISound", ...)` cue names (e.g. `"BootupLong"`,
     /// `"BootupShort"`) captured from `AdvanceReport.callbacks` for `PlayDrawer` to forward to Wwise.
     pending_special_ui_sounds: Vec<String>,
+    /// Wave 37: Live ECHO Map fog-of-war grid, custom waypoint pin, exploration snapshot, and
+    /// bounded projected POIs (`#1500` `sync_live_exploration_frame`; `UNVERIFIED`).
+    echo_map_fog_grid: crate::map_movie::FogOfWarGrid,
+    echo_map_custom_waypoint: Option<crate::map_movie::CustomWaypointPin>,
+    echo_map_last_exploration: Option<crate::map_movie::LiveExplorationFrameState>,
+    echo_map_active_pois: Vec<crate::map_movie::MapPoiMarker>,
+    echo_map_last_centre: [f64; 2],
+    echo_map_last_bounds: Option<crate::ui::ClipBounds>,
+    echo_map_last_player_pos: [f32; 3],
+    echo_map_last_heading_deg: f64,
+    /// Wave 37: Live ECHO Missions tab difficulty badges & Main/Optional split (`#1500`; `UNVERIFIED`).
+    echo_missions_live_summary: EchoMissionsLiveSummary,
+    /// Wave 37: Live ECHO Skills tab Maya `0..=11/5` Class Mod boosts, Phaselock & Respec previews
+    /// (`#1500`; `UNVERIFIED`).
+    echo_skills_live_summary: EchoSkillsLiveSummary,
 }
 
 impl Default for WindowedUiLayer {
@@ -2740,6 +2755,22 @@ impl WindowedUiLayer {
             hud_cache_misses_total: 0,
             hud_cache: HudTextureCache::default(),
             pending_special_ui_sounds: Vec::new(),
+            echo_map_fog_grid: crate::map_movie::FogOfWarGrid::new(
+                "",
+                crate::map_movie::DEFAULT_FOG_CELL_WORLD_SIZE,
+            ),
+            echo_map_custom_waypoint: None,
+            echo_map_last_exploration: None,
+            echo_map_active_pois: Vec::new(),
+            echo_map_last_centre: [0.0, 0.0],
+            echo_map_last_bounds: None,
+            echo_map_last_player_pos: [0.0, 0.0, 0.0],
+            echo_map_last_heading_deg: 0.0,
+            echo_missions_live_summary: EchoMissionsLiveSummary::default(),
+            echo_skills_live_summary: EchoSkillsLiveSummary::build_from_tree(
+                &MayaSkillTreeState::default(),
+                0,
+            ),
         }
     }
 
@@ -4251,9 +4282,257 @@ impl WindowedUiLayer {
         &mut self.status_tabs.skills
     }
 
-    /// Updates the read-only Mission Log tab view snapshot. Returns `true` if changed.
+    /// Updates the read-only Mission Log tab view snapshot and refreshes the live `#1500`
+    /// Main/Optional split and difficulty badges. Returns `true` if changed.
     pub fn set_mission_log_view(&mut self, view: MissionLogTabView) -> bool {
-        self.status_tabs.set_mission_log(view)
+        let changed = self.status_tabs.set_mission_log(view);
+        self.echo_missions_live_summary =
+            EchoMissionsLiveSummary::build_from_tab_view(self.status_tabs.mission_log());
+        changed
+    }
+
+    // --------------------------------------------------------------------------------------------
+    // Wave 37: Live #1500 ECHO Map Exploration, Mission Difficulty Badges & Maya 0..=11/5 Skills
+    // --------------------------------------------------------------------------------------------
+
+    /// Runs `#1500`'s [`crate::map_movie::sync_live_exploration_frame`] live on `WindowedUiLayer`
+    /// (and mirrors it onto `bl2_map` when booted), revealing fog-of-war around `player_world_pos`,
+    /// updating the directional facing cone, toggling/clearing the custom waypoint pin (cleared
+    /// automatically on map change), and projecting up to `MAX_MAP_POIS` (`512`) First-Hour POIs
+    /// (`UNVERIFIED` host live wire).
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_echo_map_exploration_frame(
+        &mut self,
+        map_id: &str,
+        player_world_pos: [f32; 3],
+        player_heading_deg: f64,
+        map_centre: [f64; 2],
+        map_bounds: Option<crate::ui::ClipBounds>,
+        pois: &[crate::map_movie::MapPoiMarker],
+        toggle_waypoint_at_world: Option<[f32; 3]>,
+        clear_waypoint: bool,
+    ) -> crate::map_movie::LiveExplorationFrameState {
+        let bounded_pois = &pois[..pois.len().min(crate::map_movie::MAX_MAP_POIS)];
+        let scale_percent = if let Some(driver) = self.bl2_map.as_ref() {
+            driver.view_scale()
+        } else {
+            f64::from(self.status_tabs.map().zoom_percent)
+        };
+        let pan_clip = self
+            .bl2_map
+            .as_ref()
+            .map_or([0.0, 0.0], Bl2MapDriver::view_pan);
+        let input = crate::map_movie::LiveExplorationFrameInput {
+            map_id,
+            map_centre,
+            map_bounds,
+            player_world_pos,
+            player_heading_deg,
+            scale_percent,
+            pan_clip,
+            fog_reveal_radius_cells: crate::map_movie::DEFAULT_FOG_REVEAL_RADIUS_CELLS,
+            facing_cone_fov_deg: crate::map_movie::DEFAULT_FACING_CONE_FOV_DEG,
+            facing_cone_radius_px: crate::map_movie::DEFAULT_FACING_CONE_RADIUS_PX,
+            pois: bounded_pois,
+            toggle_waypoint_at_world,
+            clear_waypoint,
+        };
+        let state = crate::map_movie::sync_live_exploration_frame(
+            &mut self.echo_map_fog_grid,
+            &mut self.echo_map_custom_waypoint,
+            &input,
+        );
+        if let Some(driver) = self.bl2_map.as_mut() {
+            let _ = driver.sync_live_exploration_frame(
+                map_id,
+                player_world_pos,
+                player_heading_deg,
+                bounded_pois,
+                toggle_waypoint_at_world,
+                clear_waypoint,
+            );
+        }
+        self.echo_map_active_pois = bounded_pois.to_vec();
+        self.echo_map_last_centre = map_centre;
+        self.echo_map_last_bounds = map_bounds;
+        self.echo_map_last_player_pos = crate::map_movie::sanitize_world_xyz(player_world_pos);
+        self.echo_map_last_heading_deg = crate::map_movie::normalize_heading_deg(player_heading_deg);
+        self.echo_map_last_exploration = Some(state.clone());
+        if state.map_changed || state.waypoint_changed || state.newly_revealed_cells > 0 {
+            self.hud_cache.cadence.invalidate();
+        }
+        state
+    }
+
+    /// Lightweight live exploration sync used during continuous player movement on the current
+    /// map: preserves `echo_map_active_pois` on the same map while clearing them on map change,
+    /// continuously revealing fog-of-war and updating the player facing cone (`UNVERIFIED`).
+    pub fn sync_echo_map_pose_and_fog(
+        &mut self,
+        map_id: &str,
+        player_world_pos: [f32; 3],
+        player_heading_deg: f64,
+    ) -> crate::map_movie::LiveExplorationFrameState {
+        let trimmed = map_id.trim();
+        let map_switching = !trimmed.is_empty()
+            && !self.echo_map_fog_grid.map_id().is_empty()
+            && !self.echo_map_fog_grid.map_id().eq_ignore_ascii_case(trimmed);
+        let pois = if map_switching {
+            Vec::new()
+        } else {
+            self.echo_map_active_pois.clone()
+        };
+        let centre = if map_switching {
+            [0.0, 0.0]
+        } else {
+            self.echo_map_last_centre
+        };
+        let bounds = if map_switching {
+            None
+        } else {
+            self.echo_map_last_bounds
+        };
+        self.sync_echo_map_exploration_frame(
+            map_id,
+            player_world_pos,
+            player_heading_deg,
+            centre,
+            bounds,
+            &pois,
+            None,
+            false,
+        )
+    }
+
+    /// Toggles the player's custom ECHO Map waypoint pin at `world_pos` (clearing an existing pin
+    /// when toggled within `DEFAULT_WAYPOINT_CLEAR_RADIUS_UU`, otherwise placing/moving it) and
+    /// returns the updated active pin if set (`UNVERIFIED`).
+    pub fn toggle_echo_map_custom_waypoint(
+        &mut self,
+        world_pos: [f32; 3],
+    ) -> Option<crate::map_movie::CustomWaypointPin> {
+        let map_id = self.echo_map_fog_grid.map_id().to_string();
+        let pois = self.echo_map_active_pois.clone();
+        let state = self.sync_echo_map_exploration_frame(
+            &map_id,
+            self.echo_map_last_player_pos,
+            self.echo_map_last_heading_deg,
+            self.echo_map_last_centre,
+            self.echo_map_last_bounds,
+            &pois,
+            Some(world_pos),
+            false,
+        );
+        state.custom_waypoint
+    }
+
+    /// Explicitly clears the active custom ECHO Map waypoint pin, returning `true` if a pin was
+    /// removed (`UNVERIFIED`).
+    pub fn clear_echo_map_custom_waypoint(&mut self) -> bool {
+        if self.echo_map_custom_waypoint.is_none() {
+            return false;
+        }
+        let map_id = self.echo_map_fog_grid.map_id().to_string();
+        let pois = self.echo_map_active_pois.clone();
+        let state = self.sync_echo_map_exploration_frame(
+            &map_id,
+            self.echo_map_last_player_pos,
+            self.echo_map_last_heading_deg,
+            self.echo_map_last_centre,
+            self.echo_map_last_bounds,
+            &pois,
+            None,
+            true,
+        );
+        state.waypoint_changed
+    }
+
+    /// Resets ECHO Map fog-of-war, clears any custom waypoint pin, and clears cached POIs on map
+    /// travel/reload. Returns `true` if fog or waypoint state was reset (`UNVERIFIED`).
+    pub fn reset_echo_map_for_travel(&mut self, next_map_id: &str) -> bool {
+        let fog_reset = self.echo_map_fog_grid.reset_for_map(next_map_id);
+        let had_cells = self.echo_map_fog_grid.revealed_cell_count() > 0;
+        if !fog_reset && had_cells {
+            self.echo_map_fog_grid.clear();
+        }
+        let wp_cleared = self.echo_map_custom_waypoint.take().is_some();
+        self.echo_map_active_pois.clear();
+        self.echo_map_last_exploration = None;
+        self.echo_map_last_centre = [0.0, 0.0];
+        self.echo_map_last_bounds = None;
+        if let Some(driver) = self.bl2_map.as_mut() {
+            driver.reset_for_map_change(MapMovieMetadata {
+                display_name: next_map_id.trim().to_string(),
+                ..MapMovieMetadata::default()
+            });
+        }
+        let changed = fog_reset || had_cells || wp_cleared;
+        if changed {
+            self.hud_cache.cadence.invalidate();
+        }
+        changed
+    }
+
+    /// Latest live ECHO Map exploration snapshot (`sync_live_exploration_frame`), if synced.
+    pub fn echo_map_exploration_state(&self) -> Option<&crate::map_movie::LiveExplorationFrameState> {
+        self.echo_map_last_exploration.as_ref()
+    }
+
+    /// Live bounded ECHO Map fog-of-war grid (`64x64`, `MAX_FOG_GRID_CELLS = 4096`).
+    pub fn echo_map_fog_grid(&self) -> &crate::map_movie::FogOfWarGrid {
+        &self.echo_map_fog_grid
+    }
+
+    /// Active player custom ECHO Map waypoint pin, if placed.
+    pub fn echo_map_custom_waypoint(&self) -> Option<&crate::map_movie::CustomWaypointPin> {
+        self.echo_map_custom_waypoint.as_ref()
+    }
+
+    /// Most recently projected First-Hour POI markers (`<= MAX_MAP_POIS`).
+    pub fn echo_map_projected_pois(&self) -> &[crate::map_movie::ProjectedPoiMarker] {
+        self.echo_map_last_exploration
+            .as_ref()
+            .map_or(&[], |s| s.projected_pois.as_slice())
+    }
+
+    /// Synchronizes `#1500` Mission Difficulty Badges & Main/Optional quest split from explicit
+    /// [`crate::missions_movie::MissionRecord`] entries for `player_level` (`UNVERIFIED`).
+    pub fn sync_echo_missions_from_records(
+        &mut self,
+        records: &[crate::missions_movie::MissionRecord],
+        player_level: u32,
+    ) -> &EchoMissionsLiveSummary {
+        let thresholds = ow_assets::mission_log::MissionDifficultyThresholds::default();
+        self.echo_missions_live_summary =
+            EchoMissionsLiveSummary::build_from_records(records, player_level, &thresholds);
+        &self.echo_missions_live_summary
+    }
+
+    /// Synchronizes `#1500` Mission Difficulty Badges & Main/Optional quest split from the
+    /// currently stored [`MissionLogTabView`] (`UNVERIFIED`).
+    pub fn sync_echo_missions_from_tab_view(&mut self) -> &EchoMissionsLiveSummary {
+        self.echo_missions_live_summary =
+            EchoMissionsLiveSummary::build_from_tab_view(self.status_tabs.mission_log());
+        &self.echo_missions_live_summary
+    }
+
+    /// Live ECHO Missions tab Main/Optional split & difficulty badge snapshot.
+    pub fn echo_missions_live_summary(&self) -> &EchoMissionsLiveSummary {
+        &self.echo_missions_live_summary
+    }
+
+    /// Synchronizes `#1500` Maya `0..=11/5` Class Mod boosted skill ranks,
+    /// [`crate::skills_movie::PhaselockPreviewSummary`], and [`crate::skills_movie::RespecSummary`]
+    /// from `self.status_tabs.skills` and `player_cash` (`UNVERIFIED`).
+    pub fn sync_echo_skills_live_summary(&mut self, player_cash: u32) -> &EchoSkillsLiveSummary {
+        self.echo_skills_live_summary =
+            EchoSkillsLiveSummary::build_from_tree(&self.status_tabs.skills, player_cash);
+        &self.echo_skills_live_summary
+    }
+
+    /// Live ECHO Skills tab Maya `0..=11/5` ranks, Phaselock preview & Respec summary snapshot.
+    pub fn echo_skills_live_summary(&self) -> &EchoSkillsLiveSummary {
+        &self.echo_skills_live_summary
     }
 
     /// Updates the read-only Tactical Map tab view snapshot. Returns `true` if changed.
@@ -8883,8 +9162,9 @@ pub fn push_quick_change_overlay_rects(
 // ------------------------------------------------------------------------------------------------
 
 pub use super::menus::{
-    FirstHourFastTravelCardView, FirstHourFastTravelCardsSnapshot, VendorArchetypeCompareSummary,
-    build_badass_stat_bonuses_from_profile, build_first_hour_fast_travel_cards_for_menu,
+    EchoMenuAudioTracker, FirstHourFastTravelCardView, FirstHourFastTravelCardsSnapshot,
+    VendorArchetypeCompareSummary, build_badass_stat_bonuses_from_profile,
+    build_first_hour_fast_travel_cards_for_menu,
 };
 pub use super::vendor_cards::{
     format_vendor_compare_archetype_line, format_vendor_row_with_archetype_badge,
@@ -9220,6 +9500,233 @@ pub fn push_fast_travel_summary_cards_overlay_rects(
     }
 
     overlay.rects().len().saturating_sub(before)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Wave 37: Live #1500 ECHO Missions Difficulty Badges & Maya 0..=11/5 Skills/Respec Previews
+// ------------------------------------------------------------------------------------------------
+
+/// One ECHO Mission Log row enriched with `#1500` difficulty tier, `#RRGGBB` color token, and
+/// Flash HTML level/difficulty/tracking badges (`UNVERIFIED` host live projection).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EchoMissionBadgeRow {
+    pub id: String,
+    pub title: String,
+    pub level: u32,
+    pub status: crate::missions_movie::MissionStatus,
+    pub is_plot: bool,
+    pub is_tracked: bool,
+    pub is_turn_in: bool,
+    pub difficulty_tier: crate::missions_movie::MissionDifficultyTier,
+    pub difficulty_tag: &'static str,
+    pub difficulty_color_hex: &'static str,
+    pub badge_html: String,
+    pub tracking_badge_html: String,
+}
+
+/// Live ECHO Missions tab summary separating Main Story quests from Optional side quests via
+/// `#1500`'s [`crate::missions_movie::partition_main_and_optional_quests`] with difficulty badges
+/// (`UNVERIFIED` host live projection).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EchoMissionsLiveSummary {
+    pub player_level: u32,
+    pub main_quests: Vec<EchoMissionBadgeRow>,
+    pub optional_quests: Vec<EchoMissionBadgeRow>,
+}
+
+impl EchoMissionsLiveSummary {
+    /// Builds the live Main/Optional split & difficulty badges directly from [`MissionRecord`]s
+    /// using `#1500`'s `partition_main_and_optional_quests` and `MissionDifficultyTier` helpers
+    /// (`UNVERIFIED`).
+    pub fn build_from_records(
+        records: &[crate::missions_movie::MissionRecord],
+        player_level: u32,
+        thresholds: &ow_assets::mission_log::MissionDifficultyThresholds,
+    ) -> Self {
+        let p_lvl = player_level.max(1);
+        let (main, optional) = crate::missions_movie::partition_main_and_optional_quests(records);
+        let to_row = |m: &crate::missions_movie::MissionRecord| -> EchoMissionBadgeRow {
+            let tier =
+                crate::missions_movie::MissionDifficultyTier::for_levels(m.level, p_lvl, thresholds);
+            let badge_html = crate::missions_movie::format_mission_level_difficulty_badge_html(
+                m.level,
+                p_lvl,
+                m.status,
+                thresholds,
+            );
+            let tracking_badge_html =
+                crate::missions_movie::format_mission_tracking_badge_html(m);
+            EchoMissionBadgeRow {
+                id: m.id.clone(),
+                title: m.name.clone(),
+                level: m.level.max(1),
+                status: m.status,
+                is_plot: m.plot,
+                is_tracked: m.tracked,
+                is_turn_in: m.status == crate::missions_movie::MissionStatus::TurnIn,
+                difficulty_tier: tier,
+                difficulty_tag: tier.label(),
+                difficulty_color_hex: tier.color_hex(),
+                badge_html,
+                tracking_badge_html,
+            }
+        };
+        Self {
+            player_level: p_lvl,
+            main_quests: main.into_iter().map(to_row).collect(),
+            optional_quests: optional.into_iter().map(to_row).collect(),
+        }
+    }
+
+    /// Builds a live Main/Optional split & difficulty badge snapshot from a [`MissionLogTabView`]
+    /// (`UNVERIFIED`).
+    pub fn build_from_tab_view(view: &MissionLogTabView) -> Self {
+        let thresholds = ow_assets::mission_log::MissionDifficultyThresholds::default();
+        let records: Vec<crate::missions_movie::MissionRecord> = view
+            .tracked_missions
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| {
+                let lower = entry.title.to_ascii_lowercase();
+                let is_optional = lower.contains("optional")
+                    || lower.contains("side")
+                    || lower.contains("rock, paper");
+                let is_turn_in = !entry.completed
+                    && entry.tracked
+                    && !view.objectives.is_empty()
+                    && view
+                        .objectives
+                        .iter()
+                        .filter(|o| !o.optional)
+                        .all(|o| o.completed);
+                let status = if entry.completed {
+                    crate::missions_movie::MissionStatus::Complete
+                } else if is_turn_in {
+                    crate::missions_movie::MissionStatus::TurnIn
+                } else {
+                    crate::missions_movie::MissionStatus::Active
+                };
+                crate::missions_movie::MissionRecord {
+                    id: format!("mission_{idx}"),
+                    source_index: idx,
+                    name: entry.title.clone(),
+                    status,
+                    plot: !is_optional,
+                    summary: if entry.tracked {
+                        view.active_mission_summary.clone()
+                    } else {
+                        String::new()
+                    },
+                    description: String::new(),
+                    turn_in_description: None,
+                    teaser: None,
+                    turn_in: String::new(),
+                    level: entry.level.max(1),
+                    xp: 0,
+                    credits: 0,
+                    tracked: entry.tracked,
+                    has_sets: false,
+                    objectives: Vec::new(),
+                }
+            })
+            .collect();
+        Self::build_from_records(&records, view.player_level.max(1), &thresholds)
+    }
+
+    /// Total visible quests across both Main Story and Optional lists.
+    pub fn total_visible(&self) -> usize {
+        self.main_quests.len().saturating_add(self.optional_quests.len())
+    }
+}
+
+/// One Maya skill node's live `0..=11/5` rank & Class Mod preview row (`#1500`; `UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EchoSkillRankPreviewRow {
+    pub branch_index: usize,
+    pub node_index: usize,
+    pub skill_id: String,
+    pub skill_name: String,
+    pub base_rank: u8,
+    pub com_bonus: u8,
+    pub effective_rank: u8,
+    pub max_rank: u8,
+    pub is_boosted: bool,
+    pub badge_text: String,
+    pub com_plain_text: String,
+    pub com_tooltip_html: String,
+}
+
+/// Live ECHO Skills tab snapshot combining Maya's `0..=11/5` Class Mod boosted skill ranks,
+/// [`crate::skills_movie::PhaselockPreviewSummary`], [`crate::skills_movie::PhaselockSummaryCard`],
+/// and [`crate::skills_movie::RespecSummary`] (`#1500`; `UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EchoSkillsLiveSummary {
+    pub phaselock: crate::skills_movie::PhaselockPreviewSummary,
+    pub phaselock_card: crate::skills_movie::PhaselockSummaryCard,
+    pub respec: crate::skills_movie::RespecSummary,
+    pub respec_panel_html: String,
+    pub skill_ranks: Vec<EchoSkillRankPreviewRow>,
+}
+
+impl EchoSkillsLiveSummary {
+    /// Builds a complete live ECHO Skills preview snapshot from `skills` and `player_cash`
+    /// (`UNVERIFIED`).
+    pub fn build_from_tree(skills: &MayaSkillTreeState, player_cash: u32) -> Self {
+        let phaselock = crate::skills_movie::PhaselockPreviewSummary::for_tree(skills);
+        let phaselock_card = phaselock.build_card();
+        let respec = crate::skills_movie::RespecSummary::for_tree(skills, player_cash);
+        let respec_panel_html = respec.format_panel_html();
+        let mut skill_ranks = Vec::new();
+        for (branch_index, branch) in skills.branches().iter().enumerate() {
+            for (node_index, node) in branch.nodes.iter().enumerate() {
+                let com_bonus = skills.skill_bonus(&node.id);
+                let badge =
+                    crate::skills_movie::evaluate_rank_badge(node.rank, com_bonus, node.max_rank);
+                let com_plain_text = crate::skills_movie::format_com_boosted_rank_plain(
+                    node.rank,
+                    com_bonus,
+                    node.max_rank,
+                );
+                let com_tooltip_html = crate::skills_movie::format_com_boosted_rank_tooltip(
+                    node.rank,
+                    com_bonus,
+                    node.max_rank,
+                );
+                skill_ranks.push(EchoSkillRankPreviewRow {
+                    branch_index,
+                    node_index,
+                    skill_id: node.id.clone(),
+                    skill_name: node.name.clone(),
+                    base_rank: node.rank,
+                    com_bonus,
+                    effective_rank: badge.effective_rank,
+                    max_rank: badge.max_rank,
+                    is_boosted: badge.is_boosted,
+                    badge_text: badge.text,
+                    com_plain_text,
+                    com_tooltip_html,
+                });
+            }
+        }
+        Self {
+            phaselock,
+            phaselock_card,
+            respec,
+            respec_panel_html,
+            skill_ranks,
+        }
+    }
+
+    /// Finds a skill rank preview row by case-insensitive skill ID or display name.
+    pub fn find_skill(&self, id_or_name: &str) -> Option<&EchoSkillRankPreviewRow> {
+        let needle = id_or_name.trim();
+        if needle.is_empty() {
+            return None;
+        }
+        self.skill_ranks.iter().find(|r| {
+            r.skill_id.eq_ignore_ascii_case(needle) || r.skill_name.eq_ignore_ascii_case(needle)
+        })
+    }
 }
 
 #[cfg(test)]
