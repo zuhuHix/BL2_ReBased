@@ -432,6 +432,9 @@ pub(super) struct HostTargetRegistry {
     pub(super) dummy_cls: ClassId,
     pub(super) player_obj: ObjRef,
     pub(super) targets: Vec<HostCombatTarget>,
+    /// Live Wave 26 `Blight Phoenix` dual Fire + Corrosive kill-skill aura state (`0..=11`
+    /// Class Mod rank-safe; **UNVERIFIED** host live-glue).
+    pub(super) blight_phoenix_aura: crate::skill_effects::BlightPhoenixAuraState,
 }
 
 impl HostTargetRegistry {
@@ -444,7 +447,13 @@ impl HostTargetRegistry {
         let player_obj = space
             .alloc(dummy_cls, "HostPlayerTarget", None, Origin::Runtime)
             .expect("allocate HostPlayerTarget");
-        Self { space, dummy_cls, player_obj, targets: Vec::new() }
+        Self {
+            space,
+            dummy_cls,
+            player_obj,
+            targets: Vec::new(),
+            blight_phoenix_aura: crate::skill_effects::BlightPhoenixAuraState::default(),
+        }
     }
 
     pub(super) fn register(
@@ -912,20 +921,28 @@ impl PlayWorld {
             }
             spec
         });
-        // Cataclysm `Reaper`: +8%/rank gun damage strictly against targets above 50% health (`UNVERIFIED`).
-        let reaper_mult = if self.front_end_menu.selected_class == VaultHunterClass::Siren {
-            target_info.as_ref().map_or(1.0, |(_, cur_hp, max_hp)| {
-                let frac = if max_hp.is_finite() && *max_hp > 0.0 {
-                    (cur_hp / max_hp) as f32
+        // Cataclysm `Reaper` (Wave 26 `ReaperDamageBonus`, 0..=11 Class Mod safe): +8%/rank gun
+        // damage strictly against targets above 50% health (`UNVERIFIED` host live-glue).
+        let reaper_bonus = if self.front_end_menu.selected_class == VaultHunterClass::Siren {
+            let hp_ratio = target_info.as_ref().map_or(0.0_f32, |(name, cur_hp, max_hp)| {
+                if let Some(eid) = parse_world_enemy_target_id(name)
+                    && let Some(e) = self.world_encounters.as_ref().and_then(|d| d.enemy(eid))
+                    && e.max_hp.is_finite()
+                    && e.max_hp > 0.0
+                    && e.hp.is_finite()
+                {
+                    e.hp / e.max_hp
+                } else if max_hp.is_finite() && *max_hp > 0.0 && cur_hp.is_finite() {
+                    (*cur_hp / *max_hp) as f32
                 } else {
                     0.0
-                };
-                1.0 + f64::from(self.live_skill_mods.active_reaper_gun_damage_bonus(frac))
-            })
+                }
+            });
+            crate::skill_effects::ReaperDamageBonus::from_modifiers(&self.live_skill_mods, hp_ratio)
         } else {
-            1.0
+            crate::skill_effects::ReaperDamageBonus::evaluate(0, 0.0)
         };
-        let final_dmg = final_dmg * reaper_mult;
+        let final_dmg = reaper_bonus.apply_to_damage(final_dmg);
         if let Some((name, _, _)) = target_info.as_ref()
             && let Some(entity_id) = parse_world_enemy_target_id(name)
             && self.world_encounters.is_some()
@@ -940,7 +957,7 @@ impl PlayWorld {
                 };
                 (spec.dps as f32, dur)
             });
-            let raw_scaled = (hit.damage * crit_mult * reaper_mult) as f32;
+            let raw_scaled = reaper_bonus.apply_to_damage(hit.damage * crit_mult) as f32;
             let shooter_origin = self.mover.eye();
             if let Some(outcome) = self.damage_world_enemy_from_origin(
                 entity_id,
@@ -991,13 +1008,15 @@ impl PlayWorld {
                             hit.point,
                         );
                     }
-                    // Cataclysm `Chain Reaction`: 1-hop ricochet while Phaselock is active (`UNVERIFIED`).
+                    // Cataclysm `Chain Reaction`: Wave 26 single-hop ricochet while Phaselock is active (`UNVERIFIED`).
                     self.maybe_trigger_maya_chain_reaction(
                         step,
                         entity_id,
+                        target,
                         hit.point,
                         raw_scaled,
                         hit.element,
+                        0,
                         frame_impacts,
                     );
                 }
@@ -1010,15 +1029,15 @@ impl PlayWorld {
                 || parse_early_campaign_prop_target_id(name).is_some())
         {
             let name = name.clone();
-            let base_dmg = hit.damage
+            let pre_reaper_dmg = hit.damage
                 * slag_mult
                 * surf_mult
-                * reaper_mult
                 * if hit.is_crit && crit_skill_mult.is_finite() && crit_skill_mult > 0.0 {
                     crit_skill_mult
                 } else {
                     1.0
                 };
+            let base_dmg = reaper_bonus.apply_to_damage(pre_reaper_dmg);
             self.damage_early_campaign_target(
                 step,
                 target,
@@ -1060,11 +1079,13 @@ impl PlayWorld {
                 (card_dps, scaled_card_chance)
             };
             // Scale critical bonus by Maya's live skill crit multiplier (`apply_elemental_damage` applies base 2.0x).
-            let raw_scaled = if is_crit && crit_skill_mult.is_finite() && crit_skill_mult > 0.0 {
-                hit.damage * crit_skill_mult * reaper_mult
-            } else {
-                hit.damage * reaper_mult
-            };
+            let raw_scaled = reaper_bonus.apply_to_damage(
+                if is_crit && crit_skill_mult.is_finite() && crit_skill_mult > 0.0 {
+                    hit.damage * crit_skill_mult
+                } else {
+                    hit.damage
+                },
+            );
             if let Some(dmg_ev) = self.sanctuary_range.apply_elemental_damage(
                 &name,
                 raw_scaled,
@@ -1075,6 +1096,7 @@ impl PlayWorld {
                 Some(hit.point),
             ) {
                 self.record_damaged_range_enemy(&name, dmg_ev.killed);
+                let _ = self.apply_maya_life_tap_heal(dmg_ev.amount);
                 let hud_elem = match range_elem {
                     RangeDamageElement::Fire => crate::hud_movie::DamageNumberElement::Incendiary,
                     RangeDamageElement::Shock => crate::hud_movie::DamageNumberElement::Shock,
@@ -2331,48 +2353,161 @@ impl PlayWorld {
         }
     }
 
-    /// Cataclysm `Blight Phoenix`: drains throttled Fire + Corrosive aura pulses queued by
-    /// `ActionSkillRuntime::tick` and damages nearby living `world_encounters` enemies within
-    /// `pulse.radius_uu` (`UNVERIFIED` host stand-in).
-    pub(super) fn tick_maya_blight_phoenix_damage(&mut self) {
+    /// Read-only snapshot of Maya's live Wave 26 [`crate::skill_effects::BlightPhoenixAuraState`]
+    /// (`UNVERIFIED` host live-glue).
+    pub fn maya_blight_phoenix_aura_state(&self) -> crate::skill_effects::BlightPhoenixAuraState {
+        self.target_registry.blight_phoenix_aura
+    }
+
+    /// Harmony `Life Tap` (Wave 26 [`crate::skill_effects::LifeTapHealCalc`], `0..=11` Class Mod
+    /// rank-safe): converts combat damage dealt while kill skills are active into finite Maya HP
+    /// clamped strictly to missing health (`UNVERIFIED` host live-glue).
+    pub(super) fn apply_maya_life_tap_heal(&mut self, dealt_damage: f32) -> f32 {
+        if !(dealt_damage.is_finite() && dealt_damage > 0.0)
+            || self.front_end_menu.selected_class != VaultHunterClass::Siren
+            || self.host_down.phase() != DownPhase::Alive
+        {
+            return 0.0;
+        }
+        let calc = crate::skill_effects::LifeTapHealCalc::from_modifiers(
+            &self.live_skill_mods,
+            self.skill_runtime.is_kill_skill_active(),
+            dealt_damage,
+        );
+        if calc.effective_rank == 0 || !calc.kill_skill_active {
+            return 0.0;
+        }
+        let missing_hp = if self.host_max_health.is_finite() && self.host_health.is_finite() {
+            (self.host_max_health - self.host_health).max(0.0)
+        } else {
+            0.0
+        };
+        let heal = crate::skill_effects::LifeTapHealCalc::compute_capped(
+            calc.effective_rank,
+            calc.kill_skill_active,
+            calc.dealt_damage,
+            missing_hp,
+        );
+        if heal.is_finite() && heal > 0.0 {
+            self.heal_host_player(heal);
+            heal
+        } else {
+            0.0
+        }
+    }
+
+    /// Cataclysm `Blight Phoenix` (Wave 26 [`crate::skill_effects::BlightPhoenixAuraState`],
+    /// `0..=11` Class Mod rank-safe): ticks periodic Fire + Corrosive aura pulses while Maya's
+    /// kill-skill window is active and damages nearby living `world_encounters` enemies within
+    /// `pulse.radius_uu` (respecting Captain Flynt Fire immunity & finite damage guards, zero
+    /// double-ticks against `skill_runtime`; `UNVERIFIED` host live-glue).
+    pub(super) fn tick_maya_blight_phoenix_damage(&mut self, dt_sec: f32) {
+        // Always drain legacy `skill_runtime` pulses so they never accumulate or double-tick.
+        let _ = self.skill_runtime.drain_blight_phoenix_damage_pulses();
+
         if self.front_end_menu.selected_class != VaultHunterClass::Siren {
+            self.target_registry.blight_phoenix_aura.clear();
             return;
         }
-        let pulses = self.skill_runtime.drain_blight_phoenix_damage_pulses();
-        if pulses.is_empty() {
+        let level_u8 = self.player_level.clamp(1, 80) as u8;
+        let rank = self
+            .live_skill_mods
+            .effective_rank(crate::skill_effects::MayaSkillId::BlightPhoenix)
+            .min(crate::skill_effects::MAX_BOOSTED_SKILL_RANK);
+        if rank == 0 {
+            self.target_registry.blight_phoenix_aura =
+                crate::skill_effects::BlightPhoenixAuraState::new(0, level_u8);
             return;
         }
-        for (origin, pulse) in pulses {
-            if !origin.iter().all(|c| c.is_finite())
-                || !pulse.radius_uu.is_finite()
-                || pulse.radius_uu <= 0.0
+        if self.target_registry.blight_phoenix_aura.effective_rank != rank
+            || self.target_registry.blight_phoenix_aura.player_level != level_u8
+        {
+            let prev = self.target_registry.blight_phoenix_aura;
+            let mut rebuilt = crate::skill_effects::BlightPhoenixAuraState::from_modifiers(
+                &self.live_skill_mods,
+                level_u8,
+            );
+            rebuilt.active = prev.active;
+            rebuilt.remaining_sec = prev.remaining_sec;
+            rebuilt.tick_accum_sec = prev.tick_accum_sec;
+            rebuilt.ticks_emitted = prev.ticks_emitted;
+            self.target_registry.blight_phoenix_aura = rebuilt;
+        }
+
+        let clean_dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec
+        } else {
+            0.0
+        };
+        let kill_rem = self.skill_runtime.kill_skill_remaining_sec();
+        if kill_rem > 0.0 {
+            let desired_rem = kill_rem + clean_dt;
+            if !self.target_registry.blight_phoenix_aura.active
+                || desired_rem > self.target_registry.blight_phoenix_aura.remaining_sec + 1e-3
             {
-                continue;
+                self.target_registry
+                    .blight_phoenix_aura
+                    .trigger_kill(desired_rem);
             }
-            let r2 = f64::from(pulse.radius_uu) * f64::from(pulse.radius_uu);
-            let targets: Vec<(u64, [f64; 3])> = self
-                .world_encounters
-                .as_ref()
-                .map(|director| {
-                    director
-                        .enemies()
-                        .iter()
-                        .filter(|(_, e)| {
-                            e.is_alive() && e.location.iter().all(|c| c.is_finite())
-                        })
-                        .filter_map(|(&id, e)| {
-                            let dx = e.location[0] - f64::from(origin[0]);
-                            let dy = e.location[1] - f64::from(origin[1]);
-                            let dz = e.location[2] - f64::from(origin[2]);
-                            let d2 = dx * dx + dy * dy + dz * dz;
-                            (d2.is_finite() && d2 <= r2).then_some((id, e.location))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            if targets.is_empty() {
-                continue;
+        } else if self.target_registry.blight_phoenix_aura.active {
+            if self.target_registry.blight_phoenix_aura.remaining_sec > clean_dt + 0.05 {
+                // Kill skills were explicitly cleared before natural expiry (e.g. respec).
+                self.target_registry.blight_phoenix_aura.clear();
+                return;
             }
+        } else {
+            return;
+        }
+
+        let Some(pulse) = self.target_registry.blight_phoenix_aura.current_pulse() else {
+            return;
+        };
+        let emitted = self.target_registry.blight_phoenix_aura.step(clean_dt);
+        if emitted == 0 {
+            return;
+        }
+
+        let origin = [
+            self.mover.location[0] as f32,
+            self.mover.location[1] as f32,
+            self.mover.location[2] as f32,
+        ];
+        if !origin.iter().all(|c| c.is_finite())
+            || !pulse.radius_uu.is_finite()
+            || pulse.radius_uu <= 0.0
+        {
+            return;
+        }
+        let r2 = f64::from(pulse.radius_uu) * f64::from(pulse.radius_uu);
+        let status_dmg = if pulse.status_damage.is_finite() && pulse.status_damage >= 0.0 {
+            pulse.status_damage
+        } else {
+            0.0
+        };
+        let targets: Vec<(u64, [f64; 3])> = self
+            .world_encounters
+            .as_ref()
+            .map(|director| {
+                director
+                    .enemies()
+                    .iter()
+                    .filter(|(_, e)| {
+                        e.is_alive() && e.location.iter().all(|c| c.is_finite())
+                    })
+                    .filter_map(|(&id, e)| {
+                        let dx = e.location[0] - f64::from(origin[0]);
+                        let dy = e.location[1] - f64::from(origin[1]);
+                        let dz = e.location[2] - f64::from(origin[2]);
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        (d2.is_finite() && d2 <= r2).then_some((id, e.location))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if targets.is_empty() {
+            return;
+        }
+        for _ in 0..emitted {
             self.pending_elemental_bursts.push((
                 origin,
                 VfxElement::Fire,
@@ -2383,25 +2518,25 @@ impl PlayWorld {
                 VfxElement::Corrosive,
                 pulse.radius_uu.clamp(64.0, 260.0),
             ));
-            for (eid, loc) in targets {
-                if pulse.incendiary_damage > 0.0 {
+            for &(eid, loc) in &targets {
+                if pulse.incendiary_damage.is_finite() && pulse.incendiary_damage > 0.0 {
                     let _ = self.damage_world_enemy(
                         eid,
                         pulse.incendiary_damage,
                         Some(crate::ai::ElementalDotKind::Fire),
                         false,
-                        pulse.status_damage,
+                        status_dmg,
                         3.0,
                         Some(loc),
                     );
                 }
-                if pulse.corrosive_damage > 0.0 {
+                if pulse.corrosive_damage.is_finite() && pulse.corrosive_damage > 0.0 {
                     let _ = self.damage_world_enemy(
                         eid,
                         pulse.corrosive_damage,
                         Some(crate::ai::ElementalDotKind::Corrosive),
                         false,
-                        pulse.status_damage,
+                        status_dmg,
                         3.0,
                         Some(loc),
                     );
@@ -2457,19 +2592,26 @@ impl PlayWorld {
         }
     }
 
-    /// Cataclysm `Chain Reaction`: while Phaselock is active, bullet hits have `+8%/rank` chance
-    /// to ricochet onto one nearby living enemy within `BULLET_REFLECTION_RADIUS_UU`, strictly
-    /// capped at **1 hop** (calls `damage_world_enemy` directly — never recurses; `UNVERIFIED`).
+    /// Cataclysm `Chain Reaction` (Wave 26 [`crate::skill_effects::ChainReactionRoll`] +
+    /// [`crate::projectiles::select_ricochet_redirect_excluding_victim`], `0..=11` Class Mod
+    /// rank-safe): while Phaselock is active, bullet hits roll single-hop ricochet (`<= 0.88` at
+    /// `11/5`) and redirect strictly once to a distinct nearby living hostile within
+    /// `BULLET_REFLECTION_RADIUS_UU` (never self-hitting victim, never infinite bounce chains;
+    /// `UNVERIFIED` host live-glue).
+    #[allow(clippy::too_many_arguments)]
     fn maybe_trigger_maya_chain_reaction(
         &mut self,
         step: u64,
         excluded_entity_id: u64,
+        victim_target: ObjRef,
         impact_point: [f64; 3],
         base_damage: f32,
         element: DamageElement,
+        hops_used: u8,
         frame_impacts: &mut Vec<([f32; 3], [f32; 3], DamageElement)>,
     ) {
         if self.front_end_menu.selected_class != VaultHunterClass::Siren
+            || hops_used >= crate::skill_effects::CHAIN_REACTION_MAX_HOPS
             || !base_damage.is_finite()
             || base_damage <= 0.0
             || !impact_point.iter().all(|c| c.is_finite())
@@ -2478,20 +2620,32 @@ impl PlayWorld {
         }
         let phaselock_active = self.phaselock_play.is_active()
             || self.skill_runtime.phase() == SkillEffectsActionSkillPhase::Active;
-        let chance = self
-            .live_skill_mods
-            .chain_reaction_ricochet_chance(phaselock_active);
-        if chance <= 0.0 {
+        if !phaselock_active
+            || self
+                .live_skill_mods
+                .effective_rank(crate::skill_effects::MayaSkillId::ChainReaction)
+                == 0
+        {
             return;
         }
-        let roll = self.next_maya_skill_roll_01();
-        if roll > chance {
+        let roll_u = self.next_maya_skill_roll_01().clamp(0.0, 0.999_999_94);
+        let chain_roll = crate::skill_effects::ChainReactionRoll::from_modifiers(
+            &self.live_skill_mods,
+            phaselock_active,
+            hops_used,
+            roll_u,
+        );
+        if !chain_roll.is_triggered() {
             return;
         }
-        let max_r2 = f64::from(crate::skill_effects::BULLET_REFLECTION_RADIUS_UU)
-            * f64::from(crate::skill_effects::BULLET_REFLECTION_RADIUS_UU);
-        let nearest = self.world_encounters.as_ref().and_then(|director| {
-            let mut best: Option<(f64, u64, [f64; 3])> = None;
+        let next_hops = chain_roll.next_hop_count();
+        if next_hops > crate::skill_effects::CHAIN_REACTION_MAX_HOPS {
+            return;
+        }
+
+        let mut candidates: Vec<(ObjRef, V3)> = Vec::new();
+        let mut cand_entity_map: Vec<(ObjRef, u64)> = Vec::new();
+        if let Some(director) = self.world_encounters.as_ref() {
             for (&id, enemy) in director.enemies() {
                 if id == excluded_entity_id
                     || !enemy.is_alive()
@@ -2499,28 +2653,53 @@ impl PlayWorld {
                 {
                     continue;
                 }
-                let dx = enemy.location[0] - impact_point[0];
-                let dy = enemy.location[1] - impact_point[1];
-                let dz = enemy.location[2] - impact_point[2];
-                let d2 = dx * dx + dy * dy + dz * dz;
-                if d2.is_finite()
-                    && d2 <= max_r2
-                    && best.is_none_or(|(bd, bid, _)| d2 < bd || (d2 == bd && id < bid))
-                {
-                    best = Some((d2, id, enemy.location));
+                let cand_name = world_enemy_target_name(id);
+                if let Some(cand_obj) = self.target_registry.find_by_name(&cand_name) {
+                    if cand_obj == victim_target {
+                        continue;
+                    }
+                    candidates.push((cand_obj, enemy.location));
+                    cand_entity_map.push((cand_obj, id));
                 }
             }
-            best.map(|(_, id, loc)| (id, loc))
-        });
-        let Some((ricochet_id, ricochet_loc)) = nearest else {
+        }
+        if candidates.is_empty() {
+            return;
+        }
+        let ricochet_speed = (12_000.0 * crate::projectiles::RICOCHET_REFLECTION_SPEED_SCALE)
+            .min(crate::projectiles::MAX_PROJECTILE_SPEED_UU_S);
+        let max_radius_uu = f64::from(crate::skill_effects::BULLET_REFLECTION_RADIUS_UU);
+        let Some((ricochet_obj, redirect)) =
+            crate::projectiles::select_ricochet_redirect_excluding_victim(
+                impact_point,
+                victim_target,
+                &candidates,
+                ricochet_speed,
+                max_radius_uu,
+                hops_used,
+            )
+        else {
             return;
         };
+        if redirect.hops_used > crate::projectiles::MAX_RICOCHET_HOPS {
+            return;
+        }
+        let Some(&(_, ricochet_id)) = cand_entity_map.iter().find(|&&(obj, _)| obj == ricochet_obj)
+        else {
+            return;
+        };
+        if ricochet_id == excluded_entity_id {
+            return;
+        }
+        let ricochet_loc = redirect.target_pos;
         let ric_pt_f32 = [
             ricochet_loc[0] as f32,
             ricochet_loc[1] as f32,
             ricochet_loc[2] as f32,
         ];
         frame_impacts.push((ric_pt_f32, [0.0, 0.0, 1.0], element));
+        // Calls `damage_world_enemy` directly — strictly single-hop, never recurses into
+        // `maybe_trigger_maya_chain_reaction` (`UNVERIFIED` host live-glue).
         if let Some(outcome) = self.damage_world_enemy(
             ricochet_id,
             base_damage,
@@ -2531,16 +2710,12 @@ impl PlayWorld {
             Some(ricochet_loc),
         ) {
             let target_name = world_enemy_target_name(ricochet_id);
-            let target_obj = self
-                .target_registry
-                .find_by_name(&target_name)
-                .unwrap_or(self.target_registry.player_obj);
             if outcome.killed {
-                self.status_tracker.clear_target(target_obj);
+                self.status_tracker.clear_target(ricochet_obj);
             }
             self.push_damage_event(ProjectileDamageEvent {
                 step,
-                target: target_obj,
+                target: ricochet_obj,
                 target_name,
                 kind: ProjectileDamageKind::Direct,
                 element,
@@ -3138,18 +3313,9 @@ impl PlayWorld {
             let mut stats = self.stats.borrow_mut();
             stats.combat_hits = stats.combat_hits.saturating_add(1);
         }
-        // Harmony `Life Tap`: kill-skill lifesteal converting damage dealt into Maya HP (`UNVERIFIED`).
-        if outcome.total_damage > 0.0
-            && self.front_end_menu.selected_class == VaultHunterClass::Siren
-            && self.host_down.phase() == DownPhase::Alive
-        {
-            let heal = self
-                .live_skill_mods
-                .active_life_tap_heal(self.skill_runtime.is_kill_skill_active(), outcome.total_damage);
-            if heal.is_finite() && heal > 0.0 {
-                self.heal_host_player(heal);
-            }
-        }
+        // Harmony `Life Tap` (Wave 26 `LifeTapHealCalc`, 0..=11 Class Mod safe): kill-skill
+        // lifesteal converting combat damage dealt into finite, max-health-clamped Maya HP (`UNVERIFIED`).
+        let _ = self.apply_maya_life_tap_heal(outcome.total_damage);
         if !pre_multiplied_dot {
             if is_crit {
                 self.push_audio_cue(PlayAudioCue::CritHit);
@@ -3602,18 +3768,34 @@ impl PlayWorld {
         {
             return;
         }
-        // Motion `Kinetic Reflection`: kill-skill bullet DR + partial deflection back toward attacker (`UNVERIFIED`).
-        let mut kr_mult = 1.0_f32;
+        // Motion `Kinetic Reflection` (Wave 26 `KineticReflectionState`, 0..=11 Class Mod safe):
+        // single-pass kill-skill incoming bullet DR (clamped strictly to 0.0..=1.0 so 10/5 and
+        // 11/5 negate 100% cleanly with zero double-DR) + deflected bullet return (`UNVERIFIED`).
+        let mut post_kr_damage = raw_damage;
         if self.front_end_menu.selected_class == VaultHunterClass::Siren
             && subsystem == "world_encounter_projectile"
         {
-            let kr = self.live_skill_mods.active_kinetic_reflection(
-                self.skill_runtime.is_kill_skill_active(),
-                !self.vehicles.is_driving(),
-            );
+            let kill_active = self.skill_runtime.is_kill_skill_active();
+            let on_foot = !self.vehicles.is_driving();
+            let kr = if self.live_skill_mods.kinetic_reflection_damage_reduction_pct > 0.0
+                || self.live_skill_mods.kinetic_reflection_reflect_damage_scale > 0.0
+            {
+                crate::skill_effects::KineticReflectionState::from_modifiers(
+                    &self.live_skill_mods,
+                    kill_active,
+                    on_foot,
+                )
+            } else {
+                crate::skill_effects::KineticReflectionState::evaluate(
+                    self.live_skill_mods
+                        .effective_rank(crate::skill_effects::MayaSkillId::KineticReflection),
+                    kill_active,
+                    on_foot,
+                )
+            };
             if kr.active {
-                kr_mult = kr.incoming_damage_scale;
-                let deflected = raw_damage * kr.reflected_damage_scale;
+                post_kr_damage = kr.mitigate_incoming_damage(raw_damage);
+                let deflected = kr.deflected_bullet_damage(raw_damage);
                 if deflected.is_finite() && deflected > 0.0 {
                     let target_eid = attacker_id
                         .strip_prefix("world_enemy_")
@@ -3658,7 +3840,7 @@ impl PlayWorld {
                 }
             }
         }
-        let reduced_damage = (raw_damage * self.active_damage_reduction_mult() * kr_mult).max(0.0);
+        let reduced_damage = (post_kr_damage * self.active_damage_reduction_mult()).max(0.0);
         if reduced_damage <= 0.0 {
             return;
         }
@@ -3894,7 +4076,7 @@ impl PlayWorld {
         else {
             return;
         };
-        self.tick_maya_blight_phoenix_damage();
+        self.tick_maya_blight_phoenix_damage(dt_sec);
 
         // Process 3D spatial combat audio events emitted during `director.step_with_collision`.
         if !report.world_sfx_events.is_empty() {
@@ -4965,6 +5147,7 @@ impl PlayWorld {
 
             let killed = outcome.defeated_actor_ids.iter().any(|id| id == actor_id);
             let dealt = outcome.total_damage_dealt;
+            let _ = self.apply_maya_life_tap_heal(dealt);
             let mut story_shield_hit = false;
             let mut story_shield_broke = false;
             if let Some(pose) = self
