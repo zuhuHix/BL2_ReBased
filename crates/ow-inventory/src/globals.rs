@@ -85,7 +85,7 @@ pub fn enable_globals_fallback(vm: &mut Vm) -> Result<(), VmError> {
     Ok(())
 }
 
-fn fallback_enabled(vm: &Vm) -> bool {
+pub(crate) fn fallback_enabled(vm: &Vm) -> bool {
     vm.parity == ParityMode::Off && vm.service::<GlobalsFallbackPolicy>().is_some()
 }
 

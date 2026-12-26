@@ -242,6 +242,10 @@ fn client_unlock(vm: &Vm, this: ObjRef) -> Result<FuncId, VmError> {
 pub fn unlock_player_class_achievement_if_conditions_met(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let entry = marks(c.vm);
     match run(c) {
+        Err(VmError::NotYet(_)) if super::fallback_enabled(c.vm) && marks(c.vm) == entry => {
+            // UNVERIFIED Off-mode First-Hour fallback: skip unready receiver/player-class/code cleanly with no writes.
+            Ok(Value::Bool(false))
+        }
         Err(e) if marks(c.vm) != entry => Err(ow_world::pools::after_partial_writes(e)),
         other => other,
     }

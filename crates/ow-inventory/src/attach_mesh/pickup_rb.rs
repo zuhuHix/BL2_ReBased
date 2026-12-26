@@ -193,7 +193,7 @@ fn with_fields(vm: &Vm, v: &Value, fields: &[(&str, Value)], what: &str) -> Resu
         let (i, _) = layout.field(id).ok_or_else(|| bad(WHAT, format!("{what} has no {name}")))?;
         slots.push(i as usize);
     }
-    let s = out.struct_mut().expect("a struct, checked above");
+    let s = out.struct_mut().ok_or_else(|| bad(WHAT, format!("{what} is not a struct")))?;
     for (slot, (_, value)) in slots.into_iter().zip(fields) {
         *s.fields.get_mut(slot).ok_or_else(|| bad(WHAT, format!("{what}: past its fields")))? = value.clone();
     }

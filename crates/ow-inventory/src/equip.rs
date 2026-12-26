@@ -113,7 +113,7 @@ pub fn enable_equip_fallback(vm: &mut Vm) -> Result<(), VmError> {
     Ok(())
 }
 
-fn fallback_enabled(vm: &Vm) -> bool {
+pub(crate) fn fallback_enabled(vm: &Vm) -> bool {
     vm.parity == ow_core::ParityMode::Off && vm.service::<EquipFallbackPolicy>().is_some()
 }
 

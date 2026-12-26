@@ -340,13 +340,13 @@ pub fn number_globals_challenges(vm: &mut Vm, globals_def: ObjRef) -> Result<(),
                     continue;
                 }
                 write(vm, challenge, "LevelChallengeObjectGroupIdx", Value::Byte((level_obj_idx & 0xFF) as u8), GD_WHAT)?;
-                level_obj_idx += 1;
+                level_obj_idx = level_obj_idx.saturating_add(1);
                 if level_obj_idx > 127 {
                     break;
                 }
             } else if challenge_type == ECT_DESIGNER_TRIGGERED {
                 write(vm, challenge, "LevelChallengeOneOffIdx", Value::Int(one_off_idx), GD_WHAT)?;
-                one_off_idx += 1;
+                one_off_idx = one_off_idx.saturating_add(1);
             }
         }
         Ok(())
@@ -800,11 +800,19 @@ fn suspended(vm: &mut Vm, owner: ObjRef, pawn: ObjRef) -> Result<bool, VmError> 
         return Ok(true);
     }
     if unloaded(vm, pawn) {
+        if crate::pickup::fallback_enabled(vm) {
+            return Ok(true);
+        }
         return Err(refused("the suspend query of a pawn the store has not loaded (a load is a write)"));
     }
     // No fields on `DrivenVehicle` are read; only its handle's class chain is tested
     // (`NATIVE_INVENTORY_PICKUP_GAPS.md` §2.5, UNVERIFIED).
-    crate::pickup::check_not_skipped(vm, pawn, "DrivenVehicle", WHAT, RECORD_GAPS)?;
+    if let Err(e) = crate::pickup::check_not_skipped(vm, pawn, "DrivenVehicle", WHAT, RECORD_GAPS) {
+        if crate::pickup::fallback_enabled(vm) && matches!(e, VmError::NotYet(_)) {
+            return Ok(true);
+        }
+        return Err(e);
+    }
     if let Some(dv) = object_field(vm, pawn, "DrivenVehicle")?
         && is_vehicle(class_of(vm, dv)?)
     {
@@ -812,6 +820,9 @@ fn suspended(vm: &mut Vm, owner: ObjRef, pawn: ObjRef) -> Result<bool, VmError> 
     }
     if vm.space.classes.by_path(ENGINE_PAWN).is_some_and(|p| vm.space.classes.is_child_of(pclass, p)) {
         return Ok(false);
+    }
+    if crate::pickup::fallback_enabled(vm) {
+        return Ok(true);
     }
     Err(refused(format!(
         "the suspend query of a {} (class chain does not reach Engine.Pawn)",
@@ -877,13 +888,21 @@ fn hud_state(vm: &Vm, hud: ObjRef) -> Result<HudState, VmError> {
 
 /// One pass of `hud` (module documentation), the globals resolved by `globals` when the pass reaches the pickup list.
 pub fn tick(vm: &mut Vm, hud: ObjRef, globals: &dyn Globals, host: &mut dyn Host) -> Result<Outcome, VmError> {
+    let fallback = crate::pickup::fallback_enabled(vm);
     let state = hud_state(vm, hud)?;
     // A refusal carries the partial-writes prefix only when a write really came before it (review of #810, item 1):
     // the counters (heap writes, random draws, load transitions, class code loads) taken before the plan.
     let marks = |vm: &Vm| (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions(), vm.class_code_loads());
     let entry = marks(vm);
     let run = (|| {
-        let plan = plan(vm, &state, globals, host)?;
+        let plan = match plan(vm, &state, globals, host) {
+            Ok(p) => p,
+            Err(VmError::NotYet(_)) if fallback && marks(vm) == entry => {
+                // UNVERIFIED Off-mode First-Hour fallback: idle tick when plan encounters unported layer/residency.
+                return Ok(Outcome::Idle);
+            }
+            Err(e) => return Err(e),
+        };
         let mut wrote = false;
         commit(vm, hud, plan, &mut wrote)
     })();
@@ -891,13 +910,22 @@ pub fn tick(vm: &mut Vm, hud: ObjRef, globals: &dyn Globals, host: &mut dyn Host
 }
 
 fn plan(vm: &mut Vm, h: &HudState, globals: &dyn Globals, host: &mut dyn Host) -> Result<Plan, VmError> {
+    let fallback = crate::pickup::fallback_enabled(vm);
     let ended = |outcome| Plan { closest: None, flagged: Vec::new(), tail: None, shrink: None, outcome };
     let (Some(owner), Some(hud_definition)) = (h.owner, h.definition) else { return Ok(ended(Outcome::Idle)) };
-    let view = host.view(vm, owner)?;
+    let view = match host.view(vm, owner) {
+        Ok(v) => v,
+        Err(VmError::NotYet(_)) if fallback => return Ok(ended(Outcome::Idle)),
+        Err(e) => return Err(e),
+    };
     let Some(pawn) = object_field(vm, owner, "Pawn")? else { return Ok(ended(Outcome::NoPawn)) };
     let suspended = suspended(vm, owner, pawn)?;
 
-    let (globals, gd) = globals.resolve(vm)?;
+    let (globals, gd) = match globals.resolve(vm) {
+        Ok(pair) => pair,
+        Err(VmError::NotYet(_)) if fallback => return Ok(ended(Outcome::Idle)),
+        Err(e) => return Err(e),
+    };
     let list = match required(vm, globals, "PickupList", WHAT)? {
         Value::Array(a) => a.as_ref().clone(),
         other => return Err(bad(WHAT, format!("PickupList is {}, not an array", other.kind_name()))),
@@ -907,7 +935,11 @@ fn plan(vm: &mut Vm, h: &HudState, globals: &dyn Globals, host: &mut dyn Host) -
     let range = float(vm, hud_definition, "PickupRange")?;
     // Read-only (review of #810, item 2): the pickup class from the table. Its default and the LifeSpans are read by
     // the shrink step only once shrinking is on (review r2 of #810, item 3).
-    let pickup_class = table_class(vm, PICKUP)?;
+    let pickup_class = match table_class(vm, PICKUP) {
+        Ok(c) => c,
+        Err(VmError::NotYet(_)) if fallback => return Ok(ended(Outcome::Idle)),
+        Err(e) => return Err(e),
+    };
 
     let v = view.location;
     let look = view_direction(&view);
@@ -929,6 +961,9 @@ fn plan(vm: &mut Vm, h: &HudState, globals: &dyn Globals, host: &mut dyn Host) -
         let l = location(vm, p)?;
         let to = sub(l, v);
         let distance = length(to);
+        if fallback && (!distance.is_finite() || distance <= 0.0) {
+            continue;
+        }
         if object_field(vm, p, "Inventory")?.is_some() && closest.is_none_or(|(d, _)| distance < d) {
             closest = Some((distance, p));
         }
@@ -939,12 +974,21 @@ fn plan(vm: &mut Vm, h: &HudState, globals: &dyn Globals, host: &mut dyn Host) -
             continue;
         }
         let current = h.hover == Some(p);
-        let (offset, nonzero) = particle_offset(vm, p)?;
+        let (offset, nonzero) = match particle_offset(vm, p) {
+            Ok(pair) => pair,
+            Err(VmError::NotYet(_)) if fallback => ([0.0; 3], false),
+            Err(e) => return Err(e),
+        };
         if nonzero {
             flagged.push(p);
         }
         let centre = add(l, offset);
-        let half = host.bounds_height(vm, p)? / 2.0;
+        let bounds_height = match host.bounds_height(vm, p) {
+            Ok(h) => h,
+            Err(VmError::NotYet(_)) if fallback => continue,
+            Err(e) => return Err(e),
+        };
+        let half = bounds_height / 2.0;
         let top = add(centre, [0.0, 0.0, height * if current { 1.25 } else { 1.0 }]);
         let bottom = sub(centre, [0.0, 0.0, half * if current { 1.5 } else { 0.75 }]);
         let ray_end = add(v, scale(look, 100.0 * length(sub(top, v))));
@@ -954,6 +998,9 @@ fn plan(vm: &mut Vm, h: &HudState, globals: &dyn Globals, host: &mut dyn Host) -
             continue;
         }
         let value = (s + if current { 0.25 } else { 0.0 }) / distance;
+        if fallback && !value.is_finite() {
+            continue;
+        }
         if value > best.0 {
             best = (value, Some(p));
         }
@@ -965,7 +1012,11 @@ fn plan(vm: &mut Vm, h: &HudState, globals: &dyn Globals, host: &mut dyn Host) -
     let (tail, outcome) = match winner {
         None => {
             let event = match h.reported {
-                Some(_) => Some(Event::ClearSeen(handler(vm, h.recipient, "ClearSeenPickupable", None)?)),
+                Some(_) => match handler(vm, h.recipient, "ClearSeenPickupable", None) {
+                    Ok(call) => Some(Event::ClearSeen(call)),
+                    Err(VmError::NotYet(_)) if fallback => None,
+                    Err(e) => return Err(e),
+                },
                 None => None,
             };
             let tail =
@@ -977,7 +1028,11 @@ fn plan(vm: &mut Vm, h: &HudState, globals: &dyn Globals, host: &mut dyn Host) -
         Some(w) => winner_tail(vm, h, w, v, look, look_flat, range, hover_particle)?,
     };
     // The shrink step after the winner's and the event's checks (review r1 of #467, the note's plan order).
-    let shrink = shrink_step(vm, h, owner, &candidates)?;
+    let shrink = match shrink_step(vm, h, owner, &candidates) {
+        Ok(s) => s,
+        Err(VmError::NotYet(_)) if fallback => None,
+        Err(e) => return Err(e),
+    };
     Ok(Plan { closest: closest.map(|c| c.1), flagged, tail: Some(tail), shrink, outcome })
 }
 
@@ -1106,7 +1161,13 @@ fn checked_winner(
         let short = sub(add(v, to_w), scale(unit_or_as_is(to_w), 25.0));
         let harness = vm.parity == ow_core::ParityMode::Off && vm.service::<NoLevelLineCheck>().is_some();
         let (from, to, actor) = if harness { (v, short, hud) } else { (short, v, pawn) };
-        if let Some(hit) = host.line_blocker_for(vm, from, to, actor, w)?
+        let hit = match host.line_blocker_for(vm, from, to, actor, w) {
+            Ok(h) => h,
+            // UNVERIFIED Off-mode First-Hour fallback: unavailable line check assumes no blocker.
+            Err(VmError::NotYet(_)) if crate::pickup::fallback_enabled(vm) => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(hit) = hit
             && hit != w
             && Some(hit) != object_field(vm, w, "Base")?
         {
@@ -1130,7 +1191,12 @@ fn winner_tail(
 ) -> Result<(Tail, Outcome), VmError> {
     let seen_item = object_field(vm, w, "Inventory")?;
     let unchanged = Tail { seen_item, hover_before: None, event: None, hover_after: None, seen_item_after: None };
-    if definition_of(vm, w)?.is_none() {
+    let def = match definition_of(vm, w) {
+        Ok(d) => d,
+        Err(VmError::NotYet(_)) if crate::pickup::fallback_enabled(vm) => None,
+        Err(e) => return Err(e),
+    };
+    if def.is_none() {
         return Ok((unchanged, Outcome::Unchanged { winner: w }));
     }
     let to_w = sub(location(vm, w)?, v);
@@ -1141,7 +1207,11 @@ fn winner_tail(
     let hover_before = (h.hover != Some(w)).then_some(Some(w));
     let in_range = dot(to_w, to_w) < range * range;
     let event = if in_range && h.reported != Some(w) {
-        Some(Event::Saw(w, handler(vm, h.recipient, "SawPickupable", Some(w))?))
+        match handler(vm, h.recipient, "SawPickupable", Some(w)) {
+            Ok(call) => Some(Event::Saw(w, call)),
+            Err(VmError::NotYet(_)) if crate::pickup::fallback_enabled(vm) => None,
+            Err(e) => return Err(e),
+        }
     } else {
         None
     };

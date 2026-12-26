@@ -155,7 +155,7 @@ pub fn select_ak_event(vm: &mut Vm, source: Option<ObjRef>, list: &[Value]) -> R
         };
         let rows = match struct_field(vm, entry, "Expressions", WHAT)? {
             Value::Array(rows) => rows,
-            _ => unreachable!(),
+            other => return Err(bad(WHAT, format!("Expressions holds {}, not an array", other.kind_name()))),
         };
         if rows.is_empty() {
             fallback = event;
