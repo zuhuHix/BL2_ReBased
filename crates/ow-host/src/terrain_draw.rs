@@ -75,6 +75,21 @@ pub const FALLBACK_LAYER_COLORS: [[u8; 4]; MAX_BLEND_LAYERS] = [
     [88, 92, 98, 255],    // Layer 3: dark cliff stone
 ];
 
+/// Pass-0 depth-only directional sun shadow-caster shader for terrain meshes matching
+/// `crate::render`'s `shadow_globals_layout` (`@group(0) @binding(0)` 64-byte `mat4x4<f32>`).
+const TERRAIN_SHADOW_SHADER: &str = r#"
+struct TerrainShadowGlobals {
+    light_view_proj: mat4x4<f32>,
+};
+
+@group(0) @binding(0) var<uniform> shadow_globals: TerrainShadowGlobals;
+
+@vertex
+fn vs_shadow_terrain(@location(0) position: vec3<f32>) -> @builtin(position) vec4<f32> {
+    return shadow_globals.light_view_proj * vec4<f32>(position, 1.0);
+}
+"#;
+
 const TERRAIN_SHADER: &str = r#"
 struct FrameUniforms {
     view_proj: mat4x4<f32>,
@@ -98,7 +113,8 @@ struct FrameUniforms {
     fog2_color_max: vec4<f32>,
     // x = fog2_start (uu), y = fog2_density (1/uu), z = fog2_height (world Z uu), w = fog2_height_falloff (1/uu)
     fog2_params: vec4<f32>,
-    // x = fog2_is_slab (0/1), y = fog2_extinction_distance (uu), z = twilight_weight (0..1), w = unused
+    // x = fog2_is_slab (0/1), y = fog2_extinction_distance (uu), z = twilight_weight (0..1),
+    // w = sun_occluded (1.0 = indoor/sun-occluded terrain sky guard, 0.0 = outdoor)
     fog2_extra: vec4<f32>,
 };
 
@@ -128,7 +144,8 @@ struct ShadowUniforms {
 struct LayerParams {
     // xy = uv scale, zw = uv pan
     uv_scale_pan: array<vec4<f32>, 4>,
-    // x = cos(rot), y = sin(rot), z = normal_map_strength (0.0 disables cooked *_Nrm), w = unused
+    // x = cos(rot), y = sin(rot), z = normal_map_strength (0.0 disables cooked *_Nrm),
+    // w = slot 0: has_lightmap (1.0 = baked FLightMap2D bound, 0.0 = unlightmapped)
     uv_rot: array<vec4<f32>, 4>,
 };
 
@@ -191,111 +208,167 @@ fn layer_uv(base_uv: vec2<f32>, slot: u32) -> vec2<f32> {
     return vec2<f32>(rx, ry) + sp.zw;
 }
 
-// Clean-room multi-layer UE3 Height Fog (slab + exponential) + directional sun inscattering matching render.rs (UNVERIFIED).
-const SLAB_TAPER_RATE: f32 = 1.0 / 900.0;
+// Exact BL2 HeightFogComponent (disjoint horizontal slabs, sharp ceiling at Height,
+// ExtinctionDistance forcing T = 0.0, and 1/ln(2) inscattering) + ExponentialHeightFogComponent
+// matching `render/shaders.rs` (`basepass_fog_sky_spec.md` §4.1-4.2; zero-cost bypass when
+// `FogParams::disabled()` is used under `SceneRenderer`; UNVERIFIED).
+const INV_LN2: f32 = 1.44269504;
+const SLAB_BOTTOM_Z: f32 = -262144.0;
 
-fn eval_height_fog_factor(
+fn eval_classic_slab_transmittance(
     eye_z: f32,
-    frag_z: f32,
+    dz: f32,
     dist: f32,
-    fog_start: f32,
-    fog_end: f32,
-    fog_max: f32,
-    fog_height: f32,
-    fog_falloff: f32,
-    fog_density: f32,
-    is_slab: f32,
-    extinction_dist: f32,
+    h_min: f32,
+    h_max: f32,
+    start_dist: f32,
+    density: f32,
+    ext_dist: f32,
 ) -> f32 {
-    if (fog_max <= 0.0 || dist <= fog_start) {
+    if (density <= 0.0 || h_max <= h_min) {
+        return 1.0;
+    }
+    let inv_dz = select(1.0 / dz, 1000.0, abs(dz) < 0.001);
+    let t_min = clamp((h_min - eye_z) * inv_dz, 0.0, 1.0);
+    let t_max = clamp((h_max - eye_z) * inv_dz, 0.0, 1.0);
+    let path = abs(t_max - t_min) * max(dist - start_dist, 0.0);
+    if (path <= 0.0) {
+        return 1.0;
+    }
+    if (ext_dist > 0.0 && path >= ext_dist) {
         return 0.0;
     }
-    let eff_dist = select(dist, min(dist, extinction_dist), extinction_dist > fog_start);
-    let d_eff = max(eff_dist - fog_start, 0.0);
-    if (d_eff <= 0.0) {
-        return 0.0;
-    }
-    if (fog_density <= 0.0) {
-        if (fog_end <= fog_start) {
-            return 0.0;
-        }
-        return clamp(d_eff / (fog_end - fog_start), 0.0, 1.0) * fog_max;
-    }
-    let ray_z = (frag_z - eye_z) / max(dist, 1e-4);
-    let start_z = eye_z + ray_z * fog_start;
-    let end_z = eye_z + ray_z * eff_dist;
-    if (is_slab > 0.5) {
-        let z_min = min(start_z, end_z);
-        let z_max = max(start_z, end_z);
-        let dz_abs = z_max - z_min;
-        var avg_weight = 1.0;
-        if (z_max <= fog_height) {
-            avg_weight = 1.0;
-        } else if (z_min >= fog_height) {
-            let base_atten = exp(-clamp(SLAB_TAPER_RATE * (z_min - fog_height), 0.0, 20.0));
-            let x = clamp(SLAB_TAPER_RATE * dz_abs, 0.0, 20.0);
-            var seg = 1.0;
-            if (x < 1e-4) {
-                seg = 1.0 - 0.5 * x + (x * x) / 6.0;
-            } else {
-                seg = (1.0 - exp(-x)) / x;
-            }
-            avg_weight = base_atten * seg;
-        } else if (dz_abs < 1e-4) {
-            avg_weight = 1.0;
-        } else {
-            let w_below = (fog_height - z_min) / dz_abs;
-            let w_above = (z_max - fog_height) / dz_abs;
-            let x = clamp(SLAB_TAPER_RATE * (z_max - fog_height), 0.0, 20.0);
-            var seg = 1.0;
-            if (x < 1e-4) {
-                seg = 1.0 - 0.5 * x + (x * x) / 6.0;
-            } else {
-                seg = (1.0 - exp(-x)) / x;
-            }
-            avg_weight = w_below + w_above * seg;
-        }
-        let optical_depth = max(fog_density * d_eff * avg_weight, 0.0);
-        let factor = 1.0 - exp(-min(optical_depth, 40.0));
-        return clamp(factor, 0.0, fog_max);
-    }
-    let dz = end_z - start_z;
-    let falloff = max(fog_falloff, 0.0);
-    let start_exp = clamp(falloff * (start_z - fog_height), -2.0, 20.0);
-    let start_density = fog_density * exp(-start_exp);
-    let x = clamp(falloff * dz, -20.0, 20.0);
-    var line_integral = 1.0;
-    if (abs(x) < 1e-4) {
-        line_integral = 1.0 - 0.5 * x + (x * x) / 6.0;
-    } else {
-        line_integral = (1.0 - exp(-x)) / x;
-    }
-    let optical_depth = max(start_density * d_eff * line_integral, 0.0);
-    let factor = 1.0 - exp(-min(optical_depth, 40.0));
-    return clamp(factor, 0.0, fog_max);
+    let k = log2(max(1.0 - min(density, 0.999999), 1e-6));
+    return clamp(exp2(max(path * k, -60.0)), 0.0, 1.0);
 }
 
-fn eval_fog_inscatter_color(
-    fog_color: vec3<f32>,
-    ray_dir: vec3<f32>,
-    sun_dir_raw: vec3<f32>,
-    sun_rgb: vec3<f32>,
-    exposure: f32,
-    inscatter_strength: f32,
-) -> vec3<f32> {
-    if (inscatter_strength <= 0.0) {
-        return fog_color;
+fn eval_exp_fog_transmittance(
+    eye_z: f32,
+    dz: f32,
+    euclid_dist: f32,
+    start_dist: f32,
+    density: f32,
+    height: f32,
+    height_falloff: f32,
+    max_opacity: f32,
+) -> f32 {
+    if (density <= 0.0 || max_opacity <= 0.0 || euclid_dist <= start_dist) {
+        return 1.0;
     }
-    let sun_len = length(sun_dir_raw);
-    if (sun_len <= 1e-6) {
-        return fog_color;
+    let d_eff = max(euclid_dist - start_dist, 0.0);
+    let hf = max(height_falloff, 0.0);
+    let d_cam = density * exp(-clamp(hf * (eye_z - height), -20.0, 20.0));
+    let x = clamp(dz * hf, -20.0, 20.0);
+    let i_line = select((1.0 - exp(-x)) / x, 1.0, abs(x) < 1e-4);
+    let tau = d_eff * d_cam * i_line;
+    return max(clamp(exp(-min(max(tau, 0.0), 40.0)), 0.0, 1.0), 1.0 - clamp(max_opacity, 0.0, 1.0));
+}
+
+struct CombinedFog {
+    transmittance: f32,
+    inscatter: vec3<f32>,
+};
+
+fn eval_combined_height_fog(eye_z: f32, frag_z: f32, dist: f32) -> CombinedFog {
+    let fog_start = frame.sun_dir_fog_start.w;
+    let fog_end = frame.sun_color_fog_end.w;
+    let fog_max = clamp(frame.sky_upper_fog_max.w, 0.0, 1.0);
+    let fog_height = frame.sky_lower.w;
+    let fog_density = frame.fog_color.w;
+    let fog_falloff = frame.fog_height_params.x;
+    let fog_is_slab = frame.fog_height_params.z > 0.5;
+    let fog_extinction = frame.fog_height_params.w;
+
+    let fog2_max = clamp(frame.fog2_color_max.w, 0.0, 1.0);
+    let fog2_active = fog2_max > 0.0 && frame.fog2_params.y > 0.0;
+    if (fog_max <= 0.0 && !fog2_active) {
+        return CombinedFog(1.0, vec3<f32>(0.0));
     }
-    let sun_dir = sun_dir_raw / sun_len;
-    let cos_angle = max(dot(ray_dir, sun_dir), 0.0);
-    let scatter = pow(cos_angle, 6.0) * clamp(inscatter_strength, 0.0, 1.0);
-    let sun_lit = clamp(sun_rgb * exposure * vec3<f32>(1.15, 0.98, 0.78), vec3<f32>(0.0), vec3<f32>(1.2));
-    let inscatter_target = max(fog_color, sun_lit);
-    return mix(fog_color, inscatter_target, scatter);
+
+    let dz = frag_z - eye_z;
+    if (fog_density <= 0.0 && !fog2_active) {
+        if (fog_end <= fog_start || dist <= fog_start) {
+            return CombinedFog(1.0, vec3<f32>(0.0));
+        }
+        let f = clamp((dist - fog_start) / (fog_end - fog_start), 0.0, 1.0) * fog_max;
+        return CombinedFog(1.0 - f, frame.fog_color.rgb * f);
+    }
+
+    let fog2_is_slab = fog2_active && frame.fog2_extra.x > 0.5;
+    if (fog_is_slab && fog2_is_slab) {
+        let swap_order = frame.fog2_params.z > fog_height;
+        let h_top = select(fog_height, frame.fog2_params.z, swap_order);
+        let h_bot = select(frame.fog2_params.z, fog_height, swap_order);
+        let top_start = select(fog_start, frame.fog2_params.x, swap_order);
+        let top_dens = select(fog_density, frame.fog2_params.y, swap_order);
+        let top_ext = select(fog_extinction, frame.fog2_extra.y, swap_order);
+        let top_col = select(frame.fog_color.rgb, frame.fog2_color_max.rgb, swap_order);
+        let bot_start = select(frame.fog2_params.x, fog_start, swap_order);
+        let bot_dens = select(frame.fog2_params.y, fog_density, swap_order);
+        let bot_ext = select(frame.fog2_extra.y, fog_extinction, swap_order);
+        let bot_col = select(frame.fog2_color_max.rgb, frame.fog_color.rgb, swap_order);
+
+        let t_top = eval_classic_slab_transmittance(eye_z, dz, dist, h_bot, h_top, top_start, top_dens, top_ext);
+        let t_bot = eval_classic_slab_transmittance(eye_z, dz, dist, SLAB_BOTTOM_Z, h_bot, bot_start, bot_dens, bot_ext);
+        let t_total = t_top * t_bot;
+        var insc = vec3<f32>(0.0);
+        if (eye_z >= h_bot) {
+            insc = INV_LN2 * ((1.0 - t_top) * top_col + t_top * (1.0 - t_bot) * bot_col);
+        } else {
+            insc = INV_LN2 * ((1.0 - t_bot) * bot_col + t_bot * (1.0 - t_top) * top_col);
+        }
+        return CombinedFog(t_total, insc);
+    }
+
+    var t_total = 1.0;
+    var insc = vec3<f32>(0.0);
+    if (fog_max > 0.0 && fog_density > 0.0) {
+        if (fog_is_slab) {
+            let t0 = eval_classic_slab_transmittance(
+                eye_z, dz, dist, SLAB_BOTTOM_Z, fog_height, fog_start, fog_density, fog_extinction,
+            );
+            t_total = t0;
+            insc = INV_LN2 * (1.0 - t0) * frame.fog_color.rgb;
+        } else {
+            let t0 = eval_exp_fog_transmittance(
+                eye_z, dz, dist, fog_start, fog_density, fog_height, fog_falloff, fog_max,
+            );
+            t_total = t0;
+            insc = (1.0 - t0) * frame.fog_color.rgb;
+        }
+    }
+    if (fog2_active) {
+        var t1 = 1.0;
+        var insc1 = vec3<f32>(0.0);
+        if (fog2_is_slab) {
+            t1 = eval_classic_slab_transmittance(
+                eye_z,
+                dz,
+                dist,
+                SLAB_BOTTOM_Z,
+                frame.fog2_params.z,
+                frame.fog2_params.x,
+                frame.fog2_params.y,
+                frame.fog2_extra.y,
+            );
+            insc1 = INV_LN2 * (1.0 - t1) * frame.fog2_color_max.rgb;
+        } else {
+            t1 = eval_exp_fog_transmittance(
+                eye_z,
+                dz,
+                dist,
+                frame.fog2_params.x,
+                frame.fog2_params.y,
+                frame.fog2_params.z,
+                frame.fog2_params.w,
+                fog2_max,
+            );
+            insc1 = (1.0 - t1) * frame.fog2_color_max.rgb;
+        }
+        insc = insc + t_total * insc1;
+        t_total = t_total * t1;
+    }
+    return CombinedFog(t_total, insc);
 }
 
 // Clean-room guarded screen-space cotangent perturbation matching render.rs (UNVERIFIED).
@@ -462,25 +535,25 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         }
     }
 
-    let ndotv = clamp(dot(unit_n, view_dir), 0.0, 1.0);
-    let one_minus_nv = 1.0 - ndotv;
-    let one_minus_nv2 = one_minus_nv * one_minus_nv;
-    let fresnel_schlick = 0.04 + 0.96 * (one_minus_nv2 * one_minus_nv2 * one_minus_nv);
-    let reflect_dir = reflect(-view_dir, unit_n);
-    let spec_power = 16.0;
-    let spec_norm = (spec_power + 8.0) / 25.1327412;
-
     // Exact compiled D3D9 quadratic SkyLight hemisphere (0.25 each at horizon N.z = 0).
     let n_up = 0.5 * unit_n.z + 0.5;
     let n_down = 0.5 - 0.5 * unit_n.z;
     let w_up = n_up * n_up;
     let w_down = n_down * n_down;
-    let sky_term = w_up * frame.sky_upper_fog_max.rgb + w_down * frame.sky_lower.rgb;
+    let sky_hemi_lm = w_up * frame.sky_upper_fog_max.rgb + w_down * frame.sky_lower.rgb;
+    let sun_occluded = frame.fog2_extra.w > 0.5;
+    var sky_term = sky_hemi_lm;
+    if (sun_occluded) {
+        // Guard fallback indoor/sun-occluded terrain against outdoor cobalt-blue SkyLight bleed
+        // (`UNVERIFIED`, matching Wave 9B's `render/shaders.rs` and `bsp_draw.rs`).
+        let sky_luma = dot(sky_hemi_lm, vec3<f32>(0.299, 0.587, 0.114));
+        let sky_neutral = mix(sky_hemi_lm, vec3<f32>(sky_luma), 0.65);
+        sky_term = sky_neutral * 0.45;
+    }
 
     let sun_len = length(frame.sun_dir_fog_start.xyz);
     var sun_term = vec3<f32>(0.0);
-    var sun_spec = vec3<f32>(0.0);
-    if (sun_len > 1e-6) {
+    if (!sun_occluded && sun_len > 1e-6) {
         let sun_dir = frame.sun_dir_fog_start.xyz / sun_len;
         let sun_ndotl = max(dot(unit_n, sun_dir), 0.0);
         let rt_shadow = sample_terrain_directional_shadow(in.world_pos, geom_n, sun_dir);
@@ -489,22 +562,13 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         // (avoids squaring PCF penumbras to `rt_shadow * rt_shadow`).
         let sun_vis = mix(1.0, rt_shadow, shadow_strength);
         sun_term = frame.sun_color_fog_end.rgb * (sun_ndotl * sun_vis);
-        if (sun_ndotl > 0.0 && sun_vis > 0.0) {
-            let rdotl = max(dot(reflect_dir, sun_dir), 0.0);
-            if (rdotl > 0.0) {
-                let spec_lobe = pow(rdotl, spec_power);
-                sun_spec = frame.sun_color_fog_end.rgb * (spec_lobe * spec_norm * fresnel_schlick * sun_vis);
-            }
-        }
     }
 
     // Dynamic point and spot lights: exact compiled D3D9 quadratic radial falloff
-    // `pow(1 - clamp(d^2 / r^2, 0, 1), falloff)`, squared linear spot cone, and Phong specular
-    // matching render.rs (UNVERIFIED live calibration).
+    // `pow(1 - clamp(d^2 / r^2, 0, 1), falloff)` and squared linear spot cone matching
+    // `render/shaders.rs` (zero invented matte snow/rock Fresnel specular; UNVERIFIED).
     var dynamic_sum = vec3<f32>(0.0, 0.0, 0.0);
-    var dynamic_spec = vec3<f32>(0.0, 0.0, 0.0);
     var static_sum = vec3<f32>(0.0, 0.0, 0.0);
-    var static_spec = vec3<f32>(0.0, 0.0, 0.0);
     let light_count = min(dynamic_lights.count.x, 128u);
     if (light_count > 0u) {
         for (var i = 0u; i < light_count; i = i + 1u) {
@@ -554,18 +618,6 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                                 } else {
                                     dynamic_sum = dynamic_sum + contrib;
                                 }
-                                if (atten > 0.02) {
-                                    let rdotl = max(dot(reflect_dir, l_dir), 0.0);
-                                    if (rdotl > 0.0) {
-                                        let spec_lobe = pow(rdotl, spec_power);
-                                        let spec_contrib = dl.color_kind.rgb * (spec_lobe * spec_norm * fresnel_schlick * atten);
-                                        if (is_static_baked) {
-                                            static_spec = static_spec + spec_contrib;
-                                        } else {
-                                            dynamic_spec = dynamic_spec + spec_contrib;
-                                        }
-                                    }
-                                }
                             }
                         }
                     }
@@ -579,93 +631,18 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let static_exposed = static_sum * (exposure * 0.25);
     let light = (sky_term + sun_term) * exposure + dyn_exposed + static_exposed;
 
-    // Exact BL2 terrain BasePass linear HDR output (clamped at 4.0; no invented 0.36 shoulder crush,
-    // subtle grazing Phong specular via Fresnel; `basepass_fog_sky_spec.md` §1.4-1.5).
-    let spec_total = (sun_spec + dynamic_spec + static_spec * 0.25) * (exposure * 0.22);
-    var lit = min(albedo * light + spec_total, vec3<f32>(4.0));
+    // Exact BL2 terrain BasePass linear HDR output (clamped at 4.0; zero invented matte snow/rock
+    // Fresnel specular; `basepass_fog_sky_spec.md` §1.4-1.5 & §2.1).
+    var lit = min(albedo * light, vec3<f32>(4.0));
 
-    let fog_start = frame.sun_dir_fog_start.w;
-    let fog_end = frame.sun_color_fog_end.w;
     let fog_max = clamp(frame.sky_upper_fog_max.w, 0.0, 1.0);
-    let fog_height = frame.sky_lower.w;
-    let fog_density = frame.fog_color.w;
-    let fog_falloff = frame.fog_height_params.x;
-    let fog_inscatter = frame.fog_height_params.y;
-    let fog_is_slab = frame.fog_height_params.z;
-    let fog_extinction = frame.fog_height_params.w;
     let fog2_max = clamp(frame.fog2_color_max.w, 0.0, 1.0);
     if (fog_max > 0.0 || fog2_max > 0.0) {
         let to_frag = in.world_pos - frame.camera_pos_exposure.xyz;
         let dist = length(to_frag);
-        let f1 = eval_height_fog_factor(
-            frame.camera_pos_exposure.z,
-            in.world_pos.z,
-            dist,
-            fog_start,
-            fog_end,
-            fog_max,
-            fog_height,
-            fog_falloff,
-            fog_density,
-            fog_is_slab,
-            fog_extinction,
-        );
-        var f2 = 0.0;
-        if (fog2_max > 0.0) {
-            f2 = eval_height_fog_factor(
-                frame.camera_pos_exposure.z,
-                in.world_pos.z,
-                dist,
-                frame.fog2_params.x,
-                frame.fog2_params.x + 25000.0,
-                fog2_max,
-                frame.fog2_params.z,
-                frame.fog2_params.w,
-                frame.fog2_params.y,
-                frame.fog2_extra.x,
-                frame.fog2_extra.y,
-            );
-        }
-        let combined_cap = select(
-            fog_max,
-            clamp(1.0 - (1.0 - fog_max) * (1.0 - fog2_max), 0.0, 0.98),
-            fog2_max > 0.0,
-        );
-        let fog_factor = clamp(1.0 - (1.0 - f1) * (1.0 - f2), 0.0, combined_cap);
-        if (fog_factor > 0.0) {
-            var ray_dir = vec3<f32>(1.0, 0.0, 0.0);
-            if (dist > 1e-4) {
-                ray_dir = to_frag / dist;
-            }
-            let w_sum = max(f1 + f2, 1e-5);
-            let base_fog_color = (frame.fog_color.rgb * f1 + frame.fog2_color_max.rgb * f2) / w_sum;
-            var fog_rgb = eval_fog_inscatter_color(
-                base_fog_color,
-                ray_dir,
-                frame.sun_dir_fog_start.xyz,
-                frame.sun_color_fog_end.rgb,
-                exposure,
-                fog_inscatter,
-            );
-            // Near-range HDR-blue HeightFog guard matching render.rs: narrow tempering strictly to
-            // foreground/indoor optical depth (`fog_factor < 0.22`) so mid-range `600..3000 uu`
-            // snowfields show luminous arctic mist, and temper only synthetic HDR blue overshoot
-            // without crushing RGB by exposure (`UNVERIFIED` host calibration; 100% bit-invariant
-            // on non-HDR-fog daylight maps).
-            let twilight = clamp(frame.fog2_extra.z, 0.0, 1.0);
-            let hdr_blue_fog = smoothstep(0.60, 1.40, fog_rgb.b - max(fog_rgb.r, fog_rgb.g));
-            let fog_guard = max(twilight, hdr_blue_fog);
-            if (fog_guard > 0.0) {
-                let near_weight = fog_guard * (1.0 - smoothstep(0.04, 0.22, fog_factor));
-                let blue_excess = max(fog_rgb.b - max(fog_rgb.r, fog_rgb.g) * 1.15 - 0.55, 0.0);
-                let near_fog_rgb = vec3<f32>(
-                    fog_rgb.r * 0.80,
-                    fog_rgb.g * 0.80,
-                    (fog_rgb.b - blue_excess) * 0.95,
-                );
-                fog_rgb = mix(fog_rgb, near_fog_rgb, near_weight);
-            }
-            lit = mix(lit, fog_rgb, fog_factor);
+        let fog_res = eval_combined_height_fog(frame.camera_pos_exposure.z, in.world_pos.z, dist);
+        if (fog_res.transmittance < 0.99999) {
+            lit = lit * fog_res.transmittance + fog_res.inscatter;
         }
     }
     return vec4<f32>(lit, 1.0);
@@ -673,7 +650,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
 // Bounded additive point & spot light pass composited over SM3-rendered terrain (capped at 32
 // lights, exact UE3 quadratic radial falloff, squared spot cone, per-layer cooked *_Nrm tangent
-// perturbation, and Fresnel-normalized Phong specular matching fs_main; UNVERIFIED).
+// perturbation, skipping `is_static_baked` lights on lightmapped terrain, and zero invented matte
+// snow/rock Fresnel specular matching `render/shaders.rs` and `bsp_draw.rs`; UNVERIFIED).
 @fragment
 fn fs_dynamic_lights(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     let light_count = min(dynamic_lights.count.x, 32u);
@@ -750,23 +728,15 @@ fn fs_dynamic_lights(in: VertexOut, @builtin(front_facing) front: bool) -> @loca
         unit_n = perturb_terrain_normal(unit_n, dp1, dp2, duv1, duv2, blend_nrm_xy, blend_nrm_z);
     }
 
-    let view_raw = frame.camera_pos_exposure.xyz - in.world_pos;
-    let view_len = length(view_raw);
-    let view_dir = select(vec3<f32>(0.0, 0.0, 1.0), view_raw / max(view_len, 1e-6), view_len > 1e-6);
-    let ndotv = clamp(dot(unit_n, view_dir), 0.0, 1.0);
-    let one_minus_nv = 1.0 - ndotv;
-    let one_minus_nv2 = one_minus_nv * one_minus_nv;
-    let fresnel_schlick = 0.04 + 0.96 * (one_minus_nv2 * one_minus_nv2 * one_minus_nv);
-    let reflect_dir = reflect(-view_dir, unit_n);
-    let spec_power = 16.0;
-    let spec_norm = (spec_power + 8.0) / 25.1327412;
-
+    let has_lm = layer_params.uv_rot[0].w > 0.5;
     var dynamic_sum = vec3<f32>(0.0);
-    var dynamic_spec = vec3<f32>(0.0);
     var static_sum = vec3<f32>(0.0);
-    var static_spec = vec3<f32>(0.0);
     for (var i = 0u; i < light_count; i = i + 1u) {
         let dl = dynamic_lights.lights[i];
+        let is_static_baked = dl.cone_params.z > 0.5;
+        if (has_lm && is_static_baked) {
+            continue;
+        }
         let to_light = dl.pos_inv_radius.xyz - in.world_pos;
         let dist_sq = dot(to_light, to_light);
         let inv_r = dl.pos_inv_radius.w;
@@ -801,24 +771,11 @@ fn fs_dynamic_lights(in: VertexOut, @builtin(front_facing) front: bool) -> @loca
                         let falloff = clamp(dl.cone_params.y, 0.25, 16.0);
                         let atten = select(0.0, pow(max(base_atten, 1e-6), falloff) * spot_atten, base_atten > 0.0);
                         if (atten > 0.0) {
-                            let is_static_baked = dl.cone_params.z > 0.5;
                             let contrib = dl.color_kind.rgb * (ndotl * atten);
                             if (is_static_baked) {
                                 static_sum = static_sum + contrib;
                             } else {
                                 dynamic_sum = dynamic_sum + contrib;
-                            }
-                            if (atten > 0.02) {
-                                let rdotl = dot(reflect_dir, l_dir);
-                                if (rdotl > 1e-6) {
-                                    let spec_lobe = pow(max(rdotl, 1e-6), spec_power);
-                                    let sp = dl.color_kind.rgb * (spec_lobe * spec_norm * fresnel_schlick * atten);
-                                    if (is_static_baked) {
-                                        static_spec = static_spec + sp;
-                                    } else {
-                                        dynamic_spec = dynamic_spec + sp;
-                                    }
-                                }
                             }
                         }
                     }
@@ -828,10 +785,19 @@ fn fs_dynamic_lights(in: VertexOut, @builtin(front_facing) front: bool) -> @loca
     }
     let exposure = frame.camera_pos_exposure.w;
     let diffuse_add = albedo * (dynamic_sum * exposure + static_sum * (exposure * 0.25));
-    let spec_add = (dynamic_spec + static_spec * 0.25) * (exposure * 0.22);
-    return vec4<f32>(min(diffuse_add + spec_add, vec3<f32>(4.0)), 0.0);
+    return vec4<f32>(min(diffuse_add, vec3<f32>(4.0)), 0.0);
 }
 "#;
+
+/// Returns the terrain base/depth/dynamic-light WGSL shader source for validation and testing.
+pub fn terrain_wgsl_source() -> &'static str {
+    TERRAIN_SHADER
+}
+
+/// Returns the terrain Pass-0 directional shadow-caster WGSL shader source for validation and testing.
+pub fn terrain_shadow_wgsl_source() -> &'static str {
+    TERRAIN_SHADOW_SHADER
+}
 
 /// Typed error returned by [`TerrainRenderer`] setup, packing, and drawing.
 #[non_exhaustive]
@@ -1536,6 +1502,18 @@ pub fn pack_frame_uniforms_with_twilight(
     lighting: &TerrainLightingUniform,
     twilight_weight: f32,
 ) -> Result<[u8; TERRAIN_FRAME_UNIFORM_BYTES], TerrainDrawError> {
+    pack_frame_uniforms_with_twilight_and_occlusion(camera, lighting, twilight_weight, false)
+}
+
+/// Packs [`TerrainCameraUniform`], [`TerrainLightingUniform`], an explicit twilight near-fog
+/// weight (`0.0..=1.0`), and a `sun_occluded` indoor sky-bleed guard flag into the
+/// [`TERRAIN_FRAME_UNIFORM_BYTES`]-byte WGSL `FrameUniforms` layout, refusing any non-finite float.
+pub fn pack_frame_uniforms_with_twilight_and_occlusion(
+    camera: &TerrainCameraUniform,
+    lighting: &TerrainLightingUniform,
+    twilight_weight: f32,
+    sun_occluded: bool,
+) -> Result<[u8; TERRAIN_FRAME_UNIFORM_BYTES], TerrainDrawError> {
     if !camera.view_proj.is_finite()
         || !camera.camera_pos.iter().all(|v| v.is_finite())
         || !lighting.sun_direction.iter().all(|v| v.is_finite())
@@ -1630,6 +1608,7 @@ pub fn pack_frame_uniforms_with_twilight(
         }
     }
 
+    let occ_flag = if sun_occluded { 1.0 } else { 0.0 };
     match lighting.fog_secondary.map(FogLayerParams::sanitized) {
         Some(l2) if l2.max_opacity > 0.0 => {
             push(l2.color[0]);
@@ -1643,14 +1622,14 @@ pub fn pack_frame_uniforms_with_twilight(
             push(if l2.is_slab { 1.0 } else { 0.0 });
             push(l2.extinction_distance);
             push(twilight);
-            push(0.0);
+            push(occ_flag);
         }
         _ => {
             for _ in 0..10 {
                 push(0.0);
             }
             push(twilight);
-            push(0.0);
+            push(occ_flag);
         }
     }
 
@@ -1672,6 +1651,18 @@ pub fn pack_layer_params(
 pub fn pack_layer_params_with_normals(
     layers: &[TerrainLayerInfo],
     normal_strengths: [f32; MAX_BLEND_LAYERS],
+) -> Result<[u8; TERRAIN_LAYER_PARAMS_BYTES], TerrainDrawError> {
+    pack_layer_params_with_normals_and_lightmap(layers, normal_strengths, false)
+}
+
+/// Packs per-layer UV scale/pan/rotation metadata, per-layer cooked normal-map strengths, and the
+/// per-mesh `has_lightmap` flag (packed into `uv_rot[0].w`) into the
+/// [`TERRAIN_LAYER_PARAMS_BYTES`]-byte WGSL `LayerParams` layout so `fs_dynamic_lights` skips
+/// `is_static_baked` point lights on lightmapped terrain batches.
+pub fn pack_layer_params_with_normals_and_lightmap(
+    layers: &[TerrainLayerInfo],
+    normal_strengths: [f32; MAX_BLEND_LAYERS],
+    has_lightmap: bool,
 ) -> Result<[u8; TERRAIN_LAYER_PARAMS_BYTES], TerrainDrawError> {
     if !normal_strengths.iter().all(|s| s.is_finite() && *s >= 0.0) {
         return Err(TerrainDrawError::NonFiniteData("layer normal strength"));
@@ -1707,7 +1698,7 @@ pub fn pack_layer_params_with_normals(
         push(c);
         push(s);
         push(normal_strengths[slot]);
-        push(0.0);
+        push(if slot == 0 && has_lightmap { 1.0 } else { 0.0 });
     }
     debug_assert_eq!(pos, TERRAIN_LAYER_PARAMS_BYTES);
     Ok(out)
@@ -2216,11 +2207,14 @@ pub struct TerrainRenderer {
     format: wgpu::TextureFormat,
     pipeline: wgpu::RenderPipeline,
     depth_prepass_pipeline: wgpu::RenderPipeline,
+    shadow_caster_pipeline: wgpu::RenderPipeline,
     dynamic_lights_pipeline: wgpu::RenderPipeline,
     frame_layout: wgpu::BindGroupLayout,
     frame_buffer: wgpu::Buffer,
     lights_buffer: wgpu::Buffer,
     shadow_buffer: wgpu::Buffer,
+    shadow_caster_buffer: wgpu::Buffer,
+    shadow_caster_group: wgpu::BindGroup,
     _fallback_shadow_tex: wgpu::Texture,
     frame_group: wgpu::BindGroup,
     meshes: Vec<GpuTerrainMesh>,
@@ -2229,6 +2223,7 @@ pub struct TerrainRenderer {
     stats: TerrainDrawStats,
     dynamic_light_count: usize,
     twilight_weight: f32,
+    sun_occluded: bool,
     sm3_runtime: Option<Sm3TerrainRuntime>,
     sm3_shaders_enabled: bool,
     sm3_sun_active: bool,
@@ -2434,6 +2429,61 @@ impl TerrainRenderer {
                 cache: None,
             });
 
+        // Pass-0 directional sun shadow-caster pipeline matching `SceneRenderer`'s
+        // `shadow_opaque_pipeline` (`Depth32Float`, `LessEqual`, bias constant 2 / slope 1.75,
+        // `cull_mode: None`, `@group(0) @binding(0)` 64-byte `light_view_proj`; UNVERIFIED).
+        let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("terrain directional shadow shader"),
+            source: wgpu::ShaderSource::Wgsl(TERRAIN_SHADOW_SHADER.into()),
+        });
+        let shadow_caster_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("terrain shadow caster globals layout"),
+                entries: &[uniform_entry(0, wgpu::ShaderStages::VERTEX)],
+            });
+        let shadow_caster_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("terrain shadow caster pipeline layout"),
+                bind_group_layouts: &[Some(&shadow_caster_layout)],
+                immediate_size: 0,
+            });
+        let shadow_caster_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("terrain directional shadow caster pipeline"),
+                layout: Some(&shadow_caster_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shadow_shader,
+                    entry_point: Some("vs_shadow_terrain"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: TERRAIN_VERTEX_BYTES as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+                    })],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: FRONT_FACE,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: wgpu::DepthBiasState {
+                        constant: 2,
+                        slope_scale: 1.75,
+                        clamp: 0.0,
+                    },
+                }),
+                multisample: Default::default(),
+                fragment: None,
+                multiview_mask: None,
+                cache: None,
+            });
+
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("terrain pipeline"),
             layout: Some(&pipeline_layout),
@@ -2552,6 +2602,19 @@ impl TerrainRenderer {
             label: Some("terrain directional shadow uniforms"),
             contents: &[0u8; 80],
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let shadow_caster_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("terrain directional shadow caster globals"),
+            contents: &[0u8; 64],
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let shadow_caster_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("terrain shadow caster globals bind group"),
+            layout: &shadow_caster_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: shadow_caster_buffer.as_entire_binding(),
+            }],
         });
         let fallback_shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("terrain fallback directional shadow depth"),
@@ -2789,7 +2852,63 @@ impl TerrainRenderer {
                 }
             }
 
-            let layer_params_bytes = pack_layer_params_with_normals(&mesh.layers, normal_strengths)?;
+            let lightmap = lookup_terrain_lightmap(&mesh.name, mesh.vertices.len()).and_then(|lm| {
+                let mut upload_lm_tex = |path: &str, srgb: bool| -> Option<Arc<wgpu::TextureView>> {
+                    let key = (path.to_string(), srgb);
+                    if let Some(cached) = path_cache.get(&key) {
+                        return cached.clone();
+                    }
+                    let view = textures(path).ok().and_then(|gpu_tex| {
+                        match upload_or_reuse_gpu_terrain(
+                            device,
+                            queue,
+                            &mut texture_cache,
+                            path,
+                            gpu_tex,
+                            max_dim,
+                            srgb,
+                            supports_bc,
+                        ) {
+                            Some(TerrainTexUpload::Uploaded { view, bytes, .. }) => {
+                                stats.texture_bytes += bytes;
+                                stats.textures_uploaded += 1;
+                                Some(view)
+                            }
+                            Some(TerrainTexUpload::Reused(view)) => {
+                                stats.textures_deduplicated += 1;
+                                Some(view)
+                            }
+                            None => None,
+                        }
+                    });
+                    path_cache.insert(key, view.clone());
+                    view
+                };
+                // Exact BL2 FLightMap2D decode: LightMapTexture2D (c0/c1) is sRGB-encoded (`srgb=true`),
+                // while ShadowMapTexture2D SDF visibility is linear (`srgb=false`).
+                let lm0_view = upload_lm_tex(&lm.lm0_path, true)?;
+                let lm1_view = upload_lm_tex(&lm.lm1_path, true)?;
+                let shadow_view = lm
+                    .shadow_path
+                    .as_deref()
+                    .and_then(|p| upload_lm_tex(p, false));
+                Some(GpuTerrainLightmap {
+                    lm0_view,
+                    lm1_view,
+                    shadow_view,
+                    shadow_factor: lm.shadow_factor,
+                    lm_scale_0: lm.lm_scale_0,
+                    lm_scale_1: lm.lm_scale_1,
+                    lm_uv_scale_bias: lm.lm_uv_scale_bias,
+                    sh_uv_scale_bias: lm.sh_uv_scale_bias,
+                })
+            });
+
+            let layer_params_bytes = pack_layer_params_with_normals_and_lightmap(
+                &mesh.layers,
+                normal_strengths,
+                lightmap.is_some(),
+            )?;
             let layer_params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("terrain layer params"),
                 contents: &layer_params_bytes,
@@ -2866,58 +2985,6 @@ impl TerrainRenderer {
             let normal_views: [Arc<wgpu::TextureView>; MAX_BLEND_LAYERS] =
                 std::array::from_fn(|i| Arc::clone(&nrm_views[i]));
 
-            let lightmap = lookup_terrain_lightmap(&mesh.name, mesh.vertices.len()).and_then(|lm| {
-                let mut upload_lm_tex = |path: &str, srgb: bool| -> Option<Arc<wgpu::TextureView>> {
-                    let key = (path.to_string(), srgb);
-                    if let Some(cached) = path_cache.get(&key) {
-                        return cached.clone();
-                    }
-                    let view = textures(path).ok().and_then(|gpu_tex| {
-                        match upload_or_reuse_gpu_terrain(
-                            device,
-                            queue,
-                            &mut texture_cache,
-                            path,
-                            gpu_tex,
-                            max_dim,
-                            srgb,
-                            supports_bc,
-                        ) {
-                            Some(TerrainTexUpload::Uploaded { view, bytes, .. }) => {
-                                stats.texture_bytes += bytes;
-                                stats.textures_uploaded += 1;
-                                Some(view)
-                            }
-                            Some(TerrainTexUpload::Reused(view)) => {
-                                stats.textures_deduplicated += 1;
-                                Some(view)
-                            }
-                            None => None,
-                        }
-                    });
-                    path_cache.insert(key, view.clone());
-                    view
-                };
-                // Exact BL2 FLightMap2D decode: LightMapTexture2D (c0/c1) is sRGB-encoded (`srgb=true`),
-                // while ShadowMapTexture2D SDF visibility is linear (`srgb=false`).
-                let lm0_view = upload_lm_tex(&lm.lm0_path, true)?;
-                let lm1_view = upload_lm_tex(&lm.lm1_path, true)?;
-                let shadow_view = lm
-                    .shadow_path
-                    .as_deref()
-                    .and_then(|p| upload_lm_tex(p, false));
-                Some(GpuTerrainLightmap {
-                    lm0_view,
-                    lm1_view,
-                    shadow_view,
-                    shadow_factor: lm.shadow_factor,
-                    lm_scale_0: lm.lm_scale_0,
-                    lm_scale_1: lm.lm_scale_1,
-                    lm_uv_scale_bias: lm.lm_uv_scale_bias,
-                    sh_uv_scale_bias: lm.sh_uv_scale_bias,
-                })
-            });
-
             gpu_meshes.push(GpuTerrainMesh {
                 vertices,
                 indices,
@@ -2936,11 +3003,14 @@ impl TerrainRenderer {
             format,
             pipeline,
             depth_prepass_pipeline,
+            shadow_caster_pipeline,
             dynamic_lights_pipeline,
             frame_layout,
             frame_buffer,
             lights_buffer,
             shadow_buffer,
+            shadow_caster_buffer,
+            shadow_caster_group,
             _fallback_shadow_tex: fallback_shadow_tex,
             frame_group,
             meshes: gpu_meshes,
@@ -2949,6 +3019,7 @@ impl TerrainRenderer {
             stats,
             dynamic_light_count: 0,
             twilight_weight: 0.0,
+            sun_occluded: false,
             sm3_runtime: None,
             sm3_shaders_enabled,
             sm3_sun_active: true,
@@ -2992,7 +3063,8 @@ impl TerrainRenderer {
     }
 
     /// Writes the current frame's directional sun shadow-map projection matrix and parameters
-    /// (`[shadow_strength, bias, inv_dim, active]`) into the terrain GPU shadow uniform buffer.
+    /// (`[shadow_strength, bias, inv_dim, active]`) into both the terrain shadow-receiver uniform
+    /// buffer and the Pass-0 directional shadow-caster uniform buffer.
     pub fn update_directional_shadow(
         &self,
         queue: &wgpu::Queue,
@@ -3012,6 +3084,31 @@ impl TerrainRenderer {
             pos += 4;
         }
         queue.write_buffer(&self.shadow_buffer, 0, &bytes);
+        queue.write_buffer(&self.shadow_caster_buffer, 0, &bytes[..64]);
+    }
+
+    /// Updates the light-space view-projection matrix used by [`Self::draw_shadow_pass`] for
+    /// Pass-0 directional sun shadow casting (`UNVERIFIED`).
+    pub fn set_shadow_caster_view_proj(&self, queue: &wgpu::Queue, light_view_proj: &Mat4) {
+        if !light_view_proj.is_finite() {
+            return;
+        }
+        let mut bytes = [0u8; 64];
+        let mut pos = 0usize;
+        for col in &light_view_proj.cols {
+            for &v in col {
+                bytes[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+                pos += 4;
+            }
+        }
+        queue.write_buffer(&self.shadow_caster_buffer, 0, &bytes);
+    }
+
+    /// Returns whether uploaded terrain mesh `mesh_index` has a bound baked `FLightMap2D`.
+    pub fn mesh_has_lightmap(&self, mesh_index: usize) -> bool {
+        self.meshes
+            .get(mesh_index)
+            .is_some_and(|m| m.lightmap.is_some())
     }
 
     /// Upload statistics for the uploaded terrain meshes and layer textures.
@@ -3080,6 +3177,17 @@ impl TerrainRenderer {
         self.twilight_weight
     }
 
+    /// Enables or disables the indoor/sun-occluded `SkyLight` bleed guard in fallback `fs_main`
+    /// (`UNVERIFIED`, matching Wave 9B's `render/shaders.rs` and `bsp_draw.rs`).
+    pub fn set_sun_occluded(&mut self, occluded: bool) {
+        self.sun_occluded = occluded;
+    }
+
+    /// Whether the indoor/sun-occluded `SkyLight` bleed guard is enabled for fallback `fs_main`.
+    pub fn sun_occluded(&self) -> bool {
+        self.sun_occluded
+    }
+
     /// Writes `camera`, `lighting`, and this renderer's twilight weight into the GPU frame uniform
     /// buffer after validating all floats are finite.
     pub fn update_uniforms(
@@ -3101,7 +3209,12 @@ impl TerrainRenderer {
         lighting: &TerrainLightingUniform,
         twilight_weight: f32,
     ) -> Result<(), TerrainDrawError> {
-        let bytes = pack_frame_uniforms_with_twilight(camera, lighting, twilight_weight)?;
+        let bytes = pack_frame_uniforms_with_twilight_and_occlusion(
+            camera,
+            lighting,
+            twilight_weight,
+            self.sun_occluded,
+        )?;
         queue.write_buffer(&self.frame_buffer, 0, &bytes);
         let frustum = extract_frustum(&camera.view_proj);
         if let Ok(mut state) = self.cull_state.lock() {
@@ -3247,6 +3360,104 @@ impl TerrainRenderer {
                 clamp_sampler,
             ),
             None => true,
+        }
+    }
+
+    /// Draws all terrain meshes into a caller-owned Pass-0 `Depth32Float` directional sun shadow
+    /// render pass using the light-space projection last written by
+    /// [`Self::set_shadow_caster_view_proj`] or [`Self::update_directional_shadow`] so snow hills
+    /// and ridges cast shadows onto valleys, NPCs, enemies, and props (`UNVERIFIED`).
+    ///
+    /// Draws every terrain chunk unconditionally (not camera-frustum culled) so off-screen ridges
+    /// still cast shadows into the camera view.
+    pub fn draw_shadow_pass<'pass>(&'pass self, pass: &mut wgpu::RenderPass<'pass>) {
+        if self.meshes.is_empty() {
+            return;
+        }
+        pass.set_pipeline(&self.shadow_caster_pipeline);
+        pass.set_bind_group(0, &self.shadow_caster_group, &[]);
+        for mesh in &self.meshes {
+            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+            pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+            for ch in &mesh.chunks {
+                let end = ch.first_index.saturating_add(ch.index_count);
+                pass.draw_indexed(ch.first_index..end, 0, 0..1);
+            }
+        }
+    }
+
+    /// Convenience helper that writes `light_view_proj`, opens a depth-only `Depth32Float`
+    /// directional shadow render pass on `shadow_depth_view` (`Clear(1.0)` when `clear` is `true`,
+    /// otherwise `Load`), and draws all terrain meshes via [`Self::draw_shadow_pass`]
+    /// (`UNVERIFIED`).
+    pub fn draw_shadow_pass_into(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        shadow_depth_view: &wgpu::TextureView,
+        light_view_proj: &Mat4,
+        clear: bool,
+    ) {
+        if self.meshes.is_empty() || !light_view_proj.is_finite() {
+            return;
+        }
+        self.set_shadow_caster_view_proj(queue, light_view_proj);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("terrain directional shadow pass"),
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: shadow_depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: if clear {
+                        wgpu::LoadOp::Clear(1.0)
+                    } else {
+                        wgpu::LoadOp::Load
+                    },
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        self.draw_shadow_pass(&mut pass);
+    }
+
+    /// Draws the additive dynamic point/spot light pass (`fs_dynamic_lights`) across all
+    /// frustum-visible terrain chunks using `CompareFunction::Equal` against the active depth
+    /// buffer, skipping `is_static_baked` lights on lightmapped terrain meshes (`UNVERIFIED`).
+    pub fn draw_dynamic_lights_pass<'pass>(&'pass self, pass: &mut wgpu::RenderPass<'pass>) {
+        if self.meshes.is_empty() || self.dynamic_light_count == 0 {
+            return;
+        }
+        let frustum = self.cull_state.lock().ok().and_then(|s| s.frustum);
+        let mut pipe_bound = false;
+        for mesh in &self.meshes {
+            if let Some(f) = frustum.as_ref()
+                && !mesh.bounds.intersects_frustum(f)
+            {
+                continue;
+            }
+            let mut mesh_bound = false;
+            for ch in &mesh.chunks {
+                if let Some(f) = frustum.as_ref()
+                    && !ch.bounds.intersects_frustum(f)
+                {
+                    continue;
+                }
+                if !pipe_bound {
+                    pass.set_pipeline(&self.dynamic_lights_pipeline);
+                    pass.set_bind_group(0, &self.frame_group, &[]);
+                    pipe_bound = true;
+                }
+                if !mesh_bound {
+                    pass.set_bind_group(1, &mesh.layer_group, &[]);
+                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                    pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    mesh_bound = true;
+                }
+                let end = ch.first_index.saturating_add(ch.index_count);
+                pass.draw_indexed(ch.first_index..end, 0, 0..1);
+            }
         }
     }
 
@@ -3804,25 +4015,33 @@ mod compiled_shader_tests {
 
     #[test]
     fn terrain_wgsl_shader_compiled_d3d9_parity_and_layout() {
-        // Compiled D3D9 quadratic SkyLight, Phong reflect_dir specular, dynamic lights,
-        // diffuse highlight shoulder, twilight near-fog guard, and *_Nrm bindings.
+        // Compiled D3D9 quadratic SkyLight, indoor sun_occluded guard, dynamic lights with
+        // is_static_baked skip on lightmapped terrain, disjoint-slab 1/ln(2) fog, Pass-0 shadow
+        // caster, and *_Nrm bindings.
         assert!(TERRAIN_SHADER.contains("let n_up = 0.5 * unit_n.z + 0.5;"));
         assert!(TERRAIN_SHADER.contains("let w_up = n_up * n_up;"));
         assert!(TERRAIN_SHADER.contains("let w_down = n_down * n_down;"));
-        assert!(TERRAIN_SHADER.contains("let reflect_dir = reflect(-view_dir, unit_n);"));
-        assert!(TERRAIN_SHADER.contains("dot(reflect_dir, sun_dir)"));
+        assert!(TERRAIN_SHADER.contains("let sky_hemi_lm = w_up * frame.sky_upper_fog_max.rgb + w_down * frame.sky_lower.rgb;"));
+        assert!(TERRAIN_SHADER.contains("let sun_occluded = frame.fog2_extra.w > 0.5;"));
         assert!(TERRAIN_SHADER.contains("struct GpuLight"));
         assert!(TERRAIN_SHADER.contains("struct LightBuffer"));
         assert!(TERRAIN_SHADER.contains("@group(0) @binding(1) var<uniform> dynamic_lights: LightBuffer;"));
         assert!(TERRAIN_SHADER.contains("sample_terrain_directional_shadow("));
-        assert!(TERRAIN_SHADER.contains("min(albedo * light + spec_total, vec3<f32>(4.0))"));
-        assert!(TERRAIN_SHADER.contains("smoothstep(0.04, 0.22, fog_factor)"));
-        assert!(TERRAIN_SHADER.contains("max(fog_rgb.r, fog_rgb.g) * 1.15 - 0.55"));
+        assert!(TERRAIN_SHADER.contains("min(albedo * light, vec3<f32>(4.0))"));
+        assert!(TERRAIN_SHADER.contains("const INV_LN2: f32 = 1.44269504;"));
+        assert!(TERRAIN_SHADER.contains("fn eval_classic_slab_transmittance("));
+        assert!(TERRAIN_SHADER.contains("if (has_lm && is_static_baked)"));
         assert!(TERRAIN_SHADER.contains("@group(1) @binding(6) var layer_nrm_0: texture_2d<f32>;"));
         assert!(TERRAIN_SHADER.contains("fn perturb_terrain_normal("));
+        assert!(TERRAIN_SHADOW_SHADER.contains("fn vs_shadow_terrain("));
 
-        // Zero legacy Blinn-Phong ndoth, zero unverified RimShader_Color fake rim, zero harsh 3.2 bump.
+        // Zero legacy Blinn-Phong ndoth, zero invented Fresnel matte snow/rock specular,
+        // zero legacy SLAB_TAPER_RATE / HDR-blue fog guard, zero fake rim, zero harsh 3.2 bump.
         assert!(!TERRAIN_SHADER.contains("ndoth"));
+        assert!(!TERRAIN_SHADER.contains("fresnel_schlick"));
+        assert!(!TERRAIN_SHADER.contains("spec_total"));
+        assert!(!TERRAIN_SHADER.contains("SLAB_TAPER_RATE"));
+        assert!(!TERRAIN_SHADER.contains("hdr_blue_fog"));
         assert!(!TERRAIN_SHADER.contains("rim_term"));
         assert!(!TERRAIN_SHADER.contains("rim_base"));
         assert!(!TERRAIN_SHADER.contains("sun_rim_weight"));
@@ -4009,58 +4228,37 @@ mod compiled_shader_tests {
         );
         assert_eq!(wall_renderer.set_dynamic_lights(&queue, &[]), 0);
 
-        // (d) Near-fog blue-excess guard:
-        //     - Non-HDR daylight fog (`fog.color.b <= 0.80`, `twilight == 0.0`): 100% bit-invariant.
-        //     - Short-range (`fog_factor = 0.09 < 0.22`) Kismet-locked HDR-blue fog (`fog.color.b = 2.40`):
-        //       `hdr_blue_fog` keeps near-range HDR blue overshoot tempered equally at `twilight == 0.0`
-        //       and `twilight == 0.95` while staying luminous pale cyan-blue (never crushed to dark slate).
-        //     - Mid-range (`fog_factor = 0.30 >= 0.22`) HDR-blue fog restores full luminous arctic mist!
-        let non_hdr_blue_fog = sky_only.with_fog([0.12, 0.36, 0.80], 150.0, 650.0, 0.90);
-        wall_renderer.set_twilight_weight(0.0);
-        let rgba_non_hdr_t0 = wall_renderer
-            .capture(&device, &queue, (32, 32), &cam_u, &non_hdr_blue_fog)
+        // (d) Disjoint-slab 1/ln(2) standalone fog: FogParams::disabled() is bit-exact pass-through,
+        //     and classic slab fog adds 1/ln(2) inscattering cleanly without legacy HDR-blue crush.
+        let disabled_fog = sky_only.with_fog_params(&FogParams::disabled());
+        let rgba_disabled = wall_renderer
+            .capture(&device, &queue, (32, 32), &cam_u, &disabled_fog)
             .unwrap();
-        wall_renderer.set_twilight_weight(0.95);
-        let rgba_non_hdr_tw = wall_renderer
-            .capture(&device, &queue, (32, 32), &cam_u, &non_hdr_blue_fog)
-            .unwrap();
-        let px_non_hdr_t0 = &rgba_non_hdr_t0[(16 * 32 + 16) * 4..][..4];
-        let px_non_hdr_tw = &rgba_non_hdr_tw[(16 * 32 + 16) * 4..][..4];
-        assert!(
-            px_non_hdr_tw[2] <= px_non_hdr_t0[2] && px_non_hdr_t0[2] >= 150,
-            "non-HDR near fog stays luminous at twilight=0 and never brightens at twilight>0: t0={px_non_hdr_t0:?} tw={px_non_hdr_tw:?}"
+        assert_eq!(
+            rgba_sky, rgba_disabled,
+            "FogParams::disabled() must pass linear HDR radiance cleanly with zero fog alteration"
         );
 
-        let near_hdr_blue_fog = sky_only.with_fog([0.12, 0.36, 2.40], 150.0, 650.0, 0.90);
-        wall_renderer.set_twilight_weight(0.0);
-        let rgba_hdr_t0 = wall_renderer
-            .capture(&device, &queue, (32, 32), &cam_u, &near_hdr_blue_fog)
+        let mut slab_fog = sky_only;
+        slab_fog.fog_color = [0.10, 0.30, 0.70];
+        slab_fog.fog_start = 0.0;
+        slab_fog.fog_end = 1000.0;
+        slab_fog.fog_max_opacity = 1.0;
+        slab_fog.fog_height = 500.0;
+        slab_fog.fog_density = 0.002;
+        slab_fog.fog_is_slab = true;
+        slab_fog.fog_extinction_distance = 10_000.0;
+        let rgba_slab = wall_renderer
+            .capture(&device, &queue, (32, 32), &cam_u, &slab_fog)
             .unwrap();
-        wall_renderer.set_twilight_weight(0.95);
-        let rgba_hdr_tw = wall_renderer
-            .capture(&device, &queue, (32, 32), &cam_u, &near_hdr_blue_fog)
-            .unwrap();
-        let px_hdr_t0 = &rgba_hdr_t0[(16 * 32 + 16) * 4..][..4];
-        let px_hdr_tw = &rgba_hdr_tw[(16 * 32 + 16) * 4..][..4];
+        let px_slab = &rgba_slab[(16 * 32 + 16) * 4..][..4];
         assert!(
-            px_hdr_t0[2] <= 180 && px_hdr_t0[2] >= 150 && px_hdr_t0[2].abs_diff(px_hdr_tw[2]) <= 4,
-            "short-range HDR-blue fog must temper blue overshoot equally at twilight=0/0.95 while staying luminous: t0={px_hdr_t0:?} tw={px_hdr_tw:?}"
+            px_slab[2] > px_sky[2].saturating_add(15),
+            "classic slab fog must shift blue inscattering above clear sky: clear={px_sky:?} slab={px_slab:?}"
         );
 
-        let mid_hdr_blue_fog = sky_only.with_fog([0.12, 0.36, 2.40], 0.0, 600.0, 0.90);
-        wall_renderer.set_twilight_weight(0.0);
-        let rgba_mid_hdr = wall_renderer
-            .capture(&device, &queue, (32, 32), &cam_u, &mid_hdr_blue_fog)
-            .unwrap();
-        let px_mid_hdr = &rgba_mid_hdr[(16 * 32 + 16) * 4..][..4];
-        assert!(
-            px_mid_hdr[2] > px_hdr_t0[2].saturating_add(40),
-            "mid-range HDR-blue fog (factor=0.30 >= 0.22) must restore luminous arctic mist: near={px_hdr_t0:?} mid={px_mid_hdr:?}"
-        );
-        wall_renderer.set_twilight_weight(0.0);
-
-        // (e) Phong specular (reflect_dir) on black diffuse: peaks along reflection vector (-1, 0, 0),
-        //     zero when R.L <= 0 even though N.L > 0 (e.g. grazing sun at [-0.3, 0.954, 0.0]).
+        // (e) Zero invented matte snow/rock Fresnel specular on black diffuse even with bright
+        //     on-axis sun along the reflection vector (-1, 0, 0).
         let black_wall = synthetic_quad_terrain(
             [
                 [200.0, -150.0, -150.0],
@@ -4091,16 +4289,11 @@ mod compiled_shader_tests {
         let rgba_spec_on = spec_renderer
             .capture(&device, &queue, (32, 32), &cam_u, &spec_on_axis)
             .unwrap();
-        let mut spec_off_axis = spec_on_axis;
-        spec_off_axis.sun_direction = [-0.2, 0.98, 0.0];
-        let rgba_spec_off = spec_renderer
-            .capture(&device, &queue, (32, 32), &cam_u, &spec_off_axis)
-            .unwrap();
         let px_on = &rgba_spec_on[(16 * 32 + 16) * 4..][..4];
-        let px_off = &rgba_spec_off[(16 * 32 + 16) * 4..][..4];
-        assert!(
-            px_on[0] > 40 && px_off[0] < 10,
-            "compiled Phong specular must peak along reflect_dir and drop off-axis: on={px_on:?} off={px_off:?}"
+        assert_eq!(
+            &px_on[..3],
+            &[0, 0, 0],
+            "matte terrain must emit zero invented Fresnel specular on black diffuse: got {px_on:?}"
         );
 
         // (f) Optional per-layer cooked *_Nrm texture perturbs normal and shifts shading cleanly.
