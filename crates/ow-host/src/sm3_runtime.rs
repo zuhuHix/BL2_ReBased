@@ -1158,6 +1158,11 @@ pub fn wrap_static_sm3_ps_wgsl(
     const MAX_EXTRA_LOC: u32 = 14;
 
     let mut wrapped = rewrite_light_attenuation_samples(&compiled_ps.wgsl, compiled_ps);
+    let can_inject_inputs = wrapped.contains("struct FsIn {\n")
+        || wrapped.contains("@fragment\nfn fs_main() -> FsOut {");
+    if !can_inject_inputs {
+        return (wrapped, StaticSm3ExtraLocations::default());
+    }
     let mut extra_fields = String::new();
     let mut changed = false;
 
@@ -1243,10 +1248,7 @@ pub fn wrap_static_sm3_ps_wgsl(
         );
         (wrapped, extras)
     } else {
-        (
-            rewrite_light_attenuation_samples(&compiled_ps.wgsl, compiled_ps),
-            StaticSm3ExtraLocations::default(),
-        )
+        (wrapped, StaticSm3ExtraLocations::default())
     }
 }
 
@@ -1306,6 +1308,28 @@ pub fn generate_adapter_vs_wgsl_with_extras(
     is_borealis: bool,
     semantics: Sm3AdapterSemantics,
     extras: StaticSm3ExtraLocations,
+) -> String {
+    generate_adapter_vs_wgsl_with_extras_and_zones(
+        compiled_ps,
+        mode,
+        is_borealis,
+        semantics,
+        extras,
+        &[],
+    )
+}
+
+/// Like [`generate_adapter_vs_wgsl_with_extras`], additionally checking runtime indoor
+/// `ShadowMode::Occluded` bounding spheres (`[cx, cy, cz, r]`) against each instance's world
+/// translation (`v.m3.xyz`) so dynamic unlightmapped movers (`LightMode::None`, `ShadowMode::None`)
+/// enclosed inside indoor rooms suppress outdoor `SkyLight` and `AdditiveSunLight` (`UNVERIFIED`).
+fn generate_adapter_vs_wgsl_with_extras_and_zones(
+    compiled_ps: &CompiledSm3Shader,
+    mode: Sm3AdapterMode,
+    is_borealis: bool,
+    semantics: Sm3AdapterSemantics,
+    extras: StaticSm3ExtraLocations,
+    indoor_zones: &[[f32; 4]],
 ) -> String {
     let bp_tc4_translated_world = ps_uses_camera_world_pos(compiled_ps);
     let mut loc_semantics: BTreeMap<u32, (Sm3Semantic, u8)> = BTreeMap::new();
@@ -1502,10 +1526,28 @@ pub fn generate_adapter_vs_wgsl_with_extras(
         }
     }
     if extras.occ_vis_loc.is_some() {
-        out.push_str(
-            "    let inst_sun_occluded = v.l3.w > 2.5 && v.l3.w < 3.5;\n\
-             \x20   out.o_occ_vis = select(1.0, 0.0, inst_sun_occluded);\n",
-        );
+        out.push_str("    let inst_sun_occluded = v.l3.w > 2.5 && v.l3.w < 3.5;\n");
+        if indoor_zones.is_empty() {
+            out.push_str("    out.o_occ_vis = select(1.0, 0.0, inst_sun_occluded);\n");
+        } else {
+            out.push_str(
+                "    var inst_indoor_occ = inst_sun_occluded;\n\
+                 \x20   let inst_world_pos = v.m3.xyz;\n",
+            );
+            for z in indoor_zones {
+                if z.iter().all(|v| v.is_finite()) && z[3] > 0.0 {
+                    let cx = ow_core::fmt::fmt_f(f64::from(z[0]), 3);
+                    let cy = ow_core::fmt::fmt_f(f64::from(z[1]), 3);
+                    let cz = ow_core::fmt::fmt_f(f64::from(z[2]), 3);
+                    let cr = ow_core::fmt::fmt_f(f64::from(z[3]), 3);
+                    let _ = writeln!(
+                        out,
+                        "    if (length(inst_world_pos - vec3<f32>({cx}, {cy}, {cz})) <= {cr}) {{ inst_indoor_occ = true; }}"
+                    );
+                }
+            }
+            out.push_str("    out.o_occ_vis = select(1.0, 0.0, inst_indoor_occ);\n");
+        }
     }
     out.push_str("    return out;\n}\n");
     out
@@ -1600,6 +1642,10 @@ pub struct Sm3BatchUniforms {
     pub is_sky: bool,
     pub is_borealis: bool,
     pub two_sided_sign: f32,
+    /// When `true`, zeroes `AmbientColorAndSkyFactor.w` so indoor unlightmapped dynamic movers
+    /// enclosed by `ShadowMode::Occluded` geometry do not receive outdoor `SkyLight` wash
+    /// (`UNVERIFIED` host approximation matching UE3 `DynamicLightEnvironmentComponent`).
+    pub sky_occluded: bool,
 }
 
 impl Default for Sm3BatchUniforms {
@@ -1612,6 +1658,7 @@ impl Default for Sm3BatchUniforms {
             is_sky: false,
             is_borealis: false,
             two_sided_sign: 1.0,
+            sky_occluded: false,
         }
     }
 }
@@ -1860,7 +1907,8 @@ pub fn pack_sm3_constants(
                         [sky_l[0] * exp, sky_l[1] * exp, sky_l[2] * exp, 0.0],
                     );
                 } else if param.name.eq_ignore_ascii_case("AmbientColorAndSkyFactor") {
-                    set_c(&mut c_regs, base, [0.0, 0.0, 0.0, 1.0]);
+                    let sky_factor = if batch.sky_occluded { 0.0 } else { 1.0 };
+                    set_c(&mut c_regs, base, [0.0, 0.0, 0.0, sky_factor]);
                 } else if param.name.eq_ignore_ascii_case("GBXDominantLightmapDiffuseColor") {
                     set_c(
                         &mut c_regs,
@@ -2002,7 +2050,11 @@ pub fn pack_sm3_constants(
                 } else if param.name.eq_ignore_ascii_case("TwoSidedSign") {
                     set_c(&mut c_regs, base, [batch.two_sided_sign; 4]);
                 } else if param.name.eq_ignore_ascii_case("DecalNearFarPlaneDistance") {
-                    set_c(&mut c_regs, base, [1.0, 1.0, 1.0, 1.0]);
+                    // UE3 decal projection near/far clip plane distances: compiled BL2 decal PS
+                    // checks `(-Near + 0.001) >= 0` (`texkill`) and divides by `Far` (`rcp(c.y)`),
+                    // so `[0.0, 1.0, 0.0, 0.0]` preserves decal fragments at full unit opacity
+                    // (verified structurally against cooked BL2 decal SM3 bytecode; live `UNVERIFIED`).
+                    set_c(&mut c_regs, base, [0.0, 1.0, 0.0, 0.0]);
                 } else if param.name.eq_ignore_ascii_case("WorldIncidentLighting") {
                     set_c(
                         &mut c_regs,
@@ -2469,7 +2521,7 @@ pub struct CompiledSm3Pipeline {
 /// Device-scoped deduplicated SM3 pipeline cache compiled safely inside
 /// `wgpu::ErrorFilter::Validation` scopes so any unexpected shader issue falls back cleanly.
 pub struct Sm3PipelineCache {
-    pipelines: DetMap<Sm3PipelineKey, Option<Arc<CompiledSm3Pipeline>>>,
+    pipelines: DetMap<(Sm3PipelineKey, bool), Option<Arc<CompiledSm3Pipeline>>>,
     pub unique_compiled: usize,
     pub failed_compiles: usize,
 }
@@ -2504,7 +2556,36 @@ impl Sm3PipelineCache {
         front_face_normal: wgpu::FrontFace,
         front_face_mirrored: wgpu::FrontFace,
     ) -> Option<Arc<CompiledSm3Pipeline>> {
-        if let Some(entry) = self.pipelines.get(&key) {
+        self.get_or_build_with_indoor_zones(
+            device,
+            globals_layout,
+            key,
+            compiled_ps,
+            instance_bytes,
+            vertex_light_bytes,
+            depth_format,
+            front_face_normal,
+            front_face_mirrored,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_build_with_indoor_zones(
+        &mut self,
+        device: &wgpu::Device,
+        globals_layout: &wgpu::BindGroupLayout,
+        key: Sm3PipelineKey,
+        compiled_ps: &CompiledSm3Shader,
+        instance_bytes: u64,
+        vertex_light_bytes: u64,
+        depth_format: wgpu::TextureFormat,
+        front_face_normal: wgpu::FrontFace,
+        front_face_mirrored: wgpu::FrontFace,
+        indoor_zones: &[[f32; 4]],
+    ) -> Option<Arc<CompiledSm3Pipeline>> {
+        let cache_key = (key, !indoor_zones.is_empty());
+        if let Some(entry) = self.pipelines.get(&cache_key) {
             return entry.clone();
         }
         let built = build_sm3_pipeline_safe(
@@ -2517,6 +2598,7 @@ impl Sm3PipelineCache {
             depth_format,
             front_face_normal,
             front_face_mirrored,
+            indoor_zones,
         );
         if built.is_some() {
             self.unique_compiled += 1;
@@ -2524,7 +2606,7 @@ impl Sm3PipelineCache {
             self.failed_compiles += 1;
         }
         let arc = built.map(Arc::new);
-        self.pipelines.insert(key, arc.clone());
+        self.pipelines.insert(cache_key, arc.clone());
         arc
     }
 }
@@ -2540,6 +2622,7 @@ fn build_sm3_pipeline_safe(
     depth_format: wgpu::TextureFormat,
     front_face_normal: wgpu::FrontFace,
     front_face_mirrored: wgpu::FrontFace,
+    indoor_zones: &[[f32; 4]],
 ) -> Option<CompiledSm3Pipeline> {
     if !is_runtime_compatible_ps_for_pass(compiled_ps, key.pass) {
         return None;
@@ -2549,12 +2632,13 @@ fn build_sm3_pipeline_safe(
     // `vs_depth_prepass` does not apply Borealis displacement.
     let effective_borealis = key.is_borealis && key.pass != Sm3PassKind::Opaque;
     let (ps_wgsl, extras) = wrap_static_sm3_ps_wgsl(compiled_ps, key.mode);
-    let vs_wgsl = generate_adapter_vs_wgsl_with_extras(
+    let vs_wgsl = generate_adapter_vs_wgsl_with_extras_and_zones(
         compiled_ps,
         key.mode,
         effective_borealis,
         key.semantics,
         extras,
+        indoor_zones,
     );
 
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -2911,6 +2995,165 @@ impl<'a> Sm3FallbackViews<'a> {
     }
 }
 
+/// Maximum number of runtime indoor `ShadowMode::Occluded` sky-occlusion spheres emitted into
+/// dynamic-mover and terrain SM3 vertex adapters (`UNVERIFIED` host approximation).
+const MAX_INDOOR_OCCLUSION_ZONES: usize = 12;
+
+fn scene_indoor_occlusion_zones() -> &'static Mutex<Vec<[f32; 4]>> {
+    static ZONES: OnceLock<Mutex<Vec<[f32; 4]>>> = OnceLock::new();
+    ZONES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn set_scene_indoor_occlusion_zones(zones: &[[f32; 4]]) {
+    if let Ok(mut guard) = scene_indoor_occlusion_zones().lock() {
+        guard.clear();
+        guard.extend_from_slice(zones);
+    }
+}
+
+fn current_scene_indoor_occlusion_zones() -> Vec<[f32; 4]> {
+    scene_indoor_occlusion_zones()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
+
+/// Computes up to [`MAX_INDOOR_OCCLUSION_ZONES`] compact world-space spheres `[cx, cy, cz, radius]`
+/// enclosing strictly interior `ShadowMode::Occluded` static-mesh clusters (`>= 8` compact
+/// occluded batches within `600 uu` and zero compact sun-exposed lightmapped batches within
+/// `600 uu`), clamping each zone's radius strictly below the nearest sun-exposed batch minus
+/// `150 uu` so outdoor movers and outdoor terrain are never affected (`UNVERIFIED`).
+pub fn compute_indoor_occlusion_zones(
+    occluded_spheres: &[[f32; 4]],
+    open_lit_spheres: &[[f32; 4]],
+) -> Vec<[f32; 4]> {
+    const MAX_COMPACT_R: f32 = 600.0;
+    const NEIGHBOR_R: f32 = 600.0;
+    const NEIGHBOR_R2: f32 = NEIGHBOR_R * NEIGHBOR_R;
+    const MIN_CLUSTER_OCC: usize = 8;
+    const OPEN_CLEARANCE: f32 = 150.0;
+    const MIN_ZONE_R: f32 = 250.0;
+    const MAX_ZONE_R: f32 = 950.0;
+    const MERGE_DIST: f32 = 700.0;
+
+    let compact_occ: Vec<[f32; 4]> = occluded_spheres
+        .iter()
+        .copied()
+        .filter(|s| s.iter().all(|v| v.is_finite()) && s[3] > 0.0 && s[3] <= MAX_COMPACT_R)
+        .collect();
+    let compact_open: Vec<[f32; 4]> = open_lit_spheres
+        .iter()
+        .copied()
+        .filter(|s| s.iter().all(|v| v.is_finite()) && s[3] > 0.0 && s[3] <= MAX_COMPACT_R)
+        .collect();
+
+    let mut candidates: Vec<(usize, f32, [f32; 3])> = Vec::new();
+    for s in &compact_occ {
+        let mut occ_n = 0usize;
+        for o in &compact_occ {
+            let dx = o[0] - s[0];
+            let dy = o[1] - s[1];
+            let dz = o[2] - s[2];
+            if dx * dx + dy * dy + dz * dz <= NEIGHBOR_R2 {
+                occ_n += 1;
+            }
+        }
+        if occ_n < MIN_CLUSTER_OCC {
+            continue;
+        }
+        let mut nearest_open_d2 = f64::INFINITY;
+        for op in &compact_open {
+            let dx = f64::from(op[0]) - f64::from(s[0]);
+            let dy = f64::from(op[1]) - f64::from(s[1]);
+            let dz = f64::from(op[2]) - f64::from(s[2]);
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2 < nearest_open_d2 {
+                nearest_open_d2 = d2;
+            }
+        }
+        let nearest_open = if nearest_open_d2.is_finite() {
+            ow_core::num::sqrt_f64(nearest_open_d2) as f32
+        } else {
+            f32::INFINITY
+        };
+        if nearest_open <= NEIGHBOR_R {
+            continue;
+        }
+        let safe_r = (nearest_open - OPEN_CLEARANCE).clamp(0.0, MAX_ZONE_R);
+        if safe_r >= MIN_ZONE_R {
+            candidates.push((occ_n, safe_r, [s[0], s[1], s[2]]));
+        }
+    }
+
+    candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.2[0].total_cmp(&b.2[0]))
+            .then_with(|| a.2[1].total_cmp(&b.2[1]))
+            .then_with(|| a.2[2].total_cmp(&b.2[2]))
+    });
+
+    const MERGE_DIST2: f32 = MERGE_DIST * MERGE_DIST;
+    let mut zones: Vec<[f32; 4]> = Vec::new();
+    for &(_, safe_r, pos) in &candidates {
+        if zones.len() >= MAX_INDOOR_OCCLUSION_ZONES {
+            break;
+        }
+        let overlaps_existing = zones.iter().any(|z| {
+            let dx = z[0] - pos[0];
+            let dy = z[1] - pos[1];
+            let dz = z[2] - pos[2];
+            dx * dx + dy * dy + dz * dz < MERGE_DIST2
+        });
+        if overlaps_existing {
+            continue;
+        }
+        zones.push([pos[0], pos[1], pos[2], safe_r]);
+    }
+    zones
+}
+
+/// Returns `true` when an unlightmapped (`LightMode::None`, `ShadowMode::None`) non-decal batch
+/// centered at `center` with `radius` is strictly enclosed within indoor `ShadowMode::Occluded`
+/// static geometry (`>= 3` nearby occluded static batches and `0` nearby sun-exposed lightmapped
+/// static batches within `450 + clamp(radius, 0..=300)` uu; `UNVERIFIED` host approximation matching
+/// UE3 `DynamicLightEnvironmentComponent` indoor sky/sun occlusion).
+pub fn is_unlightmapped_batch_indoor_occluded(
+    center: [f32; 3],
+    radius: f32,
+    occluded_spheres: &[[f32; 4]],
+    open_lit_spheres: &[[f32; 4]],
+) -> bool {
+    if !center.iter().all(|v| v.is_finite()) || !radius.is_finite() {
+        return false;
+    }
+    if center[0].abs() < 1e-3 && center[1].abs() < 1e-3 && center[2].abs() < 1e-3 {
+        return false;
+    }
+    let search_r = 450.0 + radius.clamp(0.0, 300.0);
+    let search_r2 = search_r * search_r;
+    let mut occ_near = 0usize;
+    for s in occluded_spheres {
+        let dx = s[0] - center[0];
+        let dy = s[1] - center[1];
+        let dz = s[2] - center[2];
+        if dx * dx + dy * dy + dz * dz <= search_r2 {
+            occ_near += 1;
+        }
+    }
+    if occ_near < 3 {
+        return false;
+    }
+    for s in open_lit_spheres {
+        let dx = s[0] - center[0];
+        let dy = s[1] - center[1];
+        let dz = s[2] - center[2];
+        if dx * dx + dy * dy + dz * dz <= search_r2 {
+            return false;
+        }
+    }
+    true
+}
+
 /// Complete live runtime SM3->WGSL shader binding state attached to a [`crate::render::SceneRenderer`].
 ///
 /// Owns ONE single aligned uniform arena buffer updated in a single `queue.write_buffer` per frame,
@@ -3054,38 +3297,96 @@ impl Sm3RuntimeScene {
                 view
             };
 
+        let mut occluded_spheres: Vec<[f32; 4]> = Vec::new();
+        let mut open_lit_spheres: Vec<[f32; 4]> = Vec::new();
         for input in batch_inputs {
             if input.is_decal {
                 continue;
             }
+            let c = input.object_center_radius;
+            if !c.iter().all(|v| v.is_finite())
+                || (c[0].abs() < 1e-3 && c[1].abs() < 1e-3 && c[2].abs() < 1e-3)
+            {
+                continue;
+            }
+            if input.shadow_mode == ShadowMode::Occluded {
+                occluded_spheres.push(c);
+            } else if input.light_mode != LightMode::None {
+                open_lit_spheres.push(c);
+            }
+        }
+        let indoor_zones = compute_indoor_occlusion_zones(&occluded_spheres, &open_lit_spheres);
+        set_scene_indoor_occlusion_zones(&indoor_zones);
+
+        for input in batch_inputs {
             let Some(slot) = input.slot else {
                 continue;
             };
-            let Some(sm3_data) = slot.extra.as_deref().and_then(|e| e.sm3.as_deref()) else {
-                continue;
-            };
+            let decal_sm3_owned: Option<Sm3MaterialData>;
+            let sm3_data: &Sm3MaterialData =
+                if let Some(d) = slot.extra.as_deref().and_then(|e| e.sm3.as_deref()) {
+                    d
+                } else if input.is_decal {
+                    decal_sm3_owned = crate::material::lookup_decal_sm3_data(&slot.path);
+                    let Some(d) = decal_sm3_owned.as_ref() else {
+                        continue;
+                    };
+                    d
+                } else {
+                    continue;
+                };
             let Some(shader_map) = resolve_material_shader_map(&library.ref_cache, sm3_data) else {
                 continue;
+            };
+
+            let is_zero_origin_dynamic = input.object_center_radius[0].abs() < 1e-3
+                && input.object_center_radius[1].abs() < 1e-3
+                && input.object_center_radius[2].abs() < 1e-3;
+            let indoor_unlit_mover = !input.is_decal
+                && input.light_mode == LightMode::None
+                && input.shadow_mode == ShadowMode::None
+                && is_unlightmapped_batch_indoor_occluded(
+                    [
+                        input.object_center_radius[0],
+                        input.object_center_radius[1],
+                        input.object_center_radius[2],
+                    ],
+                    input.object_center_radius[3],
+                    &occluded_spheres,
+                    &open_lit_spheres,
+                );
+            let batch_zones: &[[f32; 4]] = if !input.is_decal
+                && input.light_mode == LightMode::None
+                && input.shadow_mode == ShadowMode::None
+                && is_zero_origin_dynamic
+                && !indoor_zones.is_empty()
+            {
+                &indoor_zones
+            } else {
+                &[]
             };
 
             let is_unlit = slot.unlit
                 || slot.sky.is_some()
                 || input.pass == Sm3PassKind::Sky
-                || input.pass == Sm3PassKind::Modulate;
+                || input.pass == Sm3PassKind::Modulate
+                || (input.is_decal && input.pass != Sm3PassKind::Masked);
             // For unlightmapped lit opaque/masked batches, prefer BasePass NoLightMap +
             // AdditiveSun (`TLightPixelShaderFDirectionalLightPolicyFNoStaticShadowingPolicy`)
             // when available so they receive screen-space CSM shadows via `LightAttenuationTexture`
             // (`TBasePassPixelShaderFDirectionalLightLightMapPolicySkyLight` does not sample
-            // `LightAttenuationTexture`; **UNVERIFIED**).
+            // `LightAttenuationTexture`; **UNVERIFIED**). Suppress outdoor `AdditiveSun` on
+            // unlightmapped dynamic movers enclosed inside `ShadowMode::Occluded` indoor rooms.
             let is_tex_lm = input.light_mode == LightMode::Texture && input.light_ok;
             let is_vert_lm = input.light_mode == LightMode::Vertex && input.has_vertex_light;
             let unlit_plus_sun = !is_unlit
+                && !indoor_unlit_mover
                 && !is_tex_lm
                 && !is_vert_lm
                 && matches!(input.pass, Sm3PassKind::Opaque | Sm3PassKind::Masked)
                 && select_basepass_ps_ref(shader_map, Sm3LightPolicy::NoLightMap).is_some()
                 && select_additive_sun_ps_ref(shader_map, ShadowMode::None, false).is_some();
-            let wanted_policy = if is_unlit || unlit_plus_sun {
+            let wanted_policy = if is_unlit || indoor_unlit_mover || unlit_plus_sun {
                 Sm3LightPolicy::NoLightMap
             } else if is_tex_lm {
                 Sm3LightPolicy::DirectionalTextureLm
@@ -3148,7 +3449,7 @@ impl Sm3RuntimeScene {
             } else {
                 (0, total_arena_bytes)
             };
-            let Some(compiled_pipe) = pipeline_cache.get_or_build(
+            let Some(compiled_pipe) = pipeline_cache.get_or_build_with_indoor_zones(
                 device,
                 globals_layout,
                 pkey,
@@ -3158,6 +3459,7 @@ impl Sm3RuntimeScene {
                 depth_format,
                 front_face_normal,
                 front_face_mirrored,
+                batch_zones,
             ) else {
                 continue;
             };
@@ -3197,6 +3499,7 @@ impl Sm3RuntimeScene {
                 is_sky: input.pass == Sm3PassKind::Sky,
                 is_borealis: input.is_borealis,
                 two_sided_sign: 1.0,
+                sky_occluded: indoor_unlit_mover,
             };
             let base_draw = PendingDraw {
                 pipeline: compiled_pipe,
@@ -3264,7 +3567,7 @@ impl Sm3RuntimeScene {
                     } else {
                         Some((0, next_arena_bytes))
                     })
-                    && let Some(sun_pipe) = pipeline_cache.get_or_build(
+                    && let Some(sun_pipe) = pipeline_cache.get_or_build_with_indoor_zones(
                         device,
                         globals_layout,
                         sun_pkey,
@@ -3274,6 +3577,7 @@ impl Sm3RuntimeScene {
                         depth_format,
                         front_face_normal,
                         front_face_mirrored,
+                        batch_zones,
                     )
                     && let Some((sun_smp, sun_la_rebind, sun_cube_keys)) =
                         build_sampler_bind_group_safe(
@@ -4055,6 +4359,16 @@ pub fn pack_terrain_sm3_globals_with_lm(
 /// `@location(weight_loc)`. Returns `Some((wrapped_wgsl, weight_loc))` or `None` if the shader
 /// lacks the expected single-target `oC0` output structure (`UNVERIFIED`).
 pub fn wrap_terrain_layer_ps_wgsl(compiled_ps: &CompiledSm3Shader) -> Option<(String, u32)> {
+    let (wgsl, weight_loc, _) =
+        wrap_terrain_layer_ps_wgsl_with_sky_vis(compiled_ps, Sm3AdapterMode::BasePassTextureLm, false)?;
+    Some((wgsl, weight_loc))
+}
+
+fn wrap_terrain_layer_ps_wgsl_with_sky_vis(
+    compiled_ps: &CompiledSm3Shader,
+    mode: Sm3AdapterMode,
+    enable_indoor_sky_vis: bool,
+) -> Option<(String, u32, Option<u32>)> {
     if !is_runtime_compatible_ps(compiled_ps) {
         return None;
     }
@@ -4069,15 +4383,38 @@ pub fn wrap_terrain_layer_ps_wgsl(compiled_ps: &CompiledSm3Shader) -> Option<(St
         .max()
         .map_or(0, |m| m + 1);
     let mut wrapped = rewrite_light_attenuation_samples(&compiled_ps.wgsl, compiled_ps);
+    let mut extra_fields = format!("    @location({next_loc}) _ow_layer_w: f32,\n");
+    let mut sky_vis_loc: Option<u32> = None;
+
+    const MAX_EXTRA_LOC: u32 = 14;
+    if enable_indoor_sky_vis
+        && mode != Sm3AdapterMode::AdditiveSunLight
+        && !compiled_ps.uses_relative_const
+        && next_loc + 1 <= MAX_EXTRA_LOC
+        && let Some(amb_param) = compiled_ps.param_map.iter().find(|p| {
+            p.reg_set == Sm3ParamRegSet::Float4
+                && p.name.eq_ignore_ascii_case("AmbientColorAndSkyFactor")
+        })
+    {
+        let amb = usize::from(amb_param.base_index);
+        let tok = format!("sm3_c.c[{amb}u]");
+        if wrapped.contains(&tok) {
+            let sloc = next_loc + 1;
+            sky_vis_loc = Some(sloc);
+            let _ = writeln!(extra_fields, "    @location({sloc}) _ow_sky_vis: f32,");
+            let repl = format!(
+                "vec4<f32>({tok}.xyz, {tok}.w * clamp(inp._ow_sky_vis, 0.0, 1.0))"
+            );
+            wrapped = wrapped.replace(&tok, &repl);
+        }
+    }
+
     if let Some(fs_in_pos) = wrapped.find("struct FsIn {\n") {
         let insert_at = fs_in_pos + "struct FsIn {\n".len();
-        wrapped.insert_str(
-            insert_at,
-            &format!("    @location({next_loc}) _ow_layer_w: f32,\n"),
-        );
+        wrapped.insert_str(insert_at, &extra_fields);
     } else if let Some(fn_pos) = wrapped.find("@fragment\nfn fs_main() -> FsOut {") {
         let replacement = format!(
-            "struct FsIn {{\n    @location({next_loc}) _ow_layer_w: f32,\n}}\n\
+            "struct FsIn {{\n{extra_fields}}}\n\
              @fragment\nfn fs_main(inp: FsIn) -> FsOut {{"
         );
         wrapped.replace_range(
@@ -4092,7 +4429,7 @@ pub fn wrap_terrain_layer_ps_wgsl(compiled_ps: &CompiledSm3Shader) -> Option<(St
         "res.oC0 = vec4<f32>(oC0.rgb * clamp(inp._ow_layer_w, 0.0, 1.0), oC0.a);",
         1,
     );
-    Some((wrapped, next_loc))
+    Some((wrapped, next_loc, sky_vis_loc))
 }
 
 /// Generates a Naga-valid WGSL vertex shader adapter matching OpenWillow's `TerrainVertex` buffer
@@ -4123,6 +4460,24 @@ pub fn generate_terrain_adapter_vs_wgsl_with_semantics(
     mode: Sm3AdapterMode,
     weight_location: Option<u32>,
     semantics: Sm3AdapterSemantics,
+) -> String {
+    generate_terrain_adapter_vs_wgsl_with_zones(
+        compiled_ps,
+        mode,
+        weight_location,
+        None,
+        semantics,
+        &[],
+    )
+}
+
+fn generate_terrain_adapter_vs_wgsl_with_zones(
+    compiled_ps: &CompiledSm3Shader,
+    mode: Sm3AdapterMode,
+    weight_location: Option<u32>,
+    sky_vis_location: Option<u32>,
+    semantics: Sm3AdapterSemantics,
+    indoor_zones: &[[f32; 4]],
 ) -> String {
     let bp_tc4_translated_world = ps_uses_camera_world_pos(compiled_ps);
     let mut loc_semantics: BTreeMap<u32, (Sm3Semantic, u8)> = BTreeMap::new();
@@ -4165,6 +4520,9 @@ pub fn generate_terrain_adapter_vs_wgsl_with_semantics(
     }
     if let Some(wloc) = weight_location {
         let _ = writeln!(out, "    @location({wloc}) o_layer_w: f32,");
+    }
+    if let Some(sloc) = sky_vis_location {
+        let _ = writeln!(out, "    @location({sloc}) o_sky_vis: f32,");
     }
     out.push_str(
         "};\n\
@@ -4251,6 +4609,25 @@ pub fn generate_terrain_adapter_vs_wgsl_with_semantics(
     }
     if weight_location.is_some() {
         out.push_str("    out.o_layer_w = layer_w;\n");
+    }
+    if sky_vis_location.is_some() {
+        out.push_str("    var t_sky_vis = 1.0;\n");
+        for z in indoor_zones {
+            if z.iter().all(|v| v.is_finite()) && z[3] > 0.0 {
+                let r_outer = z[3].max(200.0);
+                let r_inner = (r_outer - 150.0).max(0.0);
+                let s_in = ow_core::fmt::fmt_f(f64::from(r_inner), 3);
+                let s_out = ow_core::fmt::fmt_f(f64::from(r_outer), 3);
+                let cx = ow_core::fmt::fmt_f(f64::from(z[0]), 3);
+                let cy = ow_core::fmt::fmt_f(f64::from(z[1]), 3);
+                let cz = ow_core::fmt::fmt_f(f64::from(z[2]), 3);
+                let _ = writeln!(
+                    out,
+                    "    t_sky_vis = min(t_sky_vis, smoothstep({s_in}, {s_out}, length(world.xyz - vec3<f32>({cx}, {cy}, {cz}))));"
+                );
+            }
+        }
+        out.push_str("    out.o_sky_vis = t_sky_vis;\n");
     }
     out.push_str("    return out;\n}\n");
     out
@@ -4378,14 +4755,18 @@ fn build_terrain_sm3_pipeline_safe(
     terrain_vertex_bytes: u64,
     depth_format: wgpu::TextureFormat,
     front_face: wgpu::FrontFace,
+    indoor_zones: &[[f32; 4]],
 ) -> Option<CompiledSm3Pipeline> {
     let (_, _, _, uniform_bytes) = sm3_constants_layout(compiled_ps)?;
-    let (wrapped_ps_wgsl, weight_loc) = wrap_terrain_layer_ps_wgsl(compiled_ps)?;
-    let vs_wgsl = generate_terrain_adapter_vs_wgsl_with_semantics(
+    let (wrapped_ps_wgsl, weight_loc, sky_vis_loc) =
+        wrap_terrain_layer_ps_wgsl_with_sky_vis(compiled_ps, key.mode, !indoor_zones.is_empty())?;
+    let vs_wgsl = generate_terrain_adapter_vs_wgsl_with_zones(
         compiled_ps,
         key.mode,
         Some(weight_loc),
+        sky_vis_loc,
         key.semantics,
+        indoor_zones,
     );
 
     let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
@@ -4581,6 +4962,7 @@ impl Sm3TerrainRuntime {
 
         let mut pipe_cache: DetMap<TerrainPipelineKey, Option<Arc<CompiledSm3Pipeline>>> =
             DetMap::new();
+        let indoor_zones = current_scene_indoor_occlusion_zones();
         let mut unique_pipelines = 0usize;
         let mut tex_view_cache: DetMap<(String, bool), Option<wgpu::TextureView>> = DetMap::new();
         let mut total_arena_bytes = 0usize;
@@ -4746,6 +5128,7 @@ impl Sm3TerrainRuntime {
                         terrain_vertex_bytes,
                         depth_format,
                         front_face,
+                        &indoor_zones,
                     )
                     .map(Arc::new);
                     if built.is_some() {
@@ -4876,6 +5259,7 @@ impl Sm3TerrainRuntime {
                             terrain_vertex_bytes,
                             depth_format,
                             front_face,
+                            &[],
                         )
                         .map(Arc::new);
                         if built.is_some() {
@@ -7173,6 +7557,7 @@ mod tests {
                     crate::terrain_draw::TERRAIN_VERTEX_BYTES as u64,
                     wgpu::TextureFormat::Depth32Float,
                     wgpu::FrontFace::Ccw,
+                    &[],
                 )
                 .is_some(),
                 "terrain SM3 pipeline ({mode:?}, additive={additive}) must pass Naga/wgpu validation"
@@ -7198,6 +7583,7 @@ mod tests {
                 crate::terrain_draw::TERRAIN_VERTEX_BYTES as u64,
                 wgpu::TextureFormat::Depth32Float,
                 wgpu::FrontFace::Ccw,
+                &[],
             )
             .is_none()
         );
