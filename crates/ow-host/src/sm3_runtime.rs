@@ -120,6 +120,9 @@ impl From<Sm3LightPolicy> for Sm3AdapterMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Sm3VertexFactoryKind {
     Local,
+    /// Decal static-quad batches: prefers `FLocalVertexFactory` and falls back to
+    /// `FLocalDecalVertexFactory` for decal-only `MaterialShaderMap`s (`UNVERIFIED`).
+    LocalDecal,
     Terrain,
     GpuSkin,
 }
@@ -134,6 +137,87 @@ pub const DEFAULT_CSM_SHADOW_FADE_START_UU: f32 = 3_200.0;
 
 /// Default CSM-to-static-shadow distance fade transition width (uu; `UNVERIFIED`).
 pub const DEFAULT_CSM_SHADOW_FADE_RANGE_UU: f32 = 1_000.0;
+
+/// Per-batch fallback reason tracked during [`Sm3RuntimeScene::build_with_cubes`] and aggregated
+/// per material slot into [`Sm3FallbackBreakdown`].
+///
+/// Ordered from earliest rejection stage to furthest stage reached so multi-batch materials report
+/// the furthest stage achieved before falling back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Sm3FallbackReason {
+    /// Material slot had no cooked `Sm3MaterialData` (and no registered decal SM3 data).
+    NoSm3Data,
+    /// Material slot had `Sm3MaterialData`, but `resolve_material_shader_map` found no entry
+    /// in `RefShaderCache-PC-D3D-SM3.upk`.
+    NoShaderMap,
+    /// Shader map existed, but no matching vertex factory (`FLocalVertexFactory` /
+    /// `FLocalDecalVertexFactory`) or `TBasePassPixelShader*` (`*SkyLight` / `*NoSkyLight`)
+    /// was present.
+    NoVfOrBasepassPs,
+    /// BasePass PS existed, but failed bytecode translation, `is_runtime_compatible_ps_for_pass`,
+    /// or `sm3_constants_layout` / uniform binding size checks.
+    IncompatiblePs,
+    /// BasePass PS was compatible, but `wgpu` pipeline compilation, sampler bind group creation,
+    /// paired `AdditiveSun` commit, or uniform arena allocation failed.
+    PipelineOrSamplerErr,
+}
+
+/// Exact per-reason breakdown of unbound/fallback material slots in [`Sm3BindStats`].
+///
+/// For every scene built by [`Sm3RuntimeScene::build_with_cubes`],
+/// `fallback_breakdown.total() == fallback_materials` (accounting for every unbound slot in
+/// `0..total_materials`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Sm3FallbackBreakdown {
+    pub no_sm3_data: usize,
+    pub no_shader_map: usize,
+    pub no_vf_or_basepass_ps: usize,
+    pub incompatible_ps: usize,
+    pub pipeline_or_sampler_err: usize,
+    pub unreferenced_slots: usize,
+}
+
+impl Sm3FallbackBreakdown {
+    /// Sum of all per-reason fallback counters.
+    pub const fn total(&self) -> usize {
+        self.no_sm3_data
+            + self.no_shader_map
+            + self.no_vf_or_basepass_ps
+            + self.incompatible_ps
+            + self.pipeline_or_sampler_err
+            + self.unreferenced_slots
+    }
+}
+
+/// Aggregates per-material-slot fallback reasons into an exact [`Sm3FallbackBreakdown`] whose
+/// `.total()` equals `total_material_slots.saturating_sub(bound_mat_indices.len())`.
+pub fn compute_fallback_breakdown(
+    total_material_slots: usize,
+    bound_mat_indices: &BTreeSet<u32>,
+    fallback_reasons: &BTreeMap<u32, Sm3FallbackReason>,
+) -> Sm3FallbackBreakdown {
+    let mut bd = Sm3FallbackBreakdown::default();
+    let mut accounted_unbound = 0usize;
+    for (&mat_idx, &reason) in fallback_reasons {
+        if bound_mat_indices.contains(&mat_idx) {
+            continue;
+        }
+        if (mat_idx as usize) >= total_material_slots {
+            continue;
+        }
+        accounted_unbound += 1;
+        match reason {
+            Sm3FallbackReason::NoSm3Data => bd.no_sm3_data += 1,
+            Sm3FallbackReason::NoShaderMap => bd.no_shader_map += 1,
+            Sm3FallbackReason::NoVfOrBasepassPs => bd.no_vf_or_basepass_ps += 1,
+            Sm3FallbackReason::IncompatiblePs => bd.incompatible_ps += 1,
+            Sm3FallbackReason::PipelineOrSamplerErr => bd.pipeline_or_sampler_err += 1,
+        }
+    }
+    let fallback_materials = total_material_slots.saturating_sub(bound_mat_indices.len());
+    bd.unreferenced_slots = fallback_materials.saturating_sub(accounted_unbound);
+    bd
+}
 
 /// Summary statistics emitted when `Sm3RuntimeScene` binds a loaded map's materials.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -150,14 +234,16 @@ pub struct Sm3BindStats {
     pub disk_cached_shaders: usize,
     pub fresh_compiled_shaders: usize,
     pub fallback_materials: usize,
+    pub fallback_breakdown: Sm3FallbackBreakdown,
     pub elapsed_ms: u64,
 }
 
 impl Sm3BindStats {
     /// Formats the standardized map-load binding summary line.
     pub fn log_line(&self) -> String {
+        let fb = &self.fallback_breakdown;
         format!(
-            "sm3 runtime: bound {}/{} materials ({} unique pipelines, cubes={} ({} binds), cached={}, fallback={}) in {} ms",
+            "sm3 runtime: bound {}/{} materials ({} unique pipelines, cubes={} ({} binds), cached={}, fallback={} [no_sm3={}, no_map={}, no_vf_ps={}, incompat={}, pipe_err={}, unref={}]) in {} ms",
             self.bound_materials,
             self.total_materials,
             self.unique_pipelines,
@@ -165,6 +251,12 @@ impl Sm3BindStats {
             self.real_cube_sampler_binds,
             self.disk_cached_shaders,
             self.fallback_materials,
+            fb.no_sm3_data,
+            fb.no_shader_map,
+            fb.no_vf_or_basepass_ps,
+            fb.incompatible_ps,
+            fb.pipeline_or_sampler_err,
+            fb.unreferenced_slots,
             self.elapsed_ms,
         )
     }
@@ -435,73 +527,115 @@ pub fn resolve_material_shader_map<'a>(
     best.map(|(_, mm)| mm)
 }
 
+fn candidate_vf_names(vf_kind: Sm3VertexFactoryKind) -> &'static [&'static str] {
+    match vf_kind {
+        Sm3VertexFactoryKind::Local => &["FLocalVertexFactory"],
+        Sm3VertexFactoryKind::LocalDecal => &["FLocalVertexFactory", "FLocalDecalVertexFactory"],
+        Sm3VertexFactoryKind::Terrain => &["FTerrainVertexFactory", "FLocalVertexFactory"],
+        Sm3VertexFactoryKind::GpuSkin => &[
+            "FGPUSkinVertexFactory",
+            "FGPUSkinMorphVertexFactory",
+            "FLocalVertexFactory",
+        ],
+    }
+}
+
 fn find_mesh_shader_map_for_vf<'a>(
     shader_map: &'a MaterialShaderMapEntry,
     vf_kind: Sm3VertexFactoryKind,
 ) -> Option<&'a crate::sm3_wgsl::MeshMaterialShaderMapEntry> {
-    let find_vf = |vf: &str| {
+    candidate_vf_names(vf_kind).iter().find_map(|vf| {
         shader_map
             .mesh_shader_maps
             .iter()
-            .find(|m| m.vertex_factory_type == vf)
-    };
-    match vf_kind {
-        Sm3VertexFactoryKind::Local => find_vf("FLocalVertexFactory"),
-        Sm3VertexFactoryKind::Terrain => {
-            find_vf("FTerrainVertexFactory").or_else(|| find_vf("FLocalVertexFactory"))
-        }
-        Sm3VertexFactoryKind::GpuSkin => find_vf("FGPUSkinVertexFactory")
-            .or_else(|| find_vf("FGPUSkinMorphVertexFactory"))
-            .or_else(|| find_vf("FLocalVertexFactory")),
-    }
+            .find(|m| m.vertex_factory_type == *vf)
+    })
 }
 
-/// Selects the matching `TBasePassPixelShader` reference for `(vf_kind, policy)` inside
-/// `shader_map`, returning `(shader_ref, effective_policy)` (`UNVERIFIED`).
-pub fn select_basepass_ps_ref_for_vf(
-    shader_map: &MaterialShaderMapEntry,
-    vf_kind: Sm3VertexFactoryKind,
+fn select_basepass_ps_in_mesh(
+    mesh: &crate::sm3_wgsl::MeshMaterialShaderMapEntry,
     policy: Sm3LightPolicy,
 ) -> Option<(&MaterialShaderRef, Sm3LightPolicy)> {
-    let mesh = find_mesh_shader_map_for_vf(shader_map, vf_kind)?;
     let find_type = |name: &str| mesh.shaders.iter().find(|s| s.shader_type == name);
 
     match policy {
         Sm3LightPolicy::DirectionalTextureLm => find_type(
             "TBasePassPixelShaderFDirectionalLightMapTexturePolicySkyLight",
         )
+        .or_else(|| {
+            find_type("TBasePassPixelShaderFDirectionalLightMapTexturePolicyNoSkyLight")
+        })
         .map(|s| (s, Sm3LightPolicy::DirectionalTextureLm))
         .or_else(|| {
             find_type("TBasePassPixelShaderFSimpleLightMapTexturePolicySkyLight")
+                .or_else(|| {
+                    find_type("TBasePassPixelShaderFSimpleLightMapTexturePolicyNoSkyLight")
+                })
                 .map(|s| (s, Sm3LightPolicy::DirectionalTextureLm))
         })
         .or_else(|| {
             find_type("TBasePassPixelShaderFNoLightMapPolicySkyLight")
+                .or_else(|| find_type("TBasePassPixelShaderFNoLightMapPolicyNoSkyLight"))
                 .map(|s| (s, Sm3LightPolicy::NoLightMap))
         }),
         Sm3LightPolicy::DirectionalVertexLm => find_type(
             "TBasePassPixelShaderFDirectionalVertexLightMapPolicySkyLight",
         )
+        .or_else(|| {
+            find_type("TBasePassPixelShaderFDirectionalVertexLightMapPolicyNoSkyLight")
+        })
         .map(|s| (s, Sm3LightPolicy::DirectionalVertexLm))
         .or_else(|| {
             find_type("TBasePassPixelShaderFSimpleVertexLightMapPolicySkyLight")
+                .or_else(|| {
+                    find_type("TBasePassPixelShaderFSimpleVertexLightMapPolicyNoSkyLight")
+                })
                 .map(|s| (s, Sm3LightPolicy::DirectionalVertexLm))
         })
         .or_else(|| {
             find_type("TBasePassPixelShaderFNoLightMapPolicySkyLight")
+                .or_else(|| find_type("TBasePassPixelShaderFNoLightMapPolicyNoSkyLight"))
                 .map(|s| (s, Sm3LightPolicy::NoLightMap))
         }),
         Sm3LightPolicy::DirectionalLit => find_type(
             "TBasePassPixelShaderFDirectionalLightLightMapPolicySkyLight",
         )
+        .or_else(|| {
+            find_type("TBasePassPixelShaderFDirectionalLightLightMapPolicyNoSkyLight")
+        })
         .map(|s| (s, Sm3LightPolicy::DirectionalLit))
         .or_else(|| {
             find_type("TBasePassPixelShaderFNoLightMapPolicySkyLight")
+                .or_else(|| find_type("TBasePassPixelShaderFNoLightMapPolicyNoSkyLight"))
                 .map(|s| (s, Sm3LightPolicy::NoLightMap))
         }),
         Sm3LightPolicy::NoLightMap => find_type("TBasePassPixelShaderFNoLightMapPolicySkyLight")
+            .or_else(|| find_type("TBasePassPixelShaderFNoLightMapPolicyNoSkyLight"))
             .map(|s| (s, Sm3LightPolicy::NoLightMap)),
     }
+}
+
+/// Selects the matching `TBasePassPixelShader` reference for `(vf_kind, policy)` inside
+/// `shader_map`, preferring `*SkyLight` and falling back to `*NoSkyLight` across all 4 light
+/// policies (and checking candidate vertex factories in priority order, including
+/// `FLocalDecalVertexFactory` for [`Sm3VertexFactoryKind::LocalDecal`]), returning
+/// `(shader_ref, effective_policy)` (`UNVERIFIED`).
+pub fn select_basepass_ps_ref_for_vf(
+    shader_map: &MaterialShaderMapEntry,
+    vf_kind: Sm3VertexFactoryKind,
+    policy: Sm3LightPolicy,
+) -> Option<(&MaterialShaderRef, Sm3LightPolicy)> {
+    for &vf in candidate_vf_names(vf_kind) {
+        if let Some(mesh) = shader_map
+            .mesh_shader_maps
+            .iter()
+            .find(|m| m.vertex_factory_type == vf)
+            && let Some(found) = select_basepass_ps_in_mesh(mesh, policy)
+        {
+            return Some(found);
+        }
+    }
+    None
 }
 
 /// Selects the matching `FLocalVertexFactory` `TBasePassPixelShader` reference for `policy`
@@ -524,34 +658,51 @@ pub fn select_additive_sun_ps_ref_for_vf(
     if shadow_mode == ShadowMode::Occluded {
         return None;
     }
-    let mesh = find_mesh_shader_map_for_vf(shader_map, vf_kind)?;
-    let find_type = |name: &str| mesh.shaders.iter().find(|s| s.shader_type == name);
+    for &vf in candidate_vf_names(vf_kind) {
+        let Some(mesh) = shader_map
+            .mesh_shader_maps
+            .iter()
+            .find(|m| m.vertex_factory_type == vf)
+        else {
+            continue;
+        };
+        let find_type = |name: &str| mesh.shaders.iter().find(|s| s.shader_type == name);
 
-    match shadow_mode {
-        ShadowMode::DistanceField if shadow_tex_ok => find_type(
-            "TLightPixelShaderFDirectionalLightPolicyFSignedDistanceFieldShadowTexturePolicy",
-        )
-        .or_else(|| {
-            find_type("TLightPixelShaderFDirectionalLightPolicyFNoStaticShadowingPolicy")
-        }),
-        ShadowMode::Factor if shadow_tex_ok => {
-            find_type("TLightPixelShaderFDirectionalLightPolicyFShadowTexturePolicy")
-                .or_else(|| {
-                    find_type(
-                        "TLightPixelShaderFDirectionalLightPolicyFSignedDistanceFieldShadowTexturePolicy",
-                    )
-                })
-                .or_else(|| {
-                    find_type("TLightPixelShaderFDirectionalLightPolicyFNoStaticShadowingPolicy")
-                })
-        }
-        ShadowMode::Vertex => {
-            find_type("TLightPixelShaderFDirectionalLightPolicyFShadowVertexBufferPolicy").or_else(
-                || find_type("TLightPixelShaderFDirectionalLightPolicyFNoStaticShadowingPolicy"),
+        let found = match shadow_mode {
+            ShadowMode::DistanceField if shadow_tex_ok => find_type(
+                "TLightPixelShaderFDirectionalLightPolicyFSignedDistanceFieldShadowTexturePolicy",
             )
+            .or_else(|| {
+                find_type("TLightPixelShaderFDirectionalLightPolicyFNoStaticShadowingPolicy")
+            }),
+            ShadowMode::Factor if shadow_tex_ok => {
+                find_type("TLightPixelShaderFDirectionalLightPolicyFShadowTexturePolicy")
+                    .or_else(|| {
+                        find_type(
+                            "TLightPixelShaderFDirectionalLightPolicyFSignedDistanceFieldShadowTexturePolicy",
+                        )
+                    })
+                    .or_else(|| {
+                        find_type(
+                            "TLightPixelShaderFDirectionalLightPolicyFNoStaticShadowingPolicy",
+                        )
+                    })
+            }
+            ShadowMode::Vertex => {
+                find_type("TLightPixelShaderFDirectionalLightPolicyFShadowVertexBufferPolicy")
+                    .or_else(|| {
+                        find_type(
+                            "TLightPixelShaderFDirectionalLightPolicyFNoStaticShadowingPolicy",
+                        )
+                    })
+            }
+            _ => find_type("TLightPixelShaderFDirectionalLightPolicyFNoStaticShadowingPolicy"),
+        };
+        if found.is_some() {
+            return found;
         }
-        _ => find_type("TLightPixelShaderFDirectionalLightPolicyFNoStaticShadowingPolicy"),
     }
+    None
 }
 
 /// Selects the matching `FLocalVertexFactory` additive dominant-directional sun
@@ -959,7 +1110,19 @@ fn resolve_paired_vs_semantics(
     vf_kind: Sm3VertexFactoryKind,
     ps_ref: &MaterialShaderRef,
 ) -> Sm3AdapterSemantics {
-    let Some(mesh) = find_mesh_shader_map_for_vf(shader_map, vf_kind) else {
+    let mesh = candidate_vf_names(vf_kind)
+        .iter()
+        .find_map(|vf| {
+            shader_map
+                .mesh_shader_maps
+                .iter()
+                .find(|m| {
+                    m.vertex_factory_type == *vf
+                        && m.shaders.iter().any(|s| s.shader_id == ps_ref.shader_id)
+                })
+        })
+        .or_else(|| find_mesh_shader_map_for_vf(shader_map, vf_kind));
+    let Some(mesh) = mesh else {
         return Sm3AdapterSemantics::default();
     };
     let vs_ref = if let Some(rest) = ps_ref.shader_type.strip_prefix("TBasePassPixelShader") {
@@ -3632,6 +3795,19 @@ impl Sm3RuntimeScene {
 
         let mut pipeline_cache = Sm3PipelineCache::new();
         let mut bound_mat_indices: BTreeSet<u32> = BTreeSet::new();
+        let mut fallback_reasons: BTreeMap<u32, Sm3FallbackReason> = BTreeMap::new();
+        let mut record_fallback = |mat_idx: Option<u32>, reason: Sm3FallbackReason| {
+            if let Some(m) = mat_idx {
+                fallback_reasons
+                    .entry(m)
+                    .and_modify(|prev| {
+                        if reason > *prev {
+                            *prev = reason;
+                        }
+                    })
+                    .or_insert(reason);
+            }
+        };
         let mut seen_shader_ids: BTreeSet<[u8; 16]> = BTreeSet::new();
         let mut disk_cached_shaders = 0usize;
         let mut fresh_compiled_shaders = 0usize;
@@ -3713,6 +3889,7 @@ impl Sm3RuntimeScene {
 
         for input in batch_inputs {
             let Some(slot) = input.slot else {
+                record_fallback(input.material_index, Sm3FallbackReason::NoSm3Data);
                 continue;
             };
             let decal_sm3_owned: Option<Sm3MaterialData>;
@@ -3722,14 +3899,23 @@ impl Sm3RuntimeScene {
                 } else if input.is_decal {
                     decal_sm3_owned = crate::material::lookup_decal_sm3_data(&slot.path);
                     let Some(d) = decal_sm3_owned.as_ref() else {
+                        record_fallback(input.material_index, Sm3FallbackReason::NoSm3Data);
                         continue;
                     };
                     d
                 } else {
+                    record_fallback(input.material_index, Sm3FallbackReason::NoSm3Data);
                     continue;
                 };
             let Some(shader_map) = resolve_material_shader_map(&library.ref_cache, sm3_data) else {
+                record_fallback(input.material_index, Sm3FallbackReason::NoShaderMap);
                 continue;
+            };
+
+            let vf_kind = if input.is_decal {
+                Sm3VertexFactoryKind::LocalDecal
+            } else {
+                Sm3VertexFactoryKind::Local
             };
 
             let is_zero_origin_dynamic = input.object_center_radius[0].abs() < 1e-3
@@ -3792,8 +3978,10 @@ impl Sm3RuntimeScene {
                 && !is_tex_lm
                 && !is_vert_lm
                 && matches!(input.pass, Sm3PassKind::Opaque | Sm3PassKind::Masked)
-                && select_basepass_ps_ref(shader_map, Sm3LightPolicy::NoLightMap).is_some()
-                && select_additive_sun_ps_ref(shader_map, ShadowMode::None, false).is_some();
+                && select_basepass_ps_ref_for_vf(shader_map, vf_kind, Sm3LightPolicy::NoLightMap)
+                    .is_some()
+                && select_additive_sun_ps_ref_for_vf(shader_map, vf_kind, ShadowMode::None, false)
+                    .is_some();
             let wanted_policy = if is_unlit || indoor_unlit_mover || unlit_plus_sun {
                 Sm3LightPolicy::NoLightMap
             } else if is_tex_lm {
@@ -3803,12 +3991,15 @@ impl Sm3RuntimeScene {
             } else {
                 Sm3LightPolicy::DirectionalLit
             };
-            let Some((ps_ref, eff_policy)) = select_basepass_ps_ref(shader_map, wanted_policy)
+            let Some((ps_ref, eff_policy)) =
+                select_basepass_ps_ref_for_vf(shader_map, vf_kind, wanted_policy)
             else {
+                record_fallback(input.material_index, Sm3FallbackReason::NoVfOrBasepassPs);
                 continue;
             };
             let Ok((compiled_ps, was_cached)) = library.get_or_compile_shader(&ps_ref.shader_id)
             else {
+                record_fallback(input.material_index, Sm3FallbackReason::IncompatiblePs);
                 continue;
             };
             if seen_shader_ids.insert(ps_ref.shader_id) {
@@ -3818,12 +4009,12 @@ impl Sm3RuntimeScene {
                     fresh_compiled_shaders += 1;
                 }
             }
-            let base_semantics = resolve_paired_vs_semantics(
-                library,
-                shader_map,
-                Sm3VertexFactoryKind::Local,
-                ps_ref,
-            );
+            if !is_runtime_compatible_ps_for_pass(&compiled_ps, input.pass) {
+                record_fallback(input.material_index, Sm3FallbackReason::IncompatiblePs);
+                continue;
+            }
+            let base_semantics =
+                resolve_paired_vs_semantics(library, shader_map, vf_kind, ps_ref);
             let pkey = Sm3PipelineKey {
                 shader_id: ps_ref.shader_id,
                 pass: input.pass,
@@ -3835,22 +4026,28 @@ impl Sm3RuntimeScene {
                 target_format: SCENE_HDR_FORMAT,
             };
             let Some((_, _, _, uniform_bytes)) = sm3_constants_layout(&compiled_ps) else {
+                record_fallback(input.material_index, Sm3FallbackReason::IncompatiblePs);
                 continue;
             };
             if (uniform_bytes as u64) > max_uniform_binding_size {
+                record_fallback(input.material_index, Sm3FallbackReason::IncompatiblePs);
                 continue;
             }
             let (arena_offset, next_arena_bytes) = if uniform_bytes > 0 {
                 let Some(off) = align_up(total_arena_bytes, min_align) else {
+                    record_fallback(input.material_index, Sm3FallbackReason::PipelineOrSamplerErr);
                     continue;
                 };
                 let Some(span) = align_up(uniform_bytes, min_align) else {
+                    record_fallback(input.material_index, Sm3FallbackReason::PipelineOrSamplerErr);
                     continue;
                 };
                 let Some(next) = off.checked_add(span) else {
+                    record_fallback(input.material_index, Sm3FallbackReason::PipelineOrSamplerErr);
                     continue;
                 };
                 if (next as u64) > max_buffer_size {
+                    record_fallback(input.material_index, Sm3FallbackReason::PipelineOrSamplerErr);
                     continue;
                 }
                 (off, next)
@@ -3869,6 +4066,7 @@ impl Sm3RuntimeScene {
                 front_face_mirrored,
                 base_zones,
             ) else {
+                record_fallback(input.material_index, Sm3FallbackReason::PipelineOrSamplerErr);
                 continue;
             };
 
@@ -3890,6 +4088,7 @@ impl Sm3RuntimeScene {
                     &mut resolve_cached_cube,
                 )
             else {
+                record_fallback(input.material_index, Sm3FallbackReason::PipelineOrSamplerErr);
                 continue;
             };
             let uses_scene_copy = viewport_rebind
@@ -3944,8 +4143,9 @@ impl Sm3RuntimeScene {
             let mut sun_draw: Option<(PendingDraw, usize)> = None;
             if (use_raw_sky || unlit_plus_sun)
                 && matches!(input.pass, Sm3PassKind::Opaque | Sm3PassKind::Masked)
-                && let Some(sun_ref) = select_additive_sun_ps_ref(
+                && let Some(sun_ref) = select_additive_sun_ps_ref_for_vf(
                     shader_map,
+                    vf_kind,
                     if unlit_plus_sun {
                         ShadowMode::None
                     } else {
@@ -3966,12 +4166,8 @@ impl Sm3RuntimeScene {
                         fresh_compiled_shaders += 1;
                     }
                 }
-                let sun_semantics = resolve_paired_vs_semantics(
-                    library,
-                    shader_map,
-                    Sm3VertexFactoryKind::Local,
-                    sun_ref,
-                );
+                let sun_semantics =
+                    resolve_paired_vs_semantics(library, shader_map, vf_kind, sun_ref);
                 let sun_pkey = Sm3PipelineKey {
                     shader_id: sun_ref.shader_id,
                     pass: Sm3PassKind::AdditiveSun,
@@ -4046,6 +4242,7 @@ impl Sm3RuntimeScene {
             // paired `AdditiveSun` pass (otherwise the batch would drop all directional sunlight;
             // skip and fall back cleanly to Wave 8 instead).
             if unlit_plus_sun && sun_draw.is_none() {
+                record_fallback(input.material_index, Sm3FallbackReason::PipelineOrSamplerErr);
                 continue;
             }
 
@@ -4077,6 +4274,9 @@ impl Sm3RuntimeScene {
         };
         if total_arena_bytes > 0 && uniform_arena.is_none() {
             // Arena creation failed validation or exceeded device limits -> clean Wave 8 fallback.
+            for pair in &pending {
+                record_fallback(pair.material_index, Sm3FallbackReason::PipelineOrSamplerErr);
+            }
             total_arena_bytes = 0;
             pending.clear();
         }
@@ -4138,6 +4338,7 @@ impl Sm3RuntimeScene {
         let mut final_real_cube_binds = 0usize;
         for pair in pending {
             if pair.batch_index >= max_batch {
+                record_fallback(pair.material_index, Sm3FallbackReason::PipelineOrSamplerErr);
                 continue;
             }
             let base_cube_keys = pair.base.real_cube_keys.clone();
@@ -4146,12 +4347,17 @@ impl Sm3RuntimeScene {
                 .as_ref()
                 .map_or_else(Vec::new, |s| s.real_cube_keys.clone());
             let Some(base_binding) = make_binding(pair.base) else {
+                record_fallback(pair.material_index, Sm3FallbackReason::PipelineOrSamplerErr);
                 continue;
             };
             let sun_binding = match pair.sun {
                 Some(sun_item) => {
                     let Some(built) = make_binding(sun_item) else {
                         // Atomic pair commit: never leave a paired BasePass without its AdditiveSun.
+                        record_fallback(
+                            pair.material_index,
+                            Sm3FallbackReason::PipelineOrSamplerErr,
+                        );
                         continue;
                     };
                     Some(built)
@@ -4166,6 +4372,7 @@ impl Sm3RuntimeScene {
                 *bp_slot = Some(base_binding);
                 *sun_slot = sun_binding;
             } else {
+                record_fallback(pair.material_index, Sm3FallbackReason::PipelineOrSamplerErr);
                 continue;
             }
             final_bound_batches += 1;
@@ -4186,6 +4393,11 @@ impl Sm3RuntimeScene {
 
         let bound_materials = bound_mat_indices.len();
         let fallback_materials = total_material_slots.saturating_sub(bound_materials);
+        let fallback_breakdown = compute_fallback_breakdown(
+            total_material_slots,
+            &bound_mat_indices,
+            &fallback_reasons,
+        );
         let stats = Sm3BindStats {
             bound_materials,
             total_materials: total_material_slots,
@@ -4199,6 +4411,7 @@ impl Sm3RuntimeScene {
             disk_cached_shaders,
             fresh_compiled_shaders,
             fallback_materials,
+            fallback_breakdown,
             elapsed_ms: t0.elapsed().as_millis() as u64,
         };
         eprintln!("{}", stats.log_line());
