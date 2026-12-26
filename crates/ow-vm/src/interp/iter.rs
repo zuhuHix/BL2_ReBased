@@ -366,14 +366,14 @@ fn next(vm: &mut Vm, iterators: &mut Iterators, pc: usize) -> Result<usize, VmEr
         Source::Engine(_, Some(guard)) | Source::Lazy(_, Some(guard), _) => guard(vm)?,
         _ => {}
     }
-    state.position += 1;
+    state.position = state.position.saturating_add(1);
     let value = match &state.source {
         Source::Array(array) => read(vm, array)?
             .elements()
             .and_then(|items| items.get(state.position).cloned()),
         Source::Engine(items, _) => {
             while items.get(state.position).is_some_and(|v| destroyed(vm, v)) {
-                state.position += 1;
+                state.position = state.position.saturating_add(1);
             }
             items.get(state.position).cloned()
         }
@@ -401,16 +401,33 @@ fn next(vm: &mut Vm, iterators: &mut Iterators, pc: usize) -> Result<usize, VmEr
     }
 }
 
-/// Pulls the next eligible element from a lazy engine iterator.
+/// Pulls the next eligible element from a lazy engine iterator, bounded against a runaway stream of skipped objects.
 fn next_lazy(
     vm: &Vm,
     step: &crate::api::IteratorStep,
     skip_pending_kill: bool,
 ) -> Result<Option<Value>, VmError> {
+    let mut skipped = 0usize;
     loop {
         match step(vm)? {
-            Some(v) if skip_pending_kill && destroyed(vm, &v) => continue,
-            Some(v) if !skip_pending_kill && missing_from_heap(vm, &v) => continue,
+            Some(v) if skip_pending_kill && destroyed(vm, &v) => {
+                skipped += 1;
+                if skipped > super::aggregate::MAX_ARRAY_LEN {
+                    return Err(script_error(
+                        "",
+                        "lazy engine iterator skipped too many destroyed objects without yielding",
+                    ));
+                }
+            }
+            Some(v) if !skip_pending_kill && missing_from_heap(vm, &v) => {
+                skipped += 1;
+                if skipped > super::aggregate::MAX_ARRAY_LEN {
+                    return Err(script_error(
+                        "",
+                        "lazy engine iterator skipped too many missing objects without yielding",
+                    ));
+                }
+            }
             other => return Ok(other),
         }
     }

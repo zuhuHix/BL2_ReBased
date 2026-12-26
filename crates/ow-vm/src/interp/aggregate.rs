@@ -211,7 +211,7 @@ fn depth(v: &Value) -> usize {
 
 /// Refuses a value that would nest deeper than [`MAX_VALUE_DEPTH`] once stored `above` levels below its root.
 fn check_depth(above: usize, v: &Value) -> Result<(), VmError> {
-    let total = above + depth(v);
+    let total = above.saturating_add(depth(v));
     if total > MAX_VALUE_DEPTH {
         return Err(script_error(
             "",
@@ -586,11 +586,13 @@ impl StaticArray {
 
     fn element(&self, i: u32) -> Place {
         match self {
-            StaticArray::Local { at, slot, .. } => Place::Slot(*at, slot + i as usize),
+            StaticArray::Local { at, slot, .. } => Place::Slot(*at, slot.saturating_add(i as usize)),
             StaticArray::Prop { object, prop, .. } => {
                 Place::Prop(*object, PropAddr::element(*prop, i))
             }
-            StaticArray::Field { base, first, .. } => inside(base.clone(), Step::Field(first + i)),
+            StaticArray::Field { base, first, .. } => {
+                inside(base.clone(), Step::Field(first.saturating_add(i)))
+            }
         }
     }
 }
@@ -897,9 +899,9 @@ pub(crate) fn expression(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Resu
             check_depth(path_len(&array) + 1, &item)?;
             let item = typed_item(vm, &fill_of(vm, &array), item)?;
             let last = with_array(vm, &array, |items, _| {
-                let len = items.len() + 1;
+                let len = items.len().saturating_add(1);
                 grow_to(items, len, item)?;
-                Ok(items.len() - 1)
+                Ok(items.len().saturating_sub(1))
             })?
             .unwrap_or(0);
             Ok(Value::Int(last as i32))
@@ -930,7 +932,7 @@ pub(crate) fn expression(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Resu
             let item = typed_item(vm, &fill_of(vm, &array), item)?;
             with_array(vm, &array, |items, _| {
                 let position = clamp_index(at, items.len());
-                let len = items.len() + 1;
+                let len = items.len().saturating_add(1);
                 grow_to(items, len, item)?;
                 items[position..].rotate_right(1);
                 Ok(())
@@ -1013,9 +1015,9 @@ fn member_value(vm: &Vm, item: &Value, name: ow_object::ids::NameId) -> Option<V
     let first = first as usize;
     match dim_of(decl.array_dim) {
         None => s.fields.get(first).cloned(),
-        Some(dim) => s
-            .fields
-            .get(first..first + dim as usize)
+        Some(dim) => first
+            .checked_add(dim as usize)
+            .and_then(|end| s.fields.get(first..end))
             .map(|entries| Value::array(entries.to_vec())),
     }
 }

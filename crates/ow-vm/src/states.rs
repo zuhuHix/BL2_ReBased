@@ -803,7 +803,7 @@ fn set_node(
         fr.code = code;
         fr.latent = None;
         fr.probes = probes;
-        fr.changes += 1;
+        fr.changes = fr.changes.wrapping_add(1);
         fr.moved = true;
     })?;
     vm.space.heap.get_mut(o)?.state = name;
@@ -1191,7 +1191,14 @@ fn change_state(
     };
     // 3. Unless bKeepStack, every pushed state is popped (PoppedState each, when there is an active state).
     if !keep_stack {
+        let mut popped = 0u32;
         while !frame(vm, o, |fr| fr.stack.is_empty())? {
+            if popped >= MAX_STATE_DEPTH {
+                return Err(internal(format!(
+                    "GotoState popped more than {MAX_STATE_DEPTH} states without emptying the stack"
+                )));
+            }
+            popped += 1;
             pop_one(vm, o, true)?;
         }
     }
@@ -1321,10 +1328,17 @@ fn pop_state_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return Ok(Value::None);
     };
     let all = c.has(0) && c.arg(0)?.truth(&c.vm.space.names);
+    let mut popped = 0u32;
     loop {
         if frame(c.vm, this, |fr| fr.stack.is_empty())? {
             break;
         }
+        if popped >= MAX_STATE_DEPTH {
+            return Err(internal(format!(
+                "PopState popped more than {MAX_STATE_DEPTH} states without emptying the stack"
+            )));
+        }
+        popped += 1;
         pop_one(c.vm, this, false)?;
         if !all {
             break;

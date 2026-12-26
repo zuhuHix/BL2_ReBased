@@ -224,11 +224,22 @@ pub(crate) fn c_strtod(s: &str) -> Result<f64, VmError> {
     Ok(if negative { -value } else { value })
 }
 
+/// Maximum recursion depth for [`describe`] and [`describe_for_string`] so synthetically deep value trees
+/// never overflow the stack (matching `aggregate::MAX_VALUE_DEPTH`).
+const MAX_DESCRIBE_DEPTH: usize = 256;
+
 /// `describeForString`: what a cast to string gives. Ints and bytes in decimal, bools as `True`/`False`, floats as
 /// `%f`, strings and names as their text, an object as its name, a class as its name, `None` for a null reference,
 /// a struct as `Field=value` pairs joined by spaces (a static-array field shows an empty value, as the C++ array
 /// value has no string form), anything else "".
 pub fn describe_for_string(vm: &Vm, v: &Value) -> String {
+    describe_for_string_depth(vm, v, 0)
+}
+
+fn describe_for_string_depth(vm: &Vm, v: &Value, depth: usize) -> String {
+    if depth > MAX_DESCRIBE_DEPTH {
+        return String::new();
+    }
     match v {
         Value::Int(i) => i.to_string(),
         Value::Byte(b) => b.to_string(),
@@ -247,7 +258,7 @@ pub fn describe_for_string(vm: &Vm, v: &Value) -> String {
         Value::Struct(s) => struct_fields(vm, s)
             .into_iter()
             .map(|(name, values)| match values.as_slice() {
-                [one] => format!("{name}={}", describe_for_string(vm, one)),
+                [one] => format!("{name}={}", describe_for_string_depth(vm, one, depth + 1)),
                 _ => format!("{name}="),
             })
             .collect::<Vec<_>>()
@@ -261,6 +272,13 @@ pub fn describe_for_string(vm: &Vm, v: &Value) -> String {
 /// `[a,b]` for an array and `Type{Field=value,...}` for a struct, a static-array field as an array. The eight native
 /// structs list their fields in the C++ order.
 pub fn describe(vm: &Vm, v: &Value) -> String {
+    describe_depth(vm, v, 0)
+}
+
+fn describe_depth(vm: &Vm, v: &Value, depth: usize) -> String {
+    if depth > MAX_DESCRIBE_DEPTH {
+        return "...".into();
+    }
     match v {
         Value::None => "None".into(),
         Value::Int(i) => i.to_string(),
@@ -298,7 +316,7 @@ pub fn describe(vm: &Vm, v: &Value) -> String {
             format!("Delegate({object}.{function})")
         }
         Value::Array(items) => {
-            let parts: Vec<String> = items.iter().map(|e| describe(vm, e)).collect();
+            let parts: Vec<String> = items.iter().map(|e| describe_depth(vm, e, depth + 1)).collect();
             format!("[{}]", parts.join(","))
         }
         Value::Struct(s) => {
@@ -310,9 +328,12 @@ pub fn describe(vm: &Vm, v: &Value) -> String {
             let parts: Vec<String> = struct_fields(vm, s)
                 .into_iter()
                 .map(|(field, values)| match values.as_slice() {
-                    [one] => format!("{field}={}", describe(vm, one)),
+                    [one] => format!("{field}={}", describe_depth(vm, one, depth + 1)),
                     many => {
-                        let items: Vec<String> = many.iter().map(|e| describe(vm, e)).collect();
+                        let items: Vec<String> = many
+                            .iter()
+                            .map(|e| describe_depth(vm, e, depth + 1))
+                            .collect();
                         format!("{field}=[{}]", items.join(","))
                     }
                 })
@@ -335,8 +356,9 @@ fn struct_fields(vm: &Vm, s: &StructValue) -> Vec<(String, Vec<Value>)> {
     let entry = |first: u32, dim: i32| -> Vec<Value> {
         let first = first as usize;
         let dim = usize::try_from(dim.max(1)).unwrap_or(1);
-        s.fields
-            .get(first..first + dim)
+        first
+            .checked_add(dim)
+            .and_then(|end| s.fields.get(first..end))
             .map(<[Value]>::to_vec)
             .unwrap_or_default()
     };

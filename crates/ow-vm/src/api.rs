@@ -1325,7 +1325,7 @@ impl Vm {
     pub fn register_interface_rule(&mut self, class: ClassId, f: InterfaceRuleFn) -> Result<(), VmError> {
         if self.interface_rules.contains_key(&class) {
             return Err(VmError::Registration {
-                key: self.space.classes.layout(class).path().to_string(),
+                key: self.path_of(class),
                 reason: "duplicate interface rule registration",
             });
         }
@@ -1392,10 +1392,15 @@ impl Vm {
         let Some(rule) = self.interface_rule_for(class) else {
             return self.plain_interface(this, iface);
         };
+        struct AskingGuard<'a>(&'a mut Vm);
+        impl Drop for AskingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.interface_asking.pop();
+            }
+        }
         self.interface_asking.push((this, iface));
-        let answer = rule(self, this, iface);
-        self.interface_asking.pop();
-        answer
+        let guard = AskingGuard(self);
+        rule(guard.0, this, iface)
     }
 
     /// Replaces a **script** function with a host binding that runs instead of its bytecode (C++ `overrideScript`,
@@ -1849,7 +1854,9 @@ impl Vm {
     /// The override for `owner`'s class: the nearest class in its super chain that has one.
     fn notify_override(&self, owner: ObjRef) -> Result<Option<AttrNotifyFn>, AttrError> {
         let mut class = Some(self.space.heap.get(owner)?.class);
-        while let Some(c) = class {
+        let mut left = self.space.classes.len();
+        while let Some(c) = class.filter(|_| left > 0) {
+            left -= 1;
             let layout = self
                 .space
                 .classes
@@ -2203,7 +2210,7 @@ impl AttrWorld for Vm {
 struct ActiveCallGuard<'a>(&'a mut Vm);
 impl Drop for ActiveCallGuard<'_> {
     fn drop(&mut self) {
-        self.0.active_calls -= 1;
+        self.0.active_calls = self.0.active_calls.saturating_sub(1);
     }
 }
 
@@ -2211,7 +2218,7 @@ impl Drop for ActiveCallGuard<'_> {
 struct ScriptDepthGuard<'a>(&'a mut Vm);
 impl Drop for ScriptDepthGuard<'_> {
     fn drop(&mut self) {
-        self.0.script_depth -= 1;
+        self.0.script_depth = self.0.script_depth.saturating_sub(1);
     }
 }
 
