@@ -2,6 +2,11 @@
 //! (AI-assisted (Antigravity / Gemini Helium Low)).
 
 use super::*;
+use super::draw_world::{
+    POST_PROCESS_TELEPORT_SNAP_UU, POST_PROCESS_UPLOAD_EPSILON,
+    apply_live_post_process_to_renderer, blend_post_process_settings,
+    doorway_post_process_blend_alpha, post_process_settings_approx_eq,
+};
 
 /// Bounded per-drawer ephemeral Wave 9C VFX & screen-edge FX side state keyed by
 /// `Rc::as_ptr(&self.report) as usize` (100% safe Rust, stable across builder moves;
@@ -13,6 +18,8 @@ struct DrawerWave9cState {
     next_snow_footprint_is_left: bool,
     barrel_heat: f32,
     elemental_fx_override: Option<crate::down::ElementalScreenFxState>,
+    last_pp_eye: Option<[f32; 3]>,
+    pp_upload_count: u64,
 }
 
 impl Default for DrawerWave9cState {
@@ -23,6 +30,8 @@ impl Default for DrawerWave9cState {
             next_snow_footprint_is_left: true,
             barrel_heat: 0.0,
             elemental_fx_override: None,
+            last_pp_eye: None,
+            pp_upload_count: 0,
         }
     }
 }
@@ -887,11 +896,12 @@ impl PlayDrawer {
     /// or cooked volumetric `LightShafts` exist so per-camera spatial stacking
     /// (`SceneLights::post_process_for_camera`) and crepuscular sun shafts
     /// (`PostProcessPass::set_light_shafts`) update smoothly (lane W3-INTEGRATION-HOST / Wave 9C
-    /// `#1338`, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    /// `#1338` / Wave 12, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
     pub fn with_scene_lights_post_process(
         mut self,
         lights: crate::lighting::SceneLights,
     ) -> PlayDrawer {
+        self.reset_camera_post_process_transition();
         if !lights.bounded_post_process_volumes.is_empty() || lights.light_shafts.is_some() {
             if let Some(renderer) = self.renderer.as_mut() {
                 renderer
@@ -899,9 +909,97 @@ impl PlayDrawer {
                     .set_light_shafts(lights.light_shafts.clone().unwrap_or_default());
             }
             self.bounded_pp_lights = Some(Box::new(lights));
-            self.last_camera_post_process = None;
+        } else {
+            self.bounded_pp_lights = None;
         }
         self
+    }
+
+    /// Replaces or clears attached bounded `PostProcessVolume` scene lights at runtime (e.g. on
+    /// map reload or Fast Travel), resetting transition state and restoring baseline post-process
+    /// and rim colour when the new map has no bounded volumes so old map volumes never bleed
+    /// across transitions (Wave 12, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub fn set_scene_lights_post_process(
+        &mut self,
+        lights: Option<crate::lighting::SceneLights>,
+    ) {
+        self.reset_camera_post_process_transition();
+        match lights {
+            Some(l) if !l.bounded_post_process_volumes.is_empty() || l.light_shafts.is_some() => {
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer
+                        .post_process_mut()
+                        .set_light_shafts(l.light_shafts.clone().unwrap_or_default());
+                }
+                let has_bounded = !l.bounded_post_process_volumes.is_empty();
+                self.bounded_pp_lights = Some(Box::new(l));
+                if !has_bounded {
+                    self.restore_baseline_post_process();
+                }
+            }
+            _ => {
+                self.bounded_pp_lights = None;
+                let shafts = self.active_scene_light_shafts().unwrap_or_default();
+                if let Some(renderer) = self.renderer.as_mut() {
+                    renderer.post_process_mut().set_light_shafts(shafts);
+                }
+                self.restore_baseline_post_process();
+            }
+        }
+    }
+
+    fn restore_baseline_post_process(&mut self) {
+        let baseline = self
+            .post_process
+            .as_ref()
+            .map(PostProcessSettings::sanitized)
+            .unwrap_or_default();
+        let target_rim = baseline.rim_shader_color.or(self.base_rim_color);
+        let next_lighting = self.lighting.with_rim_color(target_rim);
+        let rim_changed = next_lighting.rim_color() != self.lighting.rim_color();
+        if rim_changed {
+            self.lighting = next_lighting;
+        }
+        if let Some(renderer) = self.renderer.as_mut() {
+            apply_live_post_process_to_renderer(renderer, &baseline);
+            if rim_changed {
+                renderer.set_lighting(self.lighting);
+            }
+        }
+    }
+
+    /// Resets per-camera bounded `PostProcessVolume` doorway transition state so the next finite
+    /// camera evaluation snaps cleanly on map load, reload, or Fast Travel (Wave 12; **UNVERIFIED**).
+    pub fn reset_camera_post_process_transition(&mut self) {
+        self.last_camera_post_process = None;
+        with_drawer_wave9c_state(&self.report, |state| {
+            state.last_pp_eye = None;
+        });
+    }
+
+    /// Returns the total number of live per-camera `PostProcessVolume` updates uploaded by this
+    /// drawer (idle/converged frames increment this by `0`; Wave 12).
+    pub fn camera_post_process_upload_count(&self) -> u64 {
+        read_drawer_wave9c_state(&self.report, |state| {
+            state.map_or(0, |s| s.pp_upload_count)
+        })
+    }
+
+    /// Borrows the most recently applied per-camera [`PostProcessSettings`], if any (Wave 12).
+    pub fn active_camera_post_process(&self) -> Option<&PostProcessSettings> {
+        self.last_camera_post_process.as_ref()
+    }
+
+    /// Forwards explicit `--live-tune` [`crate::postprocess::PostProcessLiveOverrides`] into the
+    /// attached [`SceneRenderer`] (preserved across dynamic bounded `PostProcessVolume` blending;
+    /// Wave 12, **UNVERIFIED**).
+    pub fn set_post_process_live_overrides(
+        &mut self,
+        overrides: crate::postprocess::PostProcessLiveOverrides,
+    ) {
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.post_process_mut().set_live_overrides(overrides);
+        }
     }
 
     /// Returns the active cooked [`crate::lighting::LightShaftSettings`] from attached
@@ -942,11 +1040,33 @@ impl PlayDrawer {
         }
     }
 
-    /// Evaluates bounded per-camera `PostProcessVolume` stacking for `eye` and applies it to
-    /// `renderer.post_process_mut()` only when settings actually changed (dirty-checked;
-    /// lane W3-INTEGRATION-HOST, **UNVERIFIED**). Returns `true` when post-process state updated.
+    /// Evaluates bounded per-camera `PostProcessVolume` stacking for `eye`, snapping immediately
+    /// to the evaluated target (used on first frame, screenshot capture, and direct unit tests;
+    /// lane W3-INTEGRATION-HOST / Wave 12, **UNVERIFIED**). Returns `true` when post-process state
+    /// updated.
     pub(in crate::play) fn sync_camera_post_process(&mut self, eye: [f32; 3]) -> bool {
-        let next_pp = {
+        self.sync_camera_post_process_inner(eye, None)
+    }
+
+    /// Evaluates bounded per-camera `PostProcessVolume` stacking for `eye` and smoothly blends
+    /// active [`PostProcessSettings`] toward the camera target using frame-rate-independent
+    /// exponential smoothing (`1 - exp(-dt / 0.25)`, **UNVERIFIED** doorway blend rate).
+    ///
+    /// - Snaps immediately on the first frame, after map reload/travel reset, or on camera
+    ///   teleports (`> 512 uu`).
+    /// - Fast no-op when `bounded_post_process_volumes` is empty or `eye` contains NaN/Inf.
+    /// - Dirty-checked with `1e-5` epsilon so idle/converged frames perform zero redundant uploads.
+    /// - Preserves active `--live-tune` `PostProcessLiveOverrides` and outdoor Day/Night Matinee
+    ///   lighting modulation cleanly.
+    pub fn sync_camera_post_process_with_dt(&mut self, eye: [f32; 3], dt_sec: f32) -> bool {
+        self.sync_camera_post_process_inner(eye, Some(dt_sec))
+    }
+
+    fn sync_camera_post_process_inner(&mut self, eye: [f32; 3], dt_sec: Option<f32>) -> bool {
+        if !eye.iter().all(|c| c.is_finite()) {
+            return false;
+        }
+        let target_pp = {
             let source_lights = self
                 .bounded_pp_lights
                 .as_deref()
@@ -962,11 +1082,49 @@ impl PlayDrawer {
                 pp.tonemapper_scale = pp.tonemapper_scale.max(1.55);
                 pp.desaturation = pp.desaturation.min(0.06);
             }
-            pp
+            pp.sanitized()
         };
-        if self.last_camera_post_process.as_ref() == Some(&next_pp) {
+
+        let prev_eye = with_drawer_wave9c_state(&self.report, |state| {
+            let prev = state.last_pp_eye;
+            state.last_pp_eye = Some(eye);
+            prev
+        });
+
+        let teleported = prev_eye.is_some_and(|p| {
+            if !p.iter().all(|c| c.is_finite()) {
+                return true;
+            }
+            let dx = f64::from(eye[0]) - f64::from(p[0]);
+            let dy = f64::from(eye[1]) - f64::from(p[1]);
+            let dz = f64::from(eye[2]) - f64::from(p[2]);
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            let guard = f64::from(POST_PROCESS_TELEPORT_SNAP_UU);
+            !dist_sq.is_finite() || dist_sq > guard * guard
+        });
+
+        let next_pp = match (self.last_camera_post_process.as_ref(), dt_sec) {
+            (None, _) | (_, None) => target_pp,
+            (Some(_), Some(_)) if teleported => target_pp,
+            (Some(current), Some(dt)) => {
+                if post_process_settings_approx_eq(current, &target_pp, POST_PROCESS_UPLOAD_EPSILON)
+                {
+                    return false;
+                }
+                let alpha = doorway_post_process_blend_alpha(dt);
+                if alpha <= 0.0 {
+                    return false;
+                }
+                blend_post_process_settings(current, &target_pp, alpha)
+            }
+        };
+
+        if let Some(prev) = self.last_camera_post_process.as_ref()
+            && post_process_settings_approx_eq(prev, &next_pp, POST_PROCESS_UPLOAD_EPSILON)
+        {
             return false;
         }
+
         let prev_rim = self.lighting.rim_color();
         let target_rim = next_pp.rim_shader_color.or(self.base_rim_color);
         let next_lighting = self.lighting.with_rim_color(target_rim);
@@ -975,11 +1133,14 @@ impl PlayDrawer {
             self.lighting = next_lighting;
         }
         if let Some(renderer) = self.renderer.as_mut() {
-            renderer.post_process_mut().config_mut().settings = next_pp.clone();
+            apply_live_post_process_to_renderer(renderer, &next_pp);
             if rim_changed {
                 renderer.set_lighting(self.lighting);
             }
         }
+        with_drawer_wave9c_state(&self.report, |state| {
+            state.pp_upload_count = state.pp_upload_count.saturating_add(1);
+        });
         self.last_camera_post_process = Some(next_pp);
         true
     }
@@ -1953,7 +2114,11 @@ impl PlayDrawer {
 
     /// Configures the active map display name pushed into `MapTabView` when StatusMenu is open (lane A6).
     pub fn with_map_name(mut self, map_name: impl Into<String>) -> PlayDrawer {
-        self.map_name = map_name.into();
+        let next = map_name.into();
+        if self.map_name != next {
+            self.reset_camera_post_process_transition();
+        }
+        self.map_name = next;
         self
     }
 
@@ -3681,6 +3846,9 @@ impl PlayDrawer {
             }
         }
         self.poll_and_sync_loadout_visuals(device, queue, scene_fmt);
+        if self.last_camera_post_process.is_none() {
+            let _ = self.sync_camera_post_process(view.eye);
+        }
         let lighting = apply_biome_atmosphere_to_lighting(self.lighting, self.biome_atmosphere);
         let feel_offset = self.feel_offset;
         let combat_viewmodel_pose = self.combat_viewmodel_pose;
