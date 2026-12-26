@@ -26,13 +26,22 @@ pub fn skin(mesh: &SkeletalMesh, matrices: &[Affine]) -> Result<Vec<[f32; 3]>, A
     let mut out = Vec::with_capacity(mesh.vertices.len());
     for (vertex, v) in mesh.vertices.iter().enumerate() {
         let p = v.position.map(f64::from);
+        if !p.iter().all(|c| c.is_finite()) {
+            return Err(AnimError::NotFinite { vertex });
+        }
         let mut acc = [0.0f64; 3];
         for inf in &v.influences {
             let m = matrices
                 .get(inf.bone)
                 .ok_or(AnimError::VertexBone { vertex })?;
-            let q = m.point(p);
+            if !m.is_finite() {
+                return Err(AnimError::NotFinite { vertex });
+            }
             let w = f64::from(inf.weight);
+            if !w.is_finite() || w < 0.0 {
+                return Err(AnimError::NotFinite { vertex });
+            }
+            let q = m.point(p);
             for k in 0..3 {
                 acc[k] += w * q[k];
             }
@@ -48,10 +57,20 @@ pub fn influence_positions(mesh: &SkeletalMesh, matrices: &[Affine], v: usize) -
         return Vec::new();
     };
     let p = vertex.position.map(f64::from);
+    if !p.iter().all(|c| c.is_finite()) {
+        return Vec::new();
+    }
     vertex
         .influences
         .iter()
-        .filter_map(|inf| matrices.get(inf.bone).map(|m| m.point(p)))
+        .filter_map(|inf| {
+            let m = matrices.get(inf.bone)?;
+            if !m.is_finite() {
+                return None;
+            }
+            let q = m.point(p);
+            q.iter().all(|c| c.is_finite()).then_some(q)
+        })
         .collect()
 }
 
