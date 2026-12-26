@@ -177,6 +177,437 @@ thread_local! {
         const { RefCell::new(std::collections::BTreeMap::new()) };
 }
 
+// ---------------------------------------------------------------------------------------------
+// Wave 12C: Captain Flynt Burning Deck-Grate Floor Hazard Live State & Vehicle Telemetry/Detonation
+//
+// AI-assisted (Antigravity / Gemini 4 Neon).
+// Uses `Weak`-liveness-pruned ABA-safe `thread_local!` keyed to `self.mission_turn_in` so dropped
+// `PlayWorld` instances never leak state or poison stack-reused worlds (`UNVERIFIED` host tunings).
+// ---------------------------------------------------------------------------------------------
+
+struct FlyntDeckGrateEntry {
+    owner: std::rc::Weak<RefCell<crate::missions_movie::MissionTurnInState>>,
+    map_label_hash: u64,
+    prev_sim_time_sec: f32,
+    state: crate::early_campaign::FlyntDeckGrateHazardState,
+    last_eval: Option<crate::early_campaign::FlyntDeckGrateHazardEval>,
+}
+
+impl FlyntDeckGrateEntry {
+    fn is_live_for(&self, handle: &MissionTurnInHandle) -> bool {
+        self.owner.strong_count() > 0 && std::ptr::eq(self.owner.as_ptr(), Rc::as_ptr(handle))
+    }
+}
+
+thread_local! {
+    static FLYNT_DECK_GRATE_MAP: RefCell<std::collections::BTreeMap<usize, FlyntDeckGrateEntry>> =
+        const { RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+impl PlayWorld {
+    /// Returns the most recent live [`crate::early_campaign::FlyntDeckGrateHazardEval`] evaluated
+    /// for this world during Southern Shelf Captain Flynt combat (`None` before evaluation or on
+    /// dropped/reset worlds; `UNVERIFIED` host stand-in).
+    pub fn flynt_deck_grate_hazard_eval(
+        &self,
+    ) -> Option<crate::early_campaign::FlyntDeckGrateHazardEval> {
+        let key = self as *const PlayWorld as usize;
+        let map_hash = fnv1a_hash_str(&self.map_label);
+        FLYNT_DECK_GRATE_MAP.with(|map| {
+            let guard = map.borrow();
+            match guard.get(&key) {
+                Some(entry)
+                    if entry.is_live_for(&self.mission_turn_in)
+                        && entry.map_label_hash == map_hash
+                        && self.sim_time_sec >= entry.prev_sim_time_sec =>
+                {
+                    entry.last_eval.clone()
+                }
+                _ => None,
+            }
+        })
+    }
+
+    /// Returns the live [`crate::early_campaign::FlyntDeckGrateHazardState`] tracked for this
+    /// world, if initialized (`UNVERIFIED` host stand-in).
+    pub fn flynt_deck_grate_hazard_state(
+        &self,
+    ) -> Option<crate::early_campaign::FlyntDeckGrateHazardState> {
+        let key = self as *const PlayWorld as usize;
+        let map_hash = fnv1a_hash_str(&self.map_label);
+        FLYNT_DECK_GRATE_MAP.with(|map| {
+            let guard = map.borrow();
+            match guard.get(&key) {
+                Some(entry)
+                    if entry.is_live_for(&self.mission_turn_in)
+                        && entry.map_label_hash == map_hash
+                        && self.sim_time_sec >= entry.prev_sim_time_sec =>
+                {
+                    Some(entry.state.clone())
+                }
+                _ => None,
+            }
+        })
+    }
+
+    /// Returns the number of live (non-dropped) per-world Flynt deck-grate hazard entries tracked
+    /// on the current thread after pruning dead `Weak` owners (`UNVERIFIED` diagnostic helper).
+    pub fn live_flynt_deck_grate_hazard_entries() -> usize {
+        FLYNT_DECK_GRATE_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, entry| entry.owner.strong_count() > 0);
+            guard.len()
+        })
+    }
+
+    /// Active vehicle damage, burning, eject-warning, and boost FOV kick telemetry while driving
+    /// (`None` when on foot or destroyed; `UNVERIFIED` live).
+    pub fn active_vehicle_damage_telemetry(
+        &self,
+    ) -> Option<crate::vehicles::VehicleDamageTelemetry> {
+        self.vehicles.active_damage_telemetry()
+    }
+
+    /// Active vehicle turbo-boost FOV kick in degrees forwarded from
+    /// [`crate::vehicles::VehicleDamageTelemetry::boost_fov_kick_deg`] (`0.0` when on foot, not
+    /// boosting, or non-finite; `UNVERIFIED` live).
+    pub fn active_vehicle_boost_fov_kick_deg(&self) -> f32 {
+        self.vehicles
+            .active_damage_telemetry()
+            .map(|t| {
+                if t.boost_fov_kick_deg.is_finite() && t.boost_fov_kick_deg > 0.0 {
+                    t.boost_fov_kick_deg.clamp(0.0, 30.0)
+                } else {
+                    0.0
+                }
+            })
+            .unwrap_or(0.0)
+    }
+
+    /// Drains rising-edge [`crate::vehicles::VehicleDamageStageTransition`] and one-shot
+    /// [`crate::vehicles::VehicleDetonationEvent`] queues from `self.vehicles`, applying live
+    /// smoke/burning cues, safe player ejection to `safe_eject_pos`, cooked `100%` shield strip +
+    /// `40%` max-HP eject damage penalty (never dropping below `1.0 HP` if survived, or cleanly
+    /// entering FFYL if lethal), and bounded `512 uu` radial blast damage to nearby hostiles
+    /// (`UNVERIFIED` host live integration).
+    fn drain_and_apply_vehicle_damage_events(
+        &mut self,
+        occupied_veh_idx: Option<usize>,
+        frame_visuals: &mut ProjectileVisualFrame,
+    ) {
+        let transitions = self.vehicles.drain_damage_stage_transitions();
+        for (veh_idx, tr) in transitions {
+            let is_player_vehicle =
+                occupied_veh_idx == Some(veh_idx) || self.vehicles.active_vehicle_idx == Some(veh_idx);
+            let pos_f32 = tr
+                .position
+                .iter()
+                .all(|c| c.is_finite())
+                .then_some([tr.position[0] as f32, tr.position[1] as f32, tr.position[2] as f32]);
+            match tr.to {
+                crate::vehicles::VehicleDamageStage::HeavySmokeBurning => {
+                    if let Some(p) = pos_f32
+                        && self.pending_elemental_bursts.len() < combat::MAX_PENDING_ELEMENTAL_BURSTS
+                    {
+                        self.pending_elemental_bursts
+                            .push((p, VfxElement::Fire, 110.0));
+                    }
+                    if is_player_vehicle {
+                        self.set_status_toast("VEHICLE BURNING!");
+                    }
+                }
+                crate::vehicles::VehicleDamageStage::CriticalEjectWarning => {
+                    if let Some(p) = pos_f32
+                        && self.pending_elemental_bursts.len() < combat::MAX_PENDING_ELEMENTAL_BURSTS
+                    {
+                        self.pending_elemental_bursts
+                            .push((p, VfxElement::Fire, 150.0));
+                    }
+                    if is_player_vehicle {
+                        self.set_status_toast("VEHICLE CRITICAL — EJECT!");
+                        self.push_audio_cue(PlayAudioCue::ShieldDepleted);
+                    }
+                }
+                crate::vehicles::VehicleDamageStage::Healthy
+                | crate::vehicles::VehicleDamageStage::LightSmoke
+                | crate::vehicles::VehicleDamageStage::Destroyed => {}
+            }
+        }
+
+        let detonations = self.vehicles.drain_detonation_events();
+        for (veh_idx, det) in detonations {
+            let pos = if det.position.iter().all(|c| c.is_finite()) {
+                det.position
+            } else {
+                self.mover.location
+            };
+            let radius_uu = if det.explosion_radius_uu.is_finite() && det.explosion_radius_uu > 0.0
+            {
+                det.explosion_radius_uu.clamp(0.0, 1_024.0)
+            } else {
+                crate::vehicles::COOKED_VEHICLE_EXPLOSION_RADIUS_UU
+            };
+            let exp_dmg = if det.explosion_damage.is_finite() && det.explosion_damage > 0.0 {
+                det.explosion_damage.clamp(0.0, 100_000.0)
+            } else {
+                0.0
+            };
+
+            let pos_f32 = [pos[0] as f32, pos[1] as f32, pos[2] as f32];
+            if self.pending_elemental_bursts.len() < combat::MAX_PENDING_ELEMENTAL_BURSTS {
+                self.pending_elemental_bursts
+                    .push((pos_f32, VfxElement::Explosive, radius_uu));
+            }
+            frame_visuals
+                .explosions
+                .push(crate::projectiles::ExplosionVfxEvent {
+                    origin: pos,
+                    normal: [0.0, 0.0, 1.0],
+                    radius: f64::from(radius_uu),
+                    element: DamageElement::Explosive,
+                    kind: crate::projectiles::ProjectileKind::Rocket,
+                });
+            let _ = self.trigger_explosion_camera_shake(pos, (radius_uu * 3.0).max(1_500.0), 0.85);
+            self.push_audio_cue(PlayAudioCue::GrenadeExplosion);
+
+            if radius_uu > 0.0 && exp_dmg > 0.0 {
+                self.damage_enemies_in_radius(pos, f64::from(radius_uu), exp_dmg, None);
+            }
+
+            let was_occupant =
+                occupied_veh_idx == Some(veh_idx) || self.vehicles.active_vehicle_idx == Some(veh_idx);
+            if was_occupant {
+                if self.vehicles.active_vehicle_idx == Some(veh_idx) {
+                    self.vehicles.active_vehicle_idx = None;
+                }
+                let eject_pos = if det.safe_eject_pos.iter().all(|c| c.is_finite()) {
+                    det.safe_eject_pos
+                } else {
+                    [pos[0], pos[1], pos[2] + 64.0]
+                };
+                self.mover.location = eject_pos;
+                self.mover.velocity = [0.0, 0.0, 140.0];
+                let _ = self.mover.lift_out_of_solid(&self.world);
+                self.prev_location = self.mover.location;
+                self.prev_eye = self.mover.eye();
+                if let Some(bridge) = self.action_bridge.as_ref() {
+                    bridge.clear_crouch_toggle();
+                    bridge.clear_ads_toggle();
+                }
+
+                if det.occupant_shield_depleted {
+                    let prev_shield = self.host_shield;
+                    self.host_shield = 0.0;
+                    self.host_shield_delay_timer = self.host_shield_recharge_delay;
+                    self.on_player_shield_damaged(prev_shield);
+                }
+
+                if self.host_down.phase() == DownPhase::Alive
+                    && !self.is_player_downed_by_vm()
+                    && !self.is_in_respawn_cinematic()
+                {
+                    let max_hp = if self.host_max_health.is_finite() && self.host_max_health > 0.0
+                    {
+                        self.host_max_health
+                    } else {
+                        100.0
+                    };
+                    let cur_hp = if self.host_health.is_finite() && self.host_health > 0.0 {
+                        self.host_health
+                    } else {
+                        0.0
+                    };
+                    let frac = if det.occupant_hp_fraction_penalty.is_finite() {
+                        det.occupant_hp_fraction_penalty.clamp(0.0, 1.0)
+                    } else {
+                        0.40
+                    };
+                    let hp_penalty = (max_hp * frac).clamp(0.0, max_hp);
+                    if hp_penalty > 0.0 {
+                        if cur_hp > hp_penalty {
+                            self.host_health = (cur_hp - hp_penalty).max(1.0);
+                            self.host_down_health_override = true;
+                            let _ = self.action_skill.on_player_damaged(hp_penalty);
+                            self.push_directional_damage_arc(pos, false);
+                            self.set_status_toast("VEHICLE DESTROYED!");
+                            combat::trace_incoming_combat_damage(
+                                f64::from(self.sim_time_sec),
+                                "vehicle_detonation",
+                                "vehicle",
+                                hp_penalty,
+                                self.host_health,
+                                max_hp,
+                                self.host_shield,
+                                false,
+                            );
+                        } else {
+                            let ev = self.host_down.apply_incoming_damage(
+                                hp_penalty,
+                                &mut self.host_shield,
+                                &mut self.host_health,
+                                max_hp,
+                            );
+                            self.host_down_health_override = true;
+                            let _ = self.action_skill.on_player_damaged(hp_penalty);
+                            self.push_directional_damage_arc(pos, false);
+                            combat::trace_incoming_combat_damage(
+                                f64::from(self.sim_time_sec),
+                                "vehicle_detonation",
+                                "vehicle",
+                                hp_penalty,
+                                self.host_health,
+                                max_hp,
+                                self.host_shield,
+                                ev.entered_ffyl,
+                            );
+                            if ev.entered_ffyl {
+                                if let Some(hud) = self.last_hud.as_mut() {
+                                    hud.down_phase = DownPhase::Downed;
+                                }
+                                self.set_status_toast("FIGHT FOR YOUR LIFE!");
+                            } else {
+                                self.set_status_toast("VEHICLE DESTROYED!");
+                            }
+                        }
+                    } else {
+                        self.set_status_toast("VEHICLE DESTROYED!");
+                    }
+                    if let Some(hud) = self.last_hud.as_mut() {
+                        hud.health = Some(self.host_health);
+                        hud.max_health = Some(max_hp);
+                        hud.shield = Some(self.host_shield);
+                        hud.max_shield = Some(self.host_max_shield);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Evaluates Captain Flynt's burning deck-grate floor hazard during Southern Shelf combat
+    /// ticks via [`EarlyCampaignController::evaluate_flynt_deck_grate_hazard`], applying Fire
+    /// hazard ticks only when the player stands grounded inside the active grate bounds (0 damage
+    /// when jumping clear, outside bounds, or after Flynt dies; `UNVERIFIED` host stand-in).
+    fn step_flynt_deck_grate_hazard(&mut self, dt_sec: f32) {
+        if self.early_campaign.is_none()
+            || self.front_end_menu.open
+            || self.pause_menu.open
+            || self.fly.is_some()
+            || self.quit_requested
+            || self.is_boss_intro_freeze_active()
+            || !dt_sec.is_finite()
+            || dt_sec <= 0.0
+        {
+            return;
+        }
+        let half_h = self.player_capsule_half_height();
+        let player_feet = [
+            self.mover.location[0] as f32,
+            self.mover.location[1] as f32,
+            (self.mover.location[2] - half_h) as f32,
+        ];
+        let key = self as *const PlayWorld as usize;
+        let map_hash = fnv1a_hash_str(&self.map_label);
+        let owner = Rc::downgrade(&self.mission_turn_in);
+        let sim_time = self.sim_time_sec;
+
+        let Some((eval, grate_center)) = self.early_campaign.as_ref().map(|ec| {
+            FLYNT_DECK_GRATE_MAP.with(|map| {
+                let mut guard = map.borrow_mut();
+                guard.retain(|_, entry| entry.owner.strong_count() > 0);
+                let entry = guard.entry(key).or_insert_with(|| FlyntDeckGrateEntry {
+                    owner: owner.clone(),
+                    map_label_hash: map_hash,
+                    prev_sim_time_sec: sim_time,
+                    state: ec.new_flynt_deck_grate_hazard_state(),
+                    last_eval: None,
+                });
+                if !entry.is_live_for(&self.mission_turn_in)
+                    || entry.map_label_hash != map_hash
+                    || sim_time < entry.prev_sim_time_sec
+                {
+                    entry.owner = owner;
+                    entry.map_label_hash = map_hash;
+                    entry.state = ec.new_flynt_deck_grate_hazard_state();
+                    entry.last_eval = None;
+                }
+                entry.prev_sim_time_sec = sim_time;
+                let eval = ec.evaluate_flynt_deck_grate_hazard(&mut entry.state, player_feet, dt_sec);
+                let center = entry.state.grate_center_uu;
+                entry.last_eval = Some(eval.clone());
+                (eval, center)
+            })
+        }) else {
+            return;
+        };
+
+        let dmg = eval.fire_damage_this_tick;
+        if !dmg.is_finite() || dmg <= 0.0 {
+            return;
+        }
+        if self.host_down.phase() != DownPhase::Alive
+            || self.is_player_downed_by_vm()
+            || self.is_in_respawn_cinematic()
+            || self.inventory.is_open()
+            || self.vendors.is_open()
+            || self.fast_travel_menu.open
+        {
+            return;
+        }
+
+        let prev_shield = self.host_shield;
+        let hp_before = self.host_health;
+        let ev = self.host_down.apply_incoming_damage(
+            dmg,
+            &mut self.host_shield,
+            &mut self.host_health,
+            self.host_max_health,
+        );
+        combat::trace_incoming_combat_damage(
+            f64::from(self.sim_time_sec),
+            "flynt_deck_grate",
+            "captain_flynt",
+            dmg,
+            self.host_health,
+            self.host_max_health,
+            self.host_shield,
+            ev.entered_ffyl,
+        );
+        self.host_shield_delay_timer = self.host_shield_recharge_delay;
+        self.on_player_shield_damaged(prev_shield);
+        let _ = self.action_skill.on_player_damaged(dmg);
+        if grate_center.iter().all(|c| c.is_finite()) {
+            let is_shield_hit = prev_shield > 0.0 && self.host_health >= hp_before;
+            self.push_directional_damage_arc(
+                [
+                    f64::from(grate_center[0]),
+                    f64::from(grate_center[1]),
+                    f64::from(grate_center[2]),
+                ],
+                is_shield_hit,
+            );
+        }
+        if self.pending_elemental_bursts.len() < combat::MAX_PENDING_ELEMENTAL_BURSTS {
+            self.pending_elemental_bursts
+                .push((player_feet, VfxElement::Fire, 72.0));
+        }
+        if self.host_health < hp_before || ev.entered_ffyl {
+            self.host_down_health_override = true;
+        }
+        if let Some(hud) = self.last_hud.as_mut() {
+            hud.health = Some(self.host_health);
+            hud.max_health = Some(self.host_max_health);
+            hud.shield = Some(self.host_shield);
+            hud.max_shield = Some(self.host_max_shield);
+            if ev.entered_ffyl {
+                hud.down_phase = DownPhase::Downed;
+            }
+        }
+        if ev.entered_ffyl {
+            self.set_status_toast("FIGHT FOR YOUR LIFE!");
+        }
+    }
+}
+
 impl PlayWorld {
     /// Reads the current smooth crouch eye-height blend & damped landing camera dip state for
     /// this world (**UNVERIFIED** host feel).
@@ -1328,6 +1759,8 @@ impl Simulation for PlayWorld {
                                 &mut frame_world_audio_cues,
                                 &mut frame_arms_action,
                             );
+                        } else if ui_unequip && !is_black_market {
+                            let _ = self.handle_vendor_sell_trash_key();
                         } else if vendor_refill_all_pressed
                             && !is_black_market
                             && self.vendors.page() == crate::vendors::VendorPage::Buy
@@ -1923,6 +2356,7 @@ impl Simulation for PlayWorld {
             let non_proj_shot_vfx_end;
             let non_proj_impacts_end;
             let non_proj_explosions_end;
+            let occupied_veh_idx_before_step = self.vehicles.active_vehicle_idx;
             let driving_active = self.vehicles.is_driving()
                 && self.fly.is_none()
                 && !self.is_in_respawn_cinematic()
@@ -2105,6 +2539,10 @@ impl Simulation for PlayWorld {
                 }
                 self.movement_controller.mover = self.mover;
             }
+            self.drain_and_apply_vehicle_damage_events(
+                occupied_veh_idx_before_step,
+                &mut frame_projectile_visuals,
+            );
             let _ = self.camera_impulses.tick(DEFAULT_STEP_SECONDS);
             self.hud_toast_queue.tick(DEFAULT_STEP_SECONDS);
             self.hud_damage_arcs.tick(DEFAULT_STEP_SECONDS);
@@ -2853,6 +3291,7 @@ impl Simulation for PlayWorld {
                 &mut frame_arms_action,
                 &mut starter_pistol_granted_this_step,
             );
+            self.step_flynt_deck_grate_hazard(DEFAULT_STEP_SECONDS);
             self.sync_story_encounters_to_world_director();
             self.sync_early_campaign_targets_into_registry();
             self.sync_and_tick_angel_vog(ec_accum.echo_caller.as_ref(), DEFAULT_STEP_SECONDS);
@@ -2861,12 +3300,17 @@ impl Simulation for PlayWorld {
             // Step open-world `WorldEncounterDirector` enemies & incoming melee/projectile combat
             // (lane PHASE-BC-LIVE-WIRE / L5-G1 / Phase 3 unified AI; UNVERIFIED).
             if self.world_encounters.is_some() {
+                let occupied_veh_idx_before_enc = self.vehicles.active_vehicle_idx;
                 if !self.is_boss_intro_freeze_active() {
                     self.step_world_encounters_and_enemy_projectiles(
                         DEFAULT_STEP_SECONDS,
                         &mut frame_projectile_visuals,
                     );
                 }
+                self.drain_and_apply_vehicle_damage_events(
+                    occupied_veh_idx_before_enc,
+                    &mut frame_projectile_visuals,
+                );
                 self.sync_world_encounters_snapshots_and_registry();
             }
 
@@ -4822,12 +5266,22 @@ impl Simulation for PlayWorld {
         );
         let hud_skill_class = Some(self.build_hud_skill_class_overlay());
         let active_grenades = self.grenade_pool.active_render_positions();
+        let active_veh_boost_fov_kick_deg = self.active_vehicle_boost_fov_kick_deg();
         let effective_fov_deg = menu_stage_fov_deg.or_else(|| {
-            (self.vehicles.is_driving()
-                || self.ads_state.blend > 1e-4
+            if self.vehicles.is_driving() {
+                let base_fov = self.fov_deg as f32;
+                let chase_fov = self.effective_fov_deg();
+                let telemetry_fov = (base_fov + active_veh_boost_fov_kick_deg)
+                    .clamp(MIN_FOV_DEG as f32, MAX_FOV_DEG as f32);
+                Some(chase_fov.max(telemetry_fov))
+            } else if self.ads_state.blend > 1e-4
                 || self.sprint_blend > 1e-4
-                || self.user_options_fov_override)
-                .then(|| self.effective_fov_deg())
+                || self.user_options_fov_override
+            {
+                Some(self.effective_fov_deg())
+            } else {
+                None
+            }
         });
         let scope_alpha = if modal_active {
             0.0
