@@ -2436,18 +2436,38 @@ fn preload_ui_and_meta(
                             }
                         });
                         (
-                            ch_h.join().unwrap(),
-                            td_h.join().unwrap(),
-                            run_h.join().unwrap(),
-                            sanc_h.join().unwrap(),
+                            ch_h.join()
+                                .unwrap_or_else(|_| Err("challenges preload worker panicked".to_string())),
+                            td_h.join().unwrap_or_default(),
+                            run_h.join().unwrap_or_else(|_| {
+                                ow_host::sanctuary_slice::CampaignMissionRunner::new()
+                            }),
+                            sanc_h.join().unwrap_or_else(|_| {
+                                (
+                                    is_sanctuary_map.then(|| {
+                                        Err("sanctuary mission preload worker panicked".to_string())
+                                    }),
+                                    None,
+                                )
+                            }),
                         )
                     });
                 (challenges, travel_destinations, sanctuary_extra.0, sanctuary_extra.1, runner)
             });
 
-            let ui_swfs = swf_hud_h.join().unwrap();
+            let ui_swfs = swf_hud_h.join().unwrap_or_default();
             let (challenges, travel_destinations, sanctuary_mission_def, respawn_loc, runner) =
-                meta_h.join().unwrap();
+                meta_h.join().unwrap_or_else(|_| {
+                    (
+                        Err("metadata preload worker panicked".to_string()),
+                        Vec::new(),
+                        is_sanctuary_map.then(|| {
+                            Err("sanctuary mission preload worker panicked".to_string())
+                        }),
+                        None,
+                        ow_host::sanctuary_slice::CampaignMissionRunner::new(),
+                    )
+                });
             (
                 ui_swfs,
                 challenges,
@@ -2574,7 +2594,7 @@ fn run_weapon_and_vendor_worker(
                 .roll_balance_slot(bal, lvl, ow_host::loadout::DEFAULT_LOADOUT_SEED)
                 .or_else(|_| session.roll_starter_pistol_slot(lvl, ow_host::loadout::DEFAULT_LOADOUT_SEED))
                 .ok()
-                .map(|slot| {
+                .and_then(|slot| {
                     let mut single = ow_host::loadout::PlayLoadout::new(vec![slot]);
                     play::populate_loadout_firing_profiles(
                         &mut single,
@@ -2582,7 +2602,7 @@ fn run_weapon_and_vendor_worker(
                         ow_host::loadout::WeaponRegistryScope::BaseStartupOnly,
                         None,
                     );
-                    single.slots.into_iter().next().expect("single-slot loadout is non-empty")
+                    single.slots.into_iter().next()
                 })
         } else {
             None
@@ -5444,8 +5464,24 @@ fn prepare_windowed_play_map(
 
         (
             mat_light_res,
-            arms_h.join().unwrap(),
-            aux_h.join().unwrap(),
+            arms_h.join().unwrap_or_else(|_| {
+                Err((
+                    ExitCode::FAILURE,
+                    "arms/weapons preload worker panicked".to_string(),
+                ))
+            }),
+            aux_h.join().unwrap_or_else(|_| {
+                (
+                    ow_host::doors::DoorsState::empty(),
+                    ow_host::ambient_vfx::AmbientVfxState::empty(),
+                    ow_host::fast_travel_station::LevelTravelPortalSet::empty(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }),
         )
     });
 

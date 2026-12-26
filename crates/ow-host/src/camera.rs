@@ -154,7 +154,7 @@ impl FlyCamera {
 
     /// The rotator the matrices are built from: pitch and yaw rounded to whole units, roll 0.
     pub fn rotation(&self) -> Rotator {
-        let units = |x: f32| ow_core::num::trunc_i32(ow_core::num::round_half_away_f32(x));
+        let units = |x: f32| ow_core::num::trunc_i32(ow_core::num::round_half_away_f32(sanitize_finite(x, 0.0)));
         Rotator::new(units(self.pitch), units(self.yaw), 0)
     }
 
@@ -164,16 +164,27 @@ impl FlyCamera {
             return;
         }
         // The yaw wraps by whole turns, so the f32 stays small whatever the motion.
-        let yaw = f64::from(self.yaw) + dx * f64::from(TURN_PER_PIXEL);
-        self.yaw = (yaw % 65536.0) as f32;
-        let pitch = f64::from(self.pitch) - dy * f64::from(TURN_PER_PIXEL);
-        self.pitch = (pitch as f32).clamp(-PITCH_LIMIT, PITCH_LIMIT);
+        let base_yaw = f64::from(sanitize_finite(self.yaw, 0.0));
+        let yaw = base_yaw + dx * f64::from(TURN_PER_PIXEL);
+        if yaw.is_finite() {
+            let wrapped = (yaw % 65536.0) as f32;
+            self.yaw = if wrapped.is_finite() { wrapped } else { 0.0 };
+        }
+        let base_pitch = f64::from(sanitize_finite(self.pitch, 0.0));
+        let pitch = base_pitch - dy * f64::from(TURN_PER_PIXEL);
+        if pitch.is_finite() {
+            self.pitch = (pitch as f32).clamp(-PITCH_LIMIT, PITCH_LIMIT);
+        }
     }
 
     /// Moves for `dt` seconds with the keys held: along the view direction (W, S), its right (D, A) and the world's
     /// up (E, Q).
     pub fn advance(&mut self, controls: &Controls, dt: f32) {
         if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let step = SPEED * if controls.fast { FAST } else { 1.0 } * dt;
+        if !step.is_finite() {
             return;
         }
         let axes = frame::rotator_axes(self.rotation());
@@ -183,11 +194,16 @@ impl FlyCamera {
             axis(controls.right, controls.left),
             axis(controls.up, controls.down),
         );
-        let step = SPEED * if controls.fast { FAST } else { 1.0 } * dt;
         for (k, p) in self.position.iter_mut().enumerate() {
+            if !p.is_finite() {
+                continue;
+            }
             let along = f * axes[0][k] as f32 + r * axes[1][k] as f32;
             let lift = if k == 2 { u } else { 0.0 };
-            *p += (along + lift) * step;
+            let next = *p + (along + lift) * step;
+            if next.is_finite() {
+                *p = next;
+            }
         }
     }
 
@@ -1573,7 +1589,10 @@ impl CameraFeelState {
             }
 
             // 5. Explosion/boss screen-shake trauma decay.
-            if self.explosion_trauma > 0.0 {
+            if self.explosion_trauma.is_finite() && self.explosion_trauma > 0.0 {
+                if !self.explosion_trauma_time.is_finite() {
+                    self.explosion_trauma_time = 0.0;
+                }
                 let dt_shake = (dt as f32).min(MAX_IMPULSE_DT_SEC);
                 self.explosion_trauma_time = (self.explosion_trauma_time + dt_shake) % 1024.0;
                 self.explosion_trauma =
@@ -1581,6 +1600,9 @@ impl CameraFeelState {
                 if self.explosion_trauma == 0.0 {
                     self.explosion_trauma_time = 0.0;
                 }
+            } else if !self.explosion_trauma.is_finite() {
+                self.explosion_trauma = 0.0;
+                self.explosion_trauma_time = 0.0;
             }
         }
         self.sample()

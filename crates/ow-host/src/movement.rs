@@ -793,13 +793,23 @@ impl PlayerMovementController {
         if !mag_sq.is_finite() || mag_sq <= 1e-6 {
             return false;
         }
+        self.sanitize_state();
         let mut vx = self.knockback_velocity_uu_s[0] + impulse_uu_s[0];
         let mut vy = self.knockback_velocity_uu_s[1] + impulse_uu_s[1];
+        if !vx.is_finite() || !vy.is_finite() {
+            return false;
+        }
         let h_speed = sqrt_f64(vx * vx + vy * vy);
+        if !h_speed.is_finite() {
+            return false;
+        }
         if h_speed > PLAYER_MAX_KNOCKBACK_HORIZ_UU_S {
             let s = PLAYER_MAX_KNOCKBACK_HORIZ_UU_S / h_speed;
             vx *= s;
             vy *= s;
+        }
+        if !vx.is_finite() || !vy.is_finite() {
+            return false;
         }
         self.knockback_velocity_uu_s[0] = vx;
         self.knockback_velocity_uu_s[1] = vy;
@@ -841,7 +851,7 @@ impl PlayerMovementController {
             return false;
         }
         let dxy = sqrt_f64(dx * dx + dy * dy);
-        let (ux, uy) = if dxy > 1e-6 { (dx / dxy, dy / dxy) } else { (1.0, 0.0) };
+        let (ux, uy) = if dxy.is_finite() && dxy > 1e-6 { (dx / dxy, dy / dxy) } else { (1.0, 0.0) };
         let horiz = max_speed_uu_s * falloff;
         let up = (horiz * 0.25).min(300.0);
         self.apply_knockback_impulse([ux * horiz, uy * horiz, up])
@@ -1147,7 +1157,7 @@ impl PlayerMovementController {
             vy *= damp;
         }
         let post = sqrt_f64(vx * vx + vy * vy);
-        if post < PLAYER_KNOCKBACK_STOP_SPEED_UU_S {
+        if !post.is_finite() || post < PLAYER_KNOCKBACK_STOP_SPEED_UU_S {
             vx = 0.0;
             vy = 0.0;
         }
@@ -1158,7 +1168,7 @@ impl PlayerMovementController {
         let mut hit_wall = false;
         for _ in 0..2 {
             let len = sqrt_f64(rem_xy[0] * rem_xy[0] + rem_xy[1] * rem_xy[1]);
-            if len <= 1e-6 {
+            if !len.is_finite() || len <= 1e-6 {
                 break;
             }
             let target = [pos[0] + rem_xy[0], pos[1] + rem_xy[1], pos[2]];
@@ -1174,7 +1184,7 @@ impl PlayerMovementController {
             }
             hit_wall = true;
             let n_len = sqrt_f64(hit.normal[0] * hit.normal[0] + hit.normal[1] * hit.normal[1]);
-            if n_len <= 1e-6 {
+            if !n_len.is_finite() || n_len <= 1e-6 || !hit.fraction.is_finite() {
                 break;
             }
             let nx = hit.normal[0] / n_len;
