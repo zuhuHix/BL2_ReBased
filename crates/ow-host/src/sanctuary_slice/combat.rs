@@ -270,6 +270,25 @@ pub type RangeTarget = SanctuaryRangeCombatant;
 /// Convenience alias for [`SanctuaryRangeCombatState`] used by outdoor encounter and action-skill callers.
 pub type SanctuaryRangeState = SanctuaryRangeCombatState;
 
+/// Returns `true` when `id` names a friendly Sanctuary hub NPC (Marcus, Roland, Lilith, Moxxi,
+/// Scooter, Dr. Zed, Tannis, Claptrap, Crazy Earl, Sir Hammerlock, or Michael Mamaril) that must
+/// never take damage, status effects, stagger, Phaselock, or death in Sanctuary (`UNVERIFIED`
+/// safe-hub invariant; firing-range target dummies are explicitly excluded so range tests work).
+pub fn is_sanctuary_friendly_npc_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed == RANGE_TARGET_DUMMY_ID
+        || RockPaperGenocideElement::is_trial_dummy_id(trimmed)
+    {
+        return false;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.contains("targetdummy") || low.contains("target_dummy") || low.contains("rangedummy") {
+        return false;
+    }
+    SanctuaryHubNpcKind::from_actor_hint(trimmed).is_some() || low.contains("mamaril")
+}
+
 /// Returns `true` when `hit_pos` falls within the top [`HEADSHOT_TOP_FRACTION`] (~25%) of
 /// `combatant`'s capsule height above `location[2]` and within its horizontal capsule radius
 /// (`UNVERIFIED` host stand-in).
@@ -588,6 +607,12 @@ impl SanctuaryRangeCombatant {
         !self.hostile && !self.can_attack
     }
 
+    /// True when this combatant represents a friendly Sanctuary hub NPC that is permanently immune
+    /// to damage, status effects, stagger, Phaselock, and death (`UNVERIFIED` safe-hub invariant).
+    pub fn is_friendly_npc(&self) -> bool {
+        !self.hostile && is_sanctuary_friendly_npc_id(&self.id)
+    }
+
     /// Creates a dynamic melee/Bullymong enemy combatant using the full [`EnemyBehaviorPhase`] state
     /// machine (aggro -> chase -> melee windup/strike, leap, and rock throw; `UNVERIFIED` host stand-in).
     ///
@@ -757,6 +782,15 @@ impl SanctuaryRangeCombatant {
         self.shield_delay_remaining_sec = 0.0;
         self.alive = true;
         self.loot_dropped = false;
+        if !self.hostile {
+            self.can_attack = false;
+            self.attack_cooldown_sec = 0.0;
+        } else {
+            self.attack_cooldown_sec = sanitize_non_negative_f32(
+                self.attack_interval_sec,
+                DEFAULT_SKIRMISHER_ATTACK_INTERVAL_SEC,
+            );
+        }
         self.clear_active_effects();
         self.behavior_phase = EnemyBehaviorPhase::Idle;
         self.phase_elapsed_s = 0.0;
@@ -932,6 +966,15 @@ impl SanctuaryRangeCombatant {
             }
             _ => 0.0,
         };
+        if self.is_friendly_npc() {
+            self.can_attack = false;
+            self.aggro_radius_uu = 0.0;
+            self.invulnerable = true;
+            self.alive = true;
+            self.hp = self.max_hp;
+            self.shield = self.max_shield;
+            self.clear_active_effects();
+        }
         self.total_damage_taken = sanitize_non_negative_f64(self.total_damage_taken, 0.0);
         if !self.alive {
             if !matches!(
@@ -1162,6 +1205,9 @@ impl SanctuaryRangeCombatState {
         else {
             return false;
         };
+        if target.is_friendly_npc() {
+            return false;
+        }
         if target.phaselocked != phaselocked {
             target.phaselocked = phaselocked;
             if phaselocked {
@@ -1198,7 +1244,7 @@ impl SanctuaryRangeCombatState {
         else {
             return false;
         };
-        if target.phaselocked {
+        if target.phaselocked || target.is_friendly_npc() {
             return false;
         }
         let clean_dur = duration_sec.min(MAX_DOT_DURATION_SEC);
@@ -1326,11 +1372,38 @@ impl SanctuaryRangeCombatState {
         self.combatants.retain(|c| {
             c.id != RANGE_TARGET_DUMMY_ID && !RockPaperGenocideElement::is_trial_dummy_id(&c.id)
         });
+        self.pending_kill_events.retain(|k| {
+            k.path != RANGE_TARGET_DUMMY_ID && !RockPaperGenocideElement::is_trial_dummy_id(&k.path)
+        });
         let removed = before.saturating_sub(self.combatants.len());
         if removed > 0 {
             self.bump_revision();
         }
         removed
+    }
+
+    /// Directly primes Slag on an alive non-friendly combatant without dealing damage (used by
+    /// Stage 4 immunity mode when remaining HP is too low for a safe coating hit; `UNVERIFIED`).
+    pub fn prime_slag_without_damage(&mut self, id: &str, duration_sec: f32) -> bool {
+        if !duration_sec.is_finite() || duration_sec <= 0.0 {
+            return false;
+        }
+        let Some(target) = self
+            .combatants
+            .iter_mut()
+            .find(|c| c.alive && c.id == id && !c.is_friendly_npc())
+        else {
+            return false;
+        };
+        let clean_dur = duration_sec.min(MAX_DOT_DURATION_SEC);
+        target.slag_remaining_sec = target
+            .slag_remaining_sec
+            .max(clean_dur)
+            .min(MAX_DOT_DURATION_SEC);
+        target.hits_registered = target.hits_registered.saturating_add(1);
+        self.total_hits_registered = self.total_hits_registered.saturating_add(1);
+        self.bump_revision();
+        true
     }
 
     /// Immediately revives and resets a tracked combatant by `id` at its spawn anchor with full
@@ -1395,7 +1468,7 @@ impl SanctuaryRangeCombatState {
         is_dot: bool,
         hit_world_pos: Option<[f64; 3]>,
     ) -> Option<(CombatDamageEvent, Option<RangeKillEvent>)> {
-        if !target.alive || !raw_damage.is_finite() || raw_damage <= 0.0 {
+        if !target.alive || target.is_friendly_npc() || !raw_damage.is_finite() || raw_damage <= 0.0 {
             return None;
         }
         let fallback_hp = if target.hostile {
@@ -1421,7 +1494,8 @@ impl SanctuaryRangeCombatState {
         } else {
             1.0
         };
-        let slag_mult = if element != DamageElement::Slag && target.is_slagged() {
+        let was_slagged_before = target.is_slagged();
+        let slag_mult = if element != DamageElement::Slag && was_slagged_before {
             SLAG_DAMAGE_MULTIPLIER
         } else {
             1.0
@@ -1492,6 +1566,9 @@ impl SanctuaryRangeCombatState {
         }
 
         target.hits_registered = target.hits_registered.saturating_add(1);
+        if !total_applied.is_finite() && total_applied > 0.0 {
+            total_applied = f64::from(f32::MAX);
+        }
         if total_applied.is_finite() && total_applied > 0.0 {
             let next_total = sanitize_non_negative_f64(target.total_damage_taken, 0.0) + total_applied;
             if next_total.is_finite() {
@@ -1499,7 +1576,6 @@ impl SanctuaryRangeCombatState {
             }
         }
 
-        let was_slagged_before = target.is_slagged();
         let killed = !target.invulnerable && target.hp <= 0.0;
         let kill_event = if killed {
             target.alive = false;
@@ -1614,6 +1690,18 @@ impl SanctuaryRangeCombatState {
 
         for c in &mut self.combatants {
             if !all_finite_v3(c.location) {
+                let recovered = sanitize_v3(c.spawn_location, DEFAULT_RANGE_CENTER);
+                c.spawn_location = recovered;
+                c.location = recovered;
+                state_mutated = true;
+            }
+            if c.is_friendly_npc() {
+                c.can_attack = false;
+                c.invulnerable = true;
+                c.alive = true;
+                c.clear_active_effects();
+                c.behavior_phase = EnemyBehaviorPhase::Idle;
+                c.phase_elapsed_s = sanitize_non_negative_f32(c.phase_elapsed_s, 0.0) + step_dt;
                 continue;
             }
             if !c.alive {
@@ -1944,7 +2032,12 @@ impl SanctuaryRangeCombatState {
                         if c.phase_elapsed_s >= DEFAULT_LEAP_DURATION_SEC {
                             let post_dx = player_loc[0] - c.location[0];
                             let post_dy = player_loc[1] - c.location[1];
-                            let post_h = sqrt_f64((post_dx * post_dx + post_dy * post_dy).max(0.0));
+                            let post_sq = post_dx * post_dx + post_dy * post_dy;
+                            let post_h = if post_sq.is_finite() && post_sq > 0.0 {
+                                sqrt_f64(post_sq)
+                            } else {
+                                0.0
+                            };
                             if !c.strike_damage_delivered
                                 && post_h <= melee_range + 200.0
                                 && c.attack_damage.is_finite()
@@ -2113,7 +2206,10 @@ impl SanctuaryRangeCombatState {
                                     0.0
                                 };
                                 let osc = cos_f64(f64::from(phase) * STRAFE_OSCILLATION_RAD_PER_SEC);
-                                c.ai_phase_sec = phase + step_dt;
+                                let period = (2.0 * std::f64::consts::PI
+                                    / PATROL_OSCILLATION_RAD_PER_SEC)
+                                    as f32;
+                                c.ai_phase_sec = (phase + step_dt).rem_euclid(period);
                                 // Tangent perpendicular to line-of-sight: (-dir_y, dir_x).
                                 (-dir_y * step_dist * osc, dir_x * step_dist * osc)
                             }
@@ -2131,7 +2227,10 @@ impl SanctuaryRangeCombatState {
                                 } else {
                                     0.0
                                 };
-                                let next_phase = phase + step_dt;
+                                let period = (2.0 * std::f64::consts::PI
+                                    / PATROL_OSCILLATION_RAD_PER_SEC)
+                                    as f32;
+                                let next_phase = (phase + step_dt).rem_euclid(period);
                                 c.ai_phase_sec = next_phase;
                                 let angle =
                                     f64::from(next_phase) * PATROL_OSCILLATION_RAD_PER_SEC;
@@ -2272,6 +2371,9 @@ impl SanctuaryRangeCombatState {
             .combatants
             .iter()
             .position(|c| c.alive && c.id == actor_id)?;
+        if self.combatants[idx].is_friendly_npc() {
+            return None;
+        }
 
         let (dmg_event, kill_event) = Self::apply_damage_to_combatant(
             &mut self.combatants[idx],
@@ -2373,7 +2475,6 @@ impl SanctuaryRangeCombatState {
         let (idx, distance_uu, hit_world_pos) = best?;
         let target_id = self.combatants[idx].id.clone();
         let is_headshot = is_headshot_hit(&self.combatants[idx], hit_world_pos);
-        let kills_before = self.pending_kill_events.len();
         let damage_event = self.apply_elemental_damage(
             &target_id,
             raw_damage,
@@ -2383,11 +2484,11 @@ impl SanctuaryRangeCombatState {
             status_chance,
             Some(hit_world_pos),
         )?;
-        let kill_event = if damage_event.killed && self.pending_kill_events.len() > kills_before {
+        let kill_event = if damage_event.killed {
             self.pending_kill_events
-                .iter()
-                .rposition(|k| k.path == target_id)
-                .map(|pos| self.pending_kill_events[pos].clone())
+                .last()
+                .filter(|k| k.path == target_id)
+                .cloned()
         } else {
             None
         };
@@ -2520,7 +2621,10 @@ impl SanctuaryRangeCombatState {
         let right_y = fwd_x;
 
         if pack.is_sanctuary_range {
-            if self.combatants.iter().any(|c| c.id == RANGE_TARGET_DUMMY_ID) {
+            let has_any_dummy = self.combatants.iter().any(|c| {
+                c.id == RANGE_TARGET_DUMMY_ID || RockPaperGenocideElement::is_trial_dummy_id(&c.id)
+            });
+            if has_any_dummy {
                 return self.combatants.iter().filter(|c| c.alive).count();
             }
             self.combatants.clear();

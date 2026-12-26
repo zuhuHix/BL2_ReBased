@@ -254,6 +254,7 @@ impl SanctuaryPillar {
             || !self.world_affine.is_finite()
             || !self.world_aabb.min.iter().all(|c| c.is_finite())
             || !self.world_aabb.max.iter().all(|c| c.is_finite())
+            || (0..3).any(|k| self.world_aabb.min[k] > self.world_aabb.max[k])
         {
             return;
         }
@@ -686,8 +687,19 @@ pub fn load_from_package(
         .ok_or_else(|| PillarError::Transform("skinned pillar world AABB is non-finite".into()))?;
 
     let top_section = native_mesh.mesh.sections[0];
-    let top_end = top_section.first_index + top_section.triangle_count * 3;
-    let top_pts: Vec<[f32; 3]> = native_mesh.mesh.indices[top_section.first_index..top_end]
+    let top_end = top_section
+        .triangle_count
+        .checked_mul(3)
+        .and_then(|count| top_section.first_index.checked_add(count))
+        .ok_or_else(|| PillarError::UnexpectedShape("Top section index range overflow".into()))?;
+    let top_indices = native_mesh
+        .mesh
+        .indices
+        .get(top_section.first_index..top_end)
+        .ok_or_else(|| {
+            PillarError::UnexpectedShape("Top section index range out of bounds".into())
+        })?;
+    let top_pts: Vec<[f32; 3]> = top_indices
         .iter()
         .filter_map(|&idx| skinned_positions.get(idx as usize).copied())
         .collect();
@@ -845,6 +857,11 @@ fn skin_pillar_frame0(
         let dy = bind_m.translation[1] - pose_m.translation[1];
         let dz = bind_m.translation[2] - pose_m.translation[2];
         let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+        if !dist.is_finite() {
+            return Err(PillarError::Transform(
+                "Open frame 0 joint delta is non-finite".into(),
+            ));
+        }
         if dist > max_delta {
             max_delta = dist;
         }
@@ -1441,6 +1458,30 @@ pub struct PlacedSkeletalProp {
     pub material_overrides: Vec<Option<String>>,
 }
 
+impl PlacedSkeletalProp {
+    /// Constructs a [`PlacedSkeletalProp`] (useful for synthetic tests outside this crate).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        level: impl Into<String>,
+        actor_path: impl Into<String>,
+        mesh_path: impl Into<String>,
+        kind: SanctuarySkeletalPropKind,
+        world_affine: Affine,
+        world_aabb: Aabb,
+        material_overrides: Vec<Option<String>>,
+    ) -> Self {
+        Self {
+            level: level.into(),
+            actor_path: actor_path.into(),
+            mesh_path: mesh_path.into(),
+            kind,
+            world_affine,
+            world_aabb,
+            material_overrides,
+        }
+    }
+}
+
 /// Collection of static-posed Sanctuary skeletal props beyond the central monolith:
 /// - `Sanctuary_Px.upk` Crimson Raider cloth banners, race streamers, and tarps
 ///   (`ResistanceBanner02_Cloth`, `ResistanceBanner_03_Cloth`, `RaceStreamersNoPoles_Cloth`,
@@ -1626,7 +1667,12 @@ impl SanctuarySkeletalProps {
     pub fn slot_machine_anchors(&self) -> Vec<(String, [f64; 3])> {
         self.props
             .iter()
-            .filter(|p| p.kind == SanctuarySkeletalPropKind::SlotMachine)
+            .filter(|p| {
+                p.kind == SanctuarySkeletalPropKind::SlotMachine
+                    && p.world_aabb.min.iter().all(|c| c.is_finite())
+                    && p.world_aabb.max.iter().all(|c| c.is_finite())
+                    && (0..3).all(|k| p.world_aabb.min[k] <= p.world_aabb.max[k])
+            })
             .map(|p| {
                 let c = [
                     0.5 * (f64::from(p.world_aabb.min[0]) + f64::from(p.world_aabb.max[0])),
@@ -1669,6 +1715,7 @@ impl SanctuarySkeletalProps {
             if !prop.world_affine.is_finite()
                 || !prop.world_aabb.min.iter().all(|c| c.is_finite())
                 || !prop.world_aabb.max.iter().all(|c| c.is_finite())
+                || (0..3).any(|k| prop.world_aabb.min[k] > prop.world_aabb.max[k])
             {
                 continue;
             }
@@ -1788,7 +1835,7 @@ impl SanctuarySkeletalProps {
     pub fn collision_brushes(&self, source: u32) -> Vec<Brush> {
         let mut brushes = Vec::new();
         for prop in &self.props {
-            if !prop.kind.is_solid() {
+            if !prop.kind.is_solid() || !prop.world_affine.is_finite() {
                 continue;
             }
             let Some(decoded) = self.meshes.get(&prop.mesh_path.to_ascii_lowercase()) else {
@@ -1797,23 +1844,27 @@ impl SanctuarySkeletalProps {
             if decoded.mesh.vertices.is_empty() || decoded.mesh.indices.len() < 3 {
                 continue;
             }
-            let world_pts: Vec<[f64; 3]> = decoded
+            let world_pts: Vec<Option<[f64; 3]>> = decoded
                 .mesh
                 .vertices
                 .iter()
                 .map(|v| {
-                    prop.world_affine.point([
+                    if !v.position.iter().all(|c| c.is_finite()) {
+                        return None;
+                    }
+                    let wp = prop.world_affine.point([
                         f64::from(v.position[0]),
                         f64::from(v.position[1]),
                         f64::from(v.position[2]),
-                    ])
+                    ]);
+                    wp.iter().all(|c| c.is_finite()).then_some(wp)
                 })
                 .collect();
             for tri in decoded.mesh.indices.chunks_exact(3) {
-                let (Some(&a), Some(&b), Some(&c)) = (
-                    world_pts.get(tri[0] as usize),
-                    world_pts.get(tri[1] as usize),
-                    world_pts.get(tri[2] as usize),
+                let (Some(Some(a)), Some(Some(b)), Some(Some(c))) = (
+                    world_pts.get(tri[0] as usize).copied(),
+                    world_pts.get(tri[1] as usize).copied(),
+                    world_pts.get(tri[2] as usize).copied(),
                 ) else {
                     continue;
                 };
@@ -3175,5 +3226,141 @@ mod tests {
         assert_eq!(prop_plan.slots.len(), 1);
         assert!(prop_plan.slots[0].diffuse_tint.iter().all(|c| c.is_finite() && *c >= 0.0));
         assert!(prop_plan.slots[0].emissive_color.iter().all(|c| c.is_finite() && *c >= 0.0));
+    }
+
+    #[test]
+    fn wave36_pillar_and_skeletal_props_reject_inverted_aabb_and_nan_collision_vertices() {
+        use crate::draw::PlanStats;
+
+        let empty_plan = || DrawPlan {
+            meshes: Vec::new(),
+            slots: Vec::new(),
+            lightings: Vec::new(),
+            batches: Vec::new(),
+            dynamic_placements: DetMap::new(),
+            stats: PlanStats::default(),
+        };
+        let mut plan = empty_plan();
+        let valid_affine = Affine::IDENTITY;
+        let valid_aabb = Aabb {
+            min: [0.0, 0.0, 0.0],
+            max: [100.0, 100.0, 10.0],
+        };
+        let inverted_aabb = Aabb {
+            min: [100.0, 0.0, 0.0],
+            max: [0.0, 100.0, 10.0],
+        };
+        let mesh = MeshData {
+            path: "Sanctuary_Dynamic:W36Pillar".into(),
+            vertices: vec![
+                Vertex { position: [0.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0, 0.0], lightmap_uv: [0.0, 0.0] },
+                Vertex { position: [100.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [1.0, 0.0], lightmap_uv: [1.0, 0.0] },
+                Vertex { position: [0.0, 100.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0, 1.0], lightmap_uv: [0.0, 1.0] },
+            ],
+            indices: vec![0, 1, 2],
+            sections: vec![SectionRange { first_index: 0, index_count: 3 }],
+            lightmap_uvs: false,
+        };
+        let bad_pillar = SanctuaryPillar {
+            mesh: mesh.clone(),
+            section_slots: vec![0],
+            textures: DetMap::new(),
+            slot_texture_keys: (0..EXPECTED_SECTIONS).map(SanctuaryPillar::slot_texture_key).collect(),
+            world_affine: valid_affine,
+            world_aabb: inverted_aabb,
+            top_world_aabb: inverted_aabb,
+            bone_count: EXPECTED_BONES,
+            frame0_bind_max_delta_uu: 0.0,
+        };
+        bad_pillar.append_to_draw_plan(&mut plan);
+        assert!(plan.meshes.is_empty());
+
+        let good_pillar = SanctuaryPillar {
+            mesh,
+            section_slots: vec![0],
+            textures: DetMap::new(),
+            slot_texture_keys: (0..EXPECTED_SECTIONS).map(SanctuaryPillar::slot_texture_key).collect(),
+            world_affine: valid_affine,
+            world_aabb: valid_aabb,
+            top_world_aabb: valid_aabb,
+            bone_count: EXPECTED_BONES,
+            frame0_bind_max_delta_uu: 0.0,
+        };
+        assert_eq!(good_pillar.collision_brushes(1).len(), 1);
+        good_pillar.append_to_draw_plan(&mut plan);
+        good_pillar.append_to_draw_plan(&mut plan);
+        assert_eq!(plan.meshes.len(), 1);
+        assert_eq!(plan.batches.len(), 1);
+
+        let nan_mesh = DecodedSkeletalPropMesh {
+            mesh_path: SLOT_MACHINE_MESH_PATH.into(),
+            mesh: MeshData {
+                path: "Sanctuary_Dynamic:W36Slot".into(),
+                vertices: vec![
+                    Vertex { position: [f32::NAN, 0.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0, 0.0], lightmap_uv: [0.0, 0.0] },
+                    Vertex { position: [10.0, 0.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [1.0, 0.0], lightmap_uv: [1.0, 0.0] },
+                    Vertex { position: [0.0, 10.0, 0.0], normal: [0.0, 0.0, 1.0], uv: [0.0, 1.0], lightmap_uv: [0.0, 1.0] },
+                ],
+                indices: vec![0, 1, 2],
+                sections: vec![SectionRange { first_index: 0, index_count: 3 }],
+                lightmap_uvs: false,
+            },
+            section_slots: vec![0],
+            default_materials: vec!["Mat_Slot".into()],
+            local_positions: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]],
+        };
+        let props = SanctuarySkeletalProps::from_synthetic(
+            vec![nan_mesh],
+            vec![SkeletalPropMaterialSpec {
+                material_path: "Mat_Slot".into(),
+                texture_key: None,
+                blend: Blend::Opaque,
+                two_sided: false,
+                diffuse_tint: [1.0, 1.0, 1.0],
+                emissive_color: [0.0, 0.0, 0.0],
+            }],
+            vec![
+                PlacedSkeletalProp::new(
+                    PILLAR_LEVEL,
+                    "Slot_Good",
+                    SLOT_MACHINE_MESH_PATH,
+                    SanctuarySkeletalPropKind::SlotMachine,
+                    valid_affine,
+                    valid_aabb,
+                    Vec::new(),
+                ),
+                PlacedSkeletalProp::new(
+                    PILLAR_LEVEL,
+                    "Slot_Bad",
+                    SLOT_MACHINE_MESH_PATH,
+                    SanctuarySkeletalPropKind::SlotMachine,
+                    valid_affine,
+                    inverted_aabb,
+                    Vec::new(),
+                ),
+                PlacedSkeletalProp::new(
+                    CLOTH_LEVEL,
+                    "Banner_NonSolid",
+                    SLOT_MACHINE_MESH_PATH,
+                    SanctuarySkeletalPropKind::ClothBanner,
+                    valid_affine,
+                    Aabb {
+                        min: [0.0, 0.0, 200.0],
+                        max: [100.0, 100.0, 210.0],
+                    },
+                    Vec::new(),
+                ),
+            ],
+            DetMap::new(),
+        );
+        assert_eq!(props.slot_machine_anchors().len(), 1);
+        assert_eq!(props.slot_machine_anchors()[0].0, "Slot_Good");
+        assert!(props.collision_brushes(2).is_empty());
+        let mut prop_plan = empty_plan();
+        props.append_to_draw_plan(&mut prop_plan);
+        let first_batches = prop_plan.batches.len();
+        assert_eq!(first_batches, 2);
+        props.append_to_draw_plan(&mut prop_plan);
+        assert_eq!(prop_plan.batches.len(), first_batches);
     }
 }
