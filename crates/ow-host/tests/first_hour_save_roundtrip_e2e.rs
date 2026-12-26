@@ -471,7 +471,9 @@ fn build_checkpoint_3_post_flynt_ice(slot_id: u32) -> PlayerSaveGame {
     save.world.play_time_seconds = 1_985.25;
     save.world.badass_rank = 145;
     save.world.badass_tokens = 2;
-    save.world.badass_stat_bonuses_pct = [1.4, 0.9, 0.0, 1.2, 0.0, 0.8, 0.0, 0.0, 0.0, 0.0];
+    save.world.badass_stat_bonuses_pct = [
+        1.4, 0.9, 0.0, 1.2, 0.0, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    ];
 
     let mut camp = CampaignSaveState::new_game_opening();
     camp.new_game_intro_completed = true;
@@ -697,7 +699,9 @@ fn build_checkpoint_4_sanctuary_arrival(slot_id: u32) -> PlayerSaveGame {
     save.world.badass_rank = 480;
     save.world.badass_tokens = 4;
     save.world.badass_bonuses_enabled = true;
-    save.world.badass_stat_bonuses_pct = [3.2, 2.4, 1.8, 3.5, 2.0, 2.9, 1.5, 1.1, 2.2, 3.0];
+    save.world.badass_stat_bonuses_pct = [
+        3.2, 2.4, 1.8, 3.5, 2.0, 2.9, 1.5, 1.1, 2.2, 3.0, 0.0, 0.0, 0.0, 0.0,
+    ];
 
     let mut camp = CampaignSaveState::new_game_opening();
     camp.new_game_intro_completed = true;

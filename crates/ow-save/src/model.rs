@@ -44,8 +44,13 @@ pub const CAMPAIGN_SECTION_MAGIC: [u8; 4] = *b"OWCM";
 /// stand-in).
 pub const HOST_DETAIL_SECTION_MAGIC: [u8; 4] = *b"OWHD";
 
-/// Wire version of the optional `OWHD` host-detail extension section (`UNVERIFIED` host stand-in).
-pub const HOST_DETAIL_SECTION_VERSION: u32 = 1;
+/// Legacy wire version of the optional `OWHD` host-detail extension section (10 Badass Rank stat
+/// slots; accepted on decode for backward compatibility, `UNVERIFIED` host stand-in).
+pub const LEGACY_HOST_DETAIL_SECTION_VERSION: u32 = 1;
+
+/// Wire version of the optional `OWHD` host-detail extension section (14 Badass Rank stat slots;
+/// `UNVERIFIED` host stand-in).
+pub const HOST_DETAIL_SECTION_VERSION: u32 = 2;
 
 /// Current schema and wire version of the OpenWillow host-session snapshot codec (`OWSV` v1).
 pub const HOST_SESSION_VERSION: u32 = 1;
@@ -87,10 +92,16 @@ pub const MAX_VECTOR_OVERRIDES: usize = 32;
 /// Maximum number of stat rows stored per gear item in `OWHD`.
 pub const MAX_GEAR_STATS: usize = 32;
 
-/// Number of core Badass Rank bonus stat slots persisted in `SaveWorldState::badass_stat_bonuses_pct`
+/// Legacy number of core Badass Rank bonus stat slots in `OWHD` v1 snapshots
 /// (`[GunDamage, FireRate, ReloadSpeed, ShieldCapacity, ShieldRechargeRate, MaxHealth,
 /// ElementalEffectChance, MeleeDamage, GrenadeDamage, CriticalDamage]`; `UNVERIFIED`).
-pub const BADASS_STAT_COUNT: usize = 10;
+pub const LEGACY_BADASS_STAT_COUNT: usize = 10;
+
+/// Number of Badass Rank bonus stat slots persisted in `SaveWorldState::badass_stat_bonuses_pct`
+/// (`[GunDamage, FireRate, ReloadSpeed, ShieldCapacity, ShieldRechargeRate, MaxHealth,
+/// ElementalEffectChance, MeleeDamage, GrenadeDamage, CriticalDamage, ShieldRechargeDelay,
+/// GunAccuracy, RecoilReduction, ElementalEffectDamage]`; `UNVERIFIED`).
+pub const BADASS_STAT_COUNT: usize = 14;
 
 /// Maximum number of ammo pools stored in a single `PlayerSaveGame`.
 pub const MAX_AMMO_POOLS: usize = 64;
@@ -746,8 +757,9 @@ pub struct SaveWorldState {
     /// Whether Badass Rank bonus stats are enabled (`true` by default / in legacy `OWSV` v1
     /// snapshots; persisted in `OWHD`, lane WA-10, `UNVERIFIED` host stand-in).
     pub badass_bonuses_enabled: bool,
-    /// Per-stat Badass Rank bonus percentages in canonical 10-stat order (`0.0` in legacy `OWSV`
-    /// v1 snapshots; persisted in `OWHD`, lane WA-10, `UNVERIFIED` host stand-in).
+    /// Per-stat Badass Rank bonus percentages in canonical 14-stat order (`0.0` in legacy `OWSV`
+    /// v1 snapshots; indices `10..14` zero-filled when decoding legacy `OWHD` v1 snapshots;
+    /// persisted in `OWHD` v2, lane WA-10 / Wave 10 #6, `UNVERIFIED` host stand-in).
     pub badass_stat_bonuses_pct: [f32; BADASS_STAT_COUNT],
 }
 
@@ -1661,7 +1673,9 @@ pub fn decode_host_session(bytes: &[u8]) -> Result<PlayerSaveGame, SaveError> {
         } else if tag == HOST_DETAIL_SECTION_MAGIC && !saw_host_detail {
             let _ = cur.read_exact(4, "host_detail.magic")?;
             let sec_version = cur.read_u32("host_detail.version")?;
-            if sec_version != HOST_DETAIL_SECTION_VERSION {
+            if sec_version != LEGACY_HOST_DETAIL_SECTION_VERSION
+                && sec_version != HOST_DETAIL_SECTION_VERSION
+            {
                 return Err(SaveError::UnsupportedSchemaVersion {
                     found: sec_version,
                     expected: HOST_DETAIL_SECTION_VERSION,
@@ -1681,6 +1695,7 @@ pub fn decode_host_session(bytes: &[u8]) -> Result<PlayerSaveGame, SaveError> {
             let raw_sec = cur.read_exact(sec_len, "host_detail.body")?;
             decode_host_detail_section(
                 raw_sec,
+                sec_version,
                 &mut weapons,
                 &mut gear,
                 &mut backpack_sdu_level,
@@ -2282,6 +2297,7 @@ fn encode_host_detail_section(save: &PlayerSaveGame) -> Result<Vec<u8>, SaveErro
 
 fn decode_host_detail_section(
     raw: &[u8],
+    sec_version: u32,
     weapons: &mut [SaveWeaponRecord],
     gear: &mut [SaveGearRecord],
     backpack_sdu_level: &mut u8,
@@ -2289,12 +2305,28 @@ fn decode_host_detail_section(
     badass_bonuses_enabled: &mut bool,
     badass_stat_bonuses_pct: &mut [f32; BADASS_STAT_COUNT],
 ) -> Result<(), SaveError> {
+    let stat_count = match sec_version {
+        LEGACY_HOST_DETAIL_SECTION_VERSION => LEGACY_BADASS_STAT_COUNT,
+        HOST_DETAIL_SECTION_VERSION => BADASS_STAT_COUNT,
+        _ => {
+            return Err(SaveError::UnsupportedSchemaVersion {
+                found: sec_version,
+                expected: HOST_DETAIL_SECTION_VERSION,
+            });
+        }
+    };
     let mut cur = DecoderCursor::new(raw);
     *backpack_sdu_level = cur.read_u8("host_detail.backpack_sdu_level")?;
     *bank_sdu_level = cur.read_u8("host_detail.bank_sdu_level")?;
     *badass_bonuses_enabled = cur.read_bool("host_detail.badass_bonuses_enabled")?;
-    for slot in badass_stat_bonuses_pct.iter_mut() {
-        *slot = cur.read_f32("host_detail.badass_stat_bonuses_pct[]")?;
+    *badass_stat_bonuses_pct = [0.0_f32; BADASS_STAT_COUNT];
+    for slot in badass_stat_bonuses_pct.iter_mut().take(stat_count) {
+        let raw_val = f32::from_bits(cur.read_u32("host_detail.badass_stat_bonuses_pct[]")?);
+        *slot = if raw_val.is_finite() && raw_val > 0.0 {
+            canonical_f32(raw_val)
+        } else {
+            0.0
+        };
     }
 
     let weapon_detail_count = cur.read_bounded_count("host_detail.weapons", MAX_WEAPONS, 1)?;
@@ -3476,7 +3508,9 @@ mod tests {
         rich.world.backpack_sdu_level = 3;
         rich.world.bank_sdu_level = 2;
         rich.world.badass_bonuses_enabled = false;
-        rich.world.badass_stat_bonuses_pct = [4.2, 2.8, 1.5, 5.0, 3.3, 6.1, 2.0, 1.0, 3.7, 4.9];
+        rich.world.badass_stat_bonuses_pct = [
+            4.2, 2.8, 1.5, 5.0, 3.3, 6.1, 2.0, 1.0, 3.7, 4.9, 2.4, 3.1, 1.8, 5.6,
+        ];
         rich.weapons[0].detail = Some(SaveWeaponDetail {
             damage: 138.5,
             fire_interval: 0.125,
@@ -3598,6 +3632,19 @@ mod tests {
             decode_host_session(&framed_ver),
             Err(SaveError::UnsupportedSchemaVersion {
                 found: 99,
+                expected: HOST_DETAIL_SECTION_VERSION
+            })
+        ));
+
+        let mut zero_ver = base_payload.to_vec();
+        zero_ver.extend_from_slice(&HOST_DETAIL_SECTION_MAGIC);
+        write_u32(&mut zero_ver, 0); // unsupported OWHD version 0
+        write_u32(&mut zero_ver, 0);
+        let framed_zero_ver = make_raw_with_valid_crc(&zero_ver);
+        assert!(matches!(
+            decode_host_session(&framed_zero_ver),
+            Err(SaveError::UnsupportedSchemaVersion {
+                found: 0,
                 expected: HOST_DETAIL_SECTION_VERSION
             })
         ));
@@ -3782,5 +3829,108 @@ mod tests {
             decode_host_session(&make_raw_with_valid_crc(&dup_owcm)),
             Err(SaveError::TrailingBytes { .. })
         ));
+    }
+
+    #[test]
+    fn host_detail_v1_decodes_legacy_10_stats_and_zero_fills_new_4() {
+        let base = synthetic_full_save();
+        let base_bytes = base.encode_host_session().expect("encode base");
+        let base_payload = &base_bytes[HEADER_LEN..base_bytes.len() - TRAILER_LEN];
+
+        let legacy_stats: [f32; LEGACY_BADASS_STAT_COUNT] =
+            [4.2, 2.8, 1.5, 5.0, 3.3, 6.1, 2.0, 1.0, 3.7, 4.9];
+
+        let mut v1_body = Vec::new();
+        v1_body.push(2); // backpack_sdu_level
+        v1_body.push(1); // bank_sdu_level
+        v1_body.push(0); // badass_bonuses_enabled = false
+        for &pct in &legacy_stats {
+            write_f32(&mut v1_body, pct);
+        }
+        write_len(&mut v1_body, base.weapons.len()).expect("weapon count");
+        for _ in &base.weapons {
+            v1_body.push(0); // no per-weapon detail
+        }
+        write_len(&mut v1_body, base.gear.len()).expect("gear count");
+        for _ in &base.gear {
+            v1_body.push(0); // no per-gear detail
+        }
+
+        let mut payload = base_payload.to_vec();
+        payload.extend_from_slice(&HOST_DETAIL_SECTION_MAGIC);
+        write_u32(&mut payload, LEGACY_HOST_DETAIL_SECTION_VERSION);
+        write_len(&mut payload, v1_body.len()).expect("len");
+        payload.extend_from_slice(&v1_body);
+
+        let decoded =
+            decode_host_session(&make_raw_with_valid_crc(&payload)).expect("decode OWHD v1");
+        assert_eq!(decoded.world.backpack_sdu_level, 2);
+        assert_eq!(decoded.world.bank_sdu_level, 1);
+        assert!(!decoded.world.badass_bonuses_enabled);
+        assert_eq!(
+            &decoded.world.badass_stat_bonuses_pct[..LEGACY_BADASS_STAT_COUNT],
+            &legacy_stats[..]
+        );
+        assert_eq!(
+            &decoded.world.badass_stat_bonuses_pct[LEGACY_BADASS_STAT_COUNT..],
+            &[0.0, 0.0, 0.0, 0.0]
+        );
+
+        // Re-encoding upgrades cleanly to OWHD v2 with 14 stats.
+        let reencoded = decoded.encode_host_session().expect("reencode as v2");
+        let redecoded = decode_host_session(&reencoded).expect("decode v2");
+        assert_eq!(redecoded, decoded);
+    }
+
+    #[test]
+    fn host_detail_v2_sanitizes_non_finite_and_negative_badass_floats_on_decode() {
+        let base = synthetic_full_save();
+        let base_bytes = base.encode_host_session().expect("encode base");
+        let base_payload = &base_bytes[HEADER_LEN..base_bytes.len() - TRAILER_LEN];
+
+        let mut v2_body = Vec::new();
+        v2_body.push(0); // backpack_sdu_level
+        v2_body.push(0); // bank_sdu_level
+        v2_body.push(1); // badass_bonuses_enabled = true
+        let raw_stats: [f32; BADASS_STAT_COUNT] = [
+            f32::NAN,
+            -3.5,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            1.2,
+            0.0,
+            2.5,
+            3.0,
+            4.0,
+            5.0,
+            1.7,
+            2.3,
+            0.9,
+            6.4,
+        ];
+        for &pct in &raw_stats {
+            write_f32(&mut v2_body, pct);
+        }
+        write_len(&mut v2_body, base.weapons.len()).expect("weapon count");
+        for _ in &base.weapons {
+            v2_body.push(0);
+        }
+        write_len(&mut v2_body, base.gear.len()).expect("gear count");
+        for _ in &base.gear {
+            v2_body.push(0);
+        }
+
+        let mut payload = base_payload.to_vec();
+        payload.extend_from_slice(&HOST_DETAIL_SECTION_MAGIC);
+        write_u32(&mut payload, HOST_DETAIL_SECTION_VERSION);
+        write_len(&mut payload, v2_body.len()).expect("len");
+        payload.extend_from_slice(&v2_body);
+
+        let decoded =
+            decode_host_session(&make_raw_with_valid_crc(&payload)).expect("decode sanitized v2");
+        assert_eq!(
+            decoded.world.badass_stat_bonuses_pct,
+            [0.0, 0.0, 0.0, 0.0, 1.2, 0.0, 2.5, 3.0, 4.0, 5.0, 1.7, 2.3, 0.9, 6.4]
+        );
     }
 }
