@@ -2610,6 +2610,15 @@ impl Arms {
                 self.native_transition_from = Some(prev);
                 self.native_transition_elapsed = 0.0;
                 self.native_transition_duration = PHASELOCK_INTERRUPT_CROSSFADE_SECS;
+            } else if self.active_action != ArmsAction::Idle
+                && self.active_action != action
+                && let Some(prev) = self.native_last_locals.clone()
+            {
+                // Smoothly cross-fade when interrupting one active action with another (e.g.
+                // Reload -> Melee/Equip/Fire) so arms never pop on frame 0 (UNVERIFIED).
+                self.native_transition_from = Some(prev);
+                self.native_transition_elapsed = 0.0;
+                self.native_transition_duration = 0.05;
             }
             self.active_action = action;
             self.active_slot = Some(slot_label.to_string());
@@ -2813,6 +2822,21 @@ impl Arms {
                         ArmsAction::PhaselockMiss => PHASELOCK_MISS_CLIP_DURATION_SECS,
                     };
                     if fallback_dur.is_finite() && fallback_dur > 0.0 {
+                        if self.active_action != ArmsAction::Idle
+                            && self.active_action != action
+                            && let Some(prev) = self.native_last_locals.clone()
+                        {
+                            self.native_transition_from = Some(prev);
+                            self.native_transition_elapsed = 0.0;
+                            self.native_transition_duration = if matches!(
+                                action,
+                                ArmsAction::PhaselockCast | ArmsAction::PhaselockMiss
+                            ) {
+                                PHASELOCK_INTERRUPT_CROSSFADE_SECS
+                            } else {
+                                0.05
+                            };
+                        }
                         self.active_action = action;
                         self.active_slot = Some("fallback_generic".to_string());
                         self.active_clip = Some(format!("fallback_{}", action.label()));
@@ -3085,7 +3109,14 @@ impl Arms {
                     match reload_clip {
                         Some(clip) if w > 1e-6 => {
                             let raw_dur = clip_duration_secs(clip);
-                            let sample_t = (self.native_action_elapsed * self.native_action_rate)
+                            let rate = if self.native_action_rate.is_finite()
+                                && self.native_action_rate > 0.0
+                            {
+                                self.native_action_rate
+                            } else {
+                                1.0
+                            };
+                            let sample_t = (self.native_action_elapsed * rate)
                                 .clamp(0.0, raw_dur.max(0.0));
                             let act = self
                                 .skeleton
