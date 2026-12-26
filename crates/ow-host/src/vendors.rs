@@ -5271,22 +5271,38 @@ pub fn roll_stock_for_kind(
             if count > 0 {
                 let start = (seed as usize) % weapon_pool.len();
                 for i in 0..count {
-                    let slot = weapon_pool[(start + i) % weapon_pool.len()].clone();
+                    let mut slot = weapon_pool[(start + i) % weapon_pool.len()].clone();
                     let w_lvl = i32::try_from(slot.level).unwrap_or(lvl).clamp(1, 80);
+                    if i == 0 {
+                        let iotd_rarity = ensure_iotd_min_rarity_name(&slot.rarity_name).to_string();
+                        slot.rarity_color = rarity_color_for_band(&iotd_rarity);
+                        slot.rarity_name = iotd_rarity;
+                    }
                     let mv = slot.monetary_value.max(1);
                     let price = bl2_sanctuary_buy_price(mv, w_lvl);
                     let dmg = slot.stats.damage.round() as i32;
                     let clip = slot.stats.clip_size.unwrap_or(0);
                     stock.push(VendorStockItem {
                         title: slot.formatted_title(),
-                        subtitle: format!(
-                            "LV {} {} {} | DMG {} MAG {}",
-                            slot.level,
-                            slot.manufacturer,
-                            slot.weapon_type.label(),
-                            dmg,
-                            clip
-                        ),
+                        subtitle: if i == 0 {
+                            format!(
+                                "LV {} {} {} | DMG {} MAG {} | ITEM OF THE DAY",
+                                slot.level,
+                                slot.manufacturer,
+                                slot.weapon_type.label(),
+                                dmg,
+                                clip
+                            )
+                        } else {
+                            format!(
+                                "LV {} {} {} | DMG {} MAG {}",
+                                slot.level,
+                                slot.manufacturer,
+                                slot.weapon_type.label(),
+                                dmg,
+                                clip
+                            )
+                        },
                         rarity_name: slot.rarity_name.clone(),
                         rarity_color: slot.rarity_color,
                         item_level: w_lvl,
@@ -5304,13 +5320,14 @@ pub fn roll_stock_for_kind(
         }
         ShopKind::Items => {
             let mut stock = Vec::new();
-            // Item of the Day: Uncommon Grenade Mod (VENDORS.md §6: base_cost 25, part_total 1.536).
-            let gm_mv = bl2_non_weapon_monetary_value(lvl, 25.0, 1.536);
+            // Item of the Day: guaranteed Rare (Blue) or higher Grenade Mod (UNVERIFIED Wave 15B floor).
+            let gm_mv = bl2_non_weapon_monetary_value(lvl, 25.0, 2.25);
+            let iotd_rarity = ensure_iotd_min_rarity_name("Rare");
             stock.push(VendorStockItem {
                 title: "Lobbed Explosive Grenade".to_string(),
                 subtitle: format!("LV {lvl} GRENADE MOD | ITEM OF THE DAY"),
-                rarity_name: "Uncommon".to_string(),
-                rarity_color: rarity_color_for_band("Uncommon"),
+                rarity_name: iotd_rarity.to_string(),
+                rarity_color: rarity_color_for_band(iotd_rarity),
                 item_level: lvl,
                 monetary_value: gm_mv,
                 price: bl2_sanctuary_buy_price(gm_mv, lvl),
@@ -7316,6 +7333,61 @@ fn build_vendor_gear_item(kind: GearSlotKind, rolled: Rolled, data: &RollData) -
         .with_balance_path(Some(rolled.balance))
         .with_definition_path(Some(rolled.definition))
         .with_grade_index(grade_index)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Wave 15B: Item-of-the-Day Rarity Floor, Saturating Lv 1..=80 Pricing & Refresh Timer Helpers
+// ------------------------------------------------------------------------------------------------
+
+/// Minimum rarity rank for Vendor Item-of-the-Day rows (`Rare` / Blue = `2` in [`vendor_rarity_rank`];
+/// **UNVERIFIED** host rule).
+pub const VENDOR_IOTD_MIN_RARITY_RANK: u8 = 2;
+
+/// Exponential per-level scaling base (`1.13^(lvl - 1)`) for Wave 15B saturating vendor cash
+/// pricing (**UNVERIFIED** host scaling curve).
+pub const VENDOR_EXPONENTIAL_LEVEL_BASE: f64 = 1.13;
+
+/// Ensures an Item-of-the-Day rarity label is at least `Rare` (Blue), upgrading `Common`/`Uncommon`
+/// (and unknown labels) to `"Rare"` while preserving higher tiers (`Epic`, `Very Rare`, `Legendary`,
+/// `Seraph`, `Pearlescent`, etc.; **UNVERIFIED** host rule).
+pub fn ensure_iotd_min_rarity_name(rarity_name: &str) -> &str {
+    if vendor_rarity_rank(rarity_name) >= VENDOR_IOTD_MIN_RARITY_RANK {
+        rarity_name
+    } else {
+        "Rare"
+    }
+}
+
+/// Computes level-scaled vendor cash pricing using `base_price * 1.13^(level - 1)` clamped to
+/// `level in 1..=80`, with finite guards and saturating `u32` math so Lv 80 never overflows
+/// (**UNVERIFIED** host scaling curve).
+pub fn vendor_level_scaled_price_u32(base_price: u32, level: u32) -> u32 {
+    if base_price == 0 {
+        return 0;
+    }
+    let exp = f64::from(level.clamp(1, 80).saturating_sub(1));
+    let factor = pow_f64(VENDOR_EXPONENTIAL_LEVEL_BASE, exp);
+    if !factor.is_finite() || factor <= 0.0 {
+        return base_price;
+    }
+    let raw = f64::from(base_price) * factor;
+    if !raw.is_finite() || raw >= f64::from(u32::MAX) {
+        return u32::MAX;
+    }
+    raw.round().clamp(1.0, f64::from(u32::MAX)) as u32
+}
+
+/// Deterministic, finite-guarded vendor refresh countdown step clamped to
+/// `0.0..=MAX_VENDOR_COUNTDOWN_SECONDS as f32` (**UNVERIFIED** host timer helper).
+pub fn vendor_countdown_remaining_secs(seconds_until_reset: f32, dt: f32) -> f32 {
+    let max_s = MAX_VENDOR_COUNTDOWN_SECONDS as f32;
+    let cur = if seconds_until_reset.is_finite() {
+        seconds_until_reset.clamp(0.0, max_s)
+    } else {
+        0.0
+    };
+    let step = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+    (cur - step).clamp(0.0, max_s)
 }
 
 #[cfg(test)]

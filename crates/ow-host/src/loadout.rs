@@ -7452,6 +7452,331 @@ pub fn build_firing_range_elemental_loadout(level: u32) -> PlayLoadout {
     PlayLoadout::new(slots)
 }
 
+// ------------------------------------------------------------------------------------------------
+// Wave 15B: Maya Siren Class Mod & First-Hour Relic Archetype Generators (UNVERIFIED host stand-ins)
+// ------------------------------------------------------------------------------------------------
+
+/// Clean-room Maya Siren Class Mod archetypes (**UNVERIFIED** host stand-ins; zero verbatim red-text
+/// quotes or extracted tables). Generated items carry `"<SkillName> Skill"` integer rows that wire
+/// directly into [`EquippedGearCombatStats::class_mod_skill_bonuses`] and `#1368`'s `<= 11/5` cap.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MayaClassModArchetype {
+    Nurse,
+    Cat,
+    Binder,
+    Witch,
+    Banshee,
+    Matriarch,
+}
+
+impl MayaClassModArchetype {
+    pub const ALL: [Self; 6] = [
+        Self::Nurse,
+        Self::Cat,
+        Self::Binder,
+        Self::Witch,
+        Self::Banshee,
+        Self::Matriarch,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Nurse => "Nurse",
+            Self::Cat => "Cat",
+            Self::Binder => "Binder",
+            Self::Witch => "Witch",
+            Self::Banshee => "Banshee",
+            Self::Matriarch => "Matriarch",
+        }
+    }
+
+    pub const fn manufacturer(self) -> &'static str {
+        match self {
+            Self::Nurse => "Anshin",
+            Self::Cat => "Maliwan",
+            Self::Binder => "Hyperion",
+            Self::Witch => "Maliwan",
+            Self::Banshee => "Pangolin",
+            Self::Matriarch => "Vladof",
+        }
+    }
+
+    /// Canonical Maya tree skill names boosted by this archetype (all recognized by
+    /// `skill_effects::MayaSkillId::from_node_id_or_name`; **UNVERIFIED**).
+    pub const fn skill_pool(self) -> [&'static str; 3] {
+        match self {
+            Self::Nurse => ["Sweet Release", "Elated", "Restoration"],
+            Self::Cat => ["Wreck", "Accelerate", "Minds Eye"],
+            Self::Binder => ["Suspension", "Wreck", "Sweet Release"],
+            Self::Witch => ["Flicker", "Helios", "Cloud Kill"],
+            Self::Banshee => ["Backdraft", "Fleet", "Immolate"],
+            Self::Matriarch => ["Elated", "Foresight", "Sustenance"],
+        }
+    }
+
+    pub const fn id_salt(self) -> u64 {
+        match self {
+            Self::Nurse => 0x6100_0001,
+            Self::Cat => 0x6100_0002,
+            Self::Binder => 0x6100_0003,
+            Self::Witch => 0x6100_0004,
+            Self::Banshee => 0x6100_0005,
+            Self::Matriarch => 0x6100_0006,
+        }
+    }
+}
+
+/// First-hour clean-room Relic archetypes (**UNVERIFIED** host stand-ins).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FirstHourRelicArchetype {
+    Vitality,
+    Stockpile,
+    Proficiency,
+    Aggression,
+    Elemental,
+}
+
+impl FirstHourRelicArchetype {
+    pub const ALL: [Self; 5] = [
+        Self::Vitality,
+        Self::Stockpile,
+        Self::Proficiency,
+        Self::Aggression,
+        Self::Elemental,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Vitality => "Vitality",
+            Self::Stockpile => "Stockpile",
+            Self::Proficiency => "Proficiency",
+            Self::Aggression => "Aggression",
+            Self::Elemental => "Elemental",
+        }
+    }
+
+    pub const fn id_salt(self) -> u64 {
+        match self {
+            Self::Vitality => 0x6200_0001,
+            Self::Stockpile => 0x6200_0002,
+            Self::Proficiency => 0x6200_0003,
+            Self::Aggression => 0x6200_0004,
+            Self::Elemental => 0x6200_0005,
+        }
+    }
+}
+
+/// Clean-room rarity bonus rank helper for Maya Class Mods: returns `+1..=+5` bounded by rarity
+/// and level (**UNVERIFIED** host curve).
+pub fn maya_class_mod_skill_rank_bonus(rarity: &str, level: u32) -> u8 {
+    let lvl = level.clamp(1, 80);
+    let tier_base: u8 = match rarity.trim().to_ascii_lowercase().as_str() {
+        "common" | "white" => 1,
+        "uncommon" | "green" => 2,
+        "rare" | "blue" => 3,
+        "epic" | "very rare" | "purple" => 4,
+        "legendary" | "orange" => 5,
+        _ => 2,
+    };
+    let lvl_step: u8 = if lvl >= 50 { 1 } else { 0 };
+    tier_base.saturating_add(lvl_step).clamp(1, 5)
+}
+
+/// Generates a clean-room Maya Siren Class Mod [`GearItem`] wired to `#1368`'s `+Skill` boost
+/// vector (`skill_name`, `+1..=+5`) and passive stat rows (**UNVERIFIED** host stand-in).
+pub fn build_maya_class_mod_archetype(
+    archetype: MayaClassModArchetype,
+    rarity: &str,
+    level: u32,
+    seed: u64,
+) -> GearItem {
+    let lvl = level.clamp(1, 80);
+    let scale = standin_level_scale(lvl);
+    let norm_rarity = match rarity.trim().to_ascii_lowercase().as_str() {
+        "common" | "white" => "Common",
+        "uncommon" | "green" => "Uncommon",
+        "rare" | "blue" => "Rare",
+        "epic" | "very rare" | "purple" => "Epic",
+        "legendary" | "orange" => "Legendary",
+        _ => "Uncommon",
+    };
+    let rarity_mult = match norm_rarity {
+        "Common" => 0.85_f32,
+        "Uncommon" => 1.0_f32,
+        "Rare" => 1.2_f32,
+        "Epic" => 1.38_f32,
+        "Legendary" => 1.55_f32,
+        _ => 1.0_f32,
+    };
+    let primary_bonus = maya_class_mod_skill_rank_bonus(norm_rarity, lvl);
+    let secondary_bonus = primary_bonus.saturating_sub(1).max(1);
+    let skill_count: usize = match norm_rarity {
+        "Common" => 1,
+        "Uncommon" => 2,
+        _ => 3,
+    };
+
+    let (passive_key, passive_label, passive_base) = match archetype {
+        MayaClassModArchetype::Nurse => ("maxhealth", "Max Health", 16.0_f32),
+        MayaClassModArchetype::Cat => ("gundamage", "Gun Damage", 18.0_f32),
+        MayaClassModArchetype::Binder => ("cooldownrate", "Action Skill Cooldown Rate", 15.0_f32),
+        MayaClassModArchetype::Witch => ("elementaldamage", "Elemental Damage", 18.0_f32),
+        MayaClassModArchetype::Banshee => ("maxhealth", "Max Health", 14.0_f32),
+        MayaClassModArchetype::Matriarch => ("reloadspeed", "Reload Speed", 16.0_f32),
+    };
+    let passive_pct = (passive_base * rarity_mult * (1.0 + (lvl.min(50) as f32) * 0.01)).clamp(5.0, 60.0);
+    let mut rows = vec![GearStatRow::new(
+        passive_key,
+        passive_label,
+        passive_pct,
+        format!("+{}%", fmt_f(f64::from(passive_pct), 0)),
+        0,
+        Some(true),
+    )];
+
+    let skills = archetype.skill_pool();
+    let start = (mix_u64(seed ^ archetype.id_salt()) as usize) % skills.len();
+    for i in 0..skill_count {
+        let skill_name = skills[(start + i) % skills.len()];
+        let bonus = if i == 0 { primary_bonus } else { secondary_bonus };
+        rows.push(GearStatRow::new(
+            format!("skill_{}", i + 1),
+            format!("{skill_name} Skill"),
+            f32::from(bonus),
+            format!("+{bonus}"),
+            0,
+            Some(true),
+        ));
+    }
+
+    let value = ((52.0 * scale * f64::from(rarity_mult)).round() as i32).max(15);
+    let id = (mix_u64(seed ^ archetype.id_salt() ^ u64::from(lvl)) & 0x0FFF_FFFF) | 0x6100_0000;
+    GearItem::new(
+        id,
+        GearSlotKind::ClassMod,
+        format!("{} Siren Mod", archetype.label()),
+        archetype.manufacturer(),
+        norm_rarity,
+        lvl,
+        value,
+        rows,
+        Some("Boosts trained Siren skills when equipped.".to_string()),
+    )
+}
+
+/// Generates a clean-room first-hour Relic [`GearItem`] (`Vitality`, `Stockpile`, `Proficiency`,
+/// `Aggression`, `Elemental`; **UNVERIFIED** host stand-in).
+pub fn build_first_hour_relic_archetype(
+    archetype: FirstHourRelicArchetype,
+    rarity: &str,
+    level: u32,
+    seed: u64,
+) -> GearItem {
+    let lvl = level.clamp(1, 80);
+    let scale = standin_level_scale(lvl);
+    let norm_rarity = match rarity.trim().to_ascii_lowercase().as_str() {
+        "common" | "white" => "Common",
+        "uncommon" | "green" => "Uncommon",
+        "rare" | "blue" => "Rare",
+        "epic" | "very rare" | "purple" => "Epic",
+        "legendary" | "orange" => "Legendary",
+        _ => "Uncommon",
+    };
+    let rarity_mult = match norm_rarity {
+        "Common" => 0.85_f32,
+        "Uncommon" => 1.0_f32,
+        "Rare" => 1.22_f32,
+        "Epic" => 1.40_f32,
+        "Legendary" => 1.55_f32,
+        _ => 1.0_f32,
+    };
+    let lvl_bonus = (lvl.min(50) as f32) * 0.25;
+    let rows = match archetype {
+        FirstHourRelicArchetype::Vitality => {
+            let pct = ((18.0 + lvl_bonus) * rarity_mult).clamp(8.0, 55.0);
+            vec![GearStatRow::new(
+                "maxhealth",
+                "Max Health",
+                pct,
+                format!("+{}%", fmt_f(f64::from(pct), 1)),
+                1,
+                Some(true),
+            )]
+        }
+        FirstHourRelicArchetype::Stockpile => {
+            let ammo_pct = ((18.0 + lvl_bonus * 0.8) * rarity_mult).clamp(10.0, 70.0);
+            let gren_bonus = if lvl >= 40 || matches!(norm_rarity, "Epic" | "Legendary") { 3_u8 } else if matches!(norm_rarity, "Rare") { 2_u8 } else { 1_u8 };
+            vec![
+                GearStatRow::new(
+                    "ammopool",
+                    "Max Ammo",
+                    ammo_pct,
+                    format!("+{}%", fmt_f(f64::from(ammo_pct), 0)),
+                    0,
+                    Some(true),
+                ),
+                GearStatRow::new(
+                    "maxgrenades",
+                    "Max Grenades",
+                    f32::from(gren_bonus),
+                    format!("+{gren_bonus}"),
+                    0,
+                    Some(true),
+                ),
+            ]
+        }
+        FirstHourRelicArchetype::Proficiency => {
+            let pct = ((14.0 + lvl_bonus * 0.7) * rarity_mult).clamp(8.0, 40.0);
+            vec![GearStatRow::new(
+                "cooldownrate",
+                "Action Skill Cooldown",
+                pct,
+                format!("+{}%", fmt_f(f64::from(pct), 1)),
+                1,
+                Some(true),
+            )]
+        }
+        FirstHourRelicArchetype::Aggression => {
+            let pct = ((12.0 + lvl_bonus * 0.6) * rarity_mult).clamp(6.0, 35.0);
+            vec![GearStatRow::new(
+                "gundamage",
+                "Gun Damage",
+                pct,
+                format!("+{}%", fmt_f(f64::from(pct), 1)),
+                1,
+                Some(true),
+            )]
+        }
+        FirstHourRelicArchetype::Elemental => {
+            let pct = ((14.0 + lvl_bonus * 0.7) * rarity_mult).clamp(6.0, 38.0);
+            vec![GearStatRow::new(
+                "elementaldamage",
+                "Elemental Damage",
+                pct,
+                format!("+{}%", fmt_f(f64::from(pct), 1)),
+                1,
+                Some(true),
+            )]
+        }
+    };
+
+    let value = ((46.0 * scale * f64::from(rarity_mult)).round() as i32).max(15);
+    let id = (mix_u64(seed ^ archetype.id_salt() ^ u64::from(lvl)) & 0x0FFF_FFFF) | 0x6200_0000;
+    GearItem::new(
+        id,
+        GearSlotKind::Relic,
+        format!("{} Eridian Relic", archetype.label()),
+        "Eridian",
+        norm_rarity,
+        lvl,
+        value,
+        rows,
+        Some("Passive combat relic scaled to player level.".to_string()),
+    )
+}
+
 // Compile-time Send guarantees so Wave 2 (G4) can carry loadout/feel/Phaselock/gear/BAR/SDU state across Snapshot/thread boundaries.
 const _: fn() = || {
     fn is_send<T: Send>() {}
@@ -7472,6 +7797,8 @@ const _: fn() = || {
     is_send::<EridiumSduState>();
     is_send::<MayaCampaignTier>();
     is_send::<MayaCampaignLoadoutBundle>();
+    is_send::<MayaClassModArchetype>();
+    is_send::<FirstHourRelicArchetype>();
     is_send::<FiringRangeElement>();
 };
 
