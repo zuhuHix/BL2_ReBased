@@ -3059,12 +3059,25 @@ pub fn rects_first_person(
 
     let (w, h) = (width as f32, height as f32);
     let (cx, cy) = (w / 2.0, h / 2.0);
+    let vp_scale = (h / 720.0).clamp(0.55, 1.5);
+    // Optional finite, bounded crosshair bloom gap from held weapon recoil/spread (**UNVERIFIED** host fallback layout).
+    let bloom_gap = loadout_hud
+        .map(|lh| {
+            if lh.crosshair_bloom.is_finite() && lh.crosshair_bloom > 0.0 {
+                (lh.crosshair_bloom.clamp(0.0, 1.0) * 18.0) * vp_scale
+            } else {
+                0.0
+            }
+        })
+        .unwrap_or(0.0);
+    let inner_gap = 3.0 + bloom_gap;
+    let outer_tip = 8.0 + bloom_gap;
     let mut out = Vec::with_capacity(if loadout_hud.is_some() { 256 } else { 16 });
-    // Subtle crisp center crosshair (4 ticks).
-    out.push(Rect::new(cx - 8.0, cy - 1.0, cx - 3.0, cy + 1.0, WHITE));
-    out.push(Rect::new(cx + 3.0, cy - 1.0, cx + 8.0, cy + 1.0, WHITE));
-    out.push(Rect::new(cx - 1.0, cy - 8.0, cx + 1.0, cy - 3.0, WHITE));
-    out.push(Rect::new(cx - 1.0, cy + 3.0, cx + 1.0, cy + 8.0, WHITE));
+    // Subtle crisp center crosshair (4 ticks, expanding smoothly with finite crosshair bloom).
+    out.push(Rect::new(cx - outer_tip, cy - 1.0, cx - inner_gap, cy + 1.0, WHITE));
+    out.push(Rect::new(cx + inner_gap, cy - 1.0, cx + outer_tip, cy + 1.0, WHITE));
+    out.push(Rect::new(cx - 1.0, cy - outer_tip, cx + 1.0, cy - inner_gap, WHITE));
+    out.push(Rect::new(cx - 1.0, cy + inner_gap, cx + 1.0, cy + outer_tip, WHITE));
 
     if !has_3d_viewmodel {
         out.push(Rect::new(0.62 * w, 0.80 * h, 0.82 * w, h, BODY));
@@ -3077,9 +3090,9 @@ pub fn rects_first_person(
     if include_status_bars
         && let Some(hud) = hud
     {
-        let bar_w = (w * 0.18).clamp(80.0, 240.0);
-        let x0 = (w * 0.03).clamp(12.0, 48.0);
-        let mut y = h - (h * 0.05).clamp(20.0, 48.0);
+        let x0 = (w * 0.03).clamp(12.0, 48.0).min(w * 0.25);
+        let bar_w = (w * 0.18).clamp(80.0, 240.0).min((w - x0).max(0.0));
+        let mut y = h - (h * 0.05).clamp(20.0, 48.0).min(h * 0.5);
         if let (Some(hp), Some(max_hp)) = (hud.health, hud.max_health)
             && hp.is_finite()
             && max_hp.is_finite()
@@ -3120,7 +3133,7 @@ pub fn rects_first_person(
         let scale = if width >= 1100 { 2.0 } else { 1.5 };
         let line1 = format!(
             "[{}/{}] {} ({} {})",
-            lh.slot_index + 1,
+            lh.slot_index.saturating_add(1),
             lh.slot_count.max(1),
             lh.title,
             lh.manufacturer,
@@ -3141,10 +3154,10 @@ pub fn rects_first_person(
         let panel_w = (chars_w * 6.0 * scale + pad_x * 2.0 + 8.0).min(w * 0.62);
         let panel_h = pad_y * 2.0 + line_h * 2.0 + line_gap;
         let margin = (w * 0.02).clamp(12.0, 28.0);
-        let px1 = w - margin;
-        let px0 = (px1 - panel_w).max(margin);
-        let py1 = h - margin;
-        let py0 = (py1 - panel_h).max(margin);
+        let px1 = (w - margin).max(0.0);
+        let px0 = (px1 - panel_w).max(margin.min(px1));
+        let py1 = (h - margin).max(0.0);
+        let py0 = (py1 - panel_h).max(margin.min(py1));
 
         let rarity_srgb = [
             linear_channel_to_srgb_u8(lh.rarity_color[0]),
@@ -3160,9 +3173,16 @@ pub fn rects_first_person(
         let tx = px0 + 4.0 + pad_x * 0.75;
         let ty1 = py0 + pad_y;
         let ty2 = ty1 + line_h + line_gap;
-        push_bitmap_text(&mut out, tx, ty1, scale, &line1, HUD_TEXT_MAIN);
-        push_bitmap_text(&mut out, tx, ty2, scale, &line2_ammo, HUD_TEXT_SUB);
-        let pl_x = tx + (line2_ammo.chars().count() as f32) * 6.0 * scale;
+        let inner_chars = ((px1 - tx - pad_x * 0.5).max(0.0) / (6.0 * scale))
+            .floor()
+            .max(0.0) as usize;
+        let fitted_line1 = fit_text(&line1, inner_chars);
+        let fitted_line2_ammo = fit_text(&line2_ammo, inner_chars);
+        let rem_chars = inner_chars.saturating_sub(fitted_line2_ammo.chars().count());
+        let fitted_line2_pl = fit_text(&line2_pl, rem_chars);
+        push_bitmap_text(&mut out, tx, ty1, scale, &fitted_line1, HUD_TEXT_MAIN);
+        push_bitmap_text(&mut out, tx, ty2, scale, &fitted_line2_ammo, HUD_TEXT_SUB);
+        let pl_x = tx + (fitted_line2_ammo.chars().count() as f32) * 6.0 * scale;
         let pl_color = if lh.phaselock_label.contains("ACTIVE") {
             HUD_PHASELOCK_ACTIVE
         } else if lh.phaselock_label.contains("CD") {
@@ -3170,9 +3190,12 @@ pub fn rects_first_person(
         } else {
             HUD_PHASELOCK_READY
         };
-        push_bitmap_text(&mut out, pl_x, ty2, scale, &line2_pl, pl_color);
+        if !fitted_line2_pl.is_empty() {
+            push_bitmap_text(&mut out, pl_x, ty2, scale, &fitted_line2_pl, pl_color);
+        }
     }
 
+    clamp_rects_to_viewport(&mut out, width, height);
     out
 }
 
@@ -3192,9 +3215,9 @@ pub fn rects_with_hud(
     }
     out.reserve(6);
     let (w, h) = (width as f32, height as f32);
-    let bar_w = (w * 0.18).clamp(80.0, 240.0);
-    let x0 = (w * 0.03).clamp(12.0, 48.0);
-    let mut y = h - (h * 0.05).clamp(20.0, 48.0);
+    let x0 = (w * 0.03).clamp(12.0, 48.0).min(w * 0.25);
+    let bar_w = (w * 0.18).clamp(80.0, 240.0).min((w - x0).max(0.0));
+    let mut y = h - (h * 0.05).clamp(20.0, 48.0).min(h * 0.5);
     if let (Some(hp), Some(max_hp)) = (hud.health, hud.max_health)
         && hp.is_finite()
         && max_hp.is_finite()
@@ -3336,6 +3359,15 @@ fn pack_overlay_rects_into(
         bytes.reserve(needed - bytes.len());
     }
     for r in rects.iter().take(GPU_MAX_RECTS) {
+        if !(r.x0.is_finite()
+            && r.y0.is_finite()
+            && r.x1.is_finite()
+            && r.y1.is_finite()
+            && r.x1 > r.x0
+            && r.y1 > r.y0)
+        {
+            continue;
+        }
         let colour = [
             if srgb_target { linear(r.srgb[0]) } else { f32::from(r.srgb[0]) / 255.0 },
             if srgb_target { linear(r.srgb[1]) } else { f32::from(r.srgb[1]) / 255.0 },
@@ -3344,6 +3376,9 @@ fn pack_overlay_rects_into(
         ];
         let (x0, x1) = (r.x0 / w * 2.0 - 1.0, r.x1 / w * 2.0 - 1.0);
         let (y0, y1) = (1.0 - r.y0 / h * 2.0, 1.0 - r.y1 / h * 2.0);
+        if !(x0.is_finite() && x1.is_finite() && y0.is_finite() && y1.is_finite()) {
+            continue;
+        }
         for (x, y) in [(x0, y0), (x1, y0), (x1, y1), (x0, y0), (x1, y1), (x0, y1)] {
             for v in [x, y, colour[0], colour[1], colour[2], colour[3]] {
                 bytes.extend_from_slice(&v.to_le_bytes());
@@ -4611,6 +4646,17 @@ fn push_diagonal_tick(
     color: [u8; 4],
     shadow_alpha: u8,
 ) {
+    if !(cx.is_finite()
+        && cy.is_finite()
+        && dir_x.is_finite()
+        && dir_y.is_finite()
+        && inner_r.is_finite()
+        && outer_r.is_finite()
+        && half_thick.is_finite()
+        && half_thick > 0.0)
+    {
+        return;
+    }
     let span = (outer_r - inner_r).max(0.0);
     if span <= 0.0 || color[3] == 0 {
         return;
@@ -4659,7 +4705,16 @@ fn push_oriented_segment(
     color: [u8; 4],
     shadow_alpha: u8,
 ) {
-    if !length.is_finite() || length <= 0.0 || !half_thick.is_finite() || half_thick <= 0.0 || color[3] == 0 {
+    if !(ax.is_finite()
+        && ay.is_finite()
+        && ux.is_finite()
+        && uy.is_finite()
+        && length.is_finite()
+        && length > 0.0
+        && half_thick.is_finite()
+        && half_thick > 0.0)
+        || color[3] == 0
+    {
         return;
     }
     let step_px = (half_thick * 0.85).clamp(0.8, 2.0);
@@ -5005,7 +5060,8 @@ fn push_directional_damage_into(
     let (w, h) = (width as f32, height as f32);
     let (cx, cy) = (w * 0.5, h * 0.5);
     let scale = (h / 720.0).clamp(0.55, 1.5);
-    let ring_radius = (110.0 * scale).min(w * 0.42).min(h * 0.42).max(20.0);
+    let max_ring_r = w.min(h) * 0.42;
+    let ring_radius = (110.0 * scale).min(max_ring_r).max(20.0_f32.min(max_ring_r));
     let half_span_rad = 0.40_f64;
 
     let start_len = out.len();
@@ -11389,6 +11445,70 @@ mod tests {
             &vp(),
         );
         assert!(shown.len() > 20, "fallback overlay must still render when --no-ui / fallback is active");
+    }
+
+    #[test]
+    fn wave39_crosshair_bloom_long_title_and_pack_nan_guard() {
+        let make_lh = |bloom: f32, title: String, slot_index: usize| LoadoutHudView {
+            slot_index,
+            slot_count: 4,
+            title,
+            manufacturer: "Maliwan".to_string(),
+            weapon_type: "SMG".to_string(),
+            weapon_family: crate::loadout::WeaponFamily::Smg,
+            rarity_name: "Rare".to_string(),
+            rarity_color: [0.2, 0.56, 0.96],
+            ammo_in_clip: Some(24),
+            ammo_clip_size: Some(32),
+            ammo_reserve: Some(240),
+            reloading: false,
+            crosshair_bloom: bloom,
+            phaselock_label: "Phaselock READY".to_string(),
+            phaselock: crate::sim::PhaselockHudState::default(),
+        };
+        let shot = shot(Some([1000.0, 0.0, 0.0]), 0, true, true);
+        let hud = HudSnapshot {
+            health: Some(20.0),
+            max_health: Some(100.0),
+            shield: Some(50.0),
+            max_shield: Some(100.0),
+            down_phase: DownPhase::Alive,
+            target_prompt: None,
+            ..HudSnapshot::default()
+        };
+
+        let tight = rects_first_person(1280, 720, Some(&shot), Some(&hud), Some(&make_lh(0.0, "Pistol".to_string(), 0)), true, true, &vp());
+        let bloomed = rects_first_person(1280, 720, Some(&shot), Some(&hud), Some(&make_lh(1.0, "Pistol".to_string(), 0)), true, true, &vp());
+        let nan_bloom = rects_first_person(1280, 720, Some(&shot), Some(&hud), Some(&make_lh(f32::NAN, "Pistol".to_string(), 0)), true, true, &vp());
+        assert_valid_overlay_bounds(&tight, 1280, 720);
+        assert_valid_overlay_bounds(&bloomed, 1280, 720);
+        assert_valid_overlay_bounds(&nan_bloom, 1280, 720);
+        assert!(bloomed[0].x1 < tight[0].x1, "crosshair_bloom=1.0 should widen inner gap");
+        assert_eq!(nan_bloom[0], tight[0], "NaN crosshair_bloom should fall back to 0.0 gap");
+
+        // Long weapon title + overflowing slot_index + tiny/4K viewports remain strictly clamped.
+        let long_title = "VeryLongSyntheticWeaponTitle".repeat(6);
+        let overflow = make_lh(0.5, long_title, usize::MAX);
+        for (w, h) in [(1280, 720), (3840, 2160), (64, 48), (8, 8), (1, 1), (0, 0)] {
+            let out = rects_first_person(w, h, Some(&shot), Some(&hud), Some(&overflow), true, true, &vp());
+            assert_valid_overlay_bounds(&out, w, h);
+        }
+
+        // pack_overlay_rects_into must skip non-finite and zero/negative-area rects cleanly.
+        let mut staging = Vec::new();
+        let verts = pack_overlay_rects_into(
+            &mut staging,
+            (1280, 720),
+            &[
+                Rect::new(f32::NAN, 0.0, 10.0, 10.0, WHITE),
+                Rect::new(0.0, f32::INFINITY, 10.0, 10.0, WHITE),
+                Rect::new(20.0, 20.0, 20.0, 30.0, WHITE),
+                Rect::new(30.0, 10.0, 10.0, 20.0, WHITE),
+                Rect::new(10.0, 10.0, 20.0, 20.0, WHITE),
+            ],
+            false,
+        );
+        assert_eq!(verts, 6, "only the 1 valid finite positive-area rect may be packed");
     }
 
     #[test]
