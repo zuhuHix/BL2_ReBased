@@ -4767,12 +4767,501 @@ pub fn extract_southern_shelf_lever_slots(scene: &Scene) -> Vec<SouthernShelfLev
     slots
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Wave 23 #3: Companion/player anti-crush hold-open guard & 3-phase door audio cue descriptor (UNVERIFIED)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Default doorway footprint expansion (uu) for [`DoorPassageHoldGuard`] (**UNVERIFIED** host tuning).
+pub const DEFAULT_DOOR_HOLD_OPEN_PAD_UU: f64 = 36.0;
+
+/// Default hold-open release grace delay (seconds) after the last occupant leaves a doorway
+/// footprint (**UNVERIFIED** host tuning).
+pub const DEFAULT_DOOR_HOLD_RELEASE_DELAY_SEC: f32 = 0.65;
+
+/// Clean-room Claptrap companion cylinder radius (uu) for anti-crush hold checks (**UNVERIFIED**).
+pub const DEFAULT_CLAPTRAP_RADIUS_UU: f64 = 38.0;
+
+/// Clean-room Claptrap companion cylinder half-height (uu) for anti-crush hold checks (**UNVERIFIED**).
+pub const DEFAULT_CLAPTRAP_HALF_HEIGHT_UU: f64 = 48.0;
+
+/// Normalized travel fraction below which a door is in its unlock-click phase (**UNVERIFIED**).
+pub const DOOR_AUDIO_UNLOCK_FRAC: f32 = 0.08;
+
+/// Normalized travel fraction at or above which a door enters its latch-thud phase (**UNVERIFIED**).
+pub const DOOR_AUDIO_LATCH_FRAC: f32 = 0.92;
+
+/// 3-phase door mechanical audio cue descriptor (**UNVERIFIED** host stand-in awaiting live
+/// Wwise event binding): `UnlockClick` -> `HydraulicSlide` -> `LatchThud`.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DoorAudioPhase {
+    /// Initial lock/bolt disengagement click as the door breaks free from rest.
+    UnlockClick,
+    /// Continuous hydraulic/mechanical slide loop while traveling between endpoints.
+    HydraulicSlide,
+    /// Terminal metallic latch/seat thud as the door reaches open or closed stop.
+    LatchThud,
+}
+
+impl DoorAudioPhase {
+    /// Human-readable phase label for diagnostics and audio cue routing (**UNVERIFIED**).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::UnlockClick => "unlock_click",
+            Self::HydraulicSlide => "hydraulic_slide",
+            Self::LatchThud => "latch_thud",
+        }
+    }
+
+    /// True when this phase represents continuous mid-travel motion rather than a one-shot edge.
+    pub const fn is_continuous(self) -> bool {
+        matches!(self, Self::HydraulicSlide)
+    }
+
+    /// Evaluates the single most relevant [`DoorAudioPhase`] for a transition from `prev_progress`
+    /// to `next_progress` (each in `0.0..=1.0`). Non-finite or stagnant transitions return `None`.
+    pub fn cue_for_transition(prev_progress: f32, next_progress: f32) -> Option<Self> {
+        if !prev_progress.is_finite() || !next_progress.is_finite() {
+            return None;
+        }
+        let prev = prev_progress.clamp(0.0, 1.0);
+        let next = next_progress.clamp(0.0, 1.0);
+        let delta = next - prev;
+        if delta.abs() <= 1e-6 {
+            return None;
+        }
+        let opening = delta > 0.0;
+        if opening {
+            if prev <= 0.0 && next > 0.0 && next < DOOR_AUDIO_LATCH_FRAC {
+                Some(Self::UnlockClick)
+            } else if prev < DOOR_AUDIO_LATCH_FRAC && next >= DOOR_AUDIO_LATCH_FRAC {
+                Some(Self::LatchThud)
+            } else if next > DOOR_AUDIO_UNLOCK_FRAC && next < DOOR_AUDIO_LATCH_FRAC {
+                Some(Self::HydraulicSlide)
+            } else {
+                None
+            }
+        } else if prev >= 1.0 && next < 1.0 && next > DOOR_AUDIO_UNLOCK_FRAC {
+            Some(Self::UnlockClick)
+        } else if prev > DOOR_AUDIO_UNLOCK_FRAC && next <= DOOR_AUDIO_UNLOCK_FRAC {
+            Some(Self::LatchThud)
+        } else if next > DOOR_AUDIO_UNLOCK_FRAC && next < DOOR_AUDIO_LATCH_FRAC {
+            Some(Self::HydraulicSlide)
+        } else {
+            None
+        }
+    }
+}
+
+/// Stateful edge tracker guaranteeing ordered, duplicate-free emission of
+/// [`DoorAudioPhase::UnlockClick`] -> [`DoorAudioPhase::HydraulicSlide`] -> [`DoorAudioPhase::LatchThud`]
+/// across each open or close sweep (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DoorAudioPhaseTracker {
+    active_opening: Option<bool>,
+    emitted_unlock: bool,
+    emitted_slide: bool,
+    emitted_latch: bool,
+}
+
+impl DoorAudioPhaseTracker {
+    /// Creates an idle audio phase tracker.
+    pub const fn new() -> Self {
+        Self {
+            active_opening: None,
+            emitted_unlock: false,
+            emitted_slide: false,
+            emitted_latch: false,
+        }
+    }
+
+    /// Resets all phase emission flags.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Returns the direction of the most recent sweep (`Some(true)` opening, `Some(false)` closing).
+    pub const fn active_opening(&self) -> Option<bool> {
+        self.active_opening
+    }
+
+    /// Advances the tracker for a movement step from `prev_progress` to `next_progress` and
+    /// returns any newly triggered [`DoorAudioPhase`] cues in strict chronological order.
+    /// Non-finite or zero-delta steps return an empty `Vec` safely.
+    pub fn update(&mut self, prev_progress: f32, next_progress: f32) -> Vec<DoorAudioPhase> {
+        if !prev_progress.is_finite() || !next_progress.is_finite() {
+            return Vec::new();
+        }
+        let prev = prev_progress.clamp(0.0, 1.0);
+        let next = next_progress.clamp(0.0, 1.0);
+        let delta = next - prev;
+        if delta.abs() <= 1e-6 {
+            return Vec::new();
+        }
+        let opening = delta > 0.0;
+        if self.active_opening != Some(opening) {
+            self.active_opening = Some(opening);
+            self.emitted_unlock = false;
+            self.emitted_slide = false;
+            self.emitted_latch = false;
+        }
+
+        let mut emitted = Vec::with_capacity(3);
+        let travel = if opening { next } else { 1.0 - next };
+        if !self.emitted_unlock && travel > 0.0 {
+            self.emitted_unlock = true;
+            emitted.push(DoorAudioPhase::UnlockClick);
+        }
+        if !self.emitted_slide && travel >= DOOR_AUDIO_UNLOCK_FRAC {
+            self.emitted_slide = true;
+            emitted.push(DoorAudioPhase::HydraulicSlide);
+        }
+        if !self.emitted_latch && travel >= DOOR_AUDIO_LATCH_FRAC {
+            self.emitted_latch = true;
+            emitted.push(DoorAudioPhase::LatchThud);
+        }
+        emitted
+    }
+}
+
+/// First-hour key doorway category for [`DoorPassageHoldGuard`] anti-crush tuning (**UNVERIFIED**).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DoorPassageKind {
+    /// Liar's Berg town gate (`SouthernShelf_P`).
+    LiarsBergGate,
+    /// Claptrap's shack/igloo door (`Glacial_P`).
+    ClaptrapShackDoor,
+    /// Captain Flynt's ship gates (`SouthernShelf_P`).
+    FlyntShipGate,
+    /// Sanctuary main entrance gate (`Sanctuary_P` / `Ice_P`).
+    SanctuaryMainGate,
+    /// Any other interactive door or gate.
+    Generic,
+}
+
+impl DoorPassageKind {
+    /// Recommended anti-crush horizontal/vertical footprint padding (uu; **UNVERIFIED**).
+    pub const fn recommended_pad_uu(self) -> f64 {
+        match self {
+            Self::LiarsBergGate => 48.0,
+            Self::ClaptrapShackDoor => 44.0,
+            Self::FlyntShipGate => 56.0,
+            Self::SanctuaryMainGate => 64.0,
+            Self::Generic => DEFAULT_DOOR_HOLD_OPEN_PAD_UU,
+        }
+    }
+
+    /// Recommended post-exit hold-open release delay (seconds; **UNVERIFIED**).
+    pub const fn recommended_release_delay_sec(self) -> f32 {
+        match self {
+            Self::LiarsBergGate => 0.75,
+            Self::ClaptrapShackDoor => 0.85,
+            Self::FlyntShipGate => 0.80,
+            Self::SanctuaryMainGate => 1.00,
+            Self::Generic => DEFAULT_DOOR_HOLD_RELEASE_DELAY_SEC,
+        }
+    }
+}
+
+/// Classifies a [`Door`] into a first-hour [`DoorPassageKind`] from its path, mesh, display name,
+/// and optional story tag (**UNVERIFIED** host heuristic).
+pub fn classify_door_passage_kind(door: &Door) -> DoorPassageKind {
+    let path_low = door.path.to_ascii_lowercase();
+    let mesh_low = door.mesh.to_ascii_lowercase();
+    let name_low = door.display_name.to_ascii_lowercase();
+    let tag_low = door
+        .story_tag
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let any_has = |needle: &str| {
+        path_low.contains(needle)
+            || mesh_low.contains(needle)
+            || name_low.contains(needle)
+            || tag_low.contains(needle)
+    };
+
+    if any_has("sanctuarygate") || any_has("sanctuary_gate") || any_has("sanctuary_main")
+        || (any_has("sanctuary") && any_has("gate"))
+    {
+        return DoorPassageKind::SanctuaryMainGate;
+    }
+    if any_has("flynt") && (any_has("gate") || any_has("ship") || any_has("door")) {
+        return DoorPassageKind::FlyntShipGate;
+    }
+    if any_has("liarsberg") || any_has("liars_berg") || any_has("liar's berg") {
+        return DoorPassageKind::LiarsBergGate;
+    }
+    if any_has("claptrap") || any_has("igloo") || any_has("shack") || any_has("doggydoor") {
+        return DoorPassageKind::ClaptrapShackDoor;
+    }
+    DoorPassageKind::Generic
+}
+
+/// One player or companion cylinder tested against a doorway footprint by [`DoorPassageHoldGuard`]
+/// (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DoorPassageOccupant {
+    pub id: u64,
+    pub is_companion: bool,
+    pub position: V3,
+    pub radius_uu: f64,
+    pub half_height_uu: f64,
+}
+
+impl DoorPassageOccupant {
+    /// Builds a player occupant descriptor.
+    pub const fn player(id: u64, position: V3, radius_uu: f64, half_height_uu: f64) -> Self {
+        Self {
+            id,
+            is_companion: false,
+            position,
+            radius_uu,
+            half_height_uu,
+        }
+    }
+
+    /// Builds a Claptrap companion occupant descriptor using clean-room default cylinder bounds
+    /// (**UNVERIFIED** host sizing).
+    pub const fn claptrap(id: u64, position: V3) -> Self {
+        Self {
+            id,
+            is_companion: true,
+            position,
+            radius_uu: DEFAULT_CLAPTRAP_RADIUS_UU,
+            half_height_uu: DEFAULT_CLAPTRAP_HALF_HEIGHT_UU,
+        }
+    }
+
+    /// True when position, radius, and half-height are all finite and non-negative.
+    pub fn is_valid(&self) -> bool {
+        self.position.iter().all(|c| c.is_finite())
+            && self.radius_uu.is_finite()
+            && self.radius_uu >= 0.0
+            && self.half_height_uu.is_finite()
+            && self.half_height_uu >= 0.0
+    }
+}
+
+/// Evaluation result returned by [`DoorPassageHoldGuard::evaluate`] (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DoorPassageHoldDecision {
+    pub hold_open: bool,
+    pub player_inside: bool,
+    pub companion_inside: bool,
+    pub release_timer_sec: f32,
+    pub passage_kind: DoorPassageKind,
+}
+
+/// Companion/player anti-crush hold-open sensor guarding Liar's Berg gate, Claptrap's shack door,
+/// Captain Flynt's ship gates, Sanctuary's main gate, and any generic doorway against closing on
+/// occupants standing inside the doorway footprint (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DoorPassageHoldGuard {
+    door_key: ExportKey,
+    passage_kind: DoorPassageKind,
+    footprint_min: V3,
+    footprint_max: V3,
+    pad_uu: f64,
+    release_delay_sec: f32,
+    release_remaining_sec: f32,
+    last_decision: DoorPassageHoldDecision,
+}
+
+impl DoorPassageHoldGuard {
+    /// Creates a guard over world-space rest doorway bounds `[rest_world_min, rest_world_max]`.
+    pub fn new(
+        door_key: ExportKey,
+        passage_kind: DoorPassageKind,
+        rest_world_min: [f32; 3],
+        rest_world_max: [f32; 3],
+    ) -> Self {
+        let mut fmin = [0.0_f64; 3];
+        let mut fmax = [0.0_f64; 3];
+        for i in 0..3 {
+            let a = if rest_world_min[i].is_finite() {
+                f64::from(rest_world_min[i])
+            } else {
+                0.0
+            };
+            let b = if rest_world_max[i].is_finite() {
+                f64::from(rest_world_max[i])
+            } else {
+                0.0
+            };
+            fmin[i] = a.min(b);
+            fmax[i] = a.max(b);
+        }
+        let release_delay_sec = passage_kind.recommended_release_delay_sec();
+        Self {
+            door_key,
+            passage_kind,
+            footprint_min: fmin,
+            footprint_max: fmax,
+            pad_uu: passage_kind.recommended_pad_uu(),
+            release_delay_sec,
+            release_remaining_sec: 0.0,
+            last_decision: DoorPassageHoldDecision {
+                hold_open: false,
+                player_inside: false,
+                companion_inside: false,
+                release_timer_sec: 0.0,
+                passage_kind,
+            },
+        }
+    }
+
+    /// Creates a guard directly from a [`Door`], auto-classifying its [`DoorPassageKind`].
+    pub fn for_door(door: &Door) -> Self {
+        let kind = classify_door_passage_kind(door);
+        Self::new(door.key, kind, door.rest_world_min, door.rest_world_max)
+    }
+
+    /// Overrides the doorway footprint padding (uu), ignoring non-finite or negative values.
+    pub fn with_pad_uu(mut self, pad_uu: f64) -> Self {
+        if pad_uu.is_finite() && pad_uu >= 0.0 {
+            self.pad_uu = pad_uu.min(512.0);
+        }
+        self
+    }
+
+    /// Overrides the post-exit release grace delay (seconds), ignoring non-finite or negative values.
+    pub fn with_release_delay_sec(mut self, delay_sec: f32) -> Self {
+        if delay_sec.is_finite() && delay_sec >= 0.0 {
+            self.release_delay_sec = delay_sec.min(30.0);
+        }
+        self
+    }
+
+    pub const fn door_key(&self) -> ExportKey {
+        self.door_key
+    }
+
+    pub const fn passage_kind(&self) -> DoorPassageKind {
+        self.passage_kind
+    }
+
+    pub const fn release_remaining_sec(&self) -> f32 {
+        self.release_remaining_sec
+    }
+
+    pub const fn is_holding_open(&self) -> bool {
+        self.last_decision.hold_open
+    }
+
+    pub const fn can_close(&self) -> bool {
+        !self.last_decision.hold_open
+    }
+
+    /// Returns `true` when the door is currently closing and should immediately reverse back open
+    /// to avoid crushing an occupant inside the doorway footprint.
+    pub fn should_reverse_closing(&self, phase: DoorPhase) -> bool {
+        self.last_decision.hold_open && matches!(phase, DoorPhase::Closing(_))
+    }
+
+    /// Tests whether any valid player or companion occupant overlaps the padded doorway footprint
+    /// and advances the release grace timer safely (non-finite / `<= 0.0` `dt_sec` does not decay).
+    pub fn evaluate(
+        &mut self,
+        dt_sec: f32,
+        occupants: &[DoorPassageOccupant],
+    ) -> DoorPassageHoldDecision {
+        let mut player_inside = false;
+        let mut companion_inside = false;
+
+        for occ in occupants {
+            if !occ.is_valid() {
+                continue;
+            }
+            if cylinder_overlaps_padded_aabb(
+                occ.position,
+                occ.radius_uu,
+                occ.half_height_uu,
+                self.footprint_min,
+                self.footprint_max,
+                self.pad_uu,
+            ) {
+                if occ.is_companion {
+                    companion_inside = true;
+                } else {
+                    player_inside = true;
+                }
+            }
+        }
+
+        if player_inside || companion_inside {
+            self.release_remaining_sec = self.release_delay_sec;
+        } else if self.release_remaining_sec > 0.0 && dt_sec.is_finite() && dt_sec > 0.0 {
+            let eff_dt = dt_sec.min(MAX_DOOR_STEP_DT_SEC);
+            let next = self.release_remaining_sec - eff_dt;
+            self.release_remaining_sec = if next.is_finite() && next > 0.0 {
+                next
+            } else {
+                0.0
+            };
+        }
+
+        let hold_open = player_inside || companion_inside || self.release_remaining_sec > 0.0;
+        let decision = DoorPassageHoldDecision {
+            hold_open,
+            player_inside,
+            companion_inside,
+            release_timer_sec: self.release_remaining_sec,
+            passage_kind: self.passage_kind,
+        };
+        self.last_decision = decision;
+        decision
+    }
+}
+
+fn cylinder_overlaps_padded_aabb(
+    pos: V3,
+    radius: f64,
+    half_height: f64,
+    bmin: V3,
+    bmax: V3,
+    pad: f64,
+) -> bool {
+    let min_x = bmin[0] - pad;
+    let max_x = bmax[0] + pad;
+    let min_y = bmin[1] - pad;
+    let max_y = bmax[1] + pad;
+    let min_z = bmin[2] - pad * 0.25;
+    let max_z = bmax[2] + pad * 0.25;
+
+    let z_ok = (pos[2] + half_height) >= min_z && (pos[2] - half_height) <= max_z;
+    if !z_ok {
+        return false;
+    }
+    let cx = pos[0].clamp(min_x, max_x);
+    let cy = pos[1].clamp(min_y, max_y);
+    let dx = pos[0] - cx;
+    let dy = pos[1] - cy;
+    let dist_sq = dx * dx + dy * dy;
+    dist_sq.is_finite() && dist_sq <= radius * radius
+}
+
 // `DoorTransformUpdate`, `DoorAudioCue`, and story interactable types cross the `Send` snapshot boundary (decision D18).
 const _: fn() = || {
     fn is_send<T: Send>() {}
+    fn is_sync<T: Sync>() {}
     is_send::<DoorMotion>();
     is_send::<DoorPhase>();
     is_send::<DoorAudioCue>();
+    is_send::<DoorAudioPhase>();
+    is_sync::<DoorAudioPhase>();
+    is_send::<DoorAudioPhaseTracker>();
+    is_sync::<DoorAudioPhaseTracker>();
+    is_send::<DoorPassageKind>();
+    is_sync::<DoorPassageKind>();
+    is_send::<DoorPassageOccupant>();
+    is_sync::<DoorPassageOccupant>();
+    is_send::<DoorPassageHoldDecision>();
+    is_sync::<DoorPassageHoldDecision>();
+    is_send::<DoorPassageHoldGuard>();
+    is_sync::<DoorPassageHoldGuard>();
     is_send::<DoorLockState>();
     is_send::<DoorInteractivityClass>();
     is_send::<DoorToggleOutcome>();

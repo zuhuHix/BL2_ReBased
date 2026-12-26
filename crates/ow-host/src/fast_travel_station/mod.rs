@@ -3149,6 +3149,529 @@ pub(super) fn is_player_start_class(cls: &str) -> bool {
 }
 
 
+// ------------------------------------------------------------------------------------------------
+// Wave 23 #3: Proximity station digistruct animator & New-U checkpoint pulse / toast (UNVERIFIED)
+// ------------------------------------------------------------------------------------------------
+
+/// Default player wake radius (uu) transitioning a station from `Dormant` to `PoweringUp`
+/// (**UNVERIFIED** host proximity calibration).
+pub const DEFAULT_STATION_WAKE_RADIUS_UU: f32 = 750.0;
+
+/// Default duration (seconds) of [`StationVisualPhase::PoweringUp`] (**UNVERIFIED** host timing).
+pub const DEFAULT_STATION_POWER_UP_SEC: f32 = 0.55;
+
+/// Default duration (seconds) of [`StationVisualPhase::TeleportCharge`] (**UNVERIFIED** host timing).
+pub const DEFAULT_STATION_TELEPORT_CHARGE_SEC: f32 = 1.10;
+
+/// Default duration (seconds) of [`StationVisualPhase::FlashOut`] (**UNVERIFIED** host timing).
+pub const DEFAULT_STATION_FLASH_OUT_SEC: f32 = 0.45;
+
+/// Default duration (seconds) of a [`NewUCheckpointPulse`] visual ring wave (**UNVERIFIED**).
+pub const DEFAULT_NEW_U_PULSE_DURATION_SEC: f32 = 1.25;
+
+/// Default max expanding halo ring radius (uu) for [`NewUCheckpointPulse`] (**UNVERIFIED**).
+pub const DEFAULT_NEW_U_RING_MAX_RADIUS_UU: f32 = 240.0;
+
+/// Proximity & digistruct animation lifecycle for a Fast Travel station pedestal
+/// (**UNVERIFIED** host curve): `Dormant -> PoweringUp -> IdleSpin -> TeleportCharge -> FlashOut`.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum StationVisualPhase {
+    #[default]
+    Dormant,
+    PoweringUp,
+    IdleSpin,
+    TeleportCharge,
+    FlashOut,
+}
+
+impl StationVisualPhase {
+    /// Human-readable phase label for diagnostics and visual routing.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dormant => "dormant",
+            Self::PoweringUp => "powering_up",
+            Self::IdleSpin => "idle_spin",
+            Self::TeleportCharge => "teleport_charge",
+            Self::FlashOut => "flash_out",
+        }
+    }
+}
+
+/// Finite, smooth visual parameters sampled from [`StationProximityAnimator`] (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StationVisualFrame {
+    pub phase: StationVisualPhase,
+    /// Normalized progress within the current phase (`0.0..=1.0`).
+    pub phase_progress: f32,
+    /// HDR emissive intensity multiplier (`>= 0.0`).
+    pub emissive_intensity: f32,
+    /// Ring angular spin velocity (rad/s, `>= 0.0`).
+    pub spin_speed_rad_per_sec: f32,
+    /// Wrapped ring rotation angle in `[0.0, TAU)`.
+    pub ring_angle_rad: f32,
+    /// Normalized hologram beam opacity/intensity (`0.0..=1.0`).
+    pub beam_intensity: f32,
+    /// Vertical warp-beam stretch scale (`>= 1.0`).
+    pub beam_stretch: f32,
+    /// Digistruct flash-out overlay alpha (`0.0..=1.0`).
+    pub flash_alpha: f32,
+}
+
+impl StationVisualFrame {
+    /// True when every channel is finite and within its physical range.
+    pub fn is_valid(&self) -> bool {
+        self.phase_progress.is_finite()
+            && (0.0..=1.0).contains(&self.phase_progress)
+            && self.emissive_intensity.is_finite()
+            && self.emissive_intensity >= 0.0
+            && self.spin_speed_rad_per_sec.is_finite()
+            && self.spin_speed_rad_per_sec >= 0.0
+            && self.ring_angle_rad.is_finite()
+            && (0.0..=core::f32::consts::TAU).contains(&self.ring_angle_rad)
+            && self.beam_intensity.is_finite()
+            && (0.0..=1.0).contains(&self.beam_intensity)
+            && self.beam_stretch.is_finite()
+            && self.beam_stretch >= 1.0
+            && self.flash_alpha.is_finite()
+            && (0.0..=1.0).contains(&self.flash_alpha)
+    }
+}
+
+fn smoothstep01(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    let t = x.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Stateful proximity-driven Fast Travel station digistruct animator stepping smoothly through
+/// `Dormant -> PoweringUp -> IdleSpin -> TeleportCharge -> FlashOut` (**UNVERIFIED** host curve).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StationProximityAnimator {
+    phase: StationVisualPhase,
+    phase_elapsed_sec: f32,
+    ring_angle_rad: f32,
+    wake_radius_uu: f32,
+    power_up_sec: f32,
+    charge_sec: f32,
+    flash_out_sec: f32,
+}
+
+impl Default for StationProximityAnimator {
+    fn default() -> Self {
+        Self::new(DEFAULT_STATION_WAKE_RADIUS_UU)
+    }
+}
+
+impl StationProximityAnimator {
+    /// Creates an animator starting in [`StationVisualPhase::Dormant`], sanitizing invalid radii.
+    pub fn new(wake_radius_uu: f32) -> Self {
+        let safe_radius = if wake_radius_uu.is_finite() && wake_radius_uu > 0.0 {
+            wake_radius_uu.min(5000.0)
+        } else {
+            DEFAULT_STATION_WAKE_RADIUS_UU
+        };
+        Self {
+            phase: StationVisualPhase::Dormant,
+            phase_elapsed_sec: 0.0,
+            ring_angle_rad: 0.0,
+            wake_radius_uu: safe_radius,
+            power_up_sec: DEFAULT_STATION_POWER_UP_SEC,
+            charge_sec: DEFAULT_STATION_TELEPORT_CHARGE_SEC,
+            flash_out_sec: DEFAULT_STATION_FLASH_OUT_SEC,
+        }
+    }
+
+    /// Overrides phase durations (seconds), falling back to defaults on non-finite or `<= 0.0` values.
+    pub fn with_timings(mut self, power_up_sec: f32, charge_sec: f32, flash_out_sec: f32) -> Self {
+        self.power_up_sec = if power_up_sec.is_finite() && power_up_sec > 0.0 {
+            power_up_sec.clamp(0.05, 10.0)
+        } else {
+            DEFAULT_STATION_POWER_UP_SEC
+        };
+        self.charge_sec = if charge_sec.is_finite() && charge_sec > 0.0 {
+            charge_sec.clamp(0.05, 10.0)
+        } else {
+            DEFAULT_STATION_TELEPORT_CHARGE_SEC
+        };
+        self.flash_out_sec = if flash_out_sec.is_finite() && flash_out_sec > 0.0 {
+            flash_out_sec.clamp(0.05, 10.0)
+        } else {
+            DEFAULT_STATION_FLASH_OUT_SEC
+        };
+        self
+    }
+
+    pub const fn phase(&self) -> StationVisualPhase {
+        self.phase
+    }
+
+    pub const fn phase_elapsed_sec(&self) -> f32 {
+        self.phase_elapsed_sec
+    }
+
+    pub const fn ring_angle_rad(&self) -> f32 {
+        self.ring_angle_rad
+    }
+
+    pub const fn wake_radius_uu(&self) -> f32 {
+        self.wake_radius_uu
+    }
+
+    /// Starts the [`StationVisualPhase::TeleportCharge`] ramp. Returns `false` if a teleport
+    /// charge or flash-out is already underway.
+    pub fn begin_teleport_charge(&mut self) -> bool {
+        if matches!(
+            self.phase,
+            StationVisualPhase::TeleportCharge | StationVisualPhase::FlashOut
+        ) {
+            return false;
+        }
+        self.phase = StationVisualPhase::TeleportCharge;
+        self.phase_elapsed_sec = 0.0;
+        true
+    }
+
+    /// Cancels an active [`StationVisualPhase::TeleportCharge`], returning to [`StationVisualPhase::IdleSpin`].
+    pub fn cancel_teleport_charge(&mut self) {
+        if self.phase == StationVisualPhase::TeleportCharge {
+            self.phase = StationVisualPhase::IdleSpin;
+            self.phase_elapsed_sec = 0.0;
+        }
+    }
+
+    /// Advances the animator by `dt_sec` using `player_distance_uu`. Non-finite or `<= 0.0` `dt_sec`
+    /// leaves timers and angles untouched and returns the current valid frame.
+    pub fn step(&mut self, dt_sec: f32, player_distance_uu: f32) -> StationVisualFrame {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return self.sample();
+        }
+        let dt = dt_sec.min(10.0);
+        let in_range = player_distance_uu.is_finite()
+            && player_distance_uu >= 0.0
+            && player_distance_uu <= self.wake_radius_uu;
+
+        // Advance phase elapsed time and handle transitions.
+        match self.phase {
+            StationVisualPhase::Dormant => {
+                if in_range {
+                    self.phase = StationVisualPhase::PoweringUp;
+                    self.phase_elapsed_sec = 0.0;
+                } else {
+                    self.phase_elapsed_sec = 0.0;
+                }
+            }
+            StationVisualPhase::PoweringUp => {
+                if !in_range {
+                    self.phase = StationVisualPhase::Dormant;
+                    self.phase_elapsed_sec = 0.0;
+                } else {
+                    let next = self.phase_elapsed_sec + dt;
+                    if !next.is_finite() || next >= self.power_up_sec {
+                        self.phase = StationVisualPhase::IdleSpin;
+                        self.phase_elapsed_sec = 0.0;
+                    } else {
+                        self.phase_elapsed_sec = next;
+                    }
+                }
+            }
+            StationVisualPhase::IdleSpin => {
+                if !in_range {
+                    self.phase = StationVisualPhase::Dormant;
+                    self.phase_elapsed_sec = 0.0;
+                } else {
+                    let next = self.phase_elapsed_sec + dt;
+                    self.phase_elapsed_sec = if next.is_finite() { next } else { 0.0 };
+                }
+            }
+            StationVisualPhase::TeleportCharge => {
+                let next = self.phase_elapsed_sec + dt;
+                if !next.is_finite() || next >= self.charge_sec {
+                    self.phase = StationVisualPhase::FlashOut;
+                    self.phase_elapsed_sec = 0.0;
+                } else {
+                    self.phase_elapsed_sec = next;
+                }
+            }
+            StationVisualPhase::FlashOut => {
+                let next = self.phase_elapsed_sec + dt;
+                if !next.is_finite() || next >= self.flash_out_sec {
+                    self.phase = if in_range {
+                        StationVisualPhase::IdleSpin
+                    } else {
+                        StationVisualPhase::Dormant
+                    };
+                    self.phase_elapsed_sec = 0.0;
+                } else {
+                    self.phase_elapsed_sec = next;
+                }
+            }
+        }
+
+        let pre_sample = self.sample();
+        let tau = core::f64::consts::TAU;
+        let next_angle =
+            f64::from(self.ring_angle_rad) + f64::from(pre_sample.spin_speed_rad_per_sec) * f64::from(dt);
+        self.ring_angle_rad = if next_angle.is_finite() {
+            next_angle.rem_euclid(tau) as f32
+        } else {
+            0.0
+        };
+        self.sample()
+    }
+
+    /// Samples current smooth visual parameters without mutating internal state.
+    pub fn sample(&self) -> StationVisualFrame {
+        let phase_progress = match self.phase {
+            StationVisualPhase::Dormant => 0.0,
+            StationVisualPhase::PoweringUp => {
+                (self.phase_elapsed_sec / self.power_up_sec).clamp(0.0, 1.0)
+            }
+            StationVisualPhase::IdleSpin => 1.0,
+            StationVisualPhase::TeleportCharge => {
+                (self.phase_elapsed_sec / self.charge_sec).clamp(0.0, 1.0)
+            }
+            StationVisualPhase::FlashOut => {
+                (self.phase_elapsed_sec / self.flash_out_sec).clamp(0.0, 1.0)
+            }
+        };
+        let phase_progress = if phase_progress.is_finite() {
+            phase_progress
+        } else {
+            0.0
+        };
+        let e = smoothstep01(phase_progress);
+
+        let (emissive_intensity, spin_speed_rad_per_sec, beam_intensity, beam_stretch, flash_alpha) =
+            match self.phase {
+                StationVisualPhase::Dormant => (0.20, 0.25, 0.08, 1.0, 0.0),
+                StationVisualPhase::PoweringUp => (
+                    0.20 + 1.40 * e,
+                    0.25 + 1.35 * e,
+                    0.08 + 0.57 * e,
+                    1.0 + 0.25 * e,
+                    0.0,
+                ),
+                StationVisualPhase::IdleSpin => {
+                    let t = if self.phase_elapsed_sec.is_finite() {
+                        f64::from(self.phase_elapsed_sec)
+                    } else {
+                        0.0
+                    };
+                    let breathe = 0.10 * (sin_f64(t * 2.4) as f32);
+                    (1.60 + breathe, 1.60, 0.65 + 0.08 * (sin_f64(t * 2.0) as f32), 1.25, 0.0)
+                }
+                StationVisualPhase::TeleportCharge => (
+                    1.60 + 3.40 * e,
+                    1.60 + 8.40 * e,
+                    0.65 + 0.35 * e,
+                    1.25 + 3.25 * e,
+                    0.18 * e,
+                ),
+                StationVisualPhase::FlashOut => {
+                    let decay = 1.0 - e;
+                    (
+                        1.60 + 4.90 * decay,
+                        1.60 + 8.40 * decay,
+                        0.65 + 0.35 * decay,
+                        1.25 + 4.00 * decay,
+                        decay,
+                    )
+                }
+            };
+
+        StationVisualFrame {
+            phase: self.phase,
+            phase_progress,
+            emissive_intensity: emissive_intensity.max(0.0),
+            spin_speed_rad_per_sec: spin_speed_rad_per_sec.max(0.0),
+            ring_angle_rad: self.ring_angle_rad.clamp(0.0, core::f32::consts::TAU),
+            beam_intensity: beam_intensity.clamp(0.0, 1.0),
+            beam_stretch: beam_stretch.max(1.0),
+            flash_alpha: flash_alpha.clamp(0.0, 1.0),
+        }
+    }
+}
+
+/// Event emitted when a New-U checkpoint is activated (**UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewUCheckpointActivationEvent {
+    pub station_path: String,
+    pub display_name: String,
+    /// `true` the very first time this checkpoint is activated in the session.
+    pub first_discovery: bool,
+    /// Solo discovery banner toast emitted strictly on first discovery (`None` on repeats).
+    pub discovery_toast: Option<String>,
+}
+
+/// Tracks New-U checkpoint activation visual pulses and first-discovery toast emissions
+/// (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewUCheckpointPulse {
+    duration_sec: f32,
+    max_ring_radius_uu: f32,
+    elapsed_sec: f32,
+    active: bool,
+    last_first_discovery: bool,
+    activated_stations: DetSet<String>,
+    pending_toast: Option<String>,
+}
+
+impl Default for NewUCheckpointPulse {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NewUCheckpointPulse {
+    /// Creates a new idle checkpoint pulse tracker with default host tuning.
+    pub fn new() -> Self {
+        Self {
+            duration_sec: DEFAULT_NEW_U_PULSE_DURATION_SEC,
+            max_ring_radius_uu: DEFAULT_NEW_U_RING_MAX_RADIUS_UU,
+            elapsed_sec: 0.0,
+            active: false,
+            last_first_discovery: false,
+            activated_stations: DetSet::new(),
+            pending_toast: None,
+        }
+    }
+
+    /// Overrides pulse duration (seconds) and expanding ring radius (uu), sanitizing non-finite values.
+    pub fn with_config(mut self, duration_sec: f32, max_ring_radius_uu: f32) -> Self {
+        if duration_sec.is_finite() && duration_sec > 0.0 {
+            self.duration_sec = duration_sec.clamp(0.1, 10.0);
+        }
+        if max_ring_radius_uu.is_finite() && max_ring_radius_uu > 0.0 {
+            self.max_ring_radius_uu = max_ring_radius_uu.min(2000.0);
+        }
+        self
+    }
+
+    /// Triggers an activation pulse at `station_path`, emitting a discovery toast strictly on the
+    /// first visit to that station.
+    pub fn trigger(
+        &mut self,
+        station_path: &str,
+        display_name: &str,
+    ) -> NewUCheckpointActivationEvent {
+        let key = station_path.trim().to_ascii_lowercase();
+        let first_discovery = !key.is_empty() && self.activated_stations.insert(key);
+        let discovery_toast = if first_discovery {
+            let msg = format_station_discovered_message(display_name);
+            self.pending_toast = Some(msg.clone());
+            Some(msg)
+        } else {
+            None
+        };
+        self.elapsed_sec = 0.0;
+        self.active = true;
+        self.last_first_discovery = first_discovery;
+
+        NewUCheckpointActivationEvent {
+            station_path: station_path.trim().to_string(),
+            display_name: display_name.trim().to_string(),
+            first_discovery,
+            discovery_toast,
+        }
+    }
+
+    /// True when `station_path` has already been discovered in this tracker.
+    pub fn is_discovered(&self, station_path: &str) -> bool {
+        let key = station_path.trim().to_ascii_lowercase();
+        !key.is_empty() && self.activated_stations.contains(&key)
+    }
+
+    /// Consumes the pending first-discovery toast message, if any.
+    pub fn take_toast(&mut self) -> Option<String> {
+        self.pending_toast.take()
+    }
+
+    /// Borrows the pending first-discovery toast message, if any.
+    pub fn peek_toast(&self) -> Option<&str> {
+        self.pending_toast.as_deref()
+    }
+
+    /// Advances the active pulse timer by `dt_sec`, ignoring non-finite or `<= 0.0` steps.
+    /// Returns `true` when the pulse was active and advanced (including the settling frame).
+    pub fn step(&mut self, dt_sec: f32) -> bool {
+        if !self.active || !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return false;
+        }
+        let next = self.elapsed_sec + dt_sec.min(10.0);
+        if !next.is_finite() || next >= self.duration_sec {
+            self.elapsed_sec = 0.0;
+            self.active = false;
+            self.last_first_discovery = false;
+        } else {
+            self.elapsed_sec = next;
+        }
+        true
+    }
+
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Normalized pulse lifetime progress in `0.0..=1.0` (`0.0` when inactive).
+    pub fn progress_01(&self) -> f32 {
+        if !self.active || !self.elapsed_sec.is_finite() || !self.duration_sec.is_finite() || self.duration_sec <= 0.0 {
+            return 0.0;
+        }
+        let p = self.elapsed_sec / self.duration_sec;
+        if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 }
+    }
+
+    /// Smooth HDR emissive flash intensity (`>= 0.0`, `0.0` when inactive; boosted on first discovery).
+    pub fn emissive_pulse(&self) -> f32 {
+        if !self.active {
+            return 0.0;
+        }
+        let p = self.progress_01();
+        let envelope = (1.0 - p) * (1.0 - p);
+        let peak = if self.last_first_discovery { 4.5 } else { 2.6 };
+        let val = peak * envelope;
+        if val.is_finite() { val.max(0.0) } else { 0.0 }
+    }
+
+    /// Expanding halo ring radius in uu (`0.0..=max_ring_radius_uu`, `0.0` when inactive).
+    pub fn ring_radius_uu(&self) -> f32 {
+        if !self.active {
+            return 0.0;
+        }
+        let p = self.progress_01();
+        let eased = 1.0 - (1.0 - p) * (1.0 - p);
+        let val = self.max_ring_radius_uu * eased;
+        if val.is_finite() {
+            val.clamp(0.0, self.max_ring_radius_uu)
+        } else {
+            0.0
+        }
+    }
+
+    /// Expanding halo ring opacity (`0.0..=1.0`, `0.0` when inactive).
+    pub fn ring_alpha(&self) -> f32 {
+        if !self.active {
+            return 0.0;
+        }
+        let p = self.progress_01();
+        let val = 1.0 - smoothstep01(p);
+        if val.is_finite() { val.clamp(0.0, 1.0) } else { 0.0 }
+    }
+}
+
+const _: fn() = || {
+    fn is_send_sync<T: Send + Sync>() {}
+    is_send_sync::<StationVisualPhase>();
+    is_send_sync::<StationVisualFrame>();
+    is_send_sync::<StationProximityAnimator>();
+    is_send_sync::<NewUCheckpointActivationEvent>();
+    is_send_sync::<NewUCheckpointPulse>();
+};
+
 mod scan;
 mod cache;
 mod network;

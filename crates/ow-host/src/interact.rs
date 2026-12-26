@@ -4347,6 +4347,7 @@ pub enum InteractCandidateKind {
     NpcTalk,
     FastTravel,
     QuickChange,
+    Vendor,
     VendingMachine,
     BlackMarket,
     CatchARide,
@@ -4354,8 +4355,10 @@ pub enum InteractCandidateKind {
     PowerCoreSocket,
     ElevatorSwitch,
     MapTravel,
+    BountyBoard,
     LootContainer,
     LootPickup,
+    DoorSwitch,
     SwitchOrLever,
     Door,
     ReviveAlly,
@@ -4369,16 +4372,17 @@ impl InteractCandidateKind {
             Self::NpcTalk => "Talk",
             Self::FastTravel => "Travel",
             Self::QuickChange => "Customize",
-            Self::VendingMachine => "Shop",
+            Self::Vendor | Self::VendingMachine => "Shop",
             Self::BlackMarket => "Black Market",
             Self::CatchARide => "Catch-A-Ride",
             Self::VehicleEnter => "Drive",
             Self::PowerCoreSocket => "Insert Power Core",
             Self::ElevatorSwitch => "Activate Lift",
             Self::MapTravel => "Travel",
+            Self::BountyBoard => "View Missions",
             Self::LootContainer => "Open",
             Self::LootPickup => "Pick Up",
-            Self::SwitchOrLever => "Use",
+            Self::DoorSwitch | Self::SwitchOrLever => "Use",
             Self::Door => "Open",
             Self::ReviveAlly => "Revive",
         }
@@ -4391,15 +4395,16 @@ impl InteractCandidateKind {
             Self::NpcTalk => 260.0,
             Self::FastTravel => 260.0,
             Self::QuickChange => 260.0,
-            Self::VendingMachine => 260.0,
+            Self::Vendor | Self::VendingMachine => 260.0,
             Self::BlackMarket => 260.0,
             Self::CatchARide => 350.0,
             Self::VehicleEnter => 320.0,
             Self::PowerCoreSocket => 260.0,
             Self::ElevatorSwitch => 240.0,
             Self::MapTravel => 280.0,
+            Self::BountyBoard => 260.0,
             Self::LootContainer => 220.0,
-            Self::SwitchOrLever => 240.0,
+            Self::DoorSwitch | Self::SwitchOrLever => 240.0,
             Self::Door => 240.0,
             Self::ReviveAlly => 250.0,
         }
@@ -4413,6 +4418,7 @@ impl InteractCandidateKind {
             Self::NpcTalk
             | Self::FastTravel
             | Self::QuickChange
+            | Self::Vendor
             | Self::VendingMachine
             | Self::BlackMarket
             | Self::CatchARide
@@ -4420,6 +4426,8 @@ impl InteractCandidateKind {
             | Self::PowerCoreSocket
             | Self::ElevatorSwitch
             | Self::MapTravel
+            | Self::BountyBoard
+            | Self::DoorSwitch
             | Self::SwitchOrLever
             | Self::Door
             | Self::ReviveAlly => 0.80,
@@ -4433,10 +4441,11 @@ impl InteractCandidateKind {
         match self {
             Self::ReviveAlly => 0.06,
             Self::NpcTalk => 0.03,
+            Self::BountyBoard => 0.028,
             Self::FastTravel | Self::QuickChange | Self::MapTravel => 0.025,
             Self::CatchARide | Self::VehicleEnter | Self::PowerCoreSocket => 0.022,
-            Self::VendingMachine | Self::BlackMarket => 0.02,
-            Self::SwitchOrLever | Self::ElevatorSwitch | Self::Door => 0.015,
+            Self::Vendor | Self::VendingMachine | Self::BlackMarket => 0.02,
+            Self::DoorSwitch | Self::SwitchOrLever | Self::ElevatorSwitch | Self::Door => 0.015,
             Self::LootContainer => 0.01,
             Self::LootPickup => 0.0,
         }
@@ -4448,10 +4457,11 @@ impl InteractCandidateKind {
             Self::NpcTalk => "talk",
             Self::FastTravel | Self::MapTravel => "computer",
             Self::QuickChange | Self::CatchARide | Self::VehicleEnter | Self::PowerCoreSocket => "use",
-            Self::VendingMachine | Self::BlackMarket => "shop",
+            Self::BountyBoard => "use",
+            Self::Vendor | Self::VendingMachine | Self::BlackMarket => "shop",
             Self::LootContainer | Self::Door => "open",
             Self::LootPickup => "pickup",
-            Self::SwitchOrLever | Self::ElevatorSwitch => "use",
+            Self::DoorSwitch | Self::SwitchOrLever | Self::ElevatorSwitch => "use",
             Self::ReviveAlly => "heal",
         }
     }
@@ -4620,6 +4630,401 @@ impl InteractCandidate {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Wave 23 #3: Unified reticle focus disambiguator & Tap-[E] / Hold-[E] prompt mode (UNVERIFIED)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Tap-`[E]` vs Hold-`[E]` prompt state for a focused interactable (**UNVERIFIED** host model).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum InteractPromptMode {
+    /// Single tap press executes the primary action (e.g. `[E] Open`, `[E] Shop`, `[E] Talk`).
+    Tap {
+        key_label: String,
+        action_label: String,
+    },
+    /// Tap executes `tap_action_label`, while holding for `hold_duration_sec` executes
+    /// `hold_action_label` (e.g. ground gear `[E] Pick Up / [Hold E] Equip`).
+    TapOrHold {
+        key_label: String,
+        tap_action_label: String,
+        hold_action_label: String,
+        hold_duration_sec: f32,
+        /// Clamped finite hold progress in `0.0..=1.0`.
+        hold_progress: f32,
+    },
+    /// Only holding the key for `hold_duration_sec` executes the action (e.g. ally revive).
+    HoldOnly {
+        key_label: String,
+        action_label: String,
+        hold_duration_sec: f32,
+        /// Clamped finite hold progress in `0.0..=1.0`.
+        hold_progress: f32,
+    },
+}
+
+fn sanitize_hold_progress(elapsed_sec: f32, duration_sec: f32) -> f32 {
+    if !elapsed_sec.is_finite() || !duration_sec.is_finite() || elapsed_sec <= 0.0 || duration_sec <= 0.0 {
+        return 0.0;
+    }
+    let ratio = elapsed_sec / duration_sec;
+    if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+impl InteractPromptMode {
+    /// Derives the prompt mode for `cand` at `hold_elapsed_sec` (non-finite / `<= 0.0` yields `0.0`).
+    pub fn from_candidate(cand: &InteractCandidate, hold_elapsed_sec: f32) -> Self {
+        let key_trimmed = cand.key_label.trim();
+        let key_label = if key_trimmed.is_empty() {
+            "E".to_string()
+        } else {
+            key_trimmed.to_string()
+        };
+        let action_trimmed = cand.action_label.trim();
+        let tap_action_label = if action_trimmed.is_empty() {
+            cand.kind.default_action_label().to_string()
+        } else {
+            action_trimmed.to_string()
+        };
+        if let Some(hold) = &cand.secondary_hold {
+            let hold_action_trimmed = hold.action_label.trim();
+            let hold_action_label = if hold_action_trimmed.is_empty() {
+                "Equip".to_string()
+            } else {
+                hold_action_trimmed.to_string()
+            };
+            let dur = if hold.hold_duration_sec.is_finite() && hold.hold_duration_sec > 0.0 {
+                hold.hold_duration_sec
+            } else {
+                DEFAULT_INTERACT_HOLD_DURATION_SEC
+            };
+            Self::TapOrHold {
+                key_label,
+                tap_action_label,
+                hold_action_label,
+                hold_duration_sec: dur,
+                hold_progress: sanitize_hold_progress(hold_elapsed_sec, dur),
+            }
+        } else {
+            Self::Tap {
+                key_label,
+                action_label: tap_action_label,
+            }
+        }
+    }
+
+    /// Constructs a [`Self::HoldOnly`] prompt mode with sanitized duration and progress.
+    pub fn hold_only(
+        key_label: impl Into<String>,
+        action_label: impl Into<String>,
+        hold_duration_sec: f32,
+        hold_elapsed_sec: f32,
+    ) -> Self {
+        let key_raw = key_label.into();
+        let key_label = if key_raw.trim().is_empty() {
+            "E".to_string()
+        } else {
+            key_raw.trim().to_string()
+        };
+        let act_raw = action_label.into();
+        let action_label = if act_raw.trim().is_empty() {
+            "Use".to_string()
+        } else {
+            act_raw.trim().to_string()
+        };
+        let dur = if hold_duration_sec.is_finite() && hold_duration_sec > 0.0 {
+            hold_duration_sec.clamp(0.05, 10.0)
+        } else {
+            DEFAULT_INTERACT_HOLD_DURATION_SEC
+        };
+        Self::HoldOnly {
+            key_label,
+            action_label,
+            hold_duration_sec: dur,
+            hold_progress: sanitize_hold_progress(hold_elapsed_sec, dur),
+        }
+    }
+
+    /// Returns a copy with updated `hold_elapsed_sec` progress (no-op for [`Self::Tap`]).
+    pub fn with_hold_elapsed(&self, hold_elapsed_sec: f32) -> Self {
+        match self {
+            Self::Tap { .. } => self.clone(),
+            Self::TapOrHold {
+                key_label,
+                tap_action_label,
+                hold_action_label,
+                hold_duration_sec,
+                ..
+            } => Self::TapOrHold {
+                key_label: key_label.clone(),
+                tap_action_label: tap_action_label.clone(),
+                hold_action_label: hold_action_label.clone(),
+                hold_duration_sec: *hold_duration_sec,
+                hold_progress: sanitize_hold_progress(hold_elapsed_sec, *hold_duration_sec),
+            },
+            Self::HoldOnly {
+                key_label,
+                action_label,
+                hold_duration_sec,
+                ..
+            } => Self::HoldOnly {
+                key_label: key_label.clone(),
+                action_label: action_label.clone(),
+                hold_duration_sec: *hold_duration_sec,
+                hold_progress: sanitize_hold_progress(hold_elapsed_sec, *hold_duration_sec),
+            },
+        }
+    }
+
+    /// True when holding the interact key triggers an action.
+    pub const fn is_hold_available(&self) -> bool {
+        !matches!(self, Self::Tap { .. })
+    }
+
+    /// Current finite normalized hold progress (`0.0` for [`Self::Tap`]).
+    pub const fn hold_progress(&self) -> f32 {
+        match self {
+            Self::Tap { .. } => 0.0,
+            Self::TapOrHold { hold_progress, .. } | Self::HoldOnly { hold_progress, .. } => {
+                *hold_progress
+            }
+        }
+    }
+
+    /// True once hold progress has reached completion (`>= 1.0`).
+    pub fn is_hold_complete(&self) -> bool {
+        self.is_hold_available() && self.hold_progress() >= 1.0
+    }
+
+    /// Formats the user-visible prompt text for this mode.
+    pub fn format_prompt(&self) -> String {
+        match self {
+            Self::Tap {
+                key_label,
+                action_label,
+            } => format!("[{key_label}] {action_label}"),
+            Self::TapOrHold {
+                key_label,
+                tap_action_label,
+                hold_action_label,
+                ..
+            } => format!("[{key_label}] {tap_action_label} / [Hold {key_label}] {hold_action_label}"),
+            Self::HoldOnly {
+                key_label,
+                action_label,
+                ..
+            } => format!("[Hold {key_label}] {action_label}"),
+        }
+    }
+}
+
+/// Winning interactable selected by [`select_best_interact_target`] (**UNVERIFIED** host disambiguator).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct InteractFocusSelection {
+    /// Index of the winning candidate inside the input slice.
+    pub candidate_index: usize,
+    pub id: u64,
+    pub kind: InteractCandidateKind,
+    /// Distance (uu) from player eye to the best aim anchor.
+    pub distance_uu: f32,
+    /// Forward reticle cone cosine (`-1.0..=1.0`).
+    pub aim_dot: f32,
+    /// Reticle cone angle (radians, `0.0..=PI`).
+    pub cone_angle_rad: f32,
+    /// Deterministic category tie-break bonus applied during scoring.
+    pub category_tie_break: f32,
+    /// Total disambiguation score (higher wins).
+    pub score: f32,
+    /// Tap-`[E]` vs Hold-`[E]` prompt state derived from the winner.
+    pub prompt_mode: InteractPromptMode,
+    /// Formatted prompt string ready for HUD display.
+    pub prompt_text: String,
+    /// Optional subject name carried from the winning candidate.
+    pub subject_label: Option<String>,
+    /// Suggested HUD icon/frame hint.
+    pub hud_frame_hint: &'static str,
+}
+
+/// Unified stateless reticle focus disambiguator scoring overlapping nearby interactables
+/// (`LootPickup`, `LootContainer`, `Vendor`, `NpcTalk`, `DoorSwitch`, `CatchARide`, `FastTravel`,
+/// `BountyBoard`, `QuickChange`, etc.) by reticle cone angle, distance, and category tie-break,
+/// returning the best target along with its [`InteractPromptMode`] (**UNVERIFIED** host model).
+///
+/// Strictly rejects NaN/Inf rays, zero-length `forward`, disabled candidates, and non-finite
+/// candidate geometry. Tie-breaking is deterministic and slice-order independent:
+/// `score DESC`, `aim_dot DESC`, `distance_uu ASC`, `category_tie_break DESC`, `id ASC`.
+pub fn select_best_interact_target(
+    eye: [f32; 3],
+    forward: [f32; 3],
+    candidates: &[InteractCandidate],
+    config: &InteractArbiterConfig,
+) -> Option<InteractFocusSelection> {
+    let fwd = normalize_valid_aim_ray(eye, forward)?;
+    let cfg = config.sanitize();
+    let global_max = f64::from(cfg.global_max_range_uu);
+
+    #[derive(Clone, Copy)]
+    struct CandidateScore {
+        index: usize,
+        id: u64,
+        distance: f64,
+        aim_dot: f64,
+        angle_rad: f64,
+        tie_break: f64,
+        score: f64,
+    }
+
+    let mut best: Option<CandidateScore> = None;
+
+    for (index, cand) in candidates.iter().enumerate() {
+        if !cand.enabled
+            || !cand.world_pos.iter().all(|c| c.is_finite())
+            || !cand.aim_height_offset_uu.is_finite()
+            || !cand.interact_radius_uu.is_finite()
+            || cand.interact_radius_uu < 0.0
+        {
+            continue;
+        }
+        let raw_max_range = cand
+            .max_range_uu
+            .unwrap_or_else(|| cand.kind.default_max_range_uu());
+        if !raw_max_range.is_finite() || raw_max_range <= 0.0 {
+            continue;
+        }
+        let max_range = f64::from(raw_max_range).min(global_max);
+        let radius = f64::from(cand.interact_radius_uu).min(global_max);
+        let raw_min_dot = cand
+            .min_cone_dot
+            .unwrap_or_else(|| cand.kind.default_aim_cone_min_dot());
+        if !raw_min_dot.is_finite() {
+            continue;
+        }
+        let min_dot = f64::from(raw_min_dot).clamp(-1.0, 1.0);
+
+        let dx = f64::from(cand.world_pos[0]) - f64::from(eye[0]);
+        let dy = f64::from(cand.world_pos[1]) - f64::from(eye[1]);
+        let dz = f64::from(cand.world_pos[2]) - f64::from(eye[2]);
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        if !dist_sq.is_finite() {
+            continue;
+        }
+        let dist_base = sqrt_f64(dist_sq);
+        if !dist_base.is_finite() {
+            continue;
+        }
+
+        let (aim_dot, best_dist) = if dist_base <= 1e-4 {
+            (1.0_f64, dist_base)
+        } else {
+            let dot_base = ((dx * fwd[0] + dy * fwd[1] + dz * fwd[2]) / dist_base).clamp(-1.0, 1.0);
+            let aim_offset_z = f64::from(cand.aim_height_offset_uu);
+            if aim_offset_z != 0.0 {
+                let dz_aim = dz + aim_offset_z;
+                let aim_sq = dx * dx + dy * dy + dz_aim * dz_aim;
+                if aim_sq <= 1e-8 {
+                    (1.0_f64, sqrt_f64(aim_sq.max(0.0)))
+                } else if aim_sq.is_finite() {
+                    let dist_aim = sqrt_f64(aim_sq);
+                    let dot_aim =
+                        ((dx * fwd[0] + dy * fwd[1] + dz_aim * fwd[2]) / dist_aim).clamp(-1.0, 1.0);
+                    if dot_aim > dot_base {
+                        (dot_aim, dist_aim)
+                    } else {
+                        (dot_base, dist_base)
+                    }
+                } else {
+                    (dot_base, dist_base)
+                }
+            } else {
+                (dot_base, dist_base)
+            }
+        };
+
+        let effective_dist = best_dist.min(dist_base);
+        if !effective_dist.is_finite() || effective_dist > max_range + radius {
+            continue;
+        }
+        if !aim_dot.is_finite() || aim_dot < min_dot {
+            continue;
+        }
+
+        let angle_rad = acos_f64(aim_dot.clamp(-1.0, 1.0));
+        let angle_term = (1.0 - angle_rad / std::f64::consts::FRAC_PI_2).clamp(0.0, 1.0);
+        let surface_dist = (effective_dist - radius).max(0.0);
+        let dist_term = 1.0 - (surface_dist / global_max).clamp(0.0, 1.0);
+        let tie_break = f64::from(cand.kind.priority_bonus());
+        let score = f64::from(cfg.angle_weight) * angle_term
+            + f64::from(cfg.distance_weight) * dist_term
+            + tie_break;
+        if !score.is_finite() || !angle_rad.is_finite() {
+            continue;
+        }
+
+        let scored = CandidateScore {
+            index,
+            id: cand.id,
+            distance: best_dist,
+            aim_dot,
+            angle_rad,
+            tie_break,
+            score,
+        };
+
+        let replace = match best {
+            None => true,
+            Some(prev) => {
+                scored.score > prev.score + 1e-9
+                    || ((scored.score - prev.score).abs() <= 1e-9
+                        && (scored.aim_dot > prev.aim_dot + 1e-9
+                            || ((scored.aim_dot - prev.aim_dot).abs() <= 1e-9
+                                && (scored.distance < prev.distance - 1e-6
+                                    || ((scored.distance - prev.distance).abs() <= 1e-6
+                                        && (scored.tie_break > prev.tie_break + 1e-9
+                                            || ((scored.tie_break - prev.tie_break).abs() <= 1e-9
+                                                && scored.id < prev.id)))))))
+            }
+        };
+        if replace {
+            best = Some(scored);
+        }
+    }
+
+    let winner = best?;
+    let cand = &candidates[winner.index];
+    let prompt_mode = InteractPromptMode::from_candidate(cand, 0.0);
+    let prompt_text = prompt_mode.format_prompt();
+
+    Some(InteractFocusSelection {
+        candidate_index: winner.index,
+        id: winner.id,
+        kind: cand.kind,
+        distance_uu: winner.distance as f32,
+        aim_dot: winner.aim_dot as f32,
+        cone_angle_rad: winner.angle_rad as f32,
+        category_tie_break: winner.tie_break as f32,
+        score: winner.score as f32,
+        prompt_mode,
+        prompt_text,
+        subject_label: cand.subject_label.clone(),
+        hud_frame_hint: cand.kind.hud_frame_hint(),
+    })
+}
+
+const _: fn() = || {
+    fn is_send_sync<T: Send + Sync>() {}
+    is_send_sync::<InteractCandidateKind>();
+    is_send_sync::<InteractHoldHint>();
+    is_send_sync::<InteractCandidate>();
+    is_send_sync::<InteractArbiterConfig>();
+    is_send_sync::<InteractPromptMode>();
+    is_send_sync::<InteractFocusSelection>();
+};
 
 /// Tuning parameters for [`InteractPromptArbiter`] (**UNVERIFIED** host stand-in).
 #[derive(Debug, Clone, Copy, PartialEq)]
