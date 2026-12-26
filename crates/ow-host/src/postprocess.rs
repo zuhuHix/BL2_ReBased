@@ -36,7 +36,7 @@ use ow_core::num::{exp_f64, pow_f32, sqrt_f64};
 use crate::frame::Mat4;
 pub use crate::ink::{DEFAULT_WORLD_INK_STRENGTH, InkLiveOverrides};
 use crate::ink::{BL2_FOREGROUND_INK_HELPERS_WGSL, BL2_INK_HELPERS_WGSL, InkParams};
-use crate::lighting::PostProcessSettings;
+use crate::lighting::{LightShaftSettings, PostProcessSettings};
 use crate::render::{CLEAR, DEPTH_FORMAT, capture_order};
 
 /// Offscreen HDR scene colour target format (`Rgba16Float`): preserves linear radiance > 1.0 for
@@ -234,6 +234,33 @@ const SSAO_PARAMS_BYTES: u64 = 32;
 /// 4-tap iGPU ink rows + 2 live-tune contrast/saturation/ink rows + 2 exact BL2 dynamic
 /// `Tonemapper_Customizable` & `Vignette_Gray` rows + 2 world depth-of-field rows).
 const RESOLVE_PARAMS_BYTES: u64 = 352;
+
+/// Bytes of `LightShaftParams` uniform (`3 x vec4<f32>` = 48 bytes), bound in a dedicated slot
+/// (`@group(0) @binding(10)`) so `ResolveParams` stays strictly `352` bytes.
+const LIGHT_SHAFT_PARAMS_BYTES: u64 = 48;
+
+/// Number of radial screen-space crepuscular occlusion march taps per pixel (**UNVERIFIED**
+/// host-fitted radial kernel; matches WGSL `LIGHT_SHAFT_NUM_TAPS`).
+pub const LIGHT_SHAFT_NUM_TAPS: u32 = 16;
+
+/// Per-tap exponential radial decay along the march toward the projected sun UV (**UNVERIFIED**
+/// host-fitted crepuscular ray falloff).
+pub const LIGHT_SHAFT_DEFAULT_DECAY: f32 = 0.92;
+
+/// Linear-HDR additive crepuscular scatter gain multiplied by cooked `BloomScale` (**UNVERIFIED**
+/// host-fitted gain calibrated so `BloomScale = 1.0..1.2` produces warm god rays without clipping).
+pub const LIGHT_SHAFT_INTENSITY_GAIN: f32 = 0.42;
+
+/// Maximum radial march span fraction along `(sun_uv - uv)` at `RadialBlurPercent = 100`
+/// (**UNVERIFIED** host-fitted march length).
+pub const LIGHT_SHAFT_MAX_MARCH_SPAN: f32 = 0.90;
+
+/// Exponential radial falloff rate around the projected sun UV (**UNVERIFIED** host-fitted).
+pub const LIGHT_SHAFT_RADIAL_FALLOFF: f32 = 2.1;
+
+/// Subtle occlusion-mask darkening weight multiplied by cooked `OcclusionMaskDarkness`
+/// (**UNVERIFIED** host-fitted factor).
+pub const LIGHT_SHAFT_OCCLUSION_DARKEN_WEIGHT: f32 = 0.35;
 
 /// Default post-tonemap world brightness gain while the Inventory / Compare overlay is open (`UNVERIFIED`).
 pub const DEFAULT_INVENTORY_WORLD_GAIN: f32 = 0.60;
@@ -516,6 +543,16 @@ struct ResolveParams {
     world_dof_params_1: vec4<f32>,
 };
 
+struct LightShaftParams {
+    // xy = projected screen-space sun UV, z = view_dot_sun (0..1), w = enabled (0 or 1)
+    sun_uv_dot_enabled: vec4<f32>,
+    // xyz = linear BloomTint RGB, w = BloomScale
+    tint_bloom_scale: vec4<f32>,
+    // x = OcclusionDepthRange (uu), y = RadialBlurPercent / 100 (0..1),
+    // z = OcclusionMaskDarkness (0..1), w = per-tap decay (UNVERIFIED host-fitted)
+    depth_blur_dark_decay: vec4<f32>,
+};
+
 @group(0) @binding(0) var scene_color: texture_2d<f32>;
 @group(0) @binding(1) var scene_depth: texture_depth_2d;
 @group(0) @binding(2) var bloom_tex: texture_2d<f32>;
@@ -526,6 +563,7 @@ struct ResolveParams {
 @group(0) @binding(7) var dof_tex: texture_2d<f32>;
 @group(0) @binding(8) var vm_depth_tex: texture_depth_2d;
 @group(0) @binding(9) var vignette_tex: texture_2d<f32>;
+@group(0) @binding(10) var<uniform> light_shafts: LightShaftParams;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -1139,6 +1177,99 @@ fn eval_world_dof_coc(d_c: f32, is_vm: bool) -> f32 {
         far_t > 0.0,
     );
 }
+
+// Single-tap reverse-Z sky/occlusion visibility for volumetric sun light shafts:
+// sky pixels (`d <= 1e-6`) return 1.0; world geometry closer than `OcclusionDepthRange` occludes
+// crepuscular rays cleanly with a smooth ramp across `0.75 * range .. range` (UNVERIFIED).
+fn light_shaft_tap_visibility(
+    sample_uv: vec2<f32>,
+    scene_dim: vec2<f32>,
+    max_c: vec2<i32>,
+    occ_range: f32,
+) -> f32 {
+    let sc = clamp_coord(vec2<i32>(floor(sample_uv * scene_dim)), max_c);
+    let d_s = load_depth(sc, max_c);
+    if (!(d_s > 1e-6)) {
+        return 1.0;
+    }
+    if (occ_range <= 1.0) {
+        return 0.0;
+    }
+    let z_s = pp.size_near_ink.z / d_s;
+    return smoothstep(occ_range * 0.75, occ_range, z_s);
+}
+
+// Depth-occluded radial screen-space crepuscular sun light shafts driven by cooked
+// `Engine.LightShafts` / `LightShaftComponent` parameters (`OcclusionDepthRange`, `BloomScale`,
+// `BloomTint`, `RadialBlurPercent`, `OcclusionMaskDarkness`) + projected sun UV & `view_dot_sun`.
+// Radial sample count (16), march span (0.90), decay (0.92), radial falloff (2.1), angular ramp
+// (0.55), darkening weight (0.35), and additive HDR gain (0.42) are host-fitted and UNVERIFIED
+// against the running game.
+fn apply_crepuscular_light_shafts(
+    hdr: vec3<f32>,
+    uv: vec2<f32>,
+    frag_xy: vec2<f32>,
+    scene_dim: vec2<f32>,
+    max_c: vec2<i32>,
+) -> vec3<f32> {
+    let sun_uv = light_shafts.sun_uv_dot_enabled.xy;
+    let view_dot = clamp(light_shafts.sun_uv_dot_enabled.z, 0.0, 1.0);
+    let bloom_scale = max(light_shafts.tint_bloom_scale.w, 0.0);
+    let radial_extent = clamp(light_shafts.depth_blur_dark_decay.y, 0.0, 1.0);
+    if (view_dot <= 1e-4 || bloom_scale <= 1e-4 || radial_extent <= 1e-4) {
+        return hdr;
+    }
+
+    let angle_fade = smoothstep(0.0, 0.55, view_dot);
+    let edge_dist = max(max(-sun_uv.x, sun_uv.x - 1.0), max(-sun_uv.y, sun_uv.y - 1.0));
+    let screen_fade = 1.0 - smoothstep(0.0, 0.65, edge_dist);
+    let base_fade = angle_fade * screen_fade;
+    if (base_fade <= 1e-4) {
+        return hdr;
+    }
+
+    let aspect = scene_dim.x / max(scene_dim.y, 1.0);
+    let delta_uv = sun_uv - uv;
+    let radial_dist = length(vec2<f32>(delta_uv.x * aspect, delta_uv.y));
+    let radial_env = exp(-radial_dist * 2.1) * (1.0 - smoothstep(0.65, 1.25, radial_dist));
+    if (radial_env <= 1e-4) {
+        return hdr;
+    }
+
+    let occ_range = max(light_shafts.depth_blur_dark_decay.x, 0.0);
+    let occ_darkness = clamp(light_shafts.depth_blur_dark_decay.z, 0.0, 1.0);
+    let decay = clamp(light_shafts.depth_blur_dark_decay.w, 0.5, 0.99);
+    let march_span = radial_extent * 0.90;
+    let step_uv = (delta_uv * march_span) / 16.0;
+    // Deterministic interleaved gradient noise jitter to eliminate radial stepping bands (UNVERIFIED).
+    let jitter = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715))));
+    var sample_uv = uv + step_uv * jitter;
+    var illum_decay = 1.0;
+    var shaft_accum = 0.0;
+    var weight_sum = 0.0;
+
+    for (var i = 0; i < 16; i = i + 1) {
+        if (
+            sample_uv.x >= 0.0
+            && sample_uv.x <= 1.0
+            && sample_uv.y >= 0.0
+            && sample_uv.y <= 1.0
+        ) {
+            let vis = light_shaft_tap_visibility(sample_uv, scene_dim, max_c, occ_range);
+            shaft_accum = shaft_accum + vis * illum_decay;
+        }
+        weight_sum = weight_sum + illum_decay;
+        illum_decay = illum_decay * decay;
+        sample_uv = sample_uv + step_uv;
+    }
+
+    let avg_vis = clamp(shaft_accum / max(weight_sum, 1e-4), 0.0, 1.0);
+    let envelope = radial_env * base_fade;
+    let occ_mul = 1.0 - clamp(occ_darkness * (1.0 - avg_vis) * envelope * 0.35, 0.0, 0.65);
+    let bloom_tint = max(light_shafts.tint_bloom_scale.rgb, vec3<f32>(0.0));
+    let scatter = bloom_tint * (avg_vis * envelope * bloom_scale * 0.42);
+    return max(hdr * occ_mul + scatter, vec3<f32>(0.0));
+}
 "#;
 
 const RESOLVE_SHADER_ENTRY: &str = r#"
@@ -1308,6 +1439,13 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
                 * pp.flags.w
                 * bloom_atten;
             hdr = scene_hdr + bloom_rgb;
+        }
+
+        // Stage 1.5: Depth-occluded radial screen-space crepuscular sun light shafts
+        // (UNVERIFIED host-fitted radial kernel; exact 0.0 delta when disabled, iGPU-gated,
+        // bloom_scale <= 0, or facing away from the sun).
+        if (light_shafts.sun_uv_dot_enabled.w > 0.5 && !is_vm) {
+            hdr = apply_crepuscular_light_shafts(hdr, in.uv, in.pos.xy, scene_dim, max_c);
         }
 
         // Stage 2: Exact BL2 pre-tonemap linear-HDR `Vignette_Gray` quadratic darkening
@@ -1762,6 +1900,50 @@ pub struct ResolveParams {
     pub world_dof_params_1: [f32; 4],
 }
 
+/// GPU uniform layout for depth-occluded radial screen-space crepuscular sun light shafts
+/// (`3 x vec4<f32>` = 48 bytes), bound at `@group(0) @binding(10)` so [`ResolveParams`] remains
+/// strictly `352` bytes (**UNVERIFIED** host-fitted radial kernel).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LightShaftParams {
+    /// `[sun_uv_x, sun_uv_y, view_dot_sun, enabled_flag]`.
+    pub sun_uv_dot_enabled: [f32; 4],
+    /// `[bloom_tint_r, bloom_tint_g, bloom_tint_b, bloom_scale]`.
+    pub tint_bloom_scale: [f32; 4],
+    /// `[occlusion_depth_range_uu, radial_blur_extent, occlusion_mask_darkness, decay]`.
+    pub depth_blur_dark_decay: [f32; 4],
+}
+
+impl Default for LightShaftParams {
+    fn default() -> Self {
+        Self {
+            sun_uv_dot_enabled: [0.5, 0.5, 0.0, 0.0],
+            tint_bloom_scale: [0.0, 0.0, 0.0, 0.0],
+            depth_blur_dark_decay: [0.0, 0.0, 0.0, LIGHT_SHAFT_DEFAULT_DECAY],
+        }
+    }
+}
+
+impl LightShaftParams {
+    /// Serializes this `#[repr(C)]` uniform block into little-endian GPU buffer bytes (`48` bytes).
+    pub fn to_le_bytes(&self) -> [u8; LIGHT_SHAFT_PARAMS_BYTES as usize] {
+        let rows = [
+            self.sun_uv_dot_enabled,
+            self.tint_bloom_scale,
+            self.depth_blur_dark_decay,
+        ];
+        let mut out = [0u8; LIGHT_SHAFT_PARAMS_BYTES as usize];
+        let mut idx = 0usize;
+        for row in rows {
+            for w in row {
+                out[idx * 4..idx * 4 + 4].copy_from_slice(&w.to_le_bytes());
+                idx += 1;
+            }
+        }
+        out
+    }
+}
+
 impl ResolveParams {
     /// Serializes this `#[repr(C)]` uniform block into little-endian GPU buffer bytes (`352` bytes).
     pub fn to_le_bytes(&self) -> [u8; RESOLVE_PARAMS_BYTES as usize] {
@@ -1884,6 +2066,21 @@ pub struct PostProcessConfig {
     pub inventory_backdrop: InventoryBackdropParams,
     /// Optional FFYL / bleed-out / Second Wind / New-U screen post-process parameters.
     pub down_post_process: DownPostProcessParams,
+    /// Decoded volumetric sun light-shaft parameters (`Engine.LightShafts` /
+    /// `Engine.LightShaftComponent`; default `enabled = false` -> exact 0.0 delta).
+    pub light_shafts: LightShaftSettings,
+    /// Master performance-profile toggle for screen-space volumetric sun light shafts (`false` on
+    /// integrated/software GPU profile for exact 0.0 delta & zero cost; **UNVERIFIED**).
+    pub light_shafts_enabled: bool,
+    /// Explicit screen-space sun UV `[0, 1]` used when [`Self::light_shaft_sun_direction`] is `None`.
+    pub light_shaft_sun_uv: [f32; 2],
+    /// Explicit `dot(camera_forward, dir_toward_sun)` in `[0, 1]` used when
+    /// [`Self::light_shaft_sun_direction`] is `None` (`<= 0.0` produces exact 0.0 delta).
+    pub light_shaft_view_dot_sun: f32,
+    /// Optional world-space unit vector pointing toward the sun / light-shaft source. When `Some`,
+    /// `PostProcessPass` projects it through each frame's `view_proj` matrix to obtain `sun_uv`
+    /// and `view_dot_sun` automatically.
+    pub light_shaft_sun_direction: Option<[f32; 3]>,
 }
 
 impl Default for PostProcessConfig {
@@ -1915,6 +2112,11 @@ impl Default for PostProcessConfig {
             ink_applied_pre_fog: false,
             inventory_backdrop: InventoryBackdropParams::disabled(),
             down_post_process: DownPostProcessParams::default(),
+            light_shafts: LightShaftSettings::default(),
+            light_shafts_enabled: true,
+            light_shaft_sun_uv: [0.5, 0.5],
+            light_shaft_view_dot_sun: 0.0,
+            light_shaft_sun_direction: None,
         }
     }
 }
@@ -1943,6 +2145,13 @@ impl PostProcessConfig {
         }
         let s = self.settings.sanitized();
         s.enable_dof && s.dof_max_far_blur_amount > 1e-4
+    }
+
+    /// Returns `true` when volumetric sun light shafts are enabled by both HDR/perf profile and
+    /// decoded [`LightShaftSettings`] (facing check `view_dot_sun > 0` is evaluated per frame in
+    /// [`pack_light_shaft_params`]).
+    pub fn effective_light_shafts_enabled(&self) -> bool {
+        self.hdr_enabled && self.light_shafts_enabled && self.light_shafts.is_active()
     }
 
     /// Effective clamped bloom scale (`0.0` when HDR or bloom is disabled).
@@ -2739,7 +2948,109 @@ pub fn pack_bloom_params(
     out
 }
 
-/// Packs `ResolveParams` (`288` bytes) for the final HDR resolve pass using default-FOV [`InkParams`].
+/// Projects a world-space unit direction pointing toward the sun (`dir_toward_sun`) through
+/// `view_proj` into screen-space UV (`[0, 1]^2`, top-left origin matching `vs_resolve`) and
+/// `view_dot_sun = dot(camera_forward, dir_toward_sun)` in `(0, 1]`.
+///
+/// Returns `None` when `dir_toward_sun` or `view_proj` contains non-finite values, when
+/// `dir_toward_sun` has zero length, or when the sun lies behind or perpendicular to the camera
+/// (`clip.w <= 1e-4`).
+pub fn project_sun_direction_to_screen(
+    dir_toward_sun: [f32; 3],
+    view_proj: &Mat4,
+) -> Option<([f32; 2], f32)> {
+    if !view_proj.is_finite() || !dir_toward_sun.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let len_sq = f64::from(dir_toward_sun[0]) * f64::from(dir_toward_sun[0])
+        + f64::from(dir_toward_sun[1]) * f64::from(dir_toward_sun[1])
+        + f64::from(dir_toward_sun[2]) * f64::from(dir_toward_sun[2]);
+    if !len_sq.is_finite() || len_sq <= 1e-10 {
+        return None;
+    }
+    let inv = 1.0 / sqrt_f64(len_sq);
+    let d = [
+        (f64::from(dir_toward_sun[0]) * inv) as f32,
+        (f64::from(dir_toward_sun[1]) * inv) as f32,
+        (f64::from(dir_toward_sun[2]) * inv) as f32,
+    ];
+    let clip = view_proj.apply([d[0], d[1], d[2], 0.0]);
+    if !clip.iter().all(|v| v.is_finite()) || clip[3] <= 1e-4 {
+        return None;
+    }
+    let ndc_x = clip[0] / clip[3];
+    let ndc_y = clip[1] / clip[3];
+    if !ndc_x.is_finite() || !ndc_y.is_finite() {
+        return None;
+    }
+    let u = ndc_x * 0.5 + 0.5;
+    let v = 0.5 - ndc_y * 0.5;
+    if !u.is_finite() || !v.is_finite() {
+        return None;
+    }
+    Some(([u, v], clip[3].clamp(0.0, 1.0)))
+}
+
+/// Packs `LightShaftParams` (`48` bytes) for `@group(0) @binding(10)` in `fs_resolve`.
+///
+/// Outputs a disabled (`enabled_flag = 0.0`, exact 0.0 delta) uniform block whenever HDR is off,
+/// `light_shafts_enabled` is false (e.g. integrated GPU profile), `light_shafts.enabled` is false,
+/// `bloom_scale <= 0.0`, `radial_blur_percent <= 0.0`, or the camera is facing away from the sun
+/// (`view_dot_sun <= 0.0`).
+pub fn pack_light_shaft_params(
+    config: &PostProcessConfig,
+    view_proj: &Mat4,
+) -> [u8; LIGHT_SHAFT_PARAMS_BYTES as usize] {
+    if !config.effective_light_shafts_enabled() {
+        return LightShaftParams::default().to_le_bytes();
+    }
+    let ls = config.light_shafts.sanitized();
+    let sun_state = if let Some(dir) = config.light_shaft_sun_direction {
+        project_sun_direction_to_screen(dir, view_proj)
+    } else if config.light_shaft_sun_uv.iter().all(|v| v.is_finite())
+        && config.light_shaft_view_dot_sun.is_finite()
+        && config.light_shaft_view_dot_sun > 1e-4
+    {
+        Some((
+            [
+                config.light_shaft_sun_uv[0].clamp(-4.0, 5.0),
+                config.light_shaft_sun_uv[1].clamp(-4.0, 5.0),
+            ],
+            config.light_shaft_view_dot_sun.clamp(0.0, 1.0),
+        ))
+    } else {
+        None
+    };
+    let Some((sun_uv, view_dot_sun)) = sun_state else {
+        return LightShaftParams::default().to_le_bytes();
+    };
+    if view_dot_sun <= 1e-4 {
+        return LightShaftParams::default().to_le_bytes();
+    }
+    let params = LightShaftParams {
+        sun_uv_dot_enabled: [
+            sun_uv[0].clamp(-4.0, 5.0),
+            sun_uv[1].clamp(-4.0, 5.0),
+            view_dot_sun.clamp(0.0, 1.0),
+            1.0,
+        ],
+        tint_bloom_scale: [
+            ls.bloom_tint_rgb[0],
+            ls.bloom_tint_rgb[1],
+            ls.bloom_tint_rgb[2],
+            ls.bloom_scale,
+        ],
+        depth_blur_dark_decay: [
+            ls.occlusion_depth_range,
+            (ls.radial_blur_percent / 100.0).clamp(0.0, 1.0),
+            ls.occlusion_mask_darkness,
+            LIGHT_SHAFT_DEFAULT_DECAY,
+        ],
+    };
+    params.to_le_bytes()
+}
+
+/// Packs `ResolveParams` (`352` bytes) for the final HDR resolve pass using default-FOV [`InkParams`].
 pub fn pack_resolve_params(
     size: (u32, u32),
     near_plane: f32,
@@ -2990,6 +3301,7 @@ pub struct PostProcessPass {
     dof_blur_v_params: wgpu::Buffer,
     ssao_params: wgpu::Buffer,
     resolve_params: wgpu::Buffer,
+    light_shaft_params: wgpu::Buffer,
     last_bloom_pass_count: u32,
     last_dof_pass_count: u32,
     last_ssao_pass_count: u32,
@@ -3316,6 +3628,16 @@ impl PostProcessPass {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 10,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
             ],
         });
         let resolve_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -3369,6 +3691,9 @@ impl PostProcessPass {
         let dof_blur_v_params = make_uniform("postprocess dof blur v params", BLOOM_PARAMS_BYTES);
         let ssao_params = make_uniform("postprocess ssao params", SSAO_PARAMS_BYTES);
         let resolve_params = make_uniform("postprocess resolve params", RESOLVE_PARAMS_BYTES);
+        let light_shaft_params =
+            make_uniform("postprocess light shaft params", LIGHT_SHAFT_PARAMS_BYTES);
+        queue.write_buffer(&light_shaft_params, 0, &LightShaftParams::default().to_le_bytes());
 
         let mut config = PostProcessConfig::default();
         if let Some(scale) = env_render_scale_override() {
@@ -3401,6 +3726,7 @@ impl PostProcessPass {
             dof_blur_v_params,
             ssao_params,
             resolve_params,
+            light_shaft_params,
             last_bloom_pass_count: 0,
             last_dof_pass_count: 0,
             last_ssao_pass_count: 0,
@@ -3682,12 +4008,66 @@ impl PostProcessPass {
         self.config.world_dof_enabled
     }
 
+    /// Enables or disables screen-space volumetric sun light shafts (`false` guarantees exact 0.0
+    /// delta and zero cost on integrated/software GPU profiles; **UNVERIFIED**).
+    pub fn set_light_shafts_enabled(&mut self, enabled: bool) {
+        self.config.light_shafts_enabled = enabled;
+    }
+
+    /// Whether volumetric sun light shafts are enabled by the performance profile.
+    pub fn light_shafts_enabled(&self) -> bool {
+        self.config.light_shafts_enabled
+    }
+
+    /// Updates cooked volumetric sun light-shaft parameters (`Engine.LightShafts` /
+    /// `Engine.LightShaftComponent`) with sanitized finite bounds.
+    pub fn set_light_shafts(&mut self, settings: LightShaftSettings) {
+        self.config.light_shafts = settings.sanitized();
+    }
+
+    /// Current volumetric sun light-shaft parameters.
+    pub fn light_shafts(&self) -> &LightShaftSettings {
+        &self.config.light_shafts
+    }
+
+    /// Sets the world-space unit vector pointing toward the sun / light-shaft source (projected
+    /// through `view_proj` on every resolve call; `None` reverts to explicit screen-space sun
+    /// coordinates from [`Self::set_light_shaft_screen_sun`]).
+    pub fn set_light_shaft_sun_direction(&mut self, dir_toward_sun: Option<[f32; 3]>) {
+        self.config.light_shaft_sun_direction =
+            dir_toward_sun.filter(|d| d.iter().all(|v| v.is_finite()));
+    }
+
+    /// Sets explicit screen-space sun coordinates `sun_uv` (`[0, 1]^2`) and `view_dot_sun`
+    /// (`dot(camera_forward, dir_toward_sun)` in `[0, 1]`; `<= 0.0` disables shafts with exact
+    /// 0.0 delta), clearing any world-space direction override.
+    pub fn set_light_shaft_screen_sun(&mut self, sun_uv: [f32; 2], view_dot_sun: f32) {
+        self.config.light_shaft_sun_direction = None;
+        self.config.light_shaft_sun_uv = [
+            if sun_uv[0].is_finite() {
+                sun_uv[0].clamp(-4.0, 5.0)
+            } else {
+                0.5
+            },
+            if sun_uv[1].is_finite() {
+                sun_uv[1].clamp(-4.0, 5.0)
+            } else {
+                0.5
+            },
+        ];
+        self.config.light_shaft_view_dot_sun = if view_dot_sun.is_finite() {
+            view_dot_sun.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
     /// Applies the integrated/software GPU (`true`: `0.75x` internal 3D render scale unless
-    /// overridden by `OW_RENDER_SCALE`, SSAO, world DOF, and the 3-pass bloom chain skipped, fast
-    /// 4-tap cardinal cross Sobel ink enabled while keeping BL2 tonemap, grading, and comic ink
-    /// intact) or discrete GPU (`false`: `1.0x` unless overridden by `OW_RENDER_SCALE`, SSAO,
-    /// world DOF, bloom, and full 8-tap Sobel ink enabled) post-process profile (**UNVERIFIED**
-    /// host performance profile).
+    /// overridden by `OW_RENDER_SCALE`, SSAO, world DOF, light shafts, and the 3-pass bloom chain
+    /// skipped, fast 4-tap cardinal cross Sobel ink enabled while keeping BL2 tonemap, grading,
+    /// and comic ink intact) or discrete GPU (`false`: `1.0x` unless overridden by
+    /// `OW_RENDER_SCALE`, SSAO, world DOF, light shafts, bloom, and full 8-tap Sobel ink enabled)
+    /// post-process profile (**UNVERIFIED** host performance profile).
     pub fn set_integrated_gpu_profile(&mut self, integrated: bool) {
         let base_scale = if integrated {
             INTEGRATED_GPU_RENDER_SCALE
@@ -3698,6 +4078,7 @@ impl PostProcessPass {
         self.config.ssao_enabled = !integrated;
         self.config.bloom_enabled = !integrated;
         self.config.world_dof_enabled = !integrated;
+        self.config.light_shafts_enabled = !integrated;
         self.config.fast_ink_4tap = integrated;
     }
 
@@ -4326,10 +4707,12 @@ impl PostProcessPass {
             self.last_dof_pass_count = 3;
         }
 
-        // Pass 4: Final fullscreen resolve (Bilateral SSAO upsample + Bloom + DOF + Filmic Tonemap + Grading/LUT + BL2 Ink -> target)
+        // Pass 4: Final fullscreen resolve (Bilateral SSAO upsample + Bloom + Light Shafts + DOF + Filmic Tonemap + Grading/LUT + BL2 Ink -> target)
         let resolve_bytes =
             pack_resolve_params_with_ink_and_overrides(ink_params, &self.config, self.has_lut, ov);
+        let light_shaft_bytes = pack_light_shaft_params(&self.config, view_proj);
         queue.write_buffer(&self.resolve_params, 0, &resolve_bytes);
+        queue.write_buffer(&self.light_shaft_params, 0, &light_shaft_bytes);
         let resolve_group = if let Some(vm_view) = vm_depth {
             let targets_gen = self.targets_gen;
             let cache_hit = self.cached_vm_resolve.as_ref().is_some_and(|c| {
@@ -4444,6 +4827,10 @@ impl PostProcessPass {
                 wgpu::BindGroupEntry {
                     binding: 9,
                     resource: wgpu::BindingResource::TextureView(&self.vignette_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 10,
+                    resource: self.light_shaft_params.as_entire_binding(),
                 },
             ],
         })
