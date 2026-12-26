@@ -594,8 +594,9 @@ fn decode_profile_inner(
                 expected: PROFILE_OPTIONS_SECTION_VERSION,
             });
         }
+        // Min serialized option entry size: 4B key len + >=1B non-empty key + 4B val len = 9B.
         let opt_count =
-            cur.read_bounded_count("profile.user_options", MAX_PROFILE_OPTION_ENTRIES, 8)?;
+            cur.read_bounded_count("profile.user_options", MAX_PROFILE_OPTION_ENTRIES, 9)?;
         for _ in 0..opt_count {
             let key =
                 cur.read_string_capped("profile.user_options[].key", MAX_PROFILE_OPTION_KEY_LEN)?;
@@ -603,7 +604,12 @@ fn decode_profile_inner(
                 cur.read_string_capped("profile.user_options[].value", MAX_PROFILE_OPTION_VAL_LEN)?;
             validate_option_key(&key)?;
             validate_option_value(&value)?;
-            user_options.insert(key, value);
+            if user_options.insert(key, value).is_some() {
+                return Err(SaveError::InvalidTag {
+                    field: "profile.user_options[].key",
+                    value: 1,
+                });
+            }
         }
     }
 
