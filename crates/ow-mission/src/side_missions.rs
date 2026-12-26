@@ -198,6 +198,128 @@ pub fn walk(vm: &Vm, w: &Walk, missions: &[Value]) -> Result<bool, VmError> {
     Ok(true)
 }
 
+/// Maximum number of skipped paths captured by [`walk_bounded_off`] (UNVERIFIED).
+pub const MAX_BOUNDED_SIDE_MISSION_SKIPS: usize = 64;
+
+/// Bounded `ParityMode::Off` result returned by [`walk_bounded_off`] (UNVERIFIED in game).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedSideMissionOutcome {
+    pub all_complete: bool,
+    pub unloaded_skipped: Vec<String>,
+    pub decode_skipped: Vec<String>,
+    pub truncated: bool,
+}
+
+impl BoundedSideMissionOutcome {
+    /// Returns a compact telemetry line when any mission handle or property was skipped.
+    pub fn summary_line(&self) -> Option<String> {
+        if self.unloaded_skipped.is_empty() && self.decode_skipped.is_empty() && !self.truncated {
+            return None;
+        }
+        Some(format!(
+            "all_complete={} unloaded={} decode_skipped={} truncated={}",
+            self.all_complete,
+            self.unloaded_skipped.len(),
+            self.decode_skipped.len(),
+            self.truncated
+        ))
+    }
+}
+
+fn push_skip(list: &mut Vec<String>, truncated: &mut bool, path: String) {
+    if list.len() < MAX_BOUNDED_SIDE_MISSION_SKIPS {
+        list.push(path);
+    } else {
+        *truncated = true;
+    }
+}
+
+/// Bounded `ParityMode::Off` variant of [`walk`] (UNVERIFIED in game; `ParityMode::Reference` refuses with
+/// `VmError::Registration`). Skips unloaded mission handles and decode-skipped/undefined mission properties,
+/// returning `all_complete = false` conservatively if any mission was skipped so incomplete side missions are never
+/// falsely reported complete.
+pub fn walk_bounded_off(vm: &Vm, w: &Walk, missions: &[Value]) -> Result<BoundedSideMissionOutcome, VmError> {
+    if vm.parity != ow_core::ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "AllExpansionSideMissionsComplete".to_string(),
+            reason: "walk_bounded_off is Off-only; Reference keeps its C++ stub",
+        });
+    }
+    let mut unloaded_skipped = Vec::new();
+    let mut decode_skipped = Vec::new();
+    let mut truncated = false;
+    let mut all_complete = true;
+    for m in missions {
+        let Some(def) = object_arg(m, "a MissionList record's MissionDef")? else {
+            continue;
+        };
+        if vm.defs.is_unloaded(&vm.space, def) || vm.defs.is_failed(&vm.space, def) {
+            push_skip(&mut unloaded_skipped, &mut truncated, handle_path(vm, def));
+            all_complete = false;
+            continue;
+        }
+        let plot = match flag(vm, def, "bPlotCritical") {
+            Ok(b) => b,
+            Err(VmError::NotYet(ny)) if matches!(ny.missing, ow_core::Missing::NotRead) => {
+                push_skip(&mut decode_skipped, &mut truncated, format!("{}.bPlotCritical", handle_path(vm, def)));
+                all_complete = false;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let dlc = match object(vm, def, "DlcExpansion") {
+            Ok(o) => o,
+            Err(VmError::NotYet(ny)) if matches!(ny.missing, ow_core::Missing::NotRead) => {
+                push_skip(&mut decode_skipped, &mut truncated, format!("{}.DlcExpansion", handle_path(vm, def)));
+                all_complete = false;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let marketing = match object(vm, def, "MarketingUnlock") {
+            Ok(o) => o,
+            Err(VmError::NotYet(ny)) if matches!(ny.missing, ow_core::Missing::NotRead) => {
+                push_skip(&mut decode_skipped, &mut truncated, format!("{}.MarketingUnlock", handle_path(vm, def)));
+                all_complete = false;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let repeatable = match flag(vm, def, "bRepeatable") {
+            Ok(b) => b,
+            Err(VmError::NotYet(ny)) if matches!(ny.missing, ow_core::Missing::NotRead) => {
+                push_skip(&mut decode_skipped, &mut truncated, format!("{}.bRepeatable", handle_path(vm, def)));
+                all_complete = false;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let counted = !plot && dlc == w.expansion && marketing.is_none() && !repeatable;
+        if !counted {
+            continue;
+        }
+        let mut entry = None;
+        for e in &w.entries {
+            if object_arg(&field(vm, e, "MissionDef")?, "MissionDef")? == Some(def) {
+                entry = Some(e);
+                break;
+            }
+        }
+        let Some(entry) = entry else {
+            all_complete = false;
+            continue;
+        };
+        let status = match field(vm, entry, "Status")? {
+            Value::Byte(b) => b,
+            other => return Err(script(format!("Status holds {}, not a byte", other.kind_name()))),
+        };
+        if status != complete_value(vm, entry)? {
+            all_complete = false;
+        }
+    }
+    Ok(BoundedSideMissionOutcome { all_complete, unloaded_skipped, decode_skipped, truncated })
+}
+
 /// The store's object path of an unloaded handle (its export table entry; nothing is loaded).
 fn handle_path(vm: &Vm, o: ObjRef) -> String {
     if let Ok(x) = vm.space.heap.get(o)

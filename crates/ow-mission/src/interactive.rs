@@ -292,6 +292,82 @@ pub fn payment(cost: Option<UseCost>) -> Result<Payment, String> {
 // The natives
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Maximum number of fallback events retained by [`InteractiveFallbackOff`] (UNVERIFIED).
+pub const MAX_INTERACTIVE_FALLBACK_EVENTS: usize = 64;
+
+/// Explicit opt-in `ParityMode::Off` fallback making `IsComponentUsable` return `false` instead of failing on
+/// unresident interactive objects or undefined class layouts (UNVERIFIED in game).
+/// `ParityMode::Reference` refuses enablement with `VmError::Registration`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct InteractiveFallbackOff;
+
+/// Read-only telemetry snapshot for [`InteractiveFallbackOff`] (UNVERIFIED).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InteractiveFallbackSnapshot {
+    pub total_events: u64,
+    pub dropped_oldest: u64,
+    pub recent_reasons: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct InteractiveFallbackLog {
+    total_events: u64,
+    dropped_oldest: u64,
+    recent_reasons: std::collections::VecDeque<String>,
+}
+
+/// Enables [`InteractiveFallbackOff`] in `ParityMode::Off`. Refused in `ParityMode::Reference` (and on duplicate
+/// enablement) with `VmError::Registration`.
+pub fn enable_interactive_fallback_off(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "InteractiveFallbackOff".to_string(),
+            reason: "interactive Off fallback is Off-only; Reference binds nothing",
+        });
+    }
+    vm.add_service(InteractiveFallbackOff)?;
+    if vm.service::<InteractiveFallbackLog>().is_none() {
+        vm.add_service(InteractiveFallbackLog::default())?;
+    }
+    vm.log.push(
+        "harness input: interactive Off fallback enabled (unresident/undefined IsComponentUsable -> false; UNVERIFIED)"
+            .to_string(),
+    );
+    Ok(())
+}
+
+/// Returns a read-only snapshot of [`InteractiveFallbackOff`] telemetry (`Ok(None)` when disabled).
+pub fn interactive_fallback_snapshot(vm: &Vm) -> Result<Option<InteractiveFallbackSnapshot>, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "InteractiveFallbackOff".to_string(),
+            reason: "interactive_fallback_snapshot is Off-only; Reference binds nothing",
+        });
+    }
+    let Some(sink) = vm.service::<InteractiveFallbackLog>() else {
+        return Ok(None);
+    };
+    let state = sink.try_borrow().map_err(|_| VmError::ServiceBorrowed("InteractiveFallbackLog"))?;
+    Ok(Some(InteractiveFallbackSnapshot {
+        total_events: state.total_events,
+        dropped_oldest: state.dropped_oldest,
+        recent_reasons: state.recent_reasons.iter().cloned().collect(),
+    }))
+}
+
+fn record_interactive_fallback(vm: &mut Vm, reason: String) {
+    if let Some(sink) = vm.service::<InteractiveFallbackLog>()
+        && let Ok(mut state) = sink.try_borrow_mut()
+    {
+        state.total_events = state.total_events.saturating_add(1);
+        if state.recent_reasons.len() >= MAX_INTERACTIVE_FALLBACK_EVENTS {
+            state.recent_reasons.pop_front();
+            state.dropped_oldest = state.dropped_oldest.saturating_add(1);
+        }
+        state.recent_reasons.push_back(reason);
+    }
+}
+
 fn script_error(text: impl Into<String>) -> VmError {
     VmError::Script {
         function: "interactive".to_string(),
@@ -745,7 +821,16 @@ fn struct_scalar_field(
 /// (primary) or `bIsSecondaryUsable` (secondary), else `false`.
 fn is_component_usable_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let obj = this(c, "IsComponentUsable")?;
-    require_resident(c.vm, obj, "WillowInteractiveObject.IsComponentUsable")?;
+    if let Err(err) = require_resident(c.vm, obj, "WillowInteractiveObject.IsComponentUsable") {
+        if c.vm.parity == ParityMode::Off
+            && c.vm.service::<InteractiveFallbackOff>().is_some()
+            && matches!(err, VmError::NotYet(_))
+        {
+            record_interactive_fallback(c.vm, format!("IsComponentUsable unresident/undefined: {err}"));
+            return Ok(Value::Bool(false));
+        }
+        return Err(err);
+    }
     let Some(target) = arg_object(c, 0)? else {
         return Ok(Value::Bool(false));
     };
@@ -776,10 +861,10 @@ fn is_component_usable_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
         "array of structs",
     )?;
     let PropKind::Array(inner) = data_kind else {
-        unreachable!();
+        return Err(script_error("IsComponentUsable: InstanceDataState.Data is not an array"));
     };
     let PropKind::Struct(entry_sid) = *inner else {
-        unreachable!();
+        return Err(script_error("IsComponentUsable: InstanceDataState.Data element is not a struct"));
     };
     // Support both cooked `InstanceDataUnion { ComponentData: ComponentData { Component, bIsUsable, bIsSecondaryUsable } }`
     // and flat synthetic entries declaring `Component`, `bIsUsable`, `bIsSecondaryUsable` directly.
@@ -799,7 +884,7 @@ fn is_component_usable_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
             "struct",
         )?;
         let PropKind::Struct(cd_sid) = kind else {
-            unreachable!();
+            return Err(script_error("IsComponentUsable: ComponentData is not a struct"));
         };
         (Some(idx), cd_sid)
     } else {

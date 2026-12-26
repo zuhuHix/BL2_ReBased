@@ -269,13 +269,17 @@ fn numbering(vm: &Vm, defs: &[Def]) -> Result<Vec<i32>, VmError> {
             let mut cur = Some(start);
             let mut seen = vec![false; defs.len()];
             while let Some(i) = cur {
-                if seen[i] {
+                if seen.get(i).copied().unwrap_or(true) {
                     return Err(bad("a NextMissionInChain loop".to_string()));
                 }
-                seen[i] = true;
-                number[i] = counter;
+                if let Some(slot) = seen.get_mut(i) {
+                    *slot = true;
+                }
+                if let Some(slot) = number.get_mut(i) {
+                    *slot = counter;
+                }
                 counter = counter.saturating_add(1);
-                cur = match defs[i].next {
+                cur = match defs.get(i).and_then(|d| d.next) {
                     Some(n) => Some(inside(n)?),
                     None => None,
                 };
@@ -439,6 +443,61 @@ fn depends_on(
         w = side(defs[i].deps.first().copied().flatten())?;
     }
     Ok(false)
+}
+
+/// Outcome returned by [`build_bounded_off`] (UNVERIFIED in game; `ParityMode::Off` only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildOutcome {
+    Built,
+    SkippedAlreadyBuilt,
+    BuiltWithTieBreak(usize),
+}
+
+/// Bounded `ParityMode::Off` variant of [`build`] (UNVERIFIED in game; `ParityMode::Reference` refuses with
+/// `VmError::Registration`). Makes repeated build requests idempotent (never inserting duplicate records) and breaks
+/// equal `(key_index, number)` name ties deterministically by ASCII case-folded object path.
+pub fn build_bounded_off(vm: &mut Vm, tracker: ObjRef, ran: &mut bool) -> Result<BuildOutcome, VmError> {
+    if vm.parity != ow_core::ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "MissionTracker.BuildMissionList".to_string(),
+            reason: "build_bounded_off is Off-only; Reference builds no mission list",
+        });
+    }
+    if *ran {
+        return Ok(BuildOutcome::SkippedAlreadyBuilt);
+    }
+    *ran = true;
+    let class = vm.space.heap.get(tracker)?.class;
+    let Some(p) = vm.space.prop(class, "MissionList") else {
+        return Ok(BuildOutcome::Built);
+    };
+    let decl = vm
+        .space
+        .classes
+        .decl(p)
+        .ok_or_else(|| bad("MissionList has no declaration".to_string()))?;
+    if decl.array_dim != 1 {
+        return Err(bad(format!("MissionList has array_dim {}, expected scalar (1)", decl.array_dim)));
+    }
+    let PropKind::Array(inner) = decl.kind.clone() else {
+        return Err(bad("MissionList is not an array".to_string()));
+    };
+    let PropKind::Struct(record_ty) = *inner else {
+        return Err(bad("MissionList is not an array of structs".to_string()));
+    };
+    let mut found = dedupe(candidates(vm)?);
+    found.sort_by(|a, b| a.key.cmp(&b.key).then_with(|| a.path.to_ascii_lowercase().cmp(&b.path.to_ascii_lowercase())));
+    let ties = found.windows(2).filter(|w| w[0].key == w[1].key).count();
+    if found.is_empty() {
+        writes(vm, tracker, &[], &[], &record_zero(vm, record_ty)?, 0)?;
+        return Ok(BuildOutcome::Built);
+    }
+    after_loads(vm, tracker, record_ty, &found).map_err(ow_world::pools::after_partial_writes)?;
+    if ties > 0 {
+        Ok(BuildOutcome::BuiltWithTieBreak(ties))
+    } else {
+        Ok(BuildOutcome::Built)
+    }
 }
 
 /// The tracker's list build at set-up (module documentation). `ran` is the bridge's record that the set-up build ran:

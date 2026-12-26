@@ -50,7 +50,7 @@
 
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::rc::Rc;
 
@@ -82,6 +82,84 @@ pub const USE_COUNT_MASK: i32 = 1_048_575;
 
 /// Maximum `ParentTag` ancestor links walked for `GearboxDialogEventTag` matching (cycle guard).
 const MAX_TAG_PARENT_DEPTH: usize = 64;
+/// Maximum BFS steps in `DialogSystem::matching_group` (guards pathological cyclic/huge group graphs).
+const MAX_GROUP_SEARCH_STEPS: usize = 1024;
+/// Maximum fallback events retained by [`DialogAncestorMatchOff`] (UNVERIFIED).
+pub const MAX_DIALOG_FALLBACK_EVENTS: usize = 64;
+
+/// Explicit opt-in `ParityMode::Off` fallback allowing grouped `Behavior_TriggerDialogEvent` ancestor-tag matches
+/// to dispatch via `trigger` and making `TriggerGroupEvent` return `None` cleanly instead of refusing when an
+/// enabled event matches without the VM dialog graph runner wired (UNVERIFIED in game).
+/// `ParityMode::Reference` refuses enablement with `VmError::Registration`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DialogAncestorMatchOff;
+
+/// Read-only snapshot of [`DialogAncestorMatchOff`] telemetry (UNVERIFIED).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DialogFallbackSnapshot {
+    pub total_events: u64,
+    pub dropped_oldest: u64,
+    pub recent_reasons: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct DialogFallbackLog {
+    total_events: u64,
+    dropped_oldest: u64,
+    recent_reasons: VecDeque<String>,
+}
+
+/// Enables [`DialogAncestorMatchOff`] in `ParityMode::Off`. Refused in `ParityMode::Reference` (and on duplicate
+/// enablement) with `VmError::Registration`.
+pub fn enable_dialog_ancestor_match_off(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "DialogAncestorMatchOff".to_string(),
+            reason: "dialog ancestor/group Off fallback is Off-only; Reference binds nothing",
+        });
+    }
+    vm.add_service(DialogAncestorMatchOff)?;
+    if vm.service::<DialogFallbackLog>().is_none() {
+        vm.add_service(DialogFallbackLog::default())?;
+    }
+    vm.log.push(
+        "harness input: dialog ancestor/group Off fallback enabled (ancestor match triggers; native returns None; UNVERIFIED)"
+            .to_string(),
+    );
+    Ok(())
+}
+
+/// Returns a read-only snapshot of [`DialogAncestorMatchOff`] telemetry (`Ok(None)` when disabled).
+pub fn dialog_ancestor_match_snapshot(vm: &Vm) -> Result<Option<DialogFallbackSnapshot>, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "DialogAncestorMatchOff".to_string(),
+            reason: "dialog_ancestor_match_snapshot is Off-only; Reference binds nothing",
+        });
+    }
+    let Some(sink) = vm.service::<DialogFallbackLog>() else {
+        return Ok(None);
+    };
+    let state = sink.try_borrow().map_err(|_| VmError::ServiceBorrowed("DialogFallbackLog"))?;
+    Ok(Some(DialogFallbackSnapshot {
+        total_events: state.total_events,
+        dropped_oldest: state.dropped_oldest,
+        recent_reasons: state.recent_reasons.iter().cloned().collect(),
+    }))
+}
+
+fn record_dialog_fallback(vm: &mut Vm, reason: String) {
+    if let Some(sink) = vm.service::<DialogFallbackLog>()
+        && let Ok(mut state) = sink.try_borrow_mut()
+    {
+        state.total_events = state.total_events.saturating_add(1);
+        if state.recent_reasons.len() >= MAX_DIALOG_FALLBACK_EVENTS {
+            state.recent_reasons.pop_front();
+            state.dropped_oldest = state.dropped_oldest.saturating_add(1);
+        }
+        state.recent_reasons.push_back(reason);
+    }
+}
 
 /// Native paths for `TriggerGroupEvent` in `ParityMode::Off` (`WillowDialogManager` inherits
 /// `GearboxDialogManager.TriggerGroupEvent` unchanged, NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md section 5).
@@ -1127,8 +1205,15 @@ impl DialogSystem {
             seen.insert(object(vm, group)?);
         }
         let mut i = 0;
+        let mut steps = 0usize;
         while i < queue.len() {
-            let entry = queue[i].clone();
+            steps += 1;
+            if steps > MAX_GROUP_SEARCH_STEPS {
+                break;
+            }
+            let Some(entry) = queue.get(i).cloned() else {
+                break;
+            };
             i += 1;
             if object(vm, &entry)?.is_none() {
                 continue;
@@ -1188,7 +1273,11 @@ impl DialogSystem {
             .iter()
             .rposition(|t| !t.echo && t.name_tag == speaker_name_tag)
             .ok_or_else(|| DialogError::Malformed("the speaker was not registered".to_string()))?;
-        self.talkers[speaker].groups = groups.to_vec();
+        if let Some(t) = self.talkers.get_mut(speaker) {
+            t.groups = groups.to_vec();
+        } else {
+            return Err(DialogError::Malformed("the speaker was not registered".to_string()));
+        }
         self.search.clear();
         // A fresh trigger (no event data reused): template groups are searched.
         let Some(group) = self.matching_group(vm, groups, &tag, true)? else {
@@ -1230,9 +1319,12 @@ impl DialogSystem {
     }
 
     fn stop_talking(&mut self, index: usize) {
-        let (live, playing, line, talker, root) = {
-            let d = &self.data[index];
-            (d.live, d.playing, d.line_id, d.talker, d.root_group.clone())
+        let Some((live, playing, line, talker, root)) = self
+            .data
+            .get(index)
+            .map(|d| (d.live, d.playing, d.line_id, d.talker, d.root_group.clone()))
+        else {
+            return;
         };
         if live
             && playing
@@ -1248,10 +1340,11 @@ impl DialogSystem {
             t.live_data = -1;
         }
         self.group_index.remove(&root);
-        let d = &mut self.data[index];
-        d.live = false;
-        d.playing = false;
-        d.talker = -1;
+        if let Some(d) = self.data.get_mut(index) {
+            d.live = false;
+            d.playing = false;
+            d.talker = -1;
+        }
     }
 
     /// The host says line `line_id`'s audio ended.
@@ -1269,23 +1362,33 @@ impl DialogSystem {
     /// (the act's `OutputDelay` later); a live act with no playing audio and a reached finish time ends. A live act
     /// that never had audio ends on the next update.
     pub fn tick(&mut self, seconds: f64) {
+        if !seconds.is_finite() || seconds < 0.0 || !(self.now + seconds).is_finite() {
+            return;
+        }
         self.now += seconds;
         for i in 0..self.data.len() {
-            let (live, playing, test_end, line) = {
-                let d = &self.data[i];
-                (d.live, d.playing, d.test_end, d.line_id)
+            let Some((live, playing, test_end, line)) = self
+                .data
+                .get(i)
+                .map(|d| (d.live, d.playing, d.test_end, d.line_id))
+            else {
+                break;
             };
             if live && playing && test_end >= 0.0 && self.now >= test_end {
                 self.line_ended(line);
             }
             let now = self.now;
-            let d = &mut self.data[i];
-            if d.live && d.playing && d.audio_end >= 0.0 && now >= d.audio_end {
-                // The timed player's line: finish from the real end.
-                d.playing = false;
-                d.finish_time = d.audio_end + d.output_delay;
-            }
-            if d.live && !d.playing && now >= d.finish_time {
+            let should_stop = if let Some(d) = self.data.get_mut(i) {
+                if d.live && d.playing && d.audio_end >= 0.0 && now >= d.audio_end {
+                    // The timed player's line: finish from the real end.
+                    d.playing = false;
+                    d.finish_time = d.audio_end + d.output_delay;
+                }
+                d.live && !d.playing && now >= d.finish_time
+            } else {
+                false
+            };
+            if should_stop {
                 self.stop_talking(i);
             }
         }
@@ -1293,7 +1396,7 @@ impl DialogSystem {
 
     /// [`DialogSystem::tick`] up to the dialog time `time` (nothing when it is not later than now).
     pub fn advance_to(&mut self, time: f64) {
-        if time > self.now {
+        if time.is_finite() && time > self.now {
             self.tick(time - self.now);
         }
     }
@@ -1728,32 +1831,38 @@ impl DialogSystem {
             .filter(|&i| i < self.talkers.len());
         let mut talker = -1;
         let chosen: TalkEntry;
+        let Some(first_talk) = act.talk.first() else {
+            self.report(&line, "no talk entries");
+            return Ok(());
+        };
         if act.instigator_talker
             && let Some(i) = instigator
+            && let Some(own) = self.talkers.get(i).map(|t| t.name_tag.clone())
         {
-            let own = self.talkers[i].name_tag.clone();
             match act.talk.iter().find(|c| c.name_tag == own) {
                 Some(entry) => {
                     chosen = entry.clone();
                     talker = self.instigator;
                 }
                 None if act.no_match => return self.follow_no_match(vm, handle, act),
-                None => chosen = act.talk[0].clone(),
+                None => chosen = first_talk.clone(),
             }
         } else {
             let at = self.pick(vm, act.talk.len());
-            chosen = act.talk[at].clone();
+            chosen = act.talk.get(at).unwrap_or(first_talk).clone();
             talker = self.resolve_talker(&chosen.name_tag, tag.echo);
         }
         line.ak_event = chosen.ak_event.clone();
         line.ak_event_id = chosen.ak_event_id;
         line.ak_event_duration = chosen.ak_event_duration;
         line.talker = chosen.name_tag.clone();
-        let Some(t) = usize::try_from(talker).ok() else {
+        let Some(t) = usize::try_from(talker).ok().filter(|&idx| idx < self.talkers.len()) else {
             self.report(&line, "no talker");
             return Ok(());
         };
-        line.echo = self.talkers[t].echo;
+        if let Some(speaker) = self.talkers.get(t) {
+            line.echo = speaker.echo;
+        }
         if matches!(self.player, Player::None) && self.test_length < 0.0 {
             // Talk does nothing without an audio device.
             self.report(&line, "no audio device");
@@ -1950,10 +2059,23 @@ impl DialogSystem {
                                     state.handle = triggered?;
                                     set_state(provider, Some(state));
                                 }
-                                GroupEventMatchOff::Ancestor(_) => {
-                                    return Err(DialogError::Vm(
-                                        NotYet::not_ported(LIVE_GROUP_EVENT_MATCH, RECORD_GROUP_TRIGGER).into(),
-                                    ));
+                                GroupEventMatchOff::Ancestor(idx) => {
+                                    if vm.service::<DialogAncestorMatchOff>().is_some() {
+                                        record_dialog_fallback(
+                                            vm,
+                                            format!("Behavior_TriggerDialogEvent ancestor match idx={idx} dispatched"),
+                                        );
+                                        let saved = self.instigator;
+                                        self.instigator = state.instigator;
+                                        let triggered = self.trigger(vm, &group_val, tag);
+                                        self.instigator = saved;
+                                        state.handle = triggered?;
+                                        set_state(provider, Some(state));
+                                    } else {
+                                        return Err(DialogError::Vm(
+                                            NotYet::not_ported(LIVE_GROUP_EVENT_MATCH, RECORD_GROUP_TRIGGER).into(),
+                                        ));
+                                    }
                                 }
                             }
                         } else {
@@ -2262,7 +2384,7 @@ fn is_net_mode_client_off(vm: &Vm, world_info: ObjRef, what: &str) -> Result<boo
             .and_then(|i| u8::try_from(i).ok())
             .ok_or_else(|| bad_group_trigger(what, "WorldInfo.NetMode enum has no NM_Client"))?,
         PropKind::Byte { enum_: None } => 3,
-        _ => unreachable!(),
+        _ => return Err(bad_group_trigger(what, "WorldInfo.NetMode is not declared as a scalar byte")),
     };
     Ok(*mode == client_val)
 }
@@ -2492,8 +2614,15 @@ fn trigger_group_event_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
         return Ok(Value::Object(None));
     }
 
-    // Step 7: Matching enabled event -> strict typed refusal before any heap mutation
+    // Step 7: Matching enabled event -> strict typed refusal before any heap mutation unless opted into Off fallback
     // (NATIVE_SKILL_EVENT_DISPATCH_AND_STATUS_CLEAR.md §3.2; NATIVE_GUN_SHOTS_AND_DIALOG_GROUP.md §§5-6).
+    if c.vm.parity == ParityMode::Off && c.vm.service::<DialogAncestorMatchOff>().is_some() {
+        record_dialog_fallback(
+            c.vm,
+            "TriggerGroupEvent matched enabled event; returned None (graph runner not wired; UNVERIFIED)".to_string(),
+        );
+        return Ok(Value::Object(None));
+    }
     Err(NotYet::not_ported(LIVE_GROUP_EVENT_MATCH, RECORD_GROUP_TRIGGER).into())
 }
 

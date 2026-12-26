@@ -6,7 +6,7 @@
 //! helpers. Every preflight is strictly read-only and load-free: an unloaded, failed, or slotless object is
 //! `NotYet { NotRead }`, never lazily loaded; every scalar property and struct field check enforces `array_dim == 1`.
 
-use ow_core::{DetMap, DetSet, NotYet};
+use ow_core::{DetMap, DetSet, NotYet, ParityMode};
 use ow_object::ids::{ObjRef, PropAddr};
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
@@ -18,6 +18,82 @@ pub const RECORD: &str = "docs/verification/NATIVE_MISSION_KILL_CREDIT_AND_SECON
 
 /// Maximum sub-objective sets registered for a collection objective set (section 2.2, UNVERIFIED).
 pub const MAX_COLLECTION_SUB_SETS: usize = 4;
+
+/// Maximum fallback events retained by [`KillCreditFallbackOff`] (UNVERIFIED).
+pub const MAX_KILL_CREDIT_FALLBACK_EVENTS: usize = 64;
+
+/// Explicit opt-in `ParityMode::Off` fallback returning `damage_causer_type::UNKNOWN` for non-Actor `DamageCauser`
+/// handles and skipping non-empty `DefendMissions` during `NotifyPawnDied` preflight (UNVERIFIED in game).
+/// `ParityMode::Reference` refuses enablement with `VmError::Registration`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KillCreditFallbackOff;
+
+/// Read-only snapshot of [`KillCreditFallbackOff`] telemetry (UNVERIFIED).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KillCreditFallbackSnapshot {
+    pub total_events: u64,
+    pub dropped_oldest: u64,
+    pub recent_reasons: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct KillCreditFallbackLog {
+    total_events: u64,
+    dropped_oldest: u64,
+    recent_reasons: std::collections::VecDeque<String>,
+}
+
+/// Enables [`KillCreditFallbackOff`] in `ParityMode::Off`. Refused in `ParityMode::Reference` (and on duplicate
+/// enablement) with `VmError::Registration`.
+pub fn enable_kill_credit_fallback_off(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "KillCreditFallbackOff".to_string(),
+            reason: "kill-credit Off fallback is Off-only; Reference binds nothing",
+        });
+    }
+    vm.add_service(KillCreditFallbackOff)?;
+    if vm.service::<KillCreditFallbackLog>().is_none() {
+        vm.add_service(KillCreditFallbackLog::default())?;
+    }
+    vm.log.push(
+        "harness input: kill-credit Off fallback enabled (non-Actor causer -> UNKNOWN, DefendMissions skipped; UNVERIFIED)"
+            .to_string(),
+    );
+    Ok(())
+}
+
+/// Returns a read-only snapshot of [`KillCreditFallbackOff`] telemetry (`Ok(None)` when disabled).
+pub fn kill_credit_fallback_snapshot(vm: &Vm) -> Result<Option<KillCreditFallbackSnapshot>, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "KillCreditFallbackOff".to_string(),
+            reason: "kill_credit_fallback_snapshot is Off-only; Reference binds nothing",
+        });
+    }
+    let Some(sink) = vm.service::<KillCreditFallbackLog>() else {
+        return Ok(None);
+    };
+    let state = sink.try_borrow().map_err(|_| VmError::ServiceBorrowed("KillCreditFallbackLog"))?;
+    Ok(Some(KillCreditFallbackSnapshot {
+        total_events: state.total_events,
+        dropped_oldest: state.dropped_oldest,
+        recent_reasons: state.recent_reasons.iter().cloned().collect(),
+    }))
+}
+
+fn record_kill_credit_fallback(vm: &Vm, reason: String) {
+    if let Some(sink) = vm.service::<KillCreditFallbackLog>()
+        && let Ok(mut state) = sink.try_borrow_mut()
+    {
+        state.total_events = state.total_events.saturating_add(1);
+        if state.recent_reasons.len() >= MAX_KILL_CREDIT_FALLBACK_EVENTS {
+            state.recent_reasons.pop_front();
+            state.dropped_oldest = state.dropped_oldest.saturating_add(1);
+        }
+        state.recent_reasons.push_back(reason);
+    }
+}
 
 /// `WillowPlayerStats.EDamageCauserType` byte values (section 2.3, UNVERIFIED).
 pub mod damage_causer_type {
@@ -699,6 +775,13 @@ pub fn classify_damage_causer(
     if let Some(obj) = damage_causer
         && !class_is(vm, obj, ENGINE_ACTOR_CLASS)?
     {
+        if vm.parity == ParityMode::Off && vm.service::<KillCreditFallbackOff>().is_some() {
+            record_kill_credit_fallback(
+                vm,
+                format!("non-Actor DamageCauser ({}) classified as UNKNOWN", class_path(vm, obj)),
+            );
+            return Ok(damage_causer_type::UNKNOWN);
+        }
         return Err(NotYet::not_ported(
             format!("{WHAT}: non-Actor DamageCauser ({}) interface-to-actor getter", class_path(vm, obj)),
             RECORD,
@@ -1101,11 +1184,18 @@ pub(crate) fn preflight_pawn_died_entry(
     resident(vm, tracker_obj, WHAT, RECORD)?;
     resident(vm, event.killed_pawn, WHAT, RECORD)?;
 
-    // Step 1 (NotifyActorDied): defend entries stay NotPorted before any mutation.
+    // Step 1 (NotifyActorDied): defend entries stay NotPorted before any mutation unless opted into Off fallback.
     if let Some(defends) = optional_scalar_array(vm, tracker_obj, "DefendMissions", WHAT)?
         && !defends.is_empty()
     {
-        return Err(NotYet::not_ported("MissionTracker.NotifyPawnDied: defend entries", RECORD).into());
+        if vm.parity == ParityMode::Off && vm.service::<KillCreditFallbackOff>().is_some() {
+            record_kill_credit_fallback(
+                vm,
+                format!("DefendMissions (len={}) skipped during NotifyPawnDied preflight", defends.len()),
+            );
+        } else {
+            return Err(NotYet::not_ported("MissionTracker.NotifyPawnDied: defend entries", RECORD).into());
+        }
     }
 
     // Step 2: dead pawn's own MissionObjectiveToUpdateOnDeath (pre-checks CanUpdateObjective).

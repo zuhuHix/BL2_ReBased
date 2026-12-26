@@ -92,6 +92,32 @@ pub const BRIDGE_RECORD: &str = "NATIVE_MISSION_SCRIPT_BRIDGE.md";
 pub const PROVIDER_BUSY: &str =
     "a mission provider call while the provider is running and not lent to its slot (the C++ nests it)";
 
+/// Maximum objective updates drained synchronously per [`MissionSystem::update`] call (re-entrancy loop guard).
+pub const MAX_OBJECTIVE_UPDATE_DRAIN: usize = 1024;
+
+/// Explicit opt-in `ParityMode::Off` fallback permitting unknown `MissionObjectiveSetDefinition` subclasses to load
+/// as standard objective sets with a telemetry log line (UNVERIFIED in game).
+/// `ParityMode::Reference` refuses enablement with `VmError::Registration`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UnknownObjectiveSetFallbackOff;
+
+/// Enables [`UnknownObjectiveSetFallbackOff`] in `ParityMode::Off`. Refused in `ParityMode::Reference` (and on
+/// duplicate enablement) with `VmError::Registration`.
+pub fn enable_unknown_objective_set_fallback_off(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "UnknownObjectiveSetFallbackOff".to_string(),
+            reason: "unknown objective-set Off fallback is Off-only; Reference keeps its C++ behaviour",
+        });
+    }
+    vm.add_service(UnknownObjectiveSetFallbackOff)?;
+    vm.log.push(
+        "harness input: unknown objective-set Off fallback enabled (treats unknown subclasses as standard sets; UNVERIFIED)"
+            .to_string(),
+    );
+    Ok(())
+}
+
 /// The class every mission definition is (exactly, as the C++ compares it).
 pub const MISSION_CLASS: &str = "WillowGame.MissionDefinition";
 
@@ -731,11 +757,18 @@ impl MissionSystem {
                 .iter()
                 .find(|s| !matches!(s.cls.as_str(), OBJECTIVE_SET_CLASS | COLLECTION_SET_CLASS | BRANCHING_SET_CLASS))
         {
-            return Err(NotYet::not_ported(
-                format!("an objective set of class {} ({})", set.cls, set.name),
-                RECORD,
-            )
-            .into());
+            if vm.service::<UnknownObjectiveSetFallbackOff>().is_some() {
+                vm.log.push(format!(
+                    "harness input: MissionSystem::load (Off fallback; UNVERIFIED): unknown objective set class {} ({}) treated as standard",
+                    set.cls, set.name
+                ));
+            } else {
+                return Err(NotYet::not_ported(
+                    format!("an objective set of class {} ({})", set.cls, set.name),
+                    RECORD,
+                )
+                .into());
+            }
         }
         let provider = match prop(&vm.space, mission, "BehaviorProvider")? {
             Some(Value::Object(Some(o))) if is_package_object(&vm.space, o)? => Some(Provider::new(vm, o)?),
@@ -2697,11 +2730,22 @@ impl MissionSystem {
             s.draining = true;
         }
         let mut first: Option<bool> = None;
+        let mut drained = 0usize;
         loop {
             let next = self.inner.state.borrow_mut().updates.pop_front();
             let Some((name, value)) = next else {
                 break;
             };
+            drained += 1;
+            if drained > MAX_OBJECTIVE_UPDATE_DRAIN {
+                let mut s = self.inner.state.borrow_mut();
+                s.draining = false;
+                s.updates.clear();
+                return Err(BehaviorError::Vm(VmError::Script {
+                    function: "MissionTracker.UpdateObjective".to_string(),
+                    message: format!("objective update drain exceeded {MAX_OBJECTIVE_UPDATE_DRAIN} iterations"),
+                }));
+            }
             match self.apply_update(vm, &name, value) {
                 Ok(applied) => {
                     first.get_or_insert(applied);
