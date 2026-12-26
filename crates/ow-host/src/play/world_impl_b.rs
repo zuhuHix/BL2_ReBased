@@ -1,4 +1,8 @@
 use super::*;
+use crate::loadout::{
+    AbsorbBulletResult, BoosterDropDescriptor, SpikeMeleeReturn, eval_absorb_incoming_bullet,
+    eval_booster_shield_drop, eval_spike_melee_return,
+};
 
 impl PlayWorld {
 
@@ -7,6 +11,13 @@ impl PlayWorld {
     pub(super) fn recompute_equipped_gear_stats(&mut self, preserve_shield_ratio: bool) {
         let stats = EquippedGearCombatStats::from_equipped_cards(&self.inventory.equipped_gear)
             .with_badass_rank(&self.badass_rank);
+        let com_bonuses_changed =
+            self.equipped_gear_stats.class_mod_skill_bonuses != stats.class_mod_skill_bonuses;
+        self.equipped_gear_stats = stats;
+        if com_bonuses_changed && self.front_end_menu.selected_class == VaultHunterClass::Siren {
+            let _ = self.sync_skill_modifiers_from_allocations();
+        }
+        let stats = self.equipped_gear_stats.clone();
         let has_grenade_mod =
             self.inventory.equipped_gear[GearSlotKind::GrenadeMod.index()].is_some();
         let base_grenades = match self.campaign_start_profile.as_ref() {
@@ -76,6 +87,73 @@ impl PlayWorld {
         }
         self.equipped_gear_stats = stats;
         self.sync_fleet_move_speed();
+    }
+
+    /// Evaluates equipped Absorb Shield against an incoming hit, negating bullet damage and adding
+    /// `+1` ammo (clamped to `self.ammo_caps`) to the matching `weapon_family` reserve pool on trigger
+    /// (**UNVERIFIED** host stand-in).
+    pub fn try_absorb_incoming_bullet(
+        &mut self,
+        is_bullet_damage: bool,
+        weapon_family: WeaponFamily,
+        roll_01: f32,
+    ) -> AbsorbBulletResult {
+        let res = eval_absorb_incoming_bullet(
+            &self.equipped_gear_stats.shield,
+            self.host_shield,
+            is_bullet_damage,
+            weapon_family,
+            roll_01,
+        );
+        if res.absorbed {
+            let fi = family_index(weapon_family);
+            let cap = self.ammo_caps[fi].max(0);
+            self.ammo_reserves[fi] = self.ammo_reserves[fi]
+                .saturating_add(res.ammo_added)
+                .clamp(0, cap);
+            self.apply_ammo_reserve_to_loadout(weapon_family);
+        }
+        res
+    }
+
+    /// Evaluates equipped Spike Shield non-recursive melee return damage while `host_shield > 0.0`
+    /// (**UNVERIFIED** host stand-in).
+    pub fn try_spike_melee_return(&self) -> Option<SpikeMeleeReturn<'_>> {
+        eval_spike_melee_return(self.host_shield, &self.equipped_gear_stats.shield)
+    }
+
+    /// Evaluates equipped Booster Shield cooldown-throttled restore drop at `self.sim_time_sec`
+    /// (**UNVERIFIED** host stand-in). Returns `(descriptor, new_last_drop_time_s)` when triggered.
+    pub fn try_booster_shield_drop(
+        &self,
+        roll_01: f32,
+        last_drop_time_s: f64,
+    ) -> Option<(BoosterDropDescriptor, f64)> {
+        let now_s = f64::from(self.sim_time_sec);
+        let desc = eval_booster_shield_drop(
+            self.host_shield,
+            &self.equipped_gear_stats.shield,
+            roll_01,
+            last_drop_time_s,
+            now_s,
+        )?;
+        Some((desc, now_s))
+    }
+
+    /// Applies an instant-pickup-ready Booster Shield restore amount cleanly clamped to
+    /// `0.0..=self.host_max_shield` (**UNVERIFIED** host stand-in).
+    pub fn apply_booster_shield_restore(&mut self, restore_amount: f32) -> f32 {
+        if !restore_amount.is_finite() || restore_amount <= 0.0 || self.host_max_shield <= 0.0 {
+            return 0.0;
+        }
+        let prev = if self.host_shield.is_finite() {
+            self.host_shield.clamp(0.0, self.host_max_shield)
+        } else {
+            0.0
+        };
+        let next = (prev + restore_amount).clamp(0.0, self.host_max_shield);
+        self.host_shield = next;
+        (next - prev).max(0.0)
     }
 
     /// Triggers reticle hitmarker confirmation and plays the matching hitmarker Wwise cue
@@ -1826,11 +1904,12 @@ impl PlayWorld {
     }
 
     /// Derives [`LiveMayaSkillModifiers`] directly from persisted [`SaveSkillAllocation`] records
-    /// (`Ward`, `Accelerate`, `Mind's Eye`, `Sweet Release`, `Flicker`, `Foresight`, etc.; Wave 6
-    /// live wire; **UNVERIFIED**).
+    /// and equipped Class Mod `+Skill` bonuses (`Ward`, `Accelerate`, `Mind's Eye`, `Sweet Release`,
+    /// `Flicker`, `Foresight`, etc.; Wave 6 / Wave 13 live wire; **UNVERIFIED**).
     pub(super) fn derive_maya_skill_modifiers_from_allocations(
         allocs: &[SaveSkillAllocation],
         player_level: u32,
+        class_mod_bonuses: &[(String, u8)],
     ) -> LiveMayaSkillModifiers {
         let mut ranks: Vec<(crate::skill_effects::MayaSkillId, u8)> = Vec::new();
         let mut phaselock_unlocked = player_level >= SKILL_TRAINING_LEVEL as u32;
@@ -1850,15 +1929,21 @@ impl PlayWorld {
         if !ranks.is_empty() {
             phaselock_unlocked = true;
         }
-        LiveMayaSkillModifiers::from_maya_ranks(phaselock_unlocked, &ranks)
+        LiveMayaSkillModifiers::from_maya_ranks_with_bonuses(
+            phaselock_unlocked,
+            &ranks,
+            class_mod_bonuses,
+        )
     }
 
     /// Recomputes and applies live Maya skill modifiers from `self.saved_skill_allocations`
-    /// (covering OWSV save-load, spend, and respec; Wave 6 live wire; **UNVERIFIED**).
+    /// plus equipped Class Mod `+Skill` bonuses (covering OWSV save-load, COM equip/unequip/swap,
+    /// spend, and respec; Wave 6 / Wave 13 live wire; **UNVERIFIED**).
     pub fn sync_skill_modifiers_from_allocations(&mut self) -> LiveMayaSkillModifiers {
         let mods = Self::derive_maya_skill_modifiers_from_allocations(
             &self.saved_skill_allocations,
             self.player_level,
+            &self.equipped_gear_stats.class_mod_skill_bonuses,
         );
         self.last_synced_skill_allocations = self.saved_skill_allocations.clone();
         if self.front_end_menu.selected_class == VaultHunterClass::Siren {
@@ -1909,7 +1994,17 @@ impl PlayWorld {
         self.saved_skill_points_unspent = tree.available_points();
         self.saved_skill_allocations = allocs.clone();
         self.last_synced_skill_allocations = allocs;
-        let mods = LiveMayaSkillModifiers::from_skill_tree(tree);
+        let mods = if tree.class_mod_bonuses().is_empty()
+            && !self.equipped_gear_stats.class_mod_skill_bonuses.is_empty()
+        {
+            Self::derive_maya_skill_modifiers_from_allocations(
+                &self.saved_skill_allocations,
+                self.player_level,
+                &self.equipped_gear_stats.class_mod_skill_bonuses,
+            )
+        } else {
+            LiveMayaSkillModifiers::from_skill_tree(tree)
+        };
         self.apply_skill_modifiers(mods);
         mods
     }

@@ -1194,6 +1194,10 @@ pub struct LiveMayaSkillModifiers {
     pub revision: u64,
 }
 
+/// Maximum effective skill rank after Class Mod `+Skill` bonuses (standard `5/5` invested +
+/// `+6` Blue Class Mod = `11/5`; **UNVERIFIED** host cap).
+pub const MAX_BOOSTED_SKILL_RANK: u8 = 11;
+
 /// Canonical alias for [`LiveMayaSkillModifiers`] used by host gameplay & Skills UI sync callers.
 pub type SkillEffectModifiers = LiveMayaSkillModifiers;
 
@@ -1202,7 +1206,8 @@ impl LiveMayaSkillModifiers {
     /// Class Mod rank bonuses (`tree.skill_bonus(&node.id)`), and per-grade `stats_by_grade` lines.
     ///
     /// Untrained skills (`rank == 0`) contribute nothing even when boosted by a Class Mod, matching
-    /// Borderlands 2's Class Mod rule (`skills_movie.rs`).
+    /// Borderlands 2's Class Mod rule (`skills_movie.rs`). Effective rank is capped at
+    /// [`MAX_BOOSTED_SKILL_RANK`] (`11/5`; **UNVERIFIED** host cap).
     pub fn from_skill_tree(tree: &MayaSkillTreeState) -> Self {
         let mut out = Self {
             phaselock_unlocked: tree.action_skill_unlocked(),
@@ -1216,8 +1221,8 @@ impl LiveMayaSkillModifiers {
                     continue;
                 }
                 let bonus = tree.skill_bonus(&node.id);
-                let effective_grade = usize::from(node.rank).saturating_add(usize::from(bonus));
-                let effective_rank_u8 = node.rank.saturating_add(bonus);
+                let effective_rank_u8 = node.rank.saturating_add(bonus).min(MAX_BOOSTED_SKILL_RANK);
+                let effective_grade = usize::from(effective_rank_u8);
 
                 let id_lower = node.id.to_ascii_lowercase();
                 let name_lower = node.name.to_ascii_lowercase();
@@ -1381,6 +1386,43 @@ impl LiveMayaSkillModifiers {
             }
             out.record_skill_rank(skill, rank);
             apply_clean_room_skill_curve(&mut out, skill, rank);
+        }
+        out.sanitize_fields();
+        out
+    }
+
+    /// Builds [`LiveMayaSkillModifiers`] from invested `(MayaSkillId, base_rank)` pairs and
+    /// equipped Class Mod `(skill_name_or_id, +bonus)` entries (`UNVERIFIED` host cap).
+    ///
+    /// Enforces Borderlands 2's Class Mod rule: a Class Mod's `+N` bonus applies **only** when
+    /// `base_rank >= 1` skill points are invested in that skill, boosting effective rank cleanly
+    /// up to [`MAX_BOOSTED_SKILL_RANK`] (`11/5`).
+    pub fn from_maya_ranks_with_bonuses(
+        phaselock_unlocked: bool,
+        ranks: &[(MayaSkillId, u8)],
+        class_mod_bonuses: &[(String, u8)],
+    ) -> Self {
+        if class_mod_bonuses.is_empty() {
+            return Self::from_maya_ranks(phaselock_unlocked, ranks);
+        }
+        let mut out = Self {
+            phaselock_unlocked,
+            ..Self::default()
+        };
+        for &(skill, base_rank) in ranks {
+            if base_rank == 0 {
+                continue;
+            }
+            let bonus: u8 = class_mod_bonuses
+                .iter()
+                .filter(|(label, b)| {
+                    *b > 0 && MayaSkillId::from_node_id_or_name(label, label) == Some(skill)
+                })
+                .map(|(_, b)| *b)
+                .fold(0u8, u8::saturating_add);
+            let effective_rank = base_rank.saturating_add(bonus).min(MAX_BOOSTED_SKILL_RANK);
+            out.record_skill_rank(skill, effective_rank);
+            apply_clean_room_skill_curve(&mut out, skill, effective_rank);
         }
         out.sanitize_fields();
         out

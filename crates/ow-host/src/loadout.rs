@@ -5255,6 +5255,16 @@ const MAX_BLAST_RADIUS_UU: f32 = 5_000.0;
 const MIN_BLAST_RADIUS_UU: f32 = 50.0;
 const MAX_GRENADE_FUSE_TIME_S: f32 = 15.0;
 const MAX_ABSORB_CHANCE: f32 = 0.95;
+/// Default Booster shield drop chance on shield hit (host stand-in, **UNVERIFIED** in the running game).
+pub const DEFAULT_BOOSTER_DROP_CHANCE: f32 = 0.25;
+/// Default Booster shield restore fraction of capacity (~20%; host stand-in, **UNVERIFIED** in the running game).
+pub const DEFAULT_BOOSTER_RESTORE_FRACTION: f32 = 0.20;
+/// Default Booster shield drop throttle cooldown in seconds so bullet hoses never flood pickups
+/// (host stand-in, **UNVERIFIED** in the running game).
+pub const DEFAULT_BOOSTER_COOLDOWN_S: f32 = 1.5;
+const MAX_BOOSTER_DROP_CHANCE: f32 = 0.95;
+const MAX_BOOSTER_RESTORE_FRACTION: f32 = 1.0;
+const MAX_BOOSTER_COOLDOWN_S: f32 = 30.0;
 const MIN_GEAR_BONUS_FRACTION: f32 = -0.95;
 const MAX_GEAR_BONUS_FRACTION: f32 = 10.0;
 const MAX_FLAT_HEALTH_BONUS: f32 = 10_000_000.0;
@@ -5333,6 +5343,11 @@ pub enum ShieldSpecialKind {
     Absorb {
         absorb_chance: f32,
     },
+    Booster {
+        drop_chance: f32,
+        restore_fraction: f32,
+        cooldown_s: f32,
+    },
 }
 
 impl ShieldSpecialKind {
@@ -5358,6 +5373,15 @@ impl ShieldSpecialKind {
             },
             ShieldSpecialKind::Absorb { absorb_chance } => ShieldSpecialKind::Absorb {
                 absorb_chance: sanitize_non_neg_f32(*absorb_chance, MAX_ABSORB_CHANCE),
+            },
+            ShieldSpecialKind::Booster {
+                drop_chance,
+                restore_fraction,
+                cooldown_s,
+            } => ShieldSpecialKind::Booster {
+                drop_chance: sanitize_non_neg_f32(*drop_chance, MAX_BOOSTER_DROP_CHANCE),
+                restore_fraction: sanitize_non_neg_f32(*restore_fraction, MAX_BOOSTER_RESTORE_FRACTION),
+                cooldown_s: sanitize_non_neg_f32(*cooldown_s, MAX_BOOSTER_COOLDOWN_S),
             },
         }
     }
@@ -5671,6 +5695,7 @@ fn parse_shield_card(card: &GearCardRef<'_>, out: &mut EquippedGearCombatStats) 
     let mut spike_damage: Option<f32> = None;
     let mut roid_melee: Option<f32> = None;
     let mut absorb_chance: Option<f32> = None;
+    let mut booster_chance: Option<f32> = None;
 
     for row in &card.stats {
         let key = row.key.trim().to_ascii_lowercase();
@@ -5716,6 +5741,19 @@ fn parse_shield_card(card: &GearCardRef<'_>, out: &mut EquippedGearCombatStats) 
                 row.value
             };
             absorb_chance = Some(sanitize_non_neg_f32(frac, MAX_ABSORB_CHANCE));
+        } else if key.contains("boosterchance")
+            || key.contains("shieldbooster")
+            || label.contains("booster chance")
+            || label.contains("shield booster")
+        {
+            let frac = if !row.value.is_finite() {
+                0.0
+            } else if row.display.contains('%') || row.value > 1.0 {
+                row.value / 100.0
+            } else {
+                row.value
+            };
+            booster_chance = Some(sanitize_non_neg_f32(frac, MAX_BOOSTER_DROP_CHANCE));
         }
     }
 
@@ -5754,6 +5792,12 @@ fn parse_shield_card(card: &GearCardRef<'_>, out: &mut EquippedGearCombatStats) 
         ShieldSpecialKind::Roid { melee_bonus: bonus }
     } else if let Some(chance) = absorb_chance.filter(|&c| c > 0.0) {
         ShieldSpecialKind::Absorb { absorb_chance: chance }
+    } else if let Some(chance) = booster_chance.filter(|&c| c > 0.0) {
+        ShieldSpecialKind::Booster {
+            drop_chance: chance,
+            restore_fraction: DEFAULT_BOOSTER_RESTORE_FRACTION,
+            cooldown_s: DEFAULT_BOOSTER_COOLDOWN_S,
+        }
     } else if combined.contains("nova") {
         ShieldSpecialKind::Nova {
             damage: sanitize_non_neg_f32(capacity * 0.75, MAX_GEAR_DAMAGE),
@@ -5776,6 +5820,12 @@ fn parse_shield_card(card: &GearCardRef<'_>, out: &mut EquippedGearCombatStats) 
         }
     } else if combined.contains("absorb") {
         ShieldSpecialKind::Absorb { absorb_chance: 0.20 }
+    } else if combined.contains("booster") {
+        ShieldSpecialKind::Booster {
+            drop_chance: DEFAULT_BOOSTER_DROP_CHANCE,
+            restore_fraction: DEFAULT_BOOSTER_RESTORE_FRACTION,
+            cooldown_s: DEFAULT_BOOSTER_COOLDOWN_S,
+        }
     } else {
         ShieldSpecialKind::None
     };
@@ -6541,6 +6591,147 @@ pub fn eval_roid_melee_bonus(current_shield: f32, shield: &EquippedShieldStats) 
         ShieldSpecialKind::Roid { melee_bonus } => sanitize_non_neg_f32(*melee_bonus, MAX_GEAR_DAMAGE),
         _ => 0.0,
     }
+}
+
+/// Outcome of evaluating an Absorb Shield against an incoming hit (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AbsorbBulletResult {
+    pub absorbed: bool,
+    pub ammo_added: i32,
+    pub weapon_family: Option<WeaponFamily>,
+}
+
+/// Evaluates whether an Absorb Shield negates an incoming bullet hit and grants `+1` reserve ammo
+/// to the matching `weapon_family` pool (**UNVERIFIED** host stand-in).
+///
+/// Returns `absorbed = false` when `current_shield` is non-finite or depleted (`<= 0.0`), when the
+/// incoming hit is not bullet-class, when `roll_01` is non-finite or out of `[0.0, chance)`, or when
+/// `shield.special` is not [`ShieldSpecialKind::Absorb`].
+pub fn eval_absorb_incoming_bullet(
+    shield: &EquippedShieldStats,
+    current_shield: f32,
+    is_bullet_damage: bool,
+    weapon_family: WeaponFamily,
+    roll_01: f32,
+) -> AbsorbBulletResult {
+    let miss = AbsorbBulletResult {
+        absorbed: false,
+        ammo_added: 0,
+        weapon_family: None,
+    };
+    if !is_bullet_damage
+        || !current_shield.is_finite()
+        || current_shield <= 0.0
+        || !roll_01.is_finite()
+        || roll_01 < 0.0
+    {
+        return miss;
+    }
+    match &shield.special {
+        ShieldSpecialKind::Absorb { absorb_chance } => {
+            let chance = sanitize_non_neg_f32(*absorb_chance, MAX_ABSORB_CHANCE);
+            if chance > 0.0 && roll_01 < chance {
+                AbsorbBulletResult {
+                    absorbed: true,
+                    ammo_added: 1,
+                    weapon_family: Some(weapon_family),
+                }
+            } else {
+                miss
+            }
+        }
+        _ => miss,
+    }
+}
+
+/// Non-recursive Spike Shield melee return damage descriptor (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpikeMeleeReturn<'a> {
+    pub damage: f32,
+    pub element_name: &'a str,
+    pub non_recursive: bool,
+}
+
+/// Evaluates Spike Shield return damage when hit by a melee attack while `current_shield > 0.0`
+/// (**UNVERIFIED** host stand-in). Returned damage is always marked `non_recursive = true` so
+/// reflected melee hits never re-trigger shield spikes.
+pub fn eval_spike_melee_return<'a>(
+    current_shield: f32,
+    shield: &'a EquippedShieldStats,
+) -> Option<SpikeMeleeReturn<'a>> {
+    if !current_shield.is_finite() || current_shield <= 0.0 {
+        return None;
+    }
+    match &shield.special {
+        ShieldSpecialKind::Spike { damage, element_name } => {
+            let dmg = sanitize_non_neg_f32(*damage, MAX_GEAR_DAMAGE);
+            if dmg <= 0.0 {
+                return None;
+            }
+            Some(SpikeMeleeReturn {
+                damage: dmg,
+                element_name: element_name.as_str(),
+                non_recursive: true,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Bounded Booster Shield drop / instant-pickup-ready restore descriptor (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoosterDropDescriptor {
+    pub restore_amount: f32,
+    pub restore_fraction: f32,
+    pub cooldown_s: f32,
+}
+
+/// Evaluates whether taking shield damage triggers a cooldown-throttled Booster Shield pickup/restore
+/// (~20% of shield capacity by default, **UNVERIFIED** host stand-in).
+///
+/// Pass a negative `last_drop_time_s` (e.g. `-1.0`) when no booster has dropped yet.
+pub fn eval_booster_shield_drop(
+    current_shield: f32,
+    shield: &EquippedShieldStats,
+    roll_01: f32,
+    last_drop_time_s: f64,
+    now_s: f64,
+) -> Option<BoosterDropDescriptor> {
+    if !current_shield.is_finite()
+        || current_shield <= 0.0
+        || !roll_01.is_finite()
+        || roll_01 < 0.0
+        || !now_s.is_finite()
+    {
+        return None;
+    }
+    let ShieldSpecialKind::Booster {
+        drop_chance,
+        restore_fraction,
+        cooldown_s,
+    } = &shield.special
+    else {
+        return None;
+    };
+    let chance = sanitize_non_neg_f32(*drop_chance, MAX_BOOSTER_DROP_CHANCE);
+    let frac = sanitize_non_neg_f32(*restore_fraction, MAX_BOOSTER_RESTORE_FRACTION);
+    let cd = sanitize_non_neg_f32(*cooldown_s, MAX_BOOSTER_COOLDOWN_S);
+    if chance <= 0.0 || frac <= 0.0 || roll_01 >= chance {
+        return None;
+    }
+    if last_drop_time_s.is_finite() && last_drop_time_s >= 0.0 && (now_s - last_drop_time_s) < f64::from(cd) {
+        return None;
+    }
+    let cap = sanitize_non_neg_f32(shield.capacity, MAX_SHIELD_CAPACITY);
+    let restore_amount = sanitize_non_neg_f32(cap * frac, MAX_SHIELD_CAPACITY);
+    if restore_amount <= 0.0 {
+        return None;
+    }
+    Some(BoosterDropDescriptor {
+        restore_amount,
+        restore_fraction: frac,
+        cooldown_s: cd,
+    })
 }
 
 // ---------------------------------------------------------------------------------------------------------------
