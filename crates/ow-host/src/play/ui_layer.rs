@@ -390,6 +390,49 @@ pub fn build_bl2_hud_state_from_snapshot(
     state
 }
 
+/// Applies live [`crate::weapon::ReticleFeedbackState`] (from `gun.reticle_feedback_with_ads(&ads_state)`)
+/// onto `state` via [`Bl2HudState::apply_reticle_feedback`] so standard spread bloom and Hyperion
+/// reverse-bloom tightening drive the live HUD crosshair (Wave 13C live wire; **UNVERIFIED**).
+pub fn apply_live_reticle_feedback_to_hud_state(
+    state: &mut Bl2HudState,
+    feedback: Option<&crate::weapon::ReticleFeedbackState>,
+) {
+    if let Some(fb) = feedback {
+        state.apply_reticle_feedback(fb);
+    }
+}
+
+/// Builds a [`Bl2HudState`] from play snapshots and applies live weapon reticle feedback
+/// (`gun.reticle_feedback_with_ads(&ads_state)`) via [`Bl2HudState::apply_reticle_feedback`]
+/// (Wave 13C live wire; **UNVERIFIED** host stand-in).
+#[allow(clippy::too_many_arguments)]
+pub fn build_bl2_hud_state_from_snapshot_with_reticle(
+    hud: Option<&HudSnapshot>,
+    loadout: Option<&LoadoutHudView>,
+    mission_tracker: Option<&MissionTrackerState>,
+    down_phase: DownPhase,
+    ffyl_remaining_ratio: Option<f32>,
+    second_wind_active: bool,
+    status_toast: Option<&str>,
+    injured_tip: Option<&str>,
+    interact_prompt: Option<&str>,
+    reticle_feedback: Option<&crate::weapon::ReticleFeedbackState>,
+) -> Bl2HudState {
+    let mut state = build_bl2_hud_state_from_snapshot(
+        hud,
+        loadout,
+        mission_tracker,
+        down_phase,
+        ffyl_remaining_ratio,
+        second_wind_active,
+        status_toast,
+        injured_tip,
+        interact_prompt,
+    );
+    apply_live_reticle_feedback_to_hud_state(&mut state, reticle_feedback);
+    state
+}
+
 /// Safe screen margin (stage px on `1280x720`) used when clamping off-screen 3D world-space
 /// mission waypoints onto `UI_HUD/HUD.swf`'s `"objective clip"` edge arrows (**UNVERIFIED**).
 pub const HUD_WAYPOINT_EDGE_MARGIN_STAGE_PX: f32 = 48.0;
@@ -1659,6 +1702,8 @@ struct DiscreteHudKey {
     world_waypoint_visible: bool,
     world_waypoint_optional: bool,
     xp_popups_summary: u64,
+    crosshair_spread_frame: Option<u32>,
+    active_hud_toast_id: Option<u64>,
 }
 
 /// Compact deterministic FNV-1a summary of active `(amount, age)` XP popups (capped at
@@ -1804,6 +1849,8 @@ impl DiscreteHudKey {
             world_waypoint_visible: wp_discrete.is_some(),
             world_waypoint_optional: wp_discrete.unwrap_or(false),
             xp_popups_summary: hash_xp_popups_summary(&state.xp_popups),
+            crosshair_spread_frame: state.crosshair_spread_frame,
+            active_hud_toast_id: state.hud_toasts.active().map(|t| t.id),
         }
     }
 }
@@ -1937,6 +1984,8 @@ fn hud_state_non_waypoint_differs(
     overlay: Option<&Bl2HudSkillClassOverlay>,
 ) -> bool {
     cur.crosshair_bloom != prev.crosshair_bloom
+        || cur.crosshair_spread_frame != prev.crosshair_spread_frame
+        || cur.hud_toasts.active() != prev.hud_toasts.active()
         || cur.skill_active_remaining != prev.skill_active_remaining
         || cur.skill_cooldown_remaining != prev.skill_cooldown_remaining
         || cur.bleedout_remaining != prev.bleedout_remaining
@@ -1985,6 +2034,7 @@ fn hud_has_active_animation(
             || d.is_hud_bootup_playing()
             || d.is_echo_closing()
             || d.has_active_transient_animation()
+            || d.hud_toast_queue().active().is_some()
     }) {
         return true;
     }
@@ -2028,6 +2078,7 @@ fn hud_has_active_animation(
                 || cur.echo_caller.as_ref().is_some_and(|e| e.active)
                 || cur.mission_fanfare.is_some()
                 || cur.hud_bootup.is_some_and(|b| b.active)
+                || cur.hud_toasts.active().is_some()
         }
         None => false,
     }
@@ -5344,6 +5395,36 @@ impl WindowedUiLayer {
         self.encode_with_bl2_ui(device, encoder, target, size, dt, hud, bl2_state, None)
     }
 
+    /// Enqueues a priority notification directly into the live [`Bl2HudDriver`]'s
+    /// [`crate::hud_movie::HudToastQueue`] (`_root.__ow_hud_toast`; Wave 13C live wire,
+    /// **UNVERIFIED** host stand-in).
+    pub fn push_hud_toast(
+        &mut self,
+        kind: crate::hud_movie::HudToastKind,
+        title: impl Into<String>,
+        detail: Option<String>,
+    ) -> Option<u64> {
+        let id = self.bl2_hud.as_mut()?.push_hud_toast(kind, title, detail)?;
+        self.hud_cache.invalidate();
+        Some(id)
+    }
+
+    /// Synchronizes `_root.__ow_hud_toast` immediately from the live [`Bl2HudDriver`]'s
+    /// [`crate::hud_movie::HudToastQueue`] (Wave 13C live wire; **UNVERIFIED**).
+    pub fn sync_hud_toast_queue_now(&mut self, allow_visible: bool) -> Result<(), String> {
+        let (Some(driver), Some(player)) = (self.bl2_hud.as_mut(), self.player.as_mut()) else {
+            return Ok(());
+        };
+        driver
+            .sync_hud_toast_queue(player, allow_visible)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Read-only access to the live [`Bl2HudDriver`]'s [`crate::hud_movie::HudToastQueue`], if mounted.
+    pub fn hud_toast_queue(&self) -> Option<&crate::hud_movie::HudToastQueue> {
+        self.bl2_hud.as_ref().map(Bl2HudDriver::hud_toast_queue)
+    }
+
     /// Loads `pending_bl2_inventory` into `self.player` (rewriting its stage rect to `1280x720`)
     /// and initializes [`Bl2InventoryDriver`] without stepping any boot ticks. Shared by both
     /// incremental [`Self::prewarm_inventory_step`] and on-open [`Self::ensure_inventory_loaded`]
@@ -6349,6 +6430,14 @@ impl WindowedUiLayer {
                 driver.set_mission_tracker_unlocked(self.mission_tracker_unlocked);
                 if let Err(e) = driver.sync_after_advance(player, state, advance_dt) {
                     self.last_error.get_or_insert_with(|| e.to_string());
+                }
+                if driver.hud_toast_queue().active().is_some() || state.hud_toasts.is_empty() {
+                    let allow_toast = state.hud_booted
+                        && !self.boss_intro_active
+                        && !driver.is_hud_bootup_playing();
+                    if let Err(e) = driver.sync_hud_toast_queue(player, allow_toast) {
+                        self.last_error.get_or_insert_with(|| e.to_string());
+                    }
                 }
                 if let Ok(post_cbs) = player.drain_callbacks(handle) {
                     step_callbacks = step_callbacks.saturating_add(post_cbs.len() as u64);

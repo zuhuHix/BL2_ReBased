@@ -48,6 +48,51 @@ const BARREL_HEAT_DECAY_PER_SEC: f32 = 0.28;
 /// Minimum barrel heat (`0.0..=1.0`) before sustained-burst heat smoke wisps emit (`UNVERIFIED`).
 const BARREL_HEAT_SMOKE_THRESHOLD: f32 = 0.42;
 
+/// Emission cadence (seconds) for continuous damaged-vehicle hood smoke/fire VFX (~12.5 Hz;
+/// **UNVERIFIED** host tuning).
+const VEHICLE_DAMAGE_VFX_INTERVAL_SEC: f32 = 0.08;
+
+/// Weak-liveness-pruned ABA-safe per-[`PlayDrawer`] Wave 13 runtime state (keyed by
+/// `Rc::as_ptr(&self.report) as usize` + `Weak<RefCell<PlayDrawReport>>`; **UNVERIFIED**).
+struct DrawerWave13Entry {
+    owner: std::rc::Weak<RefCell<PlayDrawReport>>,
+    hitmarker_kind: Option<crate::overlay::HitmarkerKind>,
+    reticle_feedback: Option<crate::weapon::ReticleFeedbackState>,
+    vehicle_damage_vfx: Vec<super::super::world_impl_b::VehicleDamageVfxSample>,
+    active_vehicle_telemetry: Option<crate::vehicles::VehicleDamageTelemetry>,
+    vehicle_vfx_accum_sec: f32,
+    last_bridged_toast_id: u64,
+    mirrored_hud_toasts: crate::hud_movie::HudToastQueue,
+    dispatched_vfx_counts: (usize, usize, usize, usize),
+    vehicle_vfx_counts: (usize, usize, usize),
+}
+
+impl DrawerWave13Entry {
+    fn new(report: &Rc<RefCell<PlayDrawReport>>) -> Self {
+        Self {
+            owner: Rc::downgrade(report),
+            hitmarker_kind: None,
+            reticle_feedback: None,
+            vehicle_damage_vfx: Vec::new(),
+            active_vehicle_telemetry: None,
+            vehicle_vfx_accum_sec: VEHICLE_DAMAGE_VFX_INTERVAL_SEC,
+            last_bridged_toast_id: 0,
+            mirrored_hud_toasts: crate::hud_movie::HudToastQueue::new(),
+            dispatched_vfx_counts: (0, 0, 0, 0),
+            vehicle_vfx_counts: (0, 0, 0),
+        }
+    }
+
+    fn is_live_for(&self, report: &Rc<RefCell<PlayDrawReport>>) -> bool {
+        self.owner.strong_count() > 0 && std::ptr::eq(self.owner.as_ptr(), Rc::as_ptr(report))
+    }
+}
+
+thread_local! {
+    static WAVE13_DRAWER_STATE_MAP: RefCell<BTreeMap<usize, DrawerWave13Entry>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
 static DRAWER_WAVE9C_STATES: OnceLock<std::sync::Mutex<BTreeMap<usize, DrawerWave9cState>>> =
     OnceLock::new();
 
@@ -2979,19 +3024,30 @@ impl PlayDrawer {
     }
 
     /// Builds the live [`crate::hud_movie::VehicleHudState`] when seated in a vehicle, preferring
-    /// rich bridged state (turret heat, seat role) and falling back to `driving_vehicle_hud`
-    /// (`UNVERIFIED`).
+    /// rich bridged state (turret heat, seat role) and falling back to `driving_vehicle_hud`,
+    /// highlighting critical eject warning pulse when active (`UNVERIFIED`).
     pub fn build_live_vehicle_hud_state(&self) -> Option<crate::hud_movie::VehicleHudState> {
-        resolve_live_vehicle_hud_state(
+        let mut hud = resolve_live_vehicle_hud_state(
             self.bridged_vehicle_hud.as_ref(),
             self.driving_vehicle_hud.as_ref(),
-        )
+        )?;
+        if let Some(telem) = self.active_vehicle_damage_telemetry()
+            && telem.eject_warning_active
+            && telem.eject_warning_pulse_01.is_finite()
+            && telem.eject_warning_pulse_01 > 0.5
+        {
+            hud.exit_prompt = "[E] EJECT NOW!".to_string();
+        }
+        Some(hud)
     }
 
     /// Builds the live [`crate::hud_movie::Bl2HudState`] from the most recent snapshot including
-    /// [`crate::hud_movie::Bl2HudState::with_vehicle`] when driving an Outrunner (`UNVERIFIED`).
+    /// [`crate::hud_movie::Bl2HudState::with_vehicle`] when driving an Outrunner, live weapon
+    /// [`crate::weapon::ReticleFeedbackState`] via [`crate::hud_movie::Bl2HudState::apply_reticle_feedback`],
+    /// and mirrored live [`crate::hud_movie::HudToastQueue`] (`UNVERIFIED`).
     pub fn build_live_bl2_hud_state(&self) -> crate::hud_movie::Bl2HudState {
-        let mut st = build_bl2_hud_state_from_snapshot(
+        let reticle = self.last_reticle_feedback();
+        let mut st = super::super::ui_layer::build_bl2_hud_state_from_snapshot_with_reticle(
             self.hud.as_ref(),
             self.loadout_hud.as_ref(),
             self.mission_tracker.as_ref(),
@@ -3001,6 +3057,7 @@ impl PlayDrawer {
             self.status_toast.as_deref(),
             self.injured_tip.as_deref(),
             self.interact_prompt.as_deref(),
+            reticle.as_ref(),
         )
         .with_vehicle(self.build_live_vehicle_hud_state());
         if let Some((cur, max)) = self.grenade_counts {
@@ -3009,7 +3066,198 @@ impl PlayDrawer {
         }
         st.level_up_count = self.level_up_count;
         st.hud_booted = self.hud_booted;
+        if let Some(toasts) = self.cloned_mirrored_hud_toasts() {
+            st.hud_toasts = toasts;
+        }
         st
+    }
+
+    fn with_wave13_drawer_mut<R>(&self, f: impl FnOnce(&mut DrawerWave13Entry) -> R) -> R {
+        let key = Rc::as_ptr(&self.report) as usize;
+        WAVE13_DRAWER_STATE_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, entry| entry.owner.strong_count() > 0);
+            let needs_fresh = guard
+                .get(&key)
+                .is_none_or(|entry| !entry.is_live_for(&self.report));
+            if needs_fresh {
+                guard.insert(key, DrawerWave13Entry::new(&self.report));
+            }
+            let entry = guard
+                .entry(key)
+                .or_insert_with(|| DrawerWave13Entry::new(&self.report));
+            f(entry)
+        })
+    }
+
+    fn with_wave13_drawer_ref<R>(&self, f: impl FnOnce(Option<&DrawerWave13Entry>) -> R) -> R {
+        let key = Rc::as_ptr(&self.report) as usize;
+        WAVE13_DRAWER_STATE_MAP.with(|map| {
+            let guard = map.borrow();
+            let live = guard
+                .get(&key)
+                .filter(|entry| entry.is_live_for(&self.report));
+            f(live)
+        })
+    }
+
+    fn cloned_mirrored_hud_toasts(&self) -> Option<crate::hud_movie::HudToastQueue> {
+        self.with_wave13_drawer_ref(|entry| {
+            entry
+                .filter(|e| !e.mirrored_hud_toasts.is_empty())
+                .map(|e| e.mirrored_hud_toasts.clone())
+        })
+    }
+
+    /// Ingests one Wave 13 bridge frame from [`PlayWorld::step`] into this drawer: dispatches
+    /// riot-shield / Tesla / MIRV / Bouncing Betty VFX into `self.vfx_state`, forwards rising-edge
+    /// deduplicated HUD toasts into [`WindowedUiLayer`] / [`crate::hud_movie::Bl2HudDriver`], and
+    /// caches live hitmarker kind, reticle feedback, and vehicle damage telemetry (**UNVERIFIED**).
+    pub(super) fn ingest_wave13_bridge_frame(
+        &mut self,
+        frame: super::super::world_impl_b::Wave13BridgeFrame,
+    ) {
+        let (riot, tesla, mirv, betty) =
+            super::draw_world::dispatch_wave13_vfx_events(&mut self.vfx_state, &frame.vfx_events);
+        let mut to_push_ui: Vec<(crate::hud_movie::HudToastKind, String, Option<String>)> =
+            Vec::new();
+        self.with_wave13_drawer_mut(|entry| {
+            entry.dispatched_vfx_counts.0 = entry.dispatched_vfx_counts.0.saturating_add(riot);
+            entry.dispatched_vfx_counts.1 = entry.dispatched_vfx_counts.1.saturating_add(tesla);
+            entry.dispatched_vfx_counts.2 = entry.dispatched_vfx_counts.2.saturating_add(mirv);
+            entry.dispatched_vfx_counts.3 = entry.dispatched_vfx_counts.3.saturating_add(betty);
+            entry.hitmarker_kind = frame.hitmarker_kind;
+            if frame.reticle_feedback.is_some() {
+                entry.reticle_feedback = frame.reticle_feedback;
+            }
+            entry.vehicle_damage_vfx = frame.vehicle_damage_vfx;
+            entry.active_vehicle_telemetry = frame.active_vehicle_telemetry;
+            for toast in frame.new_hud_toasts {
+                if toast.id <= entry.last_bridged_toast_id {
+                    continue;
+                }
+                entry.last_bridged_toast_id = toast.id;
+                let _ = entry.mirrored_hud_toasts.push(
+                    toast.kind,
+                    toast.title.clone(),
+                    toast.detail.clone(),
+                );
+                to_push_ui.push((toast.kind, toast.title, toast.detail));
+            }
+        });
+        if let Some(ui) = self.ui.as_mut() {
+            for (kind, title, detail) in to_push_ui {
+                let _ = ui.push_hud_toast(kind, title, detail);
+            }
+        }
+    }
+
+    /// Ticks mirrored HUD toasts and emits paced vehicle damage smoke/fire/eject-warning VFX into
+    /// `self.vfx_state` (**UNVERIFIED** host stand-in).
+    pub(super) fn tick_wave13_drawer_vfx(&mut self, dt_sec: f32, hitmarker_cleared: bool) {
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.min(0.25)
+        } else {
+            0.0
+        };
+        let samples_to_emit = self.with_wave13_drawer_mut(|entry| {
+            if hitmarker_cleared {
+                entry.hitmarker_kind = None;
+            }
+            if dt > 0.0 {
+                entry.mirrored_hud_toasts.tick(dt);
+            }
+            if entry.vehicle_damage_vfx.is_empty() {
+                entry.vehicle_vfx_accum_sec = VEHICLE_DAMAGE_VFX_INTERVAL_SEC;
+                return Vec::new();
+            }
+            entry.vehicle_vfx_accum_sec += dt;
+            if entry.vehicle_vfx_accum_sec >= VEHICLE_DAMAGE_VFX_INTERVAL_SEC {
+                entry.vehicle_vfx_accum_sec = 0.0;
+                entry.vehicle_damage_vfx.clone()
+            } else {
+                Vec::new()
+            }
+        });
+        if samples_to_emit.is_empty() {
+            return;
+        }
+        let mut smoke_n = 0usize;
+        let mut fire_n = 0usize;
+        let mut pulse_n = 0usize;
+        for sample in &samples_to_emit {
+            let (s, f, p) =
+                super::draw_world::emit_vehicle_damage_telemetry_vfx(&mut self.vfx_state, sample);
+            smoke_n += usize::from(s);
+            fire_n += usize::from(f);
+            pulse_n += usize::from(p);
+        }
+        if smoke_n > 0 || fire_n > 0 || pulse_n > 0 {
+            self.with_wave13_drawer_mut(|entry| {
+                entry.vehicle_vfx_counts.0 = entry.vehicle_vfx_counts.0.saturating_add(smoke_n);
+                entry.vehicle_vfx_counts.1 = entry.vehicle_vfx_counts.1.saturating_add(fire_n);
+                entry.vehicle_vfx_counts.2 = entry.vehicle_vfx_counts.2.saturating_add(pulse_n);
+            });
+        }
+    }
+
+    /// Active live [`crate::overlay::HitmarkerKind`] drained from `PlayWorld` (`None` when idle).
+    pub fn active_hitmarker_kind(&self) -> Option<crate::overlay::HitmarkerKind> {
+        let hm = self.hitmarker.as_ref()?;
+        self.with_wave13_drawer_ref(|entry| entry.and_then(|e| e.hitmarker_kind))
+            .or_else(|| Some(hm.default_kind()))
+    }
+
+    /// Most recent live [`crate::weapon::ReticleFeedbackState`] drained from `PlayWorld`.
+    pub fn last_reticle_feedback(&self) -> Option<crate::weapon::ReticleFeedbackState> {
+        self.with_wave13_drawer_ref(|entry| entry.and_then(|e| e.reticle_feedback))
+    }
+
+    /// Most recent occupied vehicle [`crate::vehicles::VehicleDamageTelemetry`] drained from `PlayWorld`.
+    pub fn active_vehicle_damage_telemetry(&self) -> Option<crate::vehicles::VehicleDamageTelemetry> {
+        self.with_wave13_drawer_ref(|entry| entry.and_then(|e| e.active_vehicle_telemetry))
+    }
+
+    /// Cumulative Wave 13 VFX events dispatched live into `self.vfx_state`:
+    /// `(riot_shield_deflect, tesla_arc_pulse, mirv_split_burst, bouncing_betty_pulse)`.
+    pub fn wave13_dispatched_vfx_counts(&self) -> (usize, usize, usize, usize) {
+        self.with_wave13_drawer_ref(|entry| entry.map_or((0, 0, 0, 0), |e| e.dispatched_vfx_counts))
+    }
+
+    /// Cumulative damaged-vehicle VFX emissions dispatched live into `self.vfx_state`:
+    /// `(smoke_plumes, fire_wisps, eject_warning_pulses)`.
+    pub fn wave13_vehicle_vfx_counts(&self) -> (usize, usize, usize) {
+        self.with_wave13_drawer_ref(|entry| entry.map_or((0, 0, 0), |e| e.vehicle_vfx_counts))
+    }
+
+    /// Enqueues a priority HUD toast directly into this drawer's mirrored queue and attached
+    /// [`WindowedUiLayer`] / [`crate::hud_movie::Bl2HudDriver`] (**UNVERIFIED** host stand-in).
+    pub fn push_hud_toast(
+        &mut self,
+        kind: crate::hud_movie::HudToastKind,
+        title: impl Into<String>,
+        detail: Option<String>,
+    ) -> Option<u64> {
+        let title_str = title.into();
+        let id = self.with_wave13_drawer_mut(|entry| {
+            entry
+                .mirrored_hud_toasts
+                .push(kind, title_str.clone(), detail.clone())
+        });
+        if let Some(ui) = self.ui.as_mut() {
+            let _ = ui.push_hud_toast(kind, title_str, detail);
+        }
+        id
+    }
+
+    /// Number of live (non-dropped) per-drawer Wave 13 state entries on the current thread after
+    /// pruning dead `Weak` owners (**UNVERIFIED** diagnostic helper).
+    pub fn live_wave13_drawer_state_entries() -> usize {
+        WAVE13_DRAWER_STATE_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, entry| entry.owner.strong_count() > 0);
+            guard.len()
+        })
     }
 
     /// Read-only access to the drawer's manufacturer-tuned [`crate::viewmodel::FiringGlowImpulse`].
@@ -3857,6 +4105,9 @@ impl PlayDrawer {
         let (resolved_scope_overlay, resolved_scope_hide_vm) = self.resolve_scoped_ads_handoff();
         let boss_intro_active_for_shot = self.boss_intro_card.is_some();
         let _ = self.sync_actor_status_visuals_from_bridge(0.0);
+        let w13_reticle = self.last_reticle_feedback();
+        let w13_veh_hud = self.build_live_vehicle_hud_state();
+        let w13_toasts = self.cloned_mirrored_hud_toasts();
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         let maya_elapsed_secs = self.vfx_sim_time.as_secs_f32();
         let maya_stage_config = self.maya_stage_config;
@@ -3912,7 +4163,7 @@ impl PlayDrawer {
             .as_ref()
             .is_some_and(WindowedUiLayer::has_bl2_hud)
             .then(|| {
-                let mut st = build_bl2_hud_state_from_snapshot(
+                let mut st = super::super::ui_layer::build_bl2_hud_state_from_snapshot_with_reticle(
                     hud,
                     loadout_hud,
                     self.mission_tracker.as_ref(),
@@ -3922,14 +4173,15 @@ impl PlayDrawer {
                     self.status_toast.as_deref(),
                     self.injured_tip.as_deref(),
                     self.interact_prompt.as_deref(),
+                    w13_reticle.as_ref(),
                 )
-                .with_vehicle(resolve_live_vehicle_hud_state(
-                    self.bridged_vehicle_hud.as_ref(),
-                    self.driving_vehicle_hud.as_ref(),
-                ));
+                .with_vehicle(w13_veh_hud.clone());
                 if let Some((cur, max)) = self.grenade_counts {
                     st.grenades = cur.min(max);
                     st.grenades_max = max;
+                }
+                if let Some(ref toasts) = w13_toasts {
+                    st.hud_toasts = toasts.clone();
                 }
                 st.level_up_count = self.level_up_count;
                 // Decouple crosshair/ammo HUD from 3D weapon mesh readiness: authoritative
@@ -4529,7 +4781,10 @@ impl PlayDrawer {
                 && !boss_card_active
                 && let Some(ref hm) = self.hitmarker
             {
-                wd3.push_hitmarker(size, hm);
+                let hm_kind = self
+                    .active_hitmarker_kind()
+                    .unwrap_or_else(|| hm.default_kind());
+                wd3.push_hitmarker_with_kind(size, hm, hm_kind);
             }
             if !bl2_hud_ready && !boss_card_active && !self.directional_damage.is_empty() {
                 wd3.push_directional_damage(size, &self.directional_damage);

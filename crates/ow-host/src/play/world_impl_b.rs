@@ -1,10 +1,685 @@
 use super::*;
+use crate::hud_movie::HudToastKind;
 use crate::loadout::{
     AbsorbBulletResult, BoosterDropDescriptor, SpikeMeleeReturn, eval_absorb_incoming_bullet,
     eval_booster_shield_drop, eval_spike_melee_return,
 };
+use crate::overlay::HitmarkerKind;
+
+// ---------------------------------------------------------------------------------------------
+// Wave 13C Live Integration Glue: Bounded, Weak-Pruned ABA-Safe Per-World & Bridge Side State
+//
+// AI-assisted (Antigravity / Gemini 4 Neon).
+// Keeps all Wave 13 live runtime wiring strictly inside disjoint owned files without modifying
+// `play/mod.rs` or `play/drawer/mod.rs` (`UNVERIFIED` host stand-in tunings).
+// ---------------------------------------------------------------------------------------------
+
+/// Hard upper bound on queued Wave 13 VFX events per [`PlayWorld`] / [`ActionBridge`] channel
+/// (`UNVERIFIED` host guardrail).
+pub(super) const MAX_PENDING_WAVE13_VFX_EVENTS: usize = 64;
+/// Hard upper bound on simultaneous active Booster Shield pickups tracked per [`PlayWorld`]
+/// (`UNVERIFIED` host guardrail).
+pub(super) const MAX_PENDING_SHIELD_BOOSTERS: usize = 8;
+/// Auto-collect walk-over radius (uu) for dropped Booster Shield pickups (`UNVERIFIED` host tuning).
+pub(super) const SHIELD_BOOSTER_PICKUP_RADIUS_UU: f64 = 128.0;
+/// Lifetime (seconds) before an uncollected Booster Shield pickup despawns (`UNVERIFIED` host tuning).
+pub(super) const SHIELD_BOOSTER_LIFETIME_SEC: f32 = 12.0;
+/// Hard upper bound on queued HUD toast forwards per bridge frame (`UNVERIFIED` host guardrail).
+const MAX_BRIDGED_HUD_TOASTS: usize = 32;
+/// Hard upper bound on deployed vehicle damage VFX samples per bridge frame (`UNVERIFIED`).
+pub(super) const MAX_VEHICLE_DAMAGE_VFX_SAMPLES: usize = 8;
+/// Hard upper bound on bridge side-channel entries across live [`ActionBridge`] instances.
+const MAX_WAVE13_BRIDGE_ENTRIES: usize = 128;
+
+/// Bounded Wave 13 live VFX event drained from [`PlayWorld`] into [`VfxState`]
+/// (riot-shield deflect sparks, Tesla arc pulses, MIRV cluster split bursts, Bouncing Betty
+/// horizontal pulse rings; **UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Wave13VfxEvent {
+    RiotShieldDeflect {
+        hit_pos: [f32; 3],
+        shield_normal: [f32; 3],
+    },
+    TeslaArcPulse {
+        center: [f32; 3],
+        radius_uu: f32,
+    },
+    MirvSplitBurst {
+        apex_pos: [f32; 3],
+        child_count: usize,
+    },
+    BouncingBettyPulse {
+        center: [f32; 3],
+        yaw_rad: f32,
+        element: VfxElement,
+    },
+}
+
+/// One rising-edge deduplicated HUD toast forwarded from [`PlayWorld`] to [`PlayDrawer`] /
+/// [`crate::hud_movie::Bl2HudDriver`] (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BridgedHudToast {
+    pub id: u64,
+    pub kind: HudToastKind,
+    pub title: String,
+    pub detail: Option<String>,
+}
+
+/// Live vehicle damage smoke/fire/eject-warning VFX sample bridged to [`PlayDrawer`]
+/// (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct VehicleDamageVfxSample {
+    pub hood_pos_uu: [f32; 3],
+    pub velocity_uu_s: [f32; 3],
+    pub telemetry: crate::vehicles::VehicleDamageTelemetry,
+}
+
+/// Active dropped Booster Shield pickup awaiting player walk-over collection
+/// (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct ActiveShieldBoosterPickup {
+    pos: [f64; 3],
+    restore_amount: f32,
+    remaining_lifetime_s: f32,
+}
+
+/// Per-frame Wave 13 bridge payload transferred from [`PlayWorld::step`] to [`PlayDrawer::update`]
+/// via `wave5_bridge_key(bridge)` (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Default)]
+pub(super) struct Wave13BridgeFrame {
+    pub vfx_events: Vec<Wave13VfxEvent>,
+    pub hitmarker_kind: Option<HitmarkerKind>,
+    pub reticle_feedback: Option<crate::weapon::ReticleFeedbackState>,
+    pub new_hud_toasts: Vec<BridgedHudToast>,
+    pub vehicle_damage_vfx: Vec<VehicleDamageVfxSample>,
+    pub active_vehicle_telemetry: Option<crate::vehicles::VehicleDamageTelemetry>,
+}
+
+struct Wave13WorldEntry {
+    owner: std::rc::Weak<RefCell<crate::missions_movie::MissionTurnInState>>,
+    prev_sim_time_sec: f32,
+    booster_last_drop_time_s: f64,
+    pending_boosters: std::collections::VecDeque<ActiveShieldBoosterPickup>,
+    active_hitmarker_kind: Option<HitmarkerKind>,
+    last_hitmarker_sim_time_sec: f32,
+    pending_vfx_events: std::collections::VecDeque<Wave13VfxEvent>,
+    next_forward_toast_id: u64,
+    last_seen_queue_toast_id: u64,
+    last_discovery_toast_key: Option<(u64, String)>,
+    pending_toast_forwards: std::collections::VecDeque<BridgedHudToast>,
+}
+
+impl Wave13WorldEntry {
+    fn new(handle: &MissionTurnInHandle, sim_time_sec: f32) -> Self {
+        Self {
+            owner: Rc::downgrade(handle),
+            prev_sim_time_sec: if sim_time_sec.is_finite() { sim_time_sec } else { 0.0 },
+            booster_last_drop_time_s: -1.0,
+            pending_boosters: std::collections::VecDeque::new(),
+            active_hitmarker_kind: None,
+            last_hitmarker_sim_time_sec: -1.0,
+            pending_vfx_events: std::collections::VecDeque::new(),
+            next_forward_toast_id: 1,
+            last_seen_queue_toast_id: 0,
+            last_discovery_toast_key: None,
+            pending_toast_forwards: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn is_live_for(&self, handle: &MissionTurnInHandle) -> bool {
+        self.owner.strong_count() > 0 && std::ptr::eq(self.owner.as_ptr(), Rc::as_ptr(handle))
+    }
+
+    fn reset_for_rewind(&mut self, sim_time_sec: f32) {
+        self.prev_sim_time_sec = if sim_time_sec.is_finite() { sim_time_sec } else { 0.0 };
+        self.booster_last_drop_time_s = -1.0;
+        self.pending_boosters.clear();
+        self.active_hitmarker_kind = None;
+        self.last_hitmarker_sim_time_sec = -1.0;
+        self.pending_vfx_events.clear();
+    }
+}
+
+thread_local! {
+    static WAVE13_WORLD_STATE_MAP: RefCell<BTreeMap<usize, Wave13WorldEntry>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+static WAVE13_BRIDGE_CHANNELS: std::sync::OnceLock<
+    std::sync::Mutex<BTreeMap<usize, Wave13BridgeFrame>>,
+> = std::sync::OnceLock::new();
+
+pub(super) fn publish_wave13_bridge_frame(bridge: &ActionBridge, frame: Wave13BridgeFrame) {
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE13_BRIDGE_CHANNELS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        if !guard.contains_key(&key)
+            && guard.len() >= MAX_WAVE13_BRIDGE_ENTRIES
+            && let Some(&oldest) = guard.keys().next()
+        {
+            guard.remove(&oldest);
+        }
+        let entry = guard.entry(key).or_default();
+        for ev in frame.vfx_events {
+            if entry.vfx_events.len() >= MAX_PENDING_WAVE13_VFX_EVENTS {
+                entry.vfx_events.remove(0);
+            }
+            entry.vfx_events.push(ev);
+        }
+        for toast in frame.new_hud_toasts {
+            if entry.new_hud_toasts.len() >= MAX_BRIDGED_HUD_TOASTS {
+                entry.new_hud_toasts.remove(0);
+            }
+            entry.new_hud_toasts.push(toast);
+        }
+        entry.hitmarker_kind = frame.hitmarker_kind;
+        entry.reticle_feedback = frame.reticle_feedback;
+        entry.vehicle_damage_vfx = frame.vehicle_damage_vfx;
+        entry.active_vehicle_telemetry = frame.active_vehicle_telemetry;
+    }
+}
+
+pub(super) fn take_wave13_bridge_frame(bridge: &ActionBridge) -> Option<Wave13BridgeFrame> {
+    let key = wave5_bridge_key(bridge);
+    let map = WAVE13_BRIDGE_CHANNELS.get()?;
+    let mut guard = map.lock().ok()?;
+    let entry = guard.get_mut(&key)?;
+    let out = Wave13BridgeFrame {
+        vfx_events: std::mem::take(&mut entry.vfx_events),
+        hitmarker_kind: entry.hitmarker_kind,
+        reticle_feedback: entry.reticle_feedback,
+        new_hud_toasts: std::mem::take(&mut entry.new_hud_toasts),
+        vehicle_damage_vfx: entry.vehicle_damage_vfx.clone(),
+        active_vehicle_telemetry: entry.active_vehicle_telemetry,
+    };
+    Some(out)
+}
+
+fn damage_element_to_vfx_w13(elem: DamageElement) -> VfxElement {
+    match elem {
+        DamageElement::Normal => VfxElement::Kinetic,
+        DamageElement::Fire => VfxElement::Fire,
+        DamageElement::Shock => VfxElement::Shock,
+        DamageElement::Corrosive => VfxElement::Corrosive,
+        DamageElement::Slag => VfxElement::Slag,
+        DamageElement::Explosive => VfxElement::Explosive,
+    }
+}
+
+fn hitmarker_kind_priority(kind: HitmarkerKind) -> u8 {
+    match kind {
+        HitmarkerKind::Crit => 3,
+        HitmarkerKind::Shield => 2,
+        HitmarkerKind::Normal => 1,
+        HitmarkerKind::Blocked => 0,
+    }
+}
 
 impl PlayWorld {
+    /// Stable move-safe key for this world's `Weak`-pruned Wave 13 side-state entry.
+    fn wave13_state_key(&self) -> usize {
+        Rc::as_ptr(&self.mission_turn_in) as usize
+    }
+
+    /// Executes `f` with mutable access to this world's `Weak`-liveness-pruned ABA-safe Wave 13
+    /// runtime state, pruning dropped worlds automatically.
+    fn with_wave13_state_mut<R>(&self, f: impl FnOnce(&mut Wave13WorldEntry) -> R) -> R {
+        let key = self.wave13_state_key();
+        let now_s = if self.sim_time_sec.is_finite() {
+            self.sim_time_sec
+        } else {
+            0.0
+        };
+        WAVE13_WORLD_STATE_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, entry| entry.owner.strong_count() > 0);
+            let needs_fresh = guard
+                .get(&key)
+                .is_none_or(|entry| !entry.is_live_for(&self.mission_turn_in));
+            if needs_fresh {
+                guard.insert(key, Wave13WorldEntry::new(&self.mission_turn_in, now_s));
+            }
+            let entry = guard
+                .entry(key)
+                .or_insert_with(|| Wave13WorldEntry::new(&self.mission_turn_in, now_s));
+            if now_s + 1e-4 < entry.prev_sim_time_sec {
+                entry.reset_for_rewind(now_s);
+            } else {
+                entry.prev_sim_time_sec = now_s;
+            }
+            f(entry)
+        })
+    }
+
+    /// Executes `f` with read-only access to this world's live Wave 13 state if present.
+    fn with_wave13_state_ref<R>(&self, f: impl FnOnce(Option<&Wave13WorldEntry>) -> R) -> R {
+        let key = self.wave13_state_key();
+        WAVE13_WORLD_STATE_MAP.with(|map| {
+            let guard = map.borrow();
+            let live = guard
+                .get(&key)
+                .filter(|entry| entry.is_live_for(&self.mission_turn_in));
+            f(live)
+        })
+    }
+
+    /// Returns the number of live (non-dropped) per-world Wave 13 runtime entries tracked on the
+    /// current thread after pruning dead `Weak` owners (**UNVERIFIED** diagnostic helper).
+    pub fn live_wave13_world_state_entries() -> usize {
+        WAVE13_WORLD_STATE_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, entry| entry.owner.strong_count() > 0);
+            guard.len()
+        })
+    }
+
+    /// Returns the live [`crate::weapon::ReticleFeedbackState`] computed from `self.gun` and
+    /// `self.ads_state` so Hyperion reverse-bloom and weapon spread drive the HUD crosshair
+    /// (**UNVERIFIED** host stand-in).
+    pub fn live_reticle_feedback(&self) -> crate::weapon::ReticleFeedbackState {
+        self.gun.reticle_feedback_with_ads(&self.ads_state)
+    }
+
+    /// Returns the active [`HitmarkerKind`] (`Normal`, `Crit`, `Shield`, or `Blocked`) while a
+    /// hitmarker is visible on this world, or `None` when expired (**UNVERIFIED** host stand-in).
+    pub fn active_hitmarker_kind(&self) -> Option<HitmarkerKind> {
+        let (hm, rem) = self.hitmarker?;
+        if !rem.is_finite() || rem <= 0.0 {
+            return None;
+        }
+        self.with_wave13_state_ref(|entry| entry.and_then(|e| e.active_hitmarker_kind))
+            .or_else(|| Some(hm.default_kind()))
+    }
+
+    /// Clears the cached [`HitmarkerKind`] when `self.hitmarker` expires (`UNVERIFIED`).
+    pub(super) fn clear_active_hitmarker_kind(&mut self) {
+        self.with_wave13_state_mut(|entry| {
+            entry.active_hitmarker_kind = None;
+        });
+    }
+
+    /// Evaluates equipped Booster Shield drop cooldown & enqueues a bounded pickup near the player
+    /// when shield damage triggers a drop (**UNVERIFIED** host stand-in).
+    pub(super) fn try_drop_booster_shield_live(
+        &mut self,
+        roll_01: f32,
+    ) -> Option<BoosterDropDescriptor> {
+        let last_drop_s = self.with_wave13_state_mut(|entry| entry.booster_last_drop_time_s);
+        let (desc, next_last_s) = self.try_booster_shield_drop(roll_01, last_drop_s)?;
+        if !desc.restore_amount.is_finite() || desc.restore_amount <= 0.0 {
+            return None;
+        }
+        let yaw_rad = f64::from(self.mover.view.yaw) * (std::f64::consts::TAU / 65536.0);
+        let base_loc = if self.mover.location.iter().all(|c| c.is_finite()) {
+            self.mover.location
+        } else {
+            [0.0, 0.0, 0.0]
+        };
+        let drop_pos = [
+            base_loc[0] + cos_f64(yaw_rad) * 44.0,
+            base_loc[1] + sin_f64(yaw_rad) * 44.0,
+            base_loc[2],
+        ];
+        self.with_wave13_state_mut(|entry| {
+            entry.booster_last_drop_time_s = next_last_s;
+            if entry.pending_boosters.len() >= MAX_PENDING_SHIELD_BOOSTERS {
+                entry.pending_boosters.pop_front();
+            }
+            entry.pending_boosters.push_back(ActiveShieldBoosterPickup {
+                pos: drop_pos,
+                restore_amount: desc.restore_amount,
+                remaining_lifetime_s: SHIELD_BOOSTER_LIFETIME_SEC,
+            });
+        });
+        self.push_audio_cue(PlayAudioCue::InventoryDrop);
+        Some(desc)
+    }
+
+    /// Ticks active Booster Shield pickups and auto-collects any within
+    /// [`SHIELD_BOOSTER_PICKUP_RADIUS_UU`] while the player is alive with damaged shields,
+    /// calling [`Self::apply_booster_shield_restore`] (**UNVERIFIED** host stand-in).
+    pub(super) fn step_and_collect_shield_boosters(&mut self, dt_sec: f32) -> f32 {
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.min(0.25)
+        } else {
+            0.0
+        };
+        let can_collect = self.host_down.phase() == DownPhase::Alive
+            && !self.vehicles.is_driving()
+            && self.host_max_shield.is_finite()
+            && self.host_max_shield > 0.0
+            && self.host_shield.is_finite()
+            && self.host_shield < self.host_max_shield - 1e-3
+            && self.mover.location.iter().all(|c| c.is_finite());
+        let player_loc = self.mover.location;
+        let max_r2 = SHIELD_BOOSTER_PICKUP_RADIUS_UU * SHIELD_BOOSTER_PICKUP_RADIUS_UU;
+        let mut to_restore: Vec<f32> = Vec::new();
+        self.with_wave13_state_mut(|entry| {
+            let mut remaining = std::collections::VecDeque::with_capacity(entry.pending_boosters.len());
+            let mut virtual_shield = self.host_shield;
+            while let Some(mut pickup) = entry.pending_boosters.pop_front() {
+                pickup.remaining_lifetime_s -= dt;
+                if !pickup.remaining_lifetime_s.is_finite() || pickup.remaining_lifetime_s <= 0.0 {
+                    continue;
+                }
+                let in_range = can_collect
+                    && virtual_shield < self.host_max_shield - 1e-3
+                    && pickup.pos.iter().all(|c| c.is_finite())
+                    && {
+                        let dx = pickup.pos[0] - player_loc[0];
+                        let dy = pickup.pos[1] - player_loc[1];
+                        let dz = pickup.pos[2] - player_loc[2];
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        d2.is_finite() && d2 <= max_r2
+                    };
+                if in_range {
+                    to_restore.push(pickup.restore_amount);
+                    virtual_shield = (virtual_shield + pickup.restore_amount).min(self.host_max_shield);
+                } else {
+                    remaining.push_back(pickup);
+                }
+            }
+            entry.pending_boosters = remaining;
+        });
+        let mut total_restored = 0.0_f32;
+        for amt in to_restore {
+            let gained = self.apply_booster_shield_restore(amt);
+            if gained > 0.0 {
+                total_restored += gained;
+            }
+        }
+        if total_restored > 0.0 {
+            self.push_audio_cue(PlayAudioCue::ShieldRechargeStart);
+            if let Some(hud) = self.last_hud.as_mut() {
+                hud.shield = Some(self.host_shield);
+                hud.max_shield = Some(self.host_max_shield);
+            }
+        }
+        total_restored
+    }
+
+    /// Collects any nearby dropped Booster Shield pickups immediately and returns total shield
+    /// restored (**UNVERIFIED** host stand-in).
+    pub fn collect_nearby_shield_boosters(&mut self) -> f32 {
+        self.step_and_collect_shield_boosters(0.0)
+    }
+
+    /// Number of uncollected Booster Shield pickups currently active for this world (`UNVERIFIED`).
+    pub fn pending_shield_booster_count(&self) -> usize {
+        self.with_wave13_state_ref(|entry| entry.map_or(0, |e| e.pending_boosters.len()))
+    }
+
+    /// Simulation timestamp (seconds) of the most recent Booster Shield drop, if any (`UNVERIFIED`).
+    pub fn last_booster_shield_drop_time_s(&self) -> Option<f64> {
+        self.with_wave13_state_ref(|entry| {
+            entry.and_then(|e| (e.booster_last_drop_time_s >= 0.0).then_some(e.booster_last_drop_time_s))
+        })
+    }
+
+    /// Queues one bounded Wave 13 live VFX event for [`PlayDrawer`] consumption (`UNVERIFIED`).
+    pub(super) fn push_wave13_vfx_event(&mut self, ev: Wave13VfxEvent) {
+        self.with_wave13_state_mut(|entry| {
+            if entry.pending_vfx_events.len() >= MAX_PENDING_WAVE13_VFX_EVENTS {
+                entry.pending_vfx_events.pop_front();
+            }
+            entry.pending_vfx_events.push_back(ev);
+        });
+    }
+
+    /// Drains all queued Wave 13 live VFX events from this world (`UNVERIFIED`).
+    pub(super) fn drain_pending_wave13_vfx_events(&mut self) -> Vec<Wave13VfxEvent> {
+        self.with_wave13_state_mut(|entry| entry.pending_vfx_events.drain(..).collect())
+    }
+
+    /// Returns per-kind pending Wave 13 VFX counts
+    /// `(riot_shield_deflect, tesla_arc_pulse, mirv_split_burst, bouncing_betty_pulse)` (`UNVERIFIED`).
+    pub fn pending_wave13_vfx_counts(&self) -> (usize, usize, usize, usize) {
+        self.with_wave13_state_ref(|entry| {
+            let Some(e) = entry else {
+                return (0, 0, 0, 0);
+            };
+            let mut riot = 0usize;
+            let mut tesla = 0usize;
+            let mut mirv = 0usize;
+            let mut betty = 0usize;
+            for ev in &e.pending_vfx_events {
+                match ev {
+                    Wave13VfxEvent::RiotShieldDeflect { .. } => riot += 1,
+                    Wave13VfxEvent::TeslaArcPulse { .. } => tesla += 1,
+                    Wave13VfxEvent::MirvSplitBurst { .. } => mirv += 1,
+                    Wave13VfxEvent::BouncingBettyPulse { .. } => betty += 1,
+                }
+            }
+            (riot, tesla, mirv, betty)
+        })
+    }
+
+    /// Drains all queued Wave 13 live VFX events directly into `vfx` (helper for headless/E2E
+    /// verification without a windowed [`PlayDrawer`]; **UNVERIFIED**).
+    pub fn drain_pending_wave13_vfx_into(&mut self, vfx: &mut VfxState) -> usize {
+        let events = self.drain_pending_wave13_vfx_events();
+        let mut dispatched = 0usize;
+        for ev in events {
+            let ok = match ev {
+                Wave13VfxEvent::RiotShieldDeflect {
+                    hit_pos,
+                    shield_normal,
+                } => vfx.spawn_riot_shield_deflect_fx(hit_pos, shield_normal),
+                Wave13VfxEvent::TeslaArcPulse { center, radius_uu } => {
+                    vfx.spawn_tesla_arc_pulse_fx(center, radius_uu)
+                }
+                Wave13VfxEvent::MirvSplitBurst {
+                    apex_pos,
+                    child_count,
+                } => vfx.spawn_mirv_split_burst_fx(apex_pos, child_count),
+                Wave13VfxEvent::BouncingBettyPulse {
+                    center,
+                    yaw_rad,
+                    element,
+                } => vfx.spawn_bouncing_betty_pulse_fx(center, yaw_rad, element),
+            };
+            if ok {
+                dispatched += 1;
+            }
+        }
+        dispatched
+    }
+
+    /// Records a newly triggered HUD toast for rising-edge forwarding to `PlayDrawer` / `Bl2HudDriver`.
+    fn record_forwarded_hud_toast(
+        &mut self,
+        queue_item_id: Option<u64>,
+        kind: HudToastKind,
+        title: String,
+        detail: Option<String>,
+    ) -> u64 {
+        self.with_wave13_state_mut(|entry| {
+            if let Some(qid) = queue_item_id {
+                if qid <= entry.last_seen_queue_toast_id {
+                    return 0;
+                }
+                entry.last_seen_queue_toast_id = qid;
+            }
+            let fid = entry.next_forward_toast_id;
+            entry.next_forward_toast_id = entry.next_forward_toast_id.saturating_add(1);
+            if entry.pending_toast_forwards.len() >= MAX_BRIDGED_HUD_TOASTS {
+                entry.pending_toast_forwards.pop_front();
+            }
+            entry.pending_toast_forwards.push_back(BridgedHudToast {
+                id: fid,
+                kind,
+                title,
+                detail,
+            });
+            fid
+        })
+    }
+
+    /// Stages a Level Up toast once for live `PlayDrawer` / `Bl2HudDriver::push_hud_toast`
+    /// delivery without preempting `BadassRank` on `self.hud_toast_queue` when a single kill both
+    /// levels up and completes a challenge (**UNVERIFIED** host stand-in).
+    pub(super) fn push_live_hud_toast_level_up(&mut self, new_level: u32) -> Option<u64> {
+        let lvl = new_level.max(1);
+        let fid = self.record_forwarded_hud_toast(
+            None,
+            HudToastKind::LevelUp,
+            format!("LEVEL {lvl}!"),
+            Some("+1 Skill Point".to_string()),
+        );
+        (fid > 0).then_some(fid)
+    }
+
+    /// Enqueues a Badass Rank Up toast into `self.hud_toast_queue` and stages it once for live HUD
+    /// driver delivery (**UNVERIFIED** host stand-in).
+    pub(super) fn push_live_hud_toast_badass_rank(&mut self, rank: u32, tokens: u32) -> Option<u64> {
+        let id = self.hud_toast_queue.push_badass_rank(rank, tokens)?;
+        let detail = (tokens > 0).then(|| {
+            if tokens == 1 {
+                "+1 Badass Token".to_string()
+            } else {
+                format!("+{tokens} Badass Tokens")
+            }
+        });
+        let _ = self.record_forwarded_hud_toast(
+            Some(id),
+            HudToastKind::BadassRank,
+            format!("BADASS RANK {rank}"),
+            detail,
+        );
+        Some(id)
+    }
+
+    /// Enqueues a Challenge Completed toast into `self.hud_toast_queue` and stages it once for
+    /// live HUD driver delivery (**UNVERIFIED** host stand-in).
+    pub(super) fn push_live_hud_toast_challenge_completed(
+        &mut self,
+        challenge_name: &str,
+        detail: Option<&str>,
+    ) -> Option<u64> {
+        let clean = challenge_name.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let id = self
+            .hud_toast_queue
+            .push_challenge_completed(clean, detail)?;
+        let detail_owned = detail
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let _ = self.record_forwarded_hud_toast(
+            Some(id),
+            HudToastKind::ChallengeCompleted,
+            format!("CHALLENGE COMPLETE: {clean}"),
+            detail_owned,
+        );
+        Some(id)
+    }
+
+    /// Rising-edge deduplicated Area Discovery toast staged once for live `PlayDrawer` /
+    /// `Bl2HudDriver::push_hud_toast` delivery without preempting `BadassRank` on
+    /// `self.hud_toast_queue` during initial map-entry discovery (`UNVERIFIED` host stand-in).
+    pub(super) fn push_live_hud_toast_area_discovery(
+        &mut self,
+        sequence_id: u64,
+        area_name: &str,
+    ) -> Option<u64> {
+        let clean = area_name.trim();
+        if clean.is_empty() {
+            return None;
+        }
+        let key = (sequence_id, clean.to_string());
+        let is_duplicate = self.with_wave13_state_mut(|entry| {
+            if entry.last_discovery_toast_key.as_ref() == Some(&key) {
+                true
+            } else {
+                entry.last_discovery_toast_key = Some(key);
+                false
+            }
+        });
+        if is_duplicate {
+            return None;
+        }
+        let fid = self.record_forwarded_hud_toast(
+            None,
+            HudToastKind::AreaDiscovery,
+            clean.to_string(),
+            Some("AREA DISCOVERED".to_string()),
+        );
+        (fid > 0).then_some(fid)
+    }
+
+    /// Enqueues an Eridium Pickup toast into `self.hud_toast_queue` and stages it once for live
+    /// HUD driver delivery (**UNVERIFIED** host stand-in).
+    pub(super) fn push_live_hud_toast_eridium(&mut self, amount: u32) -> Option<u64> {
+        if amount == 0 {
+            return None;
+        }
+        let id = self.hud_toast_queue.push_eridium(amount)?;
+        let _ = self.record_forwarded_hud_toast(
+            Some(id),
+            HudToastKind::EridiumPickup,
+            format!("+{amount} ERIDIUM"),
+            None,
+        );
+        Some(id)
+    }
+
+    /// Drains rising-edge deduplicated HUD toasts queued since the previous bridge publish
+    /// (plus any active toast pushed directly onto `self.hud_toast_queue` by external callers).
+    pub(super) fn drain_pending_hud_toast_forwards(&mut self) -> Vec<BridgedHudToast> {
+        if let Some(active) = self.hud_toast_queue.active().cloned() {
+            let _ = self.record_forwarded_hud_toast(
+                Some(active.id),
+                active.kind,
+                active.title,
+                active.detail,
+            );
+        }
+        self.with_wave13_state_mut(|entry| entry.pending_toast_forwards.drain(..).collect())
+    }
+
+    /// Mutable access to the player's ballistic [`GrenadePool`] for live grenade payload tests.
+    pub fn grenade_pool_mut(&mut self) -> &mut GrenadePool {
+        &mut self.grenade_pool
+    }
+
+    /// Public entry point forwarding a direct damage hit into `damage_world_enemy` for
+    /// deterministic Wave 13C live combat integration verification (`UNVERIFIED`).
+    pub fn damage_world_enemy_for_test(
+        &mut self,
+        entity_id: u64,
+        raw_damage: f32,
+        element: Option<crate::ai::ElementalDotKind>,
+        is_crit: bool,
+        hit_pos: [f64; 3],
+    ) -> Option<crate::ai::WorldEnemyDamageOutcome> {
+        self.damage_world_enemy(entity_id, raw_damage, element, is_crit, 0.0, 0.0, Some(hit_pos))
+    }
+
+    /// Collects one ground loot pickup by ID through [`Self::apply_collected_pickup`] (`UNVERIFIED`).
+    pub fn collect_loot_pickup_for_test(&mut self, id: u64) -> bool {
+        let Some(collected) = self.loot.collect_pickup(id) else {
+            return false;
+        };
+        let mut dummy_arms = None;
+        self.apply_collected_pickup(collected, &mut dummy_arms);
+        true
+    }
+
+    /// Awards XP through [`Self::award_player_xp`] for deterministic progression tests (`UNVERIFIED`).
+    pub fn award_xp_for_test(&mut self, xp: u32) {
+        self.award_player_xp(xp);
+    }
+
+    /// Triggers a rising-edge deduplicated Area Discovery HUD toast (`UNVERIFIED`).
+    pub fn trigger_area_discovery_toast_for_test(
+        &mut self,
+        sequence_id: u64,
+        area_name: &str,
+    ) -> Option<u64> {
+        self.push_live_hud_toast_area_discovery(sequence_id, area_name)
+    }
 
     /// Recomputes live aggregated gear combat stats (Shield, Grenade Mod, Class Mod, Relic + Badass Rank)
     /// from `self.inventory.equipped_gear` (lane WD-INT / WD6; **UNVERIFIED** host stand-in).
@@ -156,31 +831,83 @@ impl PlayWorld {
         (next - prev).max(0.0)
     }
 
-    /// Triggers reticle hitmarker confirmation and plays the matching hitmarker Wwise cue
-    /// (lane WD-INT / WD3 / WD8; **UNVERIFIED** host stand-in).
-    pub(super) fn trigger_hitmarker(&mut self, is_crit: bool, is_kill: bool, element_rgb: Option<[f32; 3]>) {
-        let prev_kill = self
+    /// Triggers reticle hitmarker confirmation with an explicit [`HitmarkerKind`]
+    /// (`Normal`, `Crit`, `Shield`, or `Blocked`) and plays the matching hitmarker Wwise cue
+    /// (Wave 13C live wire / lane WD-INT / WD3 / WD8; **UNVERIFIED** host stand-in).
+    pub(super) fn trigger_hitmarker_with_kind(
+        &mut self,
+        kind: HitmarkerKind,
+        is_kill: bool,
+        element_rgb: Option<[f32; 3]>,
+    ) {
+        let now_s = if self.sim_time_sec.is_finite() {
+            self.sim_time_sec
+        } else {
+            0.0
+        };
+        let is_crit = matches!(kind, HitmarkerKind::Crit);
+        let prev_active = self
             .hitmarker
             .as_ref()
-            .is_some_and(|(hm, rem)| *rem > 0.0 && hm.is_kill);
-        let prev_crit = self
-            .hitmarker
-            .as_ref()
-            .is_some_and(|(hm, rem)| *rem > 0.0 && hm.is_crit);
+            .is_some_and(|(_, rem)| rem.is_finite() && *rem > 0.0);
+        let same_tick = self.with_wave13_state_ref(|entry| {
+            entry.is_some_and(|e| {
+                e.last_hitmarker_sim_time_sec.is_finite()
+                    && (now_s - e.last_hitmarker_sim_time_sec).abs() < 1e-4
+            })
+        });
+        let prev_kill = prev_active
+            && self
+                .hitmarker
+                .as_ref()
+                .is_some_and(|(hm, _)| hm.is_kill);
+        let prev_crit = prev_active
+            && same_tick
+            && self
+                .hitmarker
+                .as_ref()
+                .is_some_and(|(hm, _)| hm.is_crit);
+        let resolved_kind = self.with_wave13_state_mut(|entry| {
+            let next_kind = if prev_active
+                && same_tick
+                && let Some(prev_kind) = entry.active_hitmarker_kind
+                && hitmarker_kind_priority(prev_kind) > hitmarker_kind_priority(kind)
+            {
+                prev_kind
+            } else {
+                kind
+            };
+            entry.active_hitmarker_kind = Some(next_kind);
+            entry.last_hitmarker_sim_time_sec = now_s;
+            next_kind
+        });
         self.hitmarker = Some((
             HitmarkerOverlayState {
                 alpha: 1.0,
-                is_crit: is_crit || prev_crit,
+                is_crit: is_crit || prev_crit || matches!(resolved_kind, HitmarkerKind::Crit),
                 is_kill: is_kill || prev_kill,
                 element_rgb,
             },
             HITMARKER_DURATION_S,
         ));
-        if is_crit {
-            self.push_audio_cue(PlayAudioCue::HitmarkerCrit);
-        } else {
-            self.push_audio_cue(PlayAudioCue::HitmarkerNormal);
+        match resolved_kind {
+            HitmarkerKind::Crit => self.push_audio_cue(PlayAudioCue::HitmarkerCrit),
+            HitmarkerKind::Normal | HitmarkerKind::Shield => {
+                self.push_audio_cue(PlayAudioCue::HitmarkerNormal);
+            }
+            HitmarkerKind::Blocked => {}
         }
+    }
+
+    /// Triggers reticle hitmarker confirmation and plays the matching hitmarker Wwise cue
+    /// (lane WD-INT / WD3 / WD8; **UNVERIFIED** host stand-in).
+    pub(super) fn trigger_hitmarker(&mut self, is_crit: bool, is_kill: bool, element_rgb: Option<[f32; 3]>) {
+        let kind = if is_crit {
+            HitmarkerKind::Crit
+        } else {
+            HitmarkerKind::Normal
+        };
+        self.trigger_hitmarker_with_kind(kind, is_kill, element_rgb);
     }
 
     /// Pushes a directional incoming-damage arc around the center reticle ring computed from the
@@ -313,12 +1040,11 @@ impl PlayWorld {
             let next_tokens = self.challenge_tracker.badass_tokens_available();
             let new_tokens = next_tokens.saturating_sub(prev_tokens);
             let rank_label = format!("Rank {}/5", update.new_tier);
-            let _ = self
-                .hud_toast_queue
-                .push_badass_rank(self.challenge_tracker.badass_rank(), new_tokens);
-            let _ = self
-                .hud_toast_queue
-                .push_challenge_completed(kind.title(), Some(&rank_label));
+            let _ = self.push_live_hud_toast_badass_rank(
+                self.challenge_tracker.badass_rank(),
+                new_tokens,
+            );
+            let _ = self.push_live_hud_toast_challenge_completed(kind.title(), Some(&rank_label));
             self.badass_rank_view = Some(self.challenge_tracker.to_tab_view());
             self.badass_rank_revision = self.badass_rank_revision.saturating_add(1);
             if new_tokens > 0 {
@@ -503,6 +1229,7 @@ impl PlayWorld {
             ));
             self.push_audio_cue(PlayAudioCue::LevelUp);
             self.set_status_toast(format!("LEVEL UP! LV {}", self.player_level));
+            let _ = self.push_live_hud_toast_level_up(self.player_level);
         }
     }
 
@@ -698,6 +1425,27 @@ impl PlayWorld {
             .iter()
             .map(|g| u32::from(g.bounce_count))
             .sum();
+        // Snapshot active parent MIRV grenades prior to stepping so any parent that splits this
+        // tick emits `Wave13VfxEvent::MirvSplitBurst` at its exact detonation apex (`UNVERIFIED`).
+        let mirv_parents_before: Vec<(u64, [f32; 3], usize)> = self
+            .grenade_pool
+            .active()
+            .iter()
+            .filter(|g| {
+                !g.is_child
+                    && (matches!(g.payload(), crate::projectiles::GrenadePayload::Mirv { .. })
+                        || g.spec.delivery == crate::projectiles::GrenadeDelivery::Mirv)
+            })
+            .map(|g| {
+                let child_count = match g.payload() {
+                    crate::projectiles::GrenadePayload::Mirv { child_count } => {
+                        usize::from(child_count.max(1))
+                    }
+                    _ => usize::from(g.spec.child_count.clamp(2, 6)),
+                };
+                (g.id, g.pos, child_count)
+            })
+            .collect();
         let mut enemy_positions: Vec<[f32; 3]> = self
             .sanctuary_range
             .combatants()
@@ -738,6 +1486,55 @@ impl PlayWorld {
             .sum();
         if next_bounces > prev_bounces {
             self.push_audio_cue(PlayAudioCue::GrenadeBounce);
+        }
+        // Emit live MIRV child split bursts (`vfx.spawn_mirv_split_burst_fx`) when parent MIRVs
+        // detonate and spawn sub-grenades (Wave 13C live wire; **UNVERIFIED**).
+        if report.spawned_child_count > 0 {
+            let mut emitted_mirv = false;
+            for (parent_id, last_pos, expected_children) in &mirv_parents_before {
+                let still_alive = self
+                    .grenade_pool
+                    .active()
+                    .iter()
+                    .any(|g| g.id == *parent_id);
+                if !still_alive {
+                    let apex_pos = detonations
+                        .iter()
+                        .find(|d| !d.is_child && d.pos.iter().all(|c| c.is_finite()))
+                        .map(|d| d.pos)
+                        .unwrap_or(*last_pos);
+                    let children = (*expected_children).min(report.spawned_child_count).max(1);
+                    self.push_wave13_vfx_event(Wave13VfxEvent::MirvSplitBurst {
+                        apex_pos,
+                        child_count: children,
+                    });
+                    emitted_mirv = true;
+                }
+            }
+            if !emitted_mirv
+                && let Some(det) = detonations
+                    .iter()
+                    .find(|d| !d.is_child && d.pos.iter().all(|c| c.is_finite()))
+            {
+                self.push_wave13_vfx_event(Wave13VfxEvent::MirvSplitBurst {
+                    apex_pos: det.pos,
+                    child_count: report.spawned_child_count,
+                });
+            }
+        }
+        // Emit live Tesla grenade shock-arc pulses (`vfx.spawn_tesla_arc_pulse_fx`) on Shock
+        // elemental nova bursts (Wave 13C live wire; **UNVERIFIED**).
+        for nova in &report.elemental_novas {
+            if nova.element == DamageElement::Shock
+                && nova.origin.iter().all(|c| c.is_finite())
+                && nova.nova_radius_uu.is_finite()
+                && nova.nova_radius_uu > 0.0
+            {
+                self.push_wave13_vfx_event(Wave13VfxEvent::TeslaArcPulse {
+                    center: nova.origin,
+                    radius_uu: nova.nova_radius_uu,
+                });
+            }
         }
         for det in detonations {
             self.push_audio_cue(PlayAudioCue::GrenadeExplosion);
@@ -869,8 +1666,15 @@ impl PlayWorld {
         // Handle WB-3 grenade mod archetype signals: Bouncing Betty pop cue, Singularity pull VFX,
         // and Transfusion heal orbs (`report.detonations` above already handles pulse/nova AoE
         // damage and primary burst VFX without double-applying; UNVERIFIED host stand-in).
-        for _pulse in &report.bouncing_betty_pulses {
+        for pulse in &report.bouncing_betty_pulses {
             self.push_audio_cue(PlayAudioCue::GrenadeBounce);
+            if pulse.center_uu.iter().all(|c| c.is_finite()) && pulse.spin_yaw_rad.is_finite() {
+                self.push_wave13_vfx_event(Wave13VfxEvent::BouncingBettyPulse {
+                    center: pulse.center_uu,
+                    yaw_rad: pulse.spin_yaw_rad,
+                    element: damage_element_to_vfx_w13(pulse.element),
+                });
+            }
         }
         for pull in &report.singularity_pulls {
             let pulled_positions: Vec<[f32; 3]> = pull
@@ -4875,10 +5679,15 @@ impl PlayWorld {
     ) {
         match collected.kind {
             LootPickupKind::Eridium { amount } => {
+                let prev_eridium = self.player_eridium;
                 self.player_eridium = self
                     .player_eridium
                     .saturating_add(amount)
                     .min(crate::loot::MAX_PLAYER_ERIDIUM);
+                let gained = self.player_eridium.saturating_sub(prev_eridium);
+                if gained > 0 {
+                    let _ = self.push_live_hud_toast_eridium(gained);
+                }
                 if self.echo {
                     println!("loot: picked up {amount} Eridium (wallet: {})", self.player_eridium);
                 }
@@ -4900,10 +5709,15 @@ impl PlayWorld {
                     collected.flavor,
                     Some(StaticPickupFlavor::EridiumBar | StaticPickupFlavor::EridiumContainer)
                 ) {
+                    let prev_eridium = self.player_eridium;
                     self.player_eridium = self
                         .player_eridium
                         .saturating_add(amount)
                         .min(crate::loot::MAX_PLAYER_ERIDIUM);
+                    let gained = self.player_eridium.saturating_sub(prev_eridium);
+                    if gained > 0 {
+                        let _ = self.push_live_hud_toast_eridium(gained);
+                    }
                 } else {
                     let next = ow_mission::vendors::capped_currency_amount(
                         0,

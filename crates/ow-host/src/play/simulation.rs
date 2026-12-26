@@ -2543,6 +2543,7 @@ impl Simulation for PlayWorld {
                 occupied_veh_idx_before_step,
                 &mut frame_projectile_visuals,
             );
+            let _ = self.step_and_collect_shield_boosters(DEFAULT_STEP_SECONDS);
             let _ = self.camera_impulses.tick(DEFAULT_STEP_SECONDS);
             self.hud_toast_queue.tick(DEFAULT_STEP_SECONDS);
             self.hud_damage_arcs.tick(DEFAULT_STEP_SECONDS);
@@ -3399,6 +3400,7 @@ impl Simulation for PlayWorld {
                 *rem -= DEFAULT_STEP_SECONDS;
                 if !rem.is_finite() || *rem <= 0.0 {
                     self.hitmarker = None;
+                    self.clear_active_hitmarker_kind();
                 }
             }
             self.directional_damage_arcs.retain_mut(|(_, rem)| {
@@ -4554,6 +4556,12 @@ impl Simulation for PlayWorld {
             self.last_early_campaign_director_camera = None;
         }
         let world_discovery = ec_accum.world_discovery;
+        if let Some(ref wd) = world_discovery
+            && wd.sequence_id > 0
+            && !wd.area_name.trim().is_empty()
+        {
+            let _ = self.push_live_hud_toast_area_discovery(wd.sequence_id, &wd.area_name);
+        }
         let echo_caller = ec_accum.echo_caller;
         let echo_vog_movie = ec_accum.echo_vog_movie;
         let mission_fanfare = ec_accum.mission_fanfare;
@@ -4743,6 +4751,61 @@ impl Simulation for PlayWorld {
                 .phaselock_kills
                 .extend(drained_wave5_vfx.phaselock_kills.iter().copied());
         }
+        let wave13_bridge_frame = self.action_bridge.is_some().then(|| {
+            let mut vehicle_damage_vfx = Vec::new();
+            for veh in &self.vehicles.vehicles {
+                if veh.destroyed || !veh.position.iter().all(|c| c.is_finite()) {
+                    continue;
+                }
+                let telemetry = veh.damage_telemetry();
+                let wants_vfx = (telemetry.smoke_intensity_01.is_finite()
+                    && telemetry.smoke_intensity_01 > 0.05)
+                    || (telemetry.fire_intensity_01.is_finite()
+                        && telemetry.fire_intensity_01 > 0.05)
+                    || telemetry.eject_warning_active;
+                if !wants_vfx {
+                    continue;
+                }
+                let proxy = veh.render_proxy();
+                let cy = cos_f64(veh.yaw_rad);
+                let sy = sin_f64(veh.yaw_rad);
+                let hx = f64::from(proxy.half_extents[0].max(20.0));
+                let hz = f64::from(proxy.half_extents[2].max(20.0));
+                let hood_pos_uu = [
+                    (veh.position[0] + cy * (hx * 0.55)) as f32,
+                    (veh.position[1] + sy * (hx * 0.55)) as f32,
+                    (veh.position[2] + hz * 1.15) as f32,
+                ];
+                if !hood_pos_uu.iter().all(|c| c.is_finite()) {
+                    continue;
+                }
+                let vel_uu_s = if veh.velocity.iter().all(|c| c.is_finite()) {
+                    [
+                        veh.velocity[0] as f32,
+                        veh.velocity[1] as f32,
+                        veh.velocity[2] as f32,
+                    ]
+                } else {
+                    [0.0, 0.0, 0.0]
+                };
+                vehicle_damage_vfx.push(super::world_impl_b::VehicleDamageVfxSample {
+                    hood_pos_uu,
+                    velocity_uu_s: vel_uu_s,
+                    telemetry,
+                });
+                if vehicle_damage_vfx.len() >= super::world_impl_b::MAX_VEHICLE_DAMAGE_VFX_SAMPLES {
+                    break;
+                }
+            }
+            super::world_impl_b::Wave13BridgeFrame {
+                vfx_events: self.drain_pending_wave13_vfx_events(),
+                hitmarker_kind: self.active_hitmarker_kind(),
+                reticle_feedback: Some(self.gun.reticle_feedback_with_ads(&self.ads_state)),
+                new_hud_toasts: self.drain_pending_hud_toast_forwards(),
+                vehicle_damage_vfx,
+                active_vehicle_telemetry: self.active_vehicle_damage_telemetry(),
+            }
+        });
         if let Some(bridge) = self.action_bridge.as_ref() {
             bridge.set_modal_open(modal_now);
             if modal_transitioned {
@@ -4796,6 +4859,9 @@ impl Simulation for PlayWorld {
             publish_actor_status_visuals(bridge, actor_status_visuals);
             let actor_surfaces = self.classify_story_actor_surfaces(&story_actors);
             publish_actor_footstep_surfaces(bridge, actor_surfaces);
+            if let Some(w13_frame) = wave13_bridge_frame {
+                super::world_impl_b::publish_wave13_bridge_frame(bridge, w13_frame);
+            }
         }
         if self.pause_menu.open {
             let map_name_display = Self::pause_map_display_name(&self.map_label);
