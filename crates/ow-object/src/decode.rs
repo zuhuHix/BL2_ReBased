@@ -801,24 +801,31 @@ impl<'a> ValueCx<'a> {
     fn property_type_ref(&mut self, package: PackageId, index: i32) -> Option<(PackageId, i32)> {
         let pkg = self.store.get(package);
         let object = pkg.object(index).ok()?;
-        let (start, size) = (object.offset as usize, usize::try_from(object.size).ok()?);
+        let start = usize::try_from(object.offset).ok()?;
+        let size = usize::try_from(object.size).ok()?;
         if size < crate::reflect::PROPERTY_HEADER {
             return None;
         }
+        let end = start.checked_add(size)?;
         let word = |at: usize| -> Option<u32> {
+            let after = at.checked_add(4)?;
+            if after > end {
+                return None;
+            }
             pkg.data
-                .get(at..at + 4)
+                .get(at..after)
                 .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         };
-        let flags = u64::from(word(start + 20)?) | (u64::from(word(start + 24)?) << 32);
+        let flags = u64::from(word(start.checked_add(20)?)?)
+            | (u64::from(word(start.checked_add(24)?)?) << 32);
         let at = start
-            + crate::reflect::PROPERTY_HEADER
-            + if flags & crate::reflect::CPF_NET != 0 {
+            .checked_add(crate::reflect::PROPERTY_HEADER)?
+            .checked_add(if flags & crate::reflect::CPF_NET != 0 {
                 2
             } else {
                 0
-            };
-        if at + 4 > start + size {
+            })?;
+        if at.checked_add(4)? > end {
             return None;
         }
         let reference = word(at)? as i32;
@@ -831,9 +838,12 @@ impl<'a> ValueCx<'a> {
         let index = self.state.by_name.entry(package).or_insert_with(|| {
             let mut map: FixedHashMap<String, Vec<i32>> = FixedHashMap::default();
             for (i, e) in store.get(package).exports.iter().enumerate() {
+                let Some(reference) = i32::try_from(i).ok().and_then(|v| v.checked_add(1)) else {
+                    break;
+                };
                 map.entry(e.name.to_ascii_lowercase())
                     .or_default()
-                    .push(i as i32 + 1);
+                    .push(reference);
             }
             Rc::new(map)
         });
@@ -864,19 +874,32 @@ impl<'a> ValueCx<'a> {
         if prefix > size || size - prefix < 8 {
             return Err(DecodeError::PrefixOutsideExport);
         }
-        let offset = exported.offset as usize;
+        let offset =
+            usize::try_from(exported.offset).map_err(|_| DecodeError::PrefixOutsideExport)?;
+        let export_end = offset
+            .checked_add(size)
+            .ok_or(DecodeError::PrefixOutsideExport)?;
+        let stream_start = offset
+            .checked_add(prefix)
+            .ok_or(DecodeError::PrefixOutsideExport)?;
+        if export_end > pkg.data.len() {
+            return Err(DecodeError::PrefixOutsideExport);
+        }
         let class_id = self.layout(class)?;
         let class_name = self.code.class(class).name.clone();
         let mut r = pkg.reader();
-        r.set_pos(offset + prefix);
-        r.set_limit(offset + size);
+        r.set_pos(stream_start);
+        r.set_limit(export_end);
         let stream = Stream {
             top: true,
             defaults: false,
             depth: 0,
         };
         while let Some(h) = self.header(&mut r, &pkg)? {
-            let end = r.pos() + h.size;
+            let end = r
+                .pos()
+                .checked_add(h.size)
+                .ok_or(DecodeError::NegativeSizeOrIndex)?;
             let saved = r.limit();
             r.set_limit(end);
             let prop = self
@@ -971,7 +994,8 @@ impl<'a> ValueCx<'a> {
             if index >= decl.array_dim {
                 return Ok(());
             }
-            PropAddr::element(prop, index as u32)
+            let idx = u32::try_from(index).map_err(|_| DecodeError::NegativeSizeOrIndex)?;
+            PropAddr::element(prop, idx)
         } else {
             PropAddr::scalar(prop)
         };
@@ -1189,7 +1213,11 @@ impl<'a> ValueCx<'a> {
                     .field_entry(s, field)
                     .ok_or_else(|| DecodeError::Undeclared(format!("{name}.{field}")))?;
                 let sv = value.struct_mut().ok_or(LayoutError::StructNotDefined(s))?;
-                sv.fields[entry as usize] = v;
+                let slot = sv
+                    .fields
+                    .get_mut(entry as usize)
+                    .ok_or_else(|| DecodeError::Undeclared(format!("{name}.{field}")))?;
+                *slot = v;
             }
             return Ok(value);
         }
@@ -1250,7 +1278,10 @@ impl<'a> ValueCx<'a> {
             return Err(DecodeError::StructTooDeep);
         }
         while let Some(h) = self.header(r, pkg)? {
-            let end = r.pos() + h.size;
+            let end = r
+                .pos()
+                .checked_add(h.size)
+                .ok_or(DecodeError::NegativeSizeOrIndex)?;
             let saved = r.limit();
             r.set_limit(end);
             let field = self
@@ -1288,8 +1319,11 @@ impl<'a> ValueCx<'a> {
             let Ok(v) = decoded else {
                 if let Some(skips) = skips.as_deref_mut() {
                     if is_static_array {
-                        if h.index < decl.array_dim {
-                            skips.mark_slot(entry + h.index as u32);
+                        if let Ok(idx) = u32::try_from(h.index)
+                            && h.index < decl.array_dim
+                            && let Some(slot_idx) = entry.checked_add(idx)
+                        {
+                            skips.mark_slot(slot_idx);
                         } else {
                             skips.unindexed = true;
                         }
@@ -1305,10 +1339,17 @@ impl<'a> ValueCx<'a> {
                 }
                 continue;
             }
-            let slot_entry = if is_static_array {
-                entry + h.index as u32
+            let Some(slot_entry) = (if is_static_array {
+                u32::try_from(h.index)
+                    .ok()
+                    .and_then(|idx| entry.checked_add(idx))
             } else {
-                entry
+                Some(entry)
+            }) else {
+                if let Some(skips) = skips.as_deref_mut() {
+                    skips.unindexed = true;
+                }
+                continue;
             };
             if self
                 .space
@@ -1368,10 +1409,12 @@ impl<'a> ValueCx<'a> {
     /// Counts a refused struct default (a cycle, or the nesting bound) for the no-publish barrier.
     fn count_refusal(&mut self, outcome: &Result<(), DecodeError>) {
         match outcome {
-            Err(DecodeError::StructDefaultsCycle(_)) => self.state.refusals += 1,
+            Err(DecodeError::StructDefaultsCycle(_)) => {
+                self.state.refusals = self.state.refusals.saturating_add(1);
+            }
             Err(DecodeError::DefaultsTooDeep) => {
-                self.state.refusals += 1;
-                self.state.depth_refusals += 1;
+                self.state.refusals = self.state.refusals.saturating_add(1);
+                self.state.depth_refusals = self.state.depth_refusals.saturating_add(1);
             }
             _ => {}
         }
@@ -1443,9 +1486,11 @@ impl<'a> ValueCx<'a> {
         if self.mode == ParityMode::Off {
             for &(entry, dim, t) in &inner {
                 if self.struct_default_skips(t).is_some_and(|sk| !sk.is_empty()) {
-                    let count = dim.max(1) as u32;
+                    let count = u32::try_from(dim.max(1)).unwrap_or(1);
                     for offset in 0..count {
-                        skips.mark_slot(entry + offset);
+                        if let Some(slot) = entry.checked_add(offset) {
+                            skips.mark_slot(slot);
+                        }
                     }
                 }
             }
@@ -1456,17 +1501,30 @@ impl<'a> ValueCx<'a> {
         let (package, index) = self.struct_export(s, path.as_str())?;
         let pkg = self.store.shared(package);
         let exported = pkg.object(index)?;
-        if exported.size <= STRUCT_DEFAULTS_START as i32 {
+        let start =
+            usize::try_from(exported.offset).map_err(|_| DecodeError::PrefixOutsideExport)?;
+        let size = usize::try_from(exported.size).map_err(|_| DecodeError::PrefixOutsideExport)?;
+        let end = start
+            .checked_add(size)
+            .ok_or(DecodeError::PrefixOutsideExport)?;
+        if end > pkg.data.len() {
+            return Err(DecodeError::Read(ReadError::Truncated));
+        }
+        if size <= STRUCT_DEFAULTS_START {
             return Ok(skips);
         }
-        let start = exported.offset as usize;
-        let end = start + exported.size as usize;
+        let zero_word = start
+            .checked_add(STRUCT_DEFAULTS_ZERO_WORD)
+            .ok_or(DecodeError::PrefixOutsideExport)?;
+        let defaults_start = start
+            .checked_add(STRUCT_DEFAULTS_START)
+            .ok_or(DecodeError::PrefixOutsideExport)?;
         let mut r = pkg.reader();
-        r.set_pos(start + STRUCT_DEFAULTS_ZERO_WORD);
+        r.set_pos(zero_word);
         if r.u32()? != 0 {
             return Ok(skips);
         }
-        r.set_pos(start + STRUCT_DEFAULTS_START);
+        r.set_pos(defaults_start);
         r.set_limit(end);
         let (refusals_before, depth_before) = (self.state.refusals, self.state.depth_refusals);
         let mut candidate = self.space.classes.struct_defaults(s)?;
@@ -1824,22 +1882,30 @@ impl<'a> ValueCx<'a> {
         let Ok(object) = pkg.object(index) else {
             return 0;
         };
-        let start = object.offset as usize;
-        let end = start + object.size as usize;
+        let (Ok(start), Ok(size)) = (usize::try_from(object.offset), usize::try_from(object.size))
+        else {
+            return 0;
+        };
+        let Some(end) = start.checked_add(size) else {
+            return 0;
+        };
         let word = |at: usize| -> Option<u32> {
-            if at + 4 > end {
+            let after = at.checked_add(4)?;
+            if after > end {
                 return None;
             }
             pkg.data
-                .get(at..at + 4)
+                .get(at..after)
                 .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         };
-        let Some(count) = word(start + 16) else {
+        let Some(count) = start.checked_add(16).and_then(word) else {
             return 0;
         };
-        let mut at = start + 20;
+        let Some(mut at) = start.checked_add(20) else {
+            return 0;
+        };
         let mut position: i32 = 0;
-        while position < count as i32 && at + 8 <= end {
+        while position < count as i32 && at.checked_add(8).is_some_and(|next| next <= end) {
             let Some(name) = word(at) else { break };
             let text = usize::try_from(name as i32)
                 .ok()
@@ -1847,8 +1913,14 @@ impl<'a> ValueCx<'a> {
             if text.is_some_and(|t| t == value) {
                 return position as u8;
             }
-            position += 1;
-            at += 8;
+            let Some(next_pos) = position.checked_add(1) else {
+                break;
+            };
+            let Some(next_at) = at.checked_add(8) else {
+                break;
+            };
+            position = next_pos;
+            at = next_at;
         }
         0
     }
@@ -2016,17 +2088,24 @@ fn tree_value(
                 {
                     continue;
                 }
-                let at =
-                    if field_decl.array_dim > 1 && !matches!(field_decl.kind, PropKind::Array(_)) {
-                        if entry.index < 0 || entry.index >= field_decl.array_dim {
-                            continue;
-                        }
-                        at + entry.index as u32
-                    } else {
-                        at
-                    };
+                let Some(slot_at) = (if field_decl.array_dim > 1
+                    && !matches!(field_decl.kind, PropKind::Array(_))
+                {
+                    if entry.index < 0 || entry.index >= field_decl.array_dim {
+                        continue;
+                    }
+                    u32::try_from(entry.index)
+                        .ok()
+                        .and_then(|idx| at.checked_add(idx))
+                } else {
+                    Some(at)
+                }) else {
+                    continue;
+                };
                 let sv = value.struct_mut().ok_or(LayoutError::StructNotDefined(s))?;
-                sv.fields[at as usize] = v;
+                if let Some(slot) = sv.fields.get_mut(slot_at as usize) {
+                    *slot = v;
+                }
             }
             value
         }
@@ -2041,7 +2120,7 @@ fn tree_value(
                 defaults: false,
                 depth: if stream.top { 0 } else { stream.depth },
             };
-            let mut out = Vec::with_capacity(items.len());
+            let mut out = Vec::with_capacity(items.len().min(4096));
             for item in items {
                 out.push(tree_value(item, &element, package, cx, elements)?);
             }

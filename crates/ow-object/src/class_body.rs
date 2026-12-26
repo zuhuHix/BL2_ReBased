@@ -175,8 +175,10 @@ pub fn decode_class_body(package: &Package, index: i32) -> Result<ClassBody, Cla
         return Err(ClassBodyError::NegativeOffsetOrSize);
     }
     let start = exported.offset as usize;
-    // `size_t` arithmetic in the C++; both are non-negative i32 here, so the sum cannot overflow a 64-bit usize.
-    let mut r = Reader::new(&package.data).with_limit(start + exported.size as usize);
+    let end = start
+        .checked_add(exported.size as usize)
+        .ok_or(ReadError::Truncated)?;
+    let mut r = Reader::new(&package.data).with_limit(end);
     r.set_pos(start);
     // A table length past i32 cannot come from a package (its counts are i32); refuse it like a bad reference.
     let imports = i32::try_from(package.imports.len()).map_err(|_| ReadError::InvalidReference)?;
@@ -206,8 +208,15 @@ pub fn decode_class_body(package: &Package, index: i32) -> Result<ClassBody, Cla
     }
     let script_size = script_size as usize;
     b.r.require(script_size)?;
-    if script_size != 0 && b.r.byte(b.r.pos() + script_size - 1)? != EX_END_OF_SCRIPT {
-        return Err(ClassBodyError::ScriptNotTerminated);
+    if script_size != 0 {
+        let last = b
+            .r
+            .pos()
+            .checked_add(script_size - 1)
+            .ok_or(ReadError::Truncated)?;
+        if b.r.byte(last)? != EX_END_OF_SCRIPT {
+            return Err(ClassBodyError::ScriptNotTerminated);
+        }
     }
     b.r.skip(script_size)?;
 

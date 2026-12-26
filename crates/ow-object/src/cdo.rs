@@ -101,9 +101,13 @@ fn default_export(
 ) -> Option<i32> {
     let candidates = cx.exports_named(package, wanted);
     let pkg = cx.store.get(package);
-    candidates
-        .into_iter()
-        .find(|&index| is_default_export(&pkg.exports[index as usize - 1], class_export, wanted))
+    candidates.into_iter().find(|&index| {
+        usize::try_from(index)
+            .ok()
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|i| pkg.exports.get(i))
+            .is_some_and(|e| is_default_export(e, class_export, wanted))
+    })
 }
 
 /// Whether export `e` is the class default object `wanted` (`Default__<Class>`) of the class whose export is
