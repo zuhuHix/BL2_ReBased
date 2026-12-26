@@ -3983,6 +3983,112 @@ impl Bl2HudDriver {
             _ => None,
         })
     }
+
+    /// Projects up to [`crate::overlay::MAX_WORLD_MISSION_MARKERS`] 3D world-space mission markers
+    /// into a shared [`crate::overlay::WorldMissionMarkerSync`] snapshot so Scaleform HUD and the
+    /// fallback 2D overlay consume one source of truth
+    /// (Wave 14 #5; AI-assisted (Antigravity / Gemini Helium); **UNVERIFIED** host HUD stand-in).
+    pub fn build_world_mission_marker_sync(
+        width: u32,
+        height: u32,
+        vp: &crate::frame::Mat4,
+        markers: &[crate::overlay::WorldMissionMarker],
+    ) -> crate::overlay::WorldMissionMarkerSync {
+        crate::overlay::project_world_mission_markers(width, height, vp, markers)
+    }
+
+    /// Synchronizes projected 3D world-space mission markers (`!`, `?`, active/optional diamonds)
+    /// into `_root.__ow_mission_markers` using safe bounded AS2 properties and returns the exact
+    /// [`crate::overlay::WorldMissionMarkerSync`] snapshot for fallback overlay rendering
+    /// (Wave 14 #5; AI-assisted (Antigravity / Gemini Helium); **UNVERIFIED** host HUD stand-in).
+    pub fn sync_world_mission_markers(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        width: u32,
+        height: u32,
+        vp: &crate::frame::Mat4,
+        markers: &[crate::overlay::WorldMissionMarker],
+    ) -> Result<crate::overlay::WorldMissionMarkerSync, MovieError> {
+        const ROOT: &str = "__ow_mission_markers";
+        const ROOT_DEPTH: f64 = 19_260.0;
+
+        let sync = Self::build_world_mission_marker_sync(width, height, vp, markers);
+        let serialized = sync.to_serialized_string();
+        let count = sync
+            .markers
+            .len()
+            .min(crate::overlay::MAX_WORLD_MISSION_MARKERS);
+
+        // Create persistent container clip once if missing; tolerate minimal SWFs without
+        // dynamic MovieClip creation by falling back cleanly to root-level vars.
+        let exists = player
+            .get_variable(self.movie, ROOT)
+            .ok()
+            .is_some_and(|v| !matches!(v, AsValue::Undefined | AsValue::Null));
+        let mut use_clip = exists;
+        if !exists {
+            if self
+                .invoke_raw(
+                    player,
+                    "createEmptyMovieClip",
+                    &[AsValue::String(ROOT.to_string()), AsValue::Number(ROOT_DEPTH)],
+                )
+                .is_ok()
+            {
+                use_clip = true;
+            }
+        }
+
+        if use_clip {
+            let _ = self.set_bool(player, &format!("{ROOT}._visible"), count > 0);
+            self.set_number(player, &format!("{ROOT}.count"), count as f64)?;
+            self.set_string(player, &format!("{ROOT}.serialized"), &serialized)?;
+            for i in 0..crate::overlay::MAX_WORLD_MISSION_MARKERS {
+                let prefix = format!("{ROOT}.s{i}_");
+                if let Some(m) = sync.markers.get(i) {
+                    self.set_bool(player, &format!("{prefix}visible"), true)?;
+                    self.set_string(player, &format!("{prefix}kind"), m.kind.as_token())?;
+                    self.set_string(player, &format!("{prefix}glyph"), m.kind.glyph())?;
+                    self.set_number(player, &format!("{prefix}x"), f64::from(m.screen_x))?;
+                    self.set_number(player, &format!("{prefix}y"), f64::from(m.screen_y))?;
+                    self.set_number(player, &format!("{prefix}dist_m"), f64::from(m.distance_m))?;
+                    self.set_bool(player, &format!("{prefix}on_screen"), m.on_screen)?;
+                    self.set_bool(player, &format!("{prefix}behind"), m.behind_camera)?;
+                    self.set_bool(player, &format!("{prefix}clamped"), m.clamped_to_edge)?;
+                    self.set_number(player, &format!("{prefix}scale"), f64::from(m.scale))?;
+                    self.set_number(player, &format!("{prefix}alpha"), f64::from(m.alpha))?;
+                    self.set_string(
+                        player,
+                        &format!("{prefix}label"),
+                        m.label.as_deref().unwrap_or(""),
+                    )?;
+                } else {
+                    let _ = self.set_bool(player, &format!("{prefix}visible"), false);
+                }
+            }
+        } else {
+            self.set_number(player, "__ow_mission_markers_count", count as f64)?;
+            self.set_string(player, "__ow_mission_markers_serialized", &serialized)?;
+        }
+
+        Ok(sync)
+    }
+
+    /// Hides `_root.__ow_mission_markers` and zeroes its marker count cleanly
+    /// (Wave 14 #5; **UNVERIFIED** host HUD stand-in).
+    pub fn clear_world_mission_markers(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+    ) -> Result<(), MovieError> {
+        const ROOT: &str = "__ow_mission_markers";
+        let _ = self.set_bool(player, &format!("{ROOT}._visible"), false);
+        let _ = self.set_number(player, &format!("{ROOT}.count"), 0.0);
+        let _ = self.set_string(player, &format!("{ROOT}.serialized"), "");
+        for i in 0..crate::overlay::MAX_WORLD_MISSION_MARKERS {
+            let _ = self.set_bool(player, &format!("{ROOT}.s{i}_visible"), false);
+        }
+        Ok(())
+    }
 }
 
 fn hud_toast_accent_rgb(kind: HudToastKind) -> u32 {
