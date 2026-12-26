@@ -721,6 +721,259 @@ impl Actors {
         Ok(out)
     }
 
+    /// `Actor.ChildActors` walk (NATIVE_ENGINE_CORE.md, UNVERIFIED in game): walks the level actor list in
+    /// deterministic spawn/list order, skips destroyed actors, and yields actors whose `Owner == Some(owner)` and
+    /// whose class matches `base_class` (or all actor classes when `None`).
+    pub fn walk_children(
+        &self,
+        space: &ObjectSpace,
+        owner: ObjRef,
+        base_class: Option<ClassId>,
+    ) -> Result<Vec<ObjRef>, VmError> {
+        let mut out = Vec::new();
+        for &o in &self.list {
+            if is_destroyed(space, o)? {
+                continue;
+            }
+            if !class_matches(space, o, base_class)? {
+                continue;
+            }
+            if object(space, o, "Owner")? == Some(owner) {
+                out.push(o);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `Actor.BasedActors` walk (NATIVE_ENGINE_CORE.md, UNVERIFIED in game): walks `base_actor.Attached` in array
+    /// order, skips null and destroyed entries, and applies `base_class`.
+    pub fn walk_based(
+        &self,
+        space: &ObjectSpace,
+        base_actor: ObjRef,
+        base_class: Option<ClassId>,
+    ) -> Result<Vec<ObjRef>, VmError> {
+        let mut out = Vec::new();
+        for o in objects(space, base_actor, "Attached")?.into_iter().flatten() {
+            if is_destroyed(space, o)? {
+                continue;
+            }
+            if class_matches(space, o, base_class)? {
+                out.push(o);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `Actor.TouchingActors` walk (NATIVE_ENGINE_CORE.md, UNVERIFIED in game): walks `actor.Touching` in array
+    /// order, skips null and destroyed entries, and applies `base_class`.
+    pub fn walk_touching(
+        &self,
+        space: &ObjectSpace,
+        actor: ObjRef,
+        base_class: Option<ClassId>,
+    ) -> Result<Vec<ObjRef>, VmError> {
+        let mut out = Vec::new();
+        for o in objects(space, actor, "Touching")?.into_iter().flatten() {
+            if is_destroyed(space, o)? {
+                continue;
+            }
+            if class_matches(space, o, base_class)? {
+                out.push(o);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `Actor.RadiusActors` walk (UNVERIFIED in game): walks the level actor list in deterministic order, returning
+    /// non-destroyed actors matching `base_class` whose finite `Location` lies within `radius` of `origin`.
+    /// Non-finite/non-positive `radius` or non-finite `origin` yields an empty list.
+    pub fn walk_radius(
+        &self,
+        space: &ObjectSpace,
+        origin: [f32; 3],
+        radius: f32,
+        base_class: Option<ClassId>,
+    ) -> Result<Vec<ObjRef>, VmError> {
+        if !radius.is_finite() || radius <= 0.0 || !origin.iter().all(|v| v.is_finite()) {
+            return Ok(Vec::new());
+        }
+        let r_sq = f64::from(radius) * f64::from(radius);
+        let mut out = Vec::new();
+        for &o in &self.list {
+            if is_destroyed(space, o)? || !class_matches(space, o, base_class)? {
+                continue;
+            }
+            let Some(loc) = actor_location(space, o)? else {
+                continue;
+            };
+            if dist_sq_f64(origin, loc) <= r_sq {
+                out.push(o);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `Actor.CollidingActors` walk (NATIVE_ENGINE_CORE.md, UNVERIFIED in game): walks the level actor list in
+    /// deterministic order, requiring `bCollideActors == true`, matching `base_class` and optional `interface_class`,
+    /// and testing either point-in-sphere (`!use_overlap`) or cylinder-sphere overlap (`use_overlap`).
+    /// Non-finite/non-positive `radius` or non-finite `origin` yields an empty list.
+    pub fn walk_colliding(
+        &self,
+        vm: &Vm,
+        origin: [f32; 3],
+        radius: f32,
+        use_overlap: bool,
+        base_class: Option<ClassId>,
+        interface_class: Option<ClassId>,
+    ) -> Result<Vec<ObjRef>, VmError> {
+        if !radius.is_finite() || radius <= 0.0 || !origin.iter().all(|v| v.is_finite()) {
+            return Ok(Vec::new());
+        }
+        let space = &vm.space;
+        let mut out = Vec::new();
+        for &o in &self.list {
+            if is_destroyed(space, o)?
+                || !class_matches(space, o, base_class)?
+                || !interface_matches(vm, o, interface_class)?
+                || !flag(space, o, "bCollideActors")?
+            {
+                continue;
+            }
+            let Some(loc) = actor_location(space, o)? else {
+                continue;
+            };
+            if sphere_hits_actor(space, o, loc, origin, radius, use_overlap) {
+                out.push(o);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `Actor.OverlappingActors` walk (NATIVE_ENGINE_CORE.md, UNVERIFIED in game): walks the level actor list in
+    /// deterministic order without requiring `bCollideActors`, optionally skipping `bHidden` actors, and testing
+    /// cylinder-sphere overlap against `(origin, radius)`.
+    /// Non-finite/non-positive `radius` or non-finite `origin` yields an empty list.
+    pub fn walk_overlapping(
+        &self,
+        space: &ObjectSpace,
+        origin: [f32; 3],
+        radius: f32,
+        ignore_hidden: bool,
+        base_class: Option<ClassId>,
+    ) -> Result<Vec<ObjRef>, VmError> {
+        if !radius.is_finite() || radius <= 0.0 || !origin.iter().all(|v| v.is_finite()) {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for &o in &self.list {
+            if is_destroyed(space, o)?
+                || !class_matches(space, o, base_class)?
+                || (ignore_hidden && actor_is_hidden(space, o)?)
+            {
+                continue;
+            }
+            let Some(loc) = actor_location(space, o)? else {
+                continue;
+            };
+            if sphere_hits_actor(space, o, loc, origin, radius, true) {
+                out.push(o);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `Actor.VisibleActors` walk (NATIVE_ENGINE_CORE.md, UNVERIFIED in game): walks the level actor list in
+    /// deterministic order, skipping destroyed and `bHidden` actors; when `radius > 0.0`, candidates must be strictly
+    /// closer than `radius` (radius `0.0` means unlimited); checks line of sight from `origin` to candidate `Location`
+    /// via installed `WorldCollisionProvider` (or `SpawnCollision`, else unobstructed).
+    /// Non-finite or negative `radius`, or non-finite `origin`, yields an empty list.
+    pub fn walk_visible(
+        &self,
+        vm: &Vm,
+        origin: [f32; 3],
+        radius: f32,
+        base_class: Option<ClassId>,
+    ) -> Result<Vec<ObjRef>, VmError> {
+        if !radius.is_finite() || radius < 0.0 || !origin.iter().all(|v| v.is_finite()) {
+            return Ok(Vec::new());
+        }
+        let space = &vm.space;
+        let r_sq = if radius > 0.0 {
+            Some(f64::from(radius) * f64::from(radius))
+        } else {
+            None
+        };
+        let mut out = Vec::new();
+        for &o in &self.list {
+            if is_destroyed(space, o)?
+                || !class_matches(space, o, base_class)?
+                || actor_is_hidden(space, o)?
+            {
+                continue;
+            }
+            let Some(loc) = actor_location(space, o)? else {
+                continue;
+            };
+            if let Some(limit_sq) = r_sq
+                && dist_sq_f64(origin, loc) >= limit_sq
+            {
+                continue;
+            }
+            if line_of_sight_clear(vm, origin, loc, [0.0, 0.0, 0.0])? {
+                out.push(o);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `Actor.VisibleCollidingActors` walk (NATIVE_ENGINE_CORE.md, UNVERIFIED in game): overlap-style candidate
+    /// selection requiring `bCollideActors == true` with optional `ignore_hidden` and `interface_class`, followed by
+    /// a line-of-sight sweep (unless `skip_trace_test` is true) using `extent`.
+    /// Non-finite/non-positive `radius`, non-finite `origin`, or non-finite/negative `extent` yields an empty list.
+    #[allow(clippy::too_many_arguments)]
+    pub fn walk_visible_colliding(
+        &self,
+        vm: &Vm,
+        origin: [f32; 3],
+        radius: f32,
+        ignore_hidden: bool,
+        extent: [f32; 3],
+        skip_trace_test: bool,
+        base_class: Option<ClassId>,
+        interface_class: Option<ClassId>,
+    ) -> Result<Vec<ObjRef>, VmError> {
+        if !radius.is_finite()
+            || radius <= 0.0
+            || !origin.iter().all(|v| v.is_finite())
+            || !extent.iter().all(|v| v.is_finite() && *v >= 0.0)
+        {
+            return Ok(Vec::new());
+        }
+        let space = &vm.space;
+        let mut out = Vec::new();
+        for &o in &self.list {
+            if is_destroyed(space, o)?
+                || !class_matches(space, o, base_class)?
+                || !interface_matches(vm, o, interface_class)?
+                || !flag(space, o, "bCollideActors")?
+                || (ignore_hidden && actor_is_hidden(space, o)?)
+            {
+                continue;
+            }
+            let Some(loc) = actor_location(space, o)? else {
+                continue;
+            };
+            if !sphere_hits_actor(space, o, loc, origin, radius, true) {
+                continue;
+            }
+            if skip_trace_test || line_of_sight_clear(vm, origin, loc, extent)? {
+                out.push(o);
+            }
+        }
+        Ok(out)
+    }
+
     fn remove(&mut self, actor: ObjRef) {
         if let Some(i) = self.list.iter().position(|&o| o == actor) {
             self.list.remove(i);
@@ -1128,19 +1381,35 @@ fn spawn_from(
     // a load is a store write, so once one ran, every `NotYet` up to the actor's insertion is marked "stopped after
     // partial writes: ", its kind kept, nothing rolled back: a load moves the spawn's counters, which `spawn` turns
     // into the mark for every later error (review r1 of #498, item 2).
-    let location = if off && crate::placement::search_runs(space, source, req.no_collision_fail, client)? {
-        crate::placement::load_extent_components(vm, source)?;
-        match crate::placement::spot_search(vm, source, &requested)? {
-            Some(l) => l,
-            None => return Ok(None),
+    // When no `SpawnCollision` service is installed but a 3D `WorldCollisionProvider` is installed in `Off` mode
+    // (UNVERIFIED host collision path), run the provider-backed spot search before allocating the actor.
+    let use_world_provider = off
+        && crate::placement::collision_model(vm)?.is_none()
+        && crate::world::physics::world_collision_provider(vm).is_some();
+    let location = if off && crate::placement::search_runs(&vm.space, source, req.no_collision_fail, client)? {
+        if let Some(provider) = use_world_provider
+            .then(|| crate::world::physics::world_collision_provider(vm))
+            .flatten()
+        {
+            match world_provider_spot_search(&vm.space, provider.as_ref(), source, &requested) {
+                Some(l) => l,
+                None => return Ok(None),
+            }
+        } else {
+            crate::placement::load_extent_components(vm, source)?;
+            match crate::placement::spot_search(vm, source, &requested)? {
+                Some(l) => l,
+                None => return Ok(None),
+            }
         }
     } else {
         requested
     };
     // In Off the base precheck comes after the placement check (review r1 of #463, item 2), both before anything is
     // made, so a template that needs both meets the placement refusal first. Under the explicit opt-in
-    // `NoLevelBaseSearch` + `holds_no_geometry()` harness service (same gate as `set_physics.rs`), the level base
-    // search misses cleanly and leaves `Base = None` (Off only; UNVERIFIED).
+    // `NoLevelBaseSearch` + `holds_no_geometry()` harness service (same gate as `set_physics.rs`), or when a 3D
+    // `WorldCollisionProvider` is installed in `Off` mode to perform the post-`SetInitialState` floor probe, the
+    // eager base-search refusal is bypassed cleanly (Off only; UNVERIFIED).
     let skip_no_level_base = off
         && vm.service::<crate::world::set_physics::NoLevelBaseSearch>().is_some()
         && vm
@@ -1151,6 +1420,7 @@ fn spawn_from(
     if off
         && begun
         && !skip_no_level_base
+        && !use_world_provider
         && (needs_base_search(space, defaults)? || (source != defaults && needs_base_search(space, source)?))
     {
         return Err(collision("the base search after PostBeginPlay"));
@@ -1329,11 +1599,39 @@ fn after_insertion(
                 "the post-spawn encroachment check of an actor that PreBeginPlay made collide with actors",
             ));
         }
-        // On the live actor, after the destroyed check (crate::placement): its refusals are unmarked here and marked
-        // by the spawn's post-insertion boundary; no encroachment goes on to PostBeginPlay.
-        crate::placement::after_pre_begin_play(vm, actor, req.no_collision_fail, &placed, &rotated)?;
-        if is_destroyed(&vm.space, actor)? {
-            return Ok(None);
+        let use_world_provider = crate::placement::collision_model(vm)?.is_none()
+            && crate::world::physics::world_collision_provider(vm).is_some();
+        if let Some(provider) = use_world_provider
+            .then(|| crate::world::physics::world_collision_provider(vm))
+            .flatten()
+        {
+            if !req.no_collision_fail {
+                let live_loc = field(&vm.space, actor, "Location")?;
+                let Some(loc) = read_vector_opt(&vm.space, &live_loc) else {
+                    teardown_for_rollback(vm, actor)?;
+                    return Ok(None);
+                };
+                let (r, hh) = actor_cylinder_dimensions(&vm.space, actor);
+                let world_hit = provider.encroaches_world(loc, r, hh);
+                let actor_hit = if world_hit {
+                    false
+                } else {
+                    let actors = actors_of(vm)?;
+                    let guard = actors.try_borrow().map_err(borrow_err)?;
+                    world_provider_encroaches_actors(&vm.space, &guard, actor, loc, r, hh)?
+                };
+                if world_hit || actor_hit {
+                    teardown_for_rollback(vm, actor)?;
+                    return Ok(None);
+                }
+            }
+        } else {
+            // On the live actor, after the destroyed check (crate::placement): its refusals are unmarked here and marked
+            // by the spawn's post-insertion boundary; no encroachment goes on to PostBeginPlay.
+            crate::placement::after_pre_begin_play(vm, actor, req.no_collision_fail, &placed, &rotated)?;
+            if is_destroyed(&vm.space, actor)? {
+                return Ok(None);
+            }
         }
     }
     // The world's pawn list (decision 2026-11-19-92; NATIVE_ACTOR_DESTROY_CONTROLLER.md section 4): the pawn's join
@@ -1358,9 +1656,31 @@ fn after_insertion(
             .and_then(|s| s.try_borrow().ok().map(|c| c.0.holds_no_geometry()))
             .unwrap_or(false);
     if !skip_no_level_base && needs_base_search(&vm.space, actor)? {
-        return Err(collision(
-            "the base search of an actor that its begin-play events made need one",
-        ));
+        let use_world_provider = off
+            && crate::placement::collision_model(vm)?.is_none()
+            && crate::world::physics::world_collision_provider(vm).is_some();
+        if let Some(provider) = use_world_provider
+            .then(|| crate::world::physics::world_collision_provider(vm))
+            .flatten()
+        {
+            let live_loc = field(&vm.space, actor, "Location")?;
+            if let Some(loc) = read_vector_opt(&vm.space, &live_loc) {
+                let (r, hh) = actor_cylinder_dimensions(&vm.space, actor);
+                let max_drop = (hh * 2.0).max(128.0);
+                if let Some(hit) = provider.find_floor(loc, r, hh, max_drop)
+                    && hit.walkable
+                    && hit.floor_z.is_finite()
+                    && !provider.encroaches_world([loc[0], loc[1], hit.floor_z + hh], r, hh)
+                    && let Some(snapped) = write_vector_xyz(&vm.space, &live_loc, [loc[0], loc[1], hit.floor_z + hh])
+                {
+                    set_field(&mut vm.space, actor, "Location", snapped)?;
+                }
+            }
+        } else {
+            return Err(collision(
+                "the base search of an actor that its begin-play events made need one",
+            ));
+        }
     }
     // Controller post-begin-play step (NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md sections 2 and 4.2; UNVERIFIED):
     // re-reads the live `ControllerList` head and re-runs all section 4.1 checks right before writing, since
@@ -2998,7 +3318,328 @@ pub(crate) fn arg_bool(c: &NativeCall<'_>, native: &str, i: usize) -> Result<boo
 const SPAWN: &str = "Actor.Spawn(class,object,name,vector,rotator,object,bool)";
 const DESTROY: &str = "Actor.Destroy()";
 
-/// Registers `Actor.Spawn` and `Actor.Destroy`.
+/// Native iterator keys for first-hour UE3 actor walk variants (Off only; `ParityMode::Reference` leaves all of
+/// these unbound). Every walk rule is **UNVERIFIED** in the running game.
+pub const CHILD_ACTORS_KEY: &str = "Actor.ChildActors(class,object)";
+pub const BASED_ACTORS_KEY: &str = "Actor.BasedActors(class,object)";
+pub const TOUCHING_ACTORS_KEY: &str = "Actor.TouchingActors(class,object)";
+pub const RADIUS_ACTORS_KEY: &str = "Actor.RadiusActors(class,object,float,vector)";
+pub const COLLIDING_ACTORS_KEY: &str = "Actor.CollidingActors(class,object,float,vector,bool,class,tracehitinfo)";
+pub const OVERLAPPING_ACTORS_KEY: &str = "Actor.OverlappingActors(class,object,float,vector,bool)";
+pub const VISIBLE_ACTORS_KEY: &str = "Actor.VisibleActors(class,object,float,vector)";
+pub const VISIBLE_COLLIDING_ACTORS_KEY: &str =
+    "Actor.VisibleCollidingActors(class,object,float,vector,bool,vector,bool,class,tracehitinfo,bool)";
+
+fn class_matches(space: &ObjectSpace, o: ObjRef, base_class: Option<ClassId>) -> Result<bool, VmError> {
+    let Some(base) = base_class else {
+        return Ok(true);
+    };
+    let own = space.heap.get(o)?.class;
+    Ok(space.classes.is_child_of(own, base))
+}
+
+fn interface_matches(vm: &Vm, o: ObjRef, interface_class: Option<ClassId>) -> Result<bool, VmError> {
+    let Some(iface) = interface_class else {
+        return Ok(true);
+    };
+    let own = vm.space.heap.get(o)?.class;
+    if vm.space.classes.is_child_of(own, iface) {
+        return Ok(true);
+    }
+    let code = vm.defs.code();
+    if let (Some(c), Some(i)) = (code.key_of(own), code.key_of(iface))
+        && matches!(code.implements_resolved_chain(c, i), Ok(true))
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn actor_is_hidden(space: &ObjectSpace, o: ObjRef) -> Result<bool, VmError> {
+    let class = space.heap.get(o)?.class;
+    if space.prop(class, "bHidden").is_none() {
+        return Ok(false);
+    }
+    flag(space, o, "bHidden")
+}
+
+fn read_vector_opt(space: &ObjectSpace, value: &Value) -> Option<[f32; 3]> {
+    let Value::Struct(sv) = value else {
+        return None;
+    };
+    let layout = space.classes.struct_layout(sv.ty)?;
+    let axis = |name: &str| -> Option<f32> {
+        let nid = space.names.find(name)?;
+        let (idx, _) = layout.field(nid)?;
+        match sv.fields.get(idx as usize)? {
+            Value::Float(f) if f.is_finite() => Some(*f),
+            _ => None,
+        }
+    };
+    Some([axis("X")?, axis("Y")?, axis("Z")?])
+}
+
+fn write_vector_xyz(space: &ObjectSpace, template: &Value, xyz: [f32; 3]) -> Option<Value> {
+    if !xyz.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let Value::Struct(sv) = template else {
+        return None;
+    };
+    let layout = space.classes.struct_layout(sv.ty)?;
+    let mut updated = (**sv).clone();
+    for (name, val) in [("X", xyz[0]), ("Y", xyz[1]), ("Z", xyz[2])] {
+        let nid = space.names.find(name)?;
+        let (idx, _) = layout.field(nid)?;
+        let slot = updated.fields.get_mut(idx as usize)?;
+        *slot = Value::Float(val);
+    }
+    Some(Value::Struct(Rc::new(updated)))
+}
+
+fn actor_location(space: &ObjectSpace, o: ObjRef) -> Result<Option<[f32; 3]>, VmError> {
+    let class = space.heap.get(o)?.class;
+    if space.prop(class, "Location").is_none() {
+        return Ok(None);
+    }
+    let v = field(space, o, "Location")?;
+    Ok(read_vector_opt(space, &v))
+}
+
+fn actor_cylinder_dimensions(space: &ObjectSpace, o: ObjRef) -> (f32, f32) {
+    let Ok(obj) = space.heap.get(o) else {
+        return (0.0, 0.0);
+    };
+    let Some(cc_prop) = space.prop(obj.class, "CollisionComponent") else {
+        return (0.0, 0.0);
+    };
+    let Ok(Value::Object(Some(comp))) = space.read(o, PropAddr::scalar(cc_prop)) else {
+        return (0.0, 0.0);
+    };
+    let Ok(comp_obj) = space.heap.get(*comp) else {
+        return (0.0, 0.0);
+    };
+    if comp_obj.destroyed {
+        return (0.0, 0.0);
+    }
+    let read_dim = |name: &str| -> f32 {
+        let Some(p) = space.prop(comp_obj.class, name) else {
+            return 0.0;
+        };
+        match space.read(*comp, PropAddr::scalar(p)) {
+            Ok(Value::Float(f)) if f.is_finite() && *f >= 0.0 => *f,
+            _ => 0.0,
+        }
+    };
+    (read_dim("CollisionRadius"), read_dim("CollisionHeight"))
+}
+
+fn dist_sq_f64(a: [f32; 3], b: [f32; 3]) -> f64 {
+    let dx = f64::from(a[0]) - f64::from(b[0]);
+    let dy = f64::from(a[1]) - f64::from(b[1]);
+    let dz = f64::from(a[2]) - f64::from(b[2]);
+    dx * dx + dy * dy + dz * dz
+}
+
+fn sphere_hits_actor(
+    space: &ObjectSpace,
+    actor: ObjRef,
+    actor_loc: [f32; 3],
+    origin: [f32; 3],
+    radius: f32,
+    use_overlap: bool,
+) -> bool {
+    let r = f64::from(radius);
+    if !use_overlap {
+        return dist_sq_f64(origin, actor_loc) <= r * r;
+    }
+    let (cyl_r, cyl_hh) = actor_cylinder_dimensions(space, actor);
+    let dx = f64::from(actor_loc[0]) - f64::from(origin[0]);
+    let dy = f64::from(actor_loc[1]) - f64::from(origin[1]);
+    let dz = (f64::from(actor_loc[2]) - f64::from(origin[2])).abs();
+    let eff_dz = (dz - f64::from(cyl_hh)).max(0.0);
+    if eff_dz > r {
+        return false;
+    }
+    let rem_sq = r * r - eff_dz * eff_dz;
+    let horiz_sq = dx * dx + dy * dy;
+    let cr = f64::from(cyl_r);
+    let cr_sq = cr * cr;
+    if horiz_sq <= cr_sq + rem_sq {
+        return true;
+    }
+    let diff = horiz_sq - cr_sq - rem_sq;
+    diff * diff <= 4.0 * cr_sq * rem_sq
+}
+
+fn line_of_sight_clear(
+    vm: &Vm,
+    origin: [f32; 3],
+    target: [f32; 3],
+    extent: [f32; 3],
+) -> Result<bool, VmError> {
+    let delta = [target[0] - origin[0], target[1] - origin[1], target[2] - origin[2]];
+    if !delta.iter().all(|v| v.is_finite()) {
+        return Ok(false);
+    }
+    if delta == [0.0, 0.0, 0.0] {
+        return Ok(true);
+    }
+    if let Some(provider) = crate::world::physics::world_collision_provider(vm) {
+        let sweep_r = extent[0].max(extent[1]).max(0.0);
+        let sweep_hh = extent[2].max(0.0);
+        let hit = provider.sweep_capsule(origin, delta, sweep_r, sweep_hh);
+        return Ok(!hit.hit || (!hit.start_penetrating && hit.fraction >= 0.999));
+    }
+    if let Some(model) = crate::placement::collision_model(vm)? {
+        let sweep = if extent == [0.0, 0.0, 0.0] {
+            model.point_sweep(origin, target)?
+        } else {
+            model.box_sweep(extent, origin, target)?
+        };
+        return Ok(matches!(sweep, crate::placement::Sweep::Clear));
+    }
+    Ok(true)
+}
+
+fn world_provider_spot_search(
+    space: &ObjectSpace,
+    provider: &dyn crate::world::physics::WorldCollisionProvider,
+    source: ObjRef,
+    requested: &Value,
+) -> Option<Value> {
+    let base = read_vector_opt(space, requested)?;
+    let (radius, half_height) = actor_cylinder_dimensions(space, source);
+    if !provider.encroaches_world(base, radius, half_height) {
+        return Some(requested.clone());
+    }
+    let lift_small = half_height.max(16.0);
+    let lift_large = (half_height * 2.0).max(32.0);
+    let step = radius.max(16.0);
+    let offsets = [
+        [0.0, 0.0, lift_small],
+        [0.0, 0.0, lift_large],
+        [step, 0.0, 0.0],
+        [-step, 0.0, 0.0],
+        [0.0, step, 0.0],
+        [0.0, -step, 0.0],
+    ];
+    for [dx, dy, dz] in offsets {
+        let cand = [base[0] + dx, base[1] + dy, base[2] + dz];
+        if cand.iter().all(|v| v.is_finite()) && !provider.encroaches_world(cand, radius, half_height) {
+            return write_vector_xyz(space, requested, cand);
+        }
+    }
+    None
+}
+
+fn world_provider_encroaches_actors(
+    space: &ObjectSpace,
+    actors: &Actors,
+    actor: ObjRef,
+    loc: [f32; 3],
+    radius: f32,
+    half_height: f32,
+) -> Result<bool, VmError> {
+    let blocks = |o: ObjRef| -> Result<bool, VmError> {
+        let class = space.heap.get(o)?.class;
+        if space.prop(class, "bBlockActors").is_none() {
+            return Ok(true);
+        }
+        flag(space, o, "bBlockActors")
+    };
+    if !blocks(actor)? {
+        return Ok(false);
+    }
+    for &other in &actors.list {
+        if other == actor || Some(other) == actors.world_info || is_destroyed(space, other)? {
+            continue;
+        }
+        if !flag(space, other, "bCollideActors")? || !blocks(other)? {
+            continue;
+        }
+        let Some(other_loc) = actor_location(space, other)? else {
+            continue;
+        };
+        let (or, oh) = actor_cylinder_dimensions(space, other);
+        let r_sum = f64::from(radius) + f64::from(or);
+        let h_sum = f64::from(half_height) + f64::from(oh);
+        if r_sum <= 0.0 || h_sum <= 0.0 {
+            continue;
+        }
+        let dx = f64::from(loc[0]) - f64::from(other_loc[0]);
+        let dy = f64::from(loc[1]) - f64::from(other_loc[1]);
+        let dz = (f64::from(loc[2]) - f64::from(other_loc[2])).abs();
+        if dx * dx + dy * dy < r_sum * r_sum && dz < h_sum {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn arg_class(c: &NativeCall<'_>, native: &str, i: usize) -> Result<Option<ClassId>, VmError> {
+    if !c.has(i) {
+        return Ok(None);
+    }
+    match c.arg(i)? {
+        Value::Class(k) => Ok(*k),
+        Value::Object(None) | Value::None => Ok(None),
+        _ => Err(bad(native, i, "expected a class")),
+    }
+}
+
+fn arg_float(c: &NativeCall<'_>, native: &str, i: usize) -> Result<f32, VmError> {
+    if !c.has(i) {
+        return Ok(0.0);
+    }
+    match c.arg(i)? {
+        Value::Float(f) => Ok(*f),
+        Value::None => Ok(0.0),
+        _ => Err(bad(native, i, "expected a float")),
+    }
+}
+
+fn arg_vector_or_actor_loc(
+    c: &NativeCall<'_>,
+    native: &str,
+    i: usize,
+    actor: ObjRef,
+) -> Result<Option<[f32; 3]>, VmError> {
+    if c.has(i) {
+        match c.arg(i)? {
+            Value::None => {}
+            v @ Value::Struct(_) => return Ok(read_vector_opt(&c.vm.space, v)),
+            _ => return Err(bad(native, i, "expected a vector")),
+        }
+    }
+    actor_location(&c.vm.space, actor)
+}
+
+fn arg_vector_or_zero(c: &NativeCall<'_>, native: &str, i: usize) -> Result<Option<[f32; 3]>, VmError> {
+    if !c.has(i) {
+        return Ok(Some([0.0, 0.0, 0.0]));
+    }
+    match c.arg(i)? {
+        Value::None => Ok(Some([0.0, 0.0, 0.0])),
+        v @ Value::Struct(_) => Ok(read_vector_opt(&c.vm.space, v)),
+        _ => Err(bad(native, i, "expected a vector")),
+    }
+}
+
+fn register_iterator_keep_existing(
+    vm: &mut Vm,
+    key: &str,
+    f: ow_vm::api::IteratorFn,
+) -> Result<(), VmError> {
+    match vm.register_iterator(key, f) {
+        Ok(()) | Err(VmError::Registration { .. }) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Registers `Actor.Spawn`, `Actor.Destroy`, and (in `ParityMode::Off` only) the first-hour UE3 actor walk
+/// iterators (`ChildActors`, `BasedActors`, `TouchingActors`, `RadiusActors`, `CollidingActors`,
+/// `OverlappingActors`, `VisibleActors`, `VisibleCollidingActors`).
 pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     vm.register_native(
         SPAWN,
@@ -3033,6 +3674,173 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
             Ok(Value::Bool(destroy(c.vm, actor)?))
         }),
     )?;
+    if vm.parity == ParityMode::Off {
+        register_iterator_keep_existing(
+            vm,
+            CHILD_ACTORS_KEY,
+            Rc::new(|c: &mut NativeCall<'_>| {
+                let me = this(c, CHILD_ACTORS_KEY)?;
+                let base = arg_class(c, CHILD_ACTORS_KEY, 0)?;
+                let actors = actors_of(c.vm)?;
+                let found = actors
+                    .try_borrow()
+                    .map_err(borrow_err)?
+                    .walk_children(&c.vm.space, me, base)?;
+                Ok(ow_vm::api::IteratorResult::new(
+                    1,
+                    found.into_iter().map(|o| Value::Object(Some(o))).collect(),
+                ))
+            }),
+        )?;
+        register_iterator_keep_existing(
+            vm,
+            BASED_ACTORS_KEY,
+            Rc::new(|c: &mut NativeCall<'_>| {
+                let me = this(c, BASED_ACTORS_KEY)?;
+                let base = arg_class(c, BASED_ACTORS_KEY, 0)?;
+                let actors = actors_of(c.vm)?;
+                let found = actors
+                    .try_borrow()
+                    .map_err(borrow_err)?
+                    .walk_based(&c.vm.space, me, base)?;
+                Ok(ow_vm::api::IteratorResult::new(
+                    1,
+                    found.into_iter().map(|o| Value::Object(Some(o))).collect(),
+                ))
+            }),
+        )?;
+        register_iterator_keep_existing(
+            vm,
+            TOUCHING_ACTORS_KEY,
+            Rc::new(|c: &mut NativeCall<'_>| {
+                let me = this(c, TOUCHING_ACTORS_KEY)?;
+                let base = arg_class(c, TOUCHING_ACTORS_KEY, 0)?;
+                let actors = actors_of(c.vm)?;
+                let found = actors
+                    .try_borrow()
+                    .map_err(borrow_err)?
+                    .walk_touching(&c.vm.space, me, base)?;
+                Ok(ow_vm::api::IteratorResult::new(
+                    1,
+                    found.into_iter().map(|o| Value::Object(Some(o))).collect(),
+                ))
+            }),
+        )?;
+        register_iterator_keep_existing(
+            vm,
+            RADIUS_ACTORS_KEY,
+            Rc::new(|c: &mut NativeCall<'_>| {
+                let me = this(c, RADIUS_ACTORS_KEY)?;
+                let base = arg_class(c, RADIUS_ACTORS_KEY, 0)?;
+                let radius = arg_float(c, RADIUS_ACTORS_KEY, 2)?;
+                let Some(origin) = arg_vector_or_actor_loc(c, RADIUS_ACTORS_KEY, 3, me)? else {
+                    return Ok(ow_vm::api::IteratorResult::new(1, Vec::new()));
+                };
+                let actors = actors_of(c.vm)?;
+                let found = actors
+                    .try_borrow()
+                    .map_err(borrow_err)?
+                    .walk_radius(&c.vm.space, origin, radius, base)?;
+                Ok(ow_vm::api::IteratorResult::new(
+                    1,
+                    found.into_iter().map(|o| Value::Object(Some(o))).collect(),
+                ))
+            }),
+        )?;
+        register_iterator_keep_existing(
+            vm,
+            COLLIDING_ACTORS_KEY,
+            Rc::new(|c: &mut NativeCall<'_>| {
+                let me = this(c, COLLIDING_ACTORS_KEY)?;
+                let base = arg_class(c, COLLIDING_ACTORS_KEY, 0)?;
+                let radius = arg_float(c, COLLIDING_ACTORS_KEY, 2)?;
+                let Some(origin) = arg_vector_or_actor_loc(c, COLLIDING_ACTORS_KEY, 3, me)? else {
+                    return Ok(ow_vm::api::IteratorResult::new(1, Vec::new()));
+                };
+                let use_overlap = arg_bool(c, COLLIDING_ACTORS_KEY, 4)?;
+                let iface = arg_class(c, COLLIDING_ACTORS_KEY, 5)?;
+                let actors = actors_of(c.vm)?;
+                let found = actors
+                    .try_borrow()
+                    .map_err(borrow_err)?
+                    .walk_colliding(c.vm, origin, radius, use_overlap, base, iface)?;
+                Ok(ow_vm::api::IteratorResult::new(
+                    1,
+                    found.into_iter().map(|o| Value::Object(Some(o))).collect(),
+                ))
+            }),
+        )?;
+        register_iterator_keep_existing(
+            vm,
+            OVERLAPPING_ACTORS_KEY,
+            Rc::new(|c: &mut NativeCall<'_>| {
+                let me = this(c, OVERLAPPING_ACTORS_KEY)?;
+                let base = arg_class(c, OVERLAPPING_ACTORS_KEY, 0)?;
+                let radius = arg_float(c, OVERLAPPING_ACTORS_KEY, 2)?;
+                let Some(origin) = arg_vector_or_actor_loc(c, OVERLAPPING_ACTORS_KEY, 3, me)? else {
+                    return Ok(ow_vm::api::IteratorResult::new(1, Vec::new()));
+                };
+                let ignore_hidden = arg_bool(c, OVERLAPPING_ACTORS_KEY, 4)?;
+                let actors = actors_of(c.vm)?;
+                let found = actors
+                    .try_borrow()
+                    .map_err(borrow_err)?
+                    .walk_overlapping(&c.vm.space, origin, radius, ignore_hidden, base)?;
+                Ok(ow_vm::api::IteratorResult::new(
+                    1,
+                    found.into_iter().map(|o| Value::Object(Some(o))).collect(),
+                ))
+            }),
+        )?;
+        register_iterator_keep_existing(
+            vm,
+            VISIBLE_ACTORS_KEY,
+            Rc::new(|c: &mut NativeCall<'_>| {
+                let me = this(c, VISIBLE_ACTORS_KEY)?;
+                let base = arg_class(c, VISIBLE_ACTORS_KEY, 0)?;
+                let radius = arg_float(c, VISIBLE_ACTORS_KEY, 2)?;
+                let Some(origin) = arg_vector_or_actor_loc(c, VISIBLE_ACTORS_KEY, 3, me)? else {
+                    return Ok(ow_vm::api::IteratorResult::new(1, Vec::new()));
+                };
+                let actors = actors_of(c.vm)?;
+                let found = actors
+                    .try_borrow()
+                    .map_err(borrow_err)?
+                    .walk_visible(c.vm, origin, radius, base)?;
+                Ok(ow_vm::api::IteratorResult::new(
+                    1,
+                    found.into_iter().map(|o| Value::Object(Some(o))).collect(),
+                ))
+            }),
+        )?;
+        register_iterator_keep_existing(
+            vm,
+            VISIBLE_COLLIDING_ACTORS_KEY,
+            Rc::new(|c: &mut NativeCall<'_>| {
+                let me = this(c, VISIBLE_COLLIDING_ACTORS_KEY)?;
+                let base = arg_class(c, VISIBLE_COLLIDING_ACTORS_KEY, 0)?;
+                let radius = arg_float(c, VISIBLE_COLLIDING_ACTORS_KEY, 2)?;
+                let Some(origin) = arg_vector_or_actor_loc(c, VISIBLE_COLLIDING_ACTORS_KEY, 3, me)? else {
+                    return Ok(ow_vm::api::IteratorResult::new(1, Vec::new()));
+                };
+                let ignore_hidden = arg_bool(c, VISIBLE_COLLIDING_ACTORS_KEY, 4)?;
+                let Some(extent) = arg_vector_or_zero(c, VISIBLE_COLLIDING_ACTORS_KEY, 5)? else {
+                    return Ok(ow_vm::api::IteratorResult::new(1, Vec::new()));
+                };
+                let iface = arg_class(c, VISIBLE_COLLIDING_ACTORS_KEY, 7)?;
+                let skip_trace_test = arg_bool(c, VISIBLE_COLLIDING_ACTORS_KEY, 9)?;
+                let actors = actors_of(c.vm)?;
+                let found = actors
+                    .try_borrow()
+                    .map_err(borrow_err)?
+                    .walk_visible_colliding(c.vm, origin, radius, ignore_hidden, extent, skip_trace_test, base, iface)?;
+                Ok(ow_vm::api::IteratorResult::new(
+                    1,
+                    found.into_iter().map(|o| Value::Object(Some(o))).collect(),
+                ))
+            }),
+        )?;
+    }
     // The kill's earliest certain point (review r1 of #481, item 1); a package set without the script binds nothing.
     for path in DYING_BEGIN_STATE {
         let script = vm.find_function(path).ok().and_then(|f| vm.function(f)).is_some_and(|d| !d.is_native());
