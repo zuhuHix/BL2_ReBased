@@ -4,13 +4,15 @@
 use super::*;
 use ow_core::num::pow_f64;
 use ow_save::model::{
-    BADASS_STAT_COUNT, MAX_CARD_TEXT_LINES, MAX_GEAR, MAX_GEAR_STATS, MAX_MARKUP_LEN,
-    MAX_PARTS_PER_ITEM, MAX_STR_LEN, MAX_VECTOR_OVERRIDES, MAX_WEAPONS, SaveGearDetail,
-    SaveGearRecord, SaveGearSlotKind, SaveGearStatRow, SaveItemMark, SaveWeaponDetail,
-    SaveWeaponRecord,
+    BADASS_STAT_COUNT, HostStoredItem, MAX_BANK_ITEMS, MAX_CARD_TEXT_LINES, MAX_CHALLENGE_ID_LEN,
+    MAX_CHALLENGE_TIER, MAX_GEAR, MAX_GEAR_STATS, MAX_MARKUP_LEN, MAX_PARTS_PER_ITEM,
+    MAX_SAVED_CHALLENGES, MAX_STASH_ITEMS, MAX_STR_LEN, MAX_VECTOR_OVERRIDES, MAX_WEAPONS,
+    SaveGearDetail, SaveGearRecord, SaveGearSlotKind, SaveGearStatRow, SaveItemMark,
+    SaveWeaponDetail, SaveWeaponRecord, SavedChallengeProgress,
 };
 
-use crate::inventory::{BackpackItem, ItemMark};
+use crate::challenges_movie::{ChallengeTracker, TrackedChallenge};
+use crate::inventory::{BackpackItem, BankVault, ItemMark, SecretStash};
 use crate::loadout::GestaltParts;
 use crate::play::ui_layer::{
     BackgroundMenuExtractConfig, BackgroundMenuKind, BackgroundMenuPollReport,
@@ -665,6 +667,162 @@ fn save_gear_to_gear_item(rec: &SaveGearRecord, id: u64) -> GearItem {
     item
 }
 
+fn backpack_item_to_stored_item(item: &BackpackItem) -> HostStoredItem {
+    match item {
+        BackpackItem::Weapon { slot, mark, .. } => {
+            HostStoredItem::Weapon(loadout_slot_to_save_weapon(slot, None, *mark, None))
+        }
+        BackpackItem::Gear(gear) => HostStoredItem::Gear(gear_item_to_save_gear(gear, false)),
+    }
+}
+
+fn stored_item_to_backpack_item(item: &HostStoredItem, id: u64) -> BackpackItem {
+    match item {
+        HostStoredItem::Weapon(rec) => BackpackItem::Weapon {
+            id,
+            slot: Box::new(save_weapon_to_loadout_slot(rec)),
+            mark: save_mark_to_item(rec.mark),
+        },
+        HostStoredItem::Gear(rec) => BackpackItem::Gear(save_gear_to_gear_item(rec, id)),
+    }
+}
+
+fn restore_bank_vault_from_save(save: &PlayerSaveGame, bank: &mut BankVault) {
+    let _ = bank.set_sdu_tier(save.world.bank_sdu_level);
+    let mut scratch = InventoryState::new();
+    scratch.capacity = bank.capacity().max(bank.used()).max(1);
+    while !bank.is_empty() {
+        if bank.withdraw_to_backpack(&mut scratch, 0).is_err() {
+            break;
+        }
+    }
+    scratch.backpack.clear();
+    for item in save.bank_items.iter().take(MAX_BANK_ITEMS) {
+        if bank.is_full() {
+            break;
+        }
+        let id = scratch.alloc_id();
+        scratch.backpack.push(stored_item_to_backpack_item(item, id));
+        if bank.deposit_from_backpack(&mut scratch, 0).is_err() {
+            scratch.backpack.clear();
+            break;
+        }
+    }
+}
+
+fn restore_secret_stash_from_save(save: &PlayerSaveGame, stash: &mut SecretStash) {
+    let mut scratch = InventoryState::new();
+    scratch.capacity = stash.capacity().max(stash.used()).max(1);
+    while !stash.is_empty() {
+        if stash.withdraw_to_backpack(&mut scratch, 0).is_err() {
+            break;
+        }
+    }
+    scratch.backpack.clear();
+    for item in save.stash_items.iter().take(MAX_STASH_ITEMS) {
+        if stash.is_full() {
+            break;
+        }
+        let id = scratch.alloc_id();
+        scratch.backpack.push(stored_item_to_backpack_item(item, id));
+        if stash.deposit_from_backpack(&mut scratch, 0).is_err() {
+            scratch.backpack.clear();
+            break;
+        }
+    }
+}
+
+fn export_challenge_progress(tracker: &ChallengeTracker) -> Vec<SavedChallengeProgress> {
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for ch in tracker.challenges() {
+        if out.len() >= MAX_SAVED_CHALLENGES {
+            break;
+        }
+        if ch.progress == 0 && ch.completed_tiers == 0 {
+            continue;
+        }
+        let trimmed = ch.id.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let id = truncate_save_str(trimmed, MAX_CHALLENGE_ID_LEN);
+        let key = id.to_ascii_lowercase();
+        if !seen.insert(key) {
+            continue;
+        }
+        out.push(SavedChallengeProgress::new(
+            id,
+            u64::from(ch.progress),
+            ch.completed_tiers.min(MAX_CHALLENGE_TIER),
+        ));
+    }
+    out
+}
+
+fn restore_challenge_tracker_from_save(
+    tracker: &ChallengeTracker,
+    saved: &[SavedChallengeProgress],
+    badass_rank: u32,
+    bonus_stats_enabled: bool,
+) -> ChallengeTracker {
+    let mut saved_by_id: std::collections::BTreeMap<String, (u64, u8, String)> =
+        std::collections::BTreeMap::new();
+    for entry in saved.iter().take(MAX_SAVED_CHALLENGES) {
+        let trimmed = entry.id.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_CHALLENGE_ID_LEN {
+            continue;
+        }
+        let tier = entry.completed_tier.min(MAX_CHALLENGE_TIER);
+        let key = trimmed.to_ascii_lowercase();
+        match saved_by_id.get_mut(&key) {
+            Some(existing) => {
+                if (tier, entry.current_value) > (existing.1, existing.0) {
+                    existing.0 = entry.current_value;
+                    existing.1 = tier;
+                }
+            }
+            None => {
+                saved_by_id.insert(key, (entry.current_value, tier, trimmed.to_owned()));
+            }
+        }
+    }
+
+    let mut rebuilt = ChallengeTracker::empty(tracker.area_name());
+    let mut matched_keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for existing in tracker.challenges() {
+        let mut ch = existing.clone();
+        let key = ch.id.trim().to_ascii_lowercase();
+        if let Some(&(val, tier, _)) = saved_by_id.get(&key) {
+            ch.progress = val.min(u64::from(u32::MAX)) as u32;
+            ch.completed_tiers = tier;
+            matched_keys.insert(key);
+        }
+        let _ = rebuilt.add_challenge(ch);
+    }
+    for (key, (val, tier, raw_id)) in saved_by_id {
+        if matched_keys.contains(&key) {
+            continue;
+        }
+        let mut custom = TrackedChallenge::new(
+            raw_id.clone(),
+            raw_id,
+            "General",
+            "",
+            [1, 1, 1, 1, 1],
+            [0; 5],
+        );
+        custom.progress = val.min(u64::from(u32::MAX)) as u32;
+        custom.completed_tiers = tier;
+        let _ = rebuilt.add_challenge(custom);
+    }
+    rebuilt.set_bonus_stats_enabled(bonus_stats_enabled);
+    if badass_rank > 0 {
+        let _ = rebuilt.award_badass_rank(badass_rank);
+    }
+    rebuilt
+}
+
 impl PlayWorld {
     /// Updates one Black Market SDU catalog row to `tier` (preserving `max_tier >= tier`) and
     /// returns the resulting SDU capacity (lane WA-10; **UNVERIFIED** host stand-in).
@@ -889,6 +1047,9 @@ impl PlayWorld {
         save.world.badass_bonuses_enabled = self.badass_rank.enabled;
         save.world.badass_stat_bonuses_pct = badass_stat_bonuses_pct;
 
+        // Persist Badass Challenge counters/tiers (`OWCH`, Wave 13, `UNVERIFIED` host stand-in).
+        save.challenge_progress = export_challenge_progress(&self.challenge_tracker);
+
         // Persist opening-campaign progression (`OWCM`, lane STORY-C3, AI-assisted
         // (Antigravity / Gemini 4 Neon); UNVERIFIED host stand-in).
         if let Some(ec) = self.early_campaign.as_ref() {
@@ -904,6 +1065,69 @@ impl PlayWorld {
         }
         save.normalize_for_load();
         save
+    }
+
+    /// Exports live `PlayWorld` state plus optional external Sanctuary [`BankVault`] and
+    /// Claptrap's [`SecretStash`] items into an `OWSV` v1 (+ `OWHD`/`OWBK`/`OWCH`)
+    /// [`PlayerSaveGame`] snapshot (Wave 13; **UNVERIFIED** host stand-in).
+    pub fn export_host_save_with_storage(
+        &self,
+        slot_id: u32,
+        map_name: &str,
+        bank: Option<&BankVault>,
+        stash: Option<&SecretStash>,
+    ) -> PlayerSaveGame {
+        let mut save = self.export_host_save(slot_id, map_name);
+        if let Some(bank_vault) = bank {
+            save.world.bank_sdu_level = save.world.bank_sdu_level.max(bank_vault.sdu_tier());
+            save.bank_items = bank_vault
+                .items()
+                .iter()
+                .take(MAX_BANK_ITEMS)
+                .map(backpack_item_to_stored_item)
+                .collect();
+        }
+        if let Some(secret_stash) = stash {
+            save.stash_items = secret_stash
+                .items()
+                .iter()
+                .take(MAX_STASH_ITEMS)
+                .map(backpack_item_to_stored_item)
+                .collect();
+        }
+        save.normalize_for_load();
+        save
+    }
+
+    /// Restores Sanctuary [`BankVault`] and Claptrap's [`SecretStash`] items from the optional
+    /// `OWBK` section of `save` (Wave 13; **UNVERIFIED** host stand-in).
+    pub fn restore_storage_from_save(
+        &self,
+        save: &PlayerSaveGame,
+        bank: Option<&mut BankVault>,
+        stash: Option<&mut SecretStash>,
+    ) {
+        let mut normalized = save.clone();
+        normalized.normalize_for_load();
+        if let Some(bank_vault) = bank {
+            restore_bank_vault_from_save(&normalized, bank_vault);
+        }
+        if let Some(secret_stash) = stash {
+            restore_secret_stash_from_save(&normalized, secret_stash);
+        }
+    }
+
+    /// Imports an `OWSV` v1 (+ optional `OWHD`/`OWBK`/`OWCH`) snapshot into `PlayWorld` and also
+    /// restores optional Sanctuary [`BankVault`] and Claptrap's [`SecretStash`] containers
+    /// (Wave 13; **UNVERIFIED** host stand-in).
+    pub fn import_host_save_with_storage(
+        &mut self,
+        save: &PlayerSaveGame,
+        bank: Option<&mut BankVault>,
+        stash: Option<&mut SecretStash>,
+    ) {
+        self.import_host_save(save);
+        self.restore_storage_from_save(save, bank, stash);
     }
 
     /// Restores `PlayWorld` progression, wallet, ammo pools & SDUs, equipped & backpack weapons,
@@ -970,12 +1194,27 @@ impl PlayWorld {
                                 };
                         }
                     }
+                    // Restore Badass Challenge progress counters/tiers (`OWCH`, Wave 13;
+                    // `UNVERIFIED` host stand-in) without double-counting Badass Rank.
+                    if !normalized.challenge_progress.is_empty() {
+                        self.challenge_tracker = restore_challenge_tracker_from_save(
+                            &self.challenge_tracker,
+                            &normalized.challenge_progress,
+                            normalized.world.badass_rank,
+                            normalized.world.badass_bonuses_enabled,
+                        );
+                    }
                     if self.badass_rank_view.is_some()
                         || normalized.world.badass_rank > 0
                         || normalized.world.badass_tokens > 0
                         || !normalized.world.badass_bonuses_enabled
+                        || !normalized.challenge_progress.is_empty()
                     {
-                        let mut view = self.badass_rank_view.take().unwrap_or_default();
+                        let mut view = if !normalized.challenge_progress.is_empty() {
+                            self.challenge_tracker.to_tab_view()
+                        } else {
+                            self.badass_rank_view.take().unwrap_or_default()
+                        };
                         view.badass_rank = normalized.world.badass_rank;
                         view.badass_tokens = normalized.world.badass_tokens;
                         view.bonus_stats_enabled = normalized.world.badass_bonuses_enabled;
