@@ -6898,6 +6898,13 @@ pub fn assemble_weapon_slot_visual(
     )
 }
 
+pub mod tactile;
+pub use tactile::{
+    TACTILE_ADS_SWAY_DAMP_FACTOR, TACTILE_ADS_SWAY_MIN_SCALE, TACTILE_MAX_LAND_IMPACT_UU_S,
+    ViewmodelTactileInput, ViewmodelTactileOffset, ViewmodelTactileState, ViewmodelWeaponInertia,
+    viewmodel_family_inertia, viewmodel_weapon_inertia,
+};
+
 #[cfg(test)]
 mod tests;
 

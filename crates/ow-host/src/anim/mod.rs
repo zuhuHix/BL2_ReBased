@@ -24,7 +24,9 @@
 //! resamples them to one key per frame) are open items of the decision.
 
 pub mod arms;
+pub mod death_impulse;
 pub mod gpu;
+pub mod locomotion;
 pub mod math;
 pub mod pawns;
 pub mod pose;
@@ -32,6 +34,13 @@ pub mod report;
 pub mod skin;
 pub mod tree;
 
+pub use death_impulse::{
+    DeathImpulseSolver, DeathImpulseState, DeathLaunchDescriptor, DeathLaunchKind,
+};
+pub use locomotion::{
+    LocomotionBlendState, LocomotionBlendWeights, LocomotionDirection, LocomotionSample,
+    RecoilAdditiveSample, UpperBodyRecoilAdditive,
+};
 pub use pose::{AnimError, Pose, Skeleton, Wrap};
 pub use skin::{skin, skin_matrices};
 
