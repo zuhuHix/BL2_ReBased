@@ -287,5 +287,323 @@ pub fn rotator_from_engine(m: &Mat4) -> Option<Rotator> {
     ))
 }
 
+// ---------------------------------------------------------------------------
+// Frame-pacing rolling telemetry (UNVERIFIED host telemetry & clamps)
+// ---------------------------------------------------------------------------
+
+/// Fixed rolling window size (in frames) tracked by [`FramePacingStats`] (**UNVERIFIED** host cap).
+pub const FRAME_PACING_WINDOW_FRAMES: usize = 120;
+
+/// Default lower clamp for simulation frame delta in seconds (**UNVERIFIED** host clamp).
+pub const DEFAULT_MIN_FRAME_DT_SEC: f64 = 0.0;
+
+/// Default upper clamp for simulation frame delta in seconds (250 ms; **UNVERIFIED** host clamp).
+pub const DEFAULT_MAX_FRAME_DT_SEC: f64 = 0.25;
+
+/// Default frame-time hitch threshold in milliseconds (< 20 FPS; **UNVERIFIED** host threshold).
+pub const DEFAULT_HITCH_THRESHOLD_MS: f64 = 50.0;
+
+/// Hard ceiling for `max_dt_sec` when sanitizing [`FramePacingConfig`] (10 s; **UNVERIFIED**).
+pub const HARD_MAX_FRAME_DT_SEC: f64 = 10.0;
+
+/// Hard ceiling for `hitch_threshold_ms` when sanitizing [`FramePacingConfig`] (60 s; **UNVERIFIED**).
+pub const HARD_MAX_HITCH_THRESHOLD_MS: f64 = 60_000.0;
+
+/// Bounds and hitch threshold for [`FramePacingStats`] (**UNVERIFIED** host telemetry config).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FramePacingConfig {
+    pub min_dt_sec: f64,
+    pub max_dt_sec: f64,
+    pub hitch_threshold_ms: f64,
+}
+
+impl Default for FramePacingConfig {
+    fn default() -> Self {
+        Self {
+            min_dt_sec: DEFAULT_MIN_FRAME_DT_SEC,
+            max_dt_sec: DEFAULT_MAX_FRAME_DT_SEC,
+            hitch_threshold_ms: DEFAULT_HITCH_THRESHOLD_MS,
+        }
+    }
+}
+
+impl FramePacingConfig {
+    /// Returns a finite, non-negative, properly ordered copy (`min_dt_sec <= max_dt_sec`).
+    pub fn sanitized(&self) -> Self {
+        let min_dt_sec = if self.min_dt_sec.is_finite() && self.min_dt_sec >= 0.0 {
+            self.min_dt_sec.min(HARD_MAX_FRAME_DT_SEC)
+        } else {
+            DEFAULT_MIN_FRAME_DT_SEC
+        };
+        let raw_max = if self.max_dt_sec.is_finite() && self.max_dt_sec >= 0.0 {
+            self.max_dt_sec.min(HARD_MAX_FRAME_DT_SEC)
+        } else {
+            DEFAULT_MAX_FRAME_DT_SEC
+        };
+        let max_dt_sec = raw_max.max(min_dt_sec);
+        let hitch_threshold_ms =
+            if self.hitch_threshold_ms.is_finite() && self.hitch_threshold_ms > 0.0 {
+                self.hitch_threshold_ms.min(HARD_MAX_HITCH_THRESHOLD_MS)
+            } else {
+                DEFAULT_HITCH_THRESHOLD_MS
+            };
+        Self {
+            min_dt_sec,
+            max_dt_sec,
+            hitch_threshold_ms,
+        }
+    }
+}
+
+/// Immutable percentile and hitch summary over the active [`FramePacingStats`] ring window
+/// (**UNVERIFIED** host telemetry).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FramePacingSnapshot {
+    pub sample_count: usize,
+    pub total_frames: u64,
+    pub hitch_count: u64,
+    pub rejected_non_finite_count: u64,
+    pub clamped_dt_count: u64,
+    pub last_dt_sec: f64,
+    pub last_raw_ms: f64,
+    pub p50_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub min_ms: f64,
+    pub max_ms: f64,
+    pub mean_ms: f64,
+}
+
+/// Zero-allocation rolling 120-frame frame-pacing telemetry ring buffer (`p50`/`p95`/`p99` ms,
+/// hitch detection counter, and NaN/Inf-safe `dt_sec` clamping; **UNVERIFIED** host tooling).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FramePacingStats {
+    config: FramePacingConfig,
+    samples_ms: [f64; FRAME_PACING_WINDOW_FRAMES],
+    write_idx: usize,
+    sample_count: usize,
+    total_frames: u64,
+    hitch_count: u64,
+    rejected_non_finite_count: u64,
+    clamped_dt_count: u64,
+    last_dt_sec: f64,
+    last_raw_ms: f64,
+}
+
+impl Default for FramePacingStats {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FramePacingStats {
+    /// Creates a new tracker with [`FramePacingConfig::default`].
+    pub const fn new() -> Self {
+        Self {
+            config: FramePacingConfig {
+                min_dt_sec: DEFAULT_MIN_FRAME_DT_SEC,
+                max_dt_sec: DEFAULT_MAX_FRAME_DT_SEC,
+                hitch_threshold_ms: DEFAULT_HITCH_THRESHOLD_MS,
+            },
+            samples_ms: [0.0; FRAME_PACING_WINDOW_FRAMES],
+            write_idx: 0,
+            sample_count: 0,
+            total_frames: 0,
+            hitch_count: 0,
+            rejected_non_finite_count: 0,
+            clamped_dt_count: 0,
+            last_dt_sec: 0.0,
+            last_raw_ms: 0.0,
+        }
+    }
+
+    /// Creates a new tracker using a sanitized copy of `config`.
+    pub fn with_config(config: FramePacingConfig) -> Self {
+        let mut stats = Self::new();
+        stats.config = config.sanitized();
+        stats
+    }
+
+    /// Active sanitized configuration.
+    pub fn config(&self) -> FramePacingConfig {
+        self.config
+    }
+
+    /// Number of valid frame samples currently stored in the 120-frame ring.
+    pub fn len(&self) -> usize {
+        self.sample_count
+    }
+
+    /// True when no finite frame samples have been recorded yet.
+    pub fn is_empty(&self) -> bool {
+        self.sample_count == 0
+    }
+
+    /// Total number of finite frame samples recorded since creation or [`Self::reset`].
+    pub fn total_frames(&self) -> u64 {
+        self.total_frames
+    }
+
+    /// Count of finite frames whose raw duration strictly exceeded `hitch_threshold_ms`.
+    pub fn hitch_count(&self) -> u64 {
+        self.hitch_count
+    }
+
+    /// Count of non-finite (`NaN`/`Inf`) samples rejected without polluting the ring buffer.
+    pub fn rejected_non_finite_count(&self) -> u64 {
+        self.rejected_non_finite_count
+    }
+
+    /// Count of finite samples clamped to `[min_dt_sec, max_dt_sec]`.
+    pub fn clamped_dt_count(&self) -> u64 {
+        self.clamped_dt_count
+    }
+
+    /// Clears all samples and counters while keeping the active configuration.
+    pub fn reset(&mut self) {
+        self.samples_ms = [0.0; FRAME_PACING_WINDOW_FRAMES];
+        self.write_idx = 0;
+        self.sample_count = 0;
+        self.total_frames = 0;
+        self.hitch_count = 0;
+        self.rejected_non_finite_count = 0;
+        self.clamped_dt_count = 0;
+        self.last_dt_sec = 0.0;
+        self.last_raw_ms = 0.0;
+    }
+
+    /// Pure NaN/Inf-safe `dt_sec` clamp helper using the active `[min_dt_sec, max_dt_sec]` bounds.
+    pub fn clamp_dt_sec(&self, raw_dt_sec: f64) -> f64 {
+        if !raw_dt_sec.is_finite() {
+            return 0.0;
+        }
+        let clamped = raw_dt_sec.clamp(self.config.min_dt_sec, self.config.max_dt_sec);
+        if clamped == 0.0 { 0.0 } else { clamped }
+    }
+
+    /// Records one raw frame delta in seconds, updates hitch & ring telemetry, and returns the
+    /// sanitized clamped `dt_sec` safe for simulation stepping.
+    ///
+    /// - Non-finite (`NaN`/`+Inf`/`-Inf`) inputs are ignored (ring stays unpoisoned), increment
+    ///   `rejected_non_finite_count`, and return `0.0`.
+    /// - Negative or oversized finite inputs increment `clamped_dt_count` and clamp to
+    ///   `[min_dt_sec, max_dt_sec]`.
+    /// - Finite samples with `raw_ms > hitch_threshold_ms` increment `hitch_count`.
+    pub fn record_dt_sec(&mut self, raw_dt_sec: f64) -> f64 {
+        if !raw_dt_sec.is_finite() {
+            self.rejected_non_finite_count = self.rejected_non_finite_count.saturating_add(1);
+            self.last_dt_sec = 0.0;
+            return 0.0;
+        }
+
+        let clamped_dt = self.clamp_dt_sec(raw_dt_sec);
+        if raw_dt_sec < self.config.min_dt_sec || raw_dt_sec > self.config.max_dt_sec {
+            self.clamped_dt_count = self.clamped_dt_count.saturating_add(1);
+        }
+
+        let raw_ms = if raw_dt_sec <= 0.0 {
+            0.0
+        } else {
+            let scaled = raw_dt_sec * 1000.0;
+            if scaled.is_finite() {
+                scaled
+            } else {
+                self.config.max_dt_sec * 1000.0
+            }
+        };
+
+        if raw_ms > self.config.hitch_threshold_ms {
+            self.hitch_count = self.hitch_count.saturating_add(1);
+        }
+
+        let idx = self.write_idx % FRAME_PACING_WINDOW_FRAMES;
+        if let Some(slot) = self.samples_ms.get_mut(idx) {
+            *slot = raw_ms;
+        }
+        self.write_idx = (idx + 1) % FRAME_PACING_WINDOW_FRAMES;
+        if self.sample_count < FRAME_PACING_WINDOW_FRAMES {
+            self.sample_count += 1;
+        }
+        self.total_frames = self.total_frames.saturating_add(1);
+        self.last_dt_sec = clamped_dt;
+        self.last_raw_ms = raw_ms;
+        clamped_dt
+    }
+
+    /// Convenience wrapper taking a frame duration in milliseconds and returning the clamped
+    /// duration in milliseconds.
+    pub fn record_frame_ms(&mut self, raw_ms: f64) -> f64 {
+        if !raw_ms.is_finite() {
+            self.rejected_non_finite_count = self.rejected_non_finite_count.saturating_add(1);
+            self.last_dt_sec = 0.0;
+            return 0.0;
+        }
+        let clamped_dt = self.record_dt_sec(raw_ms / 1000.0);
+        let out = clamped_dt * 1000.0;
+        if out.is_finite() { out } else { 0.0 }
+    }
+
+    /// Computes exact nearest-rank `p50`/`p95`/`p99`, `min`, `max`, and `mean` frame times (ms)
+    /// over the active rolling window with zero heap allocations.
+    pub fn snapshot(&self) -> FramePacingSnapshot {
+        let count = self.sample_count.min(FRAME_PACING_WINDOW_FRAMES);
+        if count == 0 {
+            return FramePacingSnapshot {
+                total_frames: self.total_frames,
+                hitch_count: self.hitch_count,
+                rejected_non_finite_count: self.rejected_non_finite_count,
+                clamped_dt_count: self.clamped_dt_count,
+                last_dt_sec: self.last_dt_sec,
+                last_raw_ms: self.last_raw_ms,
+                ..FramePacingSnapshot::default()
+            };
+        }
+
+        let mut sorted = [0.0_f64; FRAME_PACING_WINDOW_FRAMES];
+        let mut sum = 0.0_f64;
+        for i in 0..count {
+            let v = self.samples_ms.get(i).copied().filter(|x| x.is_finite()).unwrap_or(0.0);
+            if let Some(dst) = sorted.get_mut(i) {
+                *dst = v;
+            }
+            sum += v;
+        }
+        let slice = match sorted.get_mut(..count) {
+            Some(s) => s,
+            None => return FramePacingSnapshot::default(),
+        };
+        slice.sort_by(f64::total_cmp);
+
+        let percentile = |num: usize, den: usize| -> f64 {
+            let rank = count.saturating_mul(num).div_ceil(den).max(1);
+            let idx = rank.saturating_sub(1).min(count.saturating_sub(1));
+            slice.get(idx).copied().unwrap_or(0.0)
+        };
+        let min_ms = slice.first().copied().unwrap_or(0.0);
+        let max_ms = slice.last().copied().unwrap_or(0.0);
+        let mean_ms = if sum.is_finite() {
+            sum / (count as f64)
+        } else {
+            max_ms
+        };
+
+        FramePacingSnapshot {
+            sample_count: count,
+            total_frames: self.total_frames,
+            hitch_count: self.hitch_count,
+            rejected_non_finite_count: self.rejected_non_finite_count,
+            clamped_dt_count: self.clamped_dt_count,
+            last_dt_sec: self.last_dt_sec,
+            last_raw_ms: self.last_raw_ms,
+            p50_ms: percentile(50, 100),
+            p95_ms: percentile(95, 100),
+            p99_ms: percentile(99, 100),
+            min_ms,
+            max_ms,
+            mean_ms,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

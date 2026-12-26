@@ -74,6 +74,14 @@ pub const MAX_BALANCE_JSON_BYTES: usize = 1024 * 1024;
 /// Maximum total registered asset/overlay entries permitted within a single mod.
 pub const MAX_MOD_ENTRIES_PER_MOD: usize = 512;
 
+/// Maximum total mods permitted across all `--mod-dir` roots in one registry
+/// (**UNVERIFIED** host OOM safety cap).
+pub const MAX_TOTAL_MODS_REGISTRY: usize = 256;
+
+/// Maximum total registered asset/overlay entries across the whole registry
+/// (**UNVERIFIED** host OOM safety cap).
+pub const MAX_TOTAL_MOD_ENTRIES_REGISTRY: usize = 4096;
+
 /// Maximum byte length of a relative path string inside `mod.json`.
 pub const MAX_REL_PATH_BYTES: usize = 512;
 
@@ -157,6 +165,16 @@ pub enum ModSdkError {
         limit: usize,
         found: usize,
     },
+    /// Total discovered mods across all `--mod-dir` roots exceeded `MAX_TOTAL_MODS_REGISTRY`.
+    TooManyModsInRegistry {
+        limit: usize,
+        found: usize,
+    },
+    /// Total registered entries across all loaded mods exceeded `MAX_TOTAL_MOD_ENTRIES_REGISTRY`.
+    TooManyEntriesInRegistry {
+        limit: usize,
+        found: usize,
+    },
     /// A file exceeded its hard byte-size cap before reading.
     FileTooLarge {
         path: PathBuf,
@@ -234,6 +252,12 @@ impl fmt::Display for ModSdkError {
                 f,
                 "mod {mod_id:?} declares {found} entries (max {limit})"
             ),
+            ModSdkError::TooManyModsInRegistry { limit, found } => {
+                write!(f, "mod registry discovered {found} mods (max {limit})")
+            }
+            ModSdkError::TooManyEntriesInRegistry { limit, found } => {
+                write!(f, "mod registry exceeded {found} total entries (max {limit})")
+            }
             ModSdkError::FileTooLarge {
                 path,
                 limit_bytes,
@@ -755,6 +779,12 @@ impl ModRegistry {
                 if !seen_roots.insert(root.clone()) {
                     continue;
                 }
+                if candidates.len() >= MAX_TOTAL_MODS_REGISTRY {
+                    return Err(ModSdkError::TooManyModsInRegistry {
+                        limit: MAX_TOTAL_MODS_REGISTRY,
+                        found: candidates.len().saturating_add(1),
+                    });
+                }
                 let parsed = parse_mod_candidate(&root)?;
                 candidates.push(parsed);
             }
@@ -1016,12 +1046,33 @@ impl ModRegistry {
             self.merge_balance(inline);
         }
 
+        let reg_entries = self.total_entry_count();
+        if reg_entries > MAX_TOTAL_MOD_ENTRIES_REGISTRY {
+            return Err(ModSdkError::TooManyEntriesInRegistry {
+                limit: MAX_TOTAL_MOD_ENTRIES_REGISTRY,
+                found: reg_entries,
+            });
+        }
+
         self.mods.push(LoadedMod {
             manifest: c.manifest,
             root_dir: c.root_dir,
             manifest_path: c.manifest_path,
         });
         Ok(())
+    }
+
+    /// Total number of registered entries across maps, loading cards, shaders, media, and balance overlays.
+    pub fn total_entry_count(&self) -> usize {
+        self.maps
+            .len()
+            .saturating_add(self.loading_cards.len())
+            .saturating_add(self.material_shaders.len())
+            .saturating_add(self.postprocess_shaders.len())
+            .saturating_add(self.vfx_shaders.len())
+            .saturating_add(self.media.len())
+            .saturating_add(self.balance.enemies.len())
+            .saturating_add(self.balance.weapons.len())
     }
 
     fn merge_balance(&mut self, incoming: ModBalanceOverlay) {
@@ -1575,12 +1626,25 @@ fn parse_mod_candidate(canon_root: &Path) -> Result<ParsedModCandidate, ModSdkEr
     };
 
     let mut maps = Vec::new();
+    let mut running_entries: usize = 0;
+    let bump_entry_count = |cur: &mut usize, mod_id: &str| -> Result<(), ModSdkError> {
+        *cur = cur.saturating_add(1);
+        if *cur > MAX_MOD_ENTRIES_PER_MOD {
+            return Err(ModSdkError::TooManyEntriesInMod {
+                mod_id: mod_id.to_string(),
+                limit: MAX_MOD_ENTRIES_PER_MOD,
+                found: *cur,
+            });
+        }
+        Ok(())
+    };
     if let Some(val) = obj.get("maps") {
         let arr = val.as_array().ok_or_else(|| ModSdkError::InvalidManifest {
             path: canon_manifest.clone(),
             reason: "'maps' must be a JSON array".to_string(),
         })?;
         for item in arr {
+            bump_entry_count(&mut running_entries, &id)?;
             let m = item.as_object().ok_or_else(|| ModSdkError::InvalidManifest {
                 path: canon_manifest.clone(),
                 reason: "each 'maps' entry must be a JSON object".to_string(),
@@ -1612,6 +1676,7 @@ fn parse_mod_candidate(canon_root: &Path) -> Result<ParsedModCandidate, ModSdkEr
             reason: "'loading_cards' must be a JSON array".to_string(),
         })?;
         for item in arr {
+            bump_entry_count(&mut running_entries, &id)?;
             let c = item.as_object().ok_or_else(|| ModSdkError::InvalidManifest {
                 path: canon_manifest.clone(),
                 reason: "each 'loading_cards' entry must be a JSON object".to_string(),
@@ -1638,6 +1703,7 @@ fn parse_mod_candidate(canon_root: &Path) -> Result<ParsedModCandidate, ModSdkEr
             reason: "'shaders' must be a JSON array".to_string(),
         })?;
         for item in arr {
+            bump_entry_count(&mut running_entries, &id)?;
             let s = item.as_object().ok_or_else(|| ModSdkError::InvalidManifest {
                 path: canon_manifest.clone(),
                 reason: "each 'shaders' entry must be a JSON object".to_string(),
@@ -1680,6 +1746,7 @@ fn parse_mod_candidate(canon_root: &Path) -> Result<ParsedModCandidate, ModSdkEr
             reason: "'vfx' must be a JSON array".to_string(),
         })?;
         for item in arr {
+            bump_entry_count(&mut running_entries, &id)?;
             let v = item.as_object().ok_or_else(|| ModSdkError::InvalidManifest {
                 path: canon_manifest.clone(),
                 reason: "each 'vfx' entry must be a JSON object".to_string(),
@@ -1699,6 +1766,7 @@ fn parse_mod_candidate(canon_root: &Path) -> Result<ParsedModCandidate, ModSdkEr
             reason: "'media' must be a JSON array".to_string(),
         })?;
         for item in arr {
+            bump_entry_count(&mut running_entries, &id)?;
             let m = item.as_object().ok_or_else(|| ModSdkError::InvalidManifest {
                 path: canon_manifest.clone(),
                 reason: "each 'media' entry must be a JSON object".to_string(),
@@ -1732,6 +1800,7 @@ fn parse_mod_candidate(canon_root: &Path) -> Result<ParsedModCandidate, ModSdkEr
         match val {
             JsonValue::Array(arr) => {
                 for item in arr {
+                    bump_entry_count(&mut running_entries, &id)?;
                     let s = item.as_str().ok_or_else(|| ModSdkError::InvalidManifest {
                         path: canon_manifest.clone(),
                         reason: "'balance' array entries must be relative .json path strings"
@@ -1815,6 +1884,13 @@ fn parse_balance_overlay_value(
                 reason: "'enemies' in balance overlay must be a JSON object".to_string(),
             })?;
         for (raw_id, spec_val) in enemies_obj {
+            if out.enemies.len() >= MAX_MOD_ENTRIES_PER_MOD {
+                return Err(ModSdkError::TooManyEntriesInMod {
+                    mod_id: mod_id.to_string(),
+                    limit: MAX_MOD_ENTRIES_PER_MOD,
+                    found: out.enemies.len().saturating_add(1),
+                });
+            }
             let key = normalize_lookup_key(raw_id);
             if key.is_empty() || key.len() > MAX_MOD_KEY_BYTES {
                 return Err(ModSdkError::InvalidManifest {
@@ -1868,6 +1944,17 @@ fn parse_balance_overlay_value(
                 reason: "'weapons' in balance overlay must be a JSON object".to_string(),
             })?;
         for (raw_id, spec_val) in weapons_obj {
+            if out.enemies.len().saturating_add(out.weapons.len()) >= MAX_MOD_ENTRIES_PER_MOD {
+                return Err(ModSdkError::TooManyEntriesInMod {
+                    mod_id: mod_id.to_string(),
+                    limit: MAX_MOD_ENTRIES_PER_MOD,
+                    found: out
+                        .enemies
+                        .len()
+                        .saturating_add(out.weapons.len())
+                        .saturating_add(1),
+                });
+            }
             let key = normalize_lookup_key(raw_id);
             if key.is_empty() || key.len() > MAX_MOD_KEY_BYTES {
                 return Err(ModSdkError::InvalidManifest {
@@ -2314,12 +2401,15 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_literal(&mut self, expected: &[u8], val: JsonValue) -> Result<JsonValue, String> {
+        let Some(end) = self.pos.checked_add(expected.len()) else {
+            return Err(format!("invalid JSON literal at byte {}", self.pos));
+        };
         if self
             .bytes
-            .get(self.pos..self.pos + expected.len())
+            .get(self.pos..end)
             .is_some_and(|s| s == expected)
         {
-            self.pos += expected.len();
+            self.pos = end;
             Ok(val)
         } else {
             Err(format!("invalid JSON literal at byte {}", self.pos))
@@ -2474,13 +2564,17 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_hex4(&mut self) -> Result<u16, String> {
+        let end = self
+            .pos
+            .checked_add(4)
+            .ok_or_else(|| "truncated \\uXXXX escape".to_string())?;
         let slice = self
             .bytes
-            .get(self.pos..self.pos + 4)
+            .get(self.pos..end)
             .ok_or_else(|| "truncated \\uXXXX escape".to_string())?;
         let text = std::str::from_utf8(slice).map_err(|_| "invalid \\uXXXX escape".to_string())?;
         let val = u16::from_str_radix(text, 16).map_err(|_| "invalid hex in \\uXXXX".to_string())?;
-        self.pos += 4;
+        self.pos = end;
         Ok(val)
     }
 
@@ -2521,7 +2615,10 @@ impl<'a> JsonParser<'a> {
                 self.pos += 1;
             }
         }
-        let text = &self.input[start..self.pos];
+        let text = self
+            .input
+            .get(start..self.pos)
+            .ok_or_else(|| "JSON number slice out of bounds".to_string())?;
         let num = text
             .parse::<f64>()
             .map_err(|e| format!("invalid JSON number {text:?}: {e}"))?;
@@ -2533,6 +2630,14 @@ impl<'a> JsonParser<'a> {
 }
 
 fn parse_json(text: &str) -> Result<JsonValue, String> {
+    let max_bytes = MAX_MANIFEST_BYTES.max(MAX_BALANCE_JSON_BYTES);
+    if text.len() > max_bytes {
+        return Err(format!(
+            "JSON input ({} bytes) exceeds {} byte limit",
+            text.len(),
+            max_bytes
+        ));
+    }
     JsonParser::new(text).parse_root()
 }
 

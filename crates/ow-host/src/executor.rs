@@ -5,13 +5,16 @@
 //! AI-assisted (Claude Code). No third-party executor (pollster) on purpose: the maintainer's approval of
 //! 2026-11-16 covers wgpu and winit only.
 
+use std::collections::VecDeque;
+use std::fmt;
 use std::future::Future;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
+use std::time::{Duration, Instant};
 
-/// Wakes the thread that is blocked in [`block_on`].
+/// Wakes the thread that is blocked in [`block_on`] or [`block_on_timeout`].
 struct ThreadWaker(Thread);
 
 impl Wake for ThreadWaker {
@@ -35,6 +38,260 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
             Poll::Ready(value) => return value,
             Poll::Pending => thread::park(),
         }
+    }
+}
+
+/// Polls `future` on this thread until it is ready or `timeout` elapses.
+/// Returns `None` cleanly on timeout instead of parking indefinitely (**UNVERIFIED** host helper).
+pub fn block_on_timeout<F: Future>(future: F, timeout: Duration) -> Option<F::Output> {
+    let mut future = pin!(future);
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let deadline = Instant::now().checked_add(timeout);
+    loop {
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(value) => return Some(value),
+            Poll::Pending => {
+                if let Some(limit) = deadline {
+                    let now = Instant::now();
+                    if now >= limit {
+                        return None;
+                    }
+                    thread::park_timeout(limit.saturating_duration_since(now));
+                } else {
+                    thread::park();
+                }
+            }
+        }
+    }
+}
+
+/// Error returned by [`BoundedTaskQueue`] operations when the queue is full or shut down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskQueueError {
+    /// The queue has reached its configured capacity (returned by `try_send`).
+    Full,
+    /// The queue has been closed and (for receives) drained.
+    Closed,
+}
+
+impl fmt::Display for TaskQueueError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            TaskQueueError::Full => write!(f, "task queue is full"),
+            TaskQueueError::Closed => write!(f, "task queue is closed"),
+        }
+    }
+}
+
+impl std::error::Error for TaskQueueError {}
+
+struct TaskQueueState<T> {
+    items: VecDeque<T>,
+    closed: bool,
+}
+
+struct TaskQueueInner<T> {
+    capacity: usize,
+    state: Mutex<TaskQueueState<T>>,
+    not_empty: Condvar,
+    not_full: Condvar,
+}
+
+/// Shutdown-safe, bounded MPMC task queue backed purely by `std` primitives (`Mutex` + `Condvar`).
+///
+/// - Recovers cleanly from poisoned mutexes instead of panicking.
+/// - Clamps zero capacity to `1` so senders never deadlock or panic.
+/// - On [`Self::close`], wakes all waiting producers and consumers immediately; receivers drain
+///   already-enqueued items before returning [`TaskQueueError::Closed`].
+/// (**UNVERIFIED** host infrastructure.)
+pub struct BoundedTaskQueue<T> {
+    inner: Arc<TaskQueueInner<T>>,
+}
+
+impl<T> Clone for BoundedTaskQueue<T> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<T> BoundedTaskQueue<T> {
+    /// Creates a bounded queue holding at least 1 item (`capacity == 0` clamps safely to `1`).
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            inner: Arc::new(TaskQueueInner {
+                capacity: cap,
+                state: Mutex::new(TaskQueueState {
+                    items: VecDeque::with_capacity(cap.min(256)),
+                    closed: false,
+                }),
+                not_empty: Condvar::new(),
+                not_full: Condvar::new(),
+            }),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, TaskQueueState<T>> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Configured maximum queue capacity (always `>= 1`).
+    pub fn capacity(&self) -> usize {
+        self.inner.capacity
+    }
+
+    /// Current number of queued items.
+    pub fn len(&self) -> usize {
+        self.lock_state().items.len()
+    }
+
+    /// True when no items are currently queued.
+    pub fn is_empty(&self) -> bool {
+        self.lock_state().items.is_empty()
+    }
+
+    /// True once [`Self::close`] has been called.
+    pub fn is_closed(&self) -> bool {
+        self.lock_state().closed
+    }
+
+    /// Closes the queue and wakes every waiting sender and receiver. Idempotent.
+    pub fn close(&self) {
+        let mut state = self.lock_state();
+        if !state.closed {
+            state.closed = true;
+            drop(state);
+            self.inner.not_empty.notify_all();
+            self.inner.not_full.notify_all();
+        }
+    }
+
+    /// Enqueues `item` without blocking. Returns the original `item` on `Full` or `Closed`.
+    pub fn try_send(&self, item: T) -> Result<(), (TaskQueueError, T)> {
+        let mut state = self.lock_state();
+        if state.closed {
+            return Err((TaskQueueError::Closed, item));
+        }
+        if state.items.len() >= self.inner.capacity {
+            return Err((TaskQueueError::Full, item));
+        }
+        state.items.push_back(item);
+        drop(state);
+        self.inner.not_empty.notify_one();
+        Ok(())
+    }
+
+    /// Blocks until `item` is enqueued or the queue is closed.
+    pub fn send(&self, item: T) -> Result<(), (TaskQueueError, T)> {
+        let mut state = self.lock_state();
+        loop {
+            if state.closed {
+                return Err((TaskQueueError::Closed, item));
+            }
+            if state.items.len() < self.inner.capacity {
+                state.items.push_back(item);
+                drop(state);
+                self.inner.not_empty.notify_one();
+                return Ok(());
+            }
+            state = self
+                .inner
+                .not_full
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    /// Attempts to dequeue one item without blocking.
+    ///
+    /// Returns `Ok(Some(item))` if an item was available (even after close, allowing graceful
+    /// shutdown drain), `Ok(None)` if open and empty, or `Err(Closed)` if closed and empty.
+    pub fn try_recv(&self) -> Result<Option<T>, TaskQueueError> {
+        let mut state = self.lock_state();
+        if let Some(item) = state.items.pop_front() {
+            drop(state);
+            self.inner.not_full.notify_one();
+            Ok(Some(item))
+        } else if state.closed {
+            Err(TaskQueueError::Closed)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Blocks until an item is dequeued, or returns `Err(Closed)` once closed and drained.
+    pub fn recv(&self) -> Result<T, TaskQueueError> {
+        let mut state = self.lock_state();
+        loop {
+            if let Some(item) = state.items.pop_front() {
+                drop(state);
+                self.inner.not_full.notify_one();
+                return Ok(item);
+            }
+            if state.closed {
+                return Err(TaskQueueError::Closed);
+            }
+            state = self
+                .inner
+                .not_empty
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    /// Blocks up to `timeout` for an item.
+    ///
+    /// Returns `Ok(Some(item))`, `Ok(None)` on timeout while still open, or `Err(Closed)` once
+    /// closed and drained.
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<Option<T>, TaskQueueError> {
+        let deadline = Instant::now().checked_add(timeout);
+        let mut state = self.lock_state();
+        loop {
+            if let Some(item) = state.items.pop_front() {
+                drop(state);
+                self.inner.not_full.notify_one();
+                return Ok(Some(item));
+            }
+            if state.closed {
+                return Err(TaskQueueError::Closed);
+            }
+            if let Some(limit) = deadline {
+                let now = Instant::now();
+                if now >= limit {
+                    return Ok(None);
+                }
+                let remaining = limit.saturating_duration_since(now);
+                let (next_state, _timed_out) = self
+                    .inner
+                    .not_empty
+                    .wait_timeout(state, remaining)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                state = next_state;
+            } else {
+                state = self
+                    .inner
+                    .not_empty
+                    .wait(state)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        }
+    }
+
+    /// Drains all currently queued items in FIFO order and wakes waiting producers.
+    pub fn drain(&self) -> Vec<T> {
+        let mut state = self.lock_state();
+        let drained: Vec<T> = state.items.drain(..).collect();
+        drop(state);
+        if !drained.is_empty() {
+            self.inner.not_full.notify_all();
+        }
+        drained
     }
 }
 

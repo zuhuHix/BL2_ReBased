@@ -121,44 +121,45 @@ pub fn pipeline_cache_file_path(dir: &Path, info: &wgpu::AdapterInfo) -> Option<
 /// missing file, corrupt header, version mismatch, key mismatch, truncation, or checksum error.
 pub fn load_pipeline_cache_blob(path: &Path, expected_key: &str) -> Option<Vec<u8>> {
     let raw = std::fs::read(path).ok()?;
-    if raw.len() < 24 || raw.len() > MAX_PIPELINE_CACHE_BYTES + 4096 {
+    if raw.len() < 24 || raw.len() > MAX_PIPELINE_CACHE_BYTES.saturating_add(4096) {
         return None;
     }
-    if &raw[0..4] != PIPELINE_CACHE_MAGIC {
+    if raw.get(0..4)? != PIPELINE_CACHE_MAGIC {
         return None;
     }
-    let version = u32::from_le_bytes(raw[4..8].try_into().ok()?);
+    let version = u32::from_le_bytes(raw.get(4..8)?.try_into().ok()?);
     if version != PIPELINE_CACHE_VERSION {
         return None;
     }
-    let key_len = u32::from_le_bytes(raw[8..12].try_into().ok()?) as usize;
-    let payload_len = u32::from_le_bytes(raw[12..16].try_into().ok()?) as usize;
-    let stored_checksum = u64::from_le_bytes(raw[16..24].try_into().ok()?);
-    if key_len > 1024 || payload_len > MAX_PIPELINE_CACHE_BYTES {
+    let key_len = u32::from_le_bytes(raw.get(8..12)?.try_into().ok()?) as usize;
+    let payload_len = u32::from_le_bytes(raw.get(12..16)?.try_into().ok()?) as usize;
+    let stored_checksum = u64::from_le_bytes(raw.get(16..24)?.try_into().ok()?);
+    if key_len == 0 || key_len > 1024 || payload_len > MAX_PIPELINE_CACHE_BYTES {
         return None;
     }
     let expected_total = 24usize.checked_add(key_len)?.checked_add(payload_len)?;
     if raw.len() != expected_total {
         return None;
     }
-    let body = &raw[24..];
-    let mut calc = fnv1a_64_update(FNV1A_OFFSET_BASIS, &raw[4..16]);
+    let header_meta = raw.get(4..16)?;
+    let body = raw.get(24..)?;
+    let mut calc = fnv1a_64_update(FNV1A_OFFSET_BASIS, header_meta);
     calc = fnv1a_64_update(calc, body);
     if calc != stored_checksum {
         return None;
     }
-    let key_bytes = &body[..key_len];
+    let key_bytes = body.get(..key_len)?;
     if key_bytes != expected_key.as_bytes() {
         return None;
     }
-    Some(body[key_len..].to_vec())
+    Some(body.get(key_len..)?.to_vec())
 }
 
 /// Persists `payload` under `path` in a versioned, FNV-1a-64 checksummed envelope using an atomic
 /// temporary-file write + rename so interrupted runs never leave a corrupt cache file.
 pub fn save_pipeline_cache_blob(path: &Path, key: &str, payload: &[u8]) -> Result<(), String> {
-    if key.len() > 1024 {
-        return Err("pipeline cache key exceeds 1024 bytes".into());
+    if key.is_empty() || key.len() > 1024 {
+        return Err("pipeline cache key length must be in 1..=1024 bytes".into());
     }
     if payload.len() > MAX_PIPELINE_CACHE_BYTES {
         return Err(format!(
@@ -172,7 +173,11 @@ pub fn save_pipeline_cache_blob(path: &Path, key: &str, payload: &[u8]) -> Resul
     let key_len = u32::try_from(key.len()).map_err(|_| "pipeline cache key length overflow")?;
     let payload_len =
         u32::try_from(payload.len()).map_err(|_| "pipeline cache payload length overflow")?;
-    let mut out = Vec::with_capacity(24 + key.len() + payload.len());
+    let total_cap = 24usize
+        .checked_add(key.len())
+        .and_then(|n| n.checked_add(payload.len()))
+        .ok_or("pipeline cache envelope size overflow")?;
+    let mut out = Vec::with_capacity(total_cap);
     out.extend_from_slice(PIPELINE_CACHE_MAGIC);
     out.extend_from_slice(&PIPELINE_CACHE_VERSION.to_le_bytes());
     out.extend_from_slice(&key_len.to_le_bytes());
@@ -180,9 +185,14 @@ pub fn save_pipeline_cache_blob(path: &Path, key: &str, payload: &[u8]) -> Resul
     out.extend_from_slice(&0u64.to_le_bytes()); // checksum placeholder
     out.extend_from_slice(key.as_bytes());
     out.extend_from_slice(payload);
-    let mut calc = fnv1a_64_update(FNV1A_OFFSET_BASIS, &out[4..16]);
-    calc = fnv1a_64_update(calc, &out[24..]);
-    out[16..24].copy_from_slice(&calc.to_le_bytes());
+    let header_meta = out.get(4..16).ok_or("pipeline cache header slice out of bounds")?;
+    let body = out.get(24..).ok_or("pipeline cache body slice out of bounds")?;
+    let mut calc = fnv1a_64_update(FNV1A_OFFSET_BASIS, header_meta);
+    calc = fnv1a_64_update(calc, body);
+    let checksum_slot = out
+        .get_mut(16..24)
+        .ok_or("pipeline cache checksum slice out of bounds")?;
+    checksum_slot.copy_from_slice(&calc.to_le_bytes());
 
     let seq = ATOMIC_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -735,6 +745,9 @@ impl Gpu {
 
     /// Clears the next frame to `clear` (linear RGBA) and presents it.
     pub fn render(&mut self, clear: [f64; 4]) -> Result<FrameOutcome, GpuError> {
+        if !clear.iter().all(|c| c.is_finite()) {
+            return Err(GpuError::Draw("clear color contains non-finite component".into()));
+        }
         let [r, g, b, a] = clear;
         self.render_with(&mut |_, _, encoder, view, _| {
             drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

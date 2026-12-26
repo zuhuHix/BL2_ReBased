@@ -198,19 +198,21 @@ pub struct ParsedArgs {
 impl ParsedArgs {
     /// Returns the requested camera pose as `[x, y, z, pitch_deg, yaw_deg, roll_deg]`,
     /// converting `--camera-u16` via [`crate::live_tune::u16_rotator_to_signed_deg`] when set.
+    /// Returns `None` if a manually constructed camera pose contains any non-finite value.
     pub fn effective_camera_deg(&self) -> Option<[f32; 6]> {
         if let Some(cam) = self.camera {
-            return Some(cam);
+            return cam.iter().all(|v| v.is_finite()).then_some(cam);
         }
-        self.camera_u16.map(|(eye, rot)| {
-            [
+        self.camera_u16.and_then(|(eye, rot)| {
+            let out = [
                 eye[0],
                 eye[1],
                 eye[2],
                 crate::live_tune::u16_rotator_to_signed_deg(rot[0]) as f32,
                 crate::live_tune::u16_rotator_to_signed_deg(rot[1]) as f32,
                 crate::live_tune::u16_rotator_to_signed_deg(rot[2]) as f32,
-            ]
+            ];
+            out.iter().all(|v| v.is_finite()).then_some(out)
         })
     }
 }
@@ -218,11 +220,55 @@ impl ParsedArgs {
 /// Maximum physical window width or height accepted by `--size WxH` (**UNVERIFIED** host sanity cap).
 pub const MAX_WINDOW_DIMENSION_PX: u32 = 16_384;
 
+/// Maximum `--time-limit` duration in seconds (24 hours; **UNVERIFIED** host sanity cap).
+pub const MAX_TIME_LIMIT_SECS: u32 = 86_400;
+
+/// Maximum absolute camera/pawn coordinate in uu accepted from CLI flags (**UNVERIFIED** host sanity cap).
+pub const MAX_CLI_COORD_UU: f64 = 1.0e7;
+
+/// Validates an unsigned ASCII decimal integer string (rejects leading `+`, whitespace, or non-digits).
+fn parse_strict_u32(text: &str) -> Option<u32> {
+    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    text.parse::<u32>().ok()
+}
+
+/// Validates a physical window resolution in pixels (`1..=MAX_WINDOW_DIMENSION_PX`; **UNVERIFIED** host cap).
+pub fn validate_resolution_px(width: u32, height: u32) -> Result<(u32, u32), String> {
+    if width == 0 || height == 0 {
+        return Err(format!("resolution must be positive on both axes, got {width}x{height}"));
+    }
+    if width > MAX_WINDOW_DIMENSION_PX || height > MAX_WINDOW_DIMENSION_PX {
+        return Err(format!(
+            "resolution {width}x{height} exceeds {MAX_WINDOW_DIMENSION_PX}px limit"
+        ));
+    }
+    Ok((width, height))
+}
+
+/// Validates a horizontal world FOV in degrees against `[MIN_FOV_DEG, MAX_FOV_DEG]`
+/// (rejects `NaN`, `Inf`, negative, and out-of-range values; **UNVERIFIED** host CLI guard).
+pub fn validate_fov_deg(raw: f64) -> Result<f64, String> {
+    if raw.is_finite()
+        && raw >= crate::play::MIN_FOV_DEG
+        && raw <= crate::play::MAX_FOV_DEG
+    {
+        Ok(raw)
+    } else {
+        Err(format!(
+            "--fov needs a finite number in {}..={}, not {raw}",
+            crate::play::MIN_FOV_DEG,
+            crate::play::MAX_FOV_DEG,
+        ))
+    }
+}
+
 /// `WxH` with both parts positive whole numbers within [`MAX_WINDOW_DIMENSION_PX`].
 fn parse_size(text: &str) -> Option<(u32, u32)> {
     let (w, h) = text.split_once(['x', 'X'])?;
-    let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
-    (w > 0 && h > 0 && w <= MAX_WINDOW_DIMENSION_PX && h <= MAX_WINDOW_DIMENSION_PX).then_some((w, h))
+    let (w, h) = (parse_strict_u32(w)?, parse_strict_u32(h)?);
+    validate_resolution_px(w, h).ok()
 }
 
 fn parse_camera_deg(text: &str) -> Result<[f32; 6], String> {
@@ -234,7 +280,10 @@ fn parse_camera_deg(text: &str) -> Result<[f32; 6], String> {
         ));
     }
     let parse_bounded = |idx: usize, label: &str, min: f64, max: f64| -> Result<f32, String> {
-        let raw = parts[idx];
+        let raw = parts
+            .get(idx)
+            .copied()
+            .ok_or_else(|| format!("--camera missing {label}"))?;
         let val = raw
             .parse::<f64>()
             .ok()
@@ -245,9 +294,9 @@ fn parse_camera_deg(text: &str) -> Result<[f32; 6], String> {
         Ok(val as f32)
     };
     Ok([
-        parse_bounded(0, "x", -1.0e7, 1.0e7)?,
-        parse_bounded(1, "y", -1.0e7, 1.0e7)?,
-        parse_bounded(2, "z", -1.0e7, 1.0e7)?,
+        parse_bounded(0, "x", -MAX_CLI_COORD_UU, MAX_CLI_COORD_UU)?,
+        parse_bounded(1, "y", -MAX_CLI_COORD_UU, MAX_CLI_COORD_UU)?,
+        parse_bounded(2, "z", -MAX_CLI_COORD_UU, MAX_CLI_COORD_UU)?,
         parse_bounded(3, "pitch_deg", -90.0, 90.0)?,
         parse_bounded(4, "yaw_deg", -360.0, 360.0)?,
         parse_bounded(5, "roll_deg", -360.0, 360.0)?,
@@ -263,18 +312,31 @@ fn parse_camera_u16(text: &str) -> Result<([f32; 3], [u16; 3]), String> {
         ));
     }
     let parse_coord = |idx: usize, label: &str| -> Result<f32, String> {
-        let raw = parts[idx];
+        let raw = parts
+            .get(idx)
+            .copied()
+            .ok_or_else(|| format!("--camera-u16 missing {label}"))?;
         let val = raw
             .parse::<f64>()
             .ok()
-            .filter(|v| v.is_finite() && v.abs() <= 1.0e7)
+            .filter(|v| v.is_finite() && v.abs() <= MAX_CLI_COORD_UU)
             .ok_or_else(|| {
-                format!("--camera-u16 {label} must be a finite coordinate in -1e7..=1e7, not {raw:?}")
+                format!(
+                    "--camera-u16 {label} must be a finite coordinate in -{MAX_CLI_COORD_UU}..={MAX_CLI_COORD_UU}, not {raw:?}"
+                )
             })?;
         Ok(val as f32)
     };
     let parse_u16 = |idx: usize, label: &str| -> Result<u16, String> {
-        let raw = parts[idx];
+        let raw = parts
+            .get(idx)
+            .copied()
+            .ok_or_else(|| format!("--camera-u16 missing {label}"))?;
+        if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!(
+                "--camera-u16 {label} must be an integer in 0..=65535, not {raw:?}"
+            ));
+        }
         raw.parse::<u16>().map_err(|_| {
             format!("--camera-u16 {label} must be an integer in 0..=65535, not {raw:?}")
         })
@@ -350,9 +412,14 @@ pub fn parse_full(args: &[OsString]) -> Result<ParsedArgs, String> {
                 let text = it.next().ok_or_else(|| format!("{flag} needs a number"))?;
                 let count = text
                     .to_str()
-                    .and_then(|t| t.parse::<u32>().ok())
+                    .and_then(parse_strict_u32)
                     .filter(|&n| n > 0)
                     .ok_or_else(|| format!("{flag} needs a positive whole number, not {}", text.to_string_lossy()))?;
+                if flag == "--time-limit" && count > MAX_TIME_LIMIT_SECS {
+                    return Err(format!(
+                        "--time-limit exceeds {MAX_TIME_LIMIT_SECS} seconds, not {count}"
+                    ));
+                }
                 let slot = if flag == "--frames" { &mut frames } else { &mut time_limit };
                 if slot.replace(count).is_some() {
                     return Err(format!("{flag} given twice"));
@@ -424,7 +491,7 @@ pub fn parse_full(args: &[OsString]) -> Result<ParsedArgs, String> {
                     let text = next(what)?;
                     text.parse::<f64>()
                         .ok()
-                        .filter(|v| v.is_finite() && v.abs() <= 1.0e7)
+                        .filter(|v| v.is_finite() && v.abs() <= MAX_CLI_COORD_UU)
                         .ok_or_else(|| format!("--pawn {what} must be a finite number, not {text}"))
                 };
                 let (x, y, z, yaw) = (number("X")?, number("Y")?, number("Z")?, number("YAW")?);
@@ -442,14 +509,9 @@ pub fn parse_full(args: &[OsString]) -> Result<ParsedArgs, String> {
             "--ui-swf" => ui_swfs.push(PathBuf::from(it.next().ok_or("--ui-swf needs a file")?)),
             "--fov" => {
                 let text = it.next().ok_or("--fov needs a horizontal FOV angle in degrees (60..=120)")?;
-                let parsed = text
+                let raw = text
                     .to_str()
                     .and_then(|t| t.parse::<f64>().ok())
-                    .filter(|v| {
-                        v.is_finite()
-                            && *v >= crate::play::MIN_FOV_DEG
-                            && *v <= crate::play::MAX_FOV_DEG
-                    })
                     .ok_or_else(|| {
                         format!(
                             "--fov needs a finite number in {}..={}, not {}",
@@ -458,6 +520,7 @@ pub fn parse_full(args: &[OsString]) -> Result<ParsedArgs, String> {
                             text.to_string_lossy()
                         )
                     })?;
+                let parsed = validate_fov_deg(raw)?;
                 if fov_deg.replace(parsed).is_some() {
                     return Err("--fov given twice".into());
                 }
@@ -472,7 +535,7 @@ pub fn parse_full(args: &[OsString]) -> Result<ParsedArgs, String> {
                 let text = it.next().ok_or("--save-slot needs a non-negative slot number")?;
                 let parsed = text
                     .to_str()
-                    .and_then(|t| t.parse::<u32>().ok())
+                    .and_then(parse_strict_u32)
                     .ok_or_else(|| {
                         format!(
                             "--save-slot needs a non-negative whole number, not {}",
