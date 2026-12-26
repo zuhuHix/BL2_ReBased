@@ -405,7 +405,9 @@ fn build_index(package: &Package) -> PackageIndex {
     };
     let mut paths: Vec<String> = Vec::with_capacity(package.exports.len());
     for (position, object) in package.exports.iter().enumerate() {
-        let reference = position as i32 + 1;
+        let Some(reference) = i32::try_from(position).ok().and_then(|p| p.checked_add(1)) else {
+            break;
+        };
         index.class_names.push(class_name_of(package, reference));
         if object.outer > 0 {
             index
@@ -416,8 +418,11 @@ fn build_index(package: &Package) -> PackageIndex {
         }
         // Outers usually come before what they hold; otherwise the slow path, and the bare name if that fails.
         let outer = object.outer;
-        let path = if outer > 0 && outer < reference && !paths[outer as usize - 1].is_empty() {
-            format!("{}.{}", paths[outer as usize - 1], object.name)
+        let path = if outer > 0
+            && outer < reference
+            && let Some(parent) = paths.get(outer as usize - 1).filter(|p| !p.is_empty())
+        {
+            format!("{parent}.{}", object.name)
         } else if outer == 0 {
             object.name.clone()
         } else {
@@ -827,8 +832,16 @@ impl CodeIndex {
         if self.class_name(store, package, index) != "Class" {
             return Err(ReflectError::NotAClass(pkg.path_of(index)?));
         }
-        let exported = &pkg.exports[index as usize - 1];
-        let key = ClassKey(u32::try_from(self.classes.len()).expect("fewer than 2^32 classes"));
+        let exported = usize::try_from(index)
+            .ok()
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|i| pkg.exports.get(i))
+            .ok_or_else(|| ReflectError::NotAClass(pkg.path_of(index).unwrap_or_default()))?;
+        let key = ClassKey(
+            u32::try_from(self.classes.len()).map_err(|_| LayoutError::TooManySlots {
+                owner: "CodeIndex::classes".to_string(),
+            })?,
+        );
         let body = decode_class_body(&pkg, index);
         let interface_targets = match &body {
             Ok(b) => vec![None; b.interfaces.len()],
@@ -851,9 +864,15 @@ impl CodeIndex {
         self.by_export.insert((package, index), key);
         if exported.super_ != 0 {
             match self.class_at(store, package, exported.super_) {
-                Ok(super_class) => self.classes[key.index()].super_class = super_class,
+                Ok(super_class) => {
+                    if let Some(info) = self.classes.get_mut(key.index()) {
+                        info.super_class = super_class;
+                    }
+                }
                 Err(error) => {
-                    self.classes[key.index()].load_error = Some(error.clone());
+                    if let Some(info) = self.classes.get_mut(key.index()) {
+                        info.load_error = Some(error.clone());
+                    }
                     return Err(error);
                 }
             }
@@ -862,22 +881,38 @@ impl CodeIndex {
         let mut functions = BTreeMap::new();
         let mut states = BTreeMap::new();
         let children = |of: i32| table.children.get(&of).map(Vec::as_slice).unwrap_or(&[]);
+        let export_slot = |id: i32| usize::try_from(id).ok().and_then(|i| i.checked_sub(1));
         for &child in children(index) {
-            match table.class_names[child as usize - 1].as_str() {
+            let Some(child_slot) = export_slot(child) else {
+                continue;
+            };
+            let (Some(child_class), Some(child_export)) = (
+                table.class_names.get(child_slot),
+                pkg.exports.get(child_slot),
+            ) else {
+                continue;
+            };
+            match child_class.as_str() {
                 "Function" => {
-                    functions.insert(lower(&pkg.exports[child as usize - 1].name), child);
+                    functions.insert(lower(&child_export.name), child);
                 }
                 "State" => {
                     let mut state = StateInfo {
-                        name: pkg.exports[child as usize - 1].name.clone(),
+                        name: child_export.name.clone(),
                         export: child,
                         functions: BTreeMap::new(),
                     };
                     for &member in children(child) {
-                        if table.class_names[member as usize - 1] == "Function" {
+                        let Some(member_slot) = export_slot(member) else {
+                            continue;
+                        };
+                        if table.class_names.get(member_slot).map(String::as_str)
+                            == Some("Function")
+                            && let Some(member_export) = pkg.exports.get(member_slot)
+                        {
                             state
                                 .functions
-                                .insert(lower(&pkg.exports[member as usize - 1].name), member);
+                                .insert(lower(&member_export.name), member);
                         }
                     }
                     states.insert(lower(&state.name), state);
@@ -885,8 +920,10 @@ impl CodeIndex {
                 _ => {}
             }
         }
-        self.classes[key.index()].functions = functions;
-        self.classes[key.index()].states = states;
+        if let Some(info) = self.classes.get_mut(key.index()) {
+            info.functions = functions;
+            info.states = states;
+        }
         Ok(key)
     }
 
@@ -914,8 +951,9 @@ impl CodeIndex {
         let mut left = self.classes.len();
         std::iter::from_fn(move || {
             let here = cursor.filter(|_| left > 0)?;
+            let info = self.classes.get(here.index())?;
             left -= 1;
-            cursor = self.classes[here.index()].super_class;
+            cursor = info.super_class;
             Some(here)
         })
     }
@@ -966,7 +1004,9 @@ impl CodeIndex {
                             info.package,
                             info.body
                                 .as_ref()
-                                .map_or(0, |b| b.interfaces[entry].class_ref),
+                                .ok()
+                                .and_then(|b| b.interfaces.get(entry))
+                                .map_or(0, |i| i.class_ref),
                         );
                         let target = self.class_at(store, package, class_ref).ok().flatten();
                         self.classes[cursor.index()].interface_targets[entry] = Some(target);
@@ -1068,11 +1108,13 @@ impl CodeIndex {
             let mut cursor = Some(start);
             let mut steps = 0usize;
             while let Some(cur) = cursor {
-                let info = &self.classes[cur.index()];
+                let Some(info) = self.classes.get(cur.index()) else {
+                    return Some(cur);
+                };
                 if !info.body_decoded() || self.has_unresolved_super(cur) {
                     return Some(cur);
                 }
-                steps += 1;
+                steps = steps.saturating_add(1);
                 if steps > self.classes.len() {
                     return Some(cur);
                 }
@@ -1106,8 +1148,14 @@ impl CodeIndex {
                     continue;
                 }
                 let info = &self.classes[cursor.index()];
-                let (package, class_ref) =
-                    (info.package, info.body.as_ref().map_or(0, |b| b.interfaces[entry].class_ref));
+                let (package, class_ref) = (
+                    info.package,
+                    info.body
+                        .as_ref()
+                        .ok()
+                        .and_then(|b| b.interfaces.get(entry))
+                        .map_or(0, |i| i.class_ref),
+                );
                 let target = self.class_at(store, package, class_ref).ok().flatten();
                 self.classes[cursor.index()].interface_targets[entry] = Some(target);
                 resolved += 1;
@@ -1161,7 +1209,11 @@ impl CodeIndex {
                         let info = &self.classes[cursor.index()];
                         let (package, class_ref) = (
                             info.package,
-                            info.body.as_ref().map_or(0, |b| b.interfaces[entry].class_ref),
+                            info.body
+                                .as_ref()
+                                .ok()
+                                .and_then(|b| b.interfaces.get(entry))
+                                .map_or(0, |i| i.class_ref),
                         );
                         let resolved = self.class_at_strict(store, package, class_ref);
                         self.classes[cursor.index()].declared_targets[entry] = Some(resolved.clone());
@@ -1207,11 +1259,13 @@ impl CodeIndex {
             let mut cursor = Some(start);
             let mut steps = 0usize;
             while let Some(cur) = cursor {
-                let info = &self.classes[cur.index()];
+                let Some(info) = self.classes.get(cur.index()) else {
+                    return Some(cur);
+                };
                 if self.has_unresolved_super(cur) || (require_decoded && !info.body_decoded()) {
                     return Some(cur);
                 }
-                steps += 1;
+                steps = steps.saturating_add(1);
                 if steps > self.classes.len() {
                     return Some(cur);
                 }
@@ -1232,7 +1286,7 @@ impl CodeIndex {
                 let resolved_target = match &info.declared_targets[entry] {
                     Some(Ok(opt)) => Some(*opt),
                     Some(Err(err)) => return Err(err.clone()),
-                    None => info.interface_targets[entry],
+                    None => info.interface_targets.get(entry).copied().flatten(),
                 };
                 match resolved_target {
                     None => {
@@ -1272,7 +1326,11 @@ impl CodeIndex {
             let info = &self.classes[c.index()];
             info.load_error.is_none()
                 && (info.super_class.is_some()
-                    || store.get(info.package).exports[info.export as usize - 1].super_ == 0)
+                    || usize::try_from(info.export)
+                        .ok()
+                        .and_then(|i| i.checked_sub(1))
+                        .and_then(|i| store.get(info.package).exports.get(i))
+                        .is_some_and(|e| e.super_ == 0))
         })
     }
 
@@ -1383,7 +1441,9 @@ impl CodeIndex {
             ..ClassCheck::default()
         };
         for (position, exported) in pkg.exports.iter().enumerate() {
-            let index = position as i32 + 1;
+            let Some(index) = i32::try_from(position).ok().and_then(|p| p.checked_add(1)) else {
+                break;
+            };
             if exported.class != 0 {
                 continue;
             }
@@ -1397,10 +1457,15 @@ impl CodeIndex {
                 }
             };
             check.exact += 1;
-            let default_ok = body.default_object > 0 && {
-                let default = &pkg.exports[body.default_object as usize - 1];
-                default.name == format!("Default__{}", exported.name) && default.class == index
-            };
+            let default_ok = body.default_object > 0
+                && usize::try_from(body.default_object)
+                    .ok()
+                    .and_then(|i| i.checked_sub(1))
+                    .and_then(|i| pkg.exports.get(i))
+                    .is_some_and(|default| {
+                        default.name == format!("Default__{}", exported.name)
+                            && default.class == index
+                    });
             if default_ok {
                 check.default_objects += 1;
             } else {
@@ -1435,7 +1500,11 @@ impl CodeIndex {
                 }
                 let property = pkg.object(entry.table_property)?;
                 if entry.table_property > 0
-                    && table.class_names[entry.table_property as usize - 1] == "StructProperty"
+                    && usize::try_from(entry.table_property)
+                        .ok()
+                        .and_then(|i| i.checked_sub(1))
+                        .and_then(|i| table.class_names.get(i))
+                        .is_some_and(|name| name == "StructProperty")
                     && property.outer == index
                     && property.name.starts_with("VfTable_")
                     && property.name.contains(interface_name.as_str())
@@ -1464,8 +1533,16 @@ impl CodeIndex {
         for name in CODE_PACKAGES {
             let package = self.package(store, name)?;
             let exports = store.get(package).exports.len();
-            for index in 1..=exports as i32 {
-                if store.get(package).exports[index as usize - 1].class != 0 {
+            for position in 0..exports {
+                let Some(index) = i32::try_from(position).ok().and_then(|p| p.checked_add(1)) else {
+                    break;
+                };
+                if store
+                    .get(package)
+                    .exports
+                    .get(position)
+                    .is_none_or(|e| e.class != 0)
+                {
                     continue;
                 }
                 let Some(class) = self.class_at(store, package, index)? else {
@@ -1603,8 +1680,11 @@ impl CodeIndex {
     ) -> Result<LayoutSummary, ReflectError> {
         let package = self.file(store, package);
         let mut summary = LayoutSummary::default();
-        let exports = store.get(package).exports.len() as i32;
-        for index in 1..=exports {
+        let exports = store.get(package).exports.len();
+        for position in 0..exports {
+            let Some(index) = i32::try_from(position).ok().and_then(|p| p.checked_add(1)) else {
+                break;
+            };
             if self.class_name(store, package, index) != "Class" {
                 continue;
             }
@@ -1669,7 +1749,11 @@ impl CodeIndex {
             Some(s) => Some(self.define_layout(store, names, classes, s)?),
             None => {
                 // The C++ loader leaves a super class it cannot resolve null; a layout without it would be wrong.
-                let super_ref = store.get(package).exports[export as usize - 1].super_;
+                let super_ref = usize::try_from(export)
+                    .ok()
+                    .and_then(|i| i.checked_sub(1))
+                    .and_then(|i| store.get(package).exports.get(i))
+                    .map_or(0, |e| e.super_);
                 if super_ref != 0 {
                     return Err(ReflectError::Unresolved {
                         property: path.to_string(),
@@ -1825,7 +1909,13 @@ impl CodeIndex {
             .unwrap_or(&[])
             .iter()
             .copied()
-            .filter(|&c| table.class_names[c as usize - 1].ends_with("Property"))
+            .filter(|&c| {
+                usize::try_from(c)
+                    .ok()
+                    .and_then(|i| i.checked_sub(1))
+                    .and_then(|i| table.class_names.get(i))
+                    .is_some_and(|n| n.ends_with("Property"))
+            })
             .collect();
         found.sort_unstable_by(|a, b| b.cmp(a));
         let mut result = Vec::with_capacity(found.len());
@@ -1857,20 +1947,36 @@ impl CodeIndex {
             return Err(ReflectError::NotAProperty);
         }
         let at = usize::try_from(object.offset).map_err(|_| ReflectError::PastData)?;
-        let end = at + object.size as usize;
+        let size = usize::try_from(object.size).map_err(|_| ReflectError::PastData)?;
+        let end = at.checked_add(size).ok_or(ReflectError::PastData)?;
         let u32_at = |offset: usize| -> Result<u32, ReflectError> {
+            let after = offset.checked_add(4).ok_or(ReflectError::PastData)?;
+            if after > end {
+                return Err(ReflectError::PastData);
+            }
             pkg.data
-                .get(offset..offset + 4)
+                .get(offset..after)
                 .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
                 .ok_or(ReflectError::PastData)
         };
-        let array_dim = ((u32_at(at + 16)? & 0xFFFF) as i32).max(1);
-        let flags = u64::from(u32_at(at + 20)?) | (u64::from(u32_at(at + 24)?) << 32);
-        let type_at = at + PROPERTY_HEADER + if flags & CPF_NET != 0 { 2 } else { 0 };
+        let array_dim = ((u32_at(at.checked_add(16).ok_or(ReflectError::PastData)?)? & 0xFFFF)
+            as i32)
+            .max(1);
+        let flags = u64::from(u32_at(at.checked_add(20).ok_or(ReflectError::PastData)?)?)
+            | (u64::from(u32_at(at.checked_add(24).ok_or(ReflectError::PastData)?)?) << 32);
+        let type_at = at
+            .checked_add(PROPERTY_HEADER)
+            .and_then(|base| base.checked_add(if flags & CPF_NET != 0 { 2 } else { 0 }))
+            .ok_or(ReflectError::PastData)?;
         let mut refs = [0i32; 3];
         for (slot, value) in refs.iter_mut().enumerate() {
-            let word = type_at + 4 * slot;
-            if word + 4 > end {
+            let Some(word) = type_at.checked_add(4 * slot) else {
+                break;
+            };
+            let Some(word_end) = word.checked_add(4) else {
+                break;
+            };
+            if word_end > end {
                 break;
             }
             *value = u32_at(word)? as i32;
@@ -2033,7 +2139,17 @@ impl CodeIndex {
                     });
                 }
                 let pkg = store.get(package);
-                format!("{}.{}", pkg.name, pkg.exports[index as usize - 1].name)
+                let name = usize::try_from(index)
+                    .ok()
+                    .and_then(|i| i.checked_sub(1))
+                    .and_then(|i| pkg.exports.get(i))
+                    .map(|e| e.name.as_str())
+                    .ok_or_else(|| ReflectError::Unresolved {
+                        property: raw.name.clone(),
+                        what,
+                        reference,
+                    })?;
+                format!("{}.{}", pkg.name, name)
             }
             None if reference < 0 => store.get(raw.package).path_of(reference)?,
             None => {
@@ -2235,7 +2351,11 @@ impl CodeIndex {
         target: (PackageId, i32),
         path: &str,
     ) -> Result<StructId, ReflectError> {
-        let super_ref = store.get(target.0).exports[target.1 as usize - 1].super_;
+        let super_ref = usize::try_from(target.1)
+            .ok()
+            .and_then(|i| i.checked_sub(1))
+            .and_then(|i| store.get(target.0).exports.get(i))
+            .map_or(0, |e| e.super_);
         let super_id = if super_ref == 0 {
             None
         } else {
@@ -2266,8 +2386,13 @@ fn read_enum(package: &Package, index: i32) -> Result<Vec<String>, ReflectError>
     let object = package.object(index)?;
     let start = usize::try_from(object.offset).map_err(|_| ReflectError::PastData)?;
     let size = usize::try_from(object.size).map_err(|_| ReflectError::PastData)?;
-    let mut r = Reader::new(&package.data).with_limit(start + size);
-    r.set_pos(start + 16);
+    let end = start.checked_add(size).ok_or(ReflectError::PastData)?;
+    if size < 16 {
+        return Err(ReflectError::Read(ReadError::Truncated));
+    }
+    let count_pos = start.checked_add(16).ok_or(ReflectError::PastData)?;
+    let mut r = Reader::new(&package.data).with_limit(end);
+    r.set_pos(count_pos);
     let count = r.i32()?;
     if !(0..=MAX_ENUM_COUNT).contains(&count) {
         return Err(ReflectError::EnumCount);

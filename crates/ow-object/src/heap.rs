@@ -317,16 +317,16 @@ impl Heap {
     ) -> Result<ObjRef, HeapError> {
         let slots = classes.default_slots(class)?;
         let mut cursor = slots.iter();
-        for (_, decl) in classes.props(class)? {
+        for (prop, decl) in classes.props(class)? {
             for _ in 0..decl.array_dim {
-                let value = cursor.next().expect("default_slots follows props");
+                let value = cursor.next().ok_or(LayoutError::NotAProperty(prop))?;
                 self.check_value(classes, &decl.kind, value)?;
             }
         }
         if let Some(o) = outer {
             self.get(o)?;
         }
-        Ok(self.insert(Object::new(class, name, outer, slots, origin)))
+        self.insert(Object::new(class, name, outer, slots, origin))
     }
 
     /// Creates an object of class `class` (defined in `classes`) with **no property slots** and no outer: a stand-in
@@ -353,7 +353,7 @@ impl Heap {
             }
             Some(_) => {}
         }
-        Ok(self.insert(Object::new(class, name, None, Vec::new(), origin)))
+        self.insert(Object::new(class, name, None, Vec::new(), origin))
     }
 
     /// Puts `object` in a free slot or a new one and records it in creation order.
@@ -362,23 +362,33 @@ impl Heap {
     pub fn handles(&self) -> Vec<ObjRef> {
         let mut out = Vec::with_capacity(self.count);
         for (i, e) in self.entries.iter().enumerate() {
-            if e.object.is_some() {
-                out.push(ObjRef::new(u32::try_from(i).expect("more than 2^32 heap slots"), e.generation));
+            if e.object.is_some()
+                && let Ok(index) = u32::try_from(i)
+            {
+                out.push(ObjRef::new(index, e.generation));
             }
         }
         out
     }
 
-    fn insert(&mut self, object: Object) -> ObjRef {
-        self.writes.0 += 1;
+    fn insert(&mut self, object: Object) -> Result<ObjRef, HeapError> {
         let handle = match self.free.pop() {
             Some(index) => {
-                let entry = &mut self.entries[index as usize];
+                let entry = self
+                    .entries
+                    .get_mut(index as usize)
+                    .ok_or(LayoutError::TooManySlots {
+                        owner: "heap".to_string(),
+                    })?;
                 entry.object = Some(object);
                 ObjRef::new(index, entry.generation)
             }
             None => {
-                let index = u32::try_from(self.entries.len()).expect("more than 2^32 heap slots");
+                let index = u32::try_from(self.entries.len()).map_err(|_| {
+                    LayoutError::TooManySlots {
+                        owner: "heap".to_string(),
+                    }
+                })?;
                 self.entries.push(Entry {
                     generation: 0,
                     object: Some(object),
@@ -386,9 +396,10 @@ impl Heap {
                 ObjRef::new(index, 0)
             }
         };
+        self.writes.0 = self.writes.0.saturating_add(1);
         self.order.push(handle);
-        self.count += 1;
-        handle
+        self.count = self.count.saturating_add(1);
+        Ok(handle)
     }
 
     fn is_current(entries: &[Entry], o: ObjRef) -> bool {
@@ -435,7 +446,8 @@ impl Heap {
 
     fn count_watched(&mut self, o: ObjRef, prop: PropId) {
         if self.watched.props.contains(&prop) {
-            *self.watched.counts.entry((o, prop)).or_insert(0) += 1;
+            let count = self.watched.counts.entry((o, prop)).or_insert(0);
+            *count = count.saturating_add(1);
         }
     }
 
@@ -457,7 +469,7 @@ impl Heap {
     /// Reports a write committed in place through [`Heap::get_mut`] or [`Heap::slot_mut`], for
     /// [`Heap::committed_writes`].
     pub fn note_write(&mut self) {
-        self.writes.0 += 1;
+        self.writes.0 = self.writes.0.saturating_add(1);
     }
 
     /// The object `o` names, for changing.
@@ -508,7 +520,7 @@ impl Heap {
         self.read(classes, o, a)?;
         self.check_value(classes, kind, &v)?;
         *self.slot_mut(classes, o, a)? = v;
-        self.writes.0 += 1;
+        self.writes.0 = self.writes.0.saturating_add(1);
         self.count_watched(o, a.prop);
         self.record_whole_write(classes, o, a);
         Ok(())
@@ -586,16 +598,23 @@ impl Heap {
     ) -> Result<(), HeapError> {
         self.check_write_in(classes, o, a, path, &v)?;
         let mut target = self.slot_mut(classes, o, a)?;
-        for &s in path {
+        for (at, &s) in path.iter().enumerate() {
             // Every step was checked above on the same value.
+            let bad = |reason| HeapError::BadPath { at, reason };
             target = match (target, s) {
-                (Value::Array(items), Step::Element(i)) => &mut Rc::make_mut(items)[i as usize],
-                (Value::Struct(st), Step::Field(e)) => &mut Rc::make_mut(st).fields[e as usize],
-                _ => unreachable!("the path was checked"),
+                (Value::Array(items), Step::Element(i)) => Rc::make_mut(items)
+                    .get_mut(i as usize)
+                    .ok_or_else(|| bad("index past the array's end"))?,
+                (Value::Struct(st), Step::Field(e)) => Rc::make_mut(st)
+                    .fields
+                    .get_mut(e as usize)
+                    .ok_or_else(|| bad("the struct value has no such entry"))?,
+                (_, Step::Element(_)) => return Err(bad("not an array")),
+                (_, Step::Field(_)) => return Err(bad("not a struct")),
             };
         }
         *target = v;
-        self.writes.0 += 1;
+        self.writes.0 = self.writes.0.saturating_add(1);
         self.count_watched(o, a.prop);
         if path.is_empty() {
             self.record_whole_write(classes, o, a);
@@ -683,7 +702,15 @@ impl Heap {
                 }
                 for (first, decl) in layout.fields() {
                     for i in 0..decl.array_dim {
-                        let entry = &s.fields[first as usize + i as usize];
+                        let wrong_count = || HeapError::WrongFieldCount {
+                            ty: *ty,
+                            expected: layout.slot_count(),
+                            found: s.fields.len(),
+                        };
+                        let idx = (first as usize)
+                            .checked_add(i as usize)
+                            .ok_or_else(wrong_count)?;
+                        let entry = s.fields.get(idx).ok_or_else(wrong_count)?;
                         self.check_value(classes, &decl.kind, entry)?;
                     }
                 }
@@ -699,7 +726,7 @@ impl Heap {
     /// Marks `o` destroyed (pending kill). It stays readable; [`Heap::live`] skips it. Destroying twice is allowed.
     pub fn destroy(&mut self, o: ObjRef) -> Result<(), HeapError> {
         self.get_mut(o)?.destroyed = true;
-        self.writes.0 += 1;
+        self.writes.0 = self.writes.0.saturating_add(1);
         Ok(())
     }
 
@@ -708,7 +735,7 @@ impl Heap {
     /// does not reach struct defaults in the class table: [`ObjectSpace::free`] does both.
     pub fn free(&mut self, o: ObjRef) -> Result<Object, HeapError> {
         let mut freed = self.free_many(&[o])?;
-        Ok(freed.pop().expect("one object freed"))
+        freed.pop().ok_or(HeapError::Stale(o))
     }
 
     /// [`Heap::free`] for a set of objects in one walk over the heap: removes each, then clears every reference to any
@@ -722,12 +749,15 @@ impl Heap {
                 return Err(HeapError::FreedTwice(o));
             }
         }
-        let freed: Vec<Object> = objects.iter().map(|&o| self.take(o)).collect();
+        let freed: Vec<Object> = objects
+            .iter()
+            .map(|&o| self.take(o))
+            .collect::<Result<_, _>>()?;
         let is_dead = |r: ObjRef| dead.contains(&r);
         for other in self.entries.iter_mut().filter_map(|e| e.object.as_mut()) {
             clear_object_refs(other, &is_dead);
         }
-        self.forget(objects.len());
+        self.forget(freed.len());
         Ok(freed)
     }
 
@@ -748,7 +778,7 @@ impl Heap {
             .iter()
             .rposition(|&r| r == o)
             .ok_or(HeapError::Stale(o))?;
-        let newer: Vec<ObjRef> = self.order[at + 1..].to_vec();
+        let newer: Vec<ObjRef> = self.order.get(at + 1..).unwrap_or(&[]).to_vec();
         let is_dead = |r: ObjRef| r == o;
         debug_assert!(
             self.entries.iter().enumerate().all(|(index, e)| {
@@ -762,10 +792,13 @@ impl Heap {
             }),
             "free_newest: an object older than {o:?} refers to it"
         );
-        let freed = self.take(o);
+        let freed = self.take(o)?;
         for r in newer {
             if Self::is_current(&self.entries, r)
-                && let Some(other) = self.entries[r.index() as usize].object.as_mut()
+                && let Some(other) = self
+                    .entries
+                    .get_mut(r.index() as usize)
+                    .and_then(|e| e.object.as_mut())
             {
                 clear_object_refs(other, &is_dead);
             }
@@ -776,25 +809,28 @@ impl Heap {
 
     /// Takes `o`'s object out of its slot and retires the handle: the slot is reused with the next generation, or
     /// retired if the generation would wrap. `o` must be current.
-    fn take(&mut self, o: ObjRef) -> Object {
-        self.writes.0 += 1;
-        let entry = &mut self.entries[o.index() as usize];
-        let object = entry.object.take().expect("checked by the caller");
+    fn take(&mut self, o: ObjRef) -> Result<Object, HeapError> {
+        let entry = self
+            .entries
+            .get_mut(o.index() as usize)
+            .ok_or(HeapError::Stale(o))?;
+        let object = entry.object.take().ok_or(HeapError::Stale(o))?;
+        self.writes.0 = self.writes.0.saturating_add(1);
         if let Some(next) = entry.generation.checked_add(1) {
             entry.generation = next;
             self.free.push(o.index());
         } else {
             // Retired: the generation stays at u32::MAX with no object, so no handle matches it again.
         }
-        object
+        Ok(object)
     }
 
     /// The bookkeeping after `n` objects were taken: the count, and the creation order's stale entries, compacted
     /// away now and then.
     fn forget(&mut self, n: usize) {
-        self.count -= n;
-        self.stale_in_order += n;
-        if self.stale_in_order > 32 && self.stale_in_order * 2 > self.order.len() {
+        self.count = self.count.saturating_sub(n);
+        self.stale_in_order = self.stale_in_order.saturating_add(n);
+        if self.stale_in_order > 32 && self.stale_in_order.saturating_mul(2) > self.order.len() {
             let entries = &self.entries;
             self.order.retain(|r| Self::is_current(entries, *r));
             self.whole_writes
@@ -904,7 +940,7 @@ impl ObjectSpace {
     /// Frees `o` in the heap ([`Heap::free`]) and clears it out of every struct default in the class table.
     pub fn free(&mut self, o: ObjRef) -> Result<Object, HeapError> {
         let mut freed = self.free_many(&[o])?;
-        Ok(freed.pop().expect("one object freed"))
+        freed.pop().ok_or(HeapError::Stale(o))
     }
 
     /// [`Heap::free_newest`] (an object no older object refers to), cleared out of every struct default too.

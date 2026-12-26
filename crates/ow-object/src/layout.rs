@@ -526,8 +526,10 @@ fn parse_path(path: &str) -> Result<ObjectPath, LayoutError> {
     })
 }
 
-fn next_id(len: usize) -> u32 {
-    u32::try_from(len).expect("more than 2^32 table entries")
+fn next_id(owner: &str, len: usize) -> Result<u32, LayoutError> {
+    u32::try_from(len).map_err(|_| LayoutError::TooManySlots {
+        owner: owner.to_string(),
+    })
 }
 
 impl ClassTable {
@@ -570,7 +572,7 @@ impl ClassTable {
         if let Some(&id) = self.class_by_path.get(&path) {
             return Ok(id);
         }
-        let id = ClassId::new(next_id(self.classes.len()));
+        let id = ClassId::new(next_id(path.as_str(), self.classes.len())?);
         self.classes.push(ClassLayout {
             path: path.clone(),
             super_: None,
@@ -605,7 +607,10 @@ impl ClassTable {
     ) -> Result<ClassId, LayoutError> {
         let parsed = parse_path(path)?;
         if let Some(&id) = self.class_by_path.get(&parsed)
-            && self.classes[id.index()].defined
+            && self
+                .classes
+                .get(id.index())
+                .is_some_and(|layout| layout.defined)
         {
             return Err(LayoutError::AlreadyDefined {
                 path: path.to_string(),
@@ -630,30 +635,36 @@ impl ClassTable {
         // Declare first so a property can name its own class (`var Foo Next;`).
         let id = self.declare(path)?;
         let (decl_slots, slot_count, by_name) = self.lay_out(path, first_slot, &props)?;
-        let layout = &mut self.classes[id.index()];
-        layout.super_ = super_;
-        layout.defined = true;
-        layout.first_slot = first_slot;
-        layout.slot_count = slot_count;
-        layout.decls = props;
-        layout.decl_slots = decl_slots;
-        layout.by_name = by_name;
-        let companions: Vec<(NameId, AttrCompanions)> = self.classes[id.index()]
-            .decls
-            .iter()
-            .filter_map(|d| d.attr.map(|a| (d.name, a)))
-            .collect();
+        let companions: Vec<(NameId, AttrCompanions)> = {
+            let layout = self
+                .classes
+                .get_mut(id.index())
+                .ok_or(LayoutError::UnknownClass(id))?;
+            layout.super_ = super_;
+            layout.defined = true;
+            layout.first_slot = first_slot;
+            layout.slot_count = slot_count;
+            layout.decls = props;
+            layout.decl_slots = decl_slots;
+            layout.by_name = by_name;
+            layout
+                .decls
+                .iter()
+                .filter_map(|d| d.attr.map(|a| (d.name, a)))
+                .collect()
+        };
         for (name, attr) in companions {
             if let Err(e) = self.check_companions(id, name, &attr) {
                 // Leave the class declared but undefined, so a corrected definition can follow.
-                let layout = &mut self.classes[id.index()];
-                layout.defined = false;
-                layout.decls.clear();
-                layout.decl_slots.clear();
-                layout.by_name = FixedHashMap::default();
-                layout.slot_count = 0;
-                layout.first_slot = 0;
-                layout.super_ = None;
+                if let Some(layout) = self.classes.get_mut(id.index()) {
+                    layout.defined = false;
+                    layout.decls.clear();
+                    layout.decl_slots.clear();
+                    layout.by_name = FixedHashMap::default();
+                    layout.slot_count = 0;
+                    layout.first_slot = 0;
+                    layout.super_ = None;
+                }
                 return Err(e);
             }
         }
@@ -740,7 +751,10 @@ impl ClassTable {
         a: &AttrCompanions,
     ) -> Result<(), LayoutError> {
         let bad = |reason| LayoutError::BadAttribute {
-            owner: self.classes[class.index()].path.as_str().to_string(),
+            owner: self
+                .classes
+                .get(class.index())
+                .map_or_else(String::new, |l| l.path.as_str().to_string()),
             name,
             reason,
         };
@@ -802,10 +816,16 @@ impl ClassTable {
             stack: own(stack).ok_or_else(|| missing(stack))?,
         };
         self.check_companions(class, value, &companions)?;
-        let layout = &mut self.classes[class.index()];
+        let layout = self
+            .classes
+            .get_mut(class.index())
+            .ok_or(LayoutError::UnknownClass(class))?;
         for n in [value, base] {
-            let i = layout.by_name[&n];
-            layout.decls[i].attr = Some(companions);
+            if let Some(&i) = layout.by_name.get(&n)
+                && let Some(decl) = layout.decls.get_mut(i)
+            {
+                decl.attr = Some(companions);
+            }
         }
         Ok(companions)
     }
@@ -818,7 +838,7 @@ impl ClassTable {
         if let Some(&id) = self.struct_by_path.get(&parsed) {
             return Ok(id);
         }
-        let id = StructId::new(next_id(self.structs.len()));
+        let id = StructId::new(next_id(path, self.structs.len())?);
         self.structs.push(StructLayout {
             path: parsed.clone(),
             super_: None,
@@ -843,7 +863,10 @@ impl ClassTable {
     ) -> Result<StructId, LayoutError> {
         let parsed = parse_path(path)?;
         if let Some(&id) = self.struct_by_path.get(&parsed)
-            && self.structs[id.index()].defined
+            && self
+                .structs
+                .get(id.index())
+                .is_some_and(|layout| layout.defined)
         {
             return Err(LayoutError::AlreadyDefined {
                 path: path.to_string(),
@@ -881,7 +904,10 @@ impl ClassTable {
                 zeros.push(zero.clone());
             }
         }
-        let layout = &mut self.structs[id.index()];
+        let layout = self
+            .structs
+            .get_mut(id.index())
+            .ok_or(LayoutError::UnknownStruct(id))?;
         layout.super_ = super_;
         layout.defined = true;
         layout.fields = all;
@@ -956,7 +982,11 @@ impl ClassTable {
             Value::Struct(sv) => (0u32..).zip(sv.fields.iter().cloned()).collect(),
             _ => Vec::new(),
         };
-        self.structs[s.index()].defaults = entries;
+        let layout = self
+            .structs
+            .get_mut(s.index())
+            .ok_or(LayoutError::UnknownStruct(s))?;
+        layout.defaults = entries;
         Ok(())
     }
 
@@ -980,9 +1010,17 @@ impl ClassTable {
         if !self.fits(&decl.kind, &v) {
             return Err(bad("the value does not fit the field's kind"));
         }
-        let defaults = &mut self.structs[s.index()].defaults;
+        let defaults = &mut self
+            .structs
+            .get_mut(s.index())
+            .ok_or(LayoutError::UnknownStruct(s))?
+            .defaults;
         match defaults.binary_search_by_key(&entry, |(e, _)| *e) {
-            Ok(i) => defaults[i].1 = v,
+            Ok(i) => {
+                if let Some(slot) = defaults.get_mut(i) {
+                    slot.1 = v;
+                }
+            }
             Err(i) => defaults.insert(i, (entry, v)),
         }
         Ok(())
@@ -996,7 +1034,11 @@ impl ClassTable {
     /// Puts back entries [`ClassTable::struct_default_entries`] read (a discarded load's undo).
     pub(crate) fn restore_struct_default_entries(&mut self, s: StructId, entries: Vec<(u32, Value)>) -> Result<(), LayoutError> {
         self.struct_checked(s)?;
-        self.structs[s.index()].defaults = entries;
+        let layout = self
+            .structs
+            .get_mut(s.index())
+            .ok_or(LayoutError::UnknownStruct(s))?;
+        layout.defaults = entries;
         Ok(())
     }
 
@@ -1026,7 +1068,13 @@ impl ClassTable {
             }
         }
         for (entry, v) in &layout.defaults {
-            fields[*entry as usize] = v.clone();
+            let slot = fields
+                .get_mut(*entry as usize)
+                .ok_or_else(|| LayoutError::BadDefault {
+                    owner: layout.path.as_str().to_string(),
+                    reason: "entry past the layout",
+                })?;
+            *slot = v.clone();
         }
         Ok(Value::structure(s, fields))
     }
@@ -1048,7 +1096,7 @@ impl ClassTable {
                 path: path.to_string(),
             });
         }
-        let id = EnumId::new(next_id(self.enums.len()));
+        let id = EnumId::new(next_id(path, self.enums.len())?);
         self.enums.push(EnumLayout {
             path: parsed.clone(),
             values,
@@ -1098,7 +1146,12 @@ impl ClassTable {
             return false;
         }
         let mut cursor = Some(c);
+        let mut left = self.classes.len();
         while let Some(x) = cursor {
+            if left == 0 {
+                return false;
+            }
+            left -= 1;
             if x == base {
                 return true;
             }
@@ -1110,11 +1163,16 @@ impl ClassTable {
     /// The property `name` of class `c`, its own or inherited, the nearest declaration first.
     pub fn prop(&self, c: ClassId, name: NameId) -> Option<PropId> {
         let mut cursor = Some(c);
+        let mut left = self.classes.len();
         while let Some(x) = cursor {
+            if left == 0 {
+                return None;
+            }
+            left -= 1;
             let layout = self.classes.get(x.index())?;
             if let Some(&i) = layout.by_name.get(&name) {
                 return Some(PropId {
-                    slot: layout.decl_slots[i],
+                    slot: *layout.decl_slots.get(i)?,
                     declared_in: x,
                 });
             }
@@ -1149,7 +1207,16 @@ impl ClassTable {
                 dim,
             });
         }
-        Ok((a.prop.slot + a.index) as usize)
+        let slot = a
+            .prop
+            .slot
+            .checked_add(a.index)
+            .ok_or(LayoutError::IndexOutOfRange {
+                prop: a.prop,
+                index: a.index,
+                dim,
+            })?;
+        Ok(slot as usize)
     }
 
     /// Every property of `c`, inherited ones first, in slot order.
@@ -1157,13 +1224,23 @@ impl ClassTable {
         self.layout_checked(c)?;
         let mut chain = Vec::new();
         let mut cursor = Some(c);
+        let mut left = self.classes.len();
         while let Some(x) = cursor {
+            if left == 0 {
+                break;
+            }
+            left -= 1;
+            let Some(layout) = self.classes.get(x.index()) else {
+                break;
+            };
             chain.push(x);
-            cursor = self.classes[x.index()].super_;
+            cursor = layout.super_;
         }
         let mut out = Vec::new();
         for &x in chain.iter().rev() {
-            let layout = &self.classes[x.index()];
+            let Some(layout) = self.classes.get(x.index()) else {
+                continue;
+            };
             out.extend(layout.own_decls().map(|(slot, d)| {
                 (
                     PropId {
@@ -1215,8 +1292,9 @@ impl ClassTable {
     ///
     /// [`Heap::alloc`]: crate::heap::Heap::alloc
     pub fn default_slots(&self, c: ClassId) -> Result<Vec<Value>, LayoutError> {
+        let slot_count = self.layout_checked(c)?.slot_count as usize;
         let props = self.props(c)?;
-        let mut slots = Vec::with_capacity(self.classes[c.index()].slot_count as usize);
+        let mut slots = Vec::with_capacity(slot_count);
         for (_, decl) in props {
             let value = self.default_value(&decl.kind)?;
             for _ in 0..decl.array_dim {
@@ -1228,8 +1306,9 @@ impl ClassTable {
 
     /// The zero slots of an object of class `c` (no struct defaults).
     pub fn zero_slots(&self, c: ClassId) -> Result<Vec<Value>, LayoutError> {
+        let slot_count = self.layout_checked(c)?.slot_count as usize;
         let props = self.props(c)?;
-        let mut slots = Vec::with_capacity(self.classes[c.index()].slot_count as usize);
+        let mut slots = Vec::with_capacity(slot_count);
         for (_, decl) in props {
             let zero = self.zero_value(&decl.kind);
             for _ in 0..decl.array_dim {
