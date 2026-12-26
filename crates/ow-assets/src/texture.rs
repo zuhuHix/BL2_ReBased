@@ -417,6 +417,72 @@ pub struct TextureAsset {
     pub mips: Vec<TextureMip>,
 }
 
+impl TextureAsset {
+    /// Builds a single-mip RGBA8 `TextureAsset` from caller-supplied pixel bytes.
+    ///
+    /// Validates `(width, height)` against [`texture_dimensions`] (1..=16384 per side, at most
+    /// 64 Mi pixels / 256 MiB RGBA) and verifies `rgba.len() == width * height * 4`.
+    pub fn from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Result<TextureAsset, AssetError> {
+        let expected = rgba_byte_len(width, height)?;
+        check(rgba.len() == expected, AssetError::ArgbSize)?;
+        let byte_len = u32::try_from(expected).map_err(|_| AssetError::DecodedLimit)?;
+        Ok(TextureAsset {
+            path: String::new(),
+            format: PixelFormat::A8R8G8B8,
+            cache_name: String::new(),
+            serialized_mip_count: 1,
+            mips: vec![TextureMip {
+                index: 0,
+                flags: 0,
+                decoded_bytes: byte_len,
+                stored_bytes: byte_len,
+                offset: 0,
+                width,
+                height,
+                rgba,
+            }],
+        })
+    }
+
+    /// Builds an infallible, bounded single-mip zero-filled RGBA8 `TextureAsset`.
+    ///
+    /// On zero or oversized dimensions (outside [`texture_dimensions`]: 1..=16384 per side and
+    /// at most 64 Mi pixels / 256 MiB RGBA) or allocation failure, returns a clean `1x1`
+    /// transparent black (`[0, 0, 0, 0]`) fallback so callers avoid `#[non_exhaustive]`
+    /// workarounds or panics.
+    pub fn blank_rgba(width: u32, height: u32) -> TextureAsset {
+        let (out_w, out_h, expected) = match rgba_byte_len(width, height) {
+            Ok(expected) if u32::try_from(expected).is_ok() => (width, height, expected),
+            _ => (1, 1, 4),
+        };
+        let mut rgba = Vec::new();
+        let (final_w, final_h, final_len) = if rgba.try_reserve_exact(expected).is_ok() {
+            rgba.resize(expected, 0);
+            (out_w, out_h, expected)
+        } else {
+            rgba.resize(4, 0);
+            (1, 1, 4)
+        };
+        let byte_len = u32::try_from(final_len).unwrap_or(4);
+        TextureAsset {
+            path: String::new(),
+            format: PixelFormat::A8R8G8B8,
+            cache_name: String::new(),
+            serialized_mip_count: 1,
+            mips: vec![TextureMip {
+                index: 0,
+                flags: 0,
+                decoded_bytes: byte_len,
+                stored_bytes: byte_len,
+                offset: 0,
+                width: final_w,
+                height: final_h,
+                rgba,
+            }],
+        }
+    }
+}
+
 /// Block-compressed pixel formats that the host can upload directly to a BCn-capable GPU
 /// (`wgpu::Features::TEXTURE_COMPRESSION_BC`), skipping CPU decompression.
 #[non_exhaustive]
@@ -1182,6 +1248,16 @@ fn texture_dimensions(width: u32, height: u32) -> Result<(), AssetError> {
     )
 }
 
+/// Checked byte length (`width * height * 4`) for an RGBA8 image within [`texture_dimensions`].
+fn rgba_byte_len(width: u32, height: u32) -> Result<usize, AssetError> {
+    texture_dimensions(width, height)?;
+    usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(AssetError::TextureDimensions)
+}
+
 /// Exact RGB565 5-bit channel expansion table: `((v * 255 + 15) / 31) as u8` (matches the C++ importer bit-for-bit).
 const EXPAND5: [u8; 32] = {
     let mut table = [0u8; 32];
@@ -1401,9 +1477,15 @@ fn decode_dxt1(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>, AssetError> {
     {
         let strip_rows = h.saturating_sub(by_idx * 4).min(4);
         if strip_rows == 4 {
-            let (r0, rest) = strip.split_at_mut(row_bytes);
-            let (r1, rest) = rest.split_at_mut(row_bytes);
-            let (r2, r3) = rest.split_at_mut(row_bytes);
+            let (r0, rest) = strip
+                .split_at_mut_checked(row_bytes)
+                .ok_or(AssetError::TextureDimensions)?;
+            let (r1, rest) = rest
+                .split_at_mut_checked(row_bytes)
+                .ok_or(AssetError::TextureDimensions)?;
+            let (r2, r3) = rest
+                .split_at_mut_checked(row_bytes)
+                .ok_or(AssetError::TextureDimensions)?;
             let (c0, rem0) = r0.as_chunks_mut::<16>();
             let (c1, rem1) = r1.as_chunks_mut::<16>();
             let (c2, rem2) = r2.as_chunks_mut::<16>();
@@ -1492,9 +1574,15 @@ fn decode_dxt5(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>, AssetError> {
     {
         let strip_rows = h.saturating_sub(by_idx * 4).min(4);
         if strip_rows == 4 {
-            let (r0, rest) = strip.split_at_mut(row_bytes);
-            let (r1, rest) = rest.split_at_mut(row_bytes);
-            let (r2, r3) = rest.split_at_mut(row_bytes);
+            let (r0, rest) = strip
+                .split_at_mut_checked(row_bytes)
+                .ok_or(AssetError::TextureDimensions)?;
+            let (r1, rest) = rest
+                .split_at_mut_checked(row_bytes)
+                .ok_or(AssetError::TextureDimensions)?;
+            let (r2, r3) = rest
+                .split_at_mut_checked(row_bytes)
+                .ok_or(AssetError::TextureDimensions)?;
             let (c0, rem0) = r0.as_chunks_mut::<16>();
             let (c1, rem1) = r1.as_chunks_mut::<16>();
             let (c2, rem2) = r2.as_chunks_mut::<16>();
@@ -1776,8 +1864,13 @@ impl TextureAddressMode {
 /// Cooked `Texture2D` sampler metadata read from its tagged properties: `SRGB`, `AddressX`, and `AddressY`.
 ///
 /// UE3's `UTexture` CDO defaults `SRGB = true`, `AddressX = TA_Wrap`, and `AddressY = TA_Wrap`.
-/// When `SRGB` is omitted, normal/grayscale/HDR `CompressionSettings` (`TC_Normalmap*`,
-/// `TC_Grayscale`, `TC_Displacementmap`, `TC_HighDynamicRange`) default to linear (`false`).
+/// When `SRGB` is omitted, normal/grayscale/HDR/LUT/mask `CompressionSettings` (`TC_Normalmap*`,
+/// `TC_Grayscale`, `TC_Displacementmap`, `TC_HighDynamicRange`, `TC_VectorDisplacementmap`,
+/// `TC_ColorLookupTable`, `TC_Masks`) or linear `LODGroup` values (`TEXTUREGROUP_ColorLookupTable`,
+/// `TEXTUREGROUP_*NormalMap`, `TEXTUREGROUP_Terrain_Weightmap`, `TEXTUREGROUP_Shadowmap`,
+/// `TEXTUREGROUP_Lightmap`) default to linear (`false`). The `TC_ColorLookupTable`,
+/// `TC_VectorDisplacementmap`, `TC_Masks`, and `LODGroup` omitted-`SRGB` fallbacks are `UNVERIFIED`
+/// against the live game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Texture2dFlags {
     pub srgb: bool,
@@ -1814,6 +1907,7 @@ pub fn read_texture_2d_flags(
     let walked = props::read_tagged(package, index, property_offset, typer)?;
     let mut explicit_srgb: Option<bool> = None;
     let mut compression_linear = false;
+    let mut lod_group_linear = false;
     let mut address_x = TextureAddressMode::Wrap;
     let mut address_y = TextureAddressMode::Wrap;
 
@@ -1837,6 +1931,24 @@ pub fn read_texture_2d_flags(
                         | "TC_Grayscale"
                         | "TC_Displacementmap"
                         | "TC_HighDynamicRange"
+                        | "TC_VectorDisplacementmap"
+                        | "TC_ColorLookupTable"
+                        | "TC_Masks"
+                );
+            }
+        } else if entry.name.eq_ignore_ascii_case("LODGroup") {
+            if let props::PropValue::Enum(ref name) = entry.value {
+                let leaf = name.rsplit('.').next().unwrap_or(name);
+                lod_group_linear = matches!(
+                    leaf,
+                    "TEXTUREGROUP_ColorLookupTable"
+                        | "TEXTUREGROUP_WorldNormalMap"
+                        | "TEXTUREGROUP_CharacterNormalMap"
+                        | "TEXTUREGROUP_WeaponNormalMap"
+                        | "TEXTUREGROUP_VehicleNormalMap"
+                        | "TEXTUREGROUP_Terrain_Weightmap"
+                        | "TEXTUREGROUP_Shadowmap"
+                        | "TEXTUREGROUP_Lightmap"
                 );
             }
         } else if entry.name.eq_ignore_ascii_case("AddressX") {
@@ -1853,7 +1965,7 @@ pub fn read_texture_2d_flags(
     }
 
     Ok(Texture2dFlags {
-        srgb: explicit_srgb.unwrap_or(!compression_linear),
+        srgb: explicit_srgb.unwrap_or(!compression_linear && !lod_group_linear),
         address_x,
         address_y,
     })
