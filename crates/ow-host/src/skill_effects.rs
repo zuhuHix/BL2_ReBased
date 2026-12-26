@@ -4114,6 +4114,83 @@ impl ActionSkillRuntime {
         }
     }
 
+    /// Wave 17 Maya Phaselock cast entry point returning [`PhaselockOutcome`], cleanly
+    /// distinguishing standard lift, `Thoughtlock` faction-flip aggro charm, immune-boss
+    /// instant heavy blast (`PhaselockOutcome::ImmuneBossBlast`) with immediate `Converge`/
+    /// `Helios`/`Ruin` radial triggers and reduced cooldown refund feel, whiff cooldown, and
+    /// not-ready states (`UNVERIFIED` host stand-in).
+    pub fn activate_phaselock_outcome(
+        &mut self,
+        player_pos: [f32; 3],
+        enemies: &[PhaselockEnemySample],
+        maya_mods: Option<&LiveMayaSkillModifiers>,
+    ) -> PhaselockOutcome {
+        if self.phase != ActionSkillPhase::Ready
+            || self.profile.archetype != ActionSkillArchetype::Phaselock
+        {
+            return PhaselockOutcome::NotReady;
+        }
+        let mods_snapshot = maya_mods.copied().unwrap_or(self.cached_maya_mods);
+        let full_cooldown = mods_snapshot.phaselock_cooldown(self.profile.base_action_cooldown_sec);
+        match self.activate_phaselock_classified(player_pos, enemies, maya_mods) {
+            Some(plan) if plan.target_kind == PhaselockTargetKind::UnliftableBoss => {
+                let blast_damage = plan.direct_burst_damage;
+                let reduced_cooldown_sec = plan.cooldown_sec;
+                let refunded_cooldown_frac = plan.refunded_cooldown_frac;
+                let converge = plan.converge.clone();
+                let helios = plan.helios.clone();
+                let ruin = plan.ruin.clone();
+                PhaselockOutcome::ImmuneBossBlast {
+                    plan,
+                    blast_damage,
+                    reduced_cooldown_sec,
+                    refunded_cooldown_frac,
+                    converge,
+                    helios,
+                    ruin,
+                }
+            }
+            Some(plan) if plan.charms_target => {
+                let charmed_sample = enemies
+                    .iter()
+                    .copied()
+                    .find(|e| e.id == plan.target_id)
+                    .unwrap_or_else(|| {
+                        PhaselockEnemySample::new(
+                            plan.target_id,
+                            plan.orb_position,
+                            true,
+                            PhaselockTargetKind::StandardLiftable,
+                        )
+                    });
+                let aggro = eval_thoughtlock_aggro(&self.cached_maya_mods, charmed_sample, enemies)
+                    .unwrap_or(ThoughtlockAggroState {
+                        charmed_target_id: plan.target_id,
+                        faction_flipped: true,
+                        duration_delta_sec: THOUGHTLOCK_DURATION_ADD_SEC,
+                        cooldown_delta_sec: THOUGHTLOCK_COOLDOWN_ADD_SEC,
+                        threat_priority_bonus: THOUGHTLOCK_THREAT_PRIORITY_ADD,
+                        aggro_radius_uu: THOUGHTLOCK_AGGRO_RADIUS_UU,
+                        prioritized_by_enemy_ids: Vec::new(),
+                    });
+                PhaselockOutcome::Thoughtlocked { plan, aggro }
+            }
+            Some(plan) => PhaselockOutcome::Lifted(plan),
+            None => {
+                let cd = self.cooldown_remaining_sec();
+                let refunded_frac = if full_cooldown > 0.0 {
+                    ((full_cooldown - cd) / full_cooldown).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                PhaselockOutcome::Whiffed {
+                    cooldown_sec: cd,
+                    refunded_frac,
+                }
+            }
+        }
+    }
+
     /// Triggers Maya's Cloud Kill corrosive acid zone on a gun hit when `mods.cloud_kill_rank > 0`
     /// and the `7.0 s` Cloud Kill cooldown is ready (`UNVERIFIED` host stand-in).
     pub fn trigger_cloud_kill(
@@ -4775,6 +4852,8 @@ pub fn classify_phaselock_target(is_boss: bool, actor_hint: &str) -> PhaselockTa
         || compact.contains("captainflynt")
         || compact.contains("boombewm")
         || compact.contains("boomboom")
+        || compact.contains("badmaw")
+        || compact.contains("savagelee")
         || compact.contains("bigbertha")
         || compact.contains("popdefboom")
         || compact.contains("bossflynt")
@@ -5491,6 +5570,645 @@ pub fn eval_phaselock_cast(
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Wave 17 Maya Phaselock Depth: Immune-Boss Blast, Converge Stagger, Helios (up to 11/5), Ruin
+// Simultaneous Detonation, Sweet Release Homing Orbs, Cloud Kill Tracker, Sub-Sequence Chain Cap,
+// & Thoughtlock Faction-Flip Aggro (ALL host curves/radii/caps UNVERIFIED)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Wave 17 `Converge` radial pull + stagger impulse radius, uu (`UNVERIFIED` host stand-in).
+pub const CONVERGE_STAGGER_RADIUS_UU: f32 = 600.0;
+/// Maximum normalized stagger impulse emitted by `Converge` (`UNVERIFIED` host stand-in).
+pub const CONVERGE_STAGGER_IMPULSE_MAX: f32 = 1.0;
+/// Wave 17 `Sweet Release` bounded homing healing orb cap (up to `11/5` with Class Mod; `UNVERIFIED`).
+pub const SWEET_RELEASE_MAX_ORBS: u8 = MAX_BOOSTED_SKILL_RANK;
+/// Wave 17 `Sweet Release` per-orb heal fraction of player max HP (`15%`; `UNVERIFIED` host stand-in).
+pub const SWEET_RELEASE_MAX_HP_FRAC_PER_ORB: f32 = 0.15;
+/// Wave 17 `Cloud Kill` lingering acid cloud duration, seconds (`UNVERIFIED` host stand-in).
+pub const CLOUD_KILL_WAVE17_DURATION_SEC: f32 = 5.0;
+/// Wave 17 `Cloud Kill` internal trigger cooldown on gun hit, seconds (`UNVERIFIED` host stand-in).
+pub const CLOUD_KILL_WAVE17_COOLDOWN_SEC: f32 = 1.5;
+/// Wave 17 `Cloud Kill` maximum concurrent active acid clouds (`UNVERIFIED` host guardrail).
+pub const CLOUD_KILL_MAX_ACTIVE_CLOUDS: usize = 4;
+/// Wave 17 `Sub-Sequence` chain-seek target search radius, uu (`UNVERIFIED` host stand-in).
+pub const SUB_SEQUENCE_CHAIN_SEEK_RADIUS_UU: f32 = 1200.0;
+/// Wave 17 `Sub-Sequence` maximum chain jumps allowed per single Phaselock cast (`UNVERIFIED` guardrail).
+pub const SUB_SEQUENCE_MAX_CHAINS_PER_CAST: u8 = 5;
+/// Wave 17 `Thoughtlock` nearby enemy aggro-redirect radius, uu (`UNVERIFIED` host stand-in).
+pub const THOUGHTLOCK_AGGRO_RADIUS_UU: f32 = 1800.0;
+
+/// Wave 17 Maya Phaselock outcome enum cleanly separating standard lift, `Thoughtlock` faction-flip
+/// charm, immune-boss instant heavy blast (`ImmuneBossBlast`), whiff cooldown refund, and not-ready
+/// states (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PhaselockOutcome {
+    /// Standard liftable enemy suspended in the Phaselock orb.
+    Lifted(PhaselockCastPlan),
+    /// Standard enemy charmed by `Thoughtlock` (`+4 s` duration, `+3 s` cooldown, faction-flip aggro).
+    Thoughtlocked {
+        plan: PhaselockCastPlan,
+        aggro: ThoughtlockAggroState,
+    },
+    /// Immune boss (Knuckle Dragger, Boom Bewm, Captain Flynt, Bad Maw, Savage Lee, etc.) resisted
+    /// lift and took instant heavy skill-scaled Phaselock blast damage while still triggering
+    /// `Helios`, `Converge`, and `Ruin` around the boss with reduced cooldown refund feel.
+    ImmuneBossBlast {
+        plan: PhaselockCastPlan,
+        blast_damage: f32,
+        reduced_cooldown_sec: f32,
+        refunded_cooldown_frac: f32,
+        converge: Option<ConvergePullEvent>,
+        helios: Option<RadialSkillBurstEvent>,
+        ruin: Option<RadialSkillBurstEvent>,
+    },
+    /// No valid enemy in range -> short whiff cooldown refund (`UNVERIFIED`).
+    Whiffed {
+        cooldown_sec: f32,
+        refunded_frac: f32,
+    },
+    /// Action skill is currently active, on cooldown, or not Siren Phaselock.
+    NotReady,
+}
+
+/// Per-target radial pull vector and stagger impulse emitted by [`eval_converge_stagger_pull`]
+/// within `600 uu` (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConvergeStaggerTarget {
+    pub target_id: u32,
+    pub distance_uu: f32,
+    /// Bounded inward radial pull velocity `[vx, vy, vz]` in uu/s (`[0.0; 3]` for unliftable bosses).
+    pub pull_velocity_uu_s: [f32; 3],
+    /// Normalized stagger impulse in `0.0..=1.0` (`0.0` for unliftable bosses).
+    pub stagger_impulse: f32,
+    /// Bounded level-scaled radial shockwave damage.
+    pub damage: f32,
+}
+
+/// Complete Wave 17 `Converge` pull + stagger evaluation within `600 uu` (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConvergeStaggerPullEvent {
+    pub center: [f32; 3],
+    pub radius_uu: f32,
+    pub targets: Vec<ConvergeStaggerTarget>,
+}
+
+/// Evaluates Maya's `Converge` bounded radial pull vector & stagger impulse (`600 uu`) dragging
+/// nearby enemies toward the Phaselocked target (`UNVERIFIED` host stand-in).
+///
+/// Unliftable boss neighbors take radial damage with zero displacement and zero stagger impulse so
+/// bosses cannot be yanked out of their arenas.
+pub fn eval_converge_stagger_pull(
+    mods: &LiveMayaSkillModifiers,
+    primary_target_id: Option<u32>,
+    center: [f32; 3],
+    player_level: u8,
+    enemies: &[PhaselockEnemySample],
+) -> Option<ConvergeStaggerPullEvent> {
+    let rank = mods.effective_rank(MayaSkillId::Converge);
+    if rank == 0 || !is_finite_pos(center) {
+        return None;
+    }
+    let radius_uu = CONVERGE_STAGGER_RADIUS_UU;
+    let rank_scale = 1.0 + 0.25 * f32::from(rank.saturating_sub(1));
+    let damage = (level_scaled_skill_damage(CONVERGE_BASE_DAMAGE_LV1, player_level) * rank_scale)
+        .clamp(0.0, MAX_ACTION_SKILL_DAMAGE);
+    let mut targets = Vec::new();
+    for &enemy in enemies {
+        if !enemy.alive || Some(enemy.id) == primary_target_id || !is_finite_pos(enemy.position) {
+            continue;
+        }
+        let dist = distance_3d(enemy.position, center);
+        if !dist.is_finite() || dist > radius_uu {
+            continue;
+        }
+        let (pull_velocity_uu_s, stagger_impulse) =
+            if enemy.target_kind == PhaselockTargetKind::UnliftableBoss || dist <= 1e-3 {
+                ([0.0, 0.0, 0.0], 0.0)
+            } else {
+                let dx = f64::from(center[0]) - f64::from(enemy.position[0]);
+                let dy = f64::from(center[1]) - f64::from(enemy.position[1]);
+                let dz = f64::from(center[2]) - f64::from(enemy.position[2]);
+                let d = sqrt_f64(dx * dx + dy * dy + dz * dz);
+                if !d.is_finite() || d <= 1e-6 {
+                    ([0.0, 0.0, 0.0], 0.0)
+                } else {
+                    let proximity = (1.0 - f64::from(dist / radius_uu)).clamp(0.0, 1.0);
+                    let speed =
+                        f64::from(CONVERGE_BASE_PULL_SPEED_UU_S) * (0.45 + 0.55 * proximity);
+                    let mut vx = (dx / d) * speed;
+                    let mut vy = (dy / d) * speed;
+                    let mut vz = (dz / d) * speed + f64::from(CONVERGE_PULL_UPLIFT_UU_S);
+                    let total = sqrt_f64(vx * vx + vy * vy + vz * vz);
+                    let cap = f64::from(CONVERGE_MAX_PULL_SPEED_UU_S);
+                    if total.is_finite() && total > cap {
+                        let s = cap / total;
+                        vx *= s;
+                        vy *= s;
+                        vz *= s;
+                    }
+                    let vel = if vx.is_finite() && vy.is_finite() && vz.is_finite() {
+                        [vx as f32, vy as f32, vz as f32]
+                    } else {
+                        [0.0, 0.0, 0.0]
+                    };
+                    let stagger = ((0.35 + 0.65 * proximity) as f32)
+                        .clamp(0.0, CONVERGE_STAGGER_IMPULSE_MAX);
+                    (vel, stagger)
+                }
+            };
+        targets.push(ConvergeStaggerTarget {
+            target_id: enemy.id,
+            distance_uu: dist,
+            pull_velocity_uu_s,
+            stagger_impulse,
+            damage,
+        });
+    }
+    targets.sort_by(|a, b| {
+        a.distance_uu
+            .total_cmp(&b.distance_uu)
+            .then_with(|| a.target_id.cmp(&b.target_id))
+    });
+    Some(ConvergeStaggerPullEvent {
+        center,
+        radius_uu,
+        targets,
+    })
+}
+
+/// Fiery detonation blast + burn DoT descriptor emitted by Maya's `Helios` scaled by effective
+/// rank up to `11/5` via Class Mods (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HeliosDetonationDescriptor {
+    pub effective_rank: u8,
+    pub center: [f32; 3],
+    pub radius_uu: f32,
+    pub blast_damage: f32,
+    pub burn_dps: f32,
+    pub burn_duration_sec: f32,
+    pub status_chance: f32,
+    pub hits: Vec<RadialSkillHit>,
+}
+
+/// Evaluates Maya's `Helios` fiery detonation blast + burn DoT descriptor scaled by effective rank
+/// (`1..=11` with Class Mod boost; `UNVERIFIED` host stand-in).
+pub fn eval_helios_detonation(
+    mods: &LiveMayaSkillModifiers,
+    center: [f32; 3],
+    player_level: u8,
+    enemies: &[PhaselockEnemySample],
+) -> Option<HeliosDetonationDescriptor> {
+    let effective_rank = mods.effective_rank(MayaSkillId::Helios).min(MAX_BOOSTED_SKILL_RANK);
+    if effective_rank == 0 || !is_finite_pos(center) {
+        return None;
+    }
+    let rank_f = f32::from(effective_rank);
+    let blast_damage = (level_scaled_skill_damage(HELIOS_BASE_BURST_DAMAGE, player_level) * rank_f)
+        .clamp(0.0, MAX_ACTION_SKILL_DAMAGE);
+    let burn_dps = (blast_damage * 0.35).clamp(0.0, MAX_ACTION_SKILL_DAMAGE);
+    Some(HeliosDetonationDescriptor {
+        effective_rank,
+        center,
+        radius_uu: HELIOS_RADIUS_UU,
+        blast_damage,
+        burn_dps,
+        burn_duration_sec: PHASELOCK_FIRE_STATUS_DURATION_SEC,
+        status_chance: 1.0,
+        hits: collect_radial_hits(center, HELIOS_RADIUS_UU, enemies),
+    })
+}
+
+/// Simultaneous Slag + Shock + Corrosive status detonation emitted by Maya's `Ruin` capstone on
+/// Phaselock lock (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RuinSimultaneousDetonation {
+    pub center: [f32; 3],
+    pub radius_uu: f32,
+    pub slag: PhaselockElementalApplication,
+    pub shock: PhaselockElementalApplication,
+    pub corrosive: PhaselockElementalApplication,
+    pub hits: Vec<RadialSkillHit>,
+}
+
+impl RuinSimultaneousDetonation {
+    /// Returns all three simultaneous elemental applications `[Slag, Shock, Corrosive]`.
+    pub const fn applications(&self) -> [PhaselockElementalApplication; 3] {
+        [self.slag, self.shock, self.corrosive]
+    }
+}
+
+/// Evaluates Maya's `Ruin` capstone as a simultaneous (`delay_sec == 0.0`) Slag + Shock + Corrosive
+/// status detonation on Phaselock lock (`UNVERIFIED` host stand-in).
+pub fn eval_ruin_simultaneous_detonation(
+    mods: &LiveMayaSkillModifiers,
+    center: [f32; 3],
+    player_level: u8,
+    enemies: &[PhaselockEnemySample],
+) -> Option<RuinSimultaneousDetonation> {
+    let rank = mods.effective_rank(MayaSkillId::Ruin);
+    if rank == 0 || !is_finite_pos(center) {
+        return None;
+    }
+    let rank_scale = 1.0 + 0.25 * f32::from(rank.saturating_sub(1));
+    let burst_damage = (level_scaled_skill_damage(RUIN_BASE_PULSE_DAMAGE_LV1, player_level)
+        * rank_scale)
+        .clamp(0.0, MAX_ACTION_SKILL_DAMAGE);
+    let status_dps = (level_scaled_skill_damage(RUIN_BASE_STATUS_DPS_LV1, player_level)
+        * rank_scale)
+        .clamp(0.0, MAX_ACTION_SKILL_DAMAGE);
+    Some(RuinSimultaneousDetonation {
+        center,
+        radius_uu: RUIN_RADIUS_UU,
+        slag: PhaselockElementalApplication {
+            element: DamageElement::Slag,
+            burst_damage,
+            status_dps: 0.0,
+            status_duration_sec: PHASELOCK_SLAG_STATUS_DURATION_SEC,
+            status_chance: 1.0,
+            delay_sec: 0.0,
+        },
+        shock: PhaselockElementalApplication {
+            element: DamageElement::Shock,
+            burst_damage,
+            status_dps,
+            status_duration_sec: PHASELOCK_SHOCK_STATUS_DURATION_SEC,
+            status_chance: 1.0,
+            delay_sec: 0.0,
+        },
+        corrosive: PhaselockElementalApplication {
+            element: DamageElement::Corrosive,
+            burst_damage,
+            status_dps,
+            status_duration_sec: PHASELOCK_CORROSIVE_STATUS_DURATION_SEC,
+            status_chance: 1.0,
+            delay_sec: 0.0,
+        },
+        hits: collect_radial_hits(center, RUIN_RADIUS_UU, enemies),
+    })
+}
+
+/// Wave 17 `Sweet Release` homing healing orb burst spawned on Phaselocked enemy kill: `1..=5`
+/// orbs (up to `11` with Class Mod, bounded cap!), each restoring a percentage of player max HP
+/// with total applied heal clamped cleanly to missing health (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SweetReleaseHomingOrbBurst {
+    pub origin: [f32; 3],
+    pub target: [f32; 3],
+    pub orb_count: u8,
+    pub max_hp_pct_per_orb: f32,
+    pub heal_per_orb: f32,
+    pub raw_total_heal: f32,
+    pub effective_heal: f32,
+    pub orb_speed_uu_s: f32,
+    pub lifespan_sec: f32,
+}
+
+/// Evaluates Maya's Wave 17 `Sweet Release` homing healing orbs on Phaselocked enemy kill
+/// (`1..=11` bounded orb cap; each orb restores `15%` of player max HP, effective heal clamped to
+/// missing HP; `UNVERIFIED` host stand-in).
+pub fn eval_sweet_release_homing_orbs(
+    mods: &LiveMayaSkillModifiers,
+    dead_target_pos: [f32; 3],
+    player_pos: [f32; 3],
+    player_health: f32,
+    player_max_health: f32,
+) -> Option<SweetReleaseHomingOrbBurst> {
+    let rank = mods.effective_rank(MayaSkillId::SweetRelease);
+    if rank == 0
+        || !is_finite_pos(dead_target_pos)
+        || !is_finite_pos(player_pos)
+        || !player_health.is_finite()
+        || !player_max_health.is_finite()
+        || player_max_health <= 0.0
+    {
+        return None;
+    }
+    let orb_count = rank.clamp(1, SWEET_RELEASE_MAX_ORBS);
+    let clamped_max = player_max_health.clamp(0.0, MAX_BASE_HEALTH);
+    let clamped_hp = player_health.clamp(0.0, clamped_max);
+    let missing = (clamped_max - clamped_hp).max(0.0);
+    let heal_per_orb = (clamped_max * SWEET_RELEASE_MAX_HP_FRAC_PER_ORB).clamp(0.0, clamped_max);
+    let raw_total_heal = (heal_per_orb * f32::from(orb_count)).clamp(0.0, MAX_BASE_HEALTH);
+    let effective_heal = raw_total_heal.clamp(0.0, missing);
+    Some(SweetReleaseHomingOrbBurst {
+        origin: dead_target_pos,
+        target: player_pos,
+        orb_count,
+        max_hp_pct_per_orb: SWEET_RELEASE_MAX_HP_FRAC_PER_ORB,
+        heal_per_orb,
+        raw_total_heal,
+        effective_heal,
+        orb_speed_uu_s: SWEET_RELEASE_ORB_SPEED_UU_S,
+        lifespan_sec: SWEET_RELEASE_ORB_LIFESPAN_SEC,
+    })
+}
+
+/// Bounded multi-cloud `Cloud Kill` tracker supporting `5.0 s` lingering corrosive acid clouds,
+/// `1.5 s` internal trigger cooldown on gun hit, and a strict [`CLOUD_KILL_MAX_ACTIVE_CLOUDS`]
+/// active cloud cap (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CloudKillTracker {
+    active_clouds: Vec<ActiveCloudKillZone>,
+    cooldown_remaining_sec: f32,
+    max_active_clouds: usize,
+}
+
+impl CloudKillTracker {
+    /// Creates a ready tracker with [`CLOUD_KILL_MAX_ACTIVE_CLOUDS`] cap (`UNVERIFIED`).
+    pub fn new() -> Self {
+        Self {
+            active_clouds: Vec::new(),
+            cooldown_remaining_sec: 0.0,
+            max_active_clouds: CLOUD_KILL_MAX_ACTIVE_CLOUDS,
+        }
+    }
+
+    /// Creates a ready tracker with a custom bounded cap clamped to `1..=CLOUD_KILL_MAX_ACTIVE_CLOUDS`.
+    pub fn with_max_clouds(max_clouds: usize) -> Self {
+        Self {
+            active_clouds: Vec::new(),
+            cooldown_remaining_sec: 0.0,
+            max_active_clouds: max_clouds.clamp(1, CLOUD_KILL_MAX_ACTIVE_CLOUDS),
+        }
+    }
+
+    pub fn active_clouds(&self) -> &[ActiveCloudKillZone] {
+        &self.active_clouds
+    }
+
+    pub fn active_cloud_count(&self) -> usize {
+        self.active_clouds.len()
+    }
+
+    pub fn cooldown_remaining_sec(&self) -> f32 {
+        sanitize_f32(self.cooldown_remaining_sec, 0.0).max(0.0)
+    }
+
+    pub const fn max_active_clouds(&self) -> usize {
+        self.max_active_clouds
+    }
+
+    /// Attempts to spawn a `5.0 s` corrosive acid cloud on gun hit when `Cloud Kill` is trained
+    /// and the `1.5 s` internal cooldown is ready (`UNVERIFIED` host stand-in).
+    pub fn on_gun_hit(
+        &mut self,
+        impact_pos: [f32; 3],
+        mods: &LiveMayaSkillModifiers,
+        player_level: u8,
+    ) -> bool {
+        if mods.effective_rank(MayaSkillId::CloudKill) == 0
+            || self.cooldown_remaining_sec > 0.0
+            || !is_finite_pos(impact_pos)
+        {
+            return false;
+        }
+        let dps = mods.cloud_kill_dps(player_level);
+        if !dps.is_finite() || dps <= 0.0 {
+            return false;
+        }
+        let cap = self.max_active_clouds.clamp(1, CLOUD_KILL_MAX_ACTIVE_CLOUDS);
+        while self.active_clouds.len() >= cap {
+            self.active_clouds.remove(0);
+        }
+        self.active_clouds.push(ActiveCloudKillZone {
+            origin: impact_pos,
+            remaining_sec: CLOUD_KILL_WAVE17_DURATION_SEC,
+            tick_accum_sec: 0.0,
+            dps,
+            radius_uu: CLOUD_KILL_RADIUS_UU,
+        });
+        self.cooldown_remaining_sec = CLOUD_KILL_WAVE17_COOLDOWN_SEC;
+        true
+    }
+
+    /// Advances internal cooldown and all active acid clouds by `dt_sec`, emitting bounded corrosive
+    /// radial tick bursts and expiring finished clouds. Safe against `NaN`, infinite, zero, and
+    /// negative `dt_sec` (`UNVERIFIED` host stand-in).
+    pub fn tick(
+        &mut self,
+        dt_sec: f32,
+        enemies: &[PhaselockEnemySample],
+    ) -> Vec<RadialSkillBurstEvent> {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return Vec::new();
+        }
+        let dt = dt_sec.clamp(0.0, MAX_TICK_DT_SEC);
+        self.cooldown_remaining_sec = (self.cooldown_remaining_sec - dt).max(0.0);
+
+        let mut events = Vec::new();
+        for cloud in &mut self.active_clouds {
+            let active_dt = dt.min(cloud.remaining_sec.max(0.0));
+            cloud.remaining_sec = (cloud.remaining_sec - dt).max(0.0);
+            cloud.tick_accum_sec += active_dt;
+            let mut ticks = 0usize;
+            while cloud.tick_accum_sec >= CLOUD_KILL_TICK_INTERVAL_SEC && ticks < MAX_SUB_TICKS_PER_STEP
+            {
+                cloud.tick_accum_sec -= CLOUD_KILL_TICK_INTERVAL_SEC;
+                ticks += 1;
+                let tick_damage =
+                    (cloud.dps * CLOUD_KILL_TICK_INTERVAL_SEC).clamp(0.0, MAX_ACTION_SKILL_DAMAGE);
+                events.push(RadialSkillBurstEvent {
+                    center: cloud.origin,
+                    radius_uu: cloud.radius_uu,
+                    delay_sec: 0.0,
+                    applications: vec![PhaselockElementalApplication {
+                        element: DamageElement::Corrosive,
+                        burst_damage: tick_damage,
+                        status_dps: cloud.dps,
+                        status_duration_sec: 3.0,
+                        status_chance: 0.50,
+                        delay_sec: 0.0,
+                    }],
+                    hits: collect_radial_hits(cloud.origin, cloud.radius_uu, enemies),
+                });
+            }
+        }
+        self.active_clouds.retain(|c| c.remaining_sec > 0.0);
+        events
+    }
+}
+
+/// Result of a successful `Sub-Sequence` chain-seek jump transferring remaining Phaselock duration
+/// to the nearest valid enemy within `1200 uu` (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SubSequenceChainSeek {
+    pub previous_target_id: u32,
+    pub next_target_id: u32,
+    pub distance_uu: f32,
+    pub transferred_duration_sec: f32,
+    pub chain_index: u8,
+    pub max_chains: u8,
+}
+
+/// Bounded per-cast `Sub-Sequence` chain-seek tracker (`20%..=100%` chance by rank, max chains
+/// capped per cast, `1200 uu` seek radius; `UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubSequenceChainTracker {
+    chains_used: u8,
+    max_chains: u8,
+}
+
+impl Default for SubSequenceChainTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SubSequenceChainTracker {
+    pub const fn new() -> Self {
+        Self {
+            chains_used: 0,
+            max_chains: SUB_SEQUENCE_MAX_CHAINS_PER_CAST,
+        }
+    }
+
+    pub const fn with_max_chains(max_chains: u8) -> Self {
+        let cap = if max_chains == 0 {
+            1
+        } else if max_chains > SUB_SEQUENCE_MAX_CHAINS_PER_CAST {
+            SUB_SEQUENCE_MAX_CHAINS_PER_CAST
+        } else {
+            max_chains
+        };
+        Self {
+            chains_used: 0,
+            max_chains: cap,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.chains_used = 0;
+    }
+
+    pub const fn chains_used(&self) -> u8 {
+        self.chains_used
+    }
+
+    pub const fn max_chains(&self) -> u8 {
+        self.max_chains
+    }
+
+    pub const fn remaining_chains(&self) -> u8 {
+        self.max_chains.saturating_sub(self.chains_used)
+    }
+
+    /// Returns `Sub-Sequence` chain probability by effective rank (`20%` per rank, `0.0..=1.0`; `UNVERIFIED`).
+    pub fn chance_for_rank(rank: u8) -> f32 {
+        (f32::from(rank) * SUB_SEQUENCE_CHANCE_PER_RANK).clamp(0.0, 1.0)
+    }
+
+    /// Attempts to chain Phaselock on kill to the nearest alive liftable enemy within `1200 uu`,
+    /// transferring `remaining_duration_sec` and enforcing `self.max_chains` (`UNVERIFIED`).
+    pub fn try_chain_seek(
+        &mut self,
+        mods: &LiveMayaSkillModifiers,
+        dead_target_id: u32,
+        dead_target_pos: [f32; 3],
+        remaining_duration_sec: f32,
+        roll_0_to_1: f32,
+        enemies: &[PhaselockEnemySample],
+    ) -> Option<SubSequenceChainSeek> {
+        if self.chains_used >= self.max_chains
+            || !is_finite_pos(dead_target_pos)
+            || !remaining_duration_sec.is_finite()
+            || remaining_duration_sec <= 0.0
+            || !roll_0_to_1.is_finite()
+        {
+            return None;
+        }
+        let rank = mods.effective_rank(MayaSkillId::SubSequence);
+        let chance = Self::chance_for_rank(rank);
+        if chance <= 0.0 || roll_0_to_1.clamp(0.0, 1.0) > chance {
+            return None;
+        }
+
+        let mut best: Option<(u32, f32)> = None;
+        for &enemy in enemies {
+            if !enemy.alive
+                || enemy.id == dead_target_id
+                || enemy.target_kind != PhaselockTargetKind::StandardLiftable
+                || !is_finite_pos(enemy.position)
+            {
+                continue;
+            }
+            let dist = distance_3d(dead_target_pos, enemy.position);
+            if !dist.is_finite() || dist > SUB_SEQUENCE_CHAIN_SEEK_RADIUS_UU {
+                continue;
+            }
+            let replace = match best {
+                None => true,
+                Some((best_id, best_dist)) => {
+                    dist < best_dist || (dist == best_dist && enemy.id < best_id)
+                }
+            };
+            if replace {
+                best = Some((enemy.id, dist));
+            }
+        }
+
+        let (next_target_id, distance_uu) = best?;
+        self.chains_used = self.chains_used.saturating_add(1);
+        Some(SubSequenceChainSeek {
+            previous_target_id: dead_target_id,
+            next_target_id,
+            distance_uu,
+            transferred_duration_sec: remaining_duration_sec.clamp(0.0, MAX_PHASELOCK_DURATION_SEC),
+            chain_index: self.chains_used,
+            max_chains: self.max_chains,
+        })
+    }
+}
+
+/// Faction-flip aggro state produced by Maya's `Thoughtlock` capstone (`+4 s` duration, `+3 s`
+/// cooldown), causing nearby enemies to prioritize the Thoughtlocked target (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThoughtlockAggroState {
+    pub charmed_target_id: u32,
+    pub faction_flipped: bool,
+    pub duration_delta_sec: f32,
+    pub cooldown_delta_sec: f32,
+    pub threat_priority_bonus: f32,
+    pub aggro_radius_uu: f32,
+    pub prioritized_by_enemy_ids: Vec<u32>,
+}
+
+/// Evaluates Maya's `Thoughtlock` faction-flip aggro state for a charmed standard enemy and
+/// collects sorted IDs of nearby alive enemies within `1800 uu` that now prioritize attacking it
+/// (`UNVERIFIED` host stand-in).
+pub fn eval_thoughtlock_aggro(
+    mods: &LiveMayaSkillModifiers,
+    charmed_target: PhaselockEnemySample,
+    nearby_enemies: &[PhaselockEnemySample],
+) -> Option<ThoughtlockAggroState> {
+    if !mods.thoughtlock_active()
+        || !charmed_target.alive
+        || charmed_target.target_kind != PhaselockTargetKind::StandardLiftable
+        || !is_finite_pos(charmed_target.position)
+    {
+        return None;
+    }
+    let mut prioritized = Vec::new();
+    for &enemy in nearby_enemies {
+        if !enemy.alive || enemy.id == charmed_target.id || !is_finite_pos(enemy.position) {
+            continue;
+        }
+        let dist = distance_3d(charmed_target.position, enemy.position);
+        if dist.is_finite() && dist <= THOUGHTLOCK_AGGRO_RADIUS_UU {
+            prioritized.push((dist, enemy.id));
+        }
+    }
+    prioritized.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    Some(ThoughtlockAggroState {
+        charmed_target_id: charmed_target.id,
+        faction_flipped: true,
+        duration_delta_sec: THOUGHTLOCK_DURATION_ADD_SEC,
+        cooldown_delta_sec: THOUGHTLOCK_COOLDOWN_ADD_SEC,
+        threat_priority_bonus: THOUGHTLOCK_THREAT_PRIORITY_ADD,
+        aggro_radius_uu: THOUGHTLOCK_AGGRO_RADIUS_UU,
+        prioritized_by_enemy_ids: prioritized.into_iter().map(|(_, id)| id).collect(),
+    })
 }
 
 // ---------------------------------------------------------------------------------------------------------------
