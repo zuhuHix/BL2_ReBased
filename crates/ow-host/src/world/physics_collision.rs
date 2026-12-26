@@ -162,7 +162,18 @@ impl LevelCollisionProvider {
             0.0
         };
 
-        let direct = self.sweep_capsule(start, delta, radius, half_height);
+        let Some(clamped_d) = clamp_delta_f64(delta) else {
+            return StepUpSweepResult {
+                end: sanitize_v3(start),
+                normal: [0.0, 0.0, 0.0],
+                hit: false,
+                stepped_up: false,
+                slid_ramp: false,
+                start_penetrating: false,
+            };
+        };
+        let clamped_delta = to_f32_vec(clamped_d);
+        let direct = self.sweep_capsule(start, clamped_delta, radius, half_height);
         if !direct.hit || direct.start_penetrating {
             return StepUpSweepResult {
                 end: direct.end,
@@ -175,7 +186,7 @@ impl LevelCollisionProvider {
         }
 
         let rem_frac = (1.0 - direct.fraction).clamp(0.0, 1.0);
-        let rem_xy = [delta[0] * rem_frac, delta[1] * rem_frac];
+        let rem_xy = [clamped_delta[0] * rem_frac, clamped_delta[1] * rem_frac];
         let rem_xy_sq = f64::from(rem_xy[0]) * f64::from(rem_xy[0]) + f64::from(rem_xy[1]) * f64::from(rem_xy[1]);
 
         // 1. Walkable ramp hit: project remaining horizontal motion onto the ramp plane (`dot(move, n) == 0`).
@@ -184,8 +195,8 @@ impl LevelCollisionProvider {
             let ramp_dz = -(f64::from(rem_xy[0]) * f64::from(direct.normal[0])
                 + f64::from(rem_xy[1]) * f64::from(direct.normal[1]))
                 / nz;
-            if ramp_dz.is_finite() {
-                let ramp_delta = [rem_xy[0], rem_xy[1], ramp_dz as f32];
+            let ramp_delta = [rem_xy[0], rem_xy[1], ramp_dz as f32];
+            if ramp_dz.is_finite() && finite_v3(ramp_delta) {
                 let slide = self.sweep_capsule(direct.end, ramp_delta, radius, half_height);
                 if !slide.start_penetrating {
                     return StepUpSweepResult {

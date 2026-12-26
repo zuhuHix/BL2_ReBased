@@ -28,6 +28,8 @@ const PLAYER_TREE_PATH: &str = "GD_PlayerShared.Character.AnimTree_Player";
 const EXPORT_PROPERTY_OFFSET: usize = 4;
 /// Cap on objects visited during the body-composition preload walk.
 const BODY_WALK_CAP: usize = 64;
+/// Cap on nodes visited during the shared player AnimTree preload walk (`UNVERIFIED` host guard).
+const PLAYER_TREE_WALK_CAP: usize = 512;
 
 /// Package-native `SkeletonSource` backed directly by `ow_assets::skeletal_lods` (no `.psk` files required; UNVERIFIED).
 struct PackageSkeletonSource;
@@ -435,6 +437,9 @@ fn preload_player_tree(vm: &mut Vm) -> Result<(), VmError> {
             let mut found = Vec::new();
             objects_in(vm.space.read(o, PropAddr::scalar(p))?, &mut found);
             for r in found {
+                if seen.len() >= PLAYER_TREE_WALK_CAP {
+                    break;
+                }
                 if !seen.contains(&r) {
                     seen.push(r);
                 }

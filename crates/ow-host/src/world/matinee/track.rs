@@ -91,19 +91,25 @@ impl Curve {
             return default;
         };
         if !t.is_finite() || self.keys.len() == 1 || t <= first.time {
-            return first.value;
+            return if first.value.iter().all(|v| v.is_finite()) { first.value } else { default };
         }
         if t >= last.time {
-            return last.value;
+            return if last.value.iter().all(|v| v.is_finite()) { last.value } else { default };
         }
         let i = self.keys.iter().position(|k| t < k.time).unwrap_or(self.keys.len() - 1);
+        if i == 0 {
+            return if first.value.iter().all(|v| v.is_finite()) { first.value } else { default };
+        }
         let (a, b) = (&self.keys[i - 1], &self.keys[i]);
         let dt = b.time - a.time;
-        if dt <= 0.0 {
-            return a.value;
+        if !dt.is_finite() || dt <= 0.0 {
+            return if a.value.iter().all(|v| v.is_finite()) { a.value } else { default };
         }
         let s = (t - a.time) / dt;
-        match a.mode {
+        if !s.is_finite() {
+            return if a.value.iter().all(|v| v.is_finite()) { a.value } else { default };
+        }
+        let raw = match a.mode {
             Mode::Constant => a.value,
             Mode::Linear => std::array::from_fn(|j| a.value[j] + (b.value[j] - a.value[j]) * s),
             Mode::Curve => {
@@ -117,6 +123,13 @@ impl Curve {
                     h00 * a.value[j] + h10 * (scale * a.leave[j]) + h11 * (scale * b.arrive[j]) + h01 * b.value[j]
                 })
             }
+        };
+        if raw.iter().all(|v| v.is_finite()) {
+            raw
+        } else if a.value.iter().all(|v| v.is_finite()) {
+            a.value
+        } else {
+            default
         }
     }
 }
@@ -247,19 +260,25 @@ impl FloatCurve {
             return default;
         };
         if !t.is_finite() || self.keys.len() == 1 || t <= first.time {
-            return first.value;
+            return if first.value.is_finite() { first.value } else { default };
         }
         if t >= last.time {
-            return last.value;
+            return if last.value.is_finite() { last.value } else { default };
         }
         let i = self.keys.iter().position(|k| t < k.time).unwrap_or(self.keys.len() - 1);
+        if i == 0 {
+            return if first.value.is_finite() { first.value } else { default };
+        }
         let (a, b) = (&self.keys[i - 1], &self.keys[i]);
         let dt = b.time - a.time;
-        if dt <= 0.0 {
-            return a.value;
+        if !dt.is_finite() || dt <= 0.0 {
+            return if a.value.is_finite() { a.value } else { default };
         }
         let s = (t - a.time) / dt;
-        match a.mode {
+        if !s.is_finite() {
+            return if a.value.is_finite() { a.value } else { default };
+        }
+        let raw = match a.mode {
             Mode::Constant => a.value,
             Mode::Linear => a.value + (b.value - a.value) * s,
             Mode::Curve => {
@@ -271,6 +290,13 @@ impl FloatCurve {
                 let scale = if self.broken { 1.0 } else { dt };
                 h00 * a.value + h10 * (scale * a.leave) + h11 * (scale * b.arrive) + h01 * b.value
             }
+        };
+        if raw.is_finite() {
+            raw
+        } else if a.value.is_finite() {
+            a.value
+        } else {
+            default
         }
     }
 }
@@ -322,6 +348,7 @@ fn quat_to_rotator(q: [f64; 4]) -> Rotator {
 /// Shortest-arc quaternion slerp between two Euler degree keys (`NATIVE_HOST_TICK1_PHYSICS_AND_MATINEE.md` §5.8,
 /// UNVERIFIED in game).
 fn quat_slerp_rotator(a_deg: [f32; 3], b_deg: [f32; 3], alpha: f64) -> Rotator {
+    let alpha = if alpha.is_finite() { alpha.clamp(0.0, 1.0) } else { 0.0 };
     let q0 = axes_to_quat(&rotator_axes(euler_deg_to_rotator(a_deg)));
     let q1 = axes_to_quat(&rotator_axes(euler_deg_to_rotator(b_deg)));
     let dot = q0[0] * q1[0] + q0[1] * q1[1] + q0[2] * q1[2] + q0[3] * q1[3];
@@ -382,15 +409,24 @@ impl MoveTrack {
             (_, Some(last)) if t >= last.time => {
                 quat_to_rotator(axes_to_quat(&rotator_axes(euler_deg_to_rotator(last.value))))
             }
-            _ => {
+            (Some(first), _) => {
                 let i = keys.iter().position(|k| t < k.time).unwrap_or(keys.len() - 1);
-                let (a, b) = (&keys[i - 1], &keys[i]);
-                let dt = b.time - a.time;
-                if dt <= 0.0 {
-                    quat_to_rotator(axes_to_quat(&rotator_axes(euler_deg_to_rotator(a.value))))
+                if i == 0 {
+                    quat_to_rotator(axes_to_quat(&rotator_axes(euler_deg_to_rotator(first.value))))
                 } else {
-                    let alpha = f64::from(((t - a.time) / dt).clamp(0.0, 1.0));
-                    quat_slerp_rotator(a.value, b.value, alpha)
+                    let (a, b) = (&keys[i - 1], &keys[i]);
+                    let dt = b.time - a.time;
+                    if !dt.is_finite() || dt <= 0.0 {
+                        quat_to_rotator(axes_to_quat(&rotator_axes(euler_deg_to_rotator(a.value))))
+                    } else {
+                        let raw_alpha = (t - a.time) / dt;
+                        let alpha = if raw_alpha.is_finite() {
+                            f64::from(raw_alpha.clamp(0.0, 1.0))
+                        } else {
+                            0.0
+                        };
+                        quat_slerp_rotator(a.value, b.value, alpha)
+                    }
                 }
             }
         };
@@ -552,14 +588,15 @@ impl EventTrackInst {
             return Vec::new();
         }
         let last = if self.last_update_position.is_finite() { self.last_update_position } else { 0.0 };
+        let safe_length = length.max(0.0);
         let backwards = reverse || (jump && !playing && new_pos < last);
         let mut fired = Vec::new();
         if !backwards {
             let allowed = if jump { self.track.fire_jumping_forwards } else { self.track.fire_forwards };
             if allowed {
-                let end = if new_pos >= length { new_pos + 0.0001 } else { new_pos };
+                let end = if new_pos >= safe_length { new_pos + 0.0001 } else { new_pos };
                 for key in &self.track.keys {
-                    if last <= key.time && key.time < end {
+                    if key.time.is_finite() && last <= key.time && key.time < end {
                         fired.push(key.event_name.clone());
                     }
                 }
@@ -569,7 +606,7 @@ impl EventTrackInst {
             if allowed {
                 let start = if new_pos <= 0.0 { -0.0001 } else { new_pos };
                 for key in &self.track.keys {
-                    if start < key.time && key.time <= last {
+                    if key.time.is_finite() && start < key.time && key.time <= last {
                         fired.push(key.event_name.clone());
                     }
                 }
@@ -1207,13 +1244,13 @@ impl ToggleTrackInst {
         if dir_flag && jump_ok {
             if backwards {
                 for key in self.track.keys.iter().rev() {
-                    if low < key.time && key.time <= high {
+                    if key.time.is_finite() && low < key.time && key.time <= high {
                         selected = Some((key.action, true));
                     }
                 }
             } else {
                 for key in &self.track.keys {
-                    if low <= key.time && key.time < high {
+                    if key.time.is_finite() && low <= key.time && key.time < high {
                         selected = Some((key.action, false));
                     }
                 }
@@ -1410,7 +1447,10 @@ impl DirectorTrack {
     /// `new_pos > CutTrack[0].Time`, selects the latest entry with `Time <= new_pos`; otherwise returns the director
     /// group's own name with `transition_time = 0.0`.
     pub fn cut_at_time(&self, new_pos: f32, director_group_name: &str) -> (String, f32) {
-        let Some(first) = self.cuts.first() else {
+        if !new_pos.is_finite() {
+            return (director_group_name.to_string(), 0.0);
+        }
+        let Some(first) = self.cuts.first().filter(|c| c.time.is_finite()) else {
             return (director_group_name.to_string(), 0.0);
         };
         if new_pos <= first.time {
@@ -1418,11 +1458,16 @@ impl DirectorTrack {
         }
         let mut chosen = first;
         for cut in &self.cuts {
-            if cut.time <= new_pos {
+            if cut.time.is_finite() && cut.time <= new_pos {
                 chosen = cut;
             }
         }
-        (chosen.target_cam_group.clone(), chosen.transition_time)
+        let transition_time = if chosen.transition_time.is_finite() && chosen.transition_time >= 0.0 {
+            chosen.transition_time
+        } else {
+            0.0
+        };
+        (chosen.target_cam_group.clone(), transition_time)
     }
 }
 
@@ -1587,7 +1632,7 @@ impl AnimControlTrack {
         }
         let mut chosen: Option<&AnimControlKey> = None;
         for key in &self.keys {
-            if key.start_time <= t {
+            if key.start_time.is_finite() && key.start_time <= t {
                 chosen = Some(key);
             }
         }
@@ -1596,8 +1641,9 @@ impl AnimControlTrack {
             return None;
         }
         let play_rate = if k.play_rate.is_finite() && k.play_rate > 0.0 { k.play_rate } else { 1.0 };
+        let start_offset = if k.start_offset.is_finite() && k.start_offset >= 0.0 { k.start_offset } else { 0.0 };
         let elapsed = (t - k.start_time).max(0.0);
-        let time_sec = k.start_offset + elapsed * play_rate;
+        let time_sec = start_offset + elapsed * play_rate;
         if !time_sec.is_finite() {
             return None;
         }
@@ -1723,19 +1769,20 @@ impl AkEventTrackInst {
             self.last_update_position = new_pos;
             return Vec::new();
         }
+        let safe_length = length.max(0.0);
         let backwards = reverse || (!playing && new_pos < last);
         let mut fired = Vec::new();
         if !backwards {
-            let end = if new_pos >= length { new_pos + 0.0001 } else { new_pos };
+            let end = if new_pos >= safe_length { new_pos + 0.0001 } else { new_pos };
             for key in &self.track.keys {
-                if !key.event_name.is_empty() && last <= key.time && key.time < end {
+                if key.time.is_finite() && !key.event_name.is_empty() && last <= key.time && key.time < end {
                     fired.push((key.time, key.event_name.clone()));
                 }
             }
         } else {
             let start = if new_pos <= 0.0 { -0.0001 } else { new_pos };
             for key in &self.track.keys {
-                if !key.event_name.is_empty() && start < key.time && key.time <= last {
+                if key.time.is_finite() && !key.event_name.is_empty() && start < key.time && key.time <= last {
                     fired.push((key.time, key.event_name.clone()));
                 }
             }

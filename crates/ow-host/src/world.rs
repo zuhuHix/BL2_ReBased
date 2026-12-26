@@ -155,10 +155,7 @@ where
             slots[idx] = Some(value);
         }
     }
-    slots
-        .into_iter()
-        .map(|slot| slot.expect("every parallel sublevel work item was processed"))
-        .collect()
+    slots.into_iter().flatten().collect()
 }
 
 /// Canonical ASCII-lowercase package stem (stripping an optional `.upk`, `.umap`, or `.u` extension).
