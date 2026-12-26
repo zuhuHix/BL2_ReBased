@@ -58,8 +58,10 @@ const MAX_GRAPH_DEPTH: usize = 32;
 pub const MAX_DIALOG_WALK_NODES: usize = 256;
 
 /// Maximum per-tick executions allowed for any single Kismet op `ObjRef` before breaking a tight cycle or
-/// re-entrant burst (`UNVERIFIED` host cycle/burst guard).
-pub const MAX_KISMET_OP_PULSES_PER_TICK: usize = 64;
+/// re-entrant burst (`UNVERIFIED` host cycle/burst guard). Defaults to [`MAX_KISMET_IMPULSES_PER_TICK`] so
+/// default cycle handling preserves the global per-tick impulse budget; callers may lower it via
+/// [`KismetRuntime::with_max_op_pulses_per_tick`] to break a looping op without starving unrelated ops.
+pub const MAX_KISMET_OP_PULSES_PER_TICK: usize = MAX_KISMET_IMPULSES_PER_TICK;
 
 /// Maximum active DFS dispatch stack depth retained per tick (`UNVERIFIED` host depth cap).
 pub const MAX_KISMET_DISPATCH_DEPTH: usize = 64;
@@ -1536,6 +1538,15 @@ impl KismetRuntime {
         self.latent_ops.extend(remaining);
     }
 
+    #[inline]
+    fn mark_budget_exceeded(&mut self, budget_exceeded_this_tick: &mut bool) {
+        if !*budget_exceeded_this_tick {
+            *budget_exceeded_this_tick = true;
+            self.diagnostics.budget_exceeded_ticks =
+                self.diagnostics.budget_exceeded_ticks.saturating_add(1);
+        }
+    }
+
     fn drain_impulses(
         &mut self,
         vm: &mut Vm,
@@ -1547,9 +1558,7 @@ impl KismetRuntime {
         loop {
             if *tick_steps >= MAX_KISMET_IMPULSES_PER_TICK {
                 if !*budget_exceeded_this_tick {
-                    *budget_exceeded_this_tick = true;
-                    self.diagnostics.budget_exceeded_ticks =
-                        self.diagnostics.budget_exceeded_ticks.saturating_add(1);
+                    self.mark_budget_exceeded(budget_exceeded_this_tick);
                     self.diagnostics
                         .record_error("kismet_impulse_budget_exceeded");
                 }
@@ -1578,11 +1587,13 @@ impl KismetRuntime {
             };
 
             // Per-op cycle / re-entrant burst cap (`UNVERIFIED`): breaks tight op loops cleanly without
-            // clearing the stack or starving unrelated ops on the same tick.
+            // clearing the stack or starving unrelated ops on the same tick. Also flags the tick as
+            // budget-exceeded (at most once per tick) so callers observe the cap trigger.
             let pulse_count = op_pulses.entry(op).or_insert(0);
             if *pulse_count >= self.max_op_pulses_per_tick {
                 self.op_pulse_cap_hits = self.op_pulse_cap_hits.saturating_add(1);
                 self.diagnostics.record_error("kismet_op_pulse_cap_exceeded");
+                self.mark_budget_exceeded(budget_exceeded_this_tick);
                 self.pending_inputs.remove(&op);
                 continue;
             }
@@ -1617,6 +1628,7 @@ impl KismetRuntime {
                 } else {
                     self.dispatch_depth_cap_hits = self.dispatch_depth_cap_hits.saturating_add(1);
                     self.diagnostics.record_error("kismet_dispatch_depth_exceeded");
+                    self.mark_budget_exceeded(budget_exceeded_this_tick);
                 }
             }
             self.apply_collected(&vm.space);
