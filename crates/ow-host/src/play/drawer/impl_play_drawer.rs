@@ -1296,17 +1296,70 @@ impl PlayDrawer {
         }
     }
 
-    /// Conditionally re-sorts and uploads frame dynamic lights to the scene, terrain, BSP, story
-    /// actor, and first-person viewmodel (`arms` and `weapons`) GPU uniform buffers only when
-    /// required by [`should_reupload_dynamic_lights`]; always keeps viewmodel eye-anchored
-    /// directional sun shadow parameters synchronized for the current frame. Returns `true` when
-    /// dynamic lights were uploaded.
-    pub(in crate::play) fn sync_frame_dynamic_lights(&mut self, queue: &wgpu::Queue, eye: [f32; 3]) -> bool {
+    /// Mutable access to the per-frame transient combat light pool (muzzle flashes, elemental
+    /// bursts, Phaselock orb).
+    pub fn transient_lights_mut(&mut self) -> &mut TransientLightPool {
+        &mut self.transient_lights
+    }
+
+    /// Number of dynamic lights uploaded on the most recent GPU dynamic-light synchronization.
+    pub fn last_light_upload_count(&self) -> usize {
+        self.last_light_upload_count
+    }
+
+    /// Merges static map lights, active combat transient lights, and nearby real-time flickering
+    /// ambient fire/spark/hologram point lights into a single bounded frame light list, reusing
+    /// [`AmbientVfxState`]'s pre-allocated scratch buffer with zero per-frame heap allocations for
+    /// the ambient flicker pass (**UNVERIFIED**).
+    pub fn collect_frame_dynamic_lights(
+        &mut self,
+        eye: [f32; 3],
+        max_lights: usize,
+    ) -> Vec<DynamicLight> {
+        let has_static = !self.dynamic_lights.is_empty();
+        let has_transient = !self.transient_lights.is_empty();
+        if let Some(ambient) = self.ambient_vfx.as_mut()
+            && ambient.has_flickering_light_emitters()
+        {
+            if has_transient {
+                let transient = self.transient_lights.active_lights();
+                let combined = ambient.flicker_lights_scratch_with_prefix(eye, &transient);
+                merge_frame_dynamic_lights(&self.dynamic_lights, combined, eye, max_lights)
+            } else {
+                let flicker = ambient.flicker_lights_scratch_with_prefix(eye, &[]);
+                if !flicker.is_empty() || has_static {
+                    merge_frame_dynamic_lights(&self.dynamic_lights, flicker, eye, max_lights)
+                } else {
+                    Vec::new()
+                }
+            }
+        } else if has_transient {
+            let transient = self.transient_lights.active_lights();
+            merge_frame_dynamic_lights(&self.dynamic_lights, &transient, eye, max_lights)
+        } else if has_static {
+            merge_frame_dynamic_lights(&self.dynamic_lights, &[], eye, max_lights)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Conditionally re-sorts and uploads frame dynamic lights (static map lights, combat
+    /// transient lights, and nearby flickering ambient fire/spark/hologram point lights) to the
+    /// scene, terrain, BSP, story actor, and first-person viewmodel (`arms` and `weapons`) GPU
+    /// uniform buffers only when required by [`should_reupload_dynamic_lights`]; always keeps
+    /// viewmodel eye-anchored directional sun shadow parameters synchronized for the current frame.
+    /// Returns `true` when dynamic lights were uploaded.
+    pub fn sync_frame_dynamic_lights(&mut self, queue: &wgpu::Queue, eye: [f32; 3]) -> bool {
         self.sync_viewmodel_directional_shadow_params(eye);
         let has_static = !self.dynamic_lights.is_empty();
         let has_transient = !self.transient_lights.is_empty();
+        let has_ambient_flicker = self
+            .ambient_vfx
+            .as_ref()
+            .is_some_and(|ambient| ambient.has_flickering_light_emitters_near(eye));
+        let has_dynamic_runtime = has_transient || has_ambient_flicker;
         let skinned_needs_seed = self.last_light_upload_count > 0
-            && (has_static || has_transient)
+            && (has_static || has_dynamic_runtime)
             && (self
                 .story_actors
                 .shared_pipelines()
@@ -1322,7 +1375,7 @@ impl PlayDrawer {
         if !skinned_needs_seed
             && !should_reupload_dynamic_lights(
                 has_static,
-                has_transient,
+                has_dynamic_runtime,
                 self.last_light_upload_eye,
                 self.last_light_upload_had_transient,
                 eye,
@@ -1330,27 +1383,12 @@ impl PlayDrawer {
         {
             return false;
         }
-        let Some(renderer) = self.renderer.as_ref() else {
+        let Some(cap) = self.renderer.as_ref().map(SceneRenderer::max_dynamic_lights) else {
             return false;
         };
-        let cap = renderer.max_dynamic_lights();
-        let merged = if has_transient {
-            let transient = self.transient_lights.active_lights();
-            merge_frame_dynamic_lights(
-                &self.dynamic_lights,
-                &transient,
-                eye,
-                crate::lighting::MAX_DYNAMIC_LIGHTS,
-            )
-        } else if has_static {
-            merge_frame_dynamic_lights(
-                &self.dynamic_lights,
-                &[],
-                eye,
-                crate::lighting::MAX_DYNAMIC_LIGHTS,
-            )
-        } else {
-            Vec::new()
+        let merged = self.collect_frame_dynamic_lights(eye, crate::lighting::MAX_DYNAMIC_LIGHTS);
+        let Some(renderer) = self.renderer.as_ref() else {
+            return false;
         };
         let uploaded = renderer.update_dynamic_lights(queue, &merged);
         if let Some(bsp) = self.bsp_renderer.as_mut() {
@@ -1366,7 +1404,7 @@ impl PlayDrawer {
             let _ = weapons.set_dynamic_lights(queue, &merged, cap);
         }
         self.last_light_upload_eye = Some(eye);
-        self.last_light_upload_had_transient = has_transient;
+        self.last_light_upload_had_transient = has_dynamic_runtime;
         self.last_light_upload_count = uploaded;
         true
     }

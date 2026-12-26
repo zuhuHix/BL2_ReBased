@@ -30,6 +30,8 @@ use ow_package::package::Package;
 use ow_package::props::{self, NoArrayTypes, PropEntry, PropValue};
 use ow_package::schema::SchemaTyper;
 
+use crate::lighting::{DynamicLight, MAX_TRANSIENT_LIGHTS};
+
 /// Cooked `Glacial_P.upk` 4×4 random SubUV snowflake sprite atlas path.
 pub const COOKED_SNOW_FLAKES_TEX_PATH: &str = "FX_ENV_Weather.Textures.Snow_Flakes_Dif";
 /// Cooked `Glacial_P.upk` 8×4 linear-blended SubUV blowing snow gust atlas path (`Mat_SnowGusts`).
@@ -692,6 +694,30 @@ const ROLAND_PROJECTOR_Z_OFFSET: f32 = -90.0;
 const QUICK_CHANGE_HOLO_Z_OFFSET: f32 = 140.0;
 /// Maximum camera distance (uu) at which tall/wide emitters (chimney smoke, hologram beams, snow weather) emit quads.
 const SKYLINE_EMITTER_MAX_DIST: f64 = 6500.0;
+
+/// Strict cap on simultaneously emitted real-time flickering ambient point lights (`FireFlame`,
+/// `ElectricSpark`, `HologramBeam`) so ambient fire barrels/furnaces/sparks never crowd out
+/// combat muzzle flashes, Phaselock orbs, or static map lamps (**UNVERIFIED** host budget).
+pub const MAX_AMBIENT_FLICKER_LIGHTS: usize = 8;
+/// Maximum camera distance (uu) at which `FireFlame` emitters (`Part_Claptrap_Furnace_Fire`,
+/// `fire_barrel`, torches) synthesize flickering warm dynamic point lights (**UNVERIFIED**).
+pub const AMBIENT_FIRE_LIGHT_CULL_DIST_UU: f32 = 2400.0;
+/// Maximum camera distance (uu) at which `ElectricSpark` / `HologramBeam` emitters
+/// (`Part_HyperionAccessScan`, `Part_Loader_EyeGlow`) synthesize intermittent cyan-blue dynamic
+/// micro-pulse point lights (**UNVERIFIED**).
+pub const AMBIENT_SPARK_LIGHT_CULL_DIST_UU: f32 = 1600.0;
+/// Base linear RGB for flickering warm orange-amber `FireFlame` point lights (**UNVERIFIED**).
+pub const AMBIENT_FIRE_LIGHT_BASE_RGB: [f32; 3] = [1.0, 0.44, 0.11];
+/// Base linear RGB for intermittent crisp cyan-blue `ElectricSpark` point lights (**UNVERIFIED**).
+pub const AMBIENT_SPARK_LIGHT_BASE_RGB: [f32; 3] = [0.24, 0.78, 1.0];
+/// Base linear RGB for pulsing cyan-blue `HologramBeam` scanner/eye-glow point lights (**UNVERIFIED**).
+pub const AMBIENT_HOLO_LIGHT_BASE_RGB: [f32; 3] = [0.20, 0.74, 1.0];
+/// Distance attenuation falloff exponent for flickering `FireFlame` point lights (**UNVERIFIED**).
+const AMBIENT_FIRE_LIGHT_FALLOFF: f32 = 1.8;
+/// Distance attenuation falloff exponent for `ElectricSpark` / `HologramBeam` micro-pulses (**UNVERIFIED**).
+const AMBIENT_SPARK_LIGHT_FALLOFF: f32 = 2.0;
+/// Pre-allocated scratch capacity for combined combat-transient + ambient-flicker dynamic lights.
+const AMBIENT_FLICKER_SCRATCH_CAP: usize = MAX_TRANSIENT_LIGHTS + MAX_AMBIENT_FLICKER_LIGHTS;
 
 /// Clean-room ambient classification for placed `Engine.Emitter` actors (**UNVERIFIED** host approximation).
 #[non_exhaustive]
@@ -1447,6 +1473,9 @@ pub struct AmbientVfxState {
     camera_velocity: [f32; 3],
     /// Pre-allocated fixed-capacity `Part_Snow_Screen` camera-lens melting snow splats.
     screen_splats: ScreenSnowSplatPool,
+    /// Pre-allocated scratch buffer for per-frame flickering fire/spark/hologram dynamic point
+    /// lights (zero per-frame heap allocations during `PlayDrawer::sync_frame_dynamic_lights`).
+    flicker_lights_scratch: Vec<DynamicLight>,
 }
 
 impl Default for AmbientVfxState {
@@ -1743,6 +1772,7 @@ impl AmbientVfxState {
             transient_ring: AmbientTransientRing::default(),
             camera_velocity: [0.0; 3],
             screen_splats: ScreenSnowSplatPool::default(),
+            flicker_lights_scratch: Vec::with_capacity(AMBIENT_FLICKER_SCRATCH_CAP),
         }
     }
 
@@ -1849,6 +1879,7 @@ impl AmbientVfxState {
             transient_ring: AmbientTransientRing::default(),
             camera_velocity: [0.0; 3],
             screen_splats: ScreenSnowSplatPool::default(),
+            flicker_lights_scratch: Vec::with_capacity(AMBIENT_FLICKER_SCRATCH_CAP),
         };
         state.sync_blizzard_pool();
         state
@@ -1974,9 +2005,135 @@ impl AmbientVfxState {
             transient_ring: AmbientTransientRing::default(),
             camera_velocity: [0.0; 3],
             screen_splats: ScreenSnowSplatPool::default(),
+            flicker_lights_scratch: Vec::with_capacity(AMBIENT_FLICKER_SCRATCH_CAP),
         };
         state.sync_blizzard_pool();
         state
+    }
+
+    /// Returns `true` when this state tracks at least one `FireFlame`, `ElectricSpark`, or
+    /// `HologramBeam` emitter capable of emitting real-time flickering dynamic point lights.
+    pub fn has_flickering_light_emitters(&self) -> bool {
+        self.counts.fire > 0 || self.counts.spark > 0 || self.counts.holo > 0
+    }
+
+    /// Returns `true` when at least one `FireFlame`, `ElectricSpark`, or `HologramBeam` emitter
+    /// lies within its dynamic-light cull distance of `camera_eye` (zero allocations, NaN/Inf-safe).
+    pub fn has_flickering_light_emitters_near(&self, camera_eye: [f32; 3]) -> bool {
+        if !self.has_flickering_light_emitters() || !camera_eye.iter().all(|c| c.is_finite()) {
+            return false;
+        }
+        let cam = [
+            f64::from(camera_eye[0]),
+            f64::from(camera_eye[1]),
+            f64::from(camera_eye[2]),
+        ];
+        for em in &self.emitters {
+            let Some(max_dist) = flicker_light_cull_dist_uu(em.kind) else {
+                continue;
+            };
+            let d2 = dist_sq_3(em.location, cam);
+            if d2.is_finite() && d2 <= max_dist * max_dist {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Synthesizes up to [`MAX_AMBIENT_FLICKER_LIGHTS`] (`8`) deterministic real-time flickering
+    /// dynamic point lights for nearby `FireFlame` (`Part_Claptrap_Furnace_Fire`, `fire_barrel`,
+    /// torches) and `ElectricSpark` / `HologramBeam` (`Part_HyperionAccessScan`,
+    /// `Part_Loader_EyeGlow`) emitters, ordered closest-first to `camera_eye`.
+    ///
+    /// Performs zero heap allocations when `out` already has capacity `>= MAX_AMBIENT_FLICKER_LIGHTS`.
+    /// Non-finite `camera_eye` clears `out` and returns cleanly; non-finite `elapsed_sec` degrades
+    /// deterministically to `0.0`. All flicker amplitudes, radii, and colours are **UNVERIFIED**
+    /// against `Borderlands2.exe`.
+    pub fn emit_flickering_dynamic_lights(
+        &self,
+        camera_eye: [f32; 3],
+        elapsed_sec: f32,
+        out: &mut Vec<DynamicLight>,
+    ) {
+        out.clear();
+        self.append_flickering_dynamic_lights(camera_eye, elapsed_sec, out);
+    }
+
+    /// Appends up to [`MAX_AMBIENT_FLICKER_LIGHTS`] (`8`) closest-first flickering dynamic point
+    /// lights into `out` without clearing existing prefix lights (such as combat muzzle flashes
+    /// or Phaselock orbs). Zero heap allocations when `out` has sufficient spare capacity.
+    pub fn append_flickering_dynamic_lights(
+        &self,
+        camera_eye: [f32; 3],
+        elapsed_sec: f32,
+        out: &mut Vec<DynamicLight>,
+    ) {
+        if !self.has_flickering_light_emitters() || !camera_eye.iter().all(|c| c.is_finite()) {
+            return;
+        }
+        let cam = [
+            f64::from(camera_eye[0]),
+            f64::from(camera_eye[1]),
+            f64::from(camera_eye[2]),
+        ];
+        let t = if elapsed_sec.is_finite() { f64::from(elapsed_sec) } else { 0.0 };
+
+        let mut candidates = [(0.0_f64, 0_usize); MAX_AMBIENT_EMITTERS];
+        let mut count = 0usize;
+        for (idx, em) in self.emitters.iter().enumerate() {
+            if count >= MAX_AMBIENT_EMITTERS {
+                break;
+            }
+            let Some(max_dist) = flicker_light_cull_dist_uu(em.kind) else {
+                continue;
+            };
+            let d2 = dist_sq_3(em.location, cam);
+            if !d2.is_finite() || d2 > max_dist * max_dist {
+                continue;
+            }
+            candidates[count] = (d2, idx);
+            count += 1;
+        }
+        if count == 0 {
+            return;
+        }
+        candidates[..count]
+            .sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut emitted = 0usize;
+        for &(d2, idx) in &candidates[..count] {
+            if emitted >= MAX_AMBIENT_FLICKER_LIGHTS {
+                break;
+            }
+            let Some(em) = self.emitters.get(idx) else {
+                continue;
+            };
+            if let Some(light) = synthesize_flickering_emitter_light(em, d2, t)
+                && light.is_valid()
+            {
+                out.push(light);
+                emitted += 1;
+            }
+        }
+    }
+
+    /// Populates the internal pre-allocated scratch buffer with `prefix` (e.g. active combat
+    /// transient lights) followed by up to [`MAX_AMBIENT_FLICKER_LIGHTS`] nearby flickering
+    /// fire/spark/hologram point lights at `self.elapsed`, returning the merged slice with zero
+    /// per-frame heap allocations for the ambient flicker pass.
+    pub(crate) fn flicker_lights_scratch_with_prefix(
+        &mut self,
+        camera_eye: [f32; 3],
+        prefix: &[DynamicLight],
+    ) -> &[DynamicLight] {
+        let mut scratch = std::mem::take(&mut self.flicker_lights_scratch);
+        scratch.clear();
+        if !prefix.is_empty() {
+            scratch.extend_from_slice(prefix);
+        }
+        self.append_flickering_dynamic_lights(camera_eye, self.elapsed, &mut scratch);
+        self.flicker_lights_scratch = scratch;
+        &self.flicker_lights_scratch
     }
 
     /// Attaches or replaces a sanitized [`CookedCascadeProfile`] for `template` (matched ASCII case-insensitively).
@@ -5066,6 +5223,171 @@ fn emit_blowing_snow_emitter(
     }
 }
 
+/// Zero-allocation ASCII case-insensitive substring check.
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// Returns the dynamic-light cull distance (uu) for emitter kinds that cast real-time flickering
+/// point lights, or `None` for non-emissive atmospheric kinds (**UNVERIFIED**).
+fn flicker_light_cull_dist_uu(kind: AmbientEmitterKind) -> Option<f64> {
+    match kind {
+        AmbientEmitterKind::FireFlame => Some(f64::from(AMBIENT_FIRE_LIGHT_CULL_DIST_UU)),
+        AmbientEmitterKind::ElectricSpark | AmbientEmitterKind::HologramBeam => {
+            Some(f64::from(AMBIENT_SPARK_LIGHT_CULL_DIST_UU))
+        }
+        _ => None,
+    }
+}
+
+/// Synthesizes one zero-allocation dynamic point light (`is_static_baked = false`, empty `path` /
+/// `level` strings so no heap allocation occurs) for a nearby `FireFlame`, `ElectricSpark`, or
+/// `HologramBeam` emitter (**UNVERIFIED** host lighting calibration against `Borderlands2.exe`).
+fn synthesize_flickering_emitter_light(
+    em: &AmbientEmitter,
+    dist_sq: f64,
+    elapsed_sec: f64,
+) -> Option<DynamicLight> {
+    let max_dist = flicker_light_cull_dist_uu(em.kind)?;
+    let dist = sqrt_f64(dist_sq.max(0.0));
+    if !dist.is_finite() || dist > max_dist {
+        return None;
+    }
+    let dist_fade = 1.0 - smoothstep_f64(max_dist * 0.75, max_dist, dist);
+    if dist_fade <= 0.01 {
+        return None;
+    }
+    let scale = if em.scale.is_finite() && em.scale > 0.0 { em.scale.clamp(0.4, 2.5) } else { 1.0 };
+
+    match em.kind {
+        AmbientEmitterKind::FireFlame => {
+            // Template-aware furnace / fire-barrel / torch sizing (UNVERIFIED).
+            let (base_brightness, base_radius, z_lift): (f64, f64, f32) =
+                if contains_ascii_ignore_case(&em.template, "furnace")
+                    || contains_ascii_ignore_case(&em.path, "furnace")
+                {
+                    let (b, r, z) = (2.6, 460.0, 24.0);
+                    (b, r, z)
+                } else if contains_ascii_ignore_case(&em.template, "barrel")
+                    || contains_ascii_ignore_case(&em.path, "barrel")
+                    || contains_ascii_ignore_case(&em.template, "brazier")
+                    || contains_ascii_ignore_case(&em.template, "bonfire")
+                    || contains_ascii_ignore_case(&em.template, "wreck")
+                {
+                    let (b, r, z) = (2.2, 380.0, 20.0);
+                    (b, r, z)
+                } else if contains_ascii_ignore_case(&em.template, "eye")
+                    || contains_ascii_ignore_case(&em.template, "torch")
+                    || contains_ascii_ignore_case(&em.template, "candle")
+                {
+                    let (b, r, z) = (1.65, 260.0, 12.0);
+                    (b, r, z)
+                } else {
+                    let (b, r, z) = (2.0, 360.0, 18.0);
+                    (b, r, z)
+                };
+
+            // Deterministic 3-harmonic organic fire flicker seeded by `em.seed` (UNVERIFIED).
+            let tau = std::f64::consts::TAU;
+            let p1 = hash_unit(em.seed, 91) * tau;
+            let p2 = hash_unit(em.seed, 92) * tau;
+            let p3 = hash_unit(em.seed, 93) * tau;
+            let f1 = 4.7 + hash_unit(em.seed, 94) * 1.8;
+            let f2 = 10.9 + hash_unit(em.seed, 95) * 3.4;
+            let f3 = 18.3 + hash_unit(em.seed, 96) * 5.2;
+            let w1 = sin_f64(elapsed_sec * f1 + p1);
+            let w2 = sin_f64(elapsed_sec * f2 + p2);
+            let w3 = cos_f64(elapsed_sec * f3 + p3);
+            let flicker = (0.50 * w1 + 0.32 * w2 + 0.18 * w3).clamp(-1.0, 1.0);
+
+            let brightness = (base_brightness * (1.0 + 0.28 * flicker) * dist_fade) as f32;
+            if !brightness.is_finite() || brightness <= 0.05 {
+                return None;
+            }
+            let radius =
+                (base_radius * f64::from(scale) * (1.0 + 0.06 * w1)).clamp(128.0, 900.0) as f32;
+            let hot = (0.5 + 0.5 * flicker) as f32;
+            let color = [
+                AMBIENT_FIRE_LIGHT_BASE_RGB[0],
+                (AMBIENT_FIRE_LIGHT_BASE_RGB[1] - 0.06 + 0.14 * hot).clamp(0.0, 1.0),
+                (AMBIENT_FIRE_LIGHT_BASE_RGB[2] - 0.03 + 0.07 * hot).clamp(0.0, 1.0),
+            ];
+            let pos = [
+                em.location[0],
+                em.location[1],
+                em.location[2] + z_lift * scale,
+            ];
+            Some(
+                DynamicLight::point(String::new(), pos, color, brightness, radius)
+                    .with_falloff_exponent(AMBIENT_FIRE_LIGHT_FALLOFF),
+            )
+        }
+        AmbientEmitterKind::ElectricSpark => {
+            // Intermittent burst window synchronized with `emit_electric_sparks` (UNVERIFIED).
+            let burst_period = 2.1 + hash_unit(em.seed, 21) * 1.1;
+            let burst_cycle = elapsed_sec / burst_period + hash_unit(em.seed, 22);
+            let burst_u = burst_cycle.rem_euclid(1.0);
+            if burst_u > 0.34 {
+                return None;
+            }
+            let env = sin_f64((burst_u / 0.34) * std::f64::consts::PI).max(0.0);
+            let tau = std::f64::consts::TAU;
+            let p1 = hash_unit(em.seed, 97) * tau;
+            let p2 = hash_unit(em.seed, 98) * tau;
+            let crackle = (0.5 + 0.5 * sin_f64(elapsed_sec * 37.0 + p1))
+                * (0.5 + 0.5 * cos_f64(elapsed_sec * 61.0 + p2));
+            let brightness = (2.4 * env * (0.40 + 0.60 * crackle) * dist_fade) as f32;
+            if !brightness.is_finite() || brightness <= 0.05 {
+                return None;
+            }
+            let radius = (240.0 * f64::from(scale)).clamp(128.0, 520.0) as f32;
+            Some(
+                DynamicLight::point(
+                    String::new(),
+                    em.location,
+                    AMBIENT_SPARK_LIGHT_BASE_RGB,
+                    brightness,
+                    radius,
+                )
+                .with_falloff_exponent(AMBIENT_SPARK_LIGHT_FALLOFF),
+            )
+        }
+        AmbientEmitterKind::HologramBeam => {
+            // Subtle intermittent scanning / micro-shimmer cyan-blue pulse (UNVERIFIED).
+            let tau = std::f64::consts::TAU;
+            let scan_period = 1.6 + hash_unit(em.seed, 99) * 0.9;
+            let scan_u = (elapsed_sec / scan_period + hash_unit(em.seed, 100)).rem_euclid(1.0);
+            let scan_wave = 0.5 + 0.5 * sin_f64(scan_u * tau);
+            let shimmer = 0.5 + 0.5 * sin_f64(elapsed_sec * 23.0 + hash_unit(em.seed, 101) * tau);
+            let brightness =
+                (1.35 * (0.45 + 0.40 * scan_wave + 0.15 * shimmer) * dist_fade) as f32;
+            if !brightness.is_finite() || brightness <= 0.05 {
+                return None;
+            }
+            let radius = (220.0 * f64::from(scale)).clamp(128.0, 480.0) as f32;
+            Some(
+                DynamicLight::point(
+                    String::new(),
+                    em.location,
+                    AMBIENT_HOLO_LIGHT_BASE_RGB,
+                    brightness,
+                    radius,
+                )
+                .with_falloff_exponent(AMBIENT_SPARK_LIGHT_FALLOFF),
+            )
+        }
+        _ => None,
+    }
+}
+
 /// Emits warm glowing HDR flames, rising embers, and warm rising smoke wisps for a placed `FireFlame`
 /// furnace/wreckage/fire-barrel emitter (**UNVERIFIED** host approximation, modulated by extracted
 /// [`CookedCascadeProfile`] when present).
@@ -7552,5 +7874,46 @@ mod tests {
         state.step(0.10);
         state.step(0.10);
         assert_eq!(state.transient_ring_len(), 0);
+    }
+
+    #[test]
+    fn flickering_dynamic_lights_zero_alloc_closest_first_and_nan_safe() {
+        let emitters: Vec<AmbientEmitter> = (0..16)
+            .map(|i| {
+                let dist = 120.0 + (i as f32) * 80.0;
+                synthetic_emitter(
+                    &format!("FireBarrel_{i}"),
+                    "FX_ENV_Fire.Particles.Glacial.Part_Claptrap_Furnace_Fire",
+                    [dist, 0.0, 20.0],
+                    AmbientEmitterKind::FireFlame,
+                )
+            })
+            .collect();
+        let state = AmbientVfxState::from_emitters(emitters, false);
+        let mut out = Vec::with_capacity(MAX_AMBIENT_FLICKER_LIGHTS);
+        let ptr = out.as_ptr();
+        let cap = out.capacity();
+
+        for step in 0..10 {
+            state.emit_flickering_dynamic_lights([0.0, 0.0, 20.0], step as f32 * 0.08, &mut out);
+            assert_eq!(out.len(), MAX_AMBIENT_FLICKER_LIGHTS);
+            assert_eq!(out.as_ptr(), ptr, "must reuse caller buffer with zero reallocs");
+            assert_eq!(out.capacity(), cap);
+            for w in out.windows(2) {
+                assert!(w[0].position[0] <= w[1].position[0]);
+            }
+            for l in &out {
+                assert!(!l.is_static_baked);
+                assert!(l.is_valid());
+                assert!(l.color[0] > l.color[1] && l.color[1] > l.color[2]);
+            }
+        }
+
+        // Non-finite camera clears cleanly; non-finite elapsed degrades to finite baseline.
+        state.emit_flickering_dynamic_lights([f32::NAN, 0.0, 0.0], 1.0, &mut out);
+        assert!(out.is_empty());
+        state.emit_flickering_dynamic_lights([0.0, 0.0, 20.0], f32::NAN, &mut out);
+        assert_eq!(out.len(), MAX_AMBIENT_FLICKER_LIGHTS);
+        assert!(out.iter().all(|l| l.is_valid()));
     }
 }
