@@ -918,6 +918,15 @@ pub struct HeightFog {
     /// and was included via Kismet toggle detection (confirmed live in `Borderlands2.exe` on `Glacial_P`
     /// via 2026-12-15 bl-sdk session; **UNVERIFIED** heuristic for non-Glacial maps).
     pub kismet_activated: bool,
+    /// Optional anti-sun horizon fog colour (`ExponentialHeightFogComponent.OppositeLightColor`),
+    /// decoded as finite non-negative linear RGB when authored.
+    pub opposite_color: Option<[f32; 3]>,
+    /// Optional anti-sun horizon fog brightness (`ExponentialHeightFogComponent.OppositeLightBrightness`),
+    /// finite non-negative when authored.
+    pub opposite_brightness: Option<f32>,
+    /// Optional sun-vs-opposite fog terminator angle in degrees (`ExponentialHeightFogComponent.LightTerminatorAngle`),
+    /// clamped to `[0.0, 180.0]` when authored.
+    pub light_terminator_angle: Option<f32>,
 }
 
 impl Default for HeightFog {
@@ -935,8 +944,98 @@ impl Default for HeightFog {
             height_falloff: None,
             max_opacity: None,
             kismet_activated: false,
+            opposite_color: None,
+            opposite_brightness: None,
+            light_terminator_angle: None,
         }
     }
+}
+
+impl HeightFog {
+    /// Default UE3 `ExponentialHeightFogComponent.LightTerminatorAngle` (degrees) used when
+    /// `light_terminator_angle` is not authored (**UNVERIFIED** against running `Borderlands2.exe`).
+    pub const DEFAULT_LIGHT_TERMINATOR_ANGLE_DEG: f32 = 45.0;
+
+    /// Returns finite non-negative linear RGB for the anti-sun horizon fog colour, scaled into the
+    /// same relative brightness space as `self.color` when `opposite_brightness` is authored.
+    /// Falls back seamlessly to sanitized `self.color` when `opposite_color` is `None`
+    /// (**UNVERIFIED** host brightness-ratio convention).
+    pub fn resolved_opposite_fog_color(&self) -> [f32; 3] {
+        let sunward = sanitize_fog_rgb(self.color);
+        let Some(opp_raw) = self.opposite_color else {
+            return sunward;
+        };
+        let opp = sanitize_fog_rgb(opp_raw);
+        let scale = match self.opposite_brightness {
+            Some(ob) if ob.is_finite() && ob >= 0.0 => {
+                if self.brightness.is_finite() && self.brightness > 1.0e-6 {
+                    ob / self.brightness
+                } else {
+                    ob
+                }
+            }
+            _ => 1.0,
+        };
+        let safe_scale = if scale.is_finite() && scale >= 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        [
+            opp[0] * safe_scale,
+            opp[1] * safe_scale,
+            opp[2] * safe_scale,
+        ]
+    }
+
+    /// Blends sunward `self.color` (`cos_sun_angle = +1.0`) against anti-sun
+    /// [`Self::resolved_opposite_fog_color`] (`cos_sun_angle = -1.0`) around
+    /// `light_terminator_angle` (falling back seamlessly to sanitized `self.color` when
+    /// `opposite_color` is `None`).
+    ///
+    /// Transition smoothness around the terminator (`±0.25` cosine half-band with cubic
+    /// smoothstep) is **UNVERIFIED** host-interpolated approximation against `Borderlands2.exe`.
+    pub fn sun_vs_opposite_blend(&self, cos_sun_angle: f32) -> [f32; 3] {
+        let sunward = sanitize_fog_rgb(self.color);
+        if self.opposite_color.is_none() {
+            return sunward;
+        }
+        let anti_sun = self.resolved_opposite_fog_color();
+        let cos_a = if cos_sun_angle.is_nan() {
+            0.0
+        } else {
+            cos_sun_angle.clamp(-1.0, 1.0)
+        };
+        let angle_deg = self
+            .light_terminator_angle
+            .filter(|a| a.is_finite())
+            .map(|a| a.clamp(0.0, 180.0))
+            .unwrap_or(Self::DEFAULT_LIGHT_TERMINATOR_ANGLE_DEG);
+        let angle_rad = f64::from(angle_deg) * (std::f64::consts::PI / 180.0);
+        let cos_term = (ow_core::num::cos_f64(angle_rad) as f32).clamp(-1.0, 1.0);
+
+        const HALF_BAND: f32 = 0.25;
+        let edge0 = (cos_term - HALF_BAND).max(-1.0);
+        let edge1 = (cos_term + HALF_BAND).min(1.0);
+        let span = (edge1 - edge0).max(1.0e-5);
+        let u = ((cos_a - edge0) / span).clamp(0.0, 1.0);
+        let t = u * u * (3.0 - 2.0 * u);
+        let inv = 1.0 - t;
+        [
+            anti_sun[0] * inv + sunward[0] * t,
+            anti_sun[1] * inv + sunward[1] * t,
+            anti_sun[2] * inv + sunward[2] * t,
+        ]
+    }
+}
+
+/// Scrubs non-finite or negative linear RGB channels to `0.0`.
+fn sanitize_fog_rgb(rgb: [f32; 3]) -> [f32; 3] {
+    [
+        if rgb[0].is_finite() && rgb[0] >= 0.0 { rgb[0] } else { 0.0 },
+        if rgb[1].is_finite() && rgb[1] >= 0.0 { rgb[1] } else { 0.0 },
+        if rgb[2].is_finite() && rgb[2] >= 0.0 { rgb[2] } else { 0.0 },
+    ]
 }
 
 /// Decoded `WorldInfo.DefaultPostProcessSettings` or `PostProcessVolume.Settings` parameters
@@ -3083,6 +3182,21 @@ fn sanitize_height_fog_invariants(hf: &mut HeightFog) {
     {
         *falloff = 0.0;
     }
+    if let Some(opp_color) = hf.opposite_color.as_mut() {
+        *opp_color = sanitize_fog_rgb(*opp_color);
+    }
+    if let Some(opp_brightness) = hf.opposite_brightness.as_mut()
+        && (!opp_brightness.is_finite() || *opp_brightness < 0.0)
+    {
+        *opp_brightness = 0.0;
+    }
+    if let Some(angle) = hf.light_terminator_angle.as_mut() {
+        *angle = if angle.is_finite() {
+            angle.clamp(0.0, 180.0)
+        } else {
+            HeightFog::DEFAULT_LIGHT_TERMINATOR_ANGLE_DEG
+        };
+    }
 }
 
 /// Decoded properties of a `DominantDirectionalLight` + `DominantDirectionalLightComponent`.
@@ -3816,6 +3930,9 @@ fn read_height_fog_raw(
                 height_falloff: None,
                 max_opacity: None,
                 kismet_activated: false,
+                opposite_color: None,
+                opposite_brightness: None,
+                light_terminator_angle: None,
             },
             enabled,
         )));
@@ -3877,14 +3994,19 @@ fn read_height_fog_raw(
             height_falloff: None,
             max_opacity: None,
             kismet_activated: false,
+            opposite_color: None,
+            opposite_brightness: None,
+            light_terminator_angle: None,
         },
         enabled,
     )))
 }
 
 /// Reads an enabled `Engine.ExponentialHeightFogComponent` (prefix 8); returns `Ok(None)` when disabled.
-/// Prefers `LightInscatteringColor` (falling back to `OppositeLightColor`) and captures `FogDensity`,
-/// `FogHeight`, `FogHeightFalloff`, `FogMaxOpacity`, and `StartDistance` (**UNVERIFIED**).
+/// Prefers `LightInscatteringColor` (falling back to `OppositeLightColor`) for primary `color` while
+/// also preserving `OppositeLightColor`, `OppositeLightBrightness`, and `LightTerminatorAngle`
+/// alongside `FogDensity`, `FogHeight`, `FogHeightFalloff`, `FogMaxOpacity`, and `StartDistance`
+/// (**UNVERIFIED**).
 fn read_exponential_height_fog(
     defs: &mut DefStore,
     space: &mut ObjectSpace,
@@ -3892,7 +4014,8 @@ fn read_exponential_height_fog(
     index: i32,
 ) -> Result<Option<HeightFog>, String> {
     // Inspect explicit serialized color properties so an export setting OppositeLightColor isn't
-    // shadowed by a CDO default LightInscatteringColor.
+    // shadowed by a CDO default LightInscatteringColor, and preserve OppositeLightColor /
+    // OppositeLightBrightness / LightTerminatorAngle even when LightInscatteringColor is authored.
     let (raw_inscatter_color, raw_opposite_color, raw_entries) = {
         let pkg = defs.packages().get(package);
         match props::read_tagged(pkg, index, PropertyPrefix::Component.bytes(), &NoArrayTypes) {
@@ -3931,6 +4054,16 @@ fn read_exponential_height_fog(
             .filter(|f| f.is_finite())
             .map(|f| f.clamp(0.0, 1.0));
         let start_distance = read_float(space, o, "StartDistance").unwrap_or(0.0);
+        let opposite_color = raw_opposite_color
+            .filter(|c| c.iter().all(|v| v.is_finite() && *v >= 0.0))
+            .or_else(|| read_color_prop_or_linear(space, o, "OppositeLightColor").ok().flatten());
+        let opposite_brightness = read_float(space, o, "OppositeLightBrightness")
+            .ok()
+            .filter(|f| f.is_finite() && *f >= 0.0);
+        let light_terminator_angle = read_float(space, o, "LightTerminatorAngle")
+            .ok()
+            .filter(|f| f.is_finite())
+            .map(|f| f.clamp(0.0, 180.0));
         let (color, brightness) = if let Some(c) = raw_inscatter_color {
             let b = read_float(space, o, "LightInscatteringBrightness").unwrap_or(1.0);
             (c, b)
@@ -3940,7 +4073,7 @@ fn read_exponential_height_fog(
         } else if let Ok(Some(c)) = read_color_prop_or_linear(space, o, "LightInscatteringColor") {
             let b = read_float(space, o, "LightInscatteringBrightness").unwrap_or(1.0);
             (c, b)
-        } else if let Ok(Some(c)) = read_color_prop_or_linear(space, o, "OppositeLightColor") {
+        } else if let Some(c) = opposite_color {
             let b = read_float(space, o, "OppositeLightBrightness").unwrap_or(1.0);
             (c, b)
         } else {
@@ -3969,6 +4102,9 @@ fn read_exponential_height_fog(
             height_falloff,
             max_opacity,
             kismet_activated: false,
+            opposite_color,
+            opposite_brightness,
+            light_terminator_angle,
         }));
     }
 
@@ -3983,7 +4119,8 @@ fn read_exponential_height_fog(
     let mut max_opacity: Option<f32> = None;
     let mut start_distance = 0.0f32;
     let mut inscatter_brightness: Option<f32> = None;
-    let mut opposite_brightness: Option<f32> = None;
+    let mut opposite_brightness_raw: Option<f32> = None;
+    let mut light_terminator_angle: Option<f32> = None;
     for e in &entries {
         match (e.name.as_str(), &e.value) {
             ("bEnabled", PropValue::Bool(b)) => enabled = *b,
@@ -3997,14 +4134,20 @@ fn read_exponential_height_fog(
             }
             ("StartDistance", PropValue::Float(f)) => start_distance = *f,
             ("LightInscatteringBrightness", PropValue::Float(f)) => inscatter_brightness = Some(*f),
-            ("OppositeLightBrightness", PropValue::Float(f)) => opposite_brightness = Some(*f),
+            ("OppositeLightBrightness", PropValue::Float(f)) => opposite_brightness_raw = Some(*f),
+            ("LightTerminatorAngle", PropValue::Float(f)) if f.is_finite() => {
+                light_terminator_angle = Some(f.clamp(0.0, 180.0));
+            }
             _ => {}
         }
     }
+    let opposite_color = raw_opposite_color
+        .filter(|c| c.iter().all(|v| v.is_finite() && *v >= 0.0));
+    let opposite_brightness = opposite_brightness_raw.filter(|f| f.is_finite() && *f >= 0.0);
     let (color, brightness) = if let Some(c) = raw_inscatter_color {
         (c, inscatter_brightness.unwrap_or(1.0))
-    } else if let Some(c) = raw_opposite_color {
-        (c, opposite_brightness.unwrap_or(1.0))
+    } else if let Some(c) = opposite_color {
+        (c, opposite_brightness_raw.unwrap_or(1.0))
     } else {
         ([0.5, 0.6, 0.75], 1.0)
     };
@@ -4032,6 +4175,9 @@ fn read_exponential_height_fog(
         height_falloff,
         max_opacity,
         kismet_activated: false,
+        opposite_color,
+        opposite_brightness,
+        light_terminator_angle,
     }))
 }
 
@@ -6099,7 +6245,10 @@ impl SceneLights {
                 && hf.extinction_distance.is_finite()
                 && hf.extinction_distance >= hf.start_distance
                 && hf.height_falloff.is_none_or(|f| f.is_finite() && f >= 0.0)
-                && hf.max_opacity.is_none_or(|o| o.is_finite() && (0.0..=1.0).contains(&o));
+                && hf.max_opacity.is_none_or(|o| o.is_finite() && (0.0..=1.0).contains(&o))
+                && hf.opposite_color.is_none_or(|c| c.iter().all(|v| v.is_finite() && *v >= 0.0))
+                && hf.opposite_brightness.is_none_or(|b| b.is_finite() && b >= 0.0)
+                && hf.light_terminator_angle.is_none_or(|a| a.is_finite() && (0.0..=180.0).contains(&a));
             fogs_finite_and_bounded &= ok;
         }
 

@@ -4908,6 +4908,7 @@ mod tests {
             height_falloff: None,
             max_opacity: None,
             kismet_activated: true,
+            ..Default::default()
         };
         let light_fog = HeightFog {
             path: "TheWorld.PersistentLevel.HeightFog_0.HeightFogComponent_0".into(),
@@ -4922,6 +4923,7 @@ mod tests {
             height_falloff: None,
             max_opacity: None,
             kismet_activated: false,
+            ..Default::default()
         };
         let mut lights = SceneLights::default();
         lights.sun = Some(Sun {
