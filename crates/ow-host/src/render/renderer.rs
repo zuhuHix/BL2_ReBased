@@ -3,6 +3,69 @@ use super::*;
 // Retain module-level `render::mod` import of `back_to_front` without modifying `render/mod.rs`.
 const _: fn(&[(usize, u32, [f32; 3])], [f32; 3]) -> Vec<(usize, u32)> = back_to_front;
 
+/// Action chosen for a `translucent_without_alpha` (opaque-diffuse translucent) batch after
+/// [`Sm3RuntimeScene`] binding (**UNVERIFIED** host gating heuristic).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TwaBatchAction {
+    /// Ordinary slot (not `pre_skipped` and not `translucent_without_alpha`).
+    KeepStandard,
+    /// Opaque-diffuse translucent slot with a live SM3 shader binding: keep alive for SM3 while
+    /// clearing `resolved_material` so toggling SM3 off never falls back to a solid opaque quad.
+    KeepSm3Only,
+    /// Pre-skipped (`blended_undecoded`) or unbound `translucent_without_alpha` stand-in: prune.
+    Prune,
+}
+
+/// Classifies whether a batch should be retained normally, retained as SM3-only shader-alpha, or
+/// pruned (**UNVERIFIED** host gating heuristic).
+pub fn classify_twa_batch_action(
+    is_pre_skipped: bool,
+    is_twa: bool,
+    sm3_bound: bool,
+) -> TwaBatchAction {
+    if is_pre_skipped {
+        TwaBatchAction::Prune
+    } else if !is_twa {
+        TwaBatchAction::KeepStandard
+    } else if sm3_bound {
+        TwaBatchAction::KeepSm3Only
+    } else {
+        TwaBatchAction::Prune
+    }
+}
+
+/// Returns `true` when `slot` carries a valid cooked SM3 shader identity (`material_id` or
+/// `base_material_id`) or decal metadata that [`Sm3RuntimeScene`] can attempt to bind, rejecting
+/// empty/placeholder `Sm3MaterialData` stand-ins (**UNVERIFIED** host gating heuristic).
+pub fn sm3_slot_has_shader_candidate(slot: &MaterialSlot) -> bool {
+    slot.extra.as_deref().is_some_and(|e| {
+        e.is_decal
+            || e.sm3
+                .as_deref()
+                .is_some_and(|d| d.material_id.is_some() || d.base_material_id.is_some())
+    })
+}
+
+/// Returns `true` when a normal/emissive/specular texture candidate is non-stub, non-empty, and
+/// does not reference `Common_Textures.Stub.*` even if the caller left `candidate.stub == false`
+/// (**UNVERIFIED** host fallback hygiene).
+pub fn is_usable_non_stub_candidate(candidate: &crate::draw::DiffuseCandidate) -> bool {
+    if candidate.stub {
+        return false;
+    }
+    let trimmed = candidate.path.trim();
+    !trimmed.is_empty() && !trimmed.to_ascii_lowercase().contains("common_textures.stub.")
+}
+
+/// Coarse per-batch dynamic light cap for SM3 additive dynamic-light AABB culling: aligns
+/// discrete GPU profiles with [`DISCRETE_GPU_MAX_DYNAMIC_LIGHTS`] (`64`) while strictly respecting
+/// integrated-GPU (`16`), default (`32`), and any lower caller budgets (**UNVERIFIED** host
+/// performance budget).
+pub fn effective_sm3_batch_light_cap(max_dynamic_lights: usize) -> usize {
+    let ceiling = DISCRETE_GPU_MAX_DYNAMIC_LIGHTS.max(SM3_MAX_DYNAMIC_LIGHTS);
+    max_dynamic_lights.min(ceiling)
+}
+
 impl SceneRenderer {
     /// Uploads `plan` for drawing into `format` targets lit by `lighting`, decoding its textures through `textures`.
     /// `Err` for a target format the renderer does not draw into ([`capture_order`]), a buffer larger than the device
@@ -309,12 +372,13 @@ impl SceneRenderer {
             .features()
             .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
 
-        // Pre-scan translucent non-grafitto slots so opaque-alpha checks only run on textures that
+        // Pre-scan translucent non-decal slots so opaque-alpha checks only run on textures that
         // actually need `translucent_without_alpha` (~5% of textures instead of all 394).
         let mut translucent_paths: DetSet<&str> = DetSet::new();
         for slot in &plan.slots {
             if Pass::of(Some(slot)) == Pass::Translucent
                 && !crate::material::is_grafitto_decal_slot(&slot.path)
+                && slot.extra.as_deref().is_none_or(|e| e.decal_spec.is_none())
             {
                 for c in &slot.diffuse {
                     translucent_paths.insert(c.path.as_str());
@@ -427,6 +491,7 @@ impl SceneRenderer {
             specular: TexRef,
             params: Vec<u8>,
             check_translucent_opaque: Option<usize>,
+            untextured_twa: bool,
             pre_skipped: bool,
         }
 
@@ -514,6 +579,7 @@ impl SceneRenderer {
                     specular: TexRef::WhiteLinear,
                     params,
                     check_translucent_opaque: None,
+                    untextured_twa: false,
                     pre_skipped: false,
                 });
                 continue;
@@ -527,7 +593,7 @@ impl SceneRenderer {
             let non_stub_normals: Vec<_> = slot
                 .normal_candidates
                 .iter()
-                .filter(|c| !c.stub)
+                .filter(|c| is_usable_non_stub_candidate(c))
                 .cloned()
                 .collect();
             let (normal_ref, normal_strength) = if non_stub_normals.is_empty() {
@@ -568,7 +634,7 @@ impl SceneRenderer {
             let non_stub_emissive: Vec<_> = slot
                 .emissive_candidates
                 .iter()
-                .filter(|c| !c.stub)
+                .filter(|c| is_usable_non_stub_candidate(c))
                 .cloned()
                 .collect();
             let allow_constant_over_stub =
@@ -615,7 +681,7 @@ impl SceneRenderer {
             let non_stub_spec: Vec<_> = slot
                 .specular_candidates
                 .iter()
-                .filter(|c| !c.stub)
+                .filter(|c| is_usable_non_stub_candidate(c))
                 .cloned()
                 .collect();
             let (specular_ref, has_specular_map) = if non_stub_spec.is_empty() {
@@ -756,11 +822,16 @@ impl SceneRenderer {
                     specular: final_specular_ref,
                     params,
                     check_translucent_opaque: None,
+                    untextured_twa: false,
                     pre_skipped: false,
                 });
                 continue;
             }
             if slot.diffuse.is_empty() {
+                let is_grafitto_decal = crate::material::is_grafitto_decal_slot(&slot.path);
+                let untextured_twa = pass == Pass::Translucent
+                    && !is_grafitto_decal
+                    && slot.extra.as_deref().is_none_or(|e| e.decal_spec.is_none());
                 pending_slots.push(PendingMaterialSlot {
                     colour: TexRef::Grey,
                     data: extra_data_ref.unwrap_or(TexRef::Grey),
@@ -769,6 +840,7 @@ impl SceneRenderer {
                     specular: final_specular_ref,
                     params,
                     check_translucent_opaque: None,
+                    untextured_twa,
                     pre_skipped: false,
                 });
                 continue;
@@ -877,6 +949,7 @@ impl SceneRenderer {
                         specular: final_specular_ref,
                         params,
                         check_translucent_opaque,
+                        untextured_twa: false,
                         pre_skipped: false,
                     });
                 }
@@ -890,12 +963,13 @@ impl SceneRenderer {
                     };
                     pending_slots.push(PendingMaterialSlot {
                         colour: TexRef::Grey,
-                        data: TexRef::Grey,
+                        data: extra_data_ref.unwrap_or(TexRef::Grey),
                         normal: normal_ref,
                         emissive: emissive_ref,
-                        specular: specular_ref,
+                        specular: final_specular_ref,
                         params,
                         check_translucent_opaque: None,
+                        untextured_twa: false,
                         pre_skipped,
                     });
                 }
@@ -976,17 +1050,18 @@ impl SceneRenderer {
         let mut push_mat_uniform = |params: &[u8]| {
             let need_new = match mat_uniform_chunks.last() {
                 None => true,
-                Some(buf) => (buf.len() as u64) + mat_stride > uniform_chunk_cap,
+                Some(buf) => (buf.len() as u64).saturating_add(mat_stride) > uniform_chunk_cap,
             };
             if need_new {
                 mat_uniform_chunks.push(Vec::new());
             }
-            let chunk_idx = mat_uniform_chunks.len() - 1;
-            let chunk = mat_uniform_chunks.last_mut().expect("uniform chunk");
-            let offset = chunk.len() as u64;
-            chunk.extend_from_slice(params);
-            chunk.resize((offset + mat_stride) as usize, 0u8);
-            mat_uniform_locs.push((chunk_idx, offset));
+            let chunk_idx = mat_uniform_chunks.len().saturating_sub(1);
+            if let Some(chunk) = mat_uniform_chunks.last_mut() {
+                let offset = chunk.len() as u64;
+                chunk.extend_from_slice(params);
+                chunk.resize(offset.saturating_add(mat_stride) as usize, 0u8);
+                mat_uniform_locs.push((chunk_idx, offset));
+            }
         };
         push_mat_uniform(&default_mat_params);
         for slot in &pending_slots {
@@ -1003,16 +1078,23 @@ impl SceneRenderer {
             })
             .collect();
         let mat_binding_size = NonZeroU64::new(MATERIAL_BYTES);
-        let view_of = |r: TexRef| -> &wgpu::TextureView {
+        let view_of_channel = |r: TexRef, fallback: &'static str| -> &wgpu::TextureView {
+            let fallback_view = match fallback {
+                "normal" => &shared.flat_normal,
+                "emissive" => &shared.black_srgb,
+                "specular" => &shared.white_linear,
+                _ => &shared.grey,
+            };
             match r {
                 TexRef::Grey => &shared.grey,
                 TexRef::White => &shared.white,
                 TexRef::WhiteLinear => &shared.white_linear,
                 TexRef::BlackSrgb => &shared.black_srgb,
                 TexRef::FlatNormal => &shared.flat_normal,
-                TexRef::Uploaded(id) => finished_views[id]
-                    .as_ref()
-                    .map_or(&shared.grey, |(v, _)| v),
+                TexRef::Uploaded(id) => finished_views
+                    .get(id)
+                    .and_then(Option::as_ref)
+                    .map_or(fallback_view, |(v, _)| v),
             }
         };
         let make_material_group = |colour: TexRef,
@@ -1027,7 +1109,9 @@ impl SceneRenderer {
                 entries: &[
                     wgpu::BindGroupEntry {
                         binding: 0,
-                        resource: wgpu::BindingResource::TextureView(view_of(colour)),
+                        resource: wgpu::BindingResource::TextureView(view_of_channel(
+                            colour, "colour",
+                        )),
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
@@ -1035,7 +1119,9 @@ impl SceneRenderer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: wgpu::BindingResource::TextureView(view_of(data)),
+                        resource: wgpu::BindingResource::TextureView(view_of_channel(
+                            data, "data",
+                        )),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
@@ -1051,15 +1137,21 @@ impl SceneRenderer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 5,
-                        resource: wgpu::BindingResource::TextureView(view_of(normal)),
+                        resource: wgpu::BindingResource::TextureView(view_of_channel(
+                            normal, "normal",
+                        )),
                     },
                     wgpu::BindGroupEntry {
                         binding: 6,
-                        resource: wgpu::BindingResource::TextureView(view_of(emissive)),
+                        resource: wgpu::BindingResource::TextureView(view_of_channel(
+                            emissive, "emissive",
+                        )),
                     },
                     wgpu::BindGroupEntry {
                         binding: 7,
-                        resource: wgpu::BindingResource::TextureView(view_of(specular)),
+                        resource: wgpu::BindingResource::TextureView(view_of_channel(
+                            specular, "specular",
+                        )),
                     },
                 ],
             })
@@ -1081,11 +1173,16 @@ impl SceneRenderer {
         let mut translucent_without_alpha = vec![false; pending_slots.len()];
         for (index, slot) in pending_slots.iter().enumerate() {
             pre_skipped[index] = slot.pre_skipped;
-            if !slot.pre_skipped
-                && let Some(colour_id) = slot.check_translucent_opaque
-                && finished_views[colour_id].as_ref().is_some_and(|(_, opaque)| *opaque)
-            {
-                translucent_without_alpha[index] = true;
+            if !slot.pre_skipped {
+                let staged_opaque = slot.check_translucent_opaque.is_some_and(|colour_id| {
+                    finished_views
+                        .get(colour_id)
+                        .and_then(Option::as_ref)
+                        .is_none_or(|(_, opaque)| *opaque)
+                });
+                if staged_opaque || slot.untextured_twa {
+                    translucent_without_alpha[index] = true;
+                }
             }
             material_groups.push(make_material_group(
                 slot.colour,
@@ -1111,18 +1208,21 @@ impl SceneRenderer {
                 existing
             } else {
                 let c0 = l.c0.map_or(&shared.black_srgb, |id| {
-                    finished_views[id]
-                        .as_ref()
+                    finished_views
+                        .get(id)
+                        .and_then(Option::as_ref)
                         .map_or(&shared.black_srgb, |(v, _)| v)
                 });
                 let c1 = l.c1.map_or(&shared.black_srgb, |id| {
-                    finished_views[id]
-                        .as_ref()
+                    finished_views
+                        .get(id)
+                        .and_then(Option::as_ref)
                         .map_or(&shared.black_srgb, |(v, _)| v)
                 });
                 let shadow = l.shadow.map_or(&shared.white_linear, |id| {
-                    finished_views[id]
-                        .as_ref()
+                    finished_views
+                        .get(id)
+                        .and_then(Option::as_ref)
                         .map_or(&shared.white_linear, |(v, _)| v)
                 });
                 let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1181,10 +1281,7 @@ impl SceneRenderer {
         };
         let sm3_can_bind = sm3_shaders_enabled
             && sm3_library.is_some()
-            && plan
-                .slots
-                .iter()
-                .any(|s| s.extra.as_deref().and_then(|e| e.sm3.as_ref()).is_some());
+            && plan.slots.iter().any(sm3_slot_has_shader_candidate);
 
         // Build batch metadata and identify the exact set of pipeline variants needed by `plan`.
         let mesh_bounds: Vec<Option<([f32; 3], [f32; 3])>> =
@@ -1219,12 +1316,8 @@ impl SceneRenderer {
                 .and_then(|m| translucent_without_alpha.get(m))
                 .copied()
                 .unwrap_or(false);
-            let slot_can_try_sm3 = sm3_can_bind
-                && slot.is_some_and(|s| {
-                    s.extra
-                        .as_deref()
-                        .is_some_and(|e| e.sm3.is_some() || e.is_decal)
-                });
+            let slot_can_try_sm3 =
+                sm3_can_bind && slot.is_some_and(sm3_slot_has_shader_candidate);
             if is_pre_skipped || (is_twa && !slot_can_try_sm3) {
                 upload.skipped_instances += b.instances.len();
                 continue;
@@ -1546,35 +1639,46 @@ impl SceneRenderer {
             let Some(mat_idx) = b.key.material.map(|m| m as usize) else {
                 continue;
             };
-            if !translucent_without_alpha
+            let is_twa = translucent_without_alpha
                 .get(mat_idx)
                 .copied()
-                .unwrap_or(false)
-            {
+                .unwrap_or(false);
+            if !is_twa {
                 continue;
             }
             let sm3_bound = sm3_runtime
                 .as_ref()
                 .is_some_and(|sm3| sm3.basepass(gpu_idx).is_some());
-            if sm3_bound {
-                twa_slot_bound_sm3[mat_idx] = true;
-                b.resolved_material = None;
-            } else {
-                upload.skipped_instances += b.instances as usize;
-                b.instances = 0;
-                b.origins.clear();
-                b.instance_bounds.clear();
-                b.instance_spheres.clear();
-                b.bounds = None;
-                b.bounding_sphere = None;
-                b.resolved_material = None;
-                pruned_batch[gpu_idx] = true;
-                plan_to_gpu_batch.remove(&b.plan_batch_index);
-                batch_upload_info.remove(&b.plan_batch_index);
+            match classify_twa_batch_action(false, is_twa, sm3_bound) {
+                TwaBatchAction::KeepSm3Only => {
+                    if let Some(bound_flag) = twa_slot_bound_sm3.get_mut(mat_idx) {
+                        *bound_flag = true;
+                    }
+                    b.resolved_material = None;
+                }
+                TwaBatchAction::Prune => {
+                    upload.skipped_instances += b.instances as usize;
+                    b.instances = 0;
+                    b.origins.clear();
+                    b.instance_bounds.clear();
+                    b.instance_spheres.clear();
+                    b.bounds = None;
+                    b.bounding_sphere = None;
+                    b.resolved_material = None;
+                    if let Some(flag) = pruned_batch.get_mut(gpu_idx) {
+                        *flag = true;
+                    }
+                    plan_to_gpu_batch.remove(&b.plan_batch_index);
+                    batch_upload_info.remove(&b.plan_batch_index);
+                }
+                TwaBatchAction::KeepStandard => {}
             }
         }
-        for (slot_idx, &is_twa) in translucent_without_alpha.iter().enumerate() {
-            if is_twa && !twa_slot_bound_sm3[slot_idx] {
+        for (&is_twa, &bound_sm3) in translucent_without_alpha
+            .iter()
+            .zip(twa_slot_bound_sm3.iter())
+        {
+            if is_twa && !bound_sm3 {
                 upload.translucent_without_alpha += 1;
             }
         }
@@ -3498,17 +3602,50 @@ impl SceneRenderer {
 
     /// Blended instances, each its own draw in back-to-front order.
     pub fn blended_instances(&self) -> usize {
-        let sm3_active = self.sm3_shaders_enabled && self.sm3_runtime.is_some();
+        let sm3_active = self
+            .sm3_shaders_enabled
+            .then_some(self.sm3_runtime.as_ref())
+            .flatten();
         self.batches
             .iter()
-            .filter(|b| {
+            .enumerate()
+            .filter(|(idx, b)| {
                 b.pass.blended()
                     && !(b.pass == Pass::Translucent
                         && b.resolved_material.is_none()
-                        && !sm3_active)
+                        && sm3_active.is_none_or(|sm3| sm3.basepass(*idx).is_none()))
             })
-            .map(|b| b.instances as usize)
+            .map(|(_, b)| b.instances as usize)
             .sum()
+    }
+
+    /// Number of active `translucent_without_alpha` shader-alpha batches currently live-bound via
+    /// `Sm3RuntimeScene` (`Pass::Translucent`, `resolved_material.is_none()`, and `sm3.basepass(idx).is_some()`;
+    /// **UNVERIFIED** host diagnostic).
+    pub fn twa_sm3_bound_batch_count(&self) -> usize {
+        let Some(sm3) = self
+            .sm3_shaders_enabled
+            .then_some(self.sm3_runtime.as_ref())
+            .flatten()
+        else {
+            return 0;
+        };
+        self.batches
+            .iter()
+            .enumerate()
+            .filter(|(idx, b)| {
+                b.instances > 0
+                    && b.pass == Pass::Translucent
+                    && b.resolved_material.is_none()
+                    && sm3.basepass(*idx).is_some()
+            })
+            .count()
+    }
+
+    /// Number of dynamic light spheres snapshotted for coarse per-batch SM3 dynamic-light AABB
+    /// culling during the most recent encoded frame (**UNVERIFIED** host diagnostic).
+    pub fn sm3_batch_light_sphere_count(&self) -> usize {
+        self.sm3_light_spheres_scratch.len()
     }
 
     /// Number of opaque instanced batches submitted to the depth pre-pass in the most recent frame.
@@ -4633,10 +4770,12 @@ impl SceneRenderer {
             }
         }
 
-        // Snapshot active dynamic light spheres (capped at SM3_MAX_DYNAMIC_LIGHTS = 32) and
-        // lazily cache the 4 additive dynamic-light pipelines BEFORE beginning Pass 2 so
-        // SM3-rendered opaque/masked batches receive dynamic point & spot lights with tight AABB
-        // culling, zero mutex locks, and zero pipeline clones (`UNVERIFIED`).
+        // Snapshot active dynamic light spheres (aligned with discrete GPU
+        // `DISCRETE_GPU_MAX_DYNAMIC_LIGHTS = 64` while strictly respecting the active iGPU/default
+        // `cache.max_dynamic_lights` budget) and lazily cache the 4 additive dynamic-light
+        // pipelines BEFORE beginning Pass 2 so SM3-rendered opaque/masked batches receive dynamic
+        // point & spot lights with tight AABB culling, zero mutex locks, and zero pipeline clones
+        // (`UNVERIFIED`).
         self.sm3_light_spheres_scratch.clear();
         let active_dyn_lights = self.dynamic_light_count.load(Ordering::Relaxed);
         let run_sm3_dyn_lights = if self.sm3_shaders_enabled
@@ -4646,7 +4785,8 @@ impl SceneRenderer {
             && !self.sm3_dl_batches.is_empty()
         {
             let cache = self.light_cache.get_mut().unwrap_or_else(|e| e.into_inner());
-            for &idx in cache.visible_indices.iter().take(SM3_MAX_DYNAMIC_LIGHTS) {
+            let sm3_light_cap = effective_sm3_batch_light_cap(cache.max_dynamic_lights);
+            for &idx in cache.visible_indices.iter().take(sm3_light_cap) {
                 if let Some(l) = cache.cached_lights.get(idx)
                     && l.is_valid()
                 {
