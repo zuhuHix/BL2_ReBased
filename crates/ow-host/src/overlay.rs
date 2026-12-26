@@ -17,7 +17,10 @@ use ow_core::fmt::fmt_f;
 use ow_core::num::{cos_f64, pow_f64, sin_f64, sqrt_f64};
 use ow_ui::movie::{AsValue, MovieDescriptor, MovieError, MovieHandle, MoviePlayer};
 
-use crate::down::DownPhase;
+use crate::down::{
+    DownPhase, ELEMENTAL_FX_CUTOFF, ElementalScreenFxState, PhaselockEdgePulseState,
+    ScreenFeedbackElement,
+};
 use crate::frame::Mat4;
 use crate::inventory::{
     BACKPACK_VISIBLE_ROWS, CompareArrow, GearSlotKind, InventoryItemCardView, InventoryOverlayView,
@@ -189,6 +192,42 @@ const DAMAGE_ARC_HEALTH_RGB: [u8; 3] = [232, 34, 38];
 const DAMAGE_ARC_HEALTH_CORE_RGB: [u8; 3] = [255, 118, 96];
 const DAMAGE_ARC_SHIELD_RGB: [u8; 3] = [52, 198, 252];
 const DAMAGE_ARC_SHIELD_CORE_RGB: [u8; 3] = [168, 236, 255];
+
+// Wave 9B #5: Animated Elemental Affliction Screen-Edge FX + Phaselock Siren Radial Edge Pulse
+// (AI-assisted (Antigravity / remote zuhuPC worker); all procedural aesthetics, palettes, timing
+// curves, and perimeter geometry remain **UNVERIFIED** against running `Borderlands2.exe`).
+/// Minimum clear centered crosshair keepout fraction (`55%` × `55%` screen center never occluded;
+/// Wave 9B #5; **UNVERIFIED** host playability invariant).
+pub const SCREEN_EDGE_FX_CENTER_KEEPOUT_FRAC: f32 = 0.55;
+/// Hard upper bound on total overlay rectangles emitted by [`rects_elemental_screen_fx`] across all
+/// four elemental channels plus Maya's Phaselock Siren pulse combined (Wave 9B #5; **UNVERIFIED**).
+pub const MAX_ELEMENTAL_SCREEN_FX_RECTS: usize = 512;
+const SCREEN_EDGE_FX_MIN_VIEWPORT_PX: u32 = 8;
+
+const FX_FIRE_RIM_RGB: [u8; 3] = [228, 64, 14];
+const FX_FIRE_OUTER_RGB: [u8; 3] = [246, 94, 18];
+const FX_FIRE_MID_RGB: [u8; 3] = [255, 152, 26];
+const FX_FIRE_GOLD_RGB: [u8; 3] = [255, 224, 78];
+const FX_FIRE_EMBER_RGB: [u8; 3] = [255, 238, 132];
+
+const FX_SHOCK_RIM_RGB: [u8; 3] = [32, 168, 255];
+const FX_SHOCK_ARC_OUTER_RGB: [u8; 3] = [44, 214, 255];
+const FX_SHOCK_ARC_CORE_RGB: [u8; 3] = [200, 248, 255];
+const FX_SHOCK_SPARK_RGB: [u8; 3] = [238, 252, 255];
+
+const FX_CORROSIVE_SLUDGE_RGB: [u8; 3] = [42, 178, 28];
+const FX_CORROSIVE_RING_RGB: [u8; 3] = [24, 118, 18];
+const FX_CORROSIVE_BUBBLE_RGB: [u8; 3] = [96, 238, 42];
+const FX_CORROSIVE_GLINT_RGB: [u8; 3] = [188, 255, 96];
+
+const FX_SLAG_RIM_RGB: [u8; 3] = [96, 18, 156];
+const FX_SLAG_CRYSTAL_RGB: [u8; 3] = [148, 30, 220];
+const FX_SLAG_VEIN_RGB: [u8; 3] = [204, 88, 252];
+const FX_SLAG_GLINT_RGB: [u8; 3] = [236, 178, 255];
+
+const FX_PHASELOCK_HALO_RGB: [u8; 3] = [168, 38, 224];
+const FX_PHASELOCK_PULSE_RGB: [u8; 3] = [236, 72, 246];
+const FX_PHASELOCK_CREST_RGB: [u8; 3] = [255, 172, 255];
 
 const MAX_XP_POPUPS: usize = 12;
 #[cfg(test)]
@@ -3376,6 +3415,18 @@ impl OverlayRenderer {
         push_directional_damage_into(&mut self.rects, viewport.0, viewport.1, arcs);
     }
 
+    /// Appends animated perimeter-only elemental affliction (`Fire`/`Shock`/`Corrosive`/`Slag`)
+    /// and Maya Phaselock Siren radial edge-pulse rectangles while keeping the centered 55%×55%
+    /// crosshair keepout zone completely clear (Wave 9B #5; **UNVERIFIED** procedural host
+    /// aesthetics).
+    pub fn push_elemental_screen_fx(
+        &mut self,
+        viewport: (u32, u32),
+        state: &ElementalScreenFxState,
+    ) {
+        push_elemental_screen_fx_into(&mut self.rects, viewport.0, viewport.1, state);
+    }
+
     /// Appends floating `+XP` kill popups near the bottom-center XP bar and an optional golden-orange
     /// `"LEVEL UP!"` banner across upper-center screen (**UNVERIFIED** host stand-in presentation).
     pub fn push_xp_and_level_up(
@@ -4034,6 +4085,858 @@ fn push_directional_damage_into(
     }
 
     clamp_rects_from(out, start_len, w, h);
+}
+
+/// Returns the centered crosshair keepout rectangle `(kx0, ky0, kx1, ky1)` in screen pixels
+/// covering the middle `55%` × `55%` of a `width` × `height` viewport (`0.225..=0.775` along both
+/// axes; Wave 9B #5; **UNVERIFIED** host playability invariant).
+pub fn screen_edge_fx_keepout_rect(width: u32, height: u32) -> (f32, f32, f32, f32) {
+    let w = width as f32;
+    let h = height as f32;
+    let margin = (1.0 - SCREEN_EDGE_FX_CENTER_KEEPOUT_FRAC) * 0.5;
+    (w * margin, h * margin, w * (1.0 - margin), h * (1.0 - margin))
+}
+
+/// Returns `true` if `rect` has positive-area overlap with the centered `55%` × `55%` crosshair
+/// keepout rectangle returned by [`screen_edge_fx_keepout_rect`] (Wave 9B #5).
+pub fn rect_overlaps_center_keepout(rect: &Rect, width: u32, height: u32) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    let (kx0, ky0, kx1, ky1) = screen_edge_fx_keepout_rect(width, height);
+    rect.x0 < kx1 && rect.x1 > kx0 && rect.y0 < ky1 && rect.y1 > ky0
+}
+
+/// Builds animated, bounded, perimeter-only screen-edge FX rectangles for active elemental
+/// afflictions (`Fire`, `Shock`, `Corrosive`, `Slag`) and Maya's Phaselock Siren radial edge
+/// pulse (Wave 9B #5; AI-assisted (Antigravity / remote zuhuPC worker); all procedural aesthetics,
+/// palettes, and motion curves remain **UNVERIFIED** against running `Borderlands2.exe`).
+///
+/// Strict invariants enforced for every call:
+/// - Exact `0` rectangles when inactive or when `width < 8 || height < 8` (safe on `0x0`, `1x1`,
+///   and 4K viewports).
+/// - Every emitted rectangle is strictly finite, clamped to `[0..width] × [0..height]` with
+///   positive area, and strictly disjoint from the centered `55%` × `55%` crosshair keepout zone.
+/// - Total emitted rectangle count never exceeds [`MAX_ELEMENTAL_SCREEN_FX_RECTS`].
+pub fn rects_elemental_screen_fx(
+    width: u32,
+    height: u32,
+    state: &ElementalScreenFxState,
+) -> Vec<Rect> {
+    let mut out = Vec::new();
+    push_elemental_screen_fx_into(&mut out, width, height, state);
+    out
+}
+
+struct ScreenEdgeFxEmitter<'a> {
+    out: &'a mut Vec<Rect>,
+    start_len: usize,
+    w: f32,
+    h: f32,
+    kx0: f32,
+    ky0: f32,
+    kx1: f32,
+    ky1: f32,
+}
+
+impl<'a> ScreenEdgeFxEmitter<'a> {
+    fn new(out: &'a mut Vec<Rect>, width: u32, height: u32) -> Self {
+        let (kx0, ky0, kx1, ky1) = screen_edge_fx_keepout_rect(width, height);
+        Self {
+            start_len: out.len(),
+            out,
+            w: width as f32,
+            h: height as f32,
+            kx0,
+            ky0,
+            kx1,
+            ky1,
+        }
+    }
+
+    fn emitted(&self) -> usize {
+        self.out.len().saturating_sub(self.start_len)
+    }
+
+    fn push_rgb(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: [u8; 3], alpha: u8) {
+        if self.emitted() >= MAX_ELEMENTAL_SCREEN_FX_RECTS || alpha == 0 {
+            return;
+        }
+        if !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite()) {
+            return;
+        }
+        let (lo_x, hi_x) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+        let (lo_y, hi_y) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+        let cx0 = lo_x.clamp(0.0, self.w);
+        let cx1 = hi_x.clamp(0.0, self.w);
+        let cy0 = lo_y.clamp(0.0, self.h);
+        let cy1 = hi_y.clamp(0.0, self.h);
+        if cx1 <= cx0 || cy1 <= cy0 {
+            return;
+        }
+        if cx0 < self.kx1 && cx1 > self.kx0 && cy0 < self.ky1 && cy1 > self.ky0 {
+            return;
+        }
+        self.out.push(Rect::new(cx0, cy0, cx1, cy1, [rgb[0], rgb[1], rgb[2], alpha]));
+    }
+
+    fn push_bolt_segment(
+        &mut self,
+        ax: f32,
+        ay: f32,
+        bx: f32,
+        by: f32,
+        outer_half: f32,
+        core_half: f32,
+        outer_a: u8,
+        core_a: u8,
+    ) {
+        let dx = (bx - ax).abs();
+        let dy = (by - ay).abs();
+        if dx >= dy {
+            let x0 = ax.min(bx) - outer_half * 0.5;
+            let x1 = ax.max(bx) + outer_half * 0.5;
+            let my = 0.5 * (ay + by);
+            self.push_rgb(x0, my - outer_half, x1, my + outer_half, FX_SHOCK_ARC_OUTER_RGB, outer_a);
+            self.push_rgb(x0, my - core_half, x1, my + core_half, FX_SHOCK_ARC_CORE_RGB, core_a);
+        } else {
+            let y0 = ay.min(by) - outer_half * 0.5;
+            let y1 = ay.max(by) + outer_half * 0.5;
+            let mx = 0.5 * (ax + bx);
+            self.push_rgb(mx - outer_half, y0, mx + outer_half, y1, FX_SHOCK_ARC_OUTER_RGB, outer_a);
+            self.push_rgb(mx - core_half, y0, mx + core_half, y1, FX_SHOCK_ARC_CORE_RGB, core_a);
+        }
+    }
+}
+
+/// Deterministic pseudo-wave in `[0.0, 1.0]` built strictly from `ow_core::num::sin_f64` (rule N3).
+fn fx_hash01(tick: f64, seed_a: f64, seed_b: f64) -> f32 {
+    let raw = sin_f64(tick * 12.9898 + seed_a * 78.233 + seed_b * 37.719) * 43_758.5453;
+    raw.rem_euclid(1.0) as f32
+}
+
+fn push_elemental_screen_fx_into(
+    out: &mut Vec<Rect>,
+    width: u32,
+    height: u32,
+    state: &ElementalScreenFxState,
+) {
+    if width < SCREEN_EDGE_FX_MIN_VIEWPORT_PX || height < SCREEN_EDGE_FX_MIN_VIEWPORT_PX {
+        return;
+    }
+    let clean = state.sanitized();
+    if !clean.is_active() {
+        return;
+    }
+
+    let t = f64::from(clean.time_sec);
+    let mut em = ScreenEdgeFxEmitter::new(out, width, height);
+
+    let fire_i = clean.channel(ScreenFeedbackElement::Fire).intensity;
+    if fire_i > ELEMENTAL_FX_CUTOFF {
+        emit_fire_edge_fx(&mut em, fire_i, t);
+    }
+    let shock_i = clean.channel(ScreenFeedbackElement::Shock).intensity;
+    if shock_i > ELEMENTAL_FX_CUTOFF {
+        emit_shock_edge_fx(&mut em, shock_i, t);
+    }
+    let corr_i = clean.channel(ScreenFeedbackElement::Corrosive).intensity;
+    if corr_i > ELEMENTAL_FX_CUTOFF {
+        emit_corrosive_edge_fx(&mut em, corr_i, t);
+    }
+    let slag_i = clean.channel(ScreenFeedbackElement::Slag).intensity;
+    if slag_i > ELEMENTAL_FX_CUTOFF {
+        emit_slag_edge_fx(&mut em, slag_i, t);
+    }
+    if clean.phaselock.is_active() {
+        emit_phaselock_siren_pulse_fx(&mut em, clean.phaselock, t);
+    }
+}
+
+/// Burn (`Fire`): rising warm orange/gold flickering flame tongues along bottom & side edges
+/// plus drifting upward embers (**UNVERIFIED** procedural host aesthetic).
+fn emit_fire_edge_fx(em: &mut ScreenEdgeFxEmitter<'_>, intensity: f32, t: f64) {
+    let (w, h) = (em.w, em.h);
+    let pulse = (0.86 + 0.14 * sin_f64(t * 11.4)) as f32;
+    let rim_h_outer = (h * 0.052 * (0.55 + 0.45 * intensity)).min(h * 0.065);
+    let rim_h_inner = (h * 0.022 * (0.55 + 0.45 * intensity)).min(h * 0.030);
+    let rim_w_outer = (w * 0.034 * (0.55 + 0.45 * intensity)).min(w * 0.045);
+    let rim_w_inner = (w * 0.014 * (0.55 + 0.45 * intensity)).min(w * 0.020);
+
+    // Warm base rim strips along bottom and lower side edges (6 rects).
+    em.push_rgb(0.0, h - rim_h_outer, w, h, FX_FIRE_RIM_RGB, scale_alpha(116, intensity * pulse));
+    em.push_rgb(0.0, h - rim_h_inner, w, h, FX_FIRE_OUTER_RGB, scale_alpha(154, intensity * pulse));
+    em.push_rgb(0.0, h * 0.14, rim_w_outer, h, FX_FIRE_RIM_RGB, scale_alpha(96, intensity * pulse));
+    em.push_rgb(0.0, h * 0.24, rim_w_inner, h, FX_FIRE_OUTER_RGB, scale_alpha(134, intensity * pulse));
+    em.push_rgb(
+        w - rim_w_outer,
+        h * 0.14,
+        w,
+        h,
+        FX_FIRE_RIM_RGB,
+        scale_alpha(96, intensity * pulse),
+    );
+    em.push_rgb(
+        w - rim_w_inner,
+        h * 0.24,
+        w,
+        h,
+        FX_FIRE_OUTER_RGB,
+        scale_alpha(134, intensity * pulse),
+    );
+
+    // 14 bottom rising flickering flame tongues, 3 tapering heat layers each (42 rects).
+    const BOTTOM_TONGUES: usize = 14;
+    let slot_w = w / (BOTTOM_TONGUES as f32);
+    for i in 0..BOTTOM_TONGUES {
+        let fi = i as f64;
+        let u = (i as f32 + 0.5) / (BOTTOM_TONGUES as f32);
+        let bx = w * (0.03 + 0.94 * u);
+        let w1 = 0.5 + 0.5 * sin_f64(t * 9.5 + fi * 1.73);
+        let w2 = 0.5 + 0.5 * sin_f64(t * 17.3 + fi * 3.11);
+        let flicker = (0.65 * w1 + 0.35 * w2) as f32;
+        let edge_boost = 0.78 + 0.22 * ((u - 0.5).abs() * 2.0);
+        let tongue_h = (h * (0.048 + 0.105 * flicker * edge_boost) * (0.48 + 0.52 * intensity))
+            .min(h * 0.165);
+        let base_w = (slot_w * (0.64 + 0.24 * flicker)).max(1.5);
+        let sway = (sin_f64(t * 7.8 + fi * 2.17) as f32) * base_w * 0.32;
+
+        let a_base = scale_alpha(168, intensity * (0.74 + 0.26 * flicker));
+        let a_mid = scale_alpha(196, intensity * (0.68 + 0.32 * flicker));
+        let a_tip = scale_alpha(224, intensity * (0.62 + 0.38 * flicker));
+
+        em.push_rgb(bx - base_w * 0.50, h - tongue_h * 0.48, bx + base_w * 0.50, h, FX_FIRE_OUTER_RGB, a_base);
+        let mid_x = bx + sway * 0.48;
+        em.push_rgb(
+            mid_x - base_w * 0.32,
+            h - tongue_h * 0.80,
+            mid_x + base_w * 0.32,
+            h - tongue_h * 0.36,
+            FX_FIRE_MID_RGB,
+            a_mid,
+        );
+        let tip_x = bx + sway;
+        em.push_rgb(
+            tip_x - base_w * 0.16,
+            h - tongue_h,
+            tip_x + base_w * 0.16,
+            h - tongue_h * 0.66,
+            FX_FIRE_GOLD_RGB,
+            a_tip,
+        );
+    }
+
+    // 6 left + 6 right rising flame tongues along the side edges, 2 layers each (24 rects).
+    const SIDE_TONGUES: usize = 6;
+    for side in 0..2usize {
+        let is_right = side == 1;
+        for i in 0..SIDE_TONGUES {
+            let fi = (side * SIDE_TONGUES + i) as f64;
+            let v = (i as f32 + 0.5) / (SIDE_TONGUES as f32);
+            let by = h * (0.24 + 0.70 * v);
+            let f1 = 0.5 + 0.5 * sin_f64(t * 10.2 + fi * 2.29);
+            let f2 = 0.5 + 0.5 * sin_f64(t * 16.4 + fi * 1.41);
+            let flicker = (0.62 * f1 + 0.38 * f2) as f32;
+            let reach = (w * (0.036 + 0.068 * flicker) * (0.48 + 0.52 * intensity)).min(w * 0.115);
+            let flame_h = (h * (0.055 + 0.035 * flicker)).max(2.0);
+            let rise = flame_h * (0.35 + 0.25 * flicker);
+
+            let a_outer = scale_alpha(154, intensity * (0.72 + 0.28 * flicker));
+            let a_core = scale_alpha(206, intensity * (0.65 + 0.35 * flicker));
+            if !is_right {
+                em.push_rgb(0.0, by - flame_h * 0.5, reach * 0.72, by + flame_h * 0.5, FX_FIRE_OUTER_RGB, a_outer);
+                em.push_rgb(
+                    reach * 0.28,
+                    by - flame_h * 0.34 - rise,
+                    reach,
+                    by + flame_h * 0.16 - rise,
+                    FX_FIRE_GOLD_RGB,
+                    a_core,
+                );
+            } else {
+                em.push_rgb(
+                    w - reach * 0.72,
+                    by - flame_h * 0.5,
+                    w,
+                    by + flame_h * 0.5,
+                    FX_FIRE_OUTER_RGB,
+                    a_outer,
+                );
+                em.push_rgb(
+                    w - reach,
+                    by - flame_h * 0.34 - rise,
+                    w - reach * 0.28,
+                    by + flame_h * 0.16 - rise,
+                    FX_FIRE_GOLD_RGB,
+                    a_core,
+                );
+            }
+        }
+    }
+
+    // 10 rising glowing ember sparks cycling upward along bottom and side rims (10 rects).
+    let ember_r = (w.min(h) * 0.0042).clamp(1.2, 5.0);
+    for i in 0..10usize {
+        let fi = i as f64;
+        let speed = 0.58 + 0.14 * ((i % 4) as f64);
+        let u = (t * speed + fi * 0.31).rem_euclid(1.0) as f32;
+        let fade = (sin_f64(f64::from(u) * std::f64::consts::PI) as f32).clamp(0.0, 1.0);
+        let a = scale_alpha(232, intensity * fade);
+        let drift = (sin_f64(t * 6.5 + fi * 2.4) as f32) * ember_r * 3.0;
+        let (ex, ey) = if i < 6 {
+            let bx = w * (0.08 + 0.84 * (i as f32 / 5.0)) + drift;
+            let by = h - (0.018 + 0.140 * u) * h;
+            (bx, by)
+        } else if i < 8 {
+            let bx = w * (0.025 + 0.070 * (0.5 + 0.5 * sin_f64(fi * 3.1) as f32)) + drift * 0.4;
+            let by = h * (0.90 - 0.56 * u);
+            (bx, by)
+        } else {
+            let bx = w * (0.975 - 0.070 * (0.5 + 0.5 * sin_f64(fi * 2.7) as f32)) + drift * 0.4;
+            let by = h * (0.90 - 0.56 * u);
+            (bx, by)
+        };
+        em.push_rgb(ex - ember_r, ey - ember_r, ex + ember_r, ey + ember_r, FX_FIRE_EMBER_RGB, a);
+    }
+}
+
+/// Shock (`Shock`): jagged high-frequency electric-cyan lightning arcs crackling along corners
+/// and screen edges (**UNVERIFIED** procedural host aesthetic).
+fn emit_shock_edge_fx(em: &mut ScreenEdgeFxEmitter<'_>, intensity: f32, t: f64) {
+    let (w, h) = (em.w, em.h);
+    let min_dim = w.min(h);
+    let tick = (t * 24.0).floor();
+    let buzz = (0.76 + 0.24 * sin_f64(t * 43.0)) as f32;
+    let rim_x = (w * 0.018 * (0.5 + 0.5 * intensity)).min(w * 0.024);
+    let rim_y = (h * 0.018 * (0.5 + 0.5 * intensity)).min(h * 0.024);
+
+    // Thin electric-cyan perimeter rim flash (4 rects).
+    let rim_a = scale_alpha(112, intensity * buzz);
+    em.push_rgb(0.0, 0.0, w, rim_y, FX_SHOCK_RIM_RGB, rim_a);
+    em.push_rgb(0.0, h - rim_y, w, h, FX_SHOCK_RIM_RGB, rim_a);
+    em.push_rgb(0.0, rim_y, rim_x, h - rim_y, FX_SHOCK_RIM_RGB, rim_a);
+    em.push_rgb(w - rim_x, rim_y, w, h - rim_y, FX_SHOCK_RIM_RGB, rim_a);
+
+    let outer_half = (min_dim * 0.0038).clamp(1.2, 6.0);
+    let core_half = (outer_half * 0.42).clamp(0.6, 2.8);
+
+    // 4 corner crackling lightning arcs, 6 alternating jagged segments × 2 layers each (48 rects).
+    let corners: [(f32, f32, f32, f32); 4] = [
+        (0.0, 0.0, 1.0, 1.0),
+        (w, 0.0, -1.0, 1.0),
+        (0.0, h, 1.0, -1.0),
+        (w, h, -1.0, -1.0),
+    ];
+    for (ci, &(sx, sy, ix, iy)) in corners.iter().enumerate() {
+        let cf = ci as f64;
+        let surge = 0.62 + 0.38 * fx_hash01(tick, cf + 1.0, 0.5);
+        let oa = scale_alpha(188, intensity * surge);
+        let ca = scale_alpha(244, intensity * surge);
+
+        let j0 = fx_hash01(tick, cf, 1.0);
+        let j1 = fx_hash01(tick, cf, 2.0);
+        let j2 = fx_hash01(tick, cf, 3.0);
+        let j3 = fx_hash01(tick, cf, 4.0);
+        let j4 = fx_hash01(tick, cf, 5.0);
+        let j5 = fx_hash01(tick, cf, 6.0);
+
+        let p0 = (sx + ix * w * 0.006, sy + iy * h * (0.112 + 0.032 * j0));
+        let p1 = (sx + ix * w * (0.032 + 0.022 * j1), p0.1);
+        let p2 = (p1.0, sy + iy * h * (0.072 + 0.026 * j2));
+        let p3 = (sx + ix * w * (0.074 + 0.028 * j3), p2.1);
+        let p4 = (p3.0, sy + iy * h * (0.030 + 0.022 * j4));
+        let p5 = (sx + ix * w * (0.114 + 0.030 * j5), p4.1);
+        let p6 = (p5.0, sy + iy * h * 0.006);
+
+        let pts = [p0, p1, p2, p3, p4, p5, p6];
+        for seg in 0..6usize {
+            em.push_bolt_segment(
+                pts[seg].0,
+                pts[seg].1,
+                pts[seg + 1].0,
+                pts[seg + 1].1,
+                outer_half,
+                core_half,
+                oa,
+                ca,
+            );
+        }
+
+        // 2 corner crackling node sparks per corner (8 rects total across 4 corners).
+        let spark_r = (outer_half * 1.35).clamp(1.5, 7.5);
+        let sa = scale_alpha(248, intensity * surge);
+        em.push_rgb(p2.0 - spark_r, p2.1 - spark_r, p2.0 + spark_r, p2.1 + spark_r, FX_SHOCK_SPARK_RGB, sa);
+        em.push_rgb(p4.0 - spark_r, p4.1 - spark_r, p4.0 + spark_r, p4.1 + spark_r, FX_SHOCK_SPARK_RGB, sa);
+    }
+
+    // 4 mid-edge lightning crackles (Top, Bottom, Left, Right), 4 jagged segments × 2 layers (32 rects).
+    for edge in 0..4usize {
+        let ef = (edge + 10) as f64;
+        let surge = 0.56 + 0.44 * fx_hash01(tick, ef, 0.25);
+        let oa = scale_alpha(172, intensity * surge);
+        let ca = scale_alpha(236, intensity * surge);
+        let span_shift = fx_hash01(tick, ef, 1.0);
+        let d1 = 0.018 + 0.044 * fx_hash01(tick, ef, 2.0);
+        let d2 = 0.022 + 0.050 * fx_hash01(tick, ef, 3.0);
+
+        let pts: [(f32, f32); 5] = match edge {
+            // Top edge
+            0 => {
+                let x_start = w * (0.24 + 0.28 * span_shift);
+                let step = w * 0.095;
+                [
+                    (x_start, h * 0.005),
+                    (x_start, h * d1),
+                    (x_start + step, h * d1),
+                    (x_start + step, h * d2),
+                    (x_start + step * 2.0, h * d2),
+                ]
+            }
+            // Bottom edge
+            1 => {
+                let x_start = w * (0.24 + 0.28 * span_shift);
+                let step = w * 0.095;
+                [
+                    (x_start, h * 0.995),
+                    (x_start, h * (1.0 - d1)),
+                    (x_start + step, h * (1.0 - d1)),
+                    (x_start + step, h * (1.0 - d2)),
+                    (x_start + step * 2.0, h * (1.0 - d2)),
+                ]
+            }
+            // Left edge
+            2 => {
+                let y_start = h * (0.24 + 0.28 * span_shift);
+                let step = h * 0.095;
+                [
+                    (w * 0.005, y_start),
+                    (w * d1, y_start),
+                    (w * d1, y_start + step),
+                    (w * d2, y_start + step),
+                    (w * d2, y_start + step * 2.0),
+                ]
+            }
+            // Right edge
+            _ => {
+                let y_start = h * (0.24 + 0.28 * span_shift);
+                let step = h * 0.095;
+                [
+                    (w * 0.995, y_start),
+                    (w * (1.0 - d1), y_start),
+                    (w * (1.0 - d1), y_start + step),
+                    (w * (1.0 - d2), y_start + step),
+                    (w * (1.0 - d2), y_start + step * 2.0),
+                ]
+            }
+        };
+
+        for seg in 0..4usize {
+            em.push_bolt_segment(
+                pts[seg].0,
+                pts[seg].1,
+                pts[seg + 1].0,
+                pts[seg + 1].1,
+                outer_half * 0.92,
+                core_half * 0.92,
+                oa,
+                ca,
+            );
+        }
+    }
+}
+
+/// Corrosive (`Corrosive`): bubbling toxic acid-green perimeter rim wisps, rising & popping
+/// bubbles, and hanging top drips (**UNVERIFIED** procedural host aesthetic).
+fn emit_corrosive_edge_fx(em: &mut ScreenEdgeFxEmitter<'_>, intensity: f32, t: f64) {
+    let (w, h) = (em.w, em.h);
+    let min_dim = w.min(h);
+    let scale_i = 0.50 + 0.50 * intensity;
+
+    // 4 edges × 2 undulating caustic rim bands (8 rects).
+    let wave_t = (0.82 + 0.18 * sin_f64(t * 3.6)) as f32;
+    let wave_b = (0.82 + 0.18 * sin_f64(t * 3.6 + 1.5)) as f32;
+    let wave_l = (0.82 + 0.18 * sin_f64(t * 3.6 + 3.0)) as f32;
+    let wave_r = (0.82 + 0.18 * sin_f64(t * 3.6 + 4.5)) as f32;
+
+    let top_d = (h * 0.044 * scale_i * wave_t).min(h * 0.055);
+    let bot_d = (h * 0.052 * scale_i * wave_b).min(h * 0.062);
+    let left_d = (w * 0.040 * scale_i * wave_l).min(w * 0.052);
+    let right_d = (w * 0.040 * scale_i * wave_r).min(w * 0.052);
+
+    let a_outer = scale_alpha(108, intensity);
+    let a_inner = scale_alpha(148, intensity);
+    em.push_rgb(0.0, 0.0, w, top_d, FX_CORROSIVE_SLUDGE_RGB, a_outer);
+    em.push_rgb(0.0, 0.0, w, top_d * 0.45, FX_CORROSIVE_BUBBLE_RGB, a_inner);
+    em.push_rgb(0.0, h - bot_d, w, h, FX_CORROSIVE_SLUDGE_RGB, a_outer);
+    em.push_rgb(0.0, h - bot_d * 0.45, w, h, FX_CORROSIVE_BUBBLE_RGB, a_inner);
+    em.push_rgb(0.0, top_d, left_d, h - bot_d, FX_CORROSIVE_SLUDGE_RGB, a_outer);
+    em.push_rgb(0.0, top_d, left_d * 0.45, h - bot_d, FX_CORROSIVE_BUBBLE_RGB, a_inner);
+    em.push_rgb(w - right_d, top_d, w, h - bot_d, FX_CORROSIVE_SLUDGE_RGB, a_outer);
+    em.push_rgb(w - right_d * 0.45, top_d, w, h - bot_d, FX_CORROSIVE_BUBBLE_RGB, a_inner);
+
+    // 12 bottom rising-and-popping toxic acid bubbles, 3 rects each (36 rects).
+    for i in 0..12usize {
+        let fi = i as f64;
+        let speed = 0.42 + 0.11 * ((i % 4) as f64);
+        let u = (t * speed + fi * 0.29).rem_euclid(1.0) as f32;
+        let pop = (sin_f64(f64::from(u) * std::f64::consts::PI) as f32).clamp(0.0, 1.0);
+        let r = (min_dim * (0.008 + 0.015 * pop) * scale_i).max(1.2).min(h * 0.030);
+        let ring = (r + (min_dim * 0.0022).clamp(0.8, 3.0)).min(h * 0.036);
+        let bx = w * (0.05 + 0.90 * (i as f32 / 11.0))
+            + (sin_f64(t * 2.6 + fi * 1.9) as f32) * r * 0.8;
+        let by = h - (0.014 + 0.118 * u) * h;
+
+        let a_ring = scale_alpha(178, intensity * pop);
+        let a_body = scale_alpha(206, intensity * pop);
+        let a_glint = scale_alpha(238, intensity * pop);
+        em.push_rgb(bx - ring, by - ring, bx + ring, by + ring, FX_CORROSIVE_RING_RGB, a_ring);
+        em.push_rgb(bx - r, by - r, bx + r, by + r, FX_CORROSIVE_BUBBLE_RGB, a_body);
+        let gr = (r * 0.36).max(0.8);
+        em.push_rgb(
+            bx - r * 0.55,
+            by - r * 0.55,
+            bx - r * 0.55 + gr * 2.0,
+            by - r * 0.55 + gr * 2.0,
+            FX_CORROSIVE_GLINT_RGB,
+            a_glint,
+        );
+    }
+
+    // 6 left + 6 right side bubbling acid wisps, 2 rects each (24 rects).
+    for side in 0..2usize {
+        let is_right = side == 1;
+        for i in 0..6usize {
+            let fi = (side * 6 + i) as f64;
+            let speed = 0.36 + 0.10 * ((i % 3) as f64);
+            let u = (t * speed + fi * 0.37).rem_euclid(1.0) as f32;
+            let pop = (sin_f64(f64::from(u) * std::f64::consts::PI) as f32).clamp(0.0, 1.0);
+            let r = (min_dim * (0.007 + 0.013 * pop) * scale_i).max(1.2).min(w * 0.026);
+            let offset_x = w * (0.014 + 0.068 * (0.5 + 0.5 * sin_f64(fi * 2.1 + t * 1.8) as f32));
+            let bx = if !is_right { offset_x } else { w - offset_x };
+            let by = h * (0.88 - 0.68 * u);
+            let a_body = scale_alpha(192, intensity * pop);
+            let a_glint = scale_alpha(230, intensity * pop);
+            em.push_rgb(bx - r, by - r, bx + r, by + r, FX_CORROSIVE_BUBBLE_RGB, a_body);
+            let gr = (r * 0.38).max(0.8);
+            em.push_rgb(
+                bx - r * 0.45,
+                by - r * 0.45,
+                bx - r * 0.45 + gr * 1.8,
+                by - r * 0.45 + gr * 1.8,
+                FX_CORROSIVE_GLINT_RGB,
+                a_glint,
+            );
+        }
+    }
+
+    // 8 top-edge hanging corrosive drips (stalk + glistening bead = 16 rects).
+    for i in 0..8usize {
+        let fi = i as f64;
+        let cycle = (t * (0.34 + 0.07 * ((i % 3) as f64)) + fi * 0.43).rem_euclid(1.0) as f32;
+        let stretch = (0.35 + 0.65 * cycle) * scale_i;
+        let drip_len = (h * (0.032 + 0.074 * stretch)).min(h * 0.110);
+        let stalk_half = (w * 0.0038).clamp(1.0, 5.5);
+        let bead_r = (stalk_half * 1.75).clamp(1.6, 9.0);
+        let dx = w * (0.07 + 0.86 * (i as f32 / 7.0));
+        let fade = (1.0 - (cycle - 0.82).max(0.0) / 0.18).clamp(0.0, 1.0);
+        em.push_rgb(
+            dx - stalk_half,
+            0.0,
+            dx + stalk_half,
+            drip_len,
+            FX_CORROSIVE_BUBBLE_RGB,
+            scale_alpha(170, intensity * fade),
+        );
+        em.push_rgb(
+            dx - bead_r,
+            drip_len - bead_r * 0.6,
+            dx + bead_r,
+            drip_len + bead_r * 1.1,
+            FX_CORROSIVE_GLINT_RGB,
+            scale_alpha(222, intensity * fade),
+        );
+    }
+}
+
+/// Slag (`Slag`): deep violet-purple crystal rim veins radiating inward from corners and
+/// perimeter anchors (**UNVERIFIED** procedural host aesthetic).
+fn emit_slag_edge_fx(em: &mut ScreenEdgeFxEmitter<'_>, intensity: f32, t: f64) {
+    let (w, h) = (em.w, em.h);
+    let min_dim = w.min(h);
+    let scale_i = 0.50 + 0.50 * intensity;
+    let pulse = (0.84 + 0.16 * sin_f64(t * 2.8)) as f32;
+
+    // 4 edges × 2 deep violet-purple rim crystal washes (8 rects).
+    let rim_x = (w * 0.044 * scale_i).min(w * 0.054);
+    let rim_y = (h * 0.044 * scale_i).min(h * 0.054);
+    let a_outer = scale_alpha(118, intensity * pulse);
+    let a_inner = scale_alpha(154, intensity * pulse);
+    em.push_rgb(0.0, 0.0, w, rim_y, FX_SLAG_RIM_RGB, a_outer);
+    em.push_rgb(0.0, 0.0, w, rim_y * 0.42, FX_SLAG_CRYSTAL_RGB, a_inner);
+    em.push_rgb(0.0, h - rim_y, w, h, FX_SLAG_RIM_RGB, a_outer);
+    em.push_rgb(0.0, h - rim_y * 0.42, w, h, FX_SLAG_CRYSTAL_RGB, a_inner);
+    em.push_rgb(0.0, rim_y, rim_x, h - rim_y, FX_SLAG_RIM_RGB, a_outer);
+    em.push_rgb(0.0, rim_y, rim_x * 0.42, h - rim_y, FX_SLAG_CRYSTAL_RGB, a_inner);
+    em.push_rgb(w - rim_x, rim_y, w, h - rim_y, FX_SLAG_RIM_RGB, a_outer);
+    em.push_rgb(w - rim_x * 0.42, rim_y, w, h - rim_y, FX_SLAG_CRYSTAL_RGB, a_inner);
+
+    // 4 corner faceted crystal clusters: 3 stepped shards × 2 layers each (24 rects).
+    let corners: [(f32, f32, f32, f32); 4] = [
+        (0.0, 0.0, 1.0, 1.0),
+        (w, 0.0, -1.0, 1.0),
+        (0.0, h, 1.0, -1.0),
+        (w, h, -1.0, -1.0),
+    ];
+    for (ci, &(sx, sy, ix, iy)) in corners.iter().enumerate() {
+        let cf = ci as f64;
+        for step in 0..3usize {
+            let sf = step as f32;
+            let shimmer = (0.68 + 0.32 * sin_f64(t * 3.1 + cf * 1.57 + f64::from(sf) * 0.95)) as f32;
+            let depth_x = w * (0.030 + sf * 0.036 + 0.010 * shimmer) * scale_i;
+            let depth_y = h * (0.030 + sf * 0.036 + 0.010 * shimmer) * scale_i;
+            let half_x = (w * (0.030 - sf * 0.007)).max(2.0);
+            let half_y = (h * (0.026 - sf * 0.006)).max(2.0);
+            let cx = sx + ix * depth_x.min(w * 0.132);
+            let cy = sy + iy * depth_y.min(h * 0.132);
+
+            let a_body = scale_alpha(178, intensity * shimmer);
+            let a_vein = scale_alpha(224, intensity * shimmer);
+            em.push_rgb(cx - half_x, cy - half_y, cx + half_x, cy + half_y, FX_SLAG_CRYSTAL_RGB, a_body);
+            em.push_rgb(
+                cx - half_x * 0.42,
+                cy - half_y * 0.42,
+                cx + half_x * 0.42,
+                cy + half_y * 0.42,
+                FX_SLAG_VEIN_RGB,
+                a_vein,
+            );
+        }
+    }
+
+    // 12 perimeter crystal veins (3 Top, 3 Bottom, 3 Left, 3 Right), 3 tapered segments each (36 rects).
+    let anchors = [0.22_f32, 0.50, 0.78];
+    for edge in 0..4usize {
+        for (ai, &anchor) in anchors.iter().enumerate() {
+            let v_idx = edge * 3 + ai;
+            let vf = v_idx as f64;
+            let shimmer = (0.64 + 0.36 * sin_f64(t * 2.9 + vf * 1.37)) as f32;
+            let max_depth_frac = (0.075 + 0.058 * shimmer) * scale_i;
+            let jog_sign = if v_idx % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+
+            for seg in 0..3usize {
+                let f0 = (seg as f32) / 3.0;
+                let f1 = ((seg + 1) as f32) / 3.0;
+                let width_scale = 1.0 - 0.30 * (seg as f32);
+                let col = if seg == 2 { FX_SLAG_VEIN_RGB } else { FX_SLAG_CRYSTAL_RGB };
+                let a = scale_alpha(if seg == 2 { 222 } else { 176 }, intensity * shimmer);
+
+                match edge {
+                    // Top crystal vein jutting down
+                    0 => {
+                        let d0 = (h * max_depth_frac * f0).min(h * 0.145);
+                        let d1 = (h * max_depth_frac * f1).min(h * 0.145);
+                        let half = (w * 0.015 * width_scale).max(1.2);
+                        let cx = w * anchor + jog_sign * (seg as f32) * half * 0.65;
+                        em.push_rgb(cx - half, d0, cx + half, d1, col, a);
+                    }
+                    // Bottom crystal vein jutting up
+                    1 => {
+                        let d0 = (h * max_depth_frac * f0).min(h * 0.145);
+                        let d1 = (h * max_depth_frac * f1).min(h * 0.145);
+                        let half = (w * 0.015 * width_scale).max(1.2);
+                        let cx = w * anchor + jog_sign * (seg as f32) * half * 0.65;
+                        em.push_rgb(cx - half, h - d1, cx + half, h - d0, col, a);
+                    }
+                    // Left crystal vein jutting right
+                    2 => {
+                        let d0 = (w * max_depth_frac * f0).min(w * 0.145);
+                        let d1 = (w * max_depth_frac * f1).min(w * 0.145);
+                        let half = (h * 0.018 * width_scale).max(1.2);
+                        let cy = h * anchor + jog_sign * (seg as f32) * half * 0.65;
+                        em.push_rgb(d0, cy - half, d1, cy + half, col, a);
+                    }
+                    // Right crystal vein jutting left
+                    _ => {
+                        let d0 = (w * max_depth_frac * f0).min(w * 0.145);
+                        let d1 = (w * max_depth_frac * f1).min(w * 0.145);
+                        let half = (h * 0.018 * width_scale).max(1.2);
+                        let cy = h * anchor + jog_sign * (seg as f32) * half * 0.65;
+                        em.push_rgb(w - d1, cy - half, w - d0, cy + half, col, a);
+                    }
+                }
+            }
+        }
+    }
+
+    // 8 crystalline lavender glints pulsing along the perimeter veins (8 rects).
+    let glint_r = (min_dim * 0.0055).clamp(1.2, 6.5);
+    for i in 0..8usize {
+        let fi = i as f64;
+        let pulse_g = (0.5 + 0.5 * sin_f64(t * 4.4 + fi * 1.93)) as f32;
+        let a = scale_alpha(236, intensity * pulse_g);
+        let travel = 0.030 + 0.085 * pulse_g;
+        let (gx, gy) = match i % 4 {
+            0 => (w * (0.16 + 0.34 * ((i / 4) as f32)), h * travel),
+            1 => (w * (0.84 - 0.34 * ((i / 4) as f32)), h * (1.0 - travel)),
+            2 => (w * travel, h * (0.24 + 0.44 * ((i / 4) as f32))),
+            _ => (w * (1.0 - travel), h * (0.76 - 0.44 * ((i / 4) as f32))),
+        };
+        em.push_rgb(gx - glint_r, gy - glint_r, gx + glint_r, gy + glint_r, FX_SLAG_GLINT_RGB, a);
+    }
+}
+
+/// Phaselock Siren Pulse: rhythmic violet/magenta radial perimeter shimmer framing Maya's screen
+/// while Phaselock is active (**UNVERIFIED** procedural host aesthetic).
+fn emit_phaselock_siren_pulse_fx(
+    em: &mut ScreenEdgeFxEmitter<'_>,
+    pl: PhaselockEdgePulseState,
+    t: f64,
+) {
+    let (w, h) = (em.w, em.h);
+    let intensity = pl.intensity.clamp(0.0, 1.0);
+    let breath = 0.56 + 0.44 * pl.pulse_wave.clamp(0.0, 1.0);
+    let urgent = if pl.active && pl.remaining_frac > 0.0 && pl.remaining_frac < 0.25 {
+        (0.86 + 0.14 * (0.5 + 0.5 * sin_f64(t * 18.0))) as f32
+    } else {
+        1.0
+    };
+    let eff = (intensity * breath * urgent).clamp(0.0, 1.0);
+
+    // 4 edges × 2 rhythmic violet/magenta Siren perimeter frame bands (8 rects).
+    let halo_x = (w * (0.022 + 0.028 * breath) * (0.5 + 0.5 * intensity)).min(w * 0.056);
+    let halo_y = (h * (0.022 + 0.028 * breath) * (0.5 + 0.5 * intensity)).min(h * 0.056);
+    let core_x = (halo_x * 0.42).min(w * 0.026);
+    let core_y = (halo_y * 0.42).min(h * 0.026);
+
+    let a_halo = scale_alpha(122, eff);
+    let a_core = scale_alpha(168, eff);
+    em.push_rgb(0.0, 0.0, w, halo_y, FX_PHASELOCK_HALO_RGB, a_halo);
+    em.push_rgb(0.0, 0.0, w, core_y, FX_PHASELOCK_PULSE_RGB, a_core);
+    em.push_rgb(0.0, h - halo_y, w, h, FX_PHASELOCK_HALO_RGB, a_halo);
+    em.push_rgb(0.0, h - core_y, w, h, FX_PHASELOCK_PULSE_RGB, a_core);
+    em.push_rgb(0.0, halo_y, halo_x, h - halo_y, FX_PHASELOCK_HALO_RGB, a_halo);
+    em.push_rgb(0.0, halo_y, core_x, h - halo_y, FX_PHASELOCK_PULSE_RGB, a_core);
+    em.push_rgb(w - halo_x, halo_y, w, h - halo_y, FX_PHASELOCK_HALO_RGB, a_halo);
+    em.push_rgb(w - core_x, halo_y, w, h - halo_y, FX_PHASELOCK_PULSE_RGB, a_core);
+
+    // 40 clockwise traveling radial harmonic shimmer petals (12 top, 8 right, 12 bottom, 8 left)
+    // × 2 layers (magenta body + incandescent pink-violet crest = 80 rects).
+    let phase_f = f64::from(pl.phase_cycle);
+    let radial_wave = |ang_norm: f64| -> f32 {
+        (0.5 + 0.5 * sin_f64((ang_norm * 2.0 - phase_f) * std::f64::consts::TAU + t * 2.4)) as f32
+    };
+
+    const H_SEGMENTS: usize = 12;
+    const V_SEGMENTS: usize = 8;
+    let h_span_w = (w * 0.88) / (H_SEGMENTS as f32);
+    let v_span_h = (h * 0.76) / (V_SEGMENTS as f32);
+
+    // Top 12 petals (`ang_norm` in `0.00..0.30`).
+    for i in 0..H_SEGMENTS {
+        let u = (i as f32 + 0.5) / (H_SEGMENTS as f32);
+        let wave = radial_wave(0.30 * f64::from(u));
+        let depth = (h * (0.022 + 0.096 * (0.35 + 0.65 * wave) * breath) * (0.45 + 0.55 * intensity))
+            .min(h * 0.145);
+        let cx = w * (0.06 + 0.88 * u);
+        let half_w = (h_span_w * (0.28 + 0.16 * wave)).max(1.2);
+        let a_body = scale_alpha(152, eff * (0.62 + 0.38 * wave));
+        let a_crest = scale_alpha(228, eff * (0.55 + 0.45 * wave));
+        em.push_rgb(cx - half_w, 0.0, cx + half_w, depth, FX_PHASELOCK_PULSE_RGB, a_body);
+        em.push_rgb(
+            cx - half_w * 0.68,
+            (depth * 0.72).max(0.0),
+            cx + half_w * 0.68,
+            depth,
+            FX_PHASELOCK_CREST_RGB,
+            a_crest,
+        );
+    }
+
+    // Bottom 12 petals (`ang_norm` in `0.50..0.80`, progressing right-to-left clockwise).
+    for i in 0..H_SEGMENTS {
+        let u = (i as f32 + 0.5) / (H_SEGMENTS as f32);
+        let wave = radial_wave(0.50 + 0.30 * f64::from(1.0 - u));
+        let depth = (h * (0.022 + 0.096 * (0.35 + 0.65 * wave) * breath) * (0.45 + 0.55 * intensity))
+            .min(h * 0.145);
+        let cx = w * (0.06 + 0.88 * u);
+        let half_w = (h_span_w * (0.28 + 0.16 * wave)).max(1.2);
+        let a_body = scale_alpha(152, eff * (0.62 + 0.38 * wave));
+        let a_crest = scale_alpha(228, eff * (0.55 + 0.45 * wave));
+        em.push_rgb(cx - half_w, h - depth, cx + half_w, h, FX_PHASELOCK_PULSE_RGB, a_body);
+        em.push_rgb(
+            cx - half_w * 0.68,
+            h - depth,
+            cx + half_w * 0.68,
+            (h - depth * 0.72).min(h),
+            FX_PHASELOCK_CREST_RGB,
+            a_crest,
+        );
+    }
+
+    // Right 8 petals (`ang_norm` in `0.30..0.50`).
+    for i in 0..V_SEGMENTS {
+        let v = (i as f32 + 0.5) / (V_SEGMENTS as f32);
+        let wave = radial_wave(0.30 + 0.20 * f64::from(v));
+        let depth = (w * (0.022 + 0.096 * (0.35 + 0.65 * wave) * breath) * (0.45 + 0.55 * intensity))
+            .min(w * 0.145);
+        let cy = h * (0.12 + 0.76 * v);
+        let half_h = (v_span_h * (0.28 + 0.16 * wave)).max(1.2);
+        let a_body = scale_alpha(152, eff * (0.62 + 0.38 * wave));
+        let a_crest = scale_alpha(228, eff * (0.55 + 0.45 * wave));
+        em.push_rgb(w - depth, cy - half_h, w, cy + half_h, FX_PHASELOCK_PULSE_RGB, a_body);
+        em.push_rgb(
+            w - depth,
+            cy - half_h * 0.68,
+            (w - depth * 0.72).min(w),
+            cy + half_h * 0.68,
+            FX_PHASELOCK_CREST_RGB,
+            a_crest,
+        );
+    }
+
+    // Left 8 petals (`ang_norm` in `0.80..1.00`, progressing bottom-to-top clockwise).
+    for i in 0..V_SEGMENTS {
+        let v = (i as f32 + 0.5) / (V_SEGMENTS as f32);
+        let wave = radial_wave(0.80 + 0.20 * f64::from(1.0 - v));
+        let depth = (w * (0.022 + 0.096 * (0.35 + 0.65 * wave) * breath) * (0.45 + 0.55 * intensity))
+            .min(w * 0.145);
+        let cy = h * (0.12 + 0.76 * v);
+        let half_h = (v_span_h * (0.28 + 0.16 * wave)).max(1.2);
+        let a_body = scale_alpha(152, eff * (0.62 + 0.38 * wave));
+        let a_crest = scale_alpha(228, eff * (0.55 + 0.45 * wave));
+        em.push_rgb(0.0, cy - half_h, depth, cy + half_h, FX_PHASELOCK_PULSE_RGB, a_body);
+        em.push_rgb(
+            (depth * 0.72).max(0.0),
+            cy - half_h * 0.68,
+            depth,
+            cy + half_h * 0.68,
+            FX_PHASELOCK_CREST_RGB,
+            a_crest,
+        );
+    }
+
+    // 4 corner radial Siren crest bursts, 3 stepped rays each (12 rects).
+    let corners: [(f32, f32, f32, f32); 4] = [
+        (0.0, 0.0, 1.0, 1.0),
+        (w, 0.0, -1.0, 1.0),
+        (0.0, h, 1.0, -1.0),
+        (w, h, -1.0, -1.0),
+    ];
+    for (ci, &(sx, sy, ix, iy)) in corners.iter().enumerate() {
+        let c_wave = radial_wave(0.25 * (ci as f64));
+        for step in 0..3usize {
+            let sf = step as f32;
+            let reach_x = (w * (0.024 + sf * 0.036) * (0.72 + 0.28 * breath)).min(w * 0.135);
+            let reach_y = (h * (0.024 + sf * 0.036) * (0.72 + 0.28 * breath)).min(h * 0.135);
+            let half_x = (w * (0.018 - sf * 0.004)).max(1.4);
+            let half_y = (h * (0.018 - sf * 0.004)).max(1.4);
+            let cx = sx + ix * reach_x;
+            let cy = sy + iy * reach_y;
+            let col = if step == 2 { FX_PHASELOCK_CREST_RGB } else { FX_PHASELOCK_PULSE_RGB };
+            let a = scale_alpha(if step == 2 { 236 } else { 184 }, eff * (0.65 + 0.35 * c_wave));
+            em.push_rgb(cx - half_x, cy - half_y, cx + half_x, cy + half_y, col, a);
+        }
+    }
 }
 
 /// Builds floating `+XP` kill popups near the bottom-center XP bar and an optional celebratory
@@ -10428,5 +11331,45 @@ mod wf1_scope_driver_tests {
         // `fit_text` borrows zero-alloc when fitting and truncates with `...` when overflowing.
         assert!(matches!(fit_text("Synth Short", 24), Cow::Borrowed("Synth Short")));
         assert_eq!(fit_text("Synth Overflowing Label Text", 10).as_ref(), "Synth O...");
+    }
+
+    #[test]
+    fn wave9_elemental_screen_fx_keepout_bounds_motion_and_inactive_zero_rects() {
+        // Inactive state emits exact 0 rects.
+        assert!(rects_elemental_screen_fx(1280, 720, &ElementalScreenFxState::inactive()).is_empty());
+
+        // Degenerate tiny / zero viewports emit 0 rects safely without panic.
+        let full = ElementalScreenFxState::inactive()
+            .with_element(ScreenFeedbackElement::Fire, 1.0, 1.0)
+            .with_element(ScreenFeedbackElement::Shock, 1.0, 1.0)
+            .with_element(ScreenFeedbackElement::Corrosive, 1.0, 1.0)
+            .with_element(ScreenFeedbackElement::Slag, 1.0, 1.0)
+            .with_phaselock(1.0, 0.8, 0.25)
+            .with_time_sec(0.42);
+        for (w, h) in [(0, 0), (0, 720), (1280, 0), (1, 1), (4, 4)] {
+            assert!(rects_elemental_screen_fx(w, h, &full).is_empty());
+        }
+
+        // Combined all-4-elements + Phaselock stays strictly bounded and clears middle 55% x 55%.
+        for (w, h) in [(1280, 720), (3840, 2160)] {
+            let rs = rects_elemental_screen_fx(w, h, &full);
+            assert!(!rs.is_empty());
+            assert!(rs.len() <= MAX_ELEMENTAL_SCREEN_FX_RECTS);
+            for r in &rs {
+                assert!(r.x0.is_finite() && r.y0.is_finite() && r.x1.is_finite() && r.y1.is_finite());
+                assert!(r.x0 >= 0.0 && r.y0 >= 0.0 && r.x1 <= w as f32 && r.y1 <= h as f32);
+                assert!(r.x1 > r.x0 && r.y1 > r.y0);
+                assert!(!rect_overlaps_center_keepout(r, w, h));
+            }
+        }
+
+        // OverlayRenderer::push_elemental_screen_fx matches rects_elemental_screen_fx without clobbering prefix.
+        let prefix = Rect::new(2.0, 2.0, 6.0, 6.0, [255, 255, 255, 255]);
+        let mut renderer = OverlayRenderer::with_capacity(512);
+        renderer.push_rect(prefix);
+        renderer.push_elemental_screen_fx((1280, 720), &full);
+        let mut expected = vec![prefix];
+        expected.extend(rects_elemental_screen_fx(1280, 720, &full));
+        assert_eq!(renderer.rects(), expected.as_slice());
     }
 }

@@ -611,6 +611,9 @@ const _: fn() = || {
     is_send::<HealthGateTimer>();
     is_send::<ScreenFeedbackElement>();
     is_send::<CombatVignetteOutput>();
+    is_send::<ElementalAfflictionChannel>();
+    is_send::<PhaselockEdgePulseState>();
+    is_send::<ElementalScreenFxState>();
     is_send::<CombatScreenFeedbackState>();
 };
 
@@ -656,6 +659,23 @@ pub const COMBAT_ELEMENT_CORROSIVE_SEC: f32 = 2.6;
 pub const COMBAT_ELEMENT_SLAG_SEC: f32 = 3.0;
 /// Maximum lingering elemental screen-rim vignette alpha (**UNVERIFIED**).
 pub const COMBAT_ELEMENT_MAX_ALPHA: f32 = 0.52;
+/// Cutoff below which elemental affliction or Phaselock edge-pulse intensity snaps cleanly to `0.0`
+/// (**UNVERIFIED** host rendering threshold; Wave 9B #5).
+pub const ELEMENTAL_FX_CUTOFF: f32 = 1e-4;
+/// Rhythmic Siren radial perimeter shimmer frequency in Hz while Maya's Phaselock is active
+/// (**UNVERIFIED** procedural host aesthetic; Wave 9B #5).
+pub const PHASELOCK_PULSE_HZ: f32 = 1.85;
+/// Attack ramp duration in seconds when Maya's Phaselock edge shimmer activates (**UNVERIFIED**).
+pub const PHASELOCK_PULSE_RAMP_IN_SEC: f32 = 0.14;
+/// Smooth decay duration in seconds when Maya's Phaselock ends so shimmer dissolves cleanly to `0.0`
+/// (**UNVERIFIED**).
+pub const PHASELOCK_PULSE_DECAY_SEC: f32 = 0.40;
+/// Immediate activation floor for Maya's Phaselock edge shimmer so the first frame of activation is
+/// visible before full ramp-in (**UNVERIFIED**).
+pub const PHASELOCK_ACTIVATION_FLOOR: f32 = 0.35;
+/// Wrap period (24 hours in seconds) keeping the monotonic screen-edge FX clock finite and precise
+/// over arbitrarily long sessions (**UNVERIFIED** host guard).
+const FX_CLOCK_WRAP_SEC: f64 = 86_400.0;
 /// BL2 iconic non-pit Health Gate sliver fraction (`max(1.0, max_hp * 0.01)`; **UNVERIFIED** host stand-in).
 pub const BL2_HEALTH_GATE_SLIVER_FRAC: f32 = 0.01;
 /// Brief BL2 Health Gate invulnerability window in seconds (**UNVERIFIED** host stand-in).
@@ -971,10 +991,266 @@ impl CombatVignetteOutput {
     }
 }
 
+/// Animated screen-edge affliction channel descriptor for a single [`ScreenFeedbackElement`]
+/// (Wave 9B #5; **UNVERIFIED** procedural host aesthetic; AI-assisted (Antigravity / remote zuhuPC worker)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElementalAfflictionChannel {
+    /// Elemental channel (`Fire`, `Shock`, `Corrosive`, or `Slag`).
+    pub element: ScreenFeedbackElement,
+    /// Current normalized affliction intensity in `0.0..=1.0` (`0.0` when inactive).
+    pub intensity: f32,
+    /// Remaining affliction timer fraction in `0.0..=1.0` (`0.0` when inactive).
+    pub remaining_frac: f32,
+    /// Remaining affliction duration in seconds (`0.0` when inactive).
+    pub remaining_sec: f32,
+}
+
+impl ElementalAfflictionChannel {
+    /// Creates an inactive (`0.0`) affliction channel for `element`.
+    pub const fn inactive(element: ScreenFeedbackElement) -> Self {
+        Self {
+            element,
+            intensity: 0.0,
+            remaining_frac: 0.0,
+            remaining_sec: 0.0,
+        }
+    }
+
+    /// Returns `true` when this channel's finite intensity exceeds [`ELEMENTAL_FX_CUTOFF`].
+    pub fn is_active(&self) -> bool {
+        self.intensity.is_finite() && self.intensity > ELEMENTAL_FX_CUTOFF
+    }
+
+    /// Returns a finite, range-clamped copy whose sub-cutoff or non-finite values snap to `0.0`.
+    pub fn sanitized(self) -> Self {
+        if !self.intensity.is_finite() || self.intensity <= ELEMENTAL_FX_CUTOFF {
+            return Self::inactive(self.element);
+        }
+        let intensity = self.intensity.clamp(0.0, 1.0);
+        let remaining_frac = if self.remaining_frac.is_finite() && self.remaining_frac >= 0.0 {
+            self.remaining_frac.clamp(0.0, 1.0)
+        } else {
+            intensity
+        };
+        let remaining_sec = if self.remaining_sec.is_finite() && self.remaining_sec > 0.0 {
+            self.remaining_sec.min(MAX_DOWN_TIMING_SEC)
+        } else {
+            0.0
+        };
+        Self {
+            element: self.element,
+            intensity,
+            remaining_frac,
+            remaining_sec,
+        }
+    }
+}
+
+/// Animated Siren radial screen-edge shimmer descriptor while Maya's Phaselock is active
+/// (Wave 9B #5; **UNVERIFIED** procedural host aesthetic; AI-assisted (Antigravity / remote zuhuPC worker)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhaselockEdgePulseState {
+    /// `true` while Maya's Phaselock is actively holding a target.
+    pub active: bool,
+    /// Overall shimmer envelope intensity in `0.0..=1.0` (ramps in quickly, decays cleanly to `0.0`).
+    pub intensity: f32,
+    /// Rhythmic Siren pulse modulation in `0.0..=1.0` (`0.0` when inactive).
+    pub pulse_wave: f32,
+    /// Normalized remaining Phaselock duration fraction in `0.0..=1.0` (`0.0` when inactive).
+    pub remaining_frac: f32,
+    /// Normalized radial pulse phase cycle in `[0.0, 1.0)`.
+    pub phase_cycle: f32,
+}
+
+impl Default for PhaselockEdgePulseState {
+    fn default() -> Self {
+        Self::inactive()
+    }
+}
+
+impl PhaselockEdgePulseState {
+    /// Creates an inactive (`0.0`) Phaselock edge-pulse state.
+    pub const fn inactive() -> Self {
+        Self {
+            active: false,
+            intensity: 0.0,
+            pulse_wave: 0.0,
+            remaining_frac: 0.0,
+            phase_cycle: 0.0,
+        }
+    }
+
+    /// Returns `true` when the finite Phaselock shimmer intensity exceeds [`ELEMENTAL_FX_CUTOFF`].
+    pub fn is_active(&self) -> bool {
+        self.intensity.is_finite() && self.intensity > ELEMENTAL_FX_CUTOFF
+    }
+
+    /// Returns a finite, range-clamped copy whose sub-cutoff or non-finite values snap to `0.0`.
+    pub fn sanitized(self) -> Self {
+        if !self.intensity.is_finite() || self.intensity <= ELEMENTAL_FX_CUTOFF {
+            return Self::inactive();
+        }
+        let intensity = self.intensity.clamp(0.0, 1.0);
+        let pulse_wave = if self.pulse_wave.is_finite() {
+            self.pulse_wave.clamp(0.0, 1.0)
+        } else {
+            0.5
+        };
+        let remaining_frac = if self.remaining_frac.is_finite() {
+            self.remaining_frac.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let phase_cycle = if self.phase_cycle.is_finite() {
+            (f64::from(self.phase_cycle).rem_euclid(1.0)) as f32
+        } else {
+            0.0
+        };
+        Self {
+            active: self.active,
+            intensity,
+            pulse_wave,
+            remaining_frac,
+            phase_cycle,
+        }
+    }
+}
+
+/// Per-frame animated elemental affliction (`Fire`/`Shock`/`Corrosive`/`Slag`) plus Maya Phaselock
+/// Siren radial perimeter shimmer descriptor produced by [`CombatScreenFeedbackState::screen_fx_state`]
+/// for [`crate::overlay::rects_elemental_screen_fx`] (Wave 9B #5; **UNVERIFIED** procedural host
+/// aesthetics; AI-assisted (Antigravity / remote zuhuPC worker)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElementalScreenFxState {
+    /// Per-element channels in [`ScreenFeedbackElement::ALL`] slot order (`Fire`, `Shock`, `Corrosive`, `Slag`).
+    pub channels: [ElementalAfflictionChannel; 4],
+    /// Maya's Phaselock Siren radial perimeter shimmer state.
+    pub phaselock: PhaselockEdgePulseState,
+    /// Monotonic finite animation clock in seconds driving deterministic time-varying edge FX.
+    pub time_sec: f32,
+}
+
+impl Default for ElementalScreenFxState {
+    fn default() -> Self {
+        Self::inactive()
+    }
+}
+
+impl ElementalScreenFxState {
+    /// Creates an inactive screen-edge FX descriptor emitting exact 0 overlay rectangles.
+    pub const fn inactive() -> Self {
+        Self {
+            channels: [
+                ElementalAfflictionChannel::inactive(ScreenFeedbackElement::Fire),
+                ElementalAfflictionChannel::inactive(ScreenFeedbackElement::Shock),
+                ElementalAfflictionChannel::inactive(ScreenFeedbackElement::Corrosive),
+                ElementalAfflictionChannel::inactive(ScreenFeedbackElement::Slag),
+            ],
+            phaselock: PhaselockEdgePulseState::inactive(),
+            time_sec: 0.0,
+        }
+    }
+
+    /// Returns `true` when any elemental channel or the Phaselock Siren pulse is active above cutoff.
+    pub fn is_active(&self) -> bool {
+        self.channels.iter().any(ElementalAfflictionChannel::is_active) || self.phaselock.is_active()
+    }
+
+    /// Returns the affliction channel for `element`.
+    pub const fn channel(&self, element: ScreenFeedbackElement) -> ElementalAfflictionChannel {
+        self.channels[element.index()]
+    }
+
+    /// Builder setting a single elemental affliction channel with finite/NaN-safe clamping.
+    pub fn with_element(
+        mut self,
+        element: ScreenFeedbackElement,
+        intensity: f32,
+        remaining_frac: f32,
+    ) -> Self {
+        let idx = element.index();
+        if !intensity.is_finite() || intensity <= ELEMENTAL_FX_CUTOFF {
+            self.channels[idx] = ElementalAfflictionChannel::inactive(element);
+        } else {
+            let clamped_i = intensity.clamp(0.0, 1.0);
+            let clamped_f = if remaining_frac.is_finite() {
+                remaining_frac.clamp(0.0, 1.0)
+            } else {
+                clamped_i
+            };
+            self.channels[idx] = ElementalAfflictionChannel {
+                element,
+                intensity: clamped_i,
+                remaining_frac: clamped_f,
+                remaining_sec: element.default_duration_sec() * clamped_f,
+            };
+        }
+        self
+    }
+
+    /// Builder setting Maya's Phaselock Siren radial edge-pulse state with finite/NaN-safe clamping.
+    pub fn with_phaselock(mut self, intensity: f32, remaining_frac: f32, phase_cycle: f32) -> Self {
+        if !intensity.is_finite() || intensity <= ELEMENTAL_FX_CUTOFF {
+            self.phaselock = PhaselockEdgePulseState::inactive();
+        } else {
+            let clamped_i = intensity.clamp(0.0, 1.0);
+            let clamped_f = if remaining_frac.is_finite() {
+                remaining_frac.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let wrapped_phase = if phase_cycle.is_finite() {
+                f64::from(phase_cycle).rem_euclid(1.0)
+            } else {
+                0.0
+            };
+            let pulse_wave =
+                (0.5 + 0.5 * ow_core::num::sin_f64(wrapped_phase * std::f64::consts::TAU)) as f32;
+            self.phaselock = PhaselockEdgePulseState {
+                active: true,
+                intensity: clamped_i,
+                pulse_wave: pulse_wave.clamp(0.0, 1.0),
+                remaining_frac: clamped_f,
+                phase_cycle: wrapped_phase as f32,
+            };
+        }
+        self
+    }
+
+    /// Builder setting the finite animation clock in seconds (non-finite inputs map to `0.0`).
+    pub fn with_time_sec(mut self, time_sec: f32) -> Self {
+        self.time_sec = if time_sec.is_finite() { time_sec } else { 0.0 };
+        self
+    }
+
+    /// Returns a fully sanitized copy enforcing canonical element slots, finite values, and exact
+    /// `0.0` snapping below [`ELEMENTAL_FX_CUTOFF`].
+    pub fn sanitized(self) -> Self {
+        let mut channels = [
+            ElementalAfflictionChannel::inactive(ScreenFeedbackElement::Fire),
+            ElementalAfflictionChannel::inactive(ScreenFeedbackElement::Shock),
+            ElementalAfflictionChannel::inactive(ScreenFeedbackElement::Corrosive),
+            ElementalAfflictionChannel::inactive(ScreenFeedbackElement::Slag),
+        ];
+        for elem in ScreenFeedbackElement::ALL {
+            let idx = elem.index();
+            let mut ch = self.channels[idx];
+            ch.element = elem;
+            channels[idx] = ch.sanitized();
+        }
+        Self {
+            channels,
+            phaselock: self.phaselock.sanitized(),
+            time_sec: if self.time_sec.is_finite() { self.time_sec } else { 0.0 },
+        }
+    }
+}
+
 /// Zero-allocation alive combat screen feedback controller driving low-HP crimson heartbeat
 /// pulsing, shield-break electric-cyan rim flashes, incoming hit spikes, lingering elemental
-/// screen vignettes, and the brief BL2 Health Gate invulnerability window (**UNVERIFIED** host
-/// visual/audio/timing approximations; AI-assisted (Antigravity / Gemini 4 Neon)).
+/// screen vignettes, animated elemental affliction / Phaselock Siren screen-edge descriptors,
+/// and the brief BL2 Health Gate invulnerability window (**UNVERIFIED** host visual/audio/timing
+/// approximations; AI-assisted (Antigravity / Gemini 4 Neon)).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CombatScreenFeedbackState {
     heartbeat_cycle: f64,
@@ -990,6 +1266,11 @@ pub struct CombatScreenFeedbackState {
     element_duration_sec: [f32; 4],
     element_peak: [f32; 4],
     health_gate_invuln_sec: f32,
+    fx_time_sec: f64,
+    phaselock_active: bool,
+    phaselock_intensity: f32,
+    phaselock_remaining_frac: f32,
+    phaselock_pulse_cycle: f64,
 }
 
 impl Default for CombatScreenFeedbackState {
@@ -1020,6 +1301,11 @@ impl CombatScreenFeedbackState {
             ],
             element_peak: [0.0; 4],
             health_gate_invuln_sec: 0.0,
+            fx_time_sec: 0.0,
+            phaselock_active: false,
+            phaselock_intensity: 0.0,
+            phaselock_remaining_frac: 0.0,
+            phaselock_pulse_cycle: 0.0,
         }
     }
 
@@ -1080,6 +1366,81 @@ impl CombatScreenFeedbackState {
             self.element_peak[idx] = cur_elem_alpha.max(elem_peak);
             self.element_timer_sec[idx] = dur;
             self.element_duration_sec[idx] = dur;
+        }
+    }
+
+    /// Triggers or refreshes an elemental affliction channel directly (for elemental DoT ticks or
+    /// status effects without adding a crimson impact spike; Wave 9B #5; **UNVERIFIED**).
+    ///
+    /// Ignores non-finite or `<= 0.0` `intensity`; clamps `intensity` to `0.0..=1.0` and uses
+    /// `element.default_duration_sec()` when `duration_sec` is `None`, non-finite, or `<= 0.0`.
+    pub fn notify_elemental_affliction(
+        &mut self,
+        element: ScreenFeedbackElement,
+        intensity: f32,
+        duration_sec: Option<f32>,
+    ) {
+        if !intensity.is_finite() || intensity <= 0.0 {
+            return;
+        }
+        let idx = element.index();
+        let dur = duration_sec
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .map(|d| d.min(MAX_DOWN_TIMING_SEC))
+            .unwrap_or_else(|| element.default_duration_sec());
+        let target_peak = (intensity.clamp(0.0, 1.0) * COMBAT_ELEMENT_MAX_ALPHA)
+            .clamp(0.0, COMBAT_ELEMENT_MAX_ALPHA);
+        let cur_alpha = self.compute_element_alpha(idx);
+        self.element_peak[idx] = cur_alpha.max(target_peak);
+        self.element_timer_sec[idx] = dur;
+        self.element_duration_sec[idx] = dur;
+    }
+
+    /// Updates Maya's Phaselock Siren radial edge-pulse active flag and optional remaining duration
+    /// fraction (`0.0..=1.0`; Wave 9B #5; **UNVERIFIED**).
+    ///
+    /// When activating (`false -> true`), immediately raises the shimmer intensity to at least
+    /// [`PHASELOCK_ACTIVATION_FLOOR`] so the opening frame is visible, then ramps smoothly to `1.0`
+    /// during [`Self::step`]. When deactivated (`active == false`), the shimmer decays cleanly to
+    /// exact `0.0` over [`PHASELOCK_PULSE_DECAY_SEC`].
+    pub fn set_phaselock_active(&mut self, active: bool, remaining_frac: Option<f32>) {
+        if active {
+            if !self.phaselock_active && self.phaselock_intensity <= ELEMENTAL_FX_CUTOFF {
+                self.phaselock_pulse_cycle = 0.0;
+            }
+            self.phaselock_active = true;
+            if !self.phaselock_intensity.is_finite()
+                || self.phaselock_intensity < PHASELOCK_ACTIVATION_FLOOR
+            {
+                self.phaselock_intensity = PHASELOCK_ACTIVATION_FLOOR;
+            }
+            if let Some(rem) = remaining_frac.filter(|r| r.is_finite()) {
+                self.phaselock_remaining_frac = rem.clamp(0.0, 1.0);
+            } else if !self.phaselock_remaining_frac.is_finite()
+                || self.phaselock_remaining_frac <= 0.0
+            {
+                self.phaselock_remaining_frac = 1.0;
+            }
+        } else {
+            self.phaselock_active = false;
+            self.phaselock_remaining_frac = 0.0;
+        }
+    }
+
+    /// Immediately clears Maya's Phaselock Siren edge pulse back to exact `0.0`.
+    pub fn clear_phaselock_pulse(&mut self) {
+        self.phaselock_active = false;
+        self.phaselock_intensity = 0.0;
+        self.phaselock_remaining_frac = 0.0;
+        self.phaselock_pulse_cycle = 0.0;
+    }
+
+    /// Current finite screen-edge FX animation clock in seconds.
+    pub fn fx_time_sec(&self) -> f32 {
+        if self.fx_time_sec.is_finite() {
+            self.fx_time_sec as f32
+        } else {
+            0.0
         }
     }
 
@@ -1171,7 +1532,21 @@ impl CombatScreenFeedbackState {
             self.element_timer_sec = [0.0; 4];
             self.element_peak = [0.0; 4];
             self.health_gate_invuln_sec = 0.0;
+            self.fx_time_sec = 0.0;
+            self.phaselock_active = false;
+            self.phaselock_intensity = 0.0;
+            self.phaselock_remaining_frac = 0.0;
+            self.phaselock_pulse_cycle = 0.0;
             return CombatVignetteOutput::default();
+        }
+
+        if dt_safe > 0.0 {
+            let base_t = if self.fx_time_sec.is_finite() {
+                self.fx_time_sec
+            } else {
+                0.0
+            };
+            self.fx_time_sec = (base_t + f64::from(dt_safe)).rem_euclid(FX_CLOCK_WRAP_SEC);
         }
 
         let hp = if hp_frac.is_finite() {
@@ -1227,6 +1602,40 @@ impl CombatScreenFeedbackState {
                     if self.element_timer_sec[idx] <= 0.0 {
                         self.element_peak[idx] = 0.0;
                     }
+                }
+            }
+        }
+
+        // 4b. Maya Phaselock Siren radial perimeter shimmer envelope and rhythmic phase cycle.
+        if dt_safe > 0.0 {
+            let base_cycle = if self.phaselock_pulse_cycle.is_finite() {
+                self.phaselock_pulse_cycle
+            } else {
+                0.0
+            };
+            let base_intensity = if self.phaselock_intensity.is_finite() {
+                self.phaselock_intensity.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if self.phaselock_active {
+                let ramp = dt_safe / PHASELOCK_PULSE_RAMP_IN_SEC;
+                self.phaselock_intensity = (base_intensity + ramp).clamp(0.0, 1.0);
+                self.phaselock_pulse_cycle =
+                    (base_cycle + f64::from(dt_safe) * f64::from(PHASELOCK_PULSE_HZ))
+                        .rem_euclid(1.0);
+            } else if base_intensity > 0.0 {
+                let decay = dt_safe / PHASELOCK_PULSE_DECAY_SEC;
+                let next_i = (base_intensity - decay).max(0.0);
+                if next_i <= ELEMENTAL_FX_CUTOFF {
+                    self.phaselock_intensity = 0.0;
+                    self.phaselock_pulse_cycle = 0.0;
+                    self.phaselock_remaining_frac = 0.0;
+                } else {
+                    self.phaselock_intensity = next_i;
+                    self.phaselock_pulse_cycle =
+                        (base_cycle + f64::from(dt_safe) * f64::from(PHASELOCK_PULSE_HZ) * 0.65)
+                            .rem_euclid(1.0);
                 }
             }
         }
@@ -1309,6 +1718,100 @@ impl CombatScreenFeedbackState {
             element_vignette_alpha,
             active_element,
             health_gate_invuln_active: self.is_health_gate_invulnerable(),
+        }
+    }
+
+    /// Updates Maya's Phaselock state, advances all timers by `dt` seconds, and returns both the
+    /// post-process [`CombatVignetteOutput`] and animated [`ElementalScreenFxState`] descriptor
+    /// (Wave 9B #5; **UNVERIFIED**).
+    pub fn step_with_phaselock(
+        &mut self,
+        dt: f32,
+        hp_frac: f32,
+        shield_frac: f32,
+        in_ffyl: bool,
+        phaselock_active: bool,
+        phaselock_remaining_frac: Option<f32>,
+    ) -> (CombatVignetteOutput, ElementalScreenFxState) {
+        if !in_ffyl {
+            self.set_phaselock_active(phaselock_active, phaselock_remaining_frac);
+        }
+        let vignette = self.step(dt, hp_frac, shield_frac, in_ffyl);
+        let fx = self.screen_fx_state();
+        (vignette, fx)
+    }
+
+    /// Builds a read-only animated [`ElementalScreenFxState`] snapshot for
+    /// [`crate::overlay::rects_elemental_screen_fx`] without advancing timers (Wave 9B #5;
+    /// **UNVERIFIED**).
+    pub fn screen_fx_state(&self) -> ElementalScreenFxState {
+        let mut channels = [
+            ElementalAfflictionChannel::inactive(ScreenFeedbackElement::Fire),
+            ElementalAfflictionChannel::inactive(ScreenFeedbackElement::Shock),
+            ElementalAfflictionChannel::inactive(ScreenFeedbackElement::Corrosive),
+            ElementalAfflictionChannel::inactive(ScreenFeedbackElement::Slag),
+        ];
+        for elem in ScreenFeedbackElement::ALL {
+            let idx = elem.index();
+            let alpha = self.compute_element_alpha(idx);
+            let norm = if COMBAT_ELEMENT_MAX_ALPHA > 0.0 && alpha.is_finite() {
+                (alpha / COMBAT_ELEMENT_MAX_ALPHA).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if norm > ELEMENTAL_FX_CUTOFF {
+                let rem = self.element_timer_sec[idx];
+                let dur = self.element_duration_sec[idx];
+                let remaining_sec = if rem.is_finite() && rem > 0.0 {
+                    rem.min(MAX_DOWN_TIMING_SEC)
+                } else {
+                    0.0
+                };
+                let remaining_frac = if remaining_sec > 0.0 && dur.is_finite() && dur > 0.0 {
+                    (remaining_sec / dur).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                channels[idx] = ElementalAfflictionChannel {
+                    element: elem,
+                    intensity: norm,
+                    remaining_frac,
+                    remaining_sec,
+                };
+            }
+        }
+
+        let phaselock = if self.phaselock_intensity.is_finite()
+            && self.phaselock_intensity > ELEMENTAL_FX_CUTOFF
+        {
+            let intensity = self.phaselock_intensity.clamp(0.0, 1.0);
+            let cycle = if self.phaselock_pulse_cycle.is_finite() {
+                self.phaselock_pulse_cycle.rem_euclid(1.0)
+            } else {
+                0.0
+            };
+            let pulse_wave =
+                (0.5 + 0.5 * ow_core::num::sin_f64(cycle * std::f64::consts::TAU)) as f32;
+            let remaining_frac = if self.phaselock_remaining_frac.is_finite() {
+                self.phaselock_remaining_frac.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            PhaselockEdgePulseState {
+                active: self.phaselock_active,
+                intensity,
+                pulse_wave: pulse_wave.clamp(0.0, 1.0),
+                remaining_frac,
+                phase_cycle: cycle as f32,
+            }
+        } else {
+            PhaselockEdgePulseState::inactive()
+        };
+
+        ElementalScreenFxState {
+            channels,
+            phaselock,
+            time_sec: self.fx_time_sec(),
         }
     }
 
@@ -2749,6 +3252,38 @@ impl HostPlayDownRuntime {
     ) -> CombatVignetteOutput {
         let in_ffyl = self.phase != DownPhase::Alive;
         self.combat_feedback.step(dt, hp_frac, shield_frac, in_ffyl)
+    }
+
+    /// Steps [`CombatScreenFeedbackState`] alongside Maya's Phaselock active status and returns
+    /// both [`CombatVignetteOutput`] and [`ElementalScreenFxState`], suppressing alive FX outside
+    /// [`DownPhase::Alive`] (Wave 9B #5; **UNVERIFIED**).
+    pub fn step_combat_feedback_with_phaselock(
+        &mut self,
+        dt: f32,
+        hp_frac: f32,
+        shield_frac: f32,
+        phaselock_active: bool,
+        phaselock_remaining_frac: Option<f32>,
+    ) -> (CombatVignetteOutput, ElementalScreenFxState) {
+        let in_ffyl = self.phase != DownPhase::Alive;
+        self.combat_feedback.step_with_phaselock(
+            dt,
+            hp_frac,
+            shield_frac,
+            in_ffyl,
+            phaselock_active,
+            phaselock_remaining_frac,
+        )
+    }
+
+    /// Returns the current alive [`ElementalScreenFxState`] snapshot (or an inactive `0.0`
+    /// descriptor whenever `self.phase != DownPhase::Alive`; Wave 9B #5; **UNVERIFIED**).
+    pub fn elemental_screen_fx_state(&self) -> ElementalScreenFxState {
+        if self.phase == DownPhase::Alive {
+            self.combat_feedback.screen_fx_state()
+        } else {
+            ElementalScreenFxState::inactive()
+        }
     }
 
     /// Computes [`crate::postprocess::DownPostProcessParams`] combining [`Self::down_post_process_params`]
@@ -5382,5 +5917,66 @@ mod health_gate_tests {
         assert_eq!(fb_handoff.exit_point_index, 0);
         assert_eq!(fb_handoff.location, [999.0, -50.0, 25.0]);
         assert_eq!(fb_handoff.rotation, Rotator::new(0, 8192, 0));
+    }
+
+    #[test]
+    fn wave9_elemental_affliction_and_phaselock_screen_fx_descriptors_decay_and_sanitize() {
+        let mut fb = CombatScreenFeedbackState::new();
+        let initial = fb.screen_fx_state();
+        assert!(!initial.is_active());
+        assert_eq!(initial.time_sec, 0.0);
+        for elem in ScreenFeedbackElement::ALL {
+            assert_eq!(initial.channel(elem).intensity, 0.0);
+            assert_eq!(initial.channel(elem).remaining_frac, 0.0);
+        }
+        assert!(!initial.phaselock.is_active());
+
+        // Trigger all 4 elemental afflictions + Phaselock Siren pulse and verify active descriptors.
+        for elem in ScreenFeedbackElement::ALL {
+            fb.notify_elemental_affliction(elem, 0.85, None);
+        }
+        let (_v0, fx0) = fb.step_with_phaselock(0.05, 0.9, 0.8, false, true, Some(0.92));
+        assert!(fx0.is_active());
+        assert!(fx0.time_sec > 0.0 && fx0.time_sec.is_finite());
+        for elem in ScreenFeedbackElement::ALL {
+            let ch = fx0.channel(elem);
+            assert!(ch.is_active(), "element {elem:?} must be active after notify");
+            assert!(ch.intensity > 0.5 && ch.intensity <= 1.0);
+            assert!(ch.remaining_frac > 0.8 && ch.remaining_frac <= 1.0);
+        }
+        assert!(fx0.phaselock.active);
+        assert!(fx0.phaselock.is_active());
+        assert!(fx0.phaselock.intensity >= PHASELOCK_ACTIVATION_FLOOR);
+        assert!((fx0.phaselock.remaining_frac - 0.92).abs() < 1e-5);
+
+        // Non-finite inputs must never poison timers or intensities.
+        fb.notify_elemental_affliction(ScreenFeedbackElement::Fire, f32::NAN, Some(f32::INFINITY));
+        fb.notify_elemental_affliction(ScreenFeedbackElement::Shock, -5.0, Some(-1.0));
+        let (_vn, fxn) =
+            fb.step_with_phaselock(f32::NAN, f32::NAN, f32::INFINITY, false, true, Some(f32::NAN));
+        assert!(fxn.time_sec.is_finite());
+        assert!(fxn.phaselock.intensity.is_finite());
+        assert!(fxn.phaselock.pulse_wave.is_finite());
+
+        // Deactivate Phaselock and step past all affliction + shimmer durations -> exact 0.0 decay.
+        let (_v1, fx1) = fb.step_with_phaselock(0.10, 0.9, 0.8, false, false, None);
+        assert!(!fx1.phaselock.active);
+        assert!(fx1.phaselock.intensity < 1.0);
+        let (_v2, fx_done) = fb.step_with_phaselock(4.0, 0.9, 0.8, false, false, None);
+        assert!(!fx_done.is_active());
+        for elem in ScreenFeedbackElement::ALL {
+            assert_eq!(fx_done.channel(elem).intensity, 0.0);
+            assert_eq!(fx_done.channel(elem).remaining_frac, 0.0);
+            assert_eq!(fx_done.channel(elem).remaining_sec, 0.0);
+        }
+        assert_eq!(fx_done.phaselock, PhaselockEdgePulseState::inactive());
+
+        // Entering FFYL suppresses active elemental + Phaselock descriptors immediately.
+        fb.notify_elemental_affliction(ScreenFeedbackElement::Slag, 1.0, None);
+        fb.set_phaselock_active(true, Some(0.5));
+        assert!(fb.screen_fx_state().is_active());
+        let (_v_ffyl, fx_ffyl) = fb.step_with_phaselock(0.016, 0.0, 0.0, true, true, Some(0.5));
+        assert!(!fx_ffyl.is_active());
+        assert_eq!(fx_ffyl, ElementalScreenFxState::inactive());
     }
 }
