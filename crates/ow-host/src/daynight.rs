@@ -1072,15 +1072,31 @@ impl DayNightCycle {
             time_sec: wrapped,
             normalized_time,
             sun_color: self.sun_color.as_ref().and_then(|c| c.sample(wrapped)),
-            sun_brightness: self.sun_brightness.as_ref().and_then(|c| c.sample(wrapped)),
+            sun_brightness: clamp_nonneg_opt(
+                self.sun_brightness.as_ref().and_then(|c| c.sample(wrapped)),
+            ),
             sky_upper_color: self.sky_upper_color.as_ref().and_then(|c| c.sample(wrapped)),
-            sky_upper_brightness: self.sky_upper_brightness.as_ref().and_then(|c| c.sample(wrapped)),
+            sky_upper_brightness: clamp_nonneg_opt(
+                self.sky_upper_brightness
+                    .as_ref()
+                    .and_then(|c| c.sample(wrapped)),
+            ),
             sky_lower_color: self.sky_lower_color.as_ref().and_then(|c| c.sample(wrapped)),
-            sky_lower_brightness: self.sky_lower_brightness.as_ref().and_then(|c| c.sample(wrapped)),
+            sky_lower_brightness: clamp_nonneg_opt(
+                self.sky_lower_brightness
+                    .as_ref()
+                    .and_then(|c| c.sample(wrapped)),
+            ),
             fog_color: self.fog_color.as_ref().and_then(|c| c.sample(wrapped)),
-            fog_density: self.fog_density.as_ref().and_then(|c| c.sample(wrapped)),
-            fog_brightness: self.fog_brightness.as_ref().and_then(|c| c.sample(wrapped)),
-            fog_start: self.fog_start.as_ref().and_then(|c| c.sample(wrapped)),
+            fog_density: clamp_nonneg_opt(
+                self.fog_density.as_ref().and_then(|c| c.sample(wrapped)),
+            ),
+            fog_brightness: clamp_nonneg_opt(
+                self.fog_brightness.as_ref().and_then(|c| c.sample(wrapped)),
+            ),
+            fog_start: clamp_nonneg_opt(
+                self.fog_start.as_ref().and_then(|c| c.sample(wrapped)),
+            ),
             // Confirmed across all 4 live Borderlands2.exe captures (Glacial spawn/midlevel,
             // SouthernShelf, Sanctuary): UE3 UHeightFogComponent::SetParentToWorld locks Height to
             // the placed actor's world Z whenever the component reattaches, so Matinee's Fog.Height
@@ -1108,42 +1124,48 @@ impl DayNightCycle {
                 .sun_color
                 .as_ref()
                 .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
-            sun_brightness: self
-                .sun_brightness
-                .as_ref()
-                .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
+            sun_brightness: clamp_nonneg_opt(
+                self.sun_brightness
+                    .as_ref()
+                    .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
+            ),
             sky_upper_color: self
                 .sky_upper_color
                 .as_ref()
                 .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
-            sky_upper_brightness: self
-                .sky_upper_brightness
-                .as_ref()
-                .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
+            sky_upper_brightness: clamp_nonneg_opt(
+                self.sky_upper_brightness
+                    .as_ref()
+                    .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
+            ),
             sky_lower_color: self
                 .sky_lower_color
                 .as_ref()
                 .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
-            sky_lower_brightness: self
-                .sky_lower_brightness
-                .as_ref()
-                .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
+            sky_lower_brightness: clamp_nonneg_opt(
+                self.sky_lower_brightness
+                    .as_ref()
+                    .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
+            ),
             fog_color: self
                 .fog_color
                 .as_ref()
                 .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
-            fog_density: self
-                .fog_density
-                .as_ref()
-                .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
-            fog_brightness: self
-                .fog_brightness
-                .as_ref()
-                .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
-            fog_start: self
-                .fog_start
-                .as_ref()
-                .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
+            fog_density: clamp_nonneg_opt(
+                self.fog_density
+                    .as_ref()
+                    .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
+            ),
+            fog_brightness: clamp_nonneg_opt(
+                self.fog_brightness
+                    .as_ref()
+                    .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
+            ),
+            fog_start: clamp_nonneg_opt(
+                self.fog_start
+                    .as_ref()
+                    .and_then(|c| c.sample_periodic_smooth(wrapped, dur)),
+            ),
             // Confirmed live in Borderlands2.exe: HeightFog.height stays at the placed actor Z.
             fog_height: None,
             // Sample SkyColor.Time_of_Day directly before mapping period-100 -> 256 strip axis:
@@ -1211,26 +1233,46 @@ impl DayNightCycle {
                 .sun_tod_diffuse_color
                 .as_ref()
                 .and_then(|c| c.sample(wrapped)),
-            sun_tod_diffuse_brightness: extended
-                .sun_tod_diffuse_brightness
-                .as_ref()
-                .and_then(|c| c.sample(wrapped)),
+            sun_tod_diffuse_brightness: clamp_nonneg_opt(
+                extended
+                    .sun_tod_diffuse_brightness
+                    .as_ref()
+                    .and_then(|c| c.sample(wrapped)),
+            ),
             sun_tod_specular_color: extended
                 .sun_tod_specular_color
                 .as_ref()
                 .and_then(|c| c.sample(wrapped)),
-            sun_tod_specular_brightness: extended
-                .sun_tod_specular_brightness
-                .as_ref()
-                .and_then(|c| c.sample(wrapped)),
-            sky_brightness: extended.sky_brightness.as_ref().and_then(|c| c.sample(wrapped)),
-            cloud_brightness: extended.cloud_brightness.as_ref().and_then(|c| c.sample(wrapped)),
-            cloud_cap_opacity: extended.cloud_cap_opacity.as_ref().and_then(|c| c.sample(wrapped)),
-            sun_spot_brightness: extended
-                .sun_spot_brightness
-                .as_ref()
-                .and_then(|c| c.sample(wrapped)),
-            enable_aurora: extended.enable_aurora.as_ref().and_then(|c| c.sample(wrapped)),
+            sun_tod_specular_brightness: clamp_nonneg_opt(
+                extended
+                    .sun_tod_specular_brightness
+                    .as_ref()
+                    .and_then(|c| c.sample(wrapped)),
+            ),
+            sky_brightness: clamp_nonneg_opt(
+                extended.sky_brightness.as_ref().and_then(|c| c.sample(wrapped)),
+            ),
+            cloud_brightness: clamp_nonneg_opt(
+                extended
+                    .cloud_brightness
+                    .as_ref()
+                    .and_then(|c| c.sample(wrapped)),
+            ),
+            cloud_cap_opacity: clamp_unit_opt(
+                extended
+                    .cloud_cap_opacity
+                    .as_ref()
+                    .and_then(|c| c.sample(wrapped)),
+            ),
+            sun_spot_brightness: clamp_nonneg_opt(
+                extended
+                    .sun_spot_brightness
+                    .as_ref()
+                    .and_then(|c| c.sample(wrapped)),
+            ),
+            enable_aurora: clamp_unit_opt(
+                extended.enable_aurora.as_ref().and_then(|c| c.sample(wrapped)),
+            ),
             exp_fog_inscattering_color: extended
                 .exp_fog_inscattering_color
                 .as_ref()
@@ -1239,27 +1281,42 @@ impl DayNightCycle {
                 .exp_fog_opposite_color
                 .as_ref()
                 .and_then(|c| c.sample(wrapped)),
-            exp_fog_density: extended.exp_fog_density.as_ref().and_then(|c| c.sample(wrapped)),
-            exp_fog_start_distance: extended
-                .exp_fog_start_distance
-                .as_ref()
-                .and_then(|c| c.sample(wrapped)),
-            exp_fog_max_opacity: extended
-                .exp_fog_max_opacity
-                .as_ref()
-                .and_then(|c| c.sample(wrapped)),
-            exp_fog_height_falloff: extended
-                .exp_fog_height_falloff
-                .as_ref()
-                .and_then(|c| c.sample(wrapped)),
-            exp_fog_inscattering_brightness: extended
-                .exp_fog_inscattering_brightness
-                .as_ref()
-                .and_then(|c| c.sample(wrapped)),
-            exp_fog_opposite_brightness: extended
-                .exp_fog_opposite_brightness
-                .as_ref()
-                .and_then(|c| c.sample(wrapped)),
+            exp_fog_density: clamp_nonneg_opt(
+                extended
+                    .exp_fog_density
+                    .as_ref()
+                    .and_then(|c| c.sample(wrapped)),
+            ),
+            exp_fog_start_distance: clamp_nonneg_opt(
+                extended
+                    .exp_fog_start_distance
+                    .as_ref()
+                    .and_then(|c| c.sample(wrapped)),
+            ),
+            exp_fog_max_opacity: clamp_unit_opt(
+                extended
+                    .exp_fog_max_opacity
+                    .as_ref()
+                    .and_then(|c| c.sample(wrapped)),
+            ),
+            exp_fog_height_falloff: clamp_nonneg_opt(
+                extended
+                    .exp_fog_height_falloff
+                    .as_ref()
+                    .and_then(|c| c.sample(wrapped)),
+            ),
+            exp_fog_inscattering_brightness: clamp_nonneg_opt(
+                extended
+                    .exp_fog_inscattering_brightness
+                    .as_ref()
+                    .and_then(|c| c.sample(wrapped)),
+            ),
+            exp_fog_opposite_brightness: clamp_nonneg_opt(
+                extended
+                    .exp_fog_opposite_brightness
+                    .as_ref()
+                    .and_then(|c| c.sample(wrapped)),
+            ),
             moon_time: extended.moon_time.as_ref().and_then(|c| c.sample(wrapped)),
             moon_dark_color: extended.moon_dark_color.as_ref().and_then(|c| c.sample(wrapped)),
             moon_time_of_day: extended.moon_time_of_day.as_ref().and_then(|c| c.sample(wrapped)),
@@ -1465,8 +1522,10 @@ pub fn apply_daynight_sample(lights: &mut SceneLights, sample: &DayNightSample) 
         }
     }
     if !lights.height_fogs.is_empty() {
-        if let Some(idx) = target_height_fog_index(&lights.height_fogs) {
-            apply_sample_to_height_fog(&mut lights.height_fogs[idx], sample);
+        if let Some(idx) = target_height_fog_index(&lights.height_fogs)
+            && let Some(hf) = lights.height_fogs.get_mut(idx)
+        {
+            apply_sample_to_height_fog(hf, sample);
         }
         lights.height_fog = lights.height_fogs.first().cloned();
     } else if let Some(hf) = lights.height_fog.as_mut()
@@ -1549,7 +1608,9 @@ pub fn apply_daynight_extended_sample(lights: &mut SceneLights, sample: &DayNigh
                 .position(|hf| !hf.kismet_activated && hf.is_exponential)
         })
     {
-        apply_extended_to_exp_fog(&mut lights.height_fogs[exp_idx], sample);
+        if let Some(hf) = lights.height_fogs.get_mut(exp_idx) {
+            apply_extended_to_exp_fog(hf, sample);
+        }
         lights.height_fog = lights.height_fogs.first().cloned();
     } else if let Some(hf) = lights.height_fog.as_mut()
         && !hf.kismet_activated
@@ -1616,6 +1677,14 @@ fn apply_sample_to_height_fog(hf: &mut HeightFog, sample: &DayNightSample) {
     }
 }
 
+fn clamp_nonneg_opt(v: Option<f32>) -> Option<f32> {
+    v.filter(|x| x.is_finite()).map(|x| x.max(0.0))
+}
+
+fn clamp_unit_opt(v: Option<f32>) -> Option<f32> {
+    v.filter(|x| x.is_finite()).map(|x| x.clamp(0.0, 1.0))
+}
+
 fn sanitize_nonneg_f32(v: Option<f32>) -> Option<f32> {
     v.filter(|x| x.is_finite() && *x >= 0.0)
 }
@@ -1631,8 +1700,14 @@ fn sanitize_nonneg_rgb(v: Option<[f32; 3]>) -> Option<[f32; 3]> {
 
 fn strip_upk_suffix(name: &str) -> &str {
     let trimmed = name.trim();
-    if trimmed.len() >= 4 && trimmed.as_bytes()[trimmed.len() - 4..].eq_ignore_ascii_case(b".upk") {
-        &trimmed[..trimmed.len() - 4]
+    let suffix_start = trimmed.len().saturating_sub(4);
+    if trimmed.len() >= 4
+        && trimmed
+            .as_bytes()
+            .get(suffix_start..)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b".upk"))
+    {
+        trimmed.get(..suffix_start).unwrap_or(trimmed)
     } else {
         trimmed
     }
@@ -1640,7 +1715,12 @@ fn strip_upk_suffix(name: &str) -> &str {
 
 fn is_light_level_name(name: &str) -> bool {
     let stem = strip_upk_suffix(name);
-    stem.len() >= 6 && stem.as_bytes()[stem.len() - 6..].eq_ignore_ascii_case(b"_light")
+    let suffix_start = stem.len().saturating_sub(6);
+    stem.len() >= 6
+        && stem
+            .as_bytes()
+            .get(suffix_start..)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"_light"))
 }
 
 fn is_glacial_map(map_name: &str) -> bool {
@@ -3071,20 +3151,40 @@ impl CelestialSkyState {
             hour: atmosphere.hour,
             period: atmosphere.period,
             preset: atmosphere.preset,
-            sun_dir: atmosphere.sun_dir,
-            sky_zenith_tint: atmosphere.sky_zenith_tint,
-            sky_horizon_tint: atmosphere.sky_horizon_tint,
+            sun_dir: normalize_unit_vec3_or(atmosphere.sun_dir, [0.0, 0.0, 1.0]),
+            sky_zenith_tint: sanitize_nonneg_rgb(Some(atmosphere.sky_zenith_tint)).unwrap_or([0.0; 3]),
+            sky_horizon_tint: sanitize_nonneg_rgb(Some(atmosphere.sky_horizon_tint)).unwrap_or([0.0; 3]),
             cloud_uv_offset_primary,
             cloud_uv_offset_secondary,
-            cloud_coverage: atmosphere.cloud_coverage,
-            cloud_tint_rgb: atmosphere.cloud_tint_rgb,
-            cloud_brightness: atmosphere.cloud_brightness,
-            sunlit_horizon_glow: atmosphere.sunlit_horizon_glow,
-            aurora_intensity: atmosphere.aurora_intensity,
+            cloud_coverage: if atmosphere.cloud_coverage.is_finite() {
+                atmosphere.cloud_coverage.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            cloud_tint_rgb: sanitize_nonneg_rgb(Some(atmosphere.cloud_tint_rgb)).unwrap_or([0.0; 3]),
+            cloud_brightness: if atmosphere.cloud_brightness.is_finite() {
+                atmosphere.cloud_brightness.clamp(0.25, 2.0)
+            } else {
+                1.0
+            },
+            sunlit_horizon_glow: if atmosphere.sunlit_horizon_glow.is_finite() {
+                atmosphere.sunlit_horizon_glow.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            aurora_intensity: if atmosphere.aurora_intensity.is_finite() {
+                atmosphere.aurora_intensity.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
             aurora_primary_rgb,
             aurora_secondary_rgb,
             aurora_ribbon_phase,
-            star_visibility: atmosphere.star_visibility,
+            star_visibility: if atmosphere.star_visibility.is_finite() {
+                atmosphere.star_visibility.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
             star_twinkle_phase,
             helios_dir,
             helios_beacon_pulse,
@@ -3152,8 +3252,11 @@ impl CelestialSkyState {
                     .clamp(0.30, 2.0);
             } else if day_w > 0.65 {
                 // Crisp daytime sky (e.g. SouthernShelf_P at strip axis ~192): suppress stars and
-                // boost sunlit arctic cloud / horizon glow.
+                // daytime aurora fallback, and boost sunlit arctic cloud / horizon glow.
                 out.star_visibility = (out.star_visibility * (1.0 - day_w)).clamp(0.0, 1.0);
+                if ext.enable_aurora.is_none() {
+                    out.aurora_intensity = 0.0;
+                }
                 if matches!(out.preset, PandoraSkyPreset::ArcticGlacial) {
                     out.cloud_brightness = out.cloud_brightness.max(1.38 * day_w);
                     out.sunlit_horizon_glow = out.sunlit_horizon_glow.max(0.84 * day_w).clamp(0.0, 1.0);
@@ -3657,7 +3760,12 @@ fn periodic_pchip_slope(times: &[f64], vals: &[f64], period: f64, k: usize) -> f
     }
     let s_prev = (vals[k] - vals[prev]) / h_prev;
     let s_next = (vals[next] - vals[k]) / h_next;
-    if !s_prev.is_finite() || !s_next.is_finite() || s_prev * s_next <= 0.0 {
+    if !s_prev.is_finite()
+        || !s_next.is_finite()
+        || s_prev == 0.0
+        || s_next == 0.0
+        || (s_prev > 0.0) != (s_next > 0.0)
+    {
         return 0.0;
     }
     let w1 = 2.0 * h_next + h_prev;
@@ -3717,7 +3825,8 @@ fn eval_periodic_pchip_scalar(times: &[f64], vals: &[f64], period: f64, t: f64) 
     let h10 = u3 - 2.0 * u2 + u;
     let h01 = -2.0 * u3 + 3.0 * u2;
     let h11 = u3 - u2;
-    h00 * vals[i] + h10 * (h * m_i) + h01 * vals[j] + h11 * (h * m_j)
+    let out = h00 * vals[i] + h10 * (h * m_i) + h01 * vals[j] + h11 * (h * m_j);
+    if out.is_finite() { out } else { vals[i] }
 }
 
 /// Deduplicates and wraps sorted `(time, val)` knots into `[0, period)`, seamlessly folding any
@@ -4240,6 +4349,179 @@ const DEFAULT_PANDORA_KEYFRAMES: [PandoraPeriodKeyframe; 7] = [
         star_visibility: 0.56,
     },
 ];
+
+/// Compact pure-CPU diagnostic snapshot for one sampled timestamp of a [`DayNightCycle`]
+/// (**UNVERIFIED** host-side parity audit helper).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DayNightSampleAudit {
+    pub label: &'static str,
+    pub time_sec: f32,
+    pub normalized_time: f32,
+    pub sun_dir_unit_ok: bool,
+    pub colors_finite_nonneg: bool,
+    pub scalars_finite_nonneg: bool,
+    pub aurora_intensity: f32,
+    pub star_visibility: f32,
+    pub sky_time_of_day: Option<f32>,
+}
+
+/// Compact pure-CPU summary produced by [`audit_cycle`] across dawn/noon/dusk/midnight/wrap-seam
+/// and degenerate edge timestamps (**UNVERIFIED** host-side parity audit helper).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DayNightAuditSummary {
+    pub duration_sec: f32,
+    pub core_tracks: usize,
+    pub extended_tracks: usize,
+    pub has_enable_aurora: bool,
+    pub has_sky_time_of_day: bool,
+    pub samples: Vec<DayNightSampleAudit>,
+    pub edge_inputs_finite: bool,
+    pub all_invariants_ok: bool,
+}
+
+fn vec3_unit_ok(v: [f32; 3]) -> bool {
+    if !v.iter().all(|c| c.is_finite()) {
+        return false;
+    }
+    let len_sq = f64::from(v[0]) * f64::from(v[0])
+        + f64::from(v[1]) * f64::from(v[1])
+        + f64::from(v[2]) * f64::from(v[2]);
+    let len = sqrt_f64(len_sq);
+    len.is_finite() && (len - 1.0).abs() <= 1e-3
+}
+
+fn opt_rgb_ok(rgb: Option<[f32; 3]>) -> bool {
+    rgb.is_none_or(|c| c.iter().all(|v| v.is_finite() && *v >= 0.0))
+}
+
+fn opt_f32_nonneg_ok(v: Option<f32>) -> bool {
+    v.is_none_or(|x| x.is_finite() && x >= 0.0)
+}
+
+fn opt_f32_unit_ok(v: Option<f32>) -> bool {
+    v.is_none_or(|x| x.is_finite() && (0.0..=1.0).contains(&x))
+}
+
+/// Pure-CPU multi-timestamp audit of a [`DayNightCycle`] (and optional [`DayNightExtendedCurves`])
+/// over noon, dusk, midnight, dawn, wrap-seam (`duration - 0.05` and `0.05`), plus degenerate
+/// `NaN`/`Inf`/`-Inf`/negative/huge timestamps (**UNVERIFIED** host-side parity audit helper).
+pub fn audit_cycle(
+    cycle: &DayNightCycle,
+    extended: Option<&DayNightExtendedCurves>,
+    preset: PandoraSkyPreset,
+) -> DayNightAuditSummary {
+    let dur = cycle.sanitized_duration();
+    let empty_ext = DayNightExtendedCurves::default();
+    let ext = extended.unwrap_or(&empty_ext);
+    let probes: [(&'static str, f32); 6] = [
+        ("noon", 0.0),
+        ("dusk", dur * 0.25),
+        ("midnight", dur * 0.50),
+        ("dawn", dur * 0.75),
+        ("seam_end", (dur - 0.05).max(0.0)),
+        ("seam_start", 0.05_f32.min(dur)),
+    ];
+
+    let mut samples = Vec::with_capacity(probes.len());
+    let mut all_ok = dur.is_finite() && dur > 0.0;
+
+    for (label, t) in probes {
+        let (ext_sample, atmo, cel) = cycle.sample_celestial_extended_at(ext, preset, t, t as f64);
+        let base = &ext_sample.base;
+        let (eff_dir, eff_col, eff_b) = cel.effective_directional_light(
+            base.sun_color.unwrap_or(atmo.sun_color),
+            base.sun_brightness.unwrap_or(atmo.sun_brightness),
+        );
+        let sun_dir_unit_ok = vec3_unit_ok(atmo.sun_dir)
+            && vec3_unit_ok(cel.sun_dir)
+            && vec3_unit_ok(cel.helios_dir)
+            && vec3_unit_ok(cel.elpis_dir)
+            && vec3_unit_ok(eff_dir);
+        let colors_finite_nonneg = opt_rgb_ok(base.sun_color)
+            && opt_rgb_ok(base.sky_upper_color)
+            && opt_rgb_ok(base.sky_lower_color)
+            && opt_rgb_ok(base.fog_color)
+            && opt_rgb_ok(ext_sample.exp_fog_inscattering_color)
+            && opt_rgb_ok(ext_sample.exp_fog_opposite_color)
+            && opt_rgb_ok(Some(atmo.sun_color))
+            && opt_rgb_ok(Some(atmo.sky_upper_color))
+            && opt_rgb_ok(Some(atmo.sky_lower_color))
+            && opt_rgb_ok(Some(atmo.fog_color_tint))
+            && opt_rgb_ok(Some(eff_col));
+        let scalars_finite_nonneg = base.time_sec.is_finite()
+            && base.time_sec >= 0.0
+            && base.time_sec < dur
+            && base.normalized_time.is_finite()
+            && (0.0..=1.0).contains(&base.normalized_time)
+            && opt_f32_nonneg_ok(base.sun_brightness)
+            && opt_f32_nonneg_ok(base.sky_upper_brightness)
+            && opt_f32_nonneg_ok(base.sky_lower_brightness)
+            && opt_f32_nonneg_ok(base.fog_density)
+            && opt_f32_nonneg_ok(base.fog_brightness)
+            && opt_f32_nonneg_ok(base.fog_start)
+            && opt_f32_nonneg_ok(ext_sample.exp_fog_density)
+            && opt_f32_nonneg_ok(ext_sample.exp_fog_start_distance)
+            && opt_f32_unit_ok(ext_sample.exp_fog_max_opacity)
+            && opt_f32_nonneg_ok(ext_sample.exp_fog_height_falloff)
+            && opt_f32_unit_ok(ext_sample.enable_aurora)
+            && opt_f32_unit_ok(ext_sample.cloud_cap_opacity)
+            && eff_b.is_finite()
+            && eff_b >= 0.0
+            && cel.aurora_intensity.is_finite()
+            && (0.0..=1.0).contains(&cel.aurora_intensity)
+            && cel.star_visibility.is_finite()
+            && (0.0..=1.0).contains(&cel.star_visibility)
+            && base
+                .sky_time_of_day
+                .is_none_or(|v| v.is_finite() && (0.0..SKY_STRIP_TIME_AXIS).contains(&v));
+        all_ok &= sun_dir_unit_ok && colors_finite_nonneg && scalars_finite_nonneg;
+        samples.push(DayNightSampleAudit {
+            label,
+            time_sec: base.time_sec,
+            normalized_time: base.normalized_time,
+            sun_dir_unit_ok,
+            colors_finite_nonneg,
+            scalars_finite_nonneg,
+            aurora_intensity: cel.aurora_intensity,
+            star_visibility: cel.star_visibility,
+            sky_time_of_day: base.sky_time_of_day,
+        });
+    }
+
+    let edge_inputs_finite = [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -dur * 3.25 - 0.125,
+        dur * 1_000.0 + 12.5,
+        1.0e20_f32,
+    ]
+    .into_iter()
+    .all(|t| {
+        let (ext_sample, atmo, cel) = cycle.sample_celestial_extended_at(ext, preset, t, f64::from(t));
+        ext_sample.base.time_sec.is_finite()
+            && ext_sample.base.time_sec >= 0.0
+            && ext_sample.base.time_sec < dur
+            && vec3_unit_ok(atmo.sun_dir)
+            && vec3_unit_ok(cel.sun_dir)
+            && vec3_unit_ok(cel.elpis_dir)
+            && cel.aurora_intensity.is_finite()
+            && opt_rgb_ok(ext_sample.base.sun_color)
+            && opt_f32_nonneg_ok(ext_sample.base.sun_brightness)
+    });
+    all_ok &= edge_inputs_finite;
+
+    DayNightAuditSummary {
+        duration_sec: dur,
+        core_tracks: cycle.track_count(),
+        extended_tracks: ext.track_count(),
+        has_enable_aurora: ext.enable_aurora.is_some(),
+        has_sky_time_of_day: cycle.sky_time_of_day.is_some(),
+        samples,
+        edge_inputs_finite,
+        all_invariants_ok: all_ok,
+    }
+}
 
 #[cfg(test)]
 mod tests {
