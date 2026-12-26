@@ -2207,6 +2207,111 @@ fn quantize_tenths(v: f32) -> i64 {
     }
 }
 
+/// Scaleform boot lifecycle state for [`Bl2MapDriver`] (`UNVERIFIED` host diagnostic state).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MapScaleformBootState {
+    /// Waiting within [`MAP_PREWARM_FRAMES`] for the SWF frames and tactical map clip to settle.
+    #[default]
+    Pending,
+    /// `StatusMenu.swf` `"map"` frame and `map.mapPlaceholder` finished booting normally.
+    SwfReady,
+    /// Frame loading or tactical map movie loading exceeded [`MAP_PREWARM_FRAMES`] (`UNVERIFIED`
+    /// host-side boot budget threshold); fallback UI renderer should take over.
+    FallbackTimeout,
+    /// The `"map"` frame initialized without `map.mapPlaceholder`; fallback UI renderer should
+    /// take over.
+    FallbackMissingClip,
+}
+
+impl MapScaleformBootState {
+    /// Stable diagnostic label for logs, telemetry, and fallback overlays.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            MapScaleformBootState::Pending => "pending",
+            MapScaleformBootState::SwfReady => "swf_ready",
+            MapScaleformBootState::FallbackTimeout => "fallback_timeout",
+            MapScaleformBootState::FallbackMissingClip => "fallback_missing_clip",
+        }
+    }
+
+    /// True when the driver has transitioned to a non-blank fallback state.
+    pub const fn is_fallback(self) -> bool {
+        matches!(
+            self,
+            MapScaleformBootState::FallbackTimeout | MapScaleformBootState::FallbackMissingClip
+        )
+    }
+}
+
+/// Structured boot diagnostics and fallback telemetry for [`Bl2MapDriver`].
+///
+/// The boot budget threshold (`budget_frames`, defaulting to [`MAP_PREWARM_FRAMES`]) is an
+/// `UNVERIFIED` host-side threshold so a stalled or stripped SWF can never silently leave a blank
+/// screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapScaleformBootDiagnostics {
+    pub state: MapScaleformBootState,
+    pub ticks_elapsed: u32,
+    /// `UNVERIFIED` host-side boot frame budget (`MAP_PREWARM_FRAMES`).
+    pub budget_frames: u32,
+    pub frames_loaded_ok: bool,
+    pub entered_map_frame: bool,
+    pub placeholder_found: bool,
+    pub map_movie_loaded: bool,
+    pub fallback_active: bool,
+    pub fallback_reason: Option<String>,
+    pub missing_clip: Option<String>,
+}
+
+impl Default for MapScaleformBootDiagnostics {
+    fn default() -> Self {
+        Self {
+            state: MapScaleformBootState::Pending,
+            ticks_elapsed: 0,
+            budget_frames: MAP_PREWARM_FRAMES,
+            frames_loaded_ok: false,
+            entered_map_frame: false,
+            placeholder_found: false,
+            map_movie_loaded: false,
+            fallback_active: false,
+            fallback_reason: None,
+            missing_clip: None,
+        }
+    }
+}
+
+impl MapScaleformBootDiagnostics {
+    /// True once the Scaleform movie booted cleanly without fallback.
+    pub const fn is_ready(&self) -> bool {
+        matches!(self.state, MapScaleformBootState::SwfReady) && !self.fallback_active
+    }
+
+    /// True while still waiting within `budget_frames`.
+    pub const fn is_pending(&self) -> bool {
+        matches!(self.state, MapScaleformBootState::Pending) && !self.fallback_active
+    }
+
+    /// True when timeout or missing-clip fallback is active.
+    pub const fn is_fallback(&self) -> bool {
+        self.fallback_active || self.state.is_fallback()
+    }
+
+    /// Single-line diagnostic summary suitable for logs and fallback HUD banners.
+    pub fn summary(&self) -> String {
+        let reason = self.fallback_reason.as_deref().unwrap_or("none");
+        let clip = self.missing_clip.as_deref().unwrap_or("none");
+        format!(
+            "state={} ticks={}/{} fallback={} clip={} reason={}",
+            self.state.as_str(),
+            self.ticks_elapsed,
+            self.budget_frames,
+            self.fallback_active,
+            clip,
+            reason
+        )
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ Bl2MapDriver
 
 /// Stateful diff-pushing Scaleform driver for Borderlands 2's native `UI_StatusMenu.StatusMenu`
@@ -2219,6 +2324,7 @@ pub struct Bl2MapDriver {
     movie_requested: bool,
     map_loaded: bool,
     boot_ticks: u32,
+    boot_diagnostics: MapScaleformBootDiagnostics,
     tilt: Menu3dTilt,
     view_centre: [f64; 2],
     map_rect: Option<ClipBounds>,
@@ -2274,6 +2380,7 @@ impl Bl2MapDriver {
             movie_requested: false,
             map_loaded: false,
             boot_ticks: 0,
+            boot_diagnostics: MapScaleformBootDiagnostics::default(),
             tilt: Menu3dTilt::from_movie_pose(DEFAULT_MAP_Y_ROTATION_DEG, 640.0, 360.0),
             view_centre: [0.0, 0.0],
             map_rect: None,
@@ -2320,6 +2427,115 @@ impl Bl2MapDriver {
     /// True once `_root.gotoAndStop("map")` and the per-level tactical map SWF have initialized.
     pub const fn is_booted(&self) -> bool {
         self.booted
+    }
+
+    /// Structured Scaleform boot diagnostics and fallback telemetry (`UNVERIFIED` host budget).
+    pub fn boot_diagnostics(&self) -> &MapScaleformBootDiagnostics {
+        &self.boot_diagnostics
+    }
+
+    /// True when the Tactical Map has transitioned into structured fallback UI mode.
+    pub const fn is_fallback_active(&self) -> bool {
+        self.boot_diagnostics.fallback_active
+    }
+
+    /// Transitions the Tactical Map into a non-blank fallback UI state while preserving all
+    /// typed POIs, fog-of-war exploration, custom waypoints, legend data, and zoom/pan controls.
+    pub fn enter_fallback_mode(
+        &mut self,
+        state: MapScaleformBootState,
+        missing_clip: Option<&str>,
+        reason: impl Into<String>,
+    ) {
+        let resolved_state = if state.is_fallback() {
+            state
+        } else {
+            MapScaleformBootState::FallbackTimeout
+        };
+        let reason_str = reason.into();
+        self.boot_diagnostics.state = resolved_state;
+        self.boot_diagnostics.ticks_elapsed = self.boot_ticks;
+        self.boot_diagnostics.fallback_active = true;
+        self.boot_diagnostics.fallback_reason = Some(if reason_str.trim().is_empty() {
+            "tactical map entered fallback UI without explicit reason".to_string()
+        } else {
+            reason_str
+        });
+        self.boot_diagnostics.missing_clip = missing_clip
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if self.map_rect.is_none() {
+            let candidate_bounds = first_hour_map_bounds(&self.meta.display_name).or_else(|| {
+                FIRST_HOUR_MAP_IDS.iter().find_map(|id| {
+                    let stem = id.trim_end_matches("_P");
+                    if self.meta.movie_url.to_ascii_lowercase().contains(&id.to_ascii_lowercase())
+                        || self.meta.display_name.eq_ignore_ascii_case(stem)
+                    {
+                        first_hour_map_bounds(id)
+                    } else {
+                        None
+                    }
+                })
+            });
+            if let Some(bounds) = candidate_bounds {
+                self.map_rect = Some(bounds);
+            }
+        }
+        self.view_pan = clamp_pan_bounded(
+            self.view_pan,
+            self.last_player_movie,
+            self.map_rect,
+            self.view_scale,
+        );
+        self.driver_view_serial = self.driver_view_serial.wrapping_add(1);
+    }
+
+    /// Runs [`Self::try_boot`] and automatically enters structured fallback mode instead of
+    /// propagating an error if the boot budget expires or `map.mapPlaceholder` is missing.
+    ///
+    /// Returns `Ok` equivalent semantics as `bool`: `false` while still waiting within
+    /// [`MAP_PREWARM_FRAMES`], `true` once either SWF boot succeeded (`is_booted()`) or fallback
+    /// mode took over (`is_fallback_active()`).
+    pub fn try_boot_or_fallback(&mut self, player: &mut RuffleMoviePlayer) -> bool {
+        if self.booted || self.boot_diagnostics.fallback_active {
+            return true;
+        }
+        match self.try_boot(player) {
+            Ok(ready) => ready,
+            Err(err) => {
+                if !self.boot_diagnostics.fallback_active {
+                    self.enter_fallback_mode(
+                        MapScaleformBootState::FallbackTimeout,
+                        None,
+                        err.to_string(),
+                    );
+                }
+                true
+            }
+        }
+    }
+
+    /// Resets boot flags, diagnostics, and transient render caches for a clean movie re-open.
+    pub fn reset_boot_state(&mut self) {
+        self.booted = false;
+        self.entered_map = false;
+        self.movie_requested = false;
+        self.map_loaded = false;
+        self.boot_ticks = 0;
+        self.boot_diagnostics = MapScaleformBootDiagnostics::default();
+        self.hovered_nav_tab = None;
+        self.hit_rects.clear();
+        self.displayed_legend = false;
+        self.displayed_name = None;
+        self.displayed_tooltip = None;
+        self.placed_landmarks.clear();
+        self.last_dynamic_landmark_kinds.clear();
+        self.last_sync_key = None;
+        self.last_pan_steps = [0, 0];
+        self.last_tab_scale_tenths = None;
+        self.settle_frames_remaining = 0;
+        self.last_frames_stepped = 0;
     }
 
     /// Current stage-space 3D ECHO perspective tilt (`map._yrotation`, `_x`, `_y`).
@@ -2953,6 +3169,20 @@ impl Bl2MapDriver {
         self.displayed_tooltip = None;
         self.last_sync_key = None;
         self.settle_frames_remaining = MAP_SETTLE_FRAMES;
+        if self.boot_diagnostics.fallback_active || !self.booted {
+            self.booted = false;
+            self.entered_map = false;
+            self.movie_requested = false;
+            self.map_loaded = false;
+            self.boot_ticks = 0;
+            self.boot_diagnostics = MapScaleformBootDiagnostics::default();
+            self.hit_rects.clear();
+            self.hovered_nav_tab = None;
+        } else {
+            self.boot_diagnostics.fallback_active = false;
+            self.boot_diagnostics.fallback_reason = None;
+            self.boot_diagnostics.missing_clip = None;
+        }
     }
 
     /// Hit-tests `1280x720` stage coordinates `(stage_x, stage_y)` against live projected `getBounds`
@@ -3108,17 +3338,21 @@ impl Bl2MapDriver {
             return Ok(true);
         }
         self.boot_ticks = self.boot_ticks.saturating_add(1);
+        self.boot_diagnostics.ticks_elapsed = self.boot_ticks;
 
         let total = self.get_number(player, "_totalframes")?;
         let loaded = self.get_number(player, "_framesloaded")?;
         if !total.is_finite() || total <= 0.0 || !loaded.is_finite() || loaded < total {
+            self.boot_diagnostics.frames_loaded_ok = false;
             if self.boot_ticks < MAP_PREWARM_FRAMES {
                 return Ok(false);
             }
-            return Err(MovieError::Backend(
-                "StatusMenu map movie did not finish loading frames within boot budget".to_string(),
-            ));
+            let reason =
+                "StatusMenu map movie did not finish loading frames within boot budget".to_string();
+            self.enter_fallback_mode(MapScaleformBootState::FallbackTimeout, None, reason.clone());
+            return Err(MovieError::Backend(reason));
         }
+        self.boot_diagnostics.frames_loaded_ok = true;
 
         if !self.entered_map {
             // Enable `header.icon4` (Missions diamond) before entering `"map"` so `header` Frame 2
@@ -3126,21 +3360,30 @@ impl Bl2MapDriver {
             let _ = self.set_bool(player, "bMissionLogEnabled", true);
             self.goto_and_stop_label(player, None, "map")?;
             self.entered_map = true;
+            self.boot_diagnostics.entered_map_frame = true;
             if self.boot_ticks < MAP_PREWARM_FRAMES {
                 return Ok(false);
             }
         }
+        self.boot_diagnostics.entered_map_frame = true;
 
         let placeholder_name = self.get_string_opt(player, "map.mapPlaceholder._name")?;
         if placeholder_name.is_none() {
+            self.boot_diagnostics.placeholder_found = false;
             if self.boot_ticks < MAP_PREWARM_FRAMES {
                 return Ok(false);
             }
-            return Err(MovieError::Backend(
+            let reason =
                 "StatusMenu map frame did not initialize map.mapPlaceholder within boot budget"
-                    .to_string(),
-            ));
+                    .to_string();
+            self.enter_fallback_mode(
+                MapScaleformBootState::FallbackMissingClip,
+                Some("map.mapPlaceholder"),
+                reason.clone(),
+            );
+            return Err(MovieError::Backend(reason));
         }
+        self.boot_diagnostics.placeholder_found = true;
 
         if !self.movie_requested {
             self.setup_map_chrome(player)?;
@@ -3166,15 +3409,22 @@ impl Bl2MapDriver {
             let bounds_ok = self
                 .read_bounds_root(player, "map.mapPlaceholder")?
                 .is_some_and(|b| b.width() > 1.0 && b.height() > 1.0);
-            let width_ok = self.get_number(player, "map.mapPlaceholder._width")? > 1.0;
+            let width_raw = self.get_number(player, "map.mapPlaceholder._width")?;
+            let width_ok = width_raw.is_finite() && width_raw > 1.0;
             if !(bounds_ok || width_ok) {
+                self.boot_diagnostics.map_movie_loaded = false;
                 if self.boot_ticks < MAP_PREWARM_FRAMES {
                     return Ok(false);
                 }
-                return Err(MovieError::Backend(
+                let reason =
                     "StatusMenu tactical map movie did not load into map.mapPlaceholder within boot budget"
-                        .to_string(),
-                ));
+                        .to_string();
+                self.enter_fallback_mode(
+                    MapScaleformBootState::FallbackTimeout,
+                    Some("map.mapPlaceholder"),
+                    reason.clone(),
+                );
+                return Err(MovieError::Backend(reason));
             }
 
             // Measure `mapRect` in mapPlaceholder's own unscaled coordinates at 100% scale.
@@ -3204,6 +3454,7 @@ impl Bl2MapDriver {
             self.invoke_raw(player, "map.setMapScale", &[AsValue::Number(self.view_scale)])?;
             self.map_loaded = true;
         }
+        self.boot_diagnostics.map_movie_loaded = true;
 
         // Re-read 3D tilt after settle, snap child intro tweens, and sample live header hitboxes.
         self.finish_map_tweens(player);
@@ -3211,6 +3462,11 @@ impl Bl2MapDriver {
         self.refresh_hit_targets(player)?;
         self.settle_frames_remaining = MAP_SETTLE_FRAMES;
         self.booted = true;
+        self.boot_diagnostics.state = MapScaleformBootState::SwfReady;
+        self.boot_diagnostics.ticks_elapsed = self.boot_ticks;
+        self.boot_diagnostics.fallback_active = false;
+        self.boot_diagnostics.fallback_reason = None;
+        self.boot_diagnostics.missing_clip = None;
         Ok(true)
     }
 
@@ -3389,8 +3645,18 @@ impl Bl2MapDriver {
             let k = target_scale / self.view_scale.max(1.0);
             self.view_scale = target_scale;
             if k.is_finite() {
-                self.view_pan[0] *= k;
-                self.view_pan[1] *= k;
+                let scaled_x = self.view_pan[0] * k;
+                let scaled_y = self.view_pan[1] * k;
+                let candidate = [
+                    if scaled_x.is_finite() { scaled_x } else { 0.0 },
+                    if scaled_y.is_finite() { scaled_y } else { 0.0 },
+                ];
+                self.view_pan = clamp_pan_bounded(
+                    candidate,
+                    self.last_player_movie,
+                    self.map_rect,
+                    self.view_scale,
+                );
             }
         }
 
