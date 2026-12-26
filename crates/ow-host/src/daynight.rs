@@ -2470,6 +2470,195 @@ pub const AURORA_HIGHLANDS_PRIMARY_RGB: [f32; 3] = [0.22, 0.76, 0.72];
 /// Subtle violet secondary aurora accent tint for temperate Pandoran highlands (**UNVERIFIED**).
 pub const AURORA_HIGHLANDS_SECONDARY_RGB: [f32; 3] = [0.50, 0.36, 0.88];
 
+/// High-level 4-phase day/night classification for lighting warmth and UI/audio hooks (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DayNightPhase {
+    /// Early morning transition (`05:00..08:00`).
+    Dawn,
+    /// Full daylight (`08:00..18:00`).
+    Day,
+    /// Evening sunset/twilight transition (`18:00..21:00`).
+    Dusk,
+    /// Deep night (`21:00..05:00`, wrapping across `00:00`).
+    Night,
+}
+
+impl DayNightPhase {
+    /// Classifies a 24-hour Pandoran clock hour (`0.0..24.0`, wrapped cleanly; non-finite -> `Day`).
+    pub fn from_hour(hour_0_to_24: f32) -> Self {
+        if !hour_0_to_24.is_finite() {
+            return Self::Day;
+        }
+        let h = wrap_hour_24(hour_0_to_24);
+        if (5.0..8.0).contains(&h) {
+            Self::Dawn
+        } else if (8.0..18.0).contains(&h) {
+            Self::Day
+        } else if (18.0..21.0).contains(&h) {
+            Self::Dusk
+        } else {
+            Self::Night
+        }
+    }
+
+    /// Classifies a normalized cooked Matinee cycle fraction (`0.0` = noon/day, `0.25` = dusk,
+    /// `0.50` = midnight/night, `0.75` = dawn; wrapped modulo `1.0`, non-finite -> `Day`).
+    pub fn from_normalized_time(normalized_time: f32) -> Self {
+        if !normalized_time.is_finite() {
+            return Self::Day;
+        }
+        Self::from_hour(cycle_fraction_to_hour(normalized_time))
+    }
+}
+
+/// Evaluates a smooth sun-elevation warmth factor in `0.0..=1.0` from normalized cycle time
+/// (`0.0` = noon, `0.25` = dusk, `0.50` = midnight, `0.75` = dawn; peaking softly at Dawn/Dusk
+/// for golden-hour warmth tinting across `Glacial_P`, `SouthernShelf_P`, `Ice_P`, and
+/// `Sanctuary_P`; **UNVERIFIED** host curve).
+pub fn sun_elevation_warmth(normalized_time: f32) -> f32 {
+    if !normalized_time.is_finite() {
+        return 0.0;
+    }
+    let frac = wrap_f64_period(f64::from(normalized_time), 1.0);
+    let angle = frac * std::f64::consts::TAU;
+    // cos(angle) = +1 at noon, 0 at dawn/dusk, -1 at midnight.
+    let elev = cos_f64(angle);
+    // Gaussian-like bell centered on horizon (elev == 0.0), zeroed smoothly near deep night/noon.
+    let warmth = exp_f64(-(elev * elev) / (2.0 * 0.28 * 0.28));
+    (warmth as f32).clamp(0.0, 1.0)
+}
+
+/// Linearly blends two optional RGB colors by `alpha` in `0.0..=1.0`.
+fn blend_opt_rgb(a: Option<[f32; 3]>, b: Option<[f32; 3]>, alpha: f32) -> Option<[f32; 3]> {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            let t = alpha.clamp(0.0, 1.0);
+            let out = [
+                (x[0] + (y[0] - x[0]) * t).max(0.0),
+                (x[1] + (y[1] - x[1]) * t).max(0.0),
+                (x[2] + (y[2] - x[2]) * t).max(0.0),
+            ];
+            out.iter().all(|c| c.is_finite()).then_some(out)
+        }
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+/// Linearly blends two optional scalars by `alpha` in `0.0..=1.0`.
+fn blend_opt_f32(a: Option<f32>, b: Option<f32>, alpha: f32) -> Option<f32> {
+    match (a, b) {
+        (Some(x), Some(y)) => {
+            let t = alpha.clamp(0.0, 1.0);
+            let out = x + (y - x) * t;
+            out.is_finite().then_some(out)
+        }
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+/// Evaluates [`DayNightCycle`] at `time_sec` with an explicit smoothstep wrap-blend window near
+/// the `duration -> 0.0` seam so even curves whose raw endpoints mismatch wrap continuously.
+impl DayNightCycle {
+    /// Classifies the current [`DayNightPhase`] at `time_sec` (**UNVERIFIED**).
+    pub fn phase_at(&self, time_sec: f32) -> DayNightPhase {
+        let dur = self.sanitized_duration();
+        let wrapped = wrap_cycle_time(time_sec, dur);
+        DayNightPhase::from_normalized_time((wrapped / dur).clamp(0.0, 1.0))
+    }
+
+    /// Evaluates the core cycle with explicit smooth wrap-blending inside `seam_blend_fraction`
+    /// (`0.0..=0.25`, clamped; default recommended `0.04`) of `duration` around the
+    /// `t = duration -> 0.0` boundary (**UNVERIFIED** host continuity guard).
+    pub fn sample_seam_blended_at(
+        &self,
+        time_sec: f32,
+        seam_blend_fraction: f32,
+    ) -> DayNightSample {
+        let dur = self.sanitized_duration();
+        let wrapped = wrap_cycle_time(time_sec, dur);
+        let base = self.sample_at(wrapped);
+        let frac = if seam_blend_fraction.is_finite() {
+            seam_blend_fraction.clamp(0.0, 0.25)
+        } else {
+            0.04
+        };
+        let window = dur * frac;
+        if window <= 1e-4 {
+            return base;
+        }
+        let dist_to_end = dur - wrapped;
+        let near_end = dist_to_end < window;
+        let near_start = wrapped < window;
+        if !near_end && !near_start {
+            return base;
+        }
+        // Symmetric blend across [dur - window, dur) and [0, window) toward the midpoint of
+        // the start/end endpoints so value at dur-eps smoothly equals value at 0+eps.
+        let s_start = self.sample_at(0.0);
+        let s_end = self.sample_at((dur - 1e-4).max(0.0));
+        let alpha = if near_end {
+            // 0 at (dur - window), 1.0 at dur (meets midpoint continuously).
+            let u = ((window - dist_to_end) / window).clamp(0.0, 1.0);
+            u * u * (3.0 - 2.0 * u)
+        } else {
+            // 1.0 at 0 (meets midpoint continuously), 0 at window.
+            let u = ((window - wrapped) / window).clamp(0.0, 1.0);
+            u * u * (3.0 - 2.0 * u)
+        };
+        let mid_rgb = |a: Option<[f32; 3]>, b: Option<[f32; 3]>| blend_opt_rgb(a, b, 0.5);
+        let mid_f32 = |a: Option<f32>, b: Option<f32>| blend_opt_f32(a, b, 0.5);
+        DayNightSample {
+            time_sec: base.time_sec,
+            normalized_time: base.normalized_time,
+            sun_color: blend_opt_rgb(base.sun_color, mid_rgb(s_end.sun_color, s_start.sun_color), alpha),
+            sun_brightness: blend_opt_f32(
+                base.sun_brightness,
+                mid_f32(s_end.sun_brightness, s_start.sun_brightness),
+                alpha,
+            ),
+            sky_upper_color: blend_opt_rgb(
+                base.sky_upper_color,
+                mid_rgb(s_end.sky_upper_color, s_start.sky_upper_color),
+                alpha,
+            ),
+            sky_upper_brightness: blend_opt_f32(
+                base.sky_upper_brightness,
+                mid_f32(s_end.sky_upper_brightness, s_start.sky_upper_brightness),
+                alpha,
+            ),
+            sky_lower_color: blend_opt_rgb(
+                base.sky_lower_color,
+                mid_rgb(s_end.sky_lower_color, s_start.sky_lower_color),
+                alpha,
+            ),
+            sky_lower_brightness: blend_opt_f32(
+                base.sky_lower_brightness,
+                mid_f32(s_end.sky_lower_brightness, s_start.sky_lower_brightness),
+                alpha,
+            ),
+            fog_color: blend_opt_rgb(base.fog_color, mid_rgb(s_end.fog_color, s_start.fog_color), alpha),
+            fog_density: blend_opt_f32(
+                base.fog_density,
+                mid_f32(s_end.fog_density, s_start.fog_density),
+                alpha,
+            ),
+            fog_brightness: blend_opt_f32(
+                base.fog_brightness,
+                mid_f32(s_end.fog_brightness, s_start.fog_brightness),
+                alpha,
+            ),
+            fog_start: blend_opt_f32(base.fog_start, mid_f32(s_end.fog_start, s_start.fog_start), alpha),
+            fog_height: None,
+            // Preserve periodic SkyColor.Time_of_Day unblended (75 -> 175 mod 100).
+            sky_time_of_day: base.sky_time_of_day,
+        }
+    }
+}
+
 /// Semantic Pandoran day/night period along the 24-hour clock (**UNVERIFIED**).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
