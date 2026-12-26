@@ -476,7 +476,195 @@ pub(super) fn invert_mat4_f64(m: &Mat4) -> Option<Mat4> {
     Some(Mat4 { cols })
 }
 
-/// Packs the 32-byte `EdgeApplyUniforms` uniform buffer (`width, height, near_plane, mode`, `strength`).
+thread_local! {
+    /// Per-frame distance-fog dissolve parameters `[fog_start_uu, fog_density_per_uu, fog_max_opacity]`
+    /// populated by [`height_fog_uniform_bytes`] and consumed by world [`edge_apply_uniform_bytes`]
+    /// on the same frame so `EDGE_APPLY_SHADER` dissolves distant silhouettes smoothly into dense
+    /// HeightFog without modifying `renderer.rs` call sites (**UNVERIFIED**).
+    static PENDING_EDGE_FOG_DISSOLVE: std::cell::Cell<[f32; 3]> = const { std::cell::Cell::new([0.0, 0.0, 0.0]) };
+}
+
+/// Evaluates an effective horizontal distance-fog decay rate `(fog_start_uu, fog_density_per_uu, fog_max_opacity)`
+/// for a single HeightFog layer at camera altitude `eye_z` (**UNVERIFIED**).
+fn eval_edge_fog_layer(
+    eye_z: f32,
+    start: f32,
+    end: f32,
+    max_opacity: f32,
+    density: f32,
+    height: f32,
+    height_falloff: f32,
+    extinction_distance: f32,
+    is_slab: bool,
+    raw_ue3_units: bool,
+) -> [f32; 3] {
+    let max_op = if max_opacity.is_finite() { max_opacity.clamp(0.0, 1.0) } else { 0.0 };
+    if max_op <= 1e-4 {
+        return [0.0, 0.0, 0.0];
+    }
+    let start_uu = if start.is_finite() && start > 0.0 { start } else { 0.0 };
+    let dens = if density.is_finite() && density > 0.0 { density } else { 0.0 };
+    let k_eff = if is_slab {
+        let mut k = if dens > 0.0 {
+            -(ow_core::num::ln_f64(f64::from((1.0 - dens.min(0.999_999)).max(1e-6))) as f32)
+        } else {
+            0.0
+        };
+        if extinction_distance.is_finite() && extinction_distance > 1.0 && extinction_distance < 1.0e6 {
+            k = k.max(3.0 / extinction_distance);
+        }
+        k
+    } else if dens > 0.0 {
+        let h = if height.is_finite() { height } else { 0.0 };
+        let hf = if height_falloff.is_finite() && height_falloff > 0.0 { height_falloff } else { 0.0 };
+        if raw_ue3_units {
+            // Matches `eval_exp_fog_t` (`raw_ue3_units = true`) horizontal ray:
+            // `exp2(-d_eff * d_cam * ln(2)) = exp(-d_eff * d_cam * ln(2)^2)`.
+            let d0 = dens * 0.001;
+            let hf_u = hf * 0.001;
+            let d_cam = d0
+                * (ow_core::num::pow_f64(2.0, f64::from(-(hf_u * (eye_z - h)).clamp(-20.0, 20.0)))
+                    as f32);
+            d_cam * 0.480_453_01
+        } else {
+            let d_cam = dens
+                * (ow_core::num::exp_f64(f64::from(-(hf * (eye_z - h)).clamp(-20.0, 20.0))) as f32);
+            d_cam
+        }
+    } else if end.is_finite() && end > start_uu + 1.0 {
+        // Synthetic linear fog fallback: ~95% dissolved by `end`.
+        3.0 / (end - start_uu)
+    } else {
+        0.0
+    };
+    if !k_eff.is_finite() || k_eff <= 1e-8 {
+        return [0.0, 0.0, 0.0];
+    }
+    [start_uu, k_eff, max_op]
+}
+
+/// Computes the combined HeightFog ink-dissolve descriptor `[fog_start_uu, fog_density_per_uu, fog_max_opacity]`
+/// for [`EDGE_APPLY_SHADER`] at camera altitude `eye_z` from `lighting.fog` (**UNVERIFIED**).
+pub fn compute_edge_fog_dissolve(eye_z: f32, lighting: &Lighting) -> [f32; 3] {
+    let fog = lighting.fog.sanitized();
+    let eye_z_safe = if eye_z.is_finite() { eye_z } else { 0.0 };
+    let raw_ue3 = fog.has_scene_fog;
+    let (l1, sec_layer) = if fog.has_scene_fog {
+        match fog.bl2_active_fog {
+            Some(l1) => (
+                eval_edge_fog_layer(
+                    eye_z_safe,
+                    l1.start,
+                    l1.start + 25_000.0,
+                    l1.max_opacity,
+                    l1.density,
+                    l1.height,
+                    l1.height_falloff,
+                    l1.extinction_distance,
+                    l1.is_slab,
+                    raw_ue3,
+                ),
+                fog.bl2_active_fog2,
+            ),
+            None => ([0.0, 0.0, 0.0], None),
+        }
+    } else {
+        (
+            eval_edge_fog_layer(
+                eye_z_safe,
+                fog.start,
+                fog.end,
+                fog.max_opacity,
+                fog.density,
+                fog.height,
+                fog.height_falloff,
+                fog.extinction_distance,
+                fog.is_slab,
+                raw_ue3,
+            ),
+            fog.secondary,
+        )
+    };
+    let l2 = match sec_layer {
+        Some(s) if s.max_opacity > 0.0 => eval_edge_fog_layer(
+            eye_z_safe,
+            s.start,
+            s.start + 25_000.0,
+            s.max_opacity,
+            s.density,
+            s.height,
+            s.height_falloff,
+            s.extinction_distance,
+            s.is_slab,
+            raw_ue3,
+        ),
+        _ => [0.0, 0.0, 0.0],
+    };
+    match (l1[1] > 1e-8 && l1[2] > 1e-4, l2[1] > 1e-8 && l2[2] > 1e-4) {
+        (false, false) => [0.0, 0.0, 0.0],
+        (true, false) => l1,
+        (false, true) => l2,
+        (true, true) => [
+            l1[0].min(l2[0]),
+            (l1[1] + l2[1]).min(1.0),
+            (1.0 - (1.0 - l1[2]) * (1.0 - l2[2])).clamp(0.0, 1.0),
+        ],
+    }
+}
+
+/// Packs the 32-byte `EdgeApplyUniforms` uniform buffer with explicit HeightFog ink-dissolve
+/// parameters `[fog_start_uu, fog_density_per_uu, fog_max_opacity]` and optional 4-tap cardinal
+/// fast mode (`fast_4tap`; **UNVERIFIED**).
+pub fn edge_apply_uniform_bytes_ex(
+    width: u32,
+    height: u32,
+    near_plane: f32,
+    is_foreground: bool,
+    strength: f32,
+    fog_dissolve: [f32; 3],
+    fast_4tap: bool,
+) -> [u8; EDGE_APPLY_UNIFORM_BYTES as usize] {
+    let mut mode_bits = 0u32;
+    if is_foreground {
+        mode_bits |= 1u32;
+    }
+    if fast_4tap {
+        mode_bits |= 2u32;
+    }
+    let fog_start = if !is_foreground && fog_dissolve[0].is_finite() && fog_dissolve[0] > 0.0 {
+        fog_dissolve[0]
+    } else {
+        0.0
+    };
+    let fog_k = if !is_foreground && fog_dissolve[1].is_finite() && fog_dissolve[1] > 0.0 {
+        fog_dissolve[1]
+    } else {
+        0.0
+    };
+    let fog_max = if !is_foreground && fog_dissolve[2].is_finite() {
+        fog_dissolve[2].clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let floats: [f32; 8] = [
+        width as f32,
+        height as f32,
+        if near_plane.is_finite() && near_plane > 0.0 { near_plane } else { crate::camera::NEAR },
+        mode_bits as f32,
+        if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 0.0 },
+        fog_start,
+        fog_k,
+        fog_max,
+    ];
+    let mut out = [0u8; EDGE_APPLY_UNIFORM_BYTES as usize];
+    for (i, v) in floats.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+/// Packs the 32-byte `EdgeApplyUniforms` uniform buffer (`width, height, near_plane, mode`, `strength`
+/// plus per-frame HeightFog dissolve parameters when `!is_foreground`).
 pub(super) fn edge_apply_uniform_bytes(
     width: u32,
     height: u32,
@@ -484,19 +672,12 @@ pub(super) fn edge_apply_uniform_bytes(
     is_foreground: bool,
     strength: f32,
 ) -> [u8; EDGE_APPLY_UNIFORM_BYTES as usize] {
-    let floats: [f32; 8] = [
-        width as f32,
-        height as f32,
-        if near_plane.is_finite() && near_plane > 0.0 { near_plane } else { crate::camera::NEAR },
-        if is_foreground { 1.0 } else { 0.0 },
-        if strength.is_finite() { strength.clamp(0.0, 1.0) } else { 0.0 },
-        0.0_f32, 0.0_f32, 0.0_f32,
-    ];
-    let mut out = [0u8; EDGE_APPLY_UNIFORM_BYTES as usize];
-    for (i, v) in floats.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
-    }
-    out
+    let fog_dissolve = if is_foreground {
+        [0.0, 0.0, 0.0]
+    } else {
+        PENDING_EDGE_FOG_DISSOLVE.with(|c| c.replace([0.0, 0.0, 0.0]))
+    };
+    edge_apply_uniform_bytes_ex(width, height, near_plane, is_foreground, strength, fog_dissolve, false)
 }
 
 /// Writes a column-major 4x4 matrix directly into a stack byte buffer at `*pos` (zero heap alloc).
@@ -598,6 +779,14 @@ pub(super) fn height_fog_uniform_bytes(
 ) -> [u8; HEIGHT_FOG_UNIFORM_BYTES as usize] {
     let fog = lighting.fog.sanitized();
     let eye = if eye.iter().all(|c| c.is_finite()) { eye } else { [0.0; 3] };
+    // Apply automatic HeightFog ink dissolve for cooked BL2 scene fog maps (`has_scene_fog`),
+    // preserving synthetic P0-D5 post-fog ink tests that use un-cooked `FogParams` (`UNVERIFIED`).
+    let edge_fog = if fog.has_scene_fog {
+        compute_edge_fog_dissolve(eye[2], lighting)
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+    PENDING_EDGE_FOG_DISSOLVE.with(|c| c.set(edge_fog));
     let fwd = if cam_fwd.iter().all(|c| c.is_finite()) { cam_fwd } else { [1.0, 0.0, 0.0] };
     let raw_ue3_exp = if fog.has_scene_fog { 1.0_f32 } else { 0.0_f32 };
     let (p_col, p_start, p_end, p_max, p_dens, p_height, p_falloff, p_ext, p_slab, sec_layer) =
@@ -763,6 +952,7 @@ pub(super) fn globals_bytes_full(
     blended_fog_enabled: bool,
     has_borealis_mesh: bool,
 ) -> [u8; GLOBALS_BYTES as usize] {
+    PENDING_EDGE_FOG_DISSOLVE.with(|c| c.set([0.0, 0.0, 0.0]));
     let fog = lighting.fog.sanitized();
     let eye = if eye.iter().all(|c| c.is_finite()) { eye } else { [0.0; 3] };
     let fwd = if cam_fwd.iter().all(|c| c.is_finite()) { cam_fwd } else { [1.0, 0.0, 0.0] };
