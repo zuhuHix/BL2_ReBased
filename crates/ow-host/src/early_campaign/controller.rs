@@ -2130,9 +2130,24 @@ impl EarlyCampaignController {
         if joined.contains("m_ep2_henchman") || joined.contains("blindsided") {
             if joined.contains("complete") {
                 self.save.complete_mission(MISSION_BLINDSIDED);
+                self.save.mark_story_flag(FLAG_EYE_RIP_COMPLETED);
+                self.save.mark_story_flag(FLAG_CLAPTRAP_EYE_PICKED_UP);
                 self.save.mark_story_flag(FLAG_CLAPTRAP_EYE_RETURNED);
+                self.save.mark_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED);
                 self.claptrap_blinded = false;
-                let _ = doors;
+                if self.mode == MapMode::Chapter1Glacial {
+                    self.eye_rip_cutscene = None;
+                    self.opening_phase = OpeningCinematicPhase::Complete;
+                    self.wake_elapsed_sec = None;
+                    self.pistol_cabinet_unlocked = true;
+                    self.glacial_escort_stage = GlacialEscortStage::Completed;
+                    self.glacial_waiting_at_rendezvous = false;
+                    self.barge_gate_hack_state = BargeGateHackState::Opened;
+                    doors.unlock_by_tag("windshear_exit_gate");
+                    let _ = doors.set_open_by_tag("windshear_exit_gate", true);
+                    doors.unlock_by_tag(DOOR_TAG_GLACIAL_CREVASSE_CONTAINER);
+                    let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_CREVASSE_CONTAINER, true);
+                }
             } else if self.save.mission_status(MISSION_BLINDSIDED) == MissionSaveStatus::NotStarted {
                 self.save.start_mission(MISSION_BLINDSIDED, true);
             }
@@ -2401,15 +2416,23 @@ impl EarlyCampaignController {
 
     /// Returns `true` when any visible, alive, hostile story actor is within `max_dist_uu` of `pos_uu`.
     pub fn has_live_hostile_within(&self, pos_uu: [f64; 3], max_dist_uu: f64) -> bool {
-        if self.hostiles_delegated_to_world_director {
+        if self.hostiles_delegated_to_world_director
+            || !max_dist_uu.is_finite()
+            || max_dist_uu < 0.0
+            || !pos_uu.iter().all(|v| v.is_finite())
+        {
             return false;
         }
         let max_sq = max_dist_uu * max_dist_uu;
+        if !max_sq.is_finite() {
+            return false;
+        }
         self.actors.iter().any(|a| {
             a.visible
                 && a.hostile
                 && a.alive
                 && a.health > 0.0
+                && is_finite_vec3(a.feet_pos_uu)
                 && {
                     let dx = f64::from(a.feet_pos_uu[0]) - pos_uu[0];
                     let dy = f64::from(a.feet_pos_uu[1]) - pos_uu[1];
@@ -4503,6 +4526,54 @@ impl EarlyCampaignController {
 
         match boss_key {
             BOSS_ID_KNUCKLE_DRAGGER => {
+                // Out-of-order anti-softlock: if Knuckle Dragger is defeated before the opening,
+                // escort rendezvous, or eye-rip cutscene finishes, reconcile prerequisites so
+                // picking up and returning Claptrap's eye can never deadlock (`UNVERIFIED`).
+                let eye_already_returned = self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
+                    || self.save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED)
+                    || self.save.mission_status(MISSION_BLINDSIDED) == MissionSaveStatus::Completed;
+                if self.mode == MapMode::Chapter1Glacial {
+                    if self.eye_rip_cutscene.is_some()
+                        || !matches!(self.opening_phase, OpeningCinematicPhase::Complete)
+                        || self.glacial_escort_stage != GlacialEscortStage::Completed
+                        || !self.save.has_story_flag(FLAG_EYE_RIP_COMPLETED)
+                    {
+                        self.eye_rip_cutscene = None;
+                        self.opening_phase = OpeningCinematicPhase::Complete;
+                        self.wake_elapsed_sec = None;
+                        self.glacial_escort_stage = GlacialEscortStage::Completed;
+                        self.glacial_waiting_at_rendezvous = false;
+                        self.pistol_cabinet_unlocked = true;
+                        self.save.mark_story_flag(FLAG_HUD_BOOTED);
+                        self.save.mark_story_flag(FLAG_EYE_RIP_COMPLETED);
+                        self.save.advance_mission_objective(
+                            MISSION_MY_FIRST_GUN,
+                            "follow_claptrap",
+                            1,
+                            1,
+                        );
+                        self.ensure_pistol_cabinet_spawned();
+                        if !eye_already_returned {
+                            self.claptrap_blinded = true;
+                            stamp_claptrap_blind_idle(&mut self.actors);
+                        }
+                    }
+                    if self.save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED) {
+                        doors.unlock_by_tag(DOOR_TAG_GLACIAL_GATE);
+                        let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_GATE, true);
+                        if !unlocked_door_tags
+                            .iter()
+                            .any(|t| t.eq_ignore_ascii_case(DOOR_TAG_GLACIAL_GATE))
+                        {
+                            unlocked_door_tags.push(DOOR_TAG_GLACIAL_GATE.to_string());
+                        }
+                    }
+                    if self.save.mission_status(MISSION_BLINDSIDED) == MissionSaveStatus::NotStarted
+                    {
+                        self.save.start_mission(MISSION_BLINDSIDED, true);
+                    }
+                }
+                self.save.mark_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED);
                 self.complete_single_objective(MISSION_BLINDSIDED, "defeat_knuckle_dragger");
                 self.complete_single_objective(MISSION_MY_FIRST_GUN, "defeat_knuckle_dragger");
                 self.ensure_claptrap_eye_spawned(pos);
@@ -4566,6 +4637,73 @@ impl EarlyCampaignController {
                     });
             }
             BOSS_ID_CAPTAIN_FLYNT => {
+                // Out-of-order anti-softlock: defeating Captain Flynt ahead of intermediate
+                // Chapter 2 triggers monotonically unlocks prior barriers/gates so Southern Shelf
+                // -> Three Horns Divide handoff never stalls (`UNVERIFIED`).
+                self.save.mark_story_flag(FLAG_LIARS_BERG_CLEARED);
+                self.save.mark_story_flag(FLAG_LIARS_BERG_POWER_ON);
+                self.save.mark_story_flag(FLAG_HAMMERLOCK_MET);
+                self.save.record_boss_intro_shown(BOSS_ID_SIR_HAMMERLOCK);
+                self.save.unlock_fast_travel("Station_LiarsBerg");
+                self.save.record_boss_defeated(BOSS_ID_BOOM_BEWM);
+                self.save.mark_story_flag(FLAG_BOOM_BEWM_DEFEATED);
+                self.save.mark_story_flag(FLAG_FLYNT_ELEVATOR_ACTIVATED);
+                for tag in [
+                    DOOR_TAG_LIARS_BERG_BARRIER,
+                    DOOR_TAG_BOOM_BEWM_GATE,
+                    DOOR_TAG_FLYNT_ELEVATOR,
+                ] {
+                    doors.unlock_by_tag(tag);
+                    let _ = doors.set_open_by_tag(tag, true);
+                    if !unlocked_door_tags
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(tag))
+                    {
+                        unlocked_door_tags.push(tag.to_string());
+                    }
+                }
+                for actor in &mut self.actors {
+                    if matches!(
+                        actor.id.as_str(),
+                        "liars_berg_bandit_1"
+                            | "liars_berg_bandit_2"
+                            | "liars_berg_bandit_3"
+                            | "boom"
+                            | "bewm"
+                    ) && (actor.alive || actor.visible)
+                    {
+                        actor.alive = false;
+                        actor.visible = false;
+                        actor.health = 0.0;
+                        actor.shield = 0.0;
+                    }
+                }
+                if let Some(fb) = self
+                    .interactables
+                    .items_mut()
+                    .iter_mut()
+                    .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_LIARS_BERG_FUSE_BOX))
+                {
+                    fb.health = 0.0;
+                    fb.state = StoryInteractableState::Destroyed;
+                }
+                if let Some(bertha) = self
+                    .interactables
+                    .items_mut()
+                    .iter_mut()
+                    .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_BIG_BERTHA_TURRET))
+                {
+                    bertha.health = 0.0;
+                    bertha.state = StoryInteractableState::Destroyed;
+                }
+                if let Some(lever) = self
+                    .interactables
+                    .items_mut()
+                    .iter_mut()
+                    .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_FLYNT_ELEVATOR_LEVER))
+                {
+                    lever.state = StoryInteractableState::Activated;
+                }
                 self.complete_single_objective(MISSION_BEST_MINION_EVER, "defeat_captain_flynt");
                 self.save.complete_mission(MISSION_BEST_MINION_EVER);
                 self.save.mark_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED);

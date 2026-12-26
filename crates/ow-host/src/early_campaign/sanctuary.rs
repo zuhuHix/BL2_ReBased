@@ -847,6 +847,8 @@ impl EarlyCampaignController {
             }
             "willowtrigger_25" | "trigger_25" | "davismoonshots" | "davis_moonshots" => {
                 if self.save.mark_story_flag(FLAG_SANC_ARRIVAL_DAVIS_MOONSHOTS) {
+                    self.save.new_game_intro_completed = true;
+                    self.save.unlock_fast_travel("Station_Sanctuary");
                     self.save.mark_story_flag(FLAG_SANC_ARRIVAL_TRIGGER_12);
                     if let Some(davis) = self.actors.iter_mut().find(|a| a.id == "lt_davis") {
                         davis.talk_timer_sec = constants::VO_SANCTUARY_DAVIS_MOONSHOTS_DURATION_SEC;
@@ -866,6 +868,8 @@ impl EarlyCampaignController {
             }
             "willowtrigger_7" | "trigger_7" | "opengate" | "open_gate" => {
                 if self.save.mark_story_flag(FLAG_SANC_ARRIVAL_OPEN_GATE) {
+                    self.save.new_game_intro_completed = true;
+                    self.save.unlock_fast_travel("Station_Sanctuary");
                     self.save.mark_story_flag(FLAG_SANC_ARRIVAL_TRIGGER_12);
                     self.save.mark_story_flag(FLAG_SANC_ARRIVAL_DAVIS_MOONSHOTS);
                     for tag in [DOOR_TAG_SANCTUARY_MAIN_GATE, DOOR_TAG_SANCTUARY_MAIN_GATE_IO] {
@@ -892,7 +896,16 @@ impl EarlyCampaignController {
             }
             "willowtrigger_27" | "trigger_27" | "welcome" => {
                 if self.save.mark_story_flag(FLAG_SANC_ARRIVAL_WELCOME) {
+                    self.save.new_game_intro_completed = true;
+                    self.save.unlock_fast_travel("Station_Sanctuary");
+                    self.save.mark_story_flag(FLAG_SANC_ARRIVAL_TRIGGER_12);
+                    self.save.mark_story_flag(FLAG_SANC_ARRIVAL_DAVIS_MOONSHOTS);
                     self.save.mark_story_flag(FLAG_SANC_ARRIVAL_OPEN_GATE);
+                    for tag in [DOOR_TAG_SANCTUARY_MAIN_GATE, DOOR_TAG_SANCTUARY_MAIN_GATE_IO] {
+                        doors.unlock_by_tag(tag);
+                        let _ = doors.set_open_by_tag(tag, true);
+                        unlocked_doors.push(tag.to_string());
+                    }
                     if self.save.mark_story_flag(FLAG_SANCTUARY_ARRIVAL_VO_PLAYED) {
                         self.queue_dialog_with_event(
                             "Angel",
@@ -921,7 +934,18 @@ impl EarlyCampaignController {
             }
             "willowtrigger_28" | "trigger_28" | "jack" | "handsomejack" | "handsome_jack" => {
                 if self.save.mark_story_flag(FLAG_SANC_ARRIVAL_JACK_BROADCAST) {
+                    self.save.new_game_intro_completed = true;
+                    self.save.unlock_fast_travel("Station_Sanctuary");
+                    self.save.mark_story_flag(FLAG_SANC_ARRIVAL_TRIGGER_12);
+                    self.save.mark_story_flag(FLAG_SANC_ARRIVAL_DAVIS_MOONSHOTS);
+                    self.save.mark_story_flag(FLAG_SANC_ARRIVAL_OPEN_GATE);
                     self.save.mark_story_flag(FLAG_SANC_ARRIVAL_WELCOME);
+                    self.save.mark_story_flag(FLAG_SANCTUARY_ARRIVAL_VO_PLAYED);
+                    for tag in [DOOR_TAG_SANCTUARY_MAIN_GATE, DOOR_TAG_SANCTUARY_MAIN_GATE_IO] {
+                        doors.unlock_by_tag(tag);
+                        let _ = doors.set_open_by_tag(tag, true);
+                        unlocked_doors.push(tag.to_string());
+                    }
                     self.queue_dialog_with_event(
                         "Handsome Jack",
                         "Echo-HandsomeJack",
@@ -937,9 +961,18 @@ impl EarlyCampaignController {
             }
             "willowtrigger_15" | "trigger_15" | "overhere" | "over_here" => {
                 if self.save.mark_story_flag(FLAG_SANC_ARRIVAL_OVER_HERE) {
+                    self.save.new_game_intro_completed = true;
+                    self.save.unlock_fast_travel("Station_Sanctuary");
+                    self.save.mark_story_flag(FLAG_SANC_ARRIVAL_TRIGGER_12);
+                    self.save.mark_story_flag(FLAG_SANC_ARRIVAL_DAVIS_MOONSHOTS);
+                    self.save.mark_story_flag(FLAG_SANC_ARRIVAL_OPEN_GATE);
+                    self.save.mark_story_flag(FLAG_SANC_ARRIVAL_WELCOME);
+                    self.save.mark_story_flag(FLAG_SANCTUARY_ARRIVAL_VO_PLAYED);
                     self.save.mark_story_flag(FLAG_SANC_ARRIVAL_JACK_BROADCAST);
                     self.save.mark_story_flag(FLAG_SANC_ARRIVAL_SCOOTER_DOORS_OPEN);
                     for tag in [
+                        DOOR_TAG_SANCTUARY_MAIN_GATE,
+                        DOOR_TAG_SANCTUARY_MAIN_GATE_IO,
                         DOOR_TAG_SCOOTER_GARAGE_L,
                         DOOR_TAG_SCOOTER_GARAGE_R,
                         DOOR_TAG_SCOOTER_GARAGE_ALIAS,
@@ -963,6 +996,14 @@ impl EarlyCampaignController {
             }
             "willowtrigger_17" | "trigger_17" | "crimsonraidershq" | "crimson_raiders_hq" | "hq" => {
                 if self.save.mark_story_flag(FLAG_SANC_ARRIVAL_HQ_ENTERED) {
+                    self.save.new_game_intro_completed = true;
+                    self.save.unlock_fast_travel("Station_Sanctuary");
+                    self.save.mark_story_flag(FLAG_SANC_ARRIVAL_TRIGGER_12);
+                    self.save.mark_story_flag(FLAG_SANC_ARRIVAL_DAVIS_MOONSHOTS);
+                    self.save.mark_story_flag(FLAG_SANC_ARRIVAL_OPEN_GATE);
+                    self.save.mark_story_flag(FLAG_SANC_ARRIVAL_WELCOME);
+                    self.save.mark_story_flag(FLAG_SANCTUARY_ARRIVAL_VO_PLAYED);
+                    self.save.mark_story_flag(FLAG_SANC_ARRIVAL_JACK_BROADCAST);
                     self.save.mark_story_flag(FLAG_SANC_ARRIVAL_OVER_HERE);
                     self.save.mark_story_flag(FLAG_SANC_ARRIVAL_SCOOTER_DOORS_OPEN);
                     self.save.mark_story_flag(FLAG_SANC_ARRIVAL_FREE_ROAM_READY);
@@ -1414,8 +1455,13 @@ impl EarlyCampaignController {
                 let _ = doors.set_open_by_tag(tag, true);
             }
         }
-        if welcome && self.save.mark_story_flag(FLAG_SANC_ARRIVAL_WELCOME) {
-            repairs += 1;
+        if welcome {
+            if self.save.mark_story_flag(FLAG_SANC_ARRIVAL_WELCOME) {
+                repairs += 1;
+            }
+            if self.save.mark_story_flag(FLAG_SANCTUARY_ARRIVAL_VO_PLAYED) {
+                repairs += 1;
+            }
         }
         if jack && self.save.mark_story_flag(FLAG_SANC_ARRIVAL_JACK_BROADCAST) {
             repairs += 1;

@@ -683,7 +683,9 @@ impl EarlyCampaignController {
             return false;
         }
         let already_powered = self.is_chapter3_gate_powered();
+        self.complete_single_objective(MISSION_ROAD_TO_SANCTUARY, "activate_catch_a_ride");
         self.complete_single_objective(MISSION_ROAD_TO_SANCTUARY, "install_power_core");
+        self.save.mark_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED);
         self.save.mark_story_flag(FLAG_POWER_CORE_COLLECTED);
         self.save.mark_story_flag(FLAG_POWER_CORE_RECOVERED);
         self.save.mark_story_flag(FLAG_SANCTUARY_GATE_POWERED);
@@ -691,6 +693,15 @@ impl EarlyCampaignController {
         self.save.mark_story_flag(FLAG_ICE_SANCTUARY_GATE_UNLOCKED);
         self.save.complete_mission(MISSION_ROAD_TO_SANCTUARY);
         self.save.unlock_fast_travel("Station_ThreeHornsDivide");
+
+        if let Some(car) = self
+            .interactables
+            .items_mut()
+            .iter_mut()
+            .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_THREE_HORNS_CATCH_A_RIDE))
+        {
+            car.state = StoryInteractableState::Activated;
+        }
 
         if let Some(socket) = self
             .interactables
@@ -972,6 +983,19 @@ impl EarlyCampaignController {
         }
 
         if gate_powered {
+            if self.save.mark_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED) {
+                repairs += 1;
+            }
+            if let Some(car) = self
+                .interactables
+                .items_mut()
+                .iter_mut()
+                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_THREE_HORNS_CATCH_A_RIDE))
+                && car.state != StoryInteractableState::Activated
+            {
+                car.state = StoryInteractableState::Activated;
+                repairs += 1;
+            }
             if self.save.mark_story_flag(FLAG_SANCTUARY_GATE_POWERED) {
                 repairs += 1;
             }
