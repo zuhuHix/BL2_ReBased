@@ -106,14 +106,67 @@ pub fn sanitize_firing_profile(mut profile: WeaponFiringProfile) -> WeaponFiring
     profile.impact_splash = profile.impact_splash.map(|mut sp| {
         if !sp.radius.is_finite() || sp.radius <= 0.0 {
             sp.radius = 256.0;
+        } else {
+            sp.radius = sp.radius.clamp(1.0, crate::weapon_firing_data::MAX_SPLASH_RADIUS_UU);
         }
         if !sp.damage_scale.is_finite() || sp.damage_scale < 0.0 {
             sp.damage_scale = 1.0;
+        } else {
+            sp.damage_scale = sp.damage_scale.clamp(0.0, 100.0);
         }
         if !sp.momentum.is_finite() || sp.momentum < 0.0 {
             sp.momentum = 0.0;
+        } else {
+            sp.momentum = sp.momentum.clamp(0.0, 200_000.0);
         }
+        let max_r = if sp.falloff.max_damage_radius.is_finite() {
+            sp.falloff.max_damage_radius.clamp(0.0, 1.0)
+        } else {
+            0.2
+        };
+        let min_r = if sp.falloff.min_damage_radius.is_finite() {
+            sp.falloff.min_damage_radius.clamp(max_r, 1.0)
+        } else {
+            max_r.max(0.8)
+        };
+        let min_pct = if sp.falloff.min_damage_percent.is_finite() {
+            sp.falloff.min_damage_percent.clamp(0.0, 1.0)
+        } else {
+            0.2
+        };
+        sp.falloff = ow_combat::firing::Falloff {
+            max_damage_radius: max_r,
+            min_damage_radius: min_r,
+            min_damage_percent: min_pct,
+        };
         sp
+    });
+    profile.spin_up.start_multiplier =
+        if profile.spin_up.start_multiplier.is_finite() && profile.spin_up.start_multiplier >= 1.0 {
+            profile.spin_up.start_multiplier.clamp(1.0, 20.0)
+        } else {
+            1.0
+        };
+    profile.spin_up.spin_up_duration =
+        if profile.spin_up.spin_up_duration.is_finite() && profile.spin_up.spin_up_duration >= 0.0 {
+            profile.spin_up.spin_up_duration.clamp(0.0, 60.0)
+        } else {
+            0.0
+        };
+    profile.spin_up.spin_down_duration =
+        if profile.spin_up.spin_down_duration.is_finite() && profile.spin_up.spin_down_duration >= 0.0 {
+            profile.spin_up.spin_down_duration.clamp(0.0, 60.0)
+        } else {
+            0.0
+        };
+    profile.quirks.dahl_ads_burst_count = profile.quirks.dahl_ads_burst_count.max(0);
+    profile.quirks.tediore_reload_throw = profile.quirks.tediore_reload_throw.sanitized();
+    profile.split_after_s = profile.split_after_s.and_then(|(delay, count, spread)| {
+        if delay.is_finite() && delay >= 0.0 && count > 0 && spread.is_finite() && spread >= 0.0 {
+            Some((delay.clamp(0.0, profile.max_lifetime_s), count.min(32), spread.clamp(0.0, 180.0)))
+        } else {
+            None
+        }
     });
     profile
 }

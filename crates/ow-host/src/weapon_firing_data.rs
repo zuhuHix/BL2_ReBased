@@ -807,6 +807,25 @@ impl WeaponFiringProfile {
                 None
             }
         });
+        out.spin_up = SpinUpSpec {
+            spins_up_to_full_rate: out.spin_up.spins_up_to_full_rate,
+            start_multiplier: if out.spin_up.start_multiplier.is_finite() && out.spin_up.start_multiplier >= 1.0 {
+                out.spin_up.start_multiplier.clamp(1.0, 20.0)
+            } else {
+                1.0
+            },
+            spin_up_duration: if out.spin_up.spin_up_duration.is_finite() && out.spin_up.spin_up_duration >= 0.0 {
+                out.spin_up.spin_up_duration.clamp(0.0, 60.0)
+            } else {
+                0.0
+            },
+            spin_down_duration: if out.spin_up.spin_down_duration.is_finite() && out.spin_up.spin_down_duration >= 0.0 {
+                out.spin_up.spin_down_duration.clamp(0.0, 60.0)
+            } else {
+                0.0
+            },
+        };
+        out.quirks.dahl_ads_burst_count = out.quirks.dahl_ads_burst_count.max(0);
         out.quirks.tediore_reload_throw = out.quirks.tediore_reload_throw.sanitized();
         out.reload_complete_percent = if out.reload_complete_percent.is_finite()
             && out.reload_complete_percent > 0.0
@@ -2092,10 +2111,11 @@ impl AttrModBucket {
         if !amount.is_finite() {
             return;
         }
-        let amount = (amount as f32) as f64;
-        if amount == 0.0 {
+        let amount_f32 = amount as f32;
+        if !amount_f32.is_finite() || amount_f32 == 0.0 {
             return;
         }
+        let amount = f64::from(amount_f32);
         self.touched = true;
         match mod_type.unwrap_or("MT_Scale") {
             t if t.eq_ignore_ascii_case("MT_PreAdd") => {
