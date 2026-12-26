@@ -66,6 +66,46 @@ pub const KISMET: &str = "AddDamageToHitRegion: the hit-region Kismet event (Seq
 pub const BEHAVIORS: &str = "AddDamageToHitRegion: the hit region's behaviours";
 pub const DAMAGE_NUMBERS: &str = "AddDamageToHitRegion: the hit region's damage-number notification";
 
+/// Payload passed to [`KismetHitRegionHookOff`] when a `SeqEvent_TakeHitRegionDamage` meets its threshold with
+/// a `WorldInfo` present (`NATIVE_COMPONENT_ATTACH_AND_HIT_REGION_CAP_GAPS.md` §3.3, UNVERIFIED in the running game).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HitRegionKismetTrigger {
+    pub event: ObjRef,
+    pub victim: ObjRef,
+    pub world_info: ObjRef,
+    pub instigator: Option<ObjRef>,
+    pub hit_region: ObjRef,
+    pub damage_type: Option<ClassId>,
+    pub type_definition: Option<ObjRef>,
+    /// Accumulated `CurrentDamage` at threshold crossing (before optional reset to `0.0` on activation).
+    pub damage_taken: f32,
+}
+
+/// Off-only VM service hook for `SeqEvent_TakeHitRegionDamage` threshold activation (`CheckActivate`) when a
+/// `WorldInfo` is present (UNVERIFIED in the running game). Returning `Ok(true)` resets `event.CurrentDamage` to
+/// `0.0`; returning `Ok(false)` preserves the accumulated `CurrentDamage`. Without this service registered,
+/// threshold crossing with `WorldInfo` retains its strict write-free `NotYet::not_ported(KISMET)` refusal.
+#[derive(Clone, Copy)]
+pub struct KismetHitRegionHookOff(
+    pub fn(&mut Vm, &HitRegionKismetTrigger) -> Result<bool, VmError>,
+);
+
+pub(crate) fn kismet_hit_region_hook_off(
+    vm: &Vm,
+) -> Result<Option<fn(&mut Vm, &HitRegionKismetTrigger) -> Result<bool, VmError>>, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(None);
+    }
+    match vm.service::<KismetHitRegionHookOff>() {
+        Some(svc) => Ok(Some(
+            svc.try_borrow()
+                .map_err(|_| VmError::ServiceBorrowed("KismetHitRegionHookOff"))?
+                .0,
+        )),
+        None => Ok(None),
+    }
+}
+
 const WHAT: &str = "HitRegionHelper.AddDamageToHitRegion";
 const KISMET_CLASS: &str = "WillowGame.SeqEvent_TakeHitRegionDamage";
 const WILLOW_PAWN: &str = "WillowGame.WillowPawn";
@@ -366,8 +406,9 @@ pub(crate) fn has_callback_reachable_kismet_with_world(vm: &Vm, victim: ObjRef) 
 }
 
 /// Step 8: `SeqEvent_TakeHitRegionDamage.HandleDamage` over `victim.GeneratedEvents` (section 3.3).
-/// Returns the `CurrentDamage` writes to commit, or stops with `NotPorted(KISMET)` immediately if any matching event
-/// meets its threshold while a `WorldInfo` is present.
+/// Returns the `CurrentDamage` writes and (when [`KismetHitRegionHookOff`] is registered in `ParityMode::Off`) the
+/// threshold activation triggers to commit; without the hook, stops with `NotPorted(KISMET)` immediately if any
+/// matching event meets its threshold while a `WorldInfo` is present.
 #[allow(clippy::too_many_arguments)]
 fn plan_kismet_events(
     vm: &Vm,
@@ -379,10 +420,12 @@ fn plan_kismet_events(
     d: f32,
     owner_max_health: f32,
     limit: f32,
-) -> Result<Vec<(ObjRef, PropId, f32)>, VmError> {
+) -> Result<(Vec<(ObjRef, PropId, f32)>, Vec<(ObjRef, PropId, HitRegionKismetTrigger)>), VmError> {
     let events = objects(vm, victim, "GeneratedEvents")?;
     let victim_is_pawn = is_a(vm, victim, "Engine.Pawn")?;
+    let has_hook = kismet_hit_region_hook_off(vm)?.is_some();
     let mut updates: Vec<(ObjRef, PropId, f32)> = Vec::new();
+    let mut triggers: Vec<(ObjRef, PropId, HitRegionKismetTrigger)> = Vec::new();
     for e in events.into_iter().flatten() {
         if !is_a(vm, e, KISMET_CLASS)? {
             continue;
@@ -448,9 +491,27 @@ fn plan_kismet_events(
         } else {
             finite(WHAT, "DamageThreshold", float_scalar(vm, e, "DamageThreshold")?.1)?
         };
-        let has_world = sequence_world_info(vm, victim, e)?.is_some();
-        if new_current >= target - 0.001 && has_world {
-            return Err(NotYet::not_ported(KISMET, GAPS_RECORD).into());
+        let world_info = sequence_world_info(vm, victim, e)?;
+        if new_current >= target - 0.001
+            && let Some(wi) = world_info
+        {
+            if !has_hook {
+                return Err(NotYet::not_ported(KISMET, GAPS_RECORD).into());
+            }
+            triggers.push((
+                e,
+                cur_prop,
+                HitRegionKismetTrigger {
+                    event: e,
+                    victim,
+                    world_info: wi,
+                    instigator,
+                    hit_region: r,
+                    damage_type,
+                    type_definition,
+                    damage_taken: new_current,
+                },
+            ));
         }
         if let Some(existing) = updates.iter_mut().find(|(ev, _, _)| *ev == e) {
             existing.2 = new_current;
@@ -458,7 +519,7 @@ fn plan_kismet_events(
             updates.push((e, cur_prop, new_current));
         }
     }
-    Ok(updates)
+    Ok((updates, triggers))
 }
 
 /// Evaluates `DamageTriggers` (`GoreTriggerData`) on a reaction (section 3.4.1 step 3).
@@ -678,6 +739,7 @@ pub struct CapPlan {
     helper: ObjRef,
     list: Vec<Value>,
     kismet_updates: Vec<(ObjRef, PropId, f32)>,
+    kismet_triggers: Vec<(ObjRef, PropId, HitRegionKismetTrigger)>,
     gore_effect: Option<GoreEffectWrite>,
     pub d: f32,
 }
@@ -786,7 +848,7 @@ pub fn plan_cap_with(
         d = 0.0;
     }
     // 8. SeqEvent_TakeHitRegionDamage over victim.GeneratedEvents (section 3.3).
-    let kismet_updates =
+    let (kismet_updates, kismet_triggers) =
         plan_kismet_events(vm, victim, r, instigator, damage_type, type_definition, d, max_health, reg.limit)?;
     // 9. The bookkeeping, the reactions and the region's death (sections 3.4 & 3.5).
     let mut gore_effect: Option<GoreEffectWrite> = None;
@@ -900,7 +962,7 @@ pub fn plan_cap_with(
         }
         d = 0.0;
     }
-    Ok(Some(CapPlan { helper, list, kismet_updates, gore_effect, d }))
+    Ok(Some(CapPlan { helper, list, kismet_updates, kismet_triggers, gore_effect, d }))
 }
 
 /// The plan (module documentation). Reads only; `Ok(None)` is "nothing" (`D` unchanged, nothing written).
@@ -929,6 +991,9 @@ pub fn check_commit(vm: &Vm, p: &CapPlan) -> Result<(), VmError> {
     for &(ev, prop, val) in &p.kismet_updates {
         vm.space.heap.check_write_in(&vm.space.classes, ev, PropAddr::scalar(prop), &[], &Value::Float(val))?;
     }
+    for &(ev, prop, _) in &p.kismet_triggers {
+        vm.space.heap.check_write_in(&vm.space.classes, ev, PropAddr::scalar(prop), &[], &Value::Float(0.0))?;
+    }
     if let Some(g) = &p.gore_effect {
         vm.space.heap.check_write_in(
             &vm.space.classes,
@@ -948,19 +1013,30 @@ pub fn check_commit(vm: &Vm, p: &CapPlan) -> Result<(), VmError> {
     Ok(())
 }
 
-/// Writes [`plan_cap`]'s Kismet `CurrentDamage` updates, authority `WillowPawn` `ReplicatedGoreEffect` / `bNetDirty`
-/// updates, and `HitRegionDamageList` record list in spec order.
+/// Writes [`plan_cap`]'s Kismet `CurrentDamage` updates, invokes any queued [`KismetHitRegionHookOff`] triggers
+/// (resetting `CurrentDamage` to `0.0` when activation succeeds), writes authority `WillowPawn`
+/// `ReplicatedGoreEffect` / `bNetDirty` updates, and writes `HitRegionDamageList` in spec order.
 pub fn commit_cap(vm: &mut Vm, p: CapPlan) -> Result<(), VmError> {
-    let before = vm.space.heap.committed_writes();
-    let wrap = |vm: &Vm, e: VmError| {
-        if vm.space.heap.committed_writes() != before {
-            ow_world::pools::after_partial_writes(e)
-        } else {
-            e
-        }
-    };
+    let before = ow_world::pools::Counters::read(vm);
+    let wrap = |vm: &Vm, e: VmError| ow_world::pools::after_counted_writes(vm, before, e);
     for (ev, kprop, val) in p.kismet_updates {
         if let Err(e) = vm.space.write(ev, PropAddr::scalar(kprop), Value::Float(val)).map_err(VmError::from) {
+            return Err(wrap(vm, e));
+        }
+    }
+    for (ev, kprop, trigger) in p.kismet_triggers {
+        let hook = match kismet_hit_region_hook_off(vm) {
+            Ok(Some(h)) => h,
+            Ok(None) => return Err(wrap(vm, NotYet::not_ported(KISMET, GAPS_RECORD).into())),
+            Err(e) => return Err(wrap(vm, e)),
+        };
+        let activated = match hook(vm, &trigger) {
+            Ok(flag) => flag,
+            Err(e) => return Err(wrap(vm, e)),
+        };
+        if activated
+            && let Err(e) = vm.space.write(ev, PropAddr::scalar(kprop), Value::Float(0.0)).map_err(VmError::from)
+        {
             return Err(wrap(vm, e));
         }
     }
