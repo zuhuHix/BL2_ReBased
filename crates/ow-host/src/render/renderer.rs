@@ -2018,6 +2018,24 @@ impl SceneRenderer {
         self.last_sm3_frame_uniforms.as_ref()
     }
 
+    /// Returns the most recent `Globals.celestial_b` (`vec4<f32>`, with `z = sky_time_sec`)
+    /// uploaded to the GPU on the last encoded frame (zero heap allocations).
+    pub fn last_globals_celestial_b(&self) -> Option<[f32; 4]> {
+        let bytes = self.last_globals_bytes.as_ref()?;
+        let slice = bytes.get(GLOBALS_CELESTIAL_B_OFFSET..GLOBALS_CELESTIAL_B_OFFSET + 16)?;
+        let read_lane = |off: usize| -> Option<f32> {
+            let chunk = slice.get(off..off + 4)?;
+            let arr: [u8; 4] = chunk.try_into().ok()?;
+            Some(f32::from_le_bytes(arr))
+        };
+        Some([
+            read_lane(0)?,
+            read_lane(4)?,
+            read_lane(8)?,
+            read_lane(12)?,
+        ])
+    }
+
     /// Binds live `FTerrainVertexFactory` SM3->WGSL shaders onto the currently attached
     /// [`TerrainRenderer`] using explicit per-`(mesh, layer)` [`crate::draw::Sm3MaterialData`]
     /// and a texture resolver (`UNVERIFIED` against live `Borderlands2.exe`).
@@ -2236,7 +2254,12 @@ impl SceneRenderer {
     /// Updates the active scene directional/sky/fog [`Lighting`] uploaded on subsequent frames
     /// (zero GPU allocation; used by live Pandora Day/Night Matinee progression in `PlayDrawer`;
     /// lane PERF-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** live progression).
-    pub fn set_lighting(&mut self, lighting: Lighting) {
+    pub fn set_lighting(&mut self, mut lighting: Lighting) {
+        if lighting.fog.sky_time_sec == 0.0 {
+            lighting.fog.sky_time_sec = self.lighting.fog.sky_time_sec;
+        } else {
+            lighting.fog.sky_time_sec = sanitize_world_time_sec(lighting.fog.sky_time_sec);
+        }
         self.lighting = lighting;
     }
 
@@ -2560,6 +2583,22 @@ impl SceneRenderer {
     /// Returns the active live sky `Time_of_Day` override, if any.
     pub fn sky_time_of_day(&self) -> Option<f32> {
         self.sky_time_of_day.or_else(|| self.lighting.sky_time_of_day())
+    }
+
+    /// Sets the live world animation clock (seconds) driving `globals.celestial_b.z`
+    /// (`Mat_SkyTimeOfDay_Master`, `Master_ArauraBorealis`) and compiled SM3 material `Time`
+    /// uniforms every frame (zero heap allocations).
+    ///
+    /// Non-finite (`NaN`, `±inf`) and non-positive values clamp cleanly to `0.0`; long sessions
+    /// wrap gracefully at [`WORLD_TIME_WRAP_SECS`] to preserve `f32` precision. Static capture
+    /// tests that never call this setter stay deterministic at `0.0`.
+    pub fn set_world_time_sec(&mut self, secs: f32) {
+        self.lighting.fog.sky_time_sec = sanitize_world_time_sec(secs);
+    }
+
+    /// Returns the active sanitized world animation clock (`sky_time_sec`, defaulting to `0.0`).
+    pub fn world_time_sec(&self) -> f32 {
+        sanitize_world_time_sec(self.lighting.fog.sky_time_sec)
     }
 
     /// Enables or disables HDR post-processing (bloom, reverse-Z SSAO, filmic tone mapping, grading).
@@ -3687,6 +3726,48 @@ impl SceneRenderer {
         {
             let _ = self.bind_terrain_sm3(device, queue, None, |_, _| None);
         }
+        let (raw_u, raw_l) = eff_lighting
+            .fog
+            .raw_sky
+            .unwrap_or((eff_lighting.sky_upper, eff_lighting.sky_lower));
+        let lm_tint = eff_lighting
+            .fog
+            .lightmap_tint
+            .unwrap_or([1.0, 1.0, 1.0]);
+        let tod_spec = eff_lighting.fog.tod_specular_tint.unwrap_or(lm_tint);
+        let sdf = eff_lighting.fog.sdf_shadow_params;
+        let sm3_frame = Sm3FrameUniforms {
+            view_proj: *view_proj,
+            inv_view_proj: inv_vp_opt.unwrap_or(Mat4::IDENTITY),
+            viewport_size: [size.0, size.1],
+            near_plane: crate::camera::NEAR,
+            camera_pos: eye,
+            sun_dir: eff_lighting.sun_direction,
+            sun_color: eff_lighting.sun,
+            sky_upper: eff_lighting.sky_upper,
+            sky_lower: eff_lighting.sky_lower,
+            raw_sky_upper: raw_u,
+            raw_sky_lower: raw_l,
+            lightmap_tint: lm_tint,
+            tod_specular_tint: tod_spec,
+            sdf_shadow_params: sdf,
+            rim_color: eff_lighting.rim_color().unwrap_or([0.0, 0.0, 0.0]),
+            exposure: eff_lighting.exposure,
+            time_sec: sanitize_world_time_sec(eff_lighting.fog.sky_time_sec),
+            receive_dynamic_shadows: shadow_active && inv_vp_opt.is_some(),
+            sky_time_of_day_override: sky_tod,
+            sky_brightness_override: eff_lighting.fog.sky_brightness_override,
+            cloud_brightness_override: eff_lighting.fog.sky_cloud_brightness_override,
+            cloud_cap_opacity_override: eff_lighting.fog.sky_cloud_cap_opacity_override,
+            sun_spot_brightness_override: (eff_lighting.fog.sky_sun_spot_brightness.is_finite()
+                && eff_lighting.fog.sky_sun_spot_brightness > 0.0)
+                .then_some(eff_lighting.fog.sky_sun_spot_brightness),
+            enable_aurora_override: eff_lighting.fog.enable_aurora_override,
+            sky_horizon_color_multiplier_override: eff_lighting
+                .fog
+                .sky_horizon_color_multiplier_override,
+        };
+        self.last_sm3_frame_uniforms = Some(sm3_frame);
         let sm3_frame_opt = if self.sm3_shaders_enabled
             && (self.sm3_runtime.is_some()
                 || self
@@ -3694,51 +3775,6 @@ impl SceneRenderer {
                     .as_ref()
                     .is_some_and(TerrainRenderer::sm3_shaders_enabled))
         {
-            let (raw_u, raw_l) = eff_lighting
-                .fog
-                .raw_sky
-                .unwrap_or((eff_lighting.sky_upper, eff_lighting.sky_lower));
-            let lm_tint = eff_lighting
-                .fog
-                .lightmap_tint
-                .unwrap_or([1.0, 1.0, 1.0]);
-            let tod_spec = eff_lighting.fog.tod_specular_tint.unwrap_or(lm_tint);
-            let sdf = eff_lighting.fog.sdf_shadow_params;
-            let sm3_frame = Sm3FrameUniforms {
-                view_proj: *view_proj,
-                inv_view_proj: inv_vp_opt.unwrap_or(Mat4::IDENTITY),
-                viewport_size: [size.0, size.1],
-                near_plane: crate::camera::NEAR,
-                camera_pos: eye,
-                sun_dir: eff_lighting.sun_direction,
-                sun_color: eff_lighting.sun,
-                sky_upper: eff_lighting.sky_upper,
-                sky_lower: eff_lighting.sky_lower,
-                raw_sky_upper: raw_u,
-                raw_sky_lower: raw_l,
-                lightmap_tint: lm_tint,
-                tod_specular_tint: tod_spec,
-                sdf_shadow_params: sdf,
-                rim_color: eff_lighting.rim_color().unwrap_or([0.0, 0.0, 0.0]),
-                exposure: eff_lighting.exposure,
-                time_sec: if eff_lighting.fog.sky_time_sec.is_finite() {
-                    eff_lighting.fog.sky_time_sec
-                } else {
-                    0.0
-                },
-                receive_dynamic_shadows: shadow_active && inv_vp_opt.is_some(),
-                sky_time_of_day_override: sky_tod,
-                sky_brightness_override: eff_lighting.fog.sky_brightness_override,
-                cloud_brightness_override: eff_lighting.fog.sky_cloud_brightness_override,
-                cloud_cap_opacity_override: eff_lighting.fog.sky_cloud_cap_opacity_override,
-                sun_spot_brightness_override: (eff_lighting.fog.sky_sun_spot_brightness.is_finite()
-                    && eff_lighting.fog.sky_sun_spot_brightness > 0.0)
-                    .then_some(eff_lighting.fog.sky_sun_spot_brightness),
-                enable_aurora_override: eff_lighting.fog.enable_aurora_override,
-                sky_horizon_color_multiplier_override: eff_lighting
-                    .fog
-                    .sky_horizon_color_multiplier_override,
-            };
             if let Some(sm3) = &mut self.sm3_runtime
                 && self
                     .last_uploaded_sm3_frame
@@ -3748,7 +3784,6 @@ impl SceneRenderer {
                 sm3.update_uniforms(queue, &sm3_frame);
                 self.last_uploaded_sm3_frame = Some(sm3_frame);
             }
-            self.last_sm3_frame_uniforms = Some(sm3_frame);
             Some(sm3_frame)
         } else {
             None
