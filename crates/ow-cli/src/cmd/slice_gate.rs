@@ -1262,7 +1262,12 @@ fn run_equip(cooked: &Path, grading: Grading, ran: &mut [Option<Ran>]) {
         ran[i] = Some(r);
         return;
     }
-    r.harness.extend(vm.log[log_before..].iter().filter(|l| l.starts_with("harness input:")).cloned()); // after #573's
+    r.harness.extend(
+        vm.log[log_before.min(vm.log.len())..]
+            .iter()
+            .filter(|l| l.starts_with("harness input:"))
+            .cloned(),
+    ); // after #573's
     let (mut before, mut after_equip, mut after_unequip) = (None, None, None);
     for step in LINKS[i].steps.iter().skip(1) {
         r.steps.push((*step).to_string());
