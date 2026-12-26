@@ -343,6 +343,265 @@ pub struct FirstHourRegionGroup {
     pub station_indices: Vec<usize>,
 }
 
+/// Priority indicator for a Fast Travel zone badge (`TurnIn > Available > InProgress > None`;
+/// **UNVERIFIED** host projection).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FastTravelPriorityBadge {
+    /// No active, available, or turn-in missions.
+    None,
+    /// One or more missions currently in progress.
+    InProgress,
+    /// One or more newly available (`new`) missions.
+    Available,
+    /// One or more missions ready to turn in (`turnIn`).
+    TurnIn,
+}
+
+impl FastTravelPriorityBadge {
+    /// Numeric priority rank (`TurnIn = 3 > Available = 2 > InProgress = 1 > None = 0`).
+    pub const fn rank(self) -> u8 {
+        match self {
+            FastTravelPriorityBadge::None => 0,
+            FastTravelPriorityBadge::InProgress => 1,
+            FastTravelPriorityBadge::Available => 2,
+            FastTravelPriorityBadge::TurnIn => 3,
+        }
+    }
+
+    /// Corresponding `FastTravelClip` icon frame label.
+    pub const fn swf_frame_label(self) -> &'static str {
+        match self {
+            FastTravelPriorityBadge::TurnIn => "turnIn",
+            FastTravelPriorityBadge::Available => "new",
+            FastTravelPriorityBadge::InProgress => "inProgress",
+            FastTravelPriorityBadge::None => "none",
+        }
+    }
+
+    /// Short uppercase badge tag for plain/HTML formatting (`UNVERIFIED` host wording).
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            FastTravelPriorityBadge::TurnIn => "TURN IN",
+            FastTravelPriorityBadge::Available => "NEW",
+            FastTravelPriorityBadge::InProgress => "IN PROGRESS",
+            FastTravelPriorityBadge::None => "",
+        }
+    }
+
+    /// Observed mission-priority tint (`0xRRGGBB`, matching `FastTravelMissionIcon::text_color`).
+    pub const fn color_hex(self) -> u32 {
+        match self {
+            FastTravelPriorityBadge::TurnIn => 0x66FF00,
+            FastTravelPriorityBadge::Available => 0x97B8BD,
+            FastTravelPriorityBadge::InProgress => 0xD27E02,
+            FastTravelPriorityBadge::None => 0xDFFBFF,
+        }
+    }
+}
+
+/// First-Hour zone level range and biome tag metadata (`(map_stem, display_name, min_lv, max_lv, biome_tag)`;
+/// **UNVERIFIED** host calibration).
+pub const FIRST_HOUR_ZONE_BADGE_SPECS: [(&str, &str, u8, u8, &str); 4] = [
+    ("Glacial_P", "Windshear Waste", 1, 3, "Glacier"),
+    ("SouthernShelf_P", "Southern Shelf", 3, 7, "Arctic Shelf"),
+    ("Ice_P", "Three Horns - Divide", 7, 10, "Tundra"),
+    ("Sanctuary_P", "Sanctuary", 8, 12, "Hub City"),
+];
+
+/// Zone level-range, biome tag, and mission-count badge for Fast Travel rows (**UNVERIFIED** host
+/// projection).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FastTravelZoneBadge {
+    pub min_level: u8,
+    pub max_level: u8,
+    pub biome_tag: &'static str,
+    pub turn_in_count: usize,
+    pub new_mission_count: usize,
+    pub in_progress_count: usize,
+}
+
+impl FastTravelZoneBadge {
+    /// Highest-priority mission badge (`TurnIn > Available > InProgress > None`).
+    pub const fn priority(&self) -> FastTravelPriorityBadge {
+        if self.turn_in_count > 0 {
+            FastTravelPriorityBadge::TurnIn
+        } else if self.new_mission_count > 0 {
+            FastTravelPriorityBadge::Available
+        } else if self.in_progress_count > 0 {
+            FastTravelPriorityBadge::InProgress
+        } else {
+            FastTravelPriorityBadge::None
+        }
+    }
+
+    /// Total counted missions across turn-in, new, and in-progress buckets.
+    pub const fn total_missions(&self) -> usize {
+        self.turn_in_count
+            .saturating_add(self.new_mission_count)
+            .saturating_add(self.in_progress_count)
+    }
+
+    /// Compact level-range label (`"Lv 1-3"`, or `"Lv 8"` when `min == max`).
+    pub fn level_range_label(&self) -> String {
+        if self.min_level == self.max_level {
+            format!("Lv {}", self.min_level)
+        } else {
+            format!("Lv {}-{}", self.min_level, self.max_level)
+        }
+    }
+
+    /// Plain-text zone badge summary (`UNVERIFIED` host wording).
+    pub fn format_plain(&self, zone_name: &str) -> String {
+        let mut out = format!("{} {} [{}]", zone_name, self.level_range_label(), self.biome_tag);
+        let mut parts: Vec<String> = Vec::new();
+        if self.turn_in_count > 0 {
+            parts.push(format!("{} turn-in", self.turn_in_count));
+        }
+        if self.new_mission_count > 0 {
+            parts.push(format!("{} new", self.new_mission_count));
+        }
+        if self.in_progress_count > 0 {
+            parts.push(format!("{} in progress", self.in_progress_count));
+        }
+        if !parts.is_empty() {
+            out.push_str(" (");
+            out.push_str(&parts.join(", "));
+            out.push(')');
+        }
+        out
+    }
+
+    /// Scaleform-safe HTML zone badge summary (`UNVERIFIED` host formatting).
+    pub fn format_html(&self, zone_name: &str) -> String {
+        let safe_name = escape_flash_html(zone_name);
+        let safe_biome = escape_flash_html(self.biome_tag);
+        let level = self.level_range_label();
+        let priority = self.priority();
+        let priority_html = match priority {
+            FastTravelPriorityBadge::None => String::new(),
+            _ => format!(
+                " <font color=\"#{:06X}\">[{}]</font>",
+                priority.color_hex(),
+                priority.short_tag()
+            ),
+        };
+        format!(
+            "<font color=\"#DFFBFF\">{safe_name}</font> <font color=\"#A4E8F3\">{level}</font> <font color=\"#51AAD6\">[{safe_biome}]</font>{priority_html}"
+        )
+    }
+}
+
+fn first_hour_zone_badge_spec(zone_key: &str) -> Option<(u8, u8, &'static str, &'static str)> {
+    let norm = normalize_map_key(zone_key);
+    let (min_lv, max_lv, biome_tag, display_name) = match norm.as_str() {
+        "glacial" | "glacial_p" | "windshearwaste" => (1, 3, "Glacier", "Windshear Waste"),
+        "southernshelf" | "southernshelf_p" | "liarsberg" => {
+            (3, 7, "Arctic Shelf", "Southern Shelf")
+        }
+        "ice" | "ice_p" | "threehornsdivide" => (7, 10, "Tundra", "Three Horns - Divide"),
+        "sanctuary" | "sanctuary_p" => (8, 12, "Hub City", "Sanctuary"),
+        _ => return None,
+    };
+    Some((min_lv, max_lv, biome_tag, display_name))
+}
+
+fn count_mission_priorities<'a, I>(missions: I) -> (usize, usize, usize)
+where
+    I: IntoIterator<Item = &'a FastTravelMissionEntry>,
+{
+    let mut turn_in = 0usize;
+    let mut new_count = 0usize;
+    let mut in_progress = 0usize;
+    for m in missions {
+        match m.icon {
+            FastTravelMissionIcon::TurnIn => turn_in = turn_in.saturating_add(1),
+            FastTravelMissionIcon::New => new_count = new_count.saturating_add(1),
+            FastTravelMissionIcon::InProgress | FastTravelMissionIcon::InProgressPlot => {
+                in_progress = in_progress.saturating_add(1);
+            }
+            FastTravelMissionIcon::More | FastTravelMissionIcon::None => {}
+        }
+    }
+    (turn_in, new_count, in_progress)
+}
+
+/// Builds a [`FastTravelZoneBadge`] for `zone_key` and `missions`, using the First-Hour badge
+/// table when matched and falling back to [`map_zone_profile_for`] otherwise (`UNVERIFIED`).
+pub fn fast_travel_zone_badge_for_key(
+    zone_key: &str,
+    missions: &[FastTravelMissionEntry],
+) -> FastTravelZoneBadge {
+    let (min_level, max_level, biome_tag) = match first_hour_zone_badge_spec(zone_key) {
+        Some((min_lv, max_lv, biome, _)) => (min_lv, max_lv, biome),
+        None => {
+            let profile = map_zone_profile_for(zone_key);
+            let lv = u8::try_from(profile.recommended_level).unwrap_or(u8::MAX);
+            (lv, lv, profile.biome.label())
+        }
+    };
+    let (turn_in_count, new_mission_count, in_progress_count) =
+        count_mission_priorities(missions.iter());
+    FastTravelZoneBadge {
+        min_level,
+        max_level,
+        biome_tag,
+        turn_in_count,
+        new_mission_count,
+        in_progress_count,
+    }
+}
+
+/// Builds a [`FastTravelZoneBadge`] for a [`FastTravelLocationEntry`] (`UNVERIFIED`).
+pub fn fast_travel_zone_badge_for_location(loc: &FastTravelLocationEntry) -> FastTravelZoneBadge {
+    let key = if first_hour_zone_badge_spec(&loc.outpost_name).is_some() {
+        loc.outpost_name.as_str()
+    } else if first_hour_zone_badge_spec(&loc.id).is_some() {
+        loc.id.as_str()
+    } else if first_hour_zone_badge_spec(&loc.display_name).is_some() {
+        loc.display_name.as_str()
+    } else if !loc.outpost_name.trim().is_empty() {
+        loc.outpost_name.as_str()
+    } else {
+        loc.id.as_str()
+    };
+    fast_travel_zone_badge_for_key(key, &loc.missions)
+}
+
+/// Builds an aggregated [`FastTravelZoneBadge`] across all stations in a
+/// [`FirstHourRegionGroup`] (`UNVERIFIED`).
+pub fn fast_travel_zone_badge_for_region(
+    region: &FirstHourRegionGroup,
+    stations: &[FastTravelStationMeta],
+) -> FastTravelZoneBadge {
+    let (min_level, max_level, biome_tag) = match first_hour_zone_badge_spec(&region.map_stem) {
+        Some((min_lv, max_lv, biome, _)) => (min_lv, max_lv, biome),
+        None => {
+            let profile = map_zone_profile_for(&region.map_stem);
+            let lv = u8::try_from(profile.recommended_level).unwrap_or(u8::MAX);
+            (lv, lv, profile.biome.label())
+        }
+    };
+    let mut turn_in_count = 0usize;
+    let mut new_mission_count = 0usize;
+    let mut in_progress_count = 0usize;
+    for &idx in &region.station_indices {
+        if let Some(st) = stations.get(idx) {
+            let (t, n, p) = count_mission_priorities(st.entry.missions.iter());
+            turn_in_count = turn_in_count.saturating_add(t);
+            new_mission_count = new_mission_count.saturating_add(n);
+            in_progress_count = in_progress_count.saturating_add(p);
+        }
+    }
+    FastTravelZoneBadge {
+        min_level,
+        max_level,
+        biome_tag,
+        turn_in_count,
+        new_mission_count,
+        in_progress_count,
+    }
+}
+
 /// Formats a concise deterministic hint explaining why a Fast Travel station is locked or
 /// unavailable (`UNVERIFIED` host wording).
 pub fn format_locked_destination_hint(station: &FastTravelStationMeta) -> String {
