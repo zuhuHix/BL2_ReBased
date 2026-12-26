@@ -750,6 +750,7 @@ fn scene_lights_daynight_celestial_modulation_preserves_baked_lights_and_fog_inv
         height_falloff: None,
         max_opacity: None,
         kismet_activated: true,
+        ..Default::default()
     };
     let streaming_fog = HeightFog {
         path: "TheWorld.PersistentLevel.HeightFog_0.HeightFogComponent_0".into(),
@@ -764,6 +765,7 @@ fn scene_lights_daynight_celestial_modulation_preserves_baked_lights_and_fog_inv
         height_falloff: None,
         max_opacity: Some(0.85),
         kismet_activated: false,
+        ..Default::default()
     };
 
     // Synthetic cooked cycle whose midnight skylight deliberately collapses to 0.0 so we prove

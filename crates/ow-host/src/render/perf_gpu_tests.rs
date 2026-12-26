@@ -633,6 +633,7 @@
             height_falloff: None,
             max_opacity: None,
             kismet_activated: true,
+            ..Default::default()
         };
         let secondary_fog = HeightFog {
             path: "HeightFog_1".into(),
@@ -647,6 +648,7 @@
             height_falloff: None,
             max_opacity: None,
             kismet_activated: false,
+            ..Default::default()
         };
         lights.height_fog = Some(primary_fog.clone());
         lights.height_fogs = vec![primary_fog, secondary_fog];
@@ -4625,6 +4627,7 @@
                 height_falloff: None,
                 max_opacity: None,
                 kismet_activated: true,
+                ..Default::default()
             },
             HeightFog {
                 path: "ActiveSublevelFog".into(),
@@ -4639,6 +4642,7 @@
                 height_falloff: None,
                 max_opacity: None,
                 kismet_activated: false,
+                ..Default::default()
             },
         ];
         lights.height_fog = Some(lights.height_fogs[0].clone());

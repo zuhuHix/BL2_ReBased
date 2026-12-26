@@ -2753,6 +2753,7 @@ fn fog_params_from_scene_calibrates_glacial_sanctuary_and_exponential_fog() {
         height_falloff: None,
         max_opacity: None,
         kismet_activated: false,
+        ..Default::default()
     });
     let sanc_fog = FogParams::from_scene(&sanctuary, 1.0);
     assert!((sanc_fog.color[0] - 0.19).abs() < 1e-4, "{:?}", sanc_fog.color);
@@ -2780,6 +2781,7 @@ fn fog_params_from_scene_calibrates_glacial_sanctuary_and_exponential_fog() {
         height_falloff: None,
         max_opacity: None,
         kismet_activated: false,
+        ..Default::default()
     });
     let glac_fog = FogParams::from_scene(&glacial, 1.0);
     assert!(
@@ -2830,6 +2832,7 @@ fn fog_params_from_scene_calibrates_glacial_sanctuary_and_exponential_fog() {
         height_falloff: Some(0.2),
         max_opacity: Some(0.75),
         kismet_activated: false,
+        ..Default::default()
     });
     let exp_fog = FogParams::from_scene(&exp_scene, 1.0);
     assert!((exp_fog.density - 7.5e-5).abs() < 1e-7, "{}", exp_fog.density);
@@ -2913,6 +2916,7 @@ fn fog_from_scene_sanitizes_non_finite_and_extreme_height_fog_inputs() {
             height_falloff: Some(f32::NAN),
             max_opacity: None,
             kismet_activated: false,
+            ..Default::default()
         });
         let fog = FogParams::from_scene(&lights, f32::NAN);
         assert!(fog.color.iter().all(|c| c.is_finite() && *c >= 0.0 && *c <= 1.08), "{fog:?}");
@@ -2961,6 +2965,7 @@ fn lighting_with_daynight_sample_matches_apply_and_preserves_kismet_fog_and_rim(
         height_falloff: None,
         max_opacity: None,
         kismet_activated: true,
+        ..Default::default()
     };
     let light_fog = HeightFog {
         path: "TheWorld.PersistentLevel.HeightFog_0.HeightFogComponent_0".into(),
@@ -2975,6 +2980,7 @@ fn lighting_with_daynight_sample_matches_apply_and_preserves_kismet_fog_and_rim(
         height_falloff: None,
         max_opacity: None,
         kismet_activated: false,
+        ..Default::default()
     };
     lights.height_fogs = vec![persistent_fog.clone(), light_fog];
     lights.height_fog = Some(persistent_fog);
