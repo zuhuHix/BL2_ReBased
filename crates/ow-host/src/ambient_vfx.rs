@@ -72,6 +72,37 @@ pub const INDOOR_DUST_EMBER_COUNT: usize = 28;
 /// Fixed inline slot cap for `Part_Snow_Screen` camera-lens melting snow splats (**UNVERIFIED**).
 pub const MAX_SCREEN_SNOW_SPLATS: usize = 16;
 
+/// Default soft-particle feathering depth range (uu) recommended for outdoor weather wisps and
+/// ambient smoke plumes (**UNVERIFIED** host approximation; `0.0` disables).
+pub const DEFAULT_WEATHER_SOFT_PARTICLE_RANGE_UU: f32 = 48.0;
+
+/// Default near-camera soft-particle fade start distance (uu) recommended for outdoor weather
+/// sprites so approaching snow/smoke billboards feather cleanly before reaching the near plane
+/// (**UNVERIFIED** host approximation; `0.0` disables).
+pub const DEFAULT_WEATHER_NEAR_FADE_START_UU: f32 = 64.0;
+
+/// Computes recommended `(soft_range_uu, near_fade_start_uu)` soft-particle feathering parameters
+/// for [`AmbientWeatherMode`] scaled by `outdoor_density` in `[0.0, 1.0]` (**UNVERIFIED** host
+/// approximation; returns `(0.0, 0.0)` when `outdoor_density <= 0.0` or non-finite).
+pub fn recommended_weather_soft_particle_params(
+    mode: AmbientWeatherMode,
+    outdoor_density: f32,
+) -> (f32, f32) {
+    if !outdoor_density.is_finite() || outdoor_density <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let scale = outdoor_density.clamp(0.0, 1.0);
+    let (base_range, base_near) = match mode {
+        AmbientWeatherMode::SnowBlizzard => (
+            DEFAULT_WEATHER_SOFT_PARTICLE_RANGE_UU,
+            DEFAULT_WEATHER_NEAR_FADE_START_UU,
+        ),
+        AmbientWeatherMode::AshEmber => (36.0, 48.0),
+        AmbientWeatherMode::SunlitDust => (28.0, 40.0),
+    };
+    (base_range * scale, base_near * scale)
+}
+
 /// Normalized NDC half-extent of the center crosshair keepout region (`[-0.58..=0.58]`) that
 /// `Part_Snow_Screen` lens splats strictly never overlap (**UNVERIFIED** host comfort).
 pub const SCREEN_SPLAT_CENTER_KEEPOUT_NDC: f32 = 0.58;

@@ -10,12 +10,25 @@
 use ow_core::num::{cos_f64, sin_f64};
 
 use super::{
-    AlphaConeSpec, ImpactSurfaceKind, MAX_MUZZLE_FLASHES, MuzzleFlashEffect, SHAPE_BEACON_FLARE,
-    SHAPE_BLOOD_SPLATTER, SHAPE_DRIP, SHAPE_FLAME_WISP, SHAPE_NOVA_RING, SHAPE_SHIELD_RING,
-    SHAPE_SHOCK_ARC, SHAPE_SLAG_CRYSTAL, SHAPE_SMOKE_WISP, SHAPE_SNOWFLAKE, SHAPE_SPARK,
-    SparkConeSpec, SparkEffect, TendrilArcEffect, VfxElement, VfxState, blend_rgb, is_finite_3,
-    is_non_negative_3, normalize_or_default, orthonormal_basis,
+    AlphaConeSpec, ImpactDecalKind, ImpactSurfaceKind, MAX_MUZZLE_FLASHES, MuzzleFlashEffect,
+    SHAPE_BEACON_FLARE, SHAPE_BLOOD_SPLATTER, SHAPE_DRIP, SHAPE_FLAME_WISP, SHAPE_NOVA_RING,
+    SHAPE_SHIELD_RING, SHAPE_SHOCK_ARC, SHAPE_SLAG_CRYSTAL, SHAPE_SMOKE_WISP, SHAPE_SNOWFLAKE,
+    SHAPE_SPARK, SNOW_FOOTPRINT_COLOR_RGB, SparkConeSpec, SparkEffect, TendrilArcEffect,
+    VfxElement, VfxState, blend_rgb, is_finite_3, is_non_negative_3, normalize_or_default,
+    orthonormal_basis,
 };
+
+/// Returns the unlit base linear RGB albedo for a persistent surface decal kind before
+/// sun/sky hemisphere lighting and atmospheric HeightFog modulation (**UNVERIFIED** host tuning).
+pub const fn surface_decal_base_rgb(kind: ImpactDecalKind) -> [f32; 3] {
+    match kind {
+        ImpactDecalKind::BulletHole => [0.38, 0.34, 0.28],
+        ImpactDecalKind::ScorchRing => [0.85, 0.36, 0.10],
+        ImpactDecalKind::BloodSplat => [0.56, 0.028, 0.025],
+        ImpactDecalKind::IceCrack => [0.58, 0.88, 0.98],
+        ImpactDecalKind::SnowFootprint => SNOW_FOOTPRINT_COLOR_RGB,
+    }
+}
 
 impl VfxState {
     fn push_muzzle_flash_bounded(&mut self, flash: MuzzleFlashEffect) {
@@ -469,6 +482,33 @@ impl VfxState {
                     },
                 );
             }
+        }
+        true
+    }
+
+    /// Spawns a surface-typed bullet impact burst at `pos` oriented around `normal`, and—when the
+    /// surface supports a persistent decal (`surface.default_decal_kind()` is `Some`, i.e. all
+    /// solid surfaces except [`ImpactSurfaceKind::Shield`])—also places the matching persistent
+    /// surface decal (`BulletHole`, `BloodSplat`, or `IceCrack`) with `decal_radius_uu` so it
+    /// receives sun/sky hemisphere lighting and HeightFog attenuation in `QUAD_SHADER`
+    /// (**UNVERIFIED** clean-room host polish).
+    pub fn spawn_surface_bullet_impact_with_decal(
+        &mut self,
+        pos: [f32; 3],
+        normal: [f32; 3],
+        surface: ImpactSurfaceKind,
+        decal_radius_uu: f32,
+    ) -> bool {
+        if !self.spawn_surface_bullet_impact(pos, normal, surface) {
+            return false;
+        }
+        if let Some(kind) = surface.default_decal_kind() {
+            let radius = if decal_radius_uu.is_finite() && decal_radius_uu > 0.0 {
+                decal_radius_uu
+            } else {
+                10.0
+            };
+            let _ = self.spawn_impact_decal(pos, normal, radius, kind);
         }
         true
     }
