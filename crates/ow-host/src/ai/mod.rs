@@ -1902,6 +1902,7 @@ mod director;
 mod encounter_types;
 mod physics;
 mod population;
+mod squad_tactics;
 
 pub use blueprint::*;
 pub use combat_juice::*;
@@ -1909,6 +1910,7 @@ pub use director::*;
 pub use encounter_types::*;
 pub use physics::*;
 pub use population::*;
+pub use squad_tactics::*;
 
 #[cfg(test)]
 mod world_enemy_tests;

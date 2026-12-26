@@ -3704,6 +3704,415 @@ impl NavStuckDetector {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Wave 21B #2: Companion & NPC Anti-Stuck Unstuck Recovery Watchdog (UNVERIFIED host stand-in)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Default stall threshold (seconds) before [`CompanionUnstuckWatchdog`] escalates recovery for
+/// Claptrap / allied NPCs on `Glacial_P` / `SouthernShelf_P` doorways & ramps (`UNVERIFIED`).
+pub const DEFAULT_COMPANION_STUCK_THRESHOLD_SEC: f64 = 0.85;
+
+/// Minimum planar (XY) progress (uu) required within [`DEFAULT_COMPANION_STUCK_THRESHOLD_SEC`]
+/// to consider a moving companion unstuck (`UNVERIFIED` host stand-in).
+pub const DEFAULT_COMPANION_MIN_PROGRESS_UU: f64 = 16.0;
+
+/// Default lateral sidestep speed (uu/s) emitted during [`CompanionUnstuckAction::LateralNudge`]
+/// (`UNVERIFIED` host stand-in).
+pub const DEFAULT_COMPANION_NUDGE_SPEED_UU_S: f64 = 150.0;
+
+/// Default maximum horizontal distance (uu) permitted for [`CompanionUnstuckAction::SafeSnapAhead`]
+/// so companions never teleport across rooms or through thick walls (`UNVERIFIED` host stand-in).
+pub const DEFAULT_COMPANION_SNAP_MAX_DIST_UU: f64 = 380.0;
+
+/// Default maximum vertical delta (uu) permitted for [`CompanionUnstuckAction::SafeSnapAhead`]
+/// (`UNVERIFIED` host stand-in).
+pub const DEFAULT_COMPANION_SNAP_MAX_Z_DELTA_UU: f64 = 96.0;
+
+/// Default lateral nudge attempts before escalating to [`CompanionStuckStage::WaypointReplan`]
+/// (`UNVERIFIED` host stand-in).
+pub const DEFAULT_COMPANION_MAX_NUDGES: u32 = 2;
+
+/// Default waypoint replan attempts before escalating to [`CompanionStuckStage::SafeSnapAhead`]
+/// (`UNVERIFIED` host stand-in).
+pub const DEFAULT_COMPANION_MAX_REPLANS: u32 = 2;
+
+/// Default safe-snap attempts before reporting [`CompanionUnstuckAction::Exhausted`] (`UNVERIFIED`).
+pub const DEFAULT_COMPANION_MAX_SNAPS: u32 = 1;
+
+/// Current escalation stage of [`CompanionUnstuckWatchdog`] (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CompanionStuckStage {
+    Monitoring,
+    LateralNudge,
+    WaypointReplan,
+    SafeSnapAhead,
+    Exhausted,
+}
+
+/// Configuration for [`CompanionUnstuckWatchdog`] (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompanionUnstuckConfig {
+    pub stuck_threshold_sec: f64,
+    pub min_progress_uu: f64,
+    pub nudge_speed_uu_s: f64,
+    pub max_nudges: u32,
+    pub max_replans: u32,
+    pub max_snaps: u32,
+    pub snap_max_dist_uu: f64,
+    pub snap_max_z_delta_uu: f64,
+    pub agent_kind: NavAgentKind,
+}
+
+impl Default for CompanionUnstuckConfig {
+    fn default() -> Self {
+        Self::for_agent(NavAgentKind::Wheeled)
+    }
+}
+
+impl CompanionUnstuckConfig {
+    /// Default anti-stuck tuning for `agent_kind` (defaults to `Wheeled` for Claptrap; `UNVERIFIED`).
+    pub fn for_agent(agent_kind: NavAgentKind) -> Self {
+        Self {
+            stuck_threshold_sec: DEFAULT_COMPANION_STUCK_THRESHOLD_SEC,
+            min_progress_uu: DEFAULT_COMPANION_MIN_PROGRESS_UU,
+            nudge_speed_uu_s: DEFAULT_COMPANION_NUDGE_SPEED_UU_S,
+            max_nudges: DEFAULT_COMPANION_MAX_NUDGES,
+            max_replans: DEFAULT_COMPANION_MAX_REPLANS,
+            max_snaps: DEFAULT_COMPANION_MAX_SNAPS,
+            snap_max_dist_uu: DEFAULT_COMPANION_SNAP_MAX_DIST_UU,
+            snap_max_z_delta_uu: DEFAULT_COMPANION_SNAP_MAX_Z_DELTA_UU,
+            agent_kind,
+        }
+    }
+}
+
+/// Escalating recovery action returned by [`CompanionUnstuckWatchdog`] (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CompanionUnstuckAction {
+    /// Companion is advancing normally, idle, or still inside its stall grace window.
+    Clear,
+    /// Stage 1: apply a bounded alternating lateral sidestep velocity `[vx, vy]` (uu/s).
+    LateralNudge { velocity_xy: [f64; 2], attempt: u32 },
+    /// Stage 2: request a fresh waypoint path replan around the blocking doorway/ramp edge.
+    WaypointReplan { attempt: u32 },
+    /// Stage 3: snap onto a validated walkable navmesh position ahead without clipping or dropping
+    /// into the void.
+    SafeSnapAhead {
+        target_pos: V3,
+        waypoint_index: usize,
+        attempt: u32,
+    },
+    /// All escalation stages exhausted (or no validated walkable snap target exists nearby).
+    Exhausted,
+}
+
+/// Escalating anti-stuck watchdog (`LateralNudge -> WaypointReplan -> SafeSnapAhead`) for
+/// Claptrap and allied NPCs across `Glacial_P` / `SouthernShelf_P` doorways, stairs, and ramps
+/// (**UNVERIFIED** host stand-in; AI-assisted (Antigravity / Gemini Helium)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompanionUnstuckWatchdog {
+    anchor_pos: Option<V3>,
+    last_valid_pos: Option<V3>,
+    stuck_elapsed_sec: f64,
+    stage: CompanionStuckStage,
+    nudge_attempts: u32,
+    replan_attempts: u32,
+    snap_attempts: u32,
+    last_side_sign: f64,
+    total_recoveries: u32,
+}
+
+impl Default for CompanionUnstuckWatchdog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CompanionUnstuckWatchdog {
+    pub fn new() -> Self {
+        Self {
+            anchor_pos: None,
+            last_valid_pos: None,
+            stuck_elapsed_sec: 0.0,
+            stage: CompanionStuckStage::Monitoring,
+            nudge_attempts: 0,
+            replan_attempts: 0,
+            snap_attempts: 0,
+            last_side_sign: -1.0,
+            total_recoveries: 0,
+        }
+    }
+
+    pub fn stage(&self) -> CompanionStuckStage {
+        self.stage
+    }
+
+    pub fn stuck_elapsed_sec(&self) -> f64 {
+        self.stuck_elapsed_sec
+    }
+
+    pub fn nudge_attempts(&self) -> u32 {
+        self.nudge_attempts
+    }
+
+    pub fn replan_attempts(&self) -> u32 {
+        self.replan_attempts
+    }
+
+    pub fn snap_attempts(&self) -> u32 {
+        self.snap_attempts
+    }
+
+    pub fn total_recoveries(&self) -> u32 {
+        self.total_recoveries
+    }
+
+    pub fn last_valid_pos(&self) -> Option<V3> {
+        self.last_valid_pos
+    }
+
+    /// Resets transient stall tracking (e.g. when assigned a new mission waypoint goal).
+    pub fn reset(&mut self) {
+        self.anchor_pos = None;
+        self.stuck_elapsed_sec = 0.0;
+        self.stage = CompanionStuckStage::Monitoring;
+        self.nudge_attempts = 0;
+        self.replan_attempts = 0;
+        self.snap_attempts = 0;
+        self.last_side_sign = -1.0;
+    }
+
+    fn next_lateral_velocity(&mut self, desired_dir_xy: [f64; 2], nudge_speed: f64) -> [f64; 2] {
+        if !self.last_side_sign.is_finite() || self.last_side_sign == 0.0 {
+            self.last_side_sign = -1.0;
+        }
+        self.last_side_sign = -self.last_side_sign;
+        let (ux, uy) = if desired_dir_xy[0].is_finite() && desired_dir_xy[1].is_finite() {
+            let len_sq =
+                desired_dir_xy[0] * desired_dir_xy[0] + desired_dir_xy[1] * desired_dir_xy[1];
+            if len_sq.is_finite() && len_sq > 1e-10 {
+                let inv = 1.0 / sqrt_f64(len_sq);
+                (desired_dir_xy[0] * inv, desired_dir_xy[1] * inv)
+            } else {
+                (1.0, 0.0)
+            }
+        } else {
+            (1.0, 0.0)
+        };
+        let vx = -uy * self.last_side_sign * nudge_speed;
+        let vy = ux * self.last_side_sign * nudge_speed;
+        [
+            if vx.is_finite() { vx } else { 0.0 },
+            if vy.is_finite() { vy } else { 0.0 },
+        ]
+    }
+
+    /// Selects the nearest candidate waypoint ahead that is finite, moves forward by at least
+    /// `cfg.min_progress_uu`, stays within `cfg.snap_max_dist_uu` / `cfg.snap_max_z_delta_uu`,
+    /// passes `validator` (returning a snapped walkable floor point), and satisfies
+    /// [`NavTraversalLimits::allows_vertical_transition`] for `cfg.agent_kind` (`UNVERIFIED`).
+    pub fn select_safe_snap_target(
+        &self,
+        current_pos: V3,
+        candidates: &[V3],
+        cfg: &CompanionUnstuckConfig,
+        validator: impl Fn(V3) -> Option<V3>,
+    ) -> Option<(usize, V3)> {
+        if !is_finite_v3(current_pos) || candidates.is_empty() {
+            return None;
+        }
+        let min_progress = sanitize_pos(cfg.min_progress_uu, DEFAULT_COMPANION_MIN_PROGRESS_UU, 512.0);
+        let max_dist = sanitize_pos(cfg.snap_max_dist_uu, DEFAULT_COMPANION_SNAP_MAX_DIST_UU, 1500.0);
+        let max_dz = sanitize_pos(
+            cfg.snap_max_z_delta_uu,
+            DEFAULT_COMPANION_SNAP_MAX_Z_DELTA_UU,
+            512.0,
+        );
+        let limits = NavTraversalLimits::for_agent(cfg.agent_kind);
+
+        let mut best: Option<(f64, usize, V3)> = None;
+        for (idx, &cand) in candidates.iter().enumerate() {
+            if !is_finite_v3(cand) {
+                continue;
+            }
+            let cand_xy = dist_xy(current_pos, cand);
+            let cand_dz = (cand[2] - current_pos[2]).abs();
+            if !cand_xy.is_finite()
+                || !cand_dz.is_finite()
+                || cand_xy > max_dist
+                || cand_dz > max_dz
+            {
+                continue;
+            }
+            let Some(snapped) = validator(cand) else {
+                continue;
+            };
+            if !is_finite_v3(snapped) {
+                continue;
+            }
+            let snap_xy = dist_xy(current_pos, snapped);
+            let snap_dz = (snapped[2] - current_pos[2]).abs();
+            if !snap_xy.is_finite()
+                || !snap_dz.is_finite()
+                || snap_xy < min_progress
+                || snap_xy > max_dist
+                || snap_dz > max_dz
+            {
+                continue;
+            }
+            if !limits.allows_vertical_transition(current_pos, snapped) {
+                continue;
+            }
+            if best.is_none_or(|(best_d, _, _)| snap_xy < best_d) {
+                best = Some((snap_xy, idx, snapped));
+            }
+        }
+        best.map(|(_, idx, pos)| (idx, pos))
+    }
+
+    /// Advances stall detection by sanitized `dt_sec` and escalates cleanly through
+    /// `LateralNudge -> WaypointReplan -> SafeSnapAhead -> Exhausted`.
+    /// Never snaps into unvalidated space or voids when `validator` rejects candidates.
+    pub fn update_with_validator(
+        &mut self,
+        current_pos: V3,
+        desired_dir_xy: [f64; 2],
+        is_attempting_move: bool,
+        ahead_waypoints: &[V3],
+        cfg: &CompanionUnstuckConfig,
+        dt_sec: f64,
+        validator: impl Fn(V3) -> Option<V3>,
+    ) -> CompanionUnstuckAction {
+        self.stuck_elapsed_sec = sanitize_non_neg(self.stuck_elapsed_sec, 0.0, 60.0);
+        let dt = sanitize_patrol_dt(dt_sec);
+
+        if !is_attempting_move || !is_finite_v3(current_pos) {
+            if is_finite_v3(current_pos) {
+                self.anchor_pos = Some(current_pos);
+                self.last_valid_pos = Some(current_pos);
+            } else {
+                self.anchor_pos = None;
+            }
+            self.stuck_elapsed_sec = 0.0;
+            self.stage = CompanionStuckStage::Monitoring;
+            return CompanionUnstuckAction::Clear;
+        }
+
+        if dt <= 0.0 {
+            return CompanionUnstuckAction::Clear;
+        }
+
+        let threshold = sanitize_pos(
+            cfg.stuck_threshold_sec,
+            DEFAULT_COMPANION_STUCK_THRESHOLD_SEC,
+            30.0,
+        );
+        let min_progress = sanitize_pos(
+            cfg.min_progress_uu,
+            DEFAULT_COMPANION_MIN_PROGRESS_UU,
+            512.0,
+        );
+        let nudge_speed = sanitize_pos(
+            cfg.nudge_speed_uu_s,
+            DEFAULT_COMPANION_NUDGE_SPEED_UU_S,
+            1000.0,
+        );
+
+        let Some(anchor) = self.anchor_pos else {
+            self.anchor_pos = Some(current_pos);
+            self.last_valid_pos = Some(current_pos);
+            self.stuck_elapsed_sec = 0.0;
+            self.stage = CompanionStuckStage::Monitoring;
+            return CompanionUnstuckAction::Clear;
+        };
+
+        if dist_xy(anchor, current_pos) >= min_progress {
+            self.anchor_pos = Some(current_pos);
+            self.last_valid_pos = Some(current_pos);
+            self.stuck_elapsed_sec = 0.0;
+            self.stage = CompanionStuckStage::Monitoring;
+            self.nudge_attempts = 0;
+            self.replan_attempts = 0;
+            self.snap_attempts = 0;
+            return CompanionUnstuckAction::Clear;
+        }
+
+        self.stuck_elapsed_sec += dt;
+        if self.stuck_elapsed_sec < threshold {
+            return CompanionUnstuckAction::Clear;
+        }
+
+        // Zero-progress threshold reached: advance escalation deterministically.
+        self.stuck_elapsed_sec = 0.0;
+        self.anchor_pos = Some(current_pos);
+
+        if self.nudge_attempts < cfg.max_nudges {
+            self.nudge_attempts = self.nudge_attempts.saturating_add(1);
+            self.stage = CompanionStuckStage::LateralNudge;
+            self.total_recoveries = self.total_recoveries.saturating_add(1);
+            let velocity_xy = self.next_lateral_velocity(desired_dir_xy, nudge_speed);
+            return CompanionUnstuckAction::LateralNudge {
+                velocity_xy,
+                attempt: self.nudge_attempts,
+            };
+        }
+
+        if self.replan_attempts < cfg.max_replans {
+            self.replan_attempts = self.replan_attempts.saturating_add(1);
+            self.stage = CompanionStuckStage::WaypointReplan;
+            self.total_recoveries = self.total_recoveries.saturating_add(1);
+            return CompanionUnstuckAction::WaypointReplan {
+                attempt: self.replan_attempts,
+            };
+        }
+
+        if self.snap_attempts < cfg.max_snaps {
+            if let Some((waypoint_index, target_pos)) =
+                self.select_safe_snap_target(current_pos, ahead_waypoints, cfg, validator)
+            {
+                self.snap_attempts = self.snap_attempts.saturating_add(1);
+                self.stage = CompanionStuckStage::SafeSnapAhead;
+                self.total_recoveries = self.total_recoveries.saturating_add(1);
+                self.anchor_pos = Some(target_pos);
+                self.last_valid_pos = Some(target_pos);
+                return CompanionUnstuckAction::SafeSnapAhead {
+                    target_pos,
+                    waypoint_index,
+                    attempt: self.snap_attempts,
+                };
+            }
+        }
+
+        self.stage = CompanionStuckStage::Exhausted;
+        CompanionUnstuckAction::Exhausted
+    }
+
+    /// Convenience wrapper that validates `SafeSnapAhead` candidates directly against `nav_map`
+    /// via [`NavMap::locate`] (`UNVERIFIED` host stand-in).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_with_nav_map(
+        &mut self,
+        current_pos: V3,
+        desired_dir_xy: [f64; 2],
+        is_attempting_move: bool,
+        ahead_waypoints: &[V3],
+        nav_map: &NavMap,
+        pawn_radius: f64,
+        cfg: &CompanionUnstuckConfig,
+        dt_sec: f64,
+    ) -> CompanionUnstuckAction {
+        self.update_with_validator(
+            current_pos,
+            desired_dir_xy,
+            is_attempting_move,
+            ahead_waypoints,
+            cfg,
+            dt_sec,
+            |cand| nav_map.locate(cand, pawn_radius).map(|placed| placed.on_floor),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
