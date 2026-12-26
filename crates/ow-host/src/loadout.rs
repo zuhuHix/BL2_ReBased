@@ -4796,24 +4796,32 @@ impl WeaponFeel {
         if zoom_effect.is_finite() {
             self.zoom_effect = zoom_effect.clamp(0.0, 1.0);
         }
+        let safe_impulse = if impulse_deg.is_finite() { impulse_deg } else { 0.0 };
+        let safe_fov = if fov_ratio.is_finite() && fov_ratio > 0.0 {
+            fov_ratio.clamp(0.05, 4.0)
+        } else {
+            1.0
+        };
+        let safe_r1 = if r1.is_finite() { r1.clamp(0.0, 1.0) } else { 0.5 };
+        let safe_r2 = if r2.is_finite() { r2.clamp(0.0, 1.0) } else { 0.5 };
         let effective_kick_impulse = if self.is_hyperion {
             let t = (f64::from(self.hyperion_sustained_shots) / f64::from(HYPERION_MAX_SUSTAINED_SHOTS))
                 .clamp(0.0, 1.0);
             let kick_scale = HYPERION_INITIAL_KICK_SCALE
                 + (HYPERION_STABILIZED_KICK_SCALE - HYPERION_INITIAL_KICK_SCALE) * t;
-            self.accuracy_pool.impulse(-impulse_deg.abs());
+            self.accuracy_pool.impulse(-safe_impulse.abs());
             self.hyperion_sustained_shots = self
                 .hyperion_sustained_shots
                 .saturating_add(1)
                 .min(HYPERION_MAX_SUSTAINED_SHOTS);
             self.hyperion_idle_s = 0.0;
-            impulse_deg.abs() * kick_scale
+            safe_impulse.abs() * kick_scale
         } else {
-            self.accuracy_pool.impulse(impulse_deg);
-            impulse_deg
+            self.accuracy_pool.impulse(safe_impulse);
+            safe_impulse
         };
         let kick_ru = Kick::amount(effective_kick_impulse, self.zoom_effect, self.kick_data.zoom_multiplier);
-        self.view_kick.add(kick_ru, &self.kick_data, fov_ratio, r1, r2);
+        self.view_kick.add(kick_ru, &self.kick_data, safe_fov, safe_r1, safe_r2);
         // Prime one half-frame chase step so immediate frame-0 viewmodel/camera reads reflect the kick impulse.
         self.view_kick.tick(1.0 / 120.0, &self.kick_data);
         self.glow_impulse.on_shot();
@@ -4869,8 +4877,16 @@ impl WeaponFeel {
             return;
         }
         let dt_f = f64::from(dt);
-        self.sway_time_s = (self.sway_time_s + dt_f) % ADS_SWAY_TIME_WRAP_S;
+        let cur_sway = if self.sway_time_s.is_finite() {
+            self.sway_time_s.rem_euclid(ADS_SWAY_TIME_WRAP_S)
+        } else {
+            0.0
+        };
+        self.sway_time_s = (cur_sway + dt_f.rem_euclid(ADS_SWAY_TIME_WRAP_S)).rem_euclid(ADS_SWAY_TIME_WRAP_S);
         if self.is_hyperion && self.hyperion_sustained_shots > 0 {
+            if !self.hyperion_idle_s.is_finite() || self.hyperion_idle_s < 0.0 {
+                self.hyperion_idle_s = 0.0;
+            }
             self.hyperion_idle_s += dt_f;
             while self.hyperion_sustained_shots > 0
                 && self.hyperion_idle_s >= 0.20 + HYPERION_DECAY_STEP_S
@@ -4878,7 +4894,7 @@ impl WeaponFeel {
                 self.hyperion_sustained_shots -= 1;
                 self.hyperion_idle_s -= HYPERION_DECAY_STEP_S;
             }
-            if self.hyperion_sustained_shots == 0 {
+            if self.hyperion_sustained_shots == 0 || !self.hyperion_idle_s.is_finite() {
                 self.hyperion_idle_s = 0.0;
             }
         }
@@ -4926,7 +4942,8 @@ impl WeaponFeel {
         } else {
             0.0
         };
-        let blend = 1.0 - exp_f64(-10.0 * dt_f);
+        let raw_exp = exp_f64(-10.0 * dt_f.min(10.0));
+        let blend = if raw_exp.is_finite() { (1.0 - raw_exp).clamp(0.0, 1.0) } else { 1.0 };
         self.bob_amp += (target_amp - self.bob_amp) * blend;
         if !self.bob_amp.is_finite() || self.bob_amp < 1e-4 || (aiming && self.zoom_effect > 0.5) {
             self.bob_amp = 0.0;

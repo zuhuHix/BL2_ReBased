@@ -2251,7 +2251,7 @@ impl ProjectileWorld {
             // Positive drag clamps at 0.0 so a large dt hitch never reverses projectile direction.
             let raw_drag = 1.0 - p.air_friction * dt;
             let drag = if p.air_friction > 0.0 { raw_drag.max(0.0) } else { raw_drag };
-            if drag.is_finite() {
+            if drag.is_finite() && drag >= 0.0 {
                 p.vel = scale(p.vel, drag);
             }
             // 2. Gravity (`WEAPON_PROJECTILES.md:61`, confirmed live for Tediore throws; 0 for bullets/rockets)
@@ -2421,9 +2421,11 @@ impl ProjectileWorld {
             {
                 let remaining_budget = MAX_ACTIVE_PROJECTILES.saturating_sub(spawned_children.len());
                 let n = usize::from(child_count).min(remaining_budget);
-                let speed_now = length(p.vel).max(1.0);
+                let raw_speed = length(p.vel);
+                let speed_now = if raw_speed.is_finite() && raw_speed > 1.0 { raw_speed.min(MAX_PROJECTILE_SPEED_UU_S) } else { 1.0 };
+                let clean_spread = if spread_deg.is_finite() && spread_deg > 0.0 { spread_deg.min(180.0) } else { 0.0 };
                 let (fwd, right, up) = basis_from_forward(p.vel);
-                let half_rad = (spread_deg.max(0.0) * 0.5).to_radians();
+                let half_rad = (clean_spread * 0.5).to_radians();
                 for i in 0..n {
                     let frac = if n > 1 {
                         (i as f64) / ((n - 1) as f64) * 2.0 - 1.0
@@ -2431,7 +2433,7 @@ impl ProjectileWorld {
                         0.0
                     };
                     let yaw_angle = frac * half_rad;
-                    let jitter = if spread_deg > 0.0 {
+                    let jitter = if clean_spread > 0.0 {
                         let r = f64::from(frand_f32(rng.crt(CrtStream::FiringSpread))) - 0.5;
                         r * half_rad * 0.25
                     } else {

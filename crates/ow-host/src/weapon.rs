@@ -1235,14 +1235,14 @@ pub struct AmmoState {
 }
 
 impl AmmoState {
-    /// Rounds outside the magazine (`AmmoNotInClip`), or `None` when reserve is infinite.
-    pub fn spare(&self) -> Option<i32> {
-        self.total_ammo.map(|t| (t - self.in_clip).max(0))
-    }
-
     /// `HasActiveAmmo` (`NATIVE_WEAPON_TRIGGER_AMMO.md` section 2): rounds in clip or free shots.
     pub fn has_active_ammo(&self) -> bool {
         self.in_clip > 0 || self.shot_cost <= 0
+    }
+
+    /// Rounds outside the magazine (`AmmoNotInClip`), or `None` when reserve is infinite.
+    pub fn spare(&self) -> Option<i32> {
+        self.total_ammo.map(|t| t.saturating_sub(self.in_clip).max(0))
     }
 
     /// `HasSpareAmmo`: spare rounds available outside the clip, free shots, or infinite reserve.
@@ -2695,6 +2695,17 @@ const READY: f64 = 1e-9;
 /// A shape of no size: the trace is a ray.
 const RAY: Shape = Shape::Cylinder { radius: 0.0, half_height: 0.0 };
 
+/// Safely advances a periodic clock `current` by positive finite `dt` modulo positive `period`, avoiding
+/// `Inf % period == NaN` on huge finite `dt` inputs.
+fn wrap_time_add(current: f64, dt: f64, period: f64) -> f64 {
+    if !(period.is_finite() && period > 0.0) {
+        return 0.0;
+    }
+    let cur = if current.is_finite() { current.rem_euclid(period) } else { 0.0 };
+    let inc = if dt.is_finite() && dt > 0.0 { dt.rem_euclid(period) } else { 0.0 };
+    (cur + inc).rem_euclid(period)
+}
+
 impl Gun {
     pub fn new(stats: Result<WeaponStats, NotYet>) -> Gun {
         let ammo = stats.as_ref().ok().and_then(|s| {
@@ -2804,11 +2815,12 @@ impl Gun {
         self.stats
             .as_ref()
             .map(|s| {
-                if (dmg_mult - 1.0).abs() > 1e-6 {
+                let raw = if (dmg_mult - 1.0).abs() > 1e-6 {
                     s.damage * dmg_mult
                 } else {
                     s.damage
-                }
+                };
+                if raw.is_finite() && raw >= 0.0 { raw } else { 0.0 }
             })
             .map_err(Clone::clone)
     }
@@ -3421,7 +3433,7 @@ impl Gun {
     /// cooldowns.
     pub fn tick_accuracy_and_kick(&mut self, dt: f64) {
         if dt.is_finite() && dt > 0.0 {
-            self.weapon_time_s = (self.weapon_time_s + dt) % ADS_SWAY_TIME_WRAP_S;
+            self.weapon_time_s = wrap_time_add(self.weapon_time_s, dt, ADS_SWAY_TIME_WRAP_S);
         }
         self.accuracy_pool.tick(dt);
         self.kick.tick(dt, &self.kick_data);
@@ -3581,7 +3593,8 @@ impl Gun {
         } else {
             1.0
         };
-        self.effective_spread_degrees() + self.bloom_degrees() * zoom_keep
+        let total = self.effective_spread_degrees() + self.bloom_degrees() * zoom_keep;
+        if total.is_finite() && total >= 0.0 { total } else { 0.0 }
     }
 
     /// True when Tediore reload-throw is active on this gun (either via `stats.firing_profile` or explicit override).
@@ -3715,6 +3728,11 @@ impl Gun {
         } else {
             0.0
         };
+        let safe_base_interval = if stats.fire_interval.is_finite() && stats.fire_interval > 0.0 {
+            stats.fire_interval
+        } else {
+            0.0
+        };
         let mut interval = if spin.spins_up_to_full_rate {
             let start_mult = if spin.start_multiplier.is_finite() && spin.start_multiplier >= 1.0 {
                 spin.start_multiplier
@@ -3722,7 +3740,7 @@ impl Gun {
                 1.0
             };
             let raw_interval = ow_combat::firing::fire_interval(
-                stats.fire_interval,
+                safe_base_interval,
                 true,
                 start_mult,
                 spin_pct,
@@ -3730,19 +3748,18 @@ impl Gun {
             if raw_interval.is_finite() && raw_interval >= 0.0 {
                 raw_interval
             } else {
-                stats.fire_interval.max(0.0)
+                safe_base_interval
             }
         } else if self.vladof_spin_up && self.effective_burst_count() == 0 {
             let rate_scale = VLADOF_SPIN_UP_MIN_RATE_SCALE
                 + (VLADOF_SPIN_UP_MAX_RATE_SCALE - VLADOF_SPIN_UP_MIN_RATE_SCALE) * spin_pct;
-            if rate_scale.is_finite() && rate_scale > 1e-6 && stats.fire_interval.is_finite() && stats.fire_interval > 0.0
-            {
-                stats.fire_interval / rate_scale
+            if rate_scale.is_finite() && rate_scale > 1e-6 && safe_base_interval > 0.0 {
+                safe_base_interval / rate_scale
             } else {
-                stats.fire_interval.max(0.0)
+                safe_base_interval
             }
         } else {
-            stats.fire_interval.max(0.0)
+            safe_base_interval
         };
         if self.aiming_down_sights {
             let z_scale = stats.firing_profile.zoom_fire_interval_scale;
@@ -3750,7 +3767,7 @@ impl Gun {
                 interval = (interval * z_scale).max(0.0);
             }
         }
-        interval
+        if interval.is_finite() && interval >= 0.0 { interval } else { 0.0 }
     }
 
     /// Current spin-up fire-rate multiplier (`0.65..=1.15` for Vladof spin-up, `base / interval` for cooked
@@ -3778,11 +3795,12 @@ impl Gun {
         };
         let base_cur = self.current_base_fire_interval(stats);
         let fire_rate_mult = f64::from(self.skill_modifiers.fire_rate_mult);
-        if (fire_rate_mult - 1.0).abs() > 1e-6 {
+        let out = if (fire_rate_mult - 1.0).abs() > 1e-6 && fire_rate_mult.is_finite() && fire_rate_mult > 0.0 {
             (base_cur / fire_rate_mult).max(1e-4)
         } else {
             base_cur
-        }
+        };
+        if out.is_finite() && out >= 0.0 { out } else { 0.0 }
     }
 
     /// Effective fire-rate multiplier combining barrel spin-up and [`WeaponSkillModifiers::fire_rate_mult`].
@@ -4038,7 +4056,7 @@ impl Gun {
             {
                 live_ammo.in_clip = 0;
                 if let Some(ref mut total) = live_ammo.total_ammo {
-                    *total = (*total - rounds_left).max(0);
+                    *total = (*total).saturating_sub(rounds_left).max(0);
                 }
             }
             let raw_card_damage = self.effective_damage().unwrap_or(stats.damage);
@@ -4097,7 +4115,7 @@ impl Gun {
             return None;
         }
         if dt > 0.0 {
-            self.weapon_time_s = (self.weapon_time_s + dt) % ADS_SWAY_TIME_WRAP_S;
+            self.weapon_time_s = wrap_time_add(self.weapon_time_s, dt, ADS_SWAY_TIME_WRAP_S);
         }
         let pressed = held && !self.held_before;
         self.held_before = held;
@@ -4148,12 +4166,15 @@ impl Gun {
                 && self.hyperion_sustained_shots > 0
                 && (self.reloading.is_some() || (!held && !self.burst.active()))
             {
+                if !self.hyperion_decay_accum.is_finite() || self.hyperion_decay_accum < 0.0 {
+                    self.hyperion_decay_accum = 0.0;
+                }
                 self.hyperion_decay_accum += dt;
                 while self.hyperion_decay_accum >= HYPERION_DECAY_STEP_S && self.hyperion_sustained_shots > 0 {
                     self.hyperion_decay_accum -= HYPERION_DECAY_STEP_S;
                     self.hyperion_sustained_shots -= 1;
                 }
-                if self.hyperion_sustained_shots == 0 {
+                if self.hyperion_sustained_shots == 0 || !self.hyperion_decay_accum.is_finite() {
                     self.hyperion_decay_accum = 0.0;
                 }
             }
@@ -4184,8 +4205,14 @@ impl Gun {
             return None;
         }
 
+        if !self.cooldown.is_finite() {
+            self.cooldown = 0.0;
+        }
         if self.cooldown > 0.0 {
             self.cooldown -= dt;
+        }
+        if !self.cooldown.is_finite() {
+            self.cooldown = 0.0;
         }
         if self.cooldown <= READY {
             self.in_inter_burst_pause = false;
@@ -4265,7 +4292,8 @@ impl Gun {
                 self.cooldown += next_delay;
             }
 
-            let impulse = self.per_shot_accuracy_impulse * burst_impulse_scale;
+            let raw_impulse = self.per_shot_accuracy_impulse * burst_impulse_scale;
+            let impulse = if raw_impulse.is_finite() { raw_impulse } else { 0.0 };
             if is_hyperion {
                 // Hyperion reverse recoil: initial shots kick wider and each consecutive shot tightens bloom
                 // and view kick monotonically down toward the laser-tight floor (UNVERIFIED host curve;
@@ -4301,9 +4329,9 @@ impl Gun {
                         Some(t) => ammo.clip_size.min(t),
                         None => ammo.clip_size,
                     };
-                    ammo.in_clip = (ammo.in_clip.min(avail) - ammo.shot_cost).max(0);
+                    ammo.in_clip = ammo.in_clip.min(avail).saturating_sub(ammo.shot_cost).max(0);
                     if let Some(ref mut total) = ammo.total_ammo {
-                        *total = (*total - ammo.shot_cost).max(0);
+                        *total = (*total).saturating_sub(ammo.shot_cost).max(0);
                     }
                     ammo_spent = ammo.shot_cost;
                 }
@@ -5255,7 +5283,8 @@ pub fn evaluate_ads_sway_rad(
     let crouch_scale = 1.0 - (1.0 - ADS_SWAY_CROUCH_SCALE) * crouch;
     let (yaw_deg, pitch_deg) = ads_sway_peak_deg_for_family(family);
     let freq = ads_sway_freq_hz_for_family(family);
-    let theta = (time_s * freq * std::f64::consts::TAU) % std::f64::consts::TAU;
+    let phase_turns = (time_s.rem_euclid(ADS_SWAY_TIME_WRAP_S) * freq).rem_euclid(1.0);
+    let theta = phase_turns * std::f64::consts::TAU;
     let yaw_wave = sin_f64(theta);
     let pitch_wave = 0.85 * sin_f64(2.0 * theta) + 0.15 * cos_f64(3.0 * theta);
     let yaw_rad = yaw_deg.to_radians() * blend * crouch_scale * yaw_wave;
@@ -5425,7 +5454,7 @@ impl AdsState {
             self.blend = cur;
             return;
         }
-        self.sway_time_s = (self.sway_time_s + f64::from(dt)) % ADS_SWAY_TIME_WRAP_S;
+        self.sway_time_s = wrap_time_add(self.sway_time_s, f64::from(dt), ADS_SWAY_TIME_WRAP_S);
         let next = if self.aiming {
             cur + dt / ADS_IN_DURATION_S
         } else {

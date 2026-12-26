@@ -2177,6 +2177,7 @@ impl InventoryState {
         let lo = loadout.get_or_insert_with(PlayLoadout::empty);
         let slot_idx = target_slot.min(self.unlocked_weapon_slots() - 1);
         let active_changed;
+        let reported_slot;
         if slot_idx < lo.slots.len() {
             let old_slot = std::mem::replace(&mut lo.slots[slot_idx], *incoming);
             let old_mark = std::mem::replace(&mut self.equipped_weapon_marks[slot_idx], incoming_mark);
@@ -2191,6 +2192,7 @@ impl InventoryState {
             );
             active_changed = lo.select_slot(slot_idx) || lo.active_index() == slot_idx;
             self.last_active_weapon_slot = lo.active_index();
+            reported_slot = slot_idx;
         } else {
             let new_idx = lo.slots.len();
             lo.slots.push(*incoming);
@@ -2200,9 +2202,10 @@ impl InventoryState {
             lo.select_slot(new_idx);
             self.last_active_weapon_slot = new_idx;
             active_changed = true;
+            reported_slot = new_idx;
         }
         self.clamp_backpack_cursor();
-        let msg = format!("EQUIPPED {title} -> SLOT {}", slot_idx + 1);
+        let msg = format!("EQUIPPED {title} -> SLOT {}", reported_slot + 1);
         self.set_toast(&msg, false);
         InventoryActionOutcome {
             loadout_changed: true,
@@ -2763,6 +2766,11 @@ impl InventoryState {
         let removed = self.backpack.remove(index);
         if self.pending_equip_source_id == Some(removed.id()) {
             self.pending_equip_source_id = None;
+        }
+        if self.pending_equip_target_slot.is_some()
+            && !self.backpack.iter().any(BackpackItem::is_weapon)
+        {
+            self.pending_equip_target_slot = None;
         }
         if let Some(kind) = self.pending_equip_gear_slot
             && !self.backpack.iter().any(|i| i.gear_slot() == Some(kind))
@@ -4212,7 +4220,8 @@ pub fn card_round_ceil(value: f32) -> f32 {
     if stored.abs() < 1e-8 {
         return 0.0;
     }
-    stored.ceil() as f32
+    let out = stored.ceil() as f32;
+    if out.is_finite() { out } else { 0.0 }
 }
 
 /// BL2 card presentation rounding (`ATTRROUNDING_IntFloor`; `tools/hud_overlay/item_card.js` `cardRound`).
@@ -4224,7 +4233,8 @@ pub fn card_round_floor(value: f32) -> f32 {
     if stored.abs() < 1e-8 {
         return 0.0;
     }
-    stored.floor() as f32
+    let out = stored.floor() as f32;
+    if out.is_finite() { out } else { 0.0 }
 }
 
 /// BL2 card presentation rounding (`ATTRROUNDING_Float` half-up in single precision; `item_card.js` `cardRound`).
@@ -4242,7 +4252,8 @@ pub fn card_round_half_up(value: f32, decimals: u8) -> f32 {
     }
     let scale = f32r(ten);
     let floored = f32r(f32r(stored * scale) + 0.5).floor();
-    (floored / scale) as f32
+    let out = (floored / scale) as f32;
+    if out.is_finite() { out } else { 0.0 }
 }
 
 /// Host stand-in accuracy presentation remap from `WeaponStats::spread_degrees` (**UNVERIFIED** in game).
