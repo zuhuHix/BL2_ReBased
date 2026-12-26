@@ -12,6 +12,9 @@ pub const BAD_MAW_SHIELD_RICOCHET_SFX_COOLDOWN_SEC: f32 = 0.14;
 /// Maximum buffered [`RiotShieldBlockEvent`] records retained before draining (`UNVERIFIED`).
 pub const MAX_PENDING_SHIELD_BLOCKS: usize = 32;
 
+/// Maximum buffered 3D combat SFX events retained before draining (`UNVERIFIED`).
+const MAX_PENDING_SFX_EVENTS: usize = 64;
+
 /// Host feedback cue tag emitted when Bad Maw's frontal riot shield deflects a direct hit (`UNVERIFIED`).
 pub const BAD_MAW_SHIELD_RICOCHET_SFX: &str = "bad_maw_shield_ricochet";
 
@@ -1301,6 +1304,7 @@ impl WorldEncounterDirector {
                 });
             }
             if self.shield_ricochet_cooldown_sec <= 0.0
+                && self.pending_sfx_events.len() < MAX_PENDING_SFX_EVENTS
                 && let Some(enemy) = self.enemies.get(&entity_id)
             {
                 self.shield_ricochet_cooldown_sec = BAD_MAW_SHIELD_RICOCHET_SFX_COOLDOWN_SEC;
@@ -1393,6 +1397,9 @@ impl WorldEncounterDirector {
             .map(|m| m.incoming_element_mult(element))
             .unwrap_or(1.0);
         let mut remaining_raw = raw_damage * fire_resist * badass_resist * tech_vuln_mult;
+        if !remaining_raw.is_finite() {
+            remaining_raw = f32::MAX;
+        }
         if remaining_raw <= 0.0 {
             return Some(WorldEnemyDamageOutcome {
                 shield_damage: 0.0,
@@ -1404,23 +1411,27 @@ impl WorldEncounterDirector {
         }
         enemy.shield_recharge_delay_sec = ENEMY_SHIELD_RECHARGE_DELAY_SEC;
         let mut shield_damage = 0.0f32;
-        if enemy.shield > 0.0 {
+        if enemy.shield.is_finite() && enemy.shield > 0.0 {
             let shield_mult = element.map_or(1.0, ElementalDotKind::vs_shield_multiplier);
             let effective_mult = slag_mult * shield_mult;
             let potential_shield = remaining_raw * effective_mult;
-            if potential_shield <= enemy.shield {
+            if potential_shield.is_finite() && potential_shield <= enemy.shield {
                 shield_damage = potential_shield;
                 enemy.shield = (enemy.shield - potential_shield).max(0.0);
                 remaining_raw = 0.0;
             } else {
                 shield_damage = enemy.shield;
-                let consumed_raw = if effective_mult > 0.0 {
+                let consumed_raw = if effective_mult.is_finite() && effective_mult > 0.0 {
                     enemy.shield / effective_mult
                 } else {
                     remaining_raw
                 };
                 enemy.shield = 0.0;
-                remaining_raw = (remaining_raw - consumed_raw).max(0.0);
+                remaining_raw = if consumed_raw.is_finite() {
+                    (remaining_raw - consumed_raw).max(0.0)
+                } else {
+                    0.0
+                };
             }
         }
 
@@ -1432,12 +1443,18 @@ impl WorldEncounterDirector {
                 element.map_or(1.0, ElementalDotKind::vs_flesh_multiplier)
             };
             let potential_hp = remaining_raw * slag_mult * surface_mult;
-            let applied_hp = potential_hp.min(enemy.hp);
+            let safe_hp = if enemy.hp.is_finite() { enemy.hp.max(0.0) } else { 0.0 };
+            let applied_hp = if potential_hp.is_finite() {
+                potential_hp.min(safe_hp)
+            } else {
+                safe_hp
+            };
             health_damage = applied_hp;
-            enemy.hp = (enemy.hp - potential_hp).max(0.0);
+            enemy.hp = (safe_hp - applied_hp).max(0.0);
         }
 
-        let total_damage = shield_damage + health_damage;
+        let raw_total = shield_damage + health_damage;
+        let total_damage = if raw_total.is_finite() { raw_total.max(0.0) } else { 0.0 };
         let killed = enemy.hp <= 0.0;
         let hp_frac_after = enemy.health_fraction();
         let mut loot = None;
@@ -1486,7 +1503,7 @@ impl WorldEncounterDirector {
                     .try_emit(enemy, EnemyCombatBarkKind::DeathCry, true);
             }
             self.bark_coordinator.clear_enemy(entity_id);
-            if enemy.is_bullymong_family() {
+            if enemy.is_bullymong_family() && self.pending_sfx_events.len() < MAX_PENDING_SFX_EVENTS {
                 let pos = [enemy.location[0] as f32, enemy.location[1] as f32, enemy.location[2] as f32];
                 self.pending_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
                     event_name: "Ak_Play_Mon_BMong_Vox_Death",
@@ -1553,13 +1570,15 @@ impl WorldEncounterDirector {
                 enemy.injured_crawl = false;
                 enemy.boulder_cooldown_sec = enemy.boulder_cooldown_sec.min(0.60);
                 enemy.leap_cooldown_sec = enemy.leap_cooldown_sec.min(1.20);
-                let pos = [enemy.location[0] as f32, enemy.location[1] as f32, enemy.location[2] as f32];
-                self.pending_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
-                    event_name: "Ak_Play_Mon_BMong_Vox_Roar",
-                    position_uu: pos,
-                    gain: 0.96,
-                    max_distance_uu: 4_200.0,
-                });
+                if self.pending_sfx_events.len() < MAX_PENDING_SFX_EVENTS {
+                    let pos = [enemy.location[0] as f32, enemy.location[1] as f32, enemy.location[2] as f32];
+                    self.pending_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
+                        event_name: "Ak_Play_Mon_BMong_Vox_Roar",
+                        position_uu: pos,
+                        gain: 0.96,
+                        max_distance_uu: 4_200.0,
+                    });
+                }
                 let _ = self
                     .bark_coordinator
                     .try_emit(enemy, EnemyCombatBarkKind::BossPhaseShift, false);
@@ -1584,9 +1603,18 @@ impl WorldEncounterDirector {
                     .try_emit(enemy, EnemyCombatBarkKind::MeleeCharge, false);
             }
             // Nomad door-shield sustained-stagger expose window (`UNVERIFIED` host stand-in).
-            if enemy.subtype == FirstHourEnemySubtype::NomadShieldBearer && enemy.max_hp > 0.0 {
+            if enemy.subtype == FirstHourEnemySubtype::NomadShieldBearer
+                && enemy.max_hp.is_finite()
+                && enemy.max_hp > 0.0
+                && total_damage.is_finite()
+            {
+                let base_accum = if enemy.shield_stagger_accum_frac.is_finite() {
+                    enemy.shield_stagger_accum_frac.max(0.0)
+                } else {
+                    0.0
+                };
                 enemy.shield_stagger_accum_frac =
-                    (enemy.shield_stagger_accum_frac + total_damage / enemy.max_hp).min(2.0);
+                    (base_accum + total_damage / enemy.max_hp).min(2.0);
                 if enemy.shield_stagger_accum_frac >= NOMAD_SHIELD_STAGGER_ACCUM_THRESHOLD_FRAC {
                     enemy.shield_stagger_accum_frac = 0.0;
                     enemy.shield_expose_remaining_sec =
@@ -2452,7 +2480,12 @@ impl WorldEncounterDirector {
                 sy += loc[1];
                 sz += loc[2];
             }
-            [sx * inv, sy * inv, sz * inv]
+            let centroid = [sx * inv, sy * inv, sz * inv];
+            if centroid.iter().all(|c| c.is_finite()) {
+                centroid
+            } else {
+                player_location
+            }
         } else {
             player_location
         };

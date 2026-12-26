@@ -1435,6 +1435,9 @@ fn apply_cooked_kismet_door_ownership(
 
         let scan = scan_package_kismet_door_ownership(&pkg);
         for sub in &scan.streaming_sublevels {
+            if pkg_queue.len() >= MAX_OWNERSHIP_SCAN_PACKAGES.saturating_mul(4) {
+                break;
+            }
             if !sub.trim().is_empty() {
                 pkg_queue.push(sub.clone());
             }
@@ -1954,8 +1957,10 @@ impl DoorsState {
                 let inside_ok = if dist <= 1e-4 {
                     let to_c = [center[0] - eye[0], center[1] - eye[1], center[2] - eye[2]];
                     let len_sq = to_c[0] * to_c[0] + to_c[1] * to_c[1] + to_c[2] * to_c[2];
-                    len_sq <= 1e-6
-                        || (to_c[0] * fwd[0] + to_c[1] * fwd[1] + to_c[2] * fwd[2]) / sqrt_f64(len_sq) > 0.25
+                    let len = if len_sq.is_finite() { sqrt_f64(len_sq) } else { 0.0 };
+                    !len.is_finite()
+                        || len <= 1e-3
+                        || (to_c[0] * fwd[0] + to_c[1] * fwd[1] + to_c[2] * fwd[2]) / len > 0.25
                 } else {
                     true
                 };
@@ -2352,7 +2357,8 @@ impl DoorsState {
             let mut arrived_elevator = false;
             match door.phase {
                 DoorPhase::Opening(p) => {
-                    let next = (p + delta).min(1.0);
+                    let safe_p = if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 };
+                    let next = (safe_p + delta).min(1.0);
                     door.progress = next;
                     door.phase = if next >= 1.0 {
                         if is_elevator {
@@ -2365,7 +2371,8 @@ impl DoorsState {
                     moved = true;
                 }
                 DoorPhase::Closing(p) => {
-                    let next = (p - delta).max(0.0);
+                    let safe_p = if p.is_finite() { p.clamp(0.0, 1.0) } else { 1.0 };
+                    let next = (safe_p - delta).max(0.0);
                     door.progress = next;
                     door.phase = if next <= 0.0 {
                         if is_elevator {
@@ -3726,7 +3733,7 @@ impl StoryInteractable {
         let fwd_y = sin_f64(yaw_rad);
         let cos_angle = (dx * fwd_x + dy * fwd_y) / horiz_len;
         let min_cos = cos_f64((arc * 0.5) * (std::f64::consts::PI / 180.0));
-        cos_angle >= min_cos
+        cos_angle.is_finite() && cos_angle >= min_cos
     }
 }
 
@@ -3864,7 +3871,10 @@ impl StoryInteractablesState {
                     let dy = center[1] - eye[1];
                     let dz = center[2] - eye[2];
                     let len_sq = dx * dx + dy * dy + dz * dz;
-                    len_sq <= 1e-6 || (dx * fwd[0] + dy * fwd[1] + dz * fwd[2]) / sqrt_f64(len_sq) > 0.25
+                    let len = if len_sq.is_finite() { sqrt_f64(len_sq) } else { 0.0 };
+                    !len.is_finite()
+                        || len <= 1e-3
+                        || (dx * fwd[0] + dy * fwd[1] + dz * fwd[2]) / len > 0.25
                 } else {
                     true
                 };

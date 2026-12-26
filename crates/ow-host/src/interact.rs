@@ -1441,10 +1441,16 @@ impl HostInteract {
             ];
             let to = sub(target_pt, pose.eye);
             let depth = dot(to, forward);
-            let in_front = depth > 0.0;
+            let denom = depth * tan_half_fov;
+            let in_front = depth.is_finite() && depth > 0.0 && denom.is_finite() && denom > 1e-12;
             let (x, y) = if in_front {
-                let denom = depth * tan_half_fov;
-                (dot(to, right) / denom, dot(to, up) / denom)
+                let px = dot(to, right) / denom;
+                let py = dot(to, up) / denom;
+                if px.is_finite() && py.is_finite() {
+                    (px, py)
+                } else {
+                    (0.0, 0.0)
+                }
             } else {
                 (0.0, 0.0)
             };
@@ -2042,12 +2048,17 @@ fn f32_len(a: [f32; 3]) -> f32 {
 
 fn f32_unit_or_as_is(a: [f32; 3]) -> [f32; 3] {
     let sq = f32_dot(a, a);
-    if sq > 1e-8 {
-        let inv = 1.0 / (sqrt_f64(f64::from(sq)) as f32);
-        [a[0] * inv, a[1] * inv, a[2] * inv]
-    } else {
-        a
+    if sq.is_finite() && sq > 1e-8 {
+        let len = sqrt_f64(f64::from(sq)) as f32;
+        if len.is_finite() && len > 1e-6 {
+            let inv = 1.0 / len;
+            let out = [a[0] * inv, a[1] * inv, a[2] * inv];
+            if out.iter().all(|c| c.is_finite()) {
+                return out;
+            }
+        }
     }
+    a
 }
 
 fn f32_cosine(unit_look: [f32; 3], to: [f32; 3]) -> f32 {

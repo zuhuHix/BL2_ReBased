@@ -828,11 +828,9 @@ impl PathFollower {
             }
         }
 
-        let track = self
-            .tracks
-            .get(&pawn)
-            .cloned()
-            .expect("track initialized above");
+        let Some(track) = self.tracks.get(&pawn).cloned() else {
+            return Err(bad(WHAT, "pawn path track missing after initialization"));
+        };
 
         // Terminal states for this path generation do not mutate Location/Rotation further.
         match &track.status {
@@ -888,27 +886,56 @@ impl PathFollower {
             pos[2] = standing_z;
         }
 
-        let mut remaining = params.speed * dt;
+        let mut remaining = if params.speed.is_finite() && params.speed > 0.0 && dt.is_finite() && dt > 0.0 {
+            let prod = params.speed * dt;
+            if prod.is_finite() { prod } else { 0.0 }
+        } else {
+            0.0
+        };
         let mut moved = 0.0f64;
         let mut last_dir: Option<[f64; 2]> = None;
         let mut blocked_reason: Option<String> = None;
+        let mut iter_guard = 0usize;
+        let max_iters = path.waypoints.len().saturating_add(4);
 
-        while remaining > 1e-9 && wp_idx < path.waypoints.len() {
+        while remaining > 1e-9 && wp_idx < path.waypoints.len() && iter_guard < max_iters {
+            iter_guard += 1;
             let wp = path.waypoints[wp_idx];
+            if !wp.iter().all(|c| c.is_finite()) || !pos.iter().all(|c| c.is_finite()) {
+                blocked_reason = Some("non-finite waypoint or pawn position during follow".to_string());
+                break;
+            }
             let target = [wp[0], wp[1], wp[2] + lift];
             let seg = [target[0] - pos[0], target[1] - pos[1], target[2] - pos[2]];
-            let seg_len = sqrt_f64(seg[0] * seg[0] + seg[1] * seg[1] + seg[2] * seg[2]);
+            let seg_sq = seg[0] * seg[0] + seg[1] * seg[1] + seg[2] * seg[2];
+            if !seg_sq.is_finite() {
+                blocked_reason = Some("non-finite waypoint segment during follow".to_string());
+                break;
+            }
+            let seg_len = sqrt_f64(seg_sq);
+            if !seg_len.is_finite() {
+                blocked_reason = Some("non-finite waypoint segment length during follow".to_string());
+                break;
+            }
             if seg_len <= 1e-9 {
                 wp_idx += 1;
                 continue;
             }
             let step_len = remaining.min(seg_len);
             let frac = step_len / seg_len;
+            if !frac.is_finite() {
+                blocked_reason = Some("non-finite waypoint interpolation during follow".to_string());
+                break;
+            }
             let candidate = [
                 pos[0] + seg[0] * frac,
                 pos[1] + seg[1] * frac,
                 pos[2] + seg[2] * frac,
             ];
+            if !candidate.iter().all(|c| c.is_finite()) {
+                blocked_reason = Some("non-finite candidate position during follow".to_string());
+                break;
+            }
 
             let hit = self.collision.trace(&pawn_shape, pos, candidate);
             if hit.start_solid {
