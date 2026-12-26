@@ -715,7 +715,7 @@ impl EarlyCampaignController {
                     DialogDelivery {
                         is_echo: false,
                         priority: 85,
-                        duration_sec: 3.4,
+                        duration_sec: constants::VO_EP2_CLAPTRAP_EYE_REPAIRED_DURATION_SEC,
                     },
                     Some(constants::VO_EP2_CLAPTRAP_EYE_REPAIRED),
                 );
@@ -729,6 +729,16 @@ impl EarlyCampaignController {
     /// (`SouthernShelf_P`; host trigger timings remain **UNVERIFIED** against the running game).
     pub const fn chapter2_cooked_vo_events() -> &'static [&'static str] {
         constants::CHAPTER2_COOKED_VO_EVENTS
+    }
+
+    /// Looks up the measured Wwise WEM fallback duration in seconds (bounded finite `1.5..=25.0 s`)
+    /// for a wired early-campaign VO event name (ASCII case-insensitive, with or without `Ak_`
+    /// prefix), or `None` when unknown.
+    ///
+    /// Provenance: `measured from local Audio_Banks.pck WEM headers; host subtitle hold pacing
+    /// UNVERIFIED` (AI-assisted (Antigravity / remote zuhuPC worker)).
+    pub fn cooked_vo_fallback_duration_sec(event_name: &str) -> Option<f32> {
+        constants::cooked_vo_fallback_duration_sec(event_name)
     }
 
     /// Triggers a one-shot Chapter 2 (`SouthernShelf_P`) story beat VO cue idempotently via
@@ -758,7 +768,7 @@ impl EarlyCampaignController {
                 DialogDelivery {
                     is_echo: true,
                     priority: 82,
-                    duration_sec: 3.8,
+                    duration_sec: constants::VO_EP2_CLAPTRAP_LIARS_BERG_WELCOME_DURATION_SEC,
                 },
                 constants::VO_EP2_CLAPTRAP_LIARS_BERG_WELCOME,
             ),
@@ -770,7 +780,7 @@ impl EarlyCampaignController {
                 DialogDelivery {
                     is_echo: false,
                     priority: 85,
-                    duration_sec: 3.4,
+                    duration_sec: constants::VO_EP2_CLAPTRAP_EYE_REPAIRED_DURATION_SEC,
                 },
                 constants::VO_EP2_CLAPTRAP_EYE_REPAIRED,
             ),
@@ -782,7 +792,7 @@ impl EarlyCampaignController {
                 DialogDelivery {
                     is_echo: true,
                     priority: 84,
-                    duration_sec: 3.6,
+                    duration_sec: constants::VO_EP2_HAMMERLOCK_BERG_CLEARED_DURATION_SEC,
                 },
                 constants::VO_EP2_HAMMERLOCK_BERG_CLEARED,
             ),
@@ -794,7 +804,7 @@ impl EarlyCampaignController {
                 DialogDelivery {
                     is_echo: true,
                     priority: 83,
-                    duration_sec: 3.0,
+                    duration_sec: constants::VO_EP2_HAMMERLOCK_SHIELD_GIFT_DURATION_SEC,
                 },
                 constants::VO_EP2_HAMMERLOCK_SHIELD_GIFT,
             ),
@@ -806,7 +816,7 @@ impl EarlyCampaignController {
                 DialogDelivery {
                     is_echo: true,
                     priority: 84,
-                    duration_sec: 3.4,
+                    duration_sec: constants::VO_EP2_CLAPTRAP_FUSE_BOX_DURATION_SEC,
                 },
                 constants::VO_EP2_CLAPTRAP_FUSE_BOX,
             ),
@@ -818,7 +828,7 @@ impl EarlyCampaignController {
                 DialogDelivery {
                     is_echo: true,
                     priority: 88,
-                    duration_sec: 3.2,
+                    duration_sec: constants::VO_EP2_BOOM_BEWM_DEFEAT_DURATION_SEC,
                 },
                 constants::VO_EP2_BOOM_BEWM_DEFEAT,
             ),
@@ -830,7 +840,7 @@ impl EarlyCampaignController {
                 DialogDelivery {
                     is_echo: true,
                     priority: 86,
-                    duration_sec: 3.4,
+                    duration_sec: constants::VO_EP2_FLYNT_SHIP_ELEVATOR_DURATION_SEC,
                 },
                 constants::VO_EP2_FLYNT_SHIP_ELEVATOR,
             ),
@@ -842,7 +852,7 @@ impl EarlyCampaignController {
                 DialogDelivery {
                     is_echo: true,
                     priority: 90,
-                    duration_sec: 3.6,
+                    duration_sec: constants::VO_EP2_BOARD_CLAPTRAP_BOAT_DURATION_SEC,
                 },
                 constants::VO_EP2_BOARD_CLAPTRAP_BOAT,
             ),

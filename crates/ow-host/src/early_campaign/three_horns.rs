@@ -436,7 +436,11 @@ impl EarlyCampaignController {
                 "Scooter",
                 "Echo-Scooter",
                 "[UNVERIFIED] Scooter confirms the Catch-A-Ride station is online in Three Horns Divide.",
-                DialogDelivery { is_echo: true, priority: 84, duration_sec: 3.0 },
+                DialogDelivery {
+                    is_echo: true,
+                    priority: 84,
+                    duration_sec: constants::VO_EP3_CATCH_A_RIDE_ONLINE_DURATION_SEC,
+                },
                 Some(VO_EP3_CATCH_A_RIDE_ONLINE),
             );
             self.pending_kismet_signals
@@ -525,7 +529,7 @@ impl EarlyCampaignController {
                 DialogDelivery {
                     is_echo: true,
                     priority: 86,
-                    duration_sec: 3.4,
+                    duration_sec: constants::VO_EP3_ARRIVAL_SCOOTER_DURATION_SEC,
                 },
                 Some(VO_EP3_ARRIVAL_SCOOTER),
             );
@@ -589,7 +593,7 @@ impl EarlyCampaignController {
                 DialogDelivery {
                     is_echo: true,
                     priority: 90,
-                    duration_sec: 3.6,
+                    duration_sec: constants::VO_EP3_BRIDGE_COLLAPSE_DURATION_SEC,
                 },
                 Some(constants::VO_EP3_BRIDGE_COLLAPSE),
             );
@@ -630,7 +634,7 @@ impl EarlyCampaignController {
                 DialogDelivery {
                     is_echo: true,
                     priority: 86,
-                    duration_sec: 3.8,
+                    duration_sec: constants::VO_EP3_ARRIVAL_ANGEL_DURATION_SEC,
                 },
                 constants::VO_EP3_ARRIVAL_ANGEL,
             ),
@@ -642,7 +646,7 @@ impl EarlyCampaignController {
                 DialogDelivery {
                     is_echo: true,
                     priority: 90,
-                    duration_sec: 3.6,
+                    duration_sec: constants::VO_EP3_BRIDGE_COLLAPSE_DURATION_SEC,
                 },
                 constants::VO_EP3_BRIDGE_COLLAPSE,
             ),
@@ -654,7 +658,7 @@ impl EarlyCampaignController {
                 DialogDelivery {
                     is_echo: true,
                     priority: 88,
-                    duration_sec: 3.4,
+                    duration_sec: constants::VO_EP3_SANCTUARY_GATE_DAVIS_DURATION_SEC,
                 },
                 constants::VO_EP3_SANCTUARY_GATE_DAVIS,
             ),
@@ -732,7 +736,7 @@ impl EarlyCampaignController {
                 DialogDelivery {
                     is_echo: true,
                     priority: 94,
-                    duration_sec: 4.0,
+                    duration_sec: constants::VO_EP3_SANCTUARY_GATE_POWERED_DURATION_SEC,
                 },
                 Some(VO_EP3_SANCTUARY_GATE_POWERED),
             );
