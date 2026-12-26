@@ -4746,6 +4746,12 @@ pub fn pickup_hover_spin_offset(
         (1.4_f64, 0.80_f64, 32.0_f64)
     };
 
+    if !elapsed_s.is_finite() {
+        return PickupHoverSpinOffset {
+            hover_z_uu: 0.0,
+            spin_yaw_deg: 0.0,
+        };
+    }
     let tau = std::f64::consts::TAU;
     let phase_rad = ((phase_seed % 1024) as f64) * (tau / 1024.0);
     let t_wrapped = f64::from(elapsed_s).rem_euclid(10_000.0);
