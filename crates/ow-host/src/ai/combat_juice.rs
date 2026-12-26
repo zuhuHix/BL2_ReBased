@@ -155,7 +155,138 @@ pub enum EnemyBarkVoiceProfile {
     BanditTechnical,
 }
 
+/// Clean-room symbolic Wwise routing metadata attached to a drained [`EnemyCombatBarkEvent`] so
+/// downstream audio layers (`play/combat.rs` / `audio.rs`) can route voice banks, buses, switches,
+/// and ambient ducking without hardcoding verbatim Gearbox dialogue (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BarkWwiseRouteMetadata {
+    pub cue_id: String,
+    pub voice_bank_tag: &'static str,
+    pub wwise_bus: &'static str,
+    pub wwise_switch_group: &'static str,
+    pub wwise_switch_state: &'static str,
+    pub priority: EnemyBarkPriority,
+    pub max_audible_distance_uu: f32,
+    pub duck_ambient_db: f32,
+    pub interrupt_lower_priority: bool,
+}
+
+/// Builds clean-room symbolic [`BarkWwiseRouteMetadata`] for a `(voice_profile, kind, is_boss)` tuple
+/// (`UNVERIFIED` host stand-in; zero verbatim Gearbox dialogue).
+pub fn wwise_route_for_bark(
+    voice_profile: EnemyBarkVoiceProfile,
+    kind: EnemyCombatBarkKind,
+    is_boss: bool,
+) -> BarkWwiseRouteMetadata {
+    let priority = kind.priority();
+    let is_boss_voice = is_boss || voice_profile.is_boss_voice();
+    let wwise_bus = if is_boss_voice {
+        "bus_vo_boss"
+    } else {
+        "bus_vo_enemy_combat"
+    };
+    let duck_ambient_db = match priority {
+        EnemyBarkPriority::Boss => -6.0,
+        EnemyBarkPriority::Urgent => -3.5,
+        EnemyBarkPriority::Tactical => -1.5,
+        EnemyBarkPriority::Ambient => 0.0,
+    };
+    let max_audible_distance_uu = if is_boss_voice {
+        BOSS_BARK_MAX_DISTANCE_UU
+    } else {
+        STANDARD_BARK_MAX_DISTANCE_UU
+    };
+    BarkWwiseRouteMetadata {
+        cue_id: voice_profile.cue_id(kind),
+        voice_bank_tag: voice_profile.voice_bank_tag(),
+        wwise_bus,
+        wwise_switch_group: "sw_enemy_bark_kind",
+        wwise_switch_state: kind.tag_suffix(),
+        priority,
+        max_audible_distance_uu,
+        duck_ambient_db,
+        interrupt_lower_priority: matches!(priority, EnemyBarkPriority::Boss | EnemyBarkPriority::Urgent),
+    }
+}
+
+/// One enriched combat bark dispatch entry ready for `play/combat.rs` / audio router consumption
+/// (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveCombatBarkDispatch {
+    pub event: EnemyCombatBarkEvent,
+    pub wwise: BarkWwiseRouteMetadata,
+}
+
+/// One enriched frontal riot-shield deflection feedback entry ready for `play/combat.rs` VFX/SFX
+/// routing (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LiveShieldBlockFeedback {
+    pub event: RiotShieldBlockEvent,
+    pub is_boss_shield: bool,
+    pub suggested_sfx_event: &'static str,
+    pub max_audible_distance_uu: f32,
+}
+
+/// Single-call per-frame combat juice drain bundle exposed by [`WorldEncounterDirector::drain_live_combat_juice_frame`]
+/// so `play/combat.rs` can consume throttled Wwise barks, riot-shield deflections, spatial SFX events, and
+/// overflow telemetry atomically (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LiveCombatJuiceFrame {
+    pub barks: Vec<LiveCombatBarkDispatch>,
+    pub shield_blocks: Vec<LiveShieldBlockFeedback>,
+    pub sfx_events: Vec<crate::early_campaign::StoryWorldSfxEvent>,
+    pub dropped_shield_blocks: u64,
+    pub dropped_barks_cooldown: u64,
+    pub dropped_barks_queue_cap: u64,
+    pub evicted_barks_priority: u64,
+}
+
+impl LiveCombatJuiceFrame {
+    /// Returns `true` when no events and no overflow telemetry counters are pending in this frame bundle.
+    pub fn is_empty(&self) -> bool {
+        self.barks.is_empty()
+            && self.shield_blocks.is_empty()
+            && self.sfx_events.is_empty()
+            && self.dropped_shield_blocks == 0
+            && self.dropped_barks_cooldown == 0
+            && self.dropped_barks_queue_cap == 0
+            && self.evicted_barks_priority == 0
+    }
+}
+
 impl EnemyBarkVoiceProfile {
+    /// True for named boss voice profiles routed through the boss VO bus and extended audible radius.
+    pub const fn is_boss_voice(self) -> bool {
+        matches!(
+            self,
+            Self::BossKnuckleDragger
+                | Self::BossBoom
+                | Self::BossBewm
+                | Self::BossCaptainFlynt
+                | Self::BossBadMaw
+        )
+    }
+
+    /// Symbolic clean-room voice bank identifier for downstream Wwise routing (`UNVERIFIED`).
+    pub const fn voice_bank_tag(self) -> &'static str {
+        match self {
+            Self::BanditPsycho => "vo_bandit_psycho",
+            Self::BanditMarauder => "vo_bandit_marauder",
+            Self::BanditBruiser => "vo_bandit_bruiser",
+            Self::BanditMidget => "vo_bandit_midget",
+            Self::BullymongMonglet => "vo_bullymong_monglet",
+            Self::BullymongAdult => "vo_bullymong_adult",
+            Self::Skag => "vo_skag",
+            Self::LoaderBot => "vo_loader_bot",
+            Self::BossKnuckleDragger => "vo_boss_knuckle_dragger",
+            Self::BossBoom => "vo_boss_boom",
+            Self::BossBewm => "vo_boss_bewm",
+            Self::BossCaptainFlynt => "vo_boss_captain_flynt",
+            Self::BossBadMaw => "vo_boss_bad_maw",
+            Self::BanditTechnical => "vo_bandit_technical",
+        }
+    }
+
     /// Classifies a live [`WorldEnemyInstance`] onto its per-archetype voice profile (`UNVERIFIED`).
     pub fn for_enemy(enemy: &WorldEnemyInstance) -> Self {
         match enemy.subtype {
@@ -232,6 +363,15 @@ pub struct EnemyCombatBarkEvent {
     pub emitted_at_sim_sec: f32,
 }
 
+impl EnemyCombatBarkEvent {
+    /// Resolves clean-room symbolic Wwise routing metadata for this bark event (`UNVERIFIED`).
+    pub fn wwise_route(&self) -> BarkWwiseRouteMetadata {
+        let is_boss = self.max_audible_distance_uu >= BOSS_BARK_MAX_DISTANCE_UU
+            || self.voice_profile.is_boss_voice();
+        wwise_route_for_bark(self.voice_profile, self.kind, is_boss)
+    }
+}
+
 /// Squad-wide and per-enemy cooldown gate keeping combat vocal barks crisp, coordinated, and strictly
 /// bounded by [`MAX_PENDING_BARKS`] (`UNVERIFIED` host stand-in).
 #[derive(Debug, Clone)]
@@ -245,6 +385,9 @@ pub struct CombatBarkCoordinator {
     death_cry_global_remaining_sec: f32,
     per_enemy_remaining_sec: DetMap<u64, f32>,
     pending: Vec<EnemyCombatBarkEvent>,
+    dropped_by_cooldown: u64,
+    dropped_by_queue_cap: u64,
+    evicted_for_priority: u64,
 }
 
 impl Default for CombatBarkCoordinator {
@@ -265,7 +408,48 @@ impl CombatBarkCoordinator {
             death_cry_global_remaining_sec: 0.0,
             per_enemy_remaining_sec: DetMap::new(),
             pending: Vec::new(),
+            dropped_by_cooldown: 0,
+            dropped_by_queue_cap: 0,
+            evicted_for_priority: 0,
         }
+    }
+
+    /// Count of candidate barks suppressed by squad-wide or per-enemy cooldown throttling.
+    pub fn dropped_by_cooldown_count(&self) -> u64 {
+        self.dropped_by_cooldown
+    }
+
+    /// Count of candidate barks dropped because the bounded queue was saturated at equal/higher priority.
+    pub fn dropped_by_queue_cap_count(&self) -> u64 {
+        self.dropped_by_queue_cap
+    }
+
+    /// Count of lower-priority queued barks evicted to make room for higher-priority tactical/boss callouts.
+    pub fn evicted_for_priority_count(&self) -> u64 {
+        self.evicted_for_priority
+    }
+
+    /// Number of speakers currently tracked on per-enemy cooldown.
+    pub fn active_speaker_cooldown_count(&self) -> usize {
+        self.per_enemy_remaining_sec.len()
+    }
+
+    /// Resets throttle/eviction telemetry counters to zero.
+    pub fn reset_telemetry(&mut self) {
+        self.dropped_by_cooldown = 0;
+        self.dropped_by_queue_cap = 0;
+        self.evicted_for_priority = 0;
+    }
+
+    /// Reads and resets `(dropped_by_cooldown, dropped_by_queue_cap, evicted_for_priority)`.
+    pub fn take_telemetry(&mut self) -> (u64, u64, u64) {
+        let snap = (
+            self.dropped_by_cooldown,
+            self.dropped_by_queue_cap,
+            self.evicted_for_priority,
+        );
+        self.reset_telemetry();
+        snap
     }
 
     /// Configures squad-wide and per-enemy cooldown durations in seconds (clamped to `[0.0, 60.0]`;
@@ -305,13 +489,19 @@ impl CombatBarkCoordinator {
             return;
         }
         let dt = dt_sec.min(5.0);
-        self.sim_time_sec = (self.sim_time_sec + dt).min(1.0e7);
-        self.global_cooldown_remaining_sec = (self.global_cooldown_remaining_sec - dt).max(0.0);
-        self.high_priority_global_remaining_sec = (self.high_priority_global_remaining_sec - dt).max(0.0);
-        self.boss_phase_global_remaining_sec = (self.boss_phase_global_remaining_sec - dt).max(0.0);
-        self.death_cry_global_remaining_sec = (self.death_cry_global_remaining_sec - dt).max(0.0);
+        let base_t = if self.sim_time_sec.is_finite() {
+            self.sim_time_sec.max(0.0)
+        } else {
+            0.0
+        };
+        self.sim_time_sec = (base_t + dt).min(1.0e7);
+        let decay = |rem: f32| if rem.is_finite() { (rem - dt).max(0.0) } else { 0.0 };
+        self.global_cooldown_remaining_sec = decay(self.global_cooldown_remaining_sec);
+        self.high_priority_global_remaining_sec = decay(self.high_priority_global_remaining_sec);
+        self.boss_phase_global_remaining_sec = decay(self.boss_phase_global_remaining_sec);
+        self.death_cry_global_remaining_sec = decay(self.death_cry_global_remaining_sec);
         self.per_enemy_remaining_sec.retain(|_, rem| {
-            *rem = (*rem - dt).max(0.0);
+            *rem = decay(*rem);
             *rem > 0.0
         });
     }
@@ -338,18 +528,28 @@ impl CombatBarkCoordinator {
         if !enemy.location.iter().all(|c| c.is_finite()) {
             return false;
         }
+        let position_uu = [
+            enemy.location[0] as f32,
+            enemy.location[1] as f32,
+            enemy.location[2] as f32,
+        ];
+        if !position_uu.iter().all(|c| c.is_finite()) {
+            return false;
+        }
 
         let per_enemy_rem = self.per_enemy_cooldown_remaining_sec(enemy.entity_id);
         match kind {
             EnemyCombatBarkKind::DeathCry => {
                 let effective_death_cd = DEATH_CRY_BARK_GLOBAL_COOLDOWN_SEC.min(self.global_cooldown_duration_sec);
                 if effective_death_cd > 0.0 && self.death_cry_global_remaining_sec > 0.0 {
+                    self.dropped_by_cooldown = self.dropped_by_cooldown.saturating_add(1);
                     return false;
                 }
             }
             EnemyCombatBarkKind::BossPhaseShift => {
                 let effective_boss_cd = BOSS_PHASE_BARK_GLOBAL_COOLDOWN_SEC.min(self.global_cooldown_duration_sec);
                 if effective_boss_cd > 0.0 && self.boss_phase_global_remaining_sec > 0.0 {
+                    self.dropped_by_cooldown = self.dropped_by_cooldown.saturating_add(1);
                     return false;
                 }
             }
@@ -358,6 +558,7 @@ impl CombatBarkCoordinator {
                 if (effective_hi_cd > 0.0 && self.high_priority_global_remaining_sec > 0.0)
                     || (self.per_enemy_cooldown_duration_sec > 0.0 && per_enemy_rem > 0.0)
                 {
+                    self.dropped_by_cooldown = self.dropped_by_cooldown.saturating_add(1);
                     return false;
                 }
             }
@@ -368,29 +569,31 @@ impl CombatBarkCoordinator {
                 if (self.global_cooldown_duration_sec > 0.0 && self.global_cooldown_remaining_sec > 0.0)
                     || (self.per_enemy_cooldown_duration_sec > 0.0 && per_enemy_rem > 0.0)
                 {
+                    self.dropped_by_cooldown = self.dropped_by_cooldown.saturating_add(1);
                     return false;
                 }
             }
         }
 
+        let voice_profile = EnemyBarkVoiceProfile::for_enemy(enemy);
         let ev = EnemyCombatBarkEvent {
             speaker_id: enemy.entity_id,
             archetype: enemy.archetype,
             subtype: enemy.subtype,
-            voice_profile: EnemyBarkVoiceProfile::for_enemy(enemy),
+            voice_profile,
             kind,
             priority: kind.priority(),
-            position_uu: [
-                enemy.location[0] as f32,
-                enemy.location[1] as f32,
-                enemy.location[2] as f32,
-            ],
-            max_audible_distance_uu: if enemy.is_boss {
+            position_uu,
+            max_audible_distance_uu: if enemy.is_boss || voice_profile.is_boss_voice() {
                 BOSS_BARK_MAX_DISTANCE_UU
             } else {
                 STANDARD_BARK_MAX_DISTANCE_UU
             },
-            emitted_at_sim_sec: self.sim_time_sec,
+            emitted_at_sim_sec: if self.sim_time_sec.is_finite() {
+                self.sim_time_sec
+            } else {
+                0.0
+            },
         };
 
         if self.pending.len() >= MAX_PENDING_BARKS {
@@ -406,11 +609,18 @@ impl CombatBarkCoordinator {
             {
                 self.pending.remove(idx);
                 self.pending.push(ev);
+                self.evicted_for_priority = self.evicted_for_priority.saturating_add(1);
             } else {
+                self.dropped_by_queue_cap = self.dropped_by_queue_cap.saturating_add(1);
                 return false;
             }
         } else {
             self.pending.push(ev);
+        }
+
+        // Defensively prune expired entries if a massive swarm bursts without interleaved ticks.
+        if self.per_enemy_remaining_sec.len() > 256 {
+            self.per_enemy_remaining_sec.retain(|_, rem| rem.is_finite() && *rem > 0.0);
         }
 
         // Update squad & per-enemy cooldown gates cleanly after enqueueing.
@@ -685,6 +895,29 @@ pub fn evaluate_stagger_trigger(
     } else {
         None
     }
+}
+
+/// Single-call stagger eligibility helper combining alive/phaselock/immunity/mid-leap guards with
+/// [`evaluate_stagger_trigger`] for downstream combat callers (`play/combat.rs`; `UNVERIFIED` host stand-in).
+pub fn resolve_enemy_stagger_window(
+    enemy: &WorldEnemyInstance,
+    total_damage: f32,
+    impact: EnemyHitImpactKind,
+) -> Option<f32> {
+    if !enemy.is_alive()
+        || enemy.is_phaselocked()
+        || enemy.is_stagger_immune()
+        || matches!(enemy.combat_action, EnemyCombatAction::Leaping { .. })
+    {
+        return None;
+    }
+    evaluate_stagger_trigger(
+        enemy.stagger_profile(),
+        enemy.max_hp,
+        total_damage,
+        enemy.is_slagged(),
+        impact,
+    )
 }
 
 /// Cleanly interrupts any active windup, burst, reload, or charge action on `enemy` and transitions it into
