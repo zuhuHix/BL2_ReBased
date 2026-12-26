@@ -233,7 +233,9 @@ pub fn preload_from(vm: &mut Vm, archetype: ObjRef) -> Result<usize, VmError> {
             }
             match (declared(vm, class, "AttributeStartingValuesNew"), read(vm, c, "AttributeStartingValuesNew")?) {
                 (Some(PropKind::Array(inner)), Value::Array(_)) if matches!(*inner, PropKind::Struct(_)) => {
-                    let PropKind::Struct(cat_sid) = *inner else { unreachable!() };
+                    let PropKind::Struct(cat_sid) = *inner else {
+                        return Err(bad("AttributeStartingValuesNew element type is not a struct"));
+                    };
                     let layout = vm
                         .space
                         .classes

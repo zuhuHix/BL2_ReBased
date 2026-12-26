@@ -620,11 +620,52 @@ fn s_bool(vm: &Vm, v: &Value, field: &str, what: &str) -> Result<bool, VmError> 
     }
 }
 
+/// Explicit opt-in `ParityMode::Off` service enabling a deterministic midpoint duration fallback when
+/// `SetupPostProcessOverlay` encounters `MinTransition*Duration != MaxTransition*Duration` (instead of refusing
+/// the C runtime `rand()` draw with `NotPorted`). Default Off and `ParityMode::Reference` are unchanged.
+/// **UNVERIFIED** in the running game.
+pub struct HeadlessOverlayDurationFallback;
+
+/// Log line emitted when [`enable_headless_overlay_duration_fallback`] is enabled in `ParityMode::Off`.
+pub const OVERLAY_DURATION_FALLBACK_SETUP_LINE: &str = "harness input: SetupPostProcessOverlay turns on \
+     deterministic midpoint fallback when Min != Max (Off only; UNVERIFIED)";
+
+/// Enables [`HeadlessOverlayDurationFallback`] on `vm` (`ParityMode::Off` only; `ParityMode::Reference` refuses).
+pub fn enable_headless_overlay_duration_fallback(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "HeadlessOverlayDurationFallback".to_string(),
+            reason: "overlay midpoint duration fallback is Off-only; Reference binds nothing",
+        });
+    }
+    vm.add_service(HeadlessOverlayDurationFallback)?;
+    vm.log.push(OVERLAY_DURATION_FALLBACK_SETUP_LINE.to_string());
+    Ok(())
+}
+
 /// Samples a transition duration from `[min_dur, max_dur]`:
+/// - Non-finite bounds -> `VmError::Script`.
 /// - `min_dur == max_dur` -> deterministic `min_dur` (skipping a C runtime `rand()` draw is UNVERIFIED).
-/// - `min_dur != max_dur` -> `NotPorted` (matching `NATIVE_PARTICLE_ACTIVATION.md:210` `DELAY_RANGE` policy).
-fn sample_overlay_duration(min_dur: f32, max_dur: f32) -> Result<f32, VmError> {
+/// - `min_dur != max_dur` with [`HeadlessOverlayDurationFallback`] in `ParityMode::Off` -> deterministic `f64`-computed
+///   midpoint clamped to `[min, max]` (**UNVERIFIED** in the running game).
+/// - Otherwise -> `NotPorted` (matching `NATIVE_PARTICLE_ACTIVATION.md:210` `DELAY_RANGE` policy).
+fn sample_overlay_duration(vm: &Vm, min_dur: f32, max_dur: f32, what: &str) -> Result<f32, VmError> {
+    if !min_dur.is_finite() || !max_dur.is_finite() {
+        return Err(script_err(
+            what,
+            format!("non-finite overlay transition bounds ({min_dur}, {max_dur})"),
+        ));
+    }
     if min_dur != max_dur {
+        if vm.parity == ParityMode::Off && vm.service::<HeadlessOverlayDurationFallback>().is_some() {
+            let lo = f64::from(min_dur.min(max_dur));
+            let hi = f64::from(min_dur.max(max_dur));
+            let mid = ((lo + hi) * 0.5).clamp(lo, hi) as f32;
+            if !mid.is_finite() {
+                return Err(script_err(what, format!("non-finite midpoint for ({min_dur}, {max_dur})")));
+            }
+            return Ok(mid);
+        }
         return Err(NotYet::not_ported(
             "WillowPlayerController.SetupPostProcessOverlay: C runtime rand() draw when Min != Max",
             RECORD,
@@ -676,7 +717,7 @@ fn setup_overlay_in_place(
         let max_in = s_overlay_float(vm, &overlay, "MaxTransitionInDuration", what)?;
         if max_in != 0.0 {
             let min_in = s_overlay_float(vm, &overlay, "MinTransitionInDuration", what)?;
-            let sampled = sample_overlay_duration(min_in, max_in)?;
+            let sampled = sample_overlay_duration(vm, min_in, max_in, what)?;
             entries[idx] = struct_set_fields(
                 vm,
                 &entries[idx],
@@ -695,7 +736,7 @@ fn setup_overlay_in_place(
         let max_hold = s_overlay_float(vm, &overlay, "MaxTransitionHoldDuration", what)?;
         if max_hold != 0.0 {
             let min_hold = s_overlay_float(vm, &overlay, "MinTransitionHoldDuration", what)?;
-            let sampled = sample_overlay_duration(min_hold, max_hold)?;
+            let sampled = sample_overlay_duration(vm, min_hold, max_hold, what)?;
             entries[idx] = struct_set_fields(
                 vm,
                 &entries[idx],
@@ -715,7 +756,7 @@ fn setup_overlay_in_place(
         if max_out != 0.0 {
             let min_out = s_overlay_float(vm, &overlay, "MinTransitionOutDuration", what)?;
             let clear_after = s_bool(vm, &overlay, "ClearOverlayQueueAfterTransition", what)?;
-            let sampled = sample_overlay_duration(min_out, max_out)?;
+            let sampled = sample_overlay_duration(vm, min_out, max_out, what)?;
             entries[idx] = struct_set_fields(
                 vm,
                 &entries[idx],

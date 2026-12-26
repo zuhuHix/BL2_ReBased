@@ -126,7 +126,8 @@ pub fn validate_and_update_tracker(
         .classes
         .struct_layout(s.ty)
         .ok_or_else(|| bad(what, "RecentDamage's struct type has no layout"))?;
-    let expected = ObjectPath::parse(TRACKER_STRUCT).expect("static tracker struct path");
+    let expected = ObjectPath::parse(TRACKER_STRUCT)
+        .map_err(|e| bad(what, format!("invalid tracker struct path {TRACKER_STRUCT}: {e}")))?;
     if layout.path() != &expected {
         return Err(bad(what, format!("RecentDamage has struct type {}, expected {TRACKER_STRUCT}", layout.path())));
     }
@@ -229,7 +230,8 @@ pub fn record_recent_damage_off(c: &mut NativeCall<'_>) -> Result<Value, VmError
 /// `Heap::check_write_in`. Write-free and load-free.
 pub fn plan_pawn_recent_damage(vm: &Vm, pawn: ObjRef, dealt: f32, what: &str) -> Result<(PropId, Value), VmError> {
     resident(vm, pawn)?;
-    let expected = ObjectPath::parse(TRACKER_STRUCT).expect("static tracker struct path");
+    let expected = ObjectPath::parse(TRACKER_STRUCT)
+        .map_err(|e| bad(what, format!("invalid tracker struct path {TRACKER_STRUCT}: {e}")))?;
     let prop = scalar_prop(vm, pawn, "RecentDamage", "a RecentDamageTracker struct", |k| matches!(k, PropKind::Struct(_)), what)?;
     match vm.space.classes.decl(prop).map(|d| &d.kind) {
         Some(PropKind::Struct(ty)) => {
@@ -242,7 +244,7 @@ pub fn plan_pawn_recent_damage(vm: &Vm, pawn: ObjRef, dealt: f32, what: &str) ->
                 return Err(bad(what, format!("RecentDamage is declared as {}, expected {TRACKER_STRUCT}", layout.path())));
             }
         }
-        _ => unreachable!("checked above"),
+        _ => return Err(bad(what, "RecentDamage is not declared as a struct")),
     }
     let current = vm.space.read(pawn, PropAddr::scalar(prop))?;
     let updated = validate_and_update_tracker(vm, current, dealt, true, what)?;

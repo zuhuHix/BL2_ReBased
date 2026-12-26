@@ -513,13 +513,19 @@ fn lent<T>(
     if let Ok(mut m) = marks.try_borrow_mut() {
         m.truncate(marks_depth);
     }
-    let mut s = service.borrow_mut();
+    let mut s = service
+        .try_borrow_mut()
+        .map_err(|_| VmError::ServiceBorrowed("Providers"))?;
     s.lent = s.lent.saturating_sub(1);
-    *guard.p = *s
+    let restored = s
         .held
         .get_mut(&(pawn, which))
         .and_then(|h| h.provider.take())
-        .expect("a lent provider is back in the service when its behavior returns");
+        .ok_or_else(|| VmError::Script {
+            function: "combat run".to_string(),
+            message: "a lent provider is missing when its behavior returns".to_string(),
+        })?;
+    *guard.p = *restored;
     drop(s);
     result
 }
@@ -1043,13 +1049,34 @@ fn with_provider<T>(
     // (`make_provider` above, its consumer registration) falls before `before` and is not checked.
     let (start, before, outer_report) = {
         let mut s = borrow(&service)?;
-        let start = guard.p.as_ref().expect("provider checked out").trace.len();
+        let Some(checked_out) = guard.p.as_ref() else {
+            guard.disarmed = true;
+            return Err(VmError::Script {
+                function: "combat run".to_string(),
+                message: "provider was not checked out before raise".to_string(),
+            });
+        };
+        let start = checked_out.trace.len();
         (start, s.deferred.len(), s.report_at.take())
     };
     guard.restore_report = Some(outer_report);
-    let result = f(vm, guard.p.as_deref_mut().expect("provider checked out"));
+    let result = match guard.p.as_deref_mut() {
+        Some(checked_out) => f(vm, checked_out),
+        None => {
+            guard.disarmed = true;
+            return Err(VmError::Script {
+                function: "combat run".to_string(),
+                message: "provider was not checked out during raise".to_string(),
+            });
+        }
+    };
     guard.disarmed = true;
-    let p = guard.p.take().expect("provider checked out");
+    let Some(p) = guard.p.take() else {
+        return Err(VmError::Script {
+            function: "combat run".to_string(),
+            message: "provider was not checked out after raise".to_string(),
+        });
+    };
     let p_mutated = guard
         .p_before
         .as_ref()

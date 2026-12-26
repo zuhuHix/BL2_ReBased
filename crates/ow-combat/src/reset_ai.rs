@@ -1096,7 +1096,14 @@ fn reset_ai(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             continue;
         };
         resident(c.vm, actor)?;
-        if !implements_healable_read_only(c.vm, actor, ihealable.expect("non-None entry looked up IHealable"))? {
+        let Some(ih) = ihealable else {
+            return Err(NotYet::not_read(
+                "WillowGameInfo.ResetAI: WillowGame.IHealable is not loaded in the class table (a load is a write)",
+                RECORD,
+            )
+            .into());
+        };
+        if !implements_healable_read_only(c.vm, actor, ih)? {
             continue;
         }
         if !is_a(c.vm, actor, "WillowGame.WillowPawn")? {

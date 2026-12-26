@@ -364,6 +364,23 @@ fn playthrough(vm: &Vm) -> Result<Playthrough, VmError> {
     }
 }
 
+/// Explicit opt-in `ParityMode::Off` service clamping `EffectiveNumPlayers` past a 4+-row `ExpAwardWeights` table
+/// to `PlayerCount::MAX` (4) instead of refusing with `NotPorted`. Default Off and `ParityMode::Reference` are
+/// unchanged. **UNVERIFIED** in the running game.
+pub struct HeadlessXpPlayerCountClamp;
+
+/// Enables [`HeadlessXpPlayerCountClamp`] on `vm` (`ParityMode::Off` only; `ParityMode::Reference` refuses).
+pub fn enable_headless_xp_player_count_clamp(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "HeadlessXpPlayerCountClamp".to_string(),
+            reason: "XP player-count clamp fallback is Off-only; Reference binds nothing",
+        });
+    }
+    vm.add_service(HeadlessXpPlayerCountClamp)?;
+    Ok(())
+}
+
 /// The `PlayerCount` that makes `kill_xp` read the weight row the game's count `n` selects (Reference path).
 fn player_count(vm: &mut Vm, g: ObjRef, n: i64) -> Result<PlayerCount, VmError> {
     let rows = array(vm, g, "ExpAwardWeights")?.len();
@@ -374,6 +391,9 @@ fn player_count(vm: &mut Vm, g: ObjRef, n: i64) -> Result<PlayerCount, VmError> 
     // Outside the table: a count past the table's rows reads the same (bonus 0, weight 1).
     let past = usize::from(PlayerCount::MAX);
     if rows < past {
+        return PlayerCount::new(i32::from(PlayerCount::MAX)).map_err(balance_error);
+    }
+    if vm.parity == ParityMode::Off && vm.service::<HeadlessXpPlayerCountClamp>().is_some() {
         return PlayerCount::new(i32::from(PlayerCount::MAX)).map_err(balance_error);
     }
     Err(NotYet::not_ported(

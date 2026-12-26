@@ -145,9 +145,19 @@ pub fn preflight_notify_skill_event(
     let expected_struct = match vm.space.classes.decl(deferred_prop).map(|d| &d.kind) {
         Some(PropKind::Array(inner)) => match **inner {
             PropKind::Struct(ty) => ty,
-            _ => unreachable!("checked above"),
+            _ => {
+                return Err(bad(
+                    WHAT,
+                    "DeferredSkillActivationList element type is not a struct",
+                ));
+            }
         },
-        _ => unreachable!("checked above"),
+        _ => {
+            return Err(bad(
+                WHAT,
+                "DeferredSkillActivationList is not declared as a dynamic array of structs",
+            ));
+        }
     };
     // Review r2 of #828 (finding 1): compare declared `StructId` against the canonical `StructId` resolved via
     // `ClassTable::struct_by_path` (handles `:` separator and casing while rejecting foreign same-name structs).

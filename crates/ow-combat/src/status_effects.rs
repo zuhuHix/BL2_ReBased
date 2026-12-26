@@ -1641,7 +1641,9 @@ fn roll_chance_for_status_effect(c: &mut NativeCall<'_>) -> Result<Value, VmErro
 
     // Validate DamageSummary.DamageDealtToShields if present.
     let shield_damage = if let Some(ref summary) = damage_summary {
-        let Value::Struct(s) = summary else { unreachable!() };
+        let Value::Struct(s) = summary else {
+            return Err(bad(WHAT, "DamageSummary is not a struct"));
+        };
         if struct_has_field(c.vm, s.ty, "DamageDealtToShields") {
             struct_float(c.vm, summary, "DamageDealtToShields", WHAT)?.1
         } else {

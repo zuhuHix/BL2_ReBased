@@ -161,7 +161,9 @@ pub fn is_friendly_fire(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     match c.arg(1)?.clone() {
         Value::Interface(_) | Value::Object(None) => {}
         Value::Object(Some(o)) => {
-            let PropKind::Interface { class: iface } = params[1].kind else { unreachable!("checked above") };
+            let PropKind::Interface { class: iface } = params[1].kind else {
+                return Err(bad(WHAT, "InstigatingTargetable parameter is not declared as an interface"));
+            };
             let class = c.vm.space.heap.get(o)?.class;
             match c.vm.implements_read_only(class, iface)? {
                 Some(true) => {}
