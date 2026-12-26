@@ -30,14 +30,14 @@
 //! ```
 
 use std::collections::BTreeSet;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
 use std::path::Path;
 
 use crate::model::{
-    BADASS_STAT_COUNT, DecoderCursor, HostStoredItem, SaveError, canonicalize_stored_item,
-    check_collection_len, check_str_len_max, crc32_ieee, read_stored_item, sibling_temp_path,
-    validate_stored_item, write_len, write_stored_item, write_str_capped, write_u32, write_u64,
+    BADASS_STAT_COUNT, DecoderCursor, HOST_SESSION_VERSION, HostStoredItem, LoadRecovery,
+    MAX_STASH_ITEMS, PlayerSaveGame, SaveError, backup_path, canonicalize_stored_item,
+    check_collection_len, check_str_len_max, crc32_ieee, read_file_bounded, read_stored_item,
+    validate_stored_item, write_file_with_backup_rotation, write_len, write_stored_item,
+    write_str_capped, write_u32, write_u64,
 };
 
 /// Four-byte magic prefix for the OpenWillow cross-character profile format (`UNVERIFIED` host
@@ -299,6 +299,12 @@ impl PlayerProfile {
     pub fn decode_profile(bytes: &[u8]) -> Result<Self, SaveError> {
         decode_profile(bytes)
     }
+
+    /// Read and decode an `OWPF` v1 profile from `path`, cleanly falling back to its sibling
+    /// `.bak` copy if the primary file is missing, truncated, or corrupted.
+    pub fn load_with_backup_fallback(path: &Path) -> Result<(Self, LoadRecovery), SaveError> {
+        read_profile_file_with_backup_fallback(path)
+    }
 }
 
 /// Validate and encode `profile` into the `OWPF` v1 binary format with trailing IEEE CRC-32.
@@ -406,7 +412,9 @@ pub fn decode_profile(bytes: &[u8]) -> Result<PlayerProfile, SaveError> {
         *slot = cur.read_u32("profile.badass_stat_bonus_tenths[]")?;
     }
 
-    let stash_count = cur.read_bounded_count("profile.secret_stash", SECRET_STASH_SLOTS, 1)?;
+    // Min serialized stored item size: 1B tag + 5*4B str lens + 1B fam/kind + 4B lvl + 4B val +
+    // 4B parts count + 1B mark + 1B detail present = 36B.
+    let stash_count = cur.read_bounded_count("profile.secret_stash", SECRET_STASH_SLOTS, 36)?;
     let mut secret_stash = Vec::with_capacity(stash_count);
     for _ in 0..stash_count {
         secret_stash.push(read_stored_item(&mut cur, "profile.secret_stash[].tag")?);
@@ -441,57 +449,20 @@ pub fn decode_profile(bytes: &[u8]) -> Result<PlayerProfile, SaveError> {
 }
 
 /// Atomically write an `OWPF` v1 cross-character profile to `path` via sibling temp file,
-/// `sync_all()`, and `fs::rename()`.
+/// `sync_all()`, clean `.bak` rotation when the existing primary file validates cleanly, and
+/// `fs::rename()`.
 ///
 /// Validates and encodes `profile` before touching the filesystem so an invalid profile never
-/// corrupts or replaces an existing file on disk.
+/// corrupts or replaces an existing file or backup on disk.
 pub fn write_profile_file(path: &Path, profile: &PlayerProfile) -> Result<(), SaveError> {
     let encoded = encode_profile(profile)?;
-
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|source| SaveError::Io {
-            operation: "create_dir_all",
-            source,
-        })?;
-    }
-
-    let tmp_path = sibling_temp_path(path);
-    let write_result = (|| -> Result<(), SaveError> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|source| SaveError::Io {
-                operation: "create temp profile file",
-                source,
-            })?;
-        file.write_all(&encoded).map_err(|source| SaveError::Io {
-            operation: "write temp profile file",
-            source,
-        })?;
-        file.sync_all().map_err(|source| SaveError::Io {
-            operation: "sync temp profile file",
-            source,
-        })?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_result {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    if let Err(source) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(SaveError::Io {
-            operation: "rename temp profile file",
-            source,
-        });
-    }
-
-    Ok(())
+    write_file_with_backup_rotation(
+        path,
+        &encoded,
+        MAX_PROFILE_BYTES,
+        |existing| decode_profile(existing).is_ok(),
+        "profile",
+    )
 }
 
 /// Read, size-check, and decode an `OWPF` v1 cross-character profile from `path`.
@@ -499,40 +470,296 @@ pub fn write_profile_file(path: &Path, profile: &PlayerProfile) -> Result<(), Sa
 /// Enforces `MAX_PROFILE_BYTES` both via file metadata and via a bounded reader so an oversized
 /// file is rejected without unbounded memory allocation.
 pub fn read_profile_file(path: &Path) -> Result<PlayerProfile, SaveError> {
-    let file = File::open(path).map_err(|source| SaveError::Io {
-        operation: "open profile file",
-        source,
-    })?;
-    let meta = file.metadata().map_err(|source| SaveError::Io {
-        operation: "stat profile file",
-        source,
-    })?;
-    if meta.len() > MAX_PROFILE_BYTES as u64 {
-        return Err(SaveError::PayloadTooLarge {
-            size: usize::try_from(meta.len()).unwrap_or(usize::MAX),
-            max: MAX_PROFILE_BYTES,
-        });
-    }
-
-    let cap = usize::try_from(meta.len())
-        .unwrap_or(MAX_PROFILE_BYTES)
-        .min(MAX_PROFILE_BYTES);
-    let mut bytes = Vec::with_capacity(cap);
-    let limit = (MAX_PROFILE_BYTES as u64).saturating_add(1);
-    file.take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|source| SaveError::Io {
-            operation: "read profile file",
-            source,
-        })?;
-    if bytes.len() > MAX_PROFILE_BYTES {
-        return Err(SaveError::PayloadTooLarge {
-            size: bytes.len(),
-            max: MAX_PROFILE_BYTES,
-        });
-    }
-
+    let bytes = read_file_bounded(
+        path,
+        MAX_PROFILE_BYTES,
+        "open profile file",
+        "stat profile file",
+        "read profile file",
+    )?;
     decode_profile(&bytes)
+}
+
+/// Read an `OWPF` v1 cross-character profile from `path`, cleanly falling back to its sibling
+/// `.bak` copy if the primary file is missing, truncated, or corrupted.
+///
+/// Strictly non-mutating: never overwrites or deletes files on disk. When recovery falls back to
+/// `.bak`, returns `Ok((profile, LoadRecovery::RecoveredFromBackup))`. If both primary and backup
+/// fail, returns the primary file's [`SaveError`].
+pub fn read_profile_file_with_backup_fallback(
+    path: &Path,
+) -> Result<(PlayerProfile, LoadRecovery), SaveError> {
+    match read_profile_file(path) {
+        Ok(profile) => Ok((profile, LoadRecovery::Primary)),
+        Err(primary_err) => {
+            let bak = backup_path(path);
+            match read_profile_file(&bak) {
+                Ok(profile) => Ok((profile, LoadRecovery::RecoveredFromBackup)),
+                Err(_) => Err(primary_err),
+            }
+        }
+    }
+}
+
+/// Report emitted by [`reconcile_profile_and_save`] after synchronizing a cross-character
+/// [`PlayerProfile`] (`profile.owpf`) with a character slot [`PlayerSaveGame`] (`slot_N.owsv`).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProfileSyncReport {
+    /// Verified Golden Key count on the profile (`0..=MAX_GOLDEN_KEYS`).
+    pub golden_keys: u16,
+    /// Number of unique Secret Stash items held on the profile after reconciliation
+    /// (`0..=SECRET_STASH_SLOTS`).
+    pub secret_stash_count: usize,
+    /// Number of Secret Stash items newly promoted from the character save to the profile stash.
+    pub stash_items_promoted: usize,
+    /// Number of duplicate Secret Stash items skipped across profile and character save.
+    pub stash_duplicates_skipped: usize,
+    /// Number of unique Secret Stash items beyond the 4-slot profile cap retained on the
+    /// character save's `stash_items` so no item is silently dropped.
+    pub stash_overflow_retained: usize,
+    /// Whether the profile or character save `badass_rank` was raised to the monotonic max.
+    pub badass_rank_updated: bool,
+    /// Whether the profile or character save unspent Badass tokens were raised to the monotonic max.
+    pub badass_tokens_updated: bool,
+    /// Whether the character save's Badass bonuses toggle was aligned to the profile.
+    pub badass_toggle_synced: bool,
+    /// Number of the 14 Badass stat bonus slots updated during reconciliation.
+    pub badass_stats_synced: usize,
+    /// Number of unlocked Head/Skin cosmetic identifiers newly added from the character save.
+    pub cosmetics_unlocked_from_save: usize,
+    /// Number of in-memory profile anomalies deduplicated during reconciliation.
+    pub profile_duplicates_removed: usize,
+}
+
+/// Strictly validate that both `profile` and `save` satisfy all schema, bounds, finite-float,
+/// and stored-item invariants prior to cross-slot synchronization.
+pub fn validate_profile_sync(
+    profile: &PlayerProfile,
+    save: &PlayerSaveGame,
+) -> Result<(), SaveError> {
+    if profile.schema_version != PROFILE_VERSION {
+        return Err(SaveError::UnsupportedSchemaVersion {
+            found: profile.schema_version,
+            expected: PROFILE_VERSION,
+        });
+    }
+    if save.schema_version != HOST_SESSION_VERSION {
+        return Err(SaveError::UnsupportedSchemaVersion {
+            found: save.schema_version,
+            expected: HOST_SESSION_VERSION,
+        });
+    }
+    profile.validate()?;
+    save.validate()?;
+    for pct in &save.world.badass_stat_bonuses_pct {
+        if !pct.is_finite() || *pct < 0.0 {
+            return Err(SaveError::InvalidFloat {
+                field: "world.badass_stat_bonuses_pct[]",
+            });
+        }
+    }
+    for ch in save
+        .character
+        .head_customization
+        .chars()
+        .chain(save.character.skin_customization.chars())
+    {
+        if ch.is_control() {
+            return Err(SaveError::InvalidTag {
+                field: "character.customization",
+                value: u8::try_from(u32::from(ch)).unwrap_or(0xFF),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Transactionally reconcile a cross-character [`PlayerProfile`] (`profile.owpf`) with a
+/// character slot [`PlayerSaveGame`] (`slot_N.owsv`) without duplicating items, overflowing
+/// counters, or mutating wallet currencies.
+///
+/// Guarantees:
+/// - **Transactional**: validates both inputs and checks post-merge collection caps before mutating
+///   either `profile` or `save`.
+/// - **Bounds & finiteness**: enforces `golden_keys <= 255`, `secret_stash <= 4`,
+///   `save.stash_items <= MAX_STASH_ITEMS` (16), `unlocked_cosmetics <= 256`, and finite
+///   non-negative 14-stat Badass bonus floats.
+/// - **No duplication or overflow**: deduplicates canonicalized Secret Stash items, retains any
+///   overflow past 4 slots on `save.stash_items`, uses monotonic `max` with saturation for Badass
+///   Rank (`u64` on profile clamped to `u32::MAX` on save), unspent tokens, and 14-stat bonus
+///   tenths, and leaves `save.wallet` untouched.
+/// - **Profile-authoritative settings**: aligns `save.world.badass_bonuses_enabled` to
+///   `profile.badass_bonuses_enabled`.
+/// - **Idempotent**: calling again immediately yields zero promotions, updates, or unlocks.
+///
+/// Note on character cosmetics: trimmed non-empty `head_customization` / `skin_customization`
+/// values (ignoring `"None"` case-insensitively and ignoring strings exceeding
+/// `MAX_COSMETIC_ID_LEN` bytes) are unlocked in `profile.unlocked_cosmetics` with ASCII
+/// case-insensitive deduplication.
+pub fn reconcile_profile_and_save(
+    profile: &mut PlayerProfile,
+    save: &mut PlayerSaveGame,
+) -> Result<ProfileSyncReport, SaveError> {
+    validate_profile_sync(profile, save)?;
+
+    let mut report = ProfileSyncReport {
+        golden_keys: profile.golden_keys,
+        ..ProfileSyncReport::default()
+    };
+
+    // 1. Reconcile Secret Stash items into a fresh canonical buffer without mutating inputs yet.
+    let mut new_profile_stash: Vec<HostStoredItem> = Vec::with_capacity(SECRET_STASH_SLOTS);
+    for raw in &profile.secret_stash {
+        let mut canon = raw.clone();
+        canonicalize_stored_item(&mut canon);
+        if new_profile_stash.iter().any(|existing| existing == &canon) {
+            report.stash_duplicates_skipped = report.stash_duplicates_skipped.saturating_add(1);
+            report.profile_duplicates_removed = report.profile_duplicates_removed.saturating_add(1);
+        } else {
+            new_profile_stash.push(canon);
+        }
+    }
+
+    let mut overflow_items: Vec<HostStoredItem> = Vec::new();
+    for raw in &save.stash_items {
+        let mut canon = raw.clone();
+        canonicalize_stored_item(&mut canon);
+        if new_profile_stash.iter().any(|existing| existing == &canon)
+            || overflow_items.iter().any(|existing| existing == &canon)
+        {
+            report.stash_duplicates_skipped = report.stash_duplicates_skipped.saturating_add(1);
+        } else if new_profile_stash.len() < SECRET_STASH_SLOTS {
+            new_profile_stash.push(canon);
+            report.stash_items_promoted = report.stash_items_promoted.saturating_add(1);
+        } else {
+            overflow_items.push(canon);
+            report.stash_overflow_retained = report.stash_overflow_retained.saturating_add(1);
+        }
+    }
+
+    let combined_save_stash_len = new_profile_stash
+        .len()
+        .saturating_add(overflow_items.len());
+    if combined_save_stash_len > MAX_STASH_ITEMS {
+        return Err(SaveError::CollectionTooLarge {
+            field: "stash_items",
+            count: combined_save_stash_len,
+            max: MAX_STASH_ITEMS,
+        });
+    }
+
+    // 2. Reconcile unlocked Head / Skin cosmetics into a fresh buffer, preserving order and
+    //    checking `MAX_UNLOCKED_COSMETICS` before committing.
+    let mut new_cosmetics: Vec<String> = Vec::with_capacity(profile.unlocked_cosmetics.len());
+    let mut seen_cosmetics: BTreeSet<String> = BTreeSet::new();
+    for existing in &profile.unlocked_cosmetics {
+        let trimmed = existing.trim();
+        let key = trimmed.to_ascii_lowercase();
+        if seen_cosmetics.insert(key) {
+            new_cosmetics.push(trimmed.to_owned());
+        } else {
+            report.profile_duplicates_removed = report.profile_duplicates_removed.saturating_add(1);
+        }
+    }
+
+    for candidate in [
+        save.character.head_customization.trim(),
+        save.character.skin_customization.trim(),
+    ] {
+        if candidate.is_empty()
+            || candidate.eq_ignore_ascii_case("none")
+            || candidate.len() > MAX_COSMETIC_ID_LEN
+        {
+            continue;
+        }
+        let key = candidate.to_ascii_lowercase();
+        if seen_cosmetics.contains(&key) {
+            continue;
+        }
+        if new_cosmetics.len() >= MAX_UNLOCKED_COSMETICS {
+            return Err(SaveError::CollectionTooLarge {
+                field: "profile.unlocked_cosmetics",
+                count: new_cosmetics.len().saturating_add(1),
+                max: MAX_UNLOCKED_COSMETICS,
+            });
+        }
+        seen_cosmetics.insert(key);
+        new_cosmetics.push(candidate.to_owned());
+        report.cosmetics_unlocked_from_save = report.cosmetics_unlocked_from_save.saturating_add(1);
+    }
+
+    // 3. Reconcile Badass Rank, unspent tokens, toggle, and 14-stat bonus slots without overflow.
+    let target_rank_u64 = profile.badass_rank.max(u64::from(save.world.badass_rank));
+    let target_rank_u32 = u32::try_from(target_rank_u64).unwrap_or(u32::MAX);
+    if profile.badass_rank != target_rank_u64 || save.world.badass_rank != target_rank_u32 {
+        report.badass_rank_updated = true;
+    }
+
+    let target_tokens = profile.badass_tokens_unspent.max(save.world.badass_tokens);
+    if profile.badass_tokens_unspent != target_tokens || save.world.badass_tokens != target_tokens {
+        report.badass_tokens_updated = true;
+    }
+
+    let target_enabled = profile.badass_bonuses_enabled;
+    if save.world.badass_bonuses_enabled != target_enabled {
+        report.badass_toggle_synced = true;
+    }
+
+    let mut new_tenths = profile.badass_stat_bonus_tenths;
+    let mut new_pct = save.world.badass_stat_bonuses_pct;
+    for i in 0..PROFILE_BADASS_STAT_COUNT {
+        let save_tenths = pct_to_tenths_saturated(save.world.badass_stat_bonuses_pct[i]);
+        let target_tenths = new_tenths[i].max(save_tenths);
+        let target_pct = tenths_to_pct_finite(target_tenths);
+        if new_tenths[i] != target_tenths || new_pct[i].to_bits() != target_pct.to_bits() {
+            new_tenths[i] = target_tenths;
+            new_pct[i] = target_pct;
+            report.badass_stats_synced = report.badass_stats_synced.saturating_add(1);
+        }
+    }
+
+    // 4. Commit all changes atomically in memory after every check has passed.
+    let mut new_save_stash = Vec::with_capacity(combined_save_stash_len);
+    new_save_stash.extend(new_profile_stash.iter().cloned());
+    new_save_stash.extend(overflow_items);
+
+    report.secret_stash_count = new_profile_stash.len();
+    profile.secret_stash = new_profile_stash;
+    save.stash_items = new_save_stash;
+    profile.unlocked_cosmetics = new_cosmetics;
+    profile.badass_rank = target_rank_u64;
+    save.world.badass_rank = target_rank_u32;
+    profile.badass_tokens_unspent = target_tokens;
+    save.world.badass_tokens = target_tokens;
+    save.world.badass_bonuses_enabled = target_enabled;
+    profile.badass_stat_bonus_tenths = new_tenths;
+    save.world.badass_stat_bonuses_pct = new_pct;
+
+    Ok(report)
+}
+
+fn pct_to_tenths_saturated(pct: f32) -> u32 {
+    if !pct.is_finite() || pct <= 0.0 {
+        return 0;
+    }
+    let scaled = (f64::from(pct) * 10.0).round();
+    if !scaled.is_finite() || scaled <= 0.0 {
+        0
+    } else if scaled >= f64::from(u32::MAX) {
+        u32::MAX
+    } else {
+        scaled as u32
+    }
+}
+
+fn tenths_to_pct_finite(tenths: u32) -> f32 {
+    let pct = (f64::from(tenths) / 10.0) as f32;
+    if pct.is_finite() && pct > 0.0 {
+        pct
+    } else {
+        0.0
+    }
 }
 
 fn validate_cosmetic_id(id: &str) -> Result<(), SaveError> {

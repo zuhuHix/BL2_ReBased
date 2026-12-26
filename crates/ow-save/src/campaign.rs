@@ -967,7 +967,7 @@ pub fn decode_campaign_kv(input: &str) -> Result<CampaignSaveState, CampaignCode
 
     let trimmed_trailing_nl = input.strip_suffix('\n').unwrap_or(input);
     for raw_line in trimmed_trailing_nl.split('\n') {
-        line_count += 1;
+        line_count = line_count.saturating_add(1);
         if line_count > MAX_CAMPAIGN_KV_LINES {
             return Err(CampaignCodecError::TooManyLines {
                 count: line_count,
@@ -1300,7 +1300,7 @@ fn split_escaped_pipes(raw: &str, line: usize) -> Result<Vec<String>, CampaignCo
                 }
             }
         } else if ch == '|' {
-            if parts.len() + 1 >= MAX_PIPE_PARTS {
+            if parts.len().saturating_add(1) >= MAX_PIPE_PARTS {
                 return Err(CampaignCodecError::MalformedLine {
                     line,
                     reason: "too many pipe-delimited fields",

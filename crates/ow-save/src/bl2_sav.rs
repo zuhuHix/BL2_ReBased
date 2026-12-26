@@ -789,16 +789,24 @@ fn parse_huffman_tree(
     }
 
     let is_leaf = bits.read_bit("Huffman tree node tag")?;
-    let idx = nodes.len() as u16;
+    let idx = u16::try_from(nodes.len()).map_err(|_| SavImportError::HuffmanNodeLimitExceeded {
+        max_nodes: MAX_HUFFMAN_NODES,
+    })?;
     if is_leaf {
         let literal = bits.read_u8("Huffman leaf literal")?;
         nodes.push(HuffmanNode::Leaf(literal));
         Ok(idx)
     } else {
         nodes.push(HuffmanNode::Internal { left: 0, right: 0 });
-        let left = parse_huffman_tree(bits, nodes, depth + 1)?;
-        let right = parse_huffman_tree(bits, nodes, depth + 1)?;
-        nodes[usize::from(idx)] = HuffmanNode::Internal { left, right };
+        let next_depth = depth.saturating_add(1);
+        let left = parse_huffman_tree(bits, nodes, next_depth)?;
+        let right = parse_huffman_tree(bits, nodes, next_depth)?;
+        let slot = nodes
+            .get_mut(usize::from(idx))
+            .ok_or(SavImportError::HuffmanTruncated {
+                context: "Huffman internal node slot",
+            })?;
+        *slot = HuffmanNode::Internal { left, right };
         Ok(idx)
     }
 }
@@ -829,13 +837,19 @@ fn decode_huffman_stream(
         let mut cur = root;
         let mut steps = 0usize;
         loop {
-            match nodes[usize::from(cur)] {
+            let node = nodes
+                .get(usize::from(cur))
+                .copied()
+                .ok_or(SavImportError::HuffmanTruncated {
+                    context: "Huffman node index",
+                })?;
+            match node {
                 HuffmanNode::Leaf(byte) => {
                     out.push(byte);
                     break;
                 }
                 HuffmanNode::Internal { left, right } => {
-                    steps += 1;
+                    steps = steps.saturating_add(1);
                     if steps > MAX_HUFFMAN_DEPTH {
                         return Err(SavImportError::HuffmanDepthExceeded {
                             max_depth: MAX_HUFFMAN_DEPTH,
@@ -863,8 +877,13 @@ fn decode_wsg_block(wsg_slice: &[u8], has_inner_size_prefix: bool) -> Result<Dec
                 context: "inner WSG size prefix",
             });
         }
-        let declared = u32::from_be_bytes([wsg_slice[0], wsg_slice[1], wsg_slice[2], wsg_slice[3]])
-            as usize;
+        let declared_u32 =
+            u32::from_be_bytes([wsg_slice[0], wsg_slice[1], wsg_slice[2], wsg_slice[3]]);
+        let declared = usize::try_from(declared_u32).map_err(|_| SavImportError::PayloadTooLarge {
+            context: "inner WSG size prefix",
+            size: usize::MAX,
+            max: MAX_SAV_DECOMPRESSED_BYTES,
+        })?;
         let rest = &wsg_slice[4..];
         if declared != rest.len() {
             return Err(SavImportError::InvalidInnerSize {
@@ -907,7 +926,13 @@ fn decode_wsg_block(wsg_slice: &[u8], has_inner_size_prefix: bool) -> Result<Dec
     };
 
     let expected_crc32 = endian.read_u32([body[7], body[8], body[9], body[10]]);
-    let uncompressed_size = endian.read_u32([body[11], body[12], body[13], body[14]]) as usize;
+    let uncompressed_size_u32 = endian.read_u32([body[11], body[12], body[13], body[14]]);
+    let uncompressed_size =
+        usize::try_from(uncompressed_size_u32).map_err(|_| SavImportError::PayloadTooLarge {
+            context: "WSG uncompressed_size",
+            size: usize::MAX,
+            max: MAX_SAV_DECOMPRESSED_BYTES,
+        })?;
     if uncompressed_size > MAX_SAV_DECOMPRESSED_BYTES {
         return Err(SavImportError::PayloadTooLarge {
             context: "WSG uncompressed_size",
@@ -1185,9 +1210,9 @@ fn parse_willow_save_protobuf(
             // Field 15 (UNVERIFIED): item_data (repeated submessage)
             (15, WireValue::Bytes(raw)) => {
                 let entry = parse_item_entry(raw, 1, &mut field_budget)?;
-                summary.item_count += 1;
+                summary.item_count = summary.item_count.saturating_add(1);
                 if entry.equipped {
-                    summary.equipped_item_count += 1;
+                    summary.equipped_item_count = summary.equipped_item_count.saturating_add(1);
                 }
                 if summary.items.len() < MAX_SUMMARY_ITEMS {
                     summary.items.push(entry);
@@ -1196,9 +1221,10 @@ fn parse_willow_save_protobuf(
             // Field 16 (UNVERIFIED): weapon_data (repeated submessage)
             (16, WireValue::Bytes(raw)) => {
                 let entry = parse_weapon_entry(raw, 1, &mut field_budget)?;
-                summary.weapon_count += 1;
+                summary.weapon_count = summary.weapon_count.saturating_add(1);
                 if entry.equipped {
-                    summary.equipped_weapon_count += 1;
+                    summary.equipped_weapon_count =
+                        summary.equipped_weapon_count.saturating_add(1);
                 }
                 if summary.weapons.len() < MAX_SUMMARY_ITEMS {
                     summary.weapons.push(entry);
@@ -1257,7 +1283,7 @@ fn parse_willow_save_protobuf(
                 summary.total_play_time_seconds = varint_to_u32_clamped(v);
             }
             _ => {
-                summary.skipped_unknown_fields += 1;
+                summary.skipped_unknown_fields = summary.skipped_unknown_fields.saturating_add(1);
             }
         }
     }
@@ -1513,8 +1539,9 @@ pub fn parse_bl2_sav_bytes(bytes: &[u8]) -> Result<Bl2SavSummary, SavImportError
         // Uncompressed raw WSG fallback (no 4-byte inner_size prefix).
         (false, decode_wsg_block(body, false)?)
     } else if body.len() >= 7
-        && body[4..7] == WSG_MAGIC
-        && (u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize) == body.len() - 4
+        && body.get(4..7) == Some(&WSG_MAGIC)
+        && usize::try_from(u32::from_be_bytes([body[0], body[1], body[2], body[3]])).ok()
+            == Some(body.len().saturating_sub(4))
     {
         // Uncompressed length-prefixed WSG fallback.
         (false, decode_wsg_block(body, true)?)
@@ -1525,8 +1552,15 @@ pub fn parse_bl2_sav_bytes(bytes: &[u8]) -> Result<Bl2SavSummary, SavImportError
                 context: "outer LZO uncompressed size",
             });
         }
-        let outer_uncompressed_size =
-            u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as usize;
+        let outer_uncompressed_size_u32 =
+            u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+        let outer_uncompressed_size = usize::try_from(outer_uncompressed_size_u32).map_err(
+            |_| SavImportError::PayloadTooLarge {
+                context: "outer LZO uncompressed size",
+                size: usize::MAX,
+                max: MAX_SAV_DECOMPRESSED_BYTES,
+            },
+        )?;
         if outer_uncompressed_size > MAX_SAV_DECOMPRESSED_BYTES {
             return Err(SavImportError::PayloadTooLarge {
                 context: "outer LZO uncompressed size",
@@ -1565,8 +1599,28 @@ pub fn import_bl2_sav_file(path: &Path) -> Result<(PlayerSaveGame, Bl2SavSummary
         operation: "open .sav file",
         source,
     })?;
+    let meta = file.metadata().map_err(|source| SavImportError::Io {
+        operation: "stat .sav file",
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(SavImportError::Io {
+            operation: "stat .sav file",
+            source: io::Error::new(io::ErrorKind::InvalidInput, "path is not a regular file"),
+        });
+    }
+    if meta.len() > MAX_SAV_FILE_BYTES as u64 {
+        return Err(SavImportError::PayloadTooLarge {
+            context: ".sav file on disk",
+            size: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+            max: MAX_SAV_FILE_BYTES,
+        });
+    }
+    let cap = usize::try_from(meta.len())
+        .unwrap_or(MAX_SAV_FILE_BYTES)
+        .min(MAX_SAV_FILE_BYTES);
     let mut limited = file.take((MAX_SAV_FILE_BYTES as u64).saturating_add(1));
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(cap);
     limited
         .read_to_end(&mut bytes)
         .map_err(|source| SavImportError::Io {
