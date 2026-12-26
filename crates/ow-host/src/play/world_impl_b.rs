@@ -143,6 +143,64 @@ impl Wave13WorldEntry {
 thread_local! {
     static WAVE13_WORLD_STATE_MAP: RefCell<BTreeMap<usize, Wave13WorldEntry>> =
         const { RefCell::new(BTreeMap::new()) };
+    static WAVE44_OPENING_STATE_MAP: RefCell<BTreeMap<usize, Wave44OpeningEntry>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Gentle downward camera pitch (degrees) handed off smoothly from Act 1 (`~ -10.5 deg` cooked
+/// `Camera` bone pitch) into Act 2 (`IntroSpeech`) when the player has not moved the mouse,
+/// keeping Claptrap, his held `Echo_Communicator`, and the planted snow shovel
+/// (`InterpActor_30`) comfortably framed instead of snapping up to horizontal `0.0 deg`
+/// (**UNVERIFIED** host framing polish).
+const OPENING_ACT2_FRAMING_PITCH_DEG: f64 = -8.5;
+/// UE3 rotator units corresponding to [`OPENING_ACT2_FRAMING_PITCH_DEG`].
+const OPENING_ACT2_FRAMING_PITCH_RU: f64 = OPENING_ACT2_FRAMING_PITCH_DEG * 65536.0 / 360.0;
+/// Start of the `1.0 s` Act 1 rotation-blend handoff matching `resolve_wake_camera_offset`'s
+/// `rot_weight` fade window `[26.40 s, 27.40 s]` (**UNVERIFIED** host framing polish).
+const OPENING_ACT1_FRAMING_BLEND_START_SEC: f32 =
+    crate::early_campaign::OPENING_ACT1_LOOK_UNLOCK_SEC - 1.0;
+/// Exponential slew time constant (seconds) easing into Act 2 framing if Act 2 is entered
+/// directly without traversing `[26.40, 27.40]` (**UNVERIFIED** host framing polish).
+const OPENING_ACT2_PITCH_SLEW_TAU_SEC: f64 = 0.25;
+/// Maximum pitch slew rate (deg/s) during the smooth Act 1 -> Act 2 camera handoff so no single
+/// tick ever exhibits a jarring pitch snap (**UNVERIFIED** host framing polish).
+const OPENING_ACT2_PITCH_MAX_SLEW_DEG_PER_SEC: f64 = 12.0;
+
+struct Wave44OpeningEntry {
+    owner: std::rc::Weak<RefCell<crate::missions_movie::MissionTurnInState>>,
+    prev_sim_time_sec: f32,
+    reassert_planted_shovel_pending: bool,
+    last_gameplay_attached: bool,
+    opening_mouse_moved: bool,
+    opening_initial_pitch_ru: Option<i32>,
+    framing_pitch_ru: Option<f64>,
+}
+
+impl Wave44OpeningEntry {
+    fn new(handle: &MissionTurnInHandle, sim_time_sec: f32, gameplay_attached: bool) -> Self {
+        Self {
+            owner: Rc::downgrade(handle),
+            prev_sim_time_sec: if sim_time_sec.is_finite() { sim_time_sec } else { 0.0 },
+            reassert_planted_shovel_pending: false,
+            last_gameplay_attached: gameplay_attached,
+            opening_mouse_moved: false,
+            opening_initial_pitch_ru: None,
+            framing_pitch_ru: None,
+        }
+    }
+
+    fn is_live_for(&self, handle: &MissionTurnInHandle) -> bool {
+        self.owner.strong_count() > 0 && std::ptr::eq(self.owner.as_ptr(), Rc::as_ptr(handle))
+    }
+
+    fn reset(&mut self, sim_time_sec: f32, gameplay_attached: bool) {
+        self.prev_sim_time_sec = if sim_time_sec.is_finite() { sim_time_sec } else { 0.0 };
+        self.reassert_planted_shovel_pending = false;
+        self.last_gameplay_attached = gameplay_attached;
+        self.opening_mouse_moved = false;
+        self.opening_initial_pitch_ru = None;
+        self.framing_pitch_ru = None;
+    }
 }
 
 static WAVE13_BRIDGE_CHANNELS: std::sync::OnceLock<
@@ -4683,11 +4741,33 @@ impl PlayWorld {
             .early_campaign
             .as_ref()
             .is_some_and(EarlyCampaignController::has_passed_opening_late_attach_grace);
+        let past_glacial_shovel_detach = crate::ai::is_glacial_story_map(&self.map_label)
+            && self
+                .early_campaign
+                .as_ref()
+                .is_some_and(EarlyCampaignController::has_passed_glacial_shovel_detach);
+        let preserve_planted_shovel = self.live_planted_shovel_visible || past_glacial_shovel_detach;
+        if preserve_planted_shovel {
+            self.live_planted_shovel_visible = true;
+            self.live_claptrap_shovel_switch = Some(0);
+            self.push_pending_visibility_override(
+                "TheWorld.PersistentLevel.InterpActor_30".to_string(),
+                true,
+            );
+            self.with_wave44_opening_state_mut(|st| {
+                st.reassert_planted_shovel_pending = true;
+                st.last_gameplay_attached = true;
+            });
+        } else {
+            self.with_wave44_opening_state_mut(|st| {
+                st.last_gameplay_attached = true;
+            });
+        }
         self.set_kismet_live_authority_internal(initial_kismet_active);
         self.kismet_bridge_needs_clear = true;
         if let Some(bridge) = self.action_bridge.as_ref() {
             clear_kismet_presentation(bridge);
-            if self.live_planted_shovel_visible {
+            if preserve_planted_shovel {
                 publish_kismet_presentation(
                     bridge,
                     KismetPresentationBridgeUpdate {
@@ -4800,6 +4880,9 @@ impl PlayWorld {
         self.live_planted_shovel_visible = false;
         self.live_kismet_cinematic_mode = None;
         self.live_kismet_input_locked = None;
+        let gameplay_attached = self.gameplay.is_some();
+        let sim_now = self.sim_time_sec;
+        self.with_wave44_opening_state_mut(|st| st.reset(sim_now, gameplay_attached));
         if let Some(bridge) = self.action_bridge.as_ref() {
             queue_bridge_map_audio_stop(bridge);
             publish_kismet_presentation(
@@ -4809,6 +4892,126 @@ impl PlayWorld {
                     ..KismetPresentationBridgeUpdate::default()
                 },
             );
+        }
+    }
+
+    fn with_wave44_opening_state_mut<R>(&self, f: impl FnOnce(&mut Wave44OpeningEntry) -> R) -> R {
+        let key = self.wave13_state_key();
+        let now_s = if self.sim_time_sec.is_finite() {
+            self.sim_time_sec
+        } else {
+            0.0
+        };
+        let gameplay_attached = self.gameplay.is_some();
+        WAVE44_OPENING_STATE_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, entry| entry.owner.strong_count() > 0);
+            let needs_fresh = guard
+                .get(&key)
+                .is_none_or(|entry| !entry.is_live_for(&self.mission_turn_in));
+            if needs_fresh {
+                guard.insert(
+                    key,
+                    Wave44OpeningEntry::new(&self.mission_turn_in, now_s, gameplay_attached),
+                );
+            }
+            let entry = guard.entry(key).or_insert_with(|| {
+                Wave44OpeningEntry::new(&self.mission_turn_in, now_s, gameplay_attached)
+            });
+            if now_s + 1e-4 < entry.prev_sim_time_sec {
+                entry.reset(now_s, gameplay_attached);
+            } else {
+                entry.prev_sim_time_sec = now_s;
+            }
+            f(entry)
+        })
+    }
+
+    pub(super) fn mark_glacial_opening_mouse_moved(&mut self) {
+        self.with_wave44_opening_state_mut(|st| {
+            st.opening_mouse_moved = true;
+        });
+    }
+
+    /// Smooth Act 1 -> Act 2 camera framing handoff on `Glacial_P` (**UNVERIFIED** host framing
+    /// polish): when the player has not moved the mouse during the opening, smoothly guides
+    /// `self.mover.view.pitch` from `0.0 deg` to [`OPENING_ACT2_FRAMING_PITCH_DEG`] (`-8.5 deg`)
+    /// across `[26.40 s, 27.40 s]` in exact lockstep with `resolve_wake_camera_offset`'s
+    /// `rot_weight` fade-out, eliminating the abrupt `-10.5 deg -> 0.0 deg` upward pitch snap and
+    /// keeping Claptrap plus the planted snow shovel (`InterpActor_30`) framed during Act 2.
+    /// Yields immediately as soon as the player supplies mouse input after look unlocks.
+    pub(super) fn step_glacial_opening_camera_framing(&mut self, dt_sec: f32) {
+        if !crate::ai::is_glacial_story_map(&self.map_label)
+            || self.script.is_some()
+            || self.fly.is_some()
+            || self.front_end_menu.open
+            || self.pause_menu.open
+            || !dt_sec.is_finite()
+            || dt_sec <= 0.0
+        {
+            return;
+        }
+        let Some(phase) = self
+            .early_campaign
+            .as_ref()
+            .map(EarlyCampaignController::opening_phase)
+        else {
+            return;
+        };
+        let current_pitch_ru = self.mover.view.pitch;
+        let next_pitch_opt = self.with_wave44_opening_state_mut(|st| {
+            if st.opening_mouse_moved {
+                return None;
+            }
+            match phase {
+                crate::early_campaign::OpeningCinematicPhase::Act1SnowWake { elapsed_sec } => {
+                    if !elapsed_sec.is_finite() {
+                        return None;
+                    }
+                    if elapsed_sec < OPENING_ACT1_FRAMING_BLEND_START_SEC {
+                        st.opening_initial_pitch_ru = Some(current_pitch_ru);
+                        st.framing_pitch_ru = Some(f64::from(current_pitch_ru));
+                        return None;
+                    }
+                    let initial_ru =
+                        f64::from(st.opening_initial_pitch_ru.unwrap_or(current_pitch_ru));
+                    let blend_dur = (crate::early_campaign::OPENING_ACT1_LOOK_UNLOCK_SEC
+                        - OPENING_ACT1_FRAMING_BLEND_START_SEC)
+                        .max(1e-3);
+                    let t = f64::from(
+                        ((elapsed_sec - OPENING_ACT1_FRAMING_BLEND_START_SEC) / blend_dur)
+                            .clamp(0.0, 1.0),
+                    );
+                    let desired_ru =
+                        initial_ru + (OPENING_ACT2_FRAMING_PITCH_RU - initial_ru) * t;
+                    let cur_ru = st.framing_pitch_ru.unwrap_or(f64::from(current_pitch_ru));
+                    let max_step_ru = (OPENING_ACT2_PITCH_MAX_SLEW_DEG_PER_SEC * 65536.0 / 360.0)
+                        * f64::from(dt_sec);
+                    let delta = (desired_ru - cur_ru).clamp(-max_step_ru, max_step_ru);
+                    let next_ru =
+                        (cur_ru + delta).clamp(-f64::from(PITCH_LIMIT), f64::from(PITCH_LIMIT));
+                    st.framing_pitch_ru = Some(next_ru);
+                    Some(trunc_i32_f64(ow_core::num::round_half_even(next_ru)))
+                }
+                crate::early_campaign::OpeningCinematicPhase::Act2WelcomeEcho { .. } => {
+                    let cur_ru = st.framing_pitch_ru.unwrap_or(f64::from(current_pitch_ru));
+                    let alpha = (1.0
+                        - exp_f64(-f64::from(dt_sec) / OPENING_ACT2_PITCH_SLEW_TAU_SEC))
+                    .clamp(0.0, 1.0);
+                    let max_step_ru = (OPENING_ACT2_PITCH_MAX_SLEW_DEG_PER_SEC * 65536.0 / 360.0)
+                        * f64::from(dt_sec);
+                    let delta = ((OPENING_ACT2_FRAMING_PITCH_RU - cur_ru) * alpha)
+                        .clamp(-max_step_ru, max_step_ru);
+                    let next_ru =
+                        (cur_ru + delta).clamp(-f64::from(PITCH_LIMIT), f64::from(PITCH_LIMIT));
+                    st.framing_pitch_ru = Some(next_ru);
+                    Some(trunc_i32_f64(ow_core::num::round_half_even(next_ru)))
+                }
+                crate::early_campaign::OpeningCinematicPhase::Complete => None,
+            }
+        });
+        if let Some(next_pitch) = next_pitch_opt {
+            self.mover.view.pitch = next_pitch;
         }
     }
 
@@ -4825,16 +5028,32 @@ impl PlayWorld {
     /// Lockstep animation-clock shovel handoff on `Glacial_P` (`UNVERIFIED`):
     /// at `Act1SnowWake.elapsed_sec >= OPENING_ACT1_SHOVEL_DETACH_SEC` (`22.75 s`) or upon
     /// entering `Act2WelcomeEcho` / `Complete`, immediately unhide planted snow shovel
-    /// `InterpActor_30` and detach Claptrap's held hand shovel (`ShovelSwitch = 0`) even if
-    /// async `ow-world-bringup` is still loading, attached late, or halted.
+    /// `InterpActor_30` and detach Claptrap's held hand shovel (`ShovelSwitch = 0`), and
+    /// cleanly re-publish `("TheWorld.PersistentLevel.InterpActor_30", true)` if async
+    /// `ow-world-bringup` attaches late after `22.75 s` so `InterpActor_30` can never disappear
+    /// once planted.
     pub(super) fn sync_glacial_shovel_lockstep(&mut self) {
-        if !crate::ai::is_glacial_story_map(&self.map_label) || self.live_planted_shovel_visible {
+        if !crate::ai::is_glacial_story_map(&self.map_label) {
             return;
         }
         if !self
             .early_campaign
             .as_ref()
             .is_some_and(EarlyCampaignController::has_passed_glacial_shovel_detach)
+        {
+            return;
+        }
+        let gameplay_attached_now = self.gameplay.is_some();
+        let needs_reassert = self.with_wave44_opening_state_mut(|st| {
+            let newly_attached = gameplay_attached_now && !st.last_gameplay_attached;
+            st.last_gameplay_attached = gameplay_attached_now;
+            let pending = st.reassert_planted_shovel_pending || newly_attached;
+            st.reassert_planted_shovel_pending = false;
+            pending
+        });
+        if self.live_planted_shovel_visible
+            && self.live_claptrap_shovel_switch == Some(0)
+            && !needs_reassert
         {
             return;
         }
@@ -4894,6 +5113,10 @@ impl PlayWorld {
             if preserve_planted_shovel {
                 self.live_claptrap_shovel_switch = Some(0);
                 self.live_planted_shovel_visible = true;
+                self.push_pending_visibility_override(
+                    "TheWorld.PersistentLevel.InterpActor_30".to_string(),
+                    true,
+                );
             } else {
                 self.live_claptrap_shovel_switch = None;
                 self.live_planted_shovel_visible = false;
@@ -5239,6 +5462,7 @@ impl PlayWorld {
         let mut bridged_visibility_overrides: Vec<(String, bool)> = Vec::new();
         let mut interp_actor_30_unhidden_this_tick = false;
         let mut interp_actor_30_hidden_this_tick = false;
+        let mut reassert_planted_shovel_on_reply = false;
         for (actor_path, visible) in &reply.visibility_overrides {
             let trimmed = actor_path.trim();
             if trimmed.is_empty() {
@@ -5247,7 +5471,9 @@ impl PlayWorld {
             let leaf = trimmed.rsplit(['.', ':']).next().unwrap_or(trimmed);
             if leaf.eq_ignore_ascii_case("InterpActor_30") && !*visible && past_glacial_shovel_detach {
                 // Late-attaching Kismet must never re-hide `InterpActor_30` once the animation
-                // clock has already passed the `22.75 s` shovel-planting handoff (`UNVERIFIED`).
+                // clock has already passed the `22.75 s` shovel-planting handoff; actively
+                // re-assert `(InterpActor_30, true)` (`UNVERIFIED`).
+                reassert_planted_shovel_on_reply = true;
                 continue;
             }
             self.push_pending_visibility_override(trimmed.to_string(), *visible);
@@ -5275,7 +5501,9 @@ impl PlayWorld {
                 if cmd.new_value != 0 && past_glacial_shovel_detach {
                     // Late-attaching `ow-world-bringup` firing `SeqAct_ApplyBehavior_3`
                     // (`ShovelSwitch = 1`) after `22.75 s` must NEVER re-attach the shovel to
-                    // Claptrap's hand or re-hide `InterpActor_30` (`UNVERIFIED`).
+                    // Claptrap's hand or re-hide `InterpActor_30`; keep `ShovelSwitch = 0` and
+                    // re-assert `(InterpActor_30, true)` (`UNVERIFIED`).
+                    reassert_planted_shovel_on_reply = true;
                     continue;
                 }
                 self.live_claptrap_shovel_switch = Some(cmd.new_value);
@@ -5289,8 +5517,16 @@ impl PlayWorld {
 
         // ShovelSwitch <-> InterpActor_30 lockstep: Claptrap's held hand-shovel (`Bone_FingerR_A`)
         // never disappears before the planted snow shovel (`InterpActor_30`) becomes visible, and
-        // both shovels never appear simultaneously (Wave A2-1; **UNVERIFIED**).
-        if interp_actor_30_unhidden_this_tick {
+        // both shovels never appear simultaneously (Wave A2-1 / Wave 44; **UNVERIFIED**).
+        if reassert_planted_shovel_on_reply && !interp_actor_30_unhidden_this_tick {
+            let planted_path = "TheWorld.PersistentLevel.InterpActor_30".to_string();
+            self.live_planted_shovel_visible = true;
+            self.live_claptrap_shovel_switch = Some(0);
+            self.push_pending_visibility_override(planted_path.clone(), true);
+            if bridged_visibility_overrides.len() < MAX_PENDING_VISIBILITY_OVERRIDES {
+                bridged_visibility_overrides.push((planted_path, true));
+            }
+        } else if interp_actor_30_unhidden_this_tick {
             self.live_claptrap_shovel_switch = Some(0);
         } else if shovel_switch_detached_this_tick && !self.live_planted_shovel_visible {
             let planted_path = "TheWorld.PersistentLevel.InterpActor_30".to_string();
@@ -6760,6 +6996,10 @@ impl PlayWorld {
                 effective.yaw = 0;
                 effective.pitch = 0;
                 self.ads_turn_rem = (0.0, 0.0);
+            } else if (effective.yaw != 0 || effective.pitch != 0)
+                && crate::ai::is_glacial_story_map(&self.map_label)
+            {
+                self.mark_glacial_opening_mouse_moved();
             }
         }
         if effective.fast && !self.prev_heard_fast && !modal_open && self.fly.is_none() {
