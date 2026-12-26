@@ -1329,12 +1329,18 @@ fn cross_map_progression_chain_glacial_to_sanctuary_preserves_monotonic_state() 
         prev_stations = reloaded.campaign.unlocked_fast_travel_stations.len();
     }
 
-    // Verify atomic renames left zero leftover temp files on disk.
-    let entries: Vec<_> = fs::read_dir(tmp.path())
+    // Verify atomic renames left zero leftover temp files on disk and rotated the previous save to .bak.
+    let mut file_names: Vec<String> = fs::read_dir(tmp.path())
         .expect("list temp dir")
         .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(entries.len(), 1, "only slot_01.owsv may remain on disk");
+    file_names.sort();
+    assert_eq!(
+        file_names,
+        vec!["slot_01.owsv".to_string(), "slot_01.owsv.bak".to_string()],
+        "only slot_01.owsv and its atomic backup slot_01.owsv.bak may remain on disk"
+    );
 }
 
 // =================================================================================================
