@@ -853,13 +853,16 @@ pub(in crate::play) fn draw_world(
         shadow_vp,
         shadow_params,
     ));
-    story_actors.prepare_with_shadow(
+    story_actors.prepare_with_renderer(
         device,
         queue,
         encoder,
-        scene_fmt,
+        renderer,
+        size,
         vp,
+        view.eye,
         lighting,
+        world_elapsed_secs,
         prop_shadow,
         story_actor_instances,
     );
@@ -1079,7 +1082,7 @@ pub(in crate::play) fn draw_world(
             podium_ref.draw(pass);
         }
         if draw_story_actors {
-            story_actors_ref.draw(pass);
+            story_actors_ref.draw_with_sm3(pass, &sm3_globals_group, sm3_sun_active);
         }
         if draw_world_skeletal_props {
             world_skeletal_ref.draw(pass, &sm3_globals_group, sm3_sun_active);

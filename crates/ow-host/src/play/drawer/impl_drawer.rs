@@ -302,12 +302,16 @@ impl Drawer for PlayDrawer {
         if let Some(sc) = self.dynamic_actors_scene.as_ref() {
             let _ = renderer.register_dynamic_actors_from_scene(sc);
             renderer.reset_actor_visibility();
+            self.story_actors.reset_actor_visibility_overrides();
             for (path, visible) in &self.replay_visibility_overrides {
                 let _ = resolve_and_apply_actor_visibility(&mut renderer, Some(sc), path, *visible);
+                self.story_actors
+                    .set_actor_visibility_override(path, *visible);
             }
         }
         if self.pending_visibility_reset {
             renderer.reset_actor_visibility();
+            self.story_actors.reset_actor_visibility_overrides();
             self.pending_visibility_reset = false;
         }
         if !self.pending_visibility_overrides.is_empty() {
@@ -319,6 +323,8 @@ impl Drawer for PlayDrawer {
                     &path,
                     visible,
                 );
+                self.story_actors
+                    .set_actor_visibility_override(&path, visible);
             }
         }
         self.renderer = Some(renderer);
@@ -2631,6 +2637,7 @@ impl Drawer for PlayDrawer {
             }
             if self.pending_visibility_reset {
                 renderer.reset_actor_visibility();
+                self.story_actors.reset_actor_visibility_overrides();
                 self.pending_visibility_reset = false;
             }
             if !self.pending_visibility_overrides.is_empty() {
@@ -2641,6 +2648,8 @@ impl Drawer for PlayDrawer {
                         &path,
                         visible,
                     );
+                    self.story_actors
+                        .set_actor_visibility_override(&path, visible);
                 }
             }
         }
@@ -2849,6 +2858,10 @@ impl Drawer for PlayDrawer {
                     &live_exclude_positions,
                     24.0,
                 );
+                let story_sm3 = std::mem::take(&mut extras.story_actor_sm3_materials);
+                if !story_sm3.is_empty() {
+                    self.story_actors.ingest_sm3_materials(story_sm3);
+                }
                 let scene_fmt = renderer.scene_color_format();
                 self.world_skeletal_props
                     .ingest_loaded(device, queue, scene_fmt, renderer, extras);
