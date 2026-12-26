@@ -95,6 +95,18 @@ use crate::ui::RuffleMoviePlayer;
 #[cfg(test)]
 mod tests;
 
+pub mod combat_feedback;
+pub use combat_feedback::{
+    BANNER_DEFAULT_DURATION_SEC, BANNER_MAX_DT_SEC, BANNER_SUBTITLE_MAX_CHARS,
+    BANNER_TITLE_MAX_CHARS, DAMAGE_ARC_HEALTH_TINT_SRGB, DAMAGE_ARC_LIFETIME_SEC,
+    DAMAGE_ARC_MAX_DT_SEC, DAMAGE_ARC_SHIELD_TINT_SRGB, DAMAGE_POPUP_DEFAULT_LIFETIME_SEC,
+    DAMAGE_POPUP_RISE_PX, DamageArcEntry, DamagePopupStyle, FormattedDamagePopup,
+    HudVitalsAlertState, LOW_AMMO_RATIO_THRESHOLD, LOW_HP_HEARTBEAT_THRESHOLD,
+    LOW_HP_VIGNETTE_MAX_ALPHA, MAX_BANNERS, MAX_DAMAGE_ARCS, MilestoneBannerEntry,
+    MilestoneBannerKind, MilestoneBannerQueue, SHIELD_BREAK_PULSE_DURATION_SEC,
+    VITALS_ALERT_MAX_DT_SEC, wrap_bearing_rad,
+};
+
 /// Clean-room verification records cited by this module.
 pub const HUD_RECORD: &str =
     "docs/verification/HUD_PARITY.md; docs/verification/ACTION_SKILL_HUD.md";

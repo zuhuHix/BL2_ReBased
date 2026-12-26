@@ -3861,6 +3861,38 @@ impl OverlayRenderer {
     pub fn push_xp_bar_gain_pulse(&mut self, viewport: (u32, u32), pulse: &XpBarGainPulse) {
         push_xp_bar_gain_pulse_into(&mut self.rects, viewport.0, viewport.1, pulse);
     }
+
+    /// Appends active incoming-damage arcs from a
+    /// [`crate::hud_movie::combat_feedback::DirectionalDamageArcState`] bounded ring
+    /// (Wave 24 #3; **UNVERIFIED** host HUD stand-in).
+    pub fn push_directional_damage_state(
+        &mut self,
+        viewport: (u32, u32),
+        state: &crate::hud_movie::combat_feedback::DirectionalDamageArcState,
+    ) {
+        let arcs = state.to_overlay_arcs();
+        push_directional_damage_into(&mut self.rects, viewport.0, viewport.1, &arcs);
+    }
+
+    /// Appends reticle low-ammo / reload flash, shield-break / recharging pulse, and low-HP
+    /// heartbeat edge vignette alerts (Wave 24 #3; **UNVERIFIED** host HUD stand-in).
+    pub fn push_vitals_alerts(
+        &mut self,
+        viewport: (u32, u32),
+        state: &crate::hud_movie::HudVitalsAlertState,
+    ) {
+        push_vitals_alerts_into(&mut self.rects, viewport.0, viewport.1, state);
+    }
+
+    /// Appends the single active celebratory banner from a [`crate::hud_movie::MilestoneBannerQueue`]
+    /// so simultaneous milestones never overlap (Wave 24 #3; **UNVERIFIED** host HUD stand-in).
+    pub fn push_milestone_banner(
+        &mut self,
+        viewport: (u32, u32),
+        queue: &crate::hud_movie::MilestoneBannerQueue,
+    ) {
+        push_milestone_banner_into(&mut self.rects, viewport.0, viewport.1, queue);
+    }
 }
 
 fn push_radar_circle_ring(
@@ -10882,6 +10914,253 @@ fn push_xp_bar_gain_pulse_into(
 
     if out.len().saturating_sub(start_len) > XP_BAR_GAIN_PULSE_MAX_RECTS {
         out.truncate(start_len + XP_BAR_GAIN_PULSE_MAX_RECTS);
+    }
+    clamp_rects_from(out, start_len, w, h);
+}
+
+// ===========================================================================
+// Wave 24 #3 — Combat HUD Feedback Rect Builders (UNVERIFIED host stand-in)
+// ===========================================================================
+
+/// Hard upper bound on rectangles emitted by [`rects_vitals_alerts`] (Wave 24 #3; **UNVERIFIED**).
+pub const VITALS_ALERTS_MAX_RECTS: usize = 256;
+/// Hard upper bound on rectangles emitted by [`rects_milestone_banner`] (Wave 24 #3; **UNVERIFIED**).
+pub const MILESTONE_BANNER_MAX_RECTS: usize = 512;
+
+const VITALS_LOW_AMMO_RGB: [u8; 3] = [255, 190, 42];
+const VITALS_RELOAD_RGB: [u8; 3] = [242, 62, 52];
+const VITALS_SHIELD_BREAK_RGB: [u8; 3] = [246, 86, 56];
+const VITALS_SHIELD_RECHARGE_RGB: [u8; 3] = [62, 206, 255];
+const VITALS_LOW_HP_VIGNETTE_RGB: [u8; 3] = [196, 18, 24];
+
+/// Builds directional incoming-damage arc quads directly from a
+/// [`crate::hud_movie::combat_feedback::DirectionalDamageArcState`] ring
+/// (Wave 24 #3; **UNVERIFIED** host HUD stand-in).
+pub fn rects_directional_damage_state(
+    width: u32,
+    height: u32,
+    state: &crate::hud_movie::combat_feedback::DirectionalDamageArcState,
+) -> Vec<Rect> {
+    let arcs = state.to_overlay_arcs();
+    rects_directional_damage(width, height, &arcs)
+}
+
+/// Builds reticle low-ammo / reload flash, shield-break / recharging pulse indicators, and a
+/// perimeter-only low-HP heartbeat vignette (Wave 24 #3; **UNVERIFIED** host HUD stand-in).
+pub fn rects_vitals_alerts(
+    width: u32,
+    height: u32,
+    state: &crate::hud_movie::HudVitalsAlertState,
+) -> Vec<Rect> {
+    let mut out = Vec::new();
+    push_vitals_alerts_into(&mut out, width, height, state);
+    out
+}
+
+fn push_vitals_alerts_into(
+    out: &mut Vec<Rect>,
+    width: u32,
+    height: u32,
+    state: &crate::hud_movie::HudVitalsAlertState,
+) {
+    if width < 8 || height < 8 || !state.any_active() {
+        return;
+    }
+    let (w, h) = (width as f32, height as f32);
+    let (cx, cy) = (w * 0.5, h * 0.5);
+    let vp_scale = (h / 720.0).clamp(0.55, 1.5);
+    let start_len = out.len();
+
+    // Perimeter-only low-HP heartbeat vignette keeping the center crosshair keepout clear.
+    let hp_alpha_f = state.low_hp_vignette_alpha();
+    if hp_alpha_f > 0.0 {
+        let edge_h = (h * 0.14).clamp(6.0, 96.0);
+        let edge_w = (w * 0.12).clamp(6.0, 96.0);
+        let outer_a = scale_alpha(255, hp_alpha_f);
+        let inner_a = scale_alpha(255, hp_alpha_f * 0.45);
+        if outer_a > 0 {
+            let c_out = [
+                VITALS_LOW_HP_VIGNETTE_RGB[0],
+                VITALS_LOW_HP_VIGNETTE_RGB[1],
+                VITALS_LOW_HP_VIGNETTE_RGB[2],
+                outer_a,
+            ];
+            let band = (edge_h * 0.45).max(2.0);
+            let side = (edge_w * 0.45).max(2.0);
+            out.push(Rect::new(0.0, 0.0, w, band, c_out));
+            out.push(Rect::new(0.0, h - band, w, h, c_out));
+            out.push(Rect::new(0.0, band, side, h - band, c_out));
+            out.push(Rect::new(w - side, band, w, h - band, c_out));
+            if inner_a > 0 {
+                let c_in = [
+                    VITALS_LOW_HP_VIGNETTE_RGB[0],
+                    VITALS_LOW_HP_VIGNETTE_RGB[1],
+                    VITALS_LOW_HP_VIGNETTE_RGB[2],
+                    inner_a,
+                ];
+                out.push(Rect::new(side, band, w - side, edge_h, c_in));
+                out.push(Rect::new(side, h - edge_h, w - side, h - band, c_in));
+                out.push(Rect::new(side, edge_h, edge_w, h - edge_h, c_in));
+                out.push(Rect::new(w - edge_w, edge_h, w - side, h - edge_h, c_in));
+            }
+        }
+    }
+
+    // Reticle shield-break warning brackets or shield-recharging shimmer brackets.
+    let sb_alpha = state.shield_break_pulse_alpha();
+    let sr_alpha = state.shield_recharging_pulse_alpha();
+    if sb_alpha > 0.0 || sr_alpha > 0.0 {
+        let (rgb, a_f) = if sb_alpha >= sr_alpha {
+            (VITALS_SHIELD_BREAK_RGB, sb_alpha)
+        } else {
+            (VITALS_SHIELD_RECHARGE_RGB, sr_alpha)
+        };
+        let alpha_u8 = scale_alpha(235, a_f);
+        if alpha_u8 > 0 {
+            let half_gap = (42.0 * vp_scale).min(w * 0.25);
+            let brk_h = (30.0 * vp_scale).min(h * 0.16);
+            let thick = (3.0 * vp_scale).max(1.5);
+            let col = [rgb[0], rgb[1], rgb[2], alpha_u8];
+            out.push(Rect::new(cx - half_gap - thick, cy - brk_h * 0.5, cx - half_gap, cy + brk_h * 0.5, col));
+            out.push(Rect::new(cx + half_gap, cy - brk_h * 0.5, cx + half_gap + thick, cy + brk_h * 0.5, col));
+        }
+    }
+
+    // Low-ammo or empty-magazine reload prompt cleanly below the center reticle.
+    if let Some(prompt) = state.reticle_prompt_text() {
+        let (rgb, pulse_a) = if state.reload_flash_active {
+            (VITALS_RELOAD_RGB, state.reload_flash_alpha())
+        } else {
+            (VITALS_LOW_AMMO_RGB, state.low_ammo_pulse_alpha())
+        };
+        let fg_a = scale_alpha(255, pulse_a);
+        let bg_a = scale_alpha(190, pulse_a);
+        if fg_a > 0 {
+            let text_scale = (1.15 * vp_scale).clamp(0.80, 1.50);
+            let tw = text_width_5x7(prompt, text_scale);
+            let th = 7.0 * text_scale;
+            let pad_x = 6.0 * vp_scale;
+            let pad_y = 3.0 * vp_scale;
+            let box_w = (tw + pad_x * 2.0).min(w - 8.0);
+            let box_h = (th + pad_y * 2.0).min(h - 8.0);
+            let bx0 = (cx - box_w * 0.5).max(2.0);
+            let by0 = (cy + 34.0 * vp_scale).min(h - box_h - 4.0).max(2.0);
+            out.push(Rect::new(bx0, by0, bx0 + box_w, by0 + box_h, [10, 14, 20, bg_a]));
+            push_frame_outline(out, bx0, by0, bx0 + box_w, by0 + box_h, 1.0, [rgb[0], rgb[1], rgb[2], fg_a]);
+            push_shadowed_bitmap_text(
+                out,
+                bx0 + (box_w - tw) * 0.5,
+                by0 + (box_h - th) * 0.5,
+                text_scale,
+                prompt,
+                [rgb[0], rgb[1], rgb[2], fg_a],
+            );
+        }
+    }
+
+    if out.len().saturating_sub(start_len) > VITALS_ALERTS_MAX_RECTS {
+        out.truncate(start_len + VITALS_ALERTS_MAX_RECTS);
+    }
+    clamp_rects_from(out, start_len, w, h);
+}
+
+/// Builds the single active celebratory milestone banner from a
+/// [`crate::hud_movie::MilestoneBannerQueue`] so simultaneous milestones never collide
+/// (Wave 24 #3; **UNVERIFIED** host HUD stand-in).
+pub fn rects_milestone_banner(
+    width: u32,
+    height: u32,
+    queue: &crate::hud_movie::MilestoneBannerQueue,
+) -> Vec<Rect> {
+    let mut out = Vec::new();
+    push_milestone_banner_into(&mut out, width, height, queue);
+    out
+}
+
+fn push_milestone_banner_into(
+    out: &mut Vec<Rect>,
+    width: u32,
+    height: u32,
+    queue: &crate::hud_movie::MilestoneBannerQueue,
+) {
+    if width < 16 || height < 16 {
+        return;
+    }
+    let Some(active) = queue.active() else {
+        return;
+    };
+    let alpha_f = active.alpha();
+    if alpha_f <= 0.0 {
+        return;
+    }
+
+    let (w, h) = (width as f32, height as f32);
+    let vp_scale = (h / 720.0).clamp(0.55, 1.5);
+    let banner_w = (w * 0.36).clamp(240.0 * vp_scale, 520.0 * vp_scale).min(w - 20.0);
+    let banner_h = (62.0 * vp_scale).clamp(40.0, 96.0).min(h - 12.0);
+    let x0 = ((w - banner_w) * 0.5).max(2.0);
+    let y0 = (h * 0.14).min(h - banner_h - 4.0).max(2.0);
+    let x1 = x0 + banner_w;
+    let y1 = y0 + banner_h;
+    let start_len = out.len();
+
+    let bg = active.kind.bg_srgb();
+    let accent = active.kind.accent_srgb();
+    let bg_col = [bg[0], bg[1], bg[2], scale_alpha(bg[3], alpha_f)];
+    let accent_col = [accent[0], accent[1], accent[2], scale_alpha(accent[3], alpha_f)];
+    let text_main = [248, 250, 252, scale_alpha(255, alpha_f)];
+    let text_sub = [208, 218, 228, scale_alpha(235, alpha_f)];
+
+    out.push(Rect::new(x0, y0, x1, y1, bg_col));
+    let bar_h = (3.0 * vp_scale).max(2.0);
+    out.push(Rect::new(x0, y0, x1, y0 + bar_h, accent_col));
+    push_frame_outline(out, x0, y0, x1, y1, 1.0, accent_col);
+
+    // Remaining lifetime progress bar along the bottom edge of the banner.
+    let remain_frac = (1.0 - active.progress()).clamp(0.0, 1.0);
+    if remain_frac > 0.0 {
+        let prog_h = (2.5 * vp_scale).max(1.5);
+        out.push(Rect::new(x0, y1 - prog_h, x0 + banner_w * remain_frac, y1, accent_col));
+    }
+
+    let tag_scale = (0.95 * vp_scale).clamp(0.70, 1.30);
+    let title_scale = (1.30 * vp_scale).clamp(0.85, 1.85);
+    let sub_scale = (0.85 * vp_scale).clamp(0.65, 1.15);
+
+    let tag = active.kind.tag_label();
+    let tag_w = text_width_5x7(tag, tag_scale);
+    let tag_y = y0 + (6.0 * vp_scale);
+    push_shadowed_bitmap_text(out, (x0 + (banner_w - tag_w) * 0.5).max(x0 + 4.0), tag_y, tag_scale, tag, accent_col);
+
+    if !active.title.is_empty() {
+        let title_w = text_width_5x7(&active.title, title_scale);
+        let title_y = tag_y + 7.0 * tag_scale + 4.0 * vp_scale;
+        push_shadowed_bitmap_text(
+            out,
+            (x0 + (banner_w - title_w) * 0.5).max(x0 + 4.0),
+            title_y,
+            title_scale,
+            &active.title,
+            text_main,
+        );
+        if !active.subtitle.is_empty() {
+            let sub_w = text_width_5x7(&active.subtitle, sub_scale);
+            let sub_y = title_y + 7.0 * title_scale + 3.0 * vp_scale;
+            if sub_y + 7.0 * sub_scale < y1 - 3.0 {
+                push_shadowed_bitmap_text(
+                    out,
+                    (x0 + (banner_w - sub_w) * 0.5).max(x0 + 4.0),
+                    sub_y,
+                    sub_scale,
+                    &active.subtitle,
+                    text_sub,
+                );
+            }
+        }
+    }
+
+    if out.len().saturating_sub(start_len) > MILESTONE_BANNER_MAX_RECTS {
+        out.truncate(start_len + MILESTONE_BANNER_MAX_RECTS);
     }
     clamp_rects_from(out, start_len, w, h);
 }
