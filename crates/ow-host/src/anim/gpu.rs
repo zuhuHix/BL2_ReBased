@@ -64,8 +64,11 @@ const UV_VERTEX_BYTES: u64 = 16;
 /// Bytes of the compute uniform: the placement (mat4) and the vertex count (vec4<u32>).
 const PARAMS_BYTES: u64 = 80;
 /// Bytes of the draw uniform: view-projection (64) + 13 vec4 rows (208) + shadow mat4 (64) + shadow params (16)
-/// + per-actor elemental status tint (16) + per-actor Fresnel shield-hit shell (16) = 384 bytes.
-const GLOBALS_BYTES: u64 = 384;
+/// + per-actor elemental status tint (16) + per-actor Fresnel shield-hit shell (16)
+/// + per-actor elemental death dissolve (16) + per-actor transient hit-flash (16) = 416 bytes.
+const GLOBALS_BYTES: u64 = 416;
+/// Public byte size of the `SkinnedMesh` `Globals` uniform buffer (16-byte aligned WGSL layout).
+pub const SKINNED_GLOBALS_BYTES: u64 = GLOBALS_BYTES;
 /// Bytes of the depth-only skinned shadow-caster uniform (`light_view_proj: mat4x4<f32>` = 64 bytes).
 const SHADOW_CASTER_BYTES: u64 = 64;
 /// Default neutral cool sky rim colour `[r, g, b, blend_weight]` retained for public API compatibility.
@@ -206,6 +209,10 @@ struct Globals {
     actor_status_tint: vec4<f32>,
     // xyz = per-actor Fresnel shield-hit shell linear RGB, w = pulse strength (0..1; 0 = neutral; UNVERIFIED).
     actor_fresnel_rim: vec4<f32>,
+    // xyz = per-actor elemental death-dissolve rim linear RGB, w = dissolve_progress (0..1; 0 = neutral; UNVERIFIED).
+    actor_death_dissolve: vec4<f32>,
+    // xyz = per-actor transient hit-flash / crit-flash tint linear RGB, w = flash alpha (0..1; 0 = neutral; UNVERIFIED).
+    actor_hit_flash: vec4<f32>,
 };
 
 struct GpuLight {
@@ -619,6 +626,43 @@ fn sample_directional_shadow(world_pos: vec3<f32>, geom_n: vec3<f32>, sun_dir: v
     return mix(1.0, pcf, edge_fade);
 }
 
+// Deterministic 3D lattice hash -> [0, 1) for procedural elemental death dissolve (UNVERIFIED host shader curve).
+fn dissolve_hash3(p: vec3<f32>) -> f32 {
+    let q = fract(p * vec3<f32>(0.1031, 0.1030, 0.0973));
+    let d = dot(q, q.yxz + vec3<f32>(33.33));
+    return fract((q.x + q.y) * q.z + d);
+}
+
+// Smooth trilinear 3D value noise in [0, 1] for organic death-dissolve cracks (UNVERIFIED host shader curve).
+fn dissolve_noise3(p: vec3<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (vec3<f32>(3.0) - 2.0 * f);
+    let n000 = dissolve_hash3(i + vec3<f32>(0.0, 0.0, 0.0));
+    let n100 = dissolve_hash3(i + vec3<f32>(1.0, 0.0, 0.0));
+    let n010 = dissolve_hash3(i + vec3<f32>(0.0, 1.0, 0.0));
+    let n110 = dissolve_hash3(i + vec3<f32>(1.0, 1.0, 0.0));
+    let n001 = dissolve_hash3(i + vec3<f32>(0.0, 0.0, 1.0));
+    let n101 = dissolve_hash3(i + vec3<f32>(1.0, 0.0, 1.0));
+    let n011 = dissolve_hash3(i + vec3<f32>(0.0, 1.0, 1.0));
+    let n111 = dissolve_hash3(i + vec3<f32>(1.0, 1.0, 1.0));
+    let nx00 = mix(n000, n100, u.x);
+    let nx10 = mix(n010, n110, u.x);
+    let nx01 = mix(n001, n101, u.x);
+    let nx11 = mix(n011, n111, u.x);
+    let nxy0 = mix(nx00, nx10, u.y);
+    let nxy1 = mix(nx01, nx11, u.y);
+    return mix(nxy0, nxy1, u.z);
+}
+
+// Two-octave 3D+UV procedural dissolve field in [0, 1] (UNVERIFIED host shader curve).
+fn eval_dissolve_noise(world_pos: vec3<f32>, uv: vec2<f32>) -> f32 {
+    let p0 = world_pos * 0.08 + vec3<f32>(uv * 3.5, 0.0);
+    let n0 = dissolve_noise3(p0);
+    let n1 = dissolve_noise3(p0 * 2.15 + vec3<f32>(17.3, 9.1, 4.7));
+    return clamp(n0 * 0.68 + n1 * 0.32, 0.0, 1.0);
+}
+
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     // Sample every texture and screen-space derivative in uniform control flow before branching or discarding.
@@ -804,6 +848,24 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
     if (material.emissive_and_clip.w >= 0.0 && base_a < material.emissive_and_clip.w) {
         discard;
+    }
+
+    // Per-instance procedural elemental death dissolve (UNVERIFIED host shader curve & 0.11 edge band).
+    // Strictly skipped when dissolve_progress <= 0.001 so live/neutral actors are 100% bit-identical.
+    let dissolve_progress = clamp(globals.actor_death_dissolve.w, 0.0, 1.0);
+    var dissolve_edge_glow = 0.0;
+    if (dissolve_progress > 0.001) {
+        if (dissolve_progress >= 0.999) {
+            discard;
+        }
+        let dissolve_n = eval_dissolve_noise(in.world_pos, in.uv);
+        if (dissolve_n < dissolve_progress) {
+            discard;
+        }
+        let dist_to_edge = dissolve_n - dissolve_progress;
+        let dissolve_edge_width = 0.11;
+        let rim_t = 1.0 - smoothstep(0.0, dissolve_edge_width, dist_to_edge);
+        dissolve_edge_glow = rim_t * rim_t;
     }
 
     let is_story_actor_lit = globals.fog2_extra.z > 0.5;
@@ -1243,6 +1305,28 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let fresnel_shell = omv_f * omv_f * omv_f;
         let shell_energy = (0.14 + 1.35 * fresnel_shell) * fresnel_strength;
         out_rgb = out_rgb + fresnel_rgb * shell_energy;
+    }
+
+    // Per-instance transient hit-flash / crit-flash specular-emissive impulse on enemy impacts
+    // (UNVERIFIED host-tuned flash blend & grazing boost; strictly skipped at 0.0 for bit-identity).
+    let hit_flash_alpha = clamp(globals.actor_hit_flash.w, 0.0, 1.0);
+    if (hit_flash_alpha > 0.0) {
+        let flash_rgb = max(globals.actor_hit_flash.rgb, vec3<f32>(0.0));
+        let ndotv_h = select(0.5, clamp(dot(shaded_n, v_dir), 0.0, 1.0), has_eye);
+        let omv_h = clamp(1.0 - ndotv_h, 0.0, 1.0);
+        let flash_spec = 0.45 + 0.55 * (omv_h * omv_h);
+        let flash_mix = clamp(hit_flash_alpha * 0.55, 0.0, 0.75);
+        out_rgb = mix(out_rgb, flash_rgb, flash_mix) + flash_rgb * (hit_flash_alpha * 0.85 * flash_spec);
+    }
+
+    // Glowing elemental frontier rim along the active death-dissolve cut edge (orange ash, cyan electric,
+    // neon acid green, violet slag; UNVERIFIED host-tuned char & hot-core rim curve).
+    // Strictly skipped when dissolve_edge_glow == 0.0 (including all dissolve_progress <= 0.001).
+    if (dissolve_edge_glow > 0.0) {
+        let edge_rgb = max(globals.actor_death_dissolve.rgb, vec3<f32>(0.0));
+        let hot_core = dissolve_edge_glow * dissolve_edge_glow;
+        out_rgb = mix(out_rgb, out_rgb * 0.25, dissolve_edge_glow * 0.65);
+        out_rgb = out_rgb + edge_rgb * (dissolve_edge_glow * 2.2) + vec3<f32>(0.65) * hot_core;
     }
 
     // World height fog gated on `eye_dist > 140.0` so first-person arms/weapons NEVER fog while
@@ -1951,6 +2035,26 @@ fn sanitize_status_vec4(v: [f32; 4]) -> [f32; 4] {
     let clean_rgb = |c: f32| if c.is_finite() { c.clamp(0.0, 16.0) } else { 0.0 };
     let clean_w = |w: f32| if w.is_finite() { w.clamp(0.0, 1.0) } else { 0.0 };
     [clean_rgb(v[0]), clean_rgb(v[1]), clean_rgb(v[2]), clean_w(v[3])]
+}
+
+/// Returns the live WGSL shader source compiled by [`SkinnedSharedPipelines`] (compute skinning +
+/// vertex/fragment shading including elemental death dissolve and transient hit-flash).
+pub fn skinned_shader_wgsl() -> &'static str {
+    SHADER
+}
+
+/// Sanitizes per-instance elemental death-dissolve parameters into `[edge_r, edge_g, edge_b, progress_01]`.
+/// Non-finite (`NaN`/`±Inf`) or negative inputs clamp cleanly to `0.0`; `progress_01` clamps to `0.0..=1.0`
+/// and `edge_rgb` channels clamp to `0.0..=16.0` (HDR emissive-safe; **UNVERIFIED**).
+pub fn sanitize_dissolve_params(progress_01: f32, edge_rgb: [f32; 3]) -> [f32; 4] {
+    sanitize_status_vec4([edge_rgb[0], edge_rgb[1], edge_rgb[2], progress_01])
+}
+
+/// Sanitizes per-instance transient hit-flash / crit-flash parameters into `[tint_r, tint_g, tint_b, alpha_01]`.
+/// Non-finite (`NaN`/`±Inf`) or negative inputs clamp cleanly to `0.0`; `alpha_01` clamps to `0.0..=1.0`
+/// and `tint_rgb` channels clamp to `0.0..=16.0` (HDR emissive-safe; **UNVERIFIED**).
+pub fn sanitize_hit_flash_params(alpha_01: f32, tint_rgb: [f32; 3]) -> [f32; 4] {
+    sanitize_status_vec4([tint_rgb[0], tint_rgb[1], tint_rgb[2], alpha_01])
 }
 
 fn validate_status_vec4(v: [f32; 4], label: &str) -> Result<(), String> {
@@ -3688,6 +3792,8 @@ pub struct SkinnedMesh {
     shadow_bound_ptr: usize,
     status_tint: [f32; 4],
     fresnel_rim: [f32; 4],
+    death_dissolve: [f32; 4],
+    hit_flash: [f32; 4],
 }
 
 impl SkinnedMesh {
@@ -3822,6 +3928,8 @@ impl SkinnedMesh {
             shadow_bound_ptr: 0,
             status_tint: [0.0; 4],
             fresnel_rim: [0.0; 4],
+            death_dissolve: [0.0; 4],
+            hit_flash: [0.0; 4],
         }
     }
 
@@ -4393,6 +4501,32 @@ impl SkinnedMesh {
         self.fresnel_rim
     }
 
+    /// Sets per-instance procedural elemental death dissolve (`progress_01` clamped finite `0.0..=1.0`,
+    /// `edge_rgb` clamped finite `0.0..=16.0` linear RGB; `0.0` = neutral / bit-identical; **UNVERIFIED**).
+    /// Written into `Globals` on the next [`Self::set_view`] / [`Self::set_story_actor_view`] with
+    /// zero extra bind groups and zero per-frame allocations.
+    pub fn set_death_dissolve(&mut self, progress_01: f32, edge_rgb: [f32; 3]) {
+        self.death_dissolve = sanitize_dissolve_params(progress_01, edge_rgb);
+    }
+
+    /// Returns the active per-instance elemental death dissolve `[edge_r, edge_g, edge_b, progress_01]`.
+    pub fn death_dissolve(&self) -> [f32; 4] {
+        self.death_dissolve
+    }
+
+    /// Sets per-instance transient hit-flash / crit-flash impulse (`alpha_01` clamped finite `0.0..=1.0`,
+    /// `tint_rgb` clamped finite `0.0..=16.0` linear RGB; `0.0` = neutral / bit-identical; **UNVERIFIED**).
+    /// Written into `Globals` on the next [`Self::set_view`] / [`Self::set_story_actor_view`] with
+    /// zero extra bind groups and zero per-frame allocations.
+    pub fn set_hit_flash(&mut self, alpha_01: f32, tint_rgb: [f32; 3]) {
+        self.hit_flash = sanitize_hit_flash_params(alpha_01, tint_rgb);
+    }
+
+    /// Returns the active per-instance transient hit-flash `[tint_r, tint_g, tint_b, alpha_01]`.
+    pub fn hit_flash(&self) -> [f32; 4] {
+        self.hit_flash
+    }
+
     /// Updates the light-space `light_view_proj` uniform used by [`Self::draw_shadow`].
     pub fn set_shadow_caster_view_proj(&self, queue: &wgpu::Queue, light_view_proj: &Mat4) {
         self.shared
@@ -4537,6 +4671,8 @@ impl SkinnedMesh {
         globals.extend(floats(&self.shadow_params));
         globals.extend(floats(&self.status_tint));
         globals.extend(floats(&self.fresnel_rim));
+        globals.extend(floats(&self.death_dissolve));
+        globals.extend(floats(&self.hit_flash));
         debug_assert_eq!(globals.len(), GLOBALS_BYTES as usize);
         queue.write_buffer(&self.globals, 0, &globals);
     }
@@ -4714,7 +4850,7 @@ mod sampler_tests {
     fn skinned_address_samplers_enable_16x_anisotropic_filtering_with_linear_mips() {
         assert_eq!(SKINNED_SAMPLER_ANISOTROPY_CLAMP, 16);
         assert!(SKINNED_SAMPLER_ANISOTROPY_CLAMP > 1);
-        assert_eq!(GLOBALS_BYTES, 384);
+        assert_eq!(GLOBALS_BYTES, 416);
         assert_eq!(GLOBALS_BYTES % 16, 0);
         assert_eq!(MATERIAL_BYTES, 432);
         assert_eq!(MATERIAL_BYTES % 16, 0);
