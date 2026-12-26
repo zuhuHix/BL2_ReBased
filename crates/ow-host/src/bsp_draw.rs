@@ -33,7 +33,7 @@ use crate::lighting::DynamicLight;
 use crate::material::BspMaterialPaths;
 use crate::render::{
     DEFAULT_RIM_COLOR_BLEND, DEPTH_FORMAT, DISTANCE_FIELD_HALF_WIDTH, FRONT_FACE, FogLayerParams,
-    FogParams, Frustum, GREY, LIGHTS_BUFFER_BYTES, Lighting, pack_dynamic_lights,
+    FogParams, Frustum, GREY, LIGHTS_BUFFER_BYTES, Lighting, SCENE_HDR_FORMAT, pack_dynamic_lights,
     pack_dynamic_lights_capped, sanitize_rim_color, supports_scene_target,
 };
 
@@ -44,6 +44,9 @@ pub const BSP_VERTEX_BYTES: usize = 44;
 pub const CAMERA_UNIFORM_BYTES: usize = 80;
 /// Bytes of the lighting + fog uniform buffer: eleven `vec4<f32>` registers (176 bytes).
 pub const LIGHTING_UNIFORM_BYTES: usize = 176;
+/// Bytes of the directional sun shadow uniform buffer: `shadow_view_proj: mat4x4<f32>` (64)
+/// + `shadow_params: vec4<f32>` (16) = 80 bytes.
+pub const SHADOW_UNIFORM_BYTES: usize = 80;
 /// Bytes of the per-material uniform buffer: `tint_and_strength: vec4<f32>` + `flags: vec4<f32>` (32 bytes).
 pub const MATERIAL_UNIFORM_BYTES: usize = 32;
 /// Bytes of the per-batch baked lightmap / shadowmap uniform buffer (four `vec4<f32>` rows = 64 bytes).
@@ -90,8 +93,15 @@ struct LightingUniform {
     fog2_color_max: vec4<f32>,
     // x fog2_start, y fog2_density, z fog2_height, w fog2_height_falloff
     fog2_params: vec4<f32>,
-    // x fog2_is_slab (0/1), y fog2_extinction_distance, z twilight_weight (0..1), w unused
+    // x fog2_is_slab (0/1), y fog2_extinction_distance, z twilight_weight (0..1),
+    // w skip_inline_fog (>0.5 disables inline height fog for Pass 2 HDR + Pass 3 fullscreen_height_fog)
     fog2_extra: vec4<f32>,
+};
+
+struct ShadowUniforms {
+    shadow_view_proj: mat4x4<f32>,
+    // x = shadow_strength (0..1), y = depth bias, z = 1.0 / shadow_map_size, w = shadow_active (0/1)
+    shadow_params: vec4<f32>,
 };
 
 struct GpuLight {
@@ -137,6 +147,9 @@ const DISTANCE_FIELD_HALF_WIDTH: f32 = 0.05;
 @group(0) @binding(0) var<uniform> camera: CameraUniform;
 @group(0) @binding(1) var<uniform> lighting: LightingUniform;
 @group(0) @binding(2) var<uniform> dynamic_lights: LightBuffer;
+@group(0) @binding(3) var dir_shadow_map: texture_depth_2d;
+@group(0) @binding(4) var dir_shadow_sampler: sampler_comparison;
+@group(0) @binding(5) var<uniform> shadow_u: ShadowUniforms;
 
 @group(1) @binding(0) var diffuse_tex: texture_2d<f32>;
 @group(1) @binding(1) var normal_tex: texture_2d<f32>;
@@ -320,6 +333,35 @@ fn eval_fog_inscatter_color(
     return mix(fog_color, inscatter_target, scatter);
 }
 
+// 3x3 PCF directional sun shadow map lookup matching render/shaders.rs & terrain_draw.rs
+// (uses textureSampleCompareLevel so calls remain legal under non-uniform branches; UNVERIFIED).
+fn sample_bsp_directional_shadow(world_pos: vec3<f32>, geom_n: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
+    if (shadow_u.shadow_params.w < 0.5 || shadow_u.shadow_params.x <= 0.0) {
+        return 1.0;
+    }
+    let n_dot_l = clamp(dot(geom_n, sun_dir), 0.0, 1.0);
+    let normal_offset = geom_n * (3.5 + 9.0 * (1.0 - n_dot_l));
+    let sc = shadow_u.shadow_view_proj * vec4<f32>(world_pos + normal_offset, 1.0);
+    let uv = vec2<f32>(sc.x * 0.5 + 0.5, 0.5 - sc.y * 0.5);
+    if (uv.x <= 0.002 || uv.x >= 0.998 || uv.y <= 0.002 || uv.y >= 0.998 || sc.z <= 0.0005 || sc.z >= 0.9995) {
+        return 1.0;
+    }
+    let depth_bias = shadow_u.shadow_params.y * (1.0 + 2.0 * (1.0 - n_dot_l));
+    let cmp_z = clamp(sc.z - depth_bias, 0.0, 1.0);
+    let texel = shadow_u.shadow_params.z;
+    var sum = 0.0;
+    for (var oy = -1; oy <= 1; oy = oy + 1) {
+        for (var ox = -1; ox <= 1; ox = ox + 1) {
+            let offset = vec2<f32>(f32(ox), f32(oy)) * texel;
+            sum = sum + textureSampleCompareLevel(dir_shadow_map, dir_shadow_sampler, uv + offset, cmp_z);
+        }
+    }
+    let pcf = sum * (1.0 / 9.0);
+    let edge_d = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+    let edge_fade = smoothstep(0.002, 0.06, edge_d);
+    return mix(1.0, pcf, edge_fade);
+}
+
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     // Sample all textures in uniform control flow.
@@ -414,11 +456,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             indirect = max(indirect, fill_floor);
         }
     } else {
-        // Unlightmapped BSP fallback: bounded geometric corner/overhang AO + normal-map cavity +
-        // indoor sky attenuation when sun_occluded so indoor rooms keep crisp depth (UNVERIFIED).
+        // Unlightmapped BSP fallback: bounded geometric corner/overhang AO + normal-map cavity,
+        // zeroing outdoor SkyLight when sun_occluded so indoor rooms never bleed outdoor blue sky
+        // (UNVERIFIED indoor sky occlusion fallback).
         let ao_strength = clamp(material.flags.y, 0.0, 1.0);
         let ao_factor = mix(1.0, clamp(in.vertex_ao, 0.40, 1.0), ao_strength);
-        let indoor_sky_scale = select(1.0, 0.78, sun_occluded);
+        let indoor_sky_scale = select(1.0, 0.0, sun_occluded);
         indirect = sky_term * (ao_factor * lm_normal_weight * indoor_sky_scale);
     }
 
@@ -428,6 +471,14 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     if (sun_len > 1e-6) {
         let sun_unit = lighting.sun_dir.xyz / sun_len;
         let sun_ndotl = max(dot(shaded_n, sun_unit), 0.0);
+        if (!sun_occluded && sun_ndotl > 0.0 && shadow_u.shadow_params.w > 0.5 && shadow_u.shadow_params.x > 0.0) {
+            let rt_shadow = sample_bsp_directional_shadow(in.world_pos, unit_n, sun_unit);
+            let shadow_strength = clamp(shadow_u.shadow_params.x, 0.0, 1.0);
+            // Linear directional shadow attenuation matching UE3 LightAttenuationTexture semantics
+            // and terrain_draw.rs (avoids squaring PCF penumbras; UNVERIFIED).
+            let rt_vis = mix(1.0, rt_shadow, shadow_strength);
+            sun_visible = sun_visible * rt_vis;
+        }
         sun_term = lighting.sun_color.rgb * sun_ndotl;
         // Exact compiled D3D9 Phong sun specular gated by sun_visible matching render.rs (UNVERIFIED).
         if (sun_ndotl > 0.0 && sun_visible > 0.0) {
@@ -528,21 +579,16 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let raw_spec = vec3<f32>(0.12) * (sun_spec + dynamic_spec + static_spec * 0.25) * exposure;
     let spec_out = raw_spec / (vec3<f32>(1.0) + raw_spec * 0.35);
 
-    var diffuse_lit = diffuse.rgb * material.tint_and_strength.xyz * light;
-    // Chroma-preserving soft highlight shoulder on lit diffuse radiance above linear luma 0.36
-    // (asymptote 0.48) matching render.rs (UNVERIFIED).
-    let diff_luma = dot(diffuse_lit, vec3<f32>(0.299, 0.587, 0.114));
-    if (diff_luma > 0.36) {
-        let excess = diff_luma - 0.36;
-        let shoulder = 0.36 + excess / (1.0 + excess / 0.12);
-        diffuse_lit = diffuse_lit * (shoulder / diff_luma);
-    }
-    let lit_rgb = diffuse_lit + spec_out;
+    // Linear HDR BasePass output (clamped at 4.0; legacy 0.36 diffuse luma highlight crush
+    // removed for parity with render/shaders.rs and terrain_draw.rs; UNVERIFIED).
+    let diffuse_lit = diffuse.rgb * material.tint_and_strength.xyz * light;
+    let lit_rgb = min(diffuse_lit + spec_out, vec3<f32>(4.0));
 
+    let skip_inline_fog = lighting.fog2_extra.w > 0.5;
     let fog_max = clamp(lighting.fog_color_density.w, 0.0, 1.0);
     let fog2_max = clamp(lighting.fog2_color_max.w, 0.0, 1.0);
     var final_rgb = lit_rgb;
-    if (fog_max > 0.0 || fog2_max > 0.0) {
+    if (!skip_inline_fog && (fog_max > 0.0 || fog2_max > 0.0)) {
         let to_frag = in.world_pos - camera.eye_pos.xyz;
         let dist = length(to_frag);
         let f1 = eval_height_fog_factor(
@@ -1455,9 +1501,19 @@ pub fn pack_camera_uniform(
     Ok(fixed)
 }
 
-/// Validates and packs [`BspLightingUniform`] into its 128-byte GPU layout.
+/// Validates and packs [`BspLightingUniform`] into its 176-byte GPU layout with inline fog enabled.
 pub fn pack_lighting_uniform(
     lighting: &BspLightingUniform,
+) -> Result<[u8; LIGHTING_UNIFORM_BYTES], BspDrawError> {
+    pack_lighting_uniform_with_fog_mode(lighting, false)
+}
+
+/// Validates and packs [`BspLightingUniform`] into its 176-byte GPU layout, optionally setting
+/// `fog2_extra.w = 1.0` (`skip_inline_fog`) so Pass 2 HDR BSP draws output unfogged radiance ahead
+/// of Pass 3 `fullscreen_height_fog` while keeping standalone inline fog functional (**UNVERIFIED**).
+pub fn pack_lighting_uniform_with_fog_mode(
+    lighting: &BspLightingUniform,
+    skip_inline_fog: bool,
 ) -> Result<[u8; LIGHTING_UNIFORM_BYTES], BspDrawError> {
     if !is_finite_3(lighting.sun_direction)
         || !is_finite_3(lighting.sun_color)
@@ -1505,6 +1561,7 @@ pub fn pack_lighting_uniform(
     }
 
     let twilight = fog.sky_twilight_weight.clamp(0.0, 1.0);
+    let skip_fog_flag = if skip_inline_fog { 1.0f32 } else { 0.0f32 };
     let mut out = Vec::with_capacity(LIGHTING_UNIFORM_BYTES);
     push_f32s(&mut out, &lighting.sun_direction);
     push_f32s(&mut out, &[fog.extinction_distance.max(fog.start)]);
@@ -1541,19 +1598,73 @@ pub fn pack_lighting_uniform(
                     if l2.is_slab { 1.0 } else { 0.0 },
                     l2.extinction_distance,
                     twilight,
-                    0.0,
+                    skip_fog_flag,
                 ],
             );
         }
         _ => {
             push_f32s(&mut out, &[0.0; 10]);
-            push_f32s(&mut out, &[twilight, 0.0]);
+            push_f32s(&mut out, &[twilight, skip_fog_flag]);
         }
     }
 
     let mut fixed = [0u8; LIGHTING_UNIFORM_BYTES];
     fixed.copy_from_slice(&out);
     Ok(fixed)
+}
+
+/// Sanitizes directional shadow parameters `[shadow_strength, depth_bias, inv_dim, active]` and
+/// returns the effective GPU vector (`[0.0; 4]` sunlit fallback when unbound or non-finite;
+/// **UNVERIFIED**).
+pub fn sanitize_directional_shadow_params(
+    shadow_view_proj: &Mat4,
+    shadow_params: [f32; 4],
+    shadow_map_bound: bool,
+) -> (Mat4, [f32; 4]) {
+    if !shadow_map_bound
+        || !shadow_view_proj.is_finite()
+        || !shadow_params.iter().all(|v| v.is_finite())
+    {
+        return (Mat4::IDENTITY, [0.0; 4]);
+    }
+    let strength = shadow_params[0].clamp(0.0, 1.0);
+    let depth_bias = shadow_params[1].max(0.0);
+    let inv_dim = shadow_params[2].max(0.0);
+    let active = if shadow_params[3] > 0.5 && strength > 0.0 {
+        1.0
+    } else {
+        0.0
+    };
+    if active <= 0.5 {
+        return (Mat4::IDENTITY, [0.0; 4]);
+    }
+    (*shadow_view_proj, [strength, depth_bias, inv_dim, active])
+}
+
+/// Packs directional sun shadow matrix and parameters `[shadow_strength, depth_bias, inv_dim, active]`
+/// into the 80-byte WGSL `ShadowUniforms` layout (`@group(0) @binding(5)`). Degrades gracefully to
+/// inactive (`[0.0; 4]`, `1.0` sunlit fallback) whenever unbound or given non-finite values
+/// (**UNVERIFIED**).
+pub fn pack_directional_shadow_uniform(
+    shadow_view_proj: &Mat4,
+    shadow_params: [f32; 4],
+    shadow_map_bound: bool,
+) -> [u8; SHADOW_UNIFORM_BYTES] {
+    let (vp, params) =
+        sanitize_directional_shadow_params(shadow_view_proj, shadow_params, shadow_map_bound);
+    let mut bytes = [0u8; SHADOW_UNIFORM_BYTES];
+    let mut pos = 0usize;
+    for col in &vp.cols {
+        for &v in col {
+            bytes[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+            pos += 4;
+        }
+    }
+    for &v in &params {
+        bytes[pos..pos + 4].copy_from_slice(&v.to_le_bytes());
+        pos += 4;
+    }
+    bytes
 }
 
 /// Validates and packs per-material linear tint and normal-map strength into its 32-byte GPU layout
@@ -2405,16 +2516,67 @@ pub struct BspRenderer {
     format: wgpu::TextureFormat,
     pipeline_one_sided: wgpu::RenderPipeline,
     pipeline_two_sided: wgpu::RenderPipeline,
+    globals_layout: wgpu::BindGroupLayout,
     camera_buffer: wgpu::Buffer,
     lighting_buffer: wgpu::Buffer,
     lights_buffer: wgpu::Buffer,
+    shadow_buffer: wgpu::Buffer,
+    _fallback_shadow_tex: wgpu::Texture,
+    fallback_shadow_view: wgpu::TextureView,
+    fallback_shadow_sampler: wgpu::Sampler,
     globals_group: wgpu::BindGroup,
+    directional_shadow_bound: bool,
+    directional_shadow: (Mat4, [f32; 4]),
+    skip_inline_fog: bool,
     materials: Vec<GpuBspMaterialSlot>,
     batches: Vec<GpuBspBatch>,
     texture_cache: BTreeMap<BspTextureCacheKey, Arc<wgpu::TextureView>>,
     cull_state: Mutex<BspCullState>,
     stats: BspUploadStats,
     dynamic_light_count: usize,
+}
+
+fn create_globals_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    label: &str,
+    camera_buffer: &wgpu::Buffer,
+    lighting_buffer: &wgpu::Buffer,
+    lights_buffer: &wgpu::Buffer,
+    shadow_view: &wgpu::TextureView,
+    shadow_sampler: &wgpu::Sampler,
+    shadow_buffer: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some(label),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: lighting_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: lights_buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(shadow_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(shadow_sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: shadow_buffer.as_entire_binding(),
+            },
+        ],
+    })
 }
 
 impl BspRenderer {
@@ -2540,6 +2702,23 @@ impl BspRenderer {
                 uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
                 uniform_entry(1, wgpu::ShaderStages::FRAGMENT),
                 uniform_entry(2, wgpu::ShaderStages::FRAGMENT),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                uniform_entry(5, wgpu::ShaderStages::FRAGMENT),
             ],
         });
         let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2646,24 +2825,49 @@ impl BspRenderer {
             contents: &zero_lights,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        let globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("bsp globals"),
-            layout: &globals_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: camera_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: lighting_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: lights_buffer.as_entire_binding(),
-                },
-            ],
+        let initial_shadow_bytes =
+            pack_directional_shadow_uniform(&Mat4::IDENTITY, [0.0; 4], false);
+        let shadow_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("bsp directional shadow uniforms"),
+            contents: &initial_shadow_bytes,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
+        let fallback_shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("bsp fallback directional shadow depth"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let fallback_shadow_view = fallback_shadow_tex.create_view(&Default::default());
+        let fallback_shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("bsp fallback shadow sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let globals_group = create_globals_bind_group(
+            device,
+            &globals_layout,
+            "bsp globals",
+            &camera_buffer,
+            &lighting_buffer,
+            &lights_buffer,
+            &fallback_shadow_view,
+            &fallback_shadow_sampler,
+            &shadow_buffer,
+        );
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("bsp sampler"),
@@ -3033,10 +3237,21 @@ impl BspRenderer {
             format,
             pipeline_one_sided,
             pipeline_two_sided,
+            globals_layout,
             camera_buffer,
             lighting_buffer,
             lights_buffer,
+            shadow_buffer,
+            _fallback_shadow_tex: fallback_shadow_tex,
+            fallback_shadow_view,
+            fallback_shadow_sampler,
             globals_group,
+            directional_shadow_bound: false,
+            directional_shadow: (Mat4::IDENTITY, [0.0; 4]),
+            // HDR SCENE_HDR_FORMAT targets compose ahead of Pass 3 `fullscreen_height_fog`, so
+            // skip inline fog by default to prevent double-fogging in live `--play`, while
+            // standalone 8-bit SDR targets keep inline fog active by default (UNVERIFIED).
+            skip_inline_fog: format == SCENE_HDR_FORMAT,
             materials: material_slots,
             batches: gpu_batches,
             texture_cache,
@@ -3044,6 +3259,123 @@ impl BspRenderer {
             stats,
             dynamic_light_count: 0,
         })
+    }
+
+    /// Controls whether inline fragment-shader fog is skipped during BSP shading.
+    ///
+    /// Defaults to `true` for HDR [`SCENE_HDR_FORMAT`] targets composited in Pass 2 ahead of
+    /// Pass 3 `fullscreen_height_fog` (preventing double-fogging in live `--play`), and `false`
+    /// for standalone 8-bit SDR targets outside `SceneRenderer` (**UNVERIFIED**).
+    pub fn set_skip_inline_fog(&mut self, skip: bool) {
+        self.skip_inline_fog = skip;
+    }
+
+    /// Whether inline fragment-shader fog is currently skipped for Pass 2 HDR radiance output.
+    pub fn skip_inline_fog(&self) -> bool {
+        self.skip_inline_fog
+    }
+
+    /// Binds an external directional sun shadow depth map and comparison sampler (e.g. from
+    /// [`crate::render::SceneRenderer`]) so BSP floors & walls receive real-time linear 3x3 PCF
+    /// sun shadows from static meshes and skinned characters (**UNVERIFIED**).
+    pub fn set_directional_shadow_map(
+        &mut self,
+        device: &wgpu::Device,
+        shadow_view: &wgpu::TextureView,
+        shadow_sampler: &wgpu::Sampler,
+    ) {
+        self.globals_group = create_globals_bind_group(
+            device,
+            &self.globals_layout,
+            "bsp globals (shadowed)",
+            &self.camera_buffer,
+            &self.lighting_buffer,
+            &self.lights_buffer,
+            shadow_view,
+            shadow_sampler,
+            &self.shadow_buffer,
+        );
+        self.directional_shadow_bound = true;
+        let bytes = pack_directional_shadow_uniform(
+            &self.directional_shadow.0,
+            self.directional_shadow.1,
+            true,
+        );
+        self.queue.write_buffer(&self.shadow_buffer, 0, &bytes);
+    }
+
+    /// Unbinds any external directional sun shadow depth map, rebinding the 1x1 fallback depth
+    /// texture and restoring graceful `1.0` sunlit fallback (**UNVERIFIED**).
+    pub fn clear_directional_shadow_map(&mut self, device: &wgpu::Device) {
+        self.globals_group = create_globals_bind_group(
+            device,
+            &self.globals_layout,
+            "bsp globals",
+            &self.camera_buffer,
+            &self.lighting_buffer,
+            &self.lights_buffer,
+            &self.fallback_shadow_view,
+            &self.fallback_shadow_sampler,
+            &self.shadow_buffer,
+        );
+        self.directional_shadow_bound = false;
+        let bytes = pack_directional_shadow_uniform(&Mat4::IDENTITY, [0.0; 4], false);
+        self.queue.write_buffer(&self.shadow_buffer, 0, &bytes);
+    }
+
+    /// Updates the directional sun shadow matrix and parameters
+    /// `[shadow_strength, depth_bias, inv_dim, active]`. Degrades safely to `1.0` sunlit fallback
+    /// whenever no shadow map is bound via [`Self::set_directional_shadow_map`] or when inputs
+    /// contain non-finite values (**UNVERIFIED**).
+    pub fn set_directional_shadow(&mut self, shadow_view_proj: Mat4, shadow_params: [f32; 4]) {
+        self.directional_shadow = (shadow_view_proj, shadow_params);
+        let bytes = pack_directional_shadow_uniform(
+            &shadow_view_proj,
+            shadow_params,
+            self.directional_shadow_bound,
+        );
+        self.queue.write_buffer(&self.shadow_buffer, 0, &bytes);
+    }
+
+    /// Writes directional sun shadow uniforms on an explicit `queue` using `&self` (mirrors
+    /// [`crate::terrain_draw::TerrainRenderer::update_directional_shadow`]; degrades safely to
+    /// `1.0` sunlit fallback whenever no shadow map is bound or inputs are non-finite; **UNVERIFIED**).
+    pub fn update_directional_shadow(
+        &self,
+        queue: &wgpu::Queue,
+        shadow_view_proj: &Mat4,
+        shadow_params: [f32; 4],
+    ) {
+        let bytes = pack_directional_shadow_uniform(
+            shadow_view_proj,
+            shadow_params,
+            self.directional_shadow_bound,
+        );
+        queue.write_buffer(&self.shadow_buffer, 0, &bytes);
+    }
+
+    /// Clears active directional sun shadow parameters back to `1.0` sunlit fallback while
+    /// keeping any bound shadow depth map attached.
+    pub fn clear_directional_shadow(&mut self) {
+        self.directional_shadow = (Mat4::IDENTITY, [0.0; 4]);
+        let bytes = pack_directional_shadow_uniform(&Mat4::IDENTITY, [0.0; 4], false);
+        self.queue.write_buffer(&self.shadow_buffer, 0, &bytes);
+    }
+
+    /// Whether an external directional sun shadow map is currently bound.
+    pub fn has_directional_shadow_map(&self) -> bool {
+        self.directional_shadow_bound
+    }
+
+    /// Effective sanitized directional shadow parameters `[strength, bias, inv_dim, active]`
+    /// currently pushed to the GPU (`[0.0; 4]` when unbound, cleared, or non-finite).
+    pub fn directional_shadow_params(&self) -> [f32; 4] {
+        sanitize_directional_shadow_params(
+            &self.directional_shadow.0,
+            self.directional_shadow.1,
+            self.directional_shadow_bound,
+        )
+        .1
     }
 
     /// Uploads up to [`crate::lighting::MAX_DYNAMIC_LIGHTS`] finite point/spot lights into the BSP
@@ -3122,15 +3454,27 @@ impl BspRenderer {
         self.materials.get(batch_index).map(|m| m.sun_occluded)
     }
 
-    /// Writes `camera` and `lighting` uniforms to the GPU and extracts the camera's clip-space
-    /// frustum planes so subsequent [`BspRenderer::draw_bound`] calls automatically frustum-cull.
+    /// Writes `camera` and `lighting` uniforms to the GPU (respecting [`Self::skip_inline_fog`])
+    /// and extracts the camera's clip-space frustum planes so subsequent [`BspRenderer::draw_bound`]
+    /// calls automatically frustum-cull.
     pub fn write_uniforms(
         &self,
         camera: &BspCameraUniform,
         lighting: &BspLightingUniform,
     ) -> Result<(), BspDrawError> {
+        self.write_uniforms_with_fog_mode(camera, lighting, self.skip_inline_fog)
+    }
+
+    /// Writes `camera` and `lighting` uniforms to the GPU with an explicit `skip_inline_fog`
+    /// override and extracts the camera's clip-space frustum planes (**UNVERIFIED**).
+    pub fn write_uniforms_with_fog_mode(
+        &self,
+        camera: &BspCameraUniform,
+        lighting: &BspLightingUniform,
+        skip_inline_fog: bool,
+    ) -> Result<(), BspDrawError> {
         let cam_bytes = pack_camera_uniform(camera)?;
-        let light_bytes = pack_lighting_uniform(lighting)?;
+        let light_bytes = pack_lighting_uniform_with_fog_mode(lighting, skip_inline_fog)?;
         self.queue.write_buffer(&self.camera_buffer, 0, &cam_bytes);
         self.queue
             .write_buffer(&self.lighting_buffer, 0, &light_bytes);
@@ -3599,12 +3943,23 @@ mod compiled_shader_tests {
         assert!(SHADER.contains("struct GpuLight"));
         assert!(SHADER.contains("struct LightBuffer"));
         assert!(SHADER.contains("@group(0) @binding(2) var<uniform> dynamic_lights: LightBuffer;"));
-        assert!(SHADER.contains("if (diff_luma > 0.36)"));
+        assert!(SHADER.contains("@group(0) @binding(3) var dir_shadow_map: texture_depth_2d;"));
+        assert!(SHADER.contains("@group(0) @binding(4) var dir_shadow_sampler: sampler_comparison;"));
+        assert!(SHADER.contains("@group(0) @binding(5) var<uniform> shadow_u: ShadowUniforms;"));
+        assert!(SHADER.contains("fn sample_bsp_directional_shadow("));
+        assert!(SHADER.contains("let rt_vis = mix(1.0, rt_shadow, shadow_strength);"));
+        assert!(SHADER.contains("let indoor_sky_scale = select(1.0, 0.0, sun_occluded);"));
+        assert!(SHADER.contains("let lit_rgb = min(diffuse_lit + spec_out, vec3<f32>(4.0));"));
+        assert!(SHADER.contains("let skip_inline_fog = lighting.fog2_extra.w > 0.5;"));
         assert!(SHADER.contains("smoothstep(0.14, 0.52, fog_t)"));
         assert!(SHADER.contains("vec3<f32>(0.02, 0.04, -0.62)"));
         assert!(SHADER.contains("mix(1.0, 0.30, near_weight)"));
 
-        // Zero legacy Blinn-Phong ndoth and zero fake RimShader_Color rim.
+        // Zero legacy 0.36 diffuse luma highlight crush, zero squared rt_shadow, zero 0.78 indoor
+        // SkyLight bleed, zero legacy Blinn-Phong ndoth, and zero fake RimShader_Color rim.
+        assert!(!SHADER.contains("if (diff_luma > 0.36)"));
+        assert!(!SHADER.contains("rt_shadow * rt_shadow"));
+        assert!(!SHADER.contains("select(1.0, 0.78, sun_occluded)"));
         assert!(!SHADER.contains("ndoth"));
         assert!(!SHADER.contains("rim_term"));
         assert!(!SHADER.contains("rim_base"));
