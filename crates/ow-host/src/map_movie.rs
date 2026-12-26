@@ -386,6 +386,459 @@ pub struct CustomWaypointPin {
     pub label: String,
 }
 
+// ------------------------------------------------------------------------------------------------ Wave 22B ECHO Map viewport, custom waypoint & First-Hour portals (UNVERIFIED)
+
+/// Minimum normalized zoom multiplier for [`MapViewportState`] (`0.5x`; `UNVERIFIED` host bound).
+pub const MAP_VIEWPORT_MIN_ZOOM: f64 = 0.5;
+/// Maximum normalized zoom multiplier for [`MapViewportState`] (`4.0x`; `UNVERIFIED` host bound).
+pub const MAP_VIEWPORT_MAX_ZOOM: f64 = 4.0;
+/// Default normalized zoom multiplier for [`MapViewportState`] (`1.0x`; `UNVERIFIED`).
+pub const MAP_VIEWPORT_DEFAULT_ZOOM: f64 = 1.0;
+
+fn is_valid_clip_bounds(rect: ClipBounds) -> bool {
+    rect.x_min.is_finite()
+        && rect.x_max.is_finite()
+        && rect.y_min.is_finite()
+        && rect.y_max.is_finite()
+        && rect.x_max > rect.x_min
+        && rect.y_max > rect.y_min
+}
+
+fn clamp_viewport_zoom(zoom: f64, fallback: f64) -> f64 {
+    if zoom.is_finite() {
+        zoom.clamp(MAP_VIEWPORT_MIN_ZOOM, MAP_VIEWPORT_MAX_ZOOM)
+    } else if fallback.is_finite() {
+        fallback.clamp(MAP_VIEWPORT_MIN_ZOOM, MAP_VIEWPORT_MAX_ZOOM)
+    } else {
+        MAP_VIEWPORT_DEFAULT_ZOOM
+    }
+}
+
+/// Clamped, finite-guarded pan/zoom viewport state for the ECHO Map tab (`zoom` in `0.5..=4.0`,
+/// smooth pan interpolation and zoom-proportional pan bounds; `UNVERIFIED` host UI state).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MapViewportState {
+    zoom: f64,
+    target_zoom: f64,
+    pan_xy: [f64; 2],
+    target_pan_xy: [f64; 2],
+    bounds: Option<ClipBounds>,
+}
+
+impl Default for MapViewportState {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl MapViewportState {
+    /// Creates a viewport initialized at `1.0x` zoom centered at `[0.0, 0.0]`. Invalid/non-finite
+    /// `bounds` are ignored cleanly so fallback bounds protect against pan drift (`UNVERIFIED`).
+    pub fn new(bounds: Option<ClipBounds>) -> Self {
+        let valid_bounds = bounds.filter(|r| is_valid_clip_bounds(*r));
+        Self {
+            zoom: MAP_VIEWPORT_DEFAULT_ZOOM,
+            target_zoom: MAP_VIEWPORT_DEFAULT_ZOOM,
+            pan_xy: [0.0, 0.0],
+            target_pan_xy: [0.0, 0.0],
+            bounds: valid_bounds,
+        }
+    }
+
+    /// Creates a viewport pre-configured with [`first_hour_map_bounds`] for `map_id` (`UNVERIFIED`).
+    pub fn for_first_hour_map(map_id: &str) -> Self {
+        Self::new(first_hour_map_bounds(map_id))
+    }
+
+    /// Current smoothed zoom factor, always finite and clamped to `0.5..=4.0`.
+    pub const fn zoom(&self) -> f64 {
+        self.zoom
+    }
+
+    /// Target zoom factor for smooth interpolation, always finite and clamped to `0.5..=4.0`.
+    pub const fn target_zoom(&self) -> f64 {
+        self.target_zoom
+    }
+
+    /// Current smoothed pan offset `[x, y]`, always finite and inside [`Self::pan_half_extents`].
+    pub const fn pan_xy(&self) -> [f64; 2] {
+        self.pan_xy
+    }
+
+    /// Target pan offset `[x, y]` for smooth interpolation, always finite and bounded.
+    pub const fn target_pan_xy(&self) -> [f64; 2] {
+        self.target_pan_xy
+    }
+
+    /// Configured unscaled map bounds, if valid.
+    pub const fn bounds(&self) -> Option<ClipBounds> {
+        self.bounds
+    }
+
+    /// Computes symmetric half-extents `[max_abs_x, max_abs_y]` allowed for pan offsets at `zoom`.
+    /// At minimum zoom (`0.5x`) pan locks cleanly to `[0.0, 0.0]`; as zoom increases toward `4.0x`
+    /// pan opens smoothly toward the map edges (`(1.0 - 0.5 / zoom)` factor; `UNVERIFIED`).
+    pub fn pan_half_extents_at_zoom(&self, zoom: f64) -> [f64; 2] {
+        let z = clamp_viewport_zoom(zoom, MAP_VIEWPORT_DEFAULT_ZOOM);
+        let factor = (1.0 - MAP_VIEWPORT_MIN_ZOOM / z).clamp(0.0, 1.0);
+        match self.bounds {
+            Some(r) if is_valid_clip_bounds(r) => {
+                let half_w = (r.x_max - r.x_min) * 0.5;
+                let half_h = (r.y_max - r.y_min) * 0.5;
+                [half_w * factor, half_h * factor]
+            }
+            _ => [
+                MAX_FALLBACK_MAP_PAN_PX * factor,
+                MAX_FALLBACK_MAP_PAN_PX * factor,
+            ],
+        }
+    }
+
+    /// Symmetric half-extents `[max_abs_x, max_abs_y]` at the current smoothed zoom level.
+    pub fn pan_half_extents(&self) -> [f64; 2] {
+        self.pan_half_extents_at_zoom(self.zoom)
+    }
+
+    fn clamp_pan_for_zoom(&self, pan: [f64; 2], zoom: f64) -> [f64; 2] {
+        let [max_x, max_y] = self.pan_half_extents_at_zoom(zoom);
+        let px = if pan[0].is_finite() { pan[0] } else { 0.0 };
+        let py = if pan[1].is_finite() { pan[1] } else { 0.0 };
+        [px.clamp(-max_x, max_x), py.clamp(-max_y, max_y)]
+    }
+
+    /// Replaces map bounds (rejecting non-finite/degenerate rects) and immediately re-clamps pan.
+    pub fn set_bounds(&mut self, bounds: Option<ClipBounds>) {
+        self.bounds = bounds.filter(|r| is_valid_clip_bounds(*r));
+        self.pan_xy = self.clamp_pan_for_zoom(self.pan_xy, self.zoom);
+        self.target_pan_xy = self.clamp_pan_for_zoom(self.target_pan_xy, self.target_zoom);
+    }
+
+    /// Sets zoom immediately (clamping to `0.5..=4.0`, ignoring non-finite input) and re-clamps pan.
+    pub fn set_zoom(&mut self, zoom: f64) -> f64 {
+        let clamped = clamp_viewport_zoom(zoom, self.zoom);
+        self.zoom = clamped;
+        self.target_zoom = clamped;
+        self.pan_xy = self.clamp_pan_for_zoom(self.pan_xy, self.zoom);
+        self.target_pan_xy = self.clamp_pan_for_zoom(self.target_pan_xy, self.target_zoom);
+        self.zoom
+    }
+
+    /// Sets the target zoom for smooth stepping (clamping to `0.5..=4.0`, ignoring non-finite input).
+    pub fn set_target_zoom(&mut self, target_zoom: f64) -> f64 {
+        self.target_zoom = clamp_viewport_zoom(target_zoom, self.target_zoom);
+        self.target_pan_xy = self.clamp_pan_for_zoom(self.target_pan_xy, self.target_zoom);
+        self.target_zoom
+    }
+
+    /// Multiplies current zoom by `factor` (ignoring non-finite or non-positive factors) and clamps
+    /// cleanly to `0.5..=4.0` (`UNVERIFIED`).
+    pub fn zoom_by(&mut self, factor: f64) -> f64 {
+        if !factor.is_finite() || factor <= 0.0 {
+            return self.zoom;
+        }
+        self.set_zoom(self.zoom * factor)
+    }
+
+    /// Sets pan immediately, sanitizing non-finite values to `0.0` and clamping inside current bounds.
+    pub fn set_pan(&mut self, pan: [f64; 2]) -> [f64; 2] {
+        let clamped = self.clamp_pan_for_zoom(pan, self.zoom);
+        self.pan_xy = clamped;
+        self.target_pan_xy = clamped;
+        clamped
+    }
+
+    /// Sets the target pan offset for smooth stepping, sanitizing non-finite values safely.
+    pub fn set_target_pan(&mut self, target_pan: [f64; 2]) -> [f64; 2] {
+        let clamped = self.clamp_pan_for_zoom(target_pan, self.target_zoom);
+        self.target_pan_xy = clamped;
+        clamped
+    }
+
+    /// Adds a finite-guarded pan delta `[dx, dy]` to the current pan and clamps within bounds.
+    pub fn pan_by(&mut self, dx: f64, dy: f64) -> [f64; 2] {
+        let sx = if dx.is_finite() { dx } else { 0.0 };
+        let sy = if dy.is_finite() { dy } else { 0.0 };
+        self.set_pan([self.pan_xy[0] + sx, self.pan_xy[1] + sy])
+    }
+
+    /// Advances smoothed `zoom` and `pan_xy` toward their targets by `alpha` (`0.0..=1.0`,
+    /// non-finite snaps immediately with `1.0`), enforcing clamps at every step (`UNVERIFIED`).
+    pub fn step_smooth(&mut self, alpha: f64) {
+        let t = if alpha.is_finite() {
+            alpha.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.zoom = clamp_viewport_zoom(
+            self.zoom + (self.target_zoom - self.zoom) * t,
+            self.target_zoom,
+        );
+        let blended = [
+            self.pan_xy[0] + (self.target_pan_xy[0] - self.pan_xy[0]) * t,
+            self.pan_xy[1] + (self.target_pan_xy[1] - self.pan_xy[1]) * t,
+        ];
+        self.pan_xy = self.clamp_pan_for_zoom(blended, self.zoom);
+    }
+
+    /// Resets zoom to `1.0x` and pan/targets back to center `[0.0, 0.0]`.
+    pub fn reset(&mut self) {
+        self.zoom = MAP_VIEWPORT_DEFAULT_ZOOM;
+        self.target_zoom = MAP_VIEWPORT_DEFAULT_ZOOM;
+        self.pan_xy = [0.0, 0.0];
+        self.target_pan_xy = [0.0, 0.0];
+    }
+}
+
+/// Toggleable, finite-guarded player custom waypoint state for the ECHO Map tab (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapCustomWaypoint {
+    pub active: bool,
+    pub world_xy: [f64; 2],
+    pub world_z: f64,
+    pub movie_xy: [f64; 2],
+    pub clamped_to_bounds: bool,
+    pub label: String,
+}
+
+impl Default for MapCustomWaypoint {
+    fn default() -> Self {
+        Self::cleared()
+    }
+}
+
+impl MapCustomWaypoint {
+    /// Returns an inactive / cleared custom waypoint state.
+    pub fn cleared() -> Self {
+        Self {
+            active: false,
+            world_xy: [0.0, 0.0],
+            world_z: 0.0,
+            movie_xy: [0.0, 0.0],
+            clamped_to_bounds: false,
+            label: MapPoiKind::CustomWaypoint.fallback_label().to_string(),
+        }
+    }
+
+    /// Converts an existing [`CustomWaypointPin`] into an active [`MapCustomWaypoint`].
+    pub fn from_pin(pin: &CustomWaypointPin) -> Self {
+        let [wx, wy] = sanitize_world_xy(f64::from(pin.world_position[0]), f64::from(pin.world_position[1]));
+        let wz = if pin.world_position[2].is_finite() {
+            f64::from(pin.world_position[2]).clamp(-MAX_MAP_WORLD_COORD, MAX_MAP_WORLD_COORD)
+        } else {
+            0.0
+        };
+        let label = if pin.label.trim().is_empty() {
+            MapPoiKind::CustomWaypoint.fallback_label().to_string()
+        } else {
+            pin.label.trim().to_string()
+        };
+        Self {
+            active: true,
+            world_xy: [wx, wy],
+            world_z: wz,
+            movie_xy: [
+                if pin.movie_pos[0].is_finite() { pin.movie_pos[0] } else { 0.0 },
+                if pin.movie_pos[1].is_finite() { pin.movie_pos[1] } else { 0.0 },
+            ],
+            clamped_to_bounds: pin.clamped_to_bounds,
+            label,
+        }
+    }
+
+    /// Places or moves this custom waypoint at `world_xy`/`world_z`. Rejects non-finite input
+    /// without mutating existing state and returns `false` when rejected (`UNVERIFIED`).
+    pub fn place(
+        &mut self,
+        world_xy: [f64; 2],
+        world_z: f64,
+        centre: [f64; 2],
+        bounds: Option<ClipBounds>,
+        label: impl Into<String>,
+    ) -> bool {
+        if !world_xy[0].is_finite() || !world_xy[1].is_finite() || !world_z.is_finite() {
+            return false;
+        }
+        let [wx, wy] = sanitize_world_xy(world_xy[0], world_xy[1]);
+        let wz = world_z.clamp(-MAX_MAP_WORLD_COORD, MAX_MAP_WORLD_COORD);
+        let raw_mv = movie_point(wx, wy, centre);
+        let (movie_xy, clamped_to_bounds) = clamp_movie_point_to_bounds(raw_mv, bounds);
+        let raw_label = label.into();
+        let trimmed = raw_label.trim();
+        self.active = true;
+        self.world_xy = [wx, wy];
+        self.world_z = wz;
+        self.movie_xy = movie_xy;
+        self.clamped_to_bounds = clamped_to_bounds;
+        self.label = if trimmed.is_empty() {
+            MapPoiKind::CustomWaypoint.fallback_label().to_string()
+        } else {
+            trimmed.to_string()
+        };
+        true
+    }
+
+    /// Clears this custom waypoint. Returns `true` only if it was previously active.
+    pub fn clear(&mut self) -> bool {
+        if !self.active {
+            return false;
+        }
+        self.active = false;
+        self.world_xy = [0.0, 0.0];
+        self.world_z = 0.0;
+        self.movie_xy = [0.0, 0.0];
+        self.clamped_to_bounds = false;
+        true
+    }
+
+    /// Toggles the custom waypoint at `world_xy`: clears when active and within `clear_radius_uu`
+    /// (squared-distance N3-clean check), otherwise places/moves it. Non-finite coordinates are
+    /// ignored and leave the previous state unchanged. Returns `true` if now active (`UNVERIFIED`).
+    pub fn toggle_at(
+        &mut self,
+        world_xy: [f64; 2],
+        world_z: f64,
+        centre: [f64; 2],
+        bounds: Option<ClipBounds>,
+        clear_radius_uu: f64,
+        label: impl Into<String>,
+    ) -> bool {
+        if !world_xy[0].is_finite() || !world_xy[1].is_finite() || !world_z.is_finite() {
+            return self.active;
+        }
+        let [wx, wy] = sanitize_world_xy(world_xy[0], world_xy[1]);
+        let radius = if clear_radius_uu.is_finite() && clear_radius_uu > 0.0 {
+            clear_radius_uu
+        } else {
+            DEFAULT_WAYPOINT_CLEAR_RADIUS_UU
+        };
+        if self.active {
+            let dx = self.world_xy[0] - wx;
+            let dy = self.world_xy[1] - wy;
+            let d2 = dx * dx + dy * dy;
+            if d2.is_finite() && d2 <= radius * radius {
+                let _ = self.clear();
+                return false;
+            }
+        }
+        let _ = self.place([wx, wy], world_z, centre, bounds, label);
+        self.active
+    }
+
+    /// Converts an active waypoint into a [`CustomWaypointPin`], or `None` if inactive.
+    pub fn to_pin(&self) -> Option<CustomWaypointPin> {
+        if !self.active {
+            return None;
+        }
+        Some(CustomWaypointPin {
+            world_position: [self.world_xy[0] as f32, self.world_xy[1] as f32, self.world_z as f32],
+            movie_pos: self.movie_xy,
+            clip_pos: [0.0, 0.0],
+            clamped_to_bounds: self.clamped_to_bounds,
+            label: self.label.clone(),
+        })
+    }
+
+    /// Converts an active waypoint into a [`MapPoiMarker`], or `None` if inactive.
+    pub fn to_poi_marker(&self) -> Option<MapPoiMarker> {
+        if !self.active {
+            return None;
+        }
+        Some(MapPoiMarker::new(
+            "custom_waypoint",
+            MapPoiKind::CustomWaypoint,
+            self.label.clone(),
+            [self.world_xy[0] as f32, self.world_xy[1] as f32, self.world_z as f32],
+        ))
+    }
+}
+
+/// Directed zone-transition portal marker connecting First-Hour campaign maps
+/// (`Glacial_P <-> SouthernShelf_P <-> Ice_P <-> Sanctuary_P`; overview positions are
+/// `UNVERIFIED` host layout stand-ins, not extracted game world coordinates).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapZonePortalMarker {
+    pub id: String,
+    pub from_map: &'static str,
+    pub to_map: &'static str,
+    pub display_label: String,
+    pub movie_xy: [f64; 2],
+    pub landmark_frame: &'static str,
+    pub bidirectional: bool,
+}
+
+impl MapZonePortalMarker {
+    /// Projects this portal marker into a [`MapPoiMarker`] relative to `centre` (`UNVERIFIED`).
+    pub fn to_poi_marker(&self, centre: [f64; 2]) -> MapPoiMarker {
+        let [wx, wy] = world_point_from_movie(self.movie_xy, centre);
+        MapPoiMarker::new(
+            self.id.clone(),
+            MapPoiKind::LevelTransition,
+            self.display_label.clone(),
+            [wx as f32, wy as f32, 0.0],
+        )
+    }
+}
+
+fn build_zone_portal(
+    from_map: &'static str,
+    to_map: &'static str,
+    movie_xy: [f64; 2],
+) -> MapZonePortalMarker {
+    let dest_title = normalize_zone_title(to_map);
+    let (clamped_xy, _) = clamp_movie_point_to_bounds(movie_xy, first_hour_map_bounds(from_map));
+    MapZonePortalMarker {
+        id: format!("portal_{}_to_{}", from_map.to_ascii_lowercase(), to_map.to_ascii_lowercase()),
+        from_map,
+        to_map,
+        display_label: format!("To {dest_title}"),
+        movie_xy: clamped_xy,
+        landmark_frame: MapPoiKind::LevelTransition.landmark_frame(),
+        bidirectional: true,
+    }
+}
+
+/// Returns outgoing First-Hour zone-transition portal markers for `map_id`
+/// (`Glacial_P <-> SouthernShelf_P <-> Ice_P <-> Sanctuary_P`; `UNVERIFIED` overview coords).
+pub fn first_hour_zone_portals(map_id: &str) -> Vec<MapZonePortalMarker> {
+    let trimmed = map_id.trim();
+    if trimmed.eq_ignore_ascii_case("Glacial_P") {
+        vec![build_zone_portal("Glacial_P", "SouthernShelf_P", [384.0, 0.0])]
+    } else if trimmed.eq_ignore_ascii_case("SouthernShelf_P") {
+        vec![
+            build_zone_portal("SouthernShelf_P", "Glacial_P", [-512.0, 0.0]),
+            build_zone_portal("SouthernShelf_P", "Ice_P", [512.0, -128.0]),
+        ]
+    } else if trimmed.eq_ignore_ascii_case("Ice_P") {
+        vec![
+            build_zone_portal("Ice_P", "SouthernShelf_P", [-640.0, 256.0]),
+            build_zone_portal("Ice_P", "Sanctuary_P", [640.0, -256.0]),
+        ]
+    } else if trimmed.eq_ignore_ascii_case("Sanctuary_P") {
+        vec![build_zone_portal("Sanctuary_P", "Ice_P", [-448.0, 128.0])]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Returns all 6 directed First-Hour zone-transition portal markers across the 3 bidirectional
+/// links (`Glacial_P <-> SouthernShelf_P <-> Ice_P <-> Sanctuary_P`; `UNVERIFIED`).
+pub fn all_first_hour_zone_portals() -> Vec<MapZonePortalMarker> {
+    let mut out = Vec::with_capacity(6);
+    for map_id in FIRST_HOUR_MAP_IDS {
+        out.extend(first_hour_zone_portals(map_id));
+    }
+    out
+}
+
+/// Looks up the directed First-Hour zone-transition portal from `from_map` to `to_map`, if valid
+/// (`UNVERIFIED`).
+pub fn first_hour_portal_destination(from_map: &str, to_map: &str) -> Option<MapZonePortalMarker> {
+    let target = to_map.trim();
+    first_hour_zone_portals(from_map)
+        .into_iter()
+        .find(|p| p.to_map.eq_ignore_ascii_case(target))
+}
+
 /// Clamps an unscaled map-movie point `[u, v]` inside `rect` when `rect` has valid finite bounds,
 /// sanitizing non-finite inputs to `0.0`. Returns `(clamped_point, was_clamped)` (`UNVERIFIED`).
 pub fn clamp_movie_point_to_bounds(point: [f64; 2], rect: Option<ClipBounds>) -> ([f64; 2], bool) {

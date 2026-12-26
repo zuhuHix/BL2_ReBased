@@ -540,6 +540,135 @@ pub fn badass_tokens_earned_for_rank(badass_rank: u32) -> u32 {
     lo
 }
 
+/// Returns the cumulative Badass Rank milestone required to earn the next Badass Token after
+/// `badass_rank` (`UNVERIFIED`, saturating/overflow-safe).
+pub fn next_badass_token_threshold(badass_rank: u32) -> u32 {
+    let earned = badass_tokens_earned_for_rank(badass_rank);
+    badass_rank_threshold_for_token(earned.saturating_add(1))
+}
+
+/// Returns the remaining Badass Rank points needed to earn the next Badass Token from
+/// `badass_rank` (`UNVERIFIED`, saturating/overflow-safe).
+pub fn rank_points_to_next_token(badass_rank: u32) -> u32 {
+    next_badass_token_threshold(badass_rank).saturating_sub(badass_rank)
+}
+
+/// Normalized Tier 1–5 progress bar snapshot for the ECHO Badass Rank & Challenges tab
+/// (`UNVERIFIED` host helper).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ChallengeTierProgress {
+    /// 1-based active tier (`1..=5`, remains `5` once completed).
+    pub tier: u8,
+    /// Progress clamped into `0..=target`.
+    pub current: u32,
+    /// Target goal for this tier (`>= 1`).
+    pub target: u32,
+    /// Normalized fill ratio strictly finite and clamped to `0.0..=1.0`.
+    pub ratio_01: f64,
+    /// Badass Rank reward points earned when this tier completes (`0` once completed).
+    pub next_bar_reward: u32,
+}
+
+impl ChallengeTierProgress {
+    /// Computes the active tier progress bar snapshot for `challenge` (`UNVERIFIED`).
+    pub fn from_challenge(challenge: &TrackedChallenge) -> Self {
+        let completed = challenge.is_completed();
+        let tier = if completed {
+            CHALLENGE_TIER_COUNT as u8
+        } else {
+            challenge
+                .completed_tiers
+                .saturating_add(1)
+                .min(CHALLENGE_TIER_COUNT as u8)
+        };
+        let target = challenge.current_goal().max(1);
+        let current = if completed {
+            target
+        } else {
+            challenge.progress.min(target)
+        };
+        let ratio_01 = if completed {
+            1.0
+        } else {
+            let raw = f64::from(current) / f64::from(target);
+            if raw.is_finite() {
+                raw.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        Self {
+            tier,
+            current,
+            target,
+            ratio_01,
+            next_bar_reward: challenge.current_reward_points(),
+        }
+    }
+
+    /// Computes a [`ChallengeTierProgress`] snapshot from a UI [`ChallengeRowView`] (`UNVERIFIED`).
+    pub fn from_row_view(row: &ChallengeRowView) -> Self {
+        let max_tiers = row.max_tiers.max(1).min(CHALLENGE_TIER_COUNT as u8);
+        let tier = if row.completed {
+            max_tiers
+        } else {
+            row.current_tier.saturating_add(1).min(max_tiers)
+        };
+        let target = row.goal.max(1);
+        let current = if row.completed {
+            target
+        } else {
+            row.progress.min(target)
+        };
+        let ratio_01 = if row.completed {
+            1.0
+        } else {
+            let raw = f64::from(current) / f64::from(target);
+            if raw.is_finite() {
+                raw.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        Self {
+            tier,
+            current,
+            target,
+            ratio_01,
+            next_bar_reward: if row.completed { 0 } else { row.reward_points },
+        }
+    }
+
+    /// Integer percentage (`0..=100`) matching [`Self::current`] / [`Self::target`].
+    pub const fn percent_u32(&self) -> u32 {
+        let target = if self.target == 0 { 1 } else { self.target };
+        let current = if self.current > target {
+            target
+        } else {
+            self.current
+        };
+        ((current as u64 * 100) / target as u64) as u32
+    }
+
+    /// Renders a fixed-width ASCII progress bar (`[####----]`) safe for logs/diagnostics (`UNVERIFIED`).
+    pub fn format_bar_ascii(&self, width: usize) -> String {
+        let w = width.clamp(1, 64);
+        let safe_ratio = if self.ratio_01.is_finite() {
+            self.ratio_01.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let filled = ((safe_ratio * (w as f64)).round() as usize).min(w);
+        let mut out = String::with_capacity(w + 2);
+        out.push('[');
+        for i in 0..w {
+            out.push(if i < filled { '#' } else { '-' });
+        }
+        out.push(']');
+        out
+    }
+}
+
 /// Computes deterministic diminishing-returns bonus percentage (in integer tenths, e.g. `10` =
 /// `+1.0%`) for `redemptions` Badass Tokens spent on a single stat (`UNVERIFIED`, O(1),
 /// strictly non-decreasing, overflow-safe, capped at [`MAX_BADASS_STAT_BONUS_TENTHS`]).
@@ -766,6 +895,45 @@ impl TrackedChallenge {
             reward_points: self.current_reward_points(),
             completed,
         }
+    }
+
+    /// Returns the active [`ChallengeTierProgress`] bar snapshot for this challenge (`UNVERIFIED`).
+    pub fn tier_progress(&self) -> ChallengeTierProgress {
+        ChallengeTierProgress::from_challenge(self)
+    }
+
+    /// Returns per-tier [`ChallengeTierProgress`] snapshots for all 5 challenge tiers (`UNVERIFIED`).
+    pub fn all_tiers_progress(&self) -> [ChallengeTierProgress; CHALLENGE_TIER_COUNT] {
+        let mut bars = [ChallengeTierProgress {
+            tier: 1,
+            current: 0,
+            target: 1,
+            ratio_01: 0.0,
+            next_bar_reward: 0,
+        }; CHALLENGE_TIER_COUNT];
+        for (idx, slot) in bars.iter_mut().enumerate() {
+            let target = self.tier_thresholds[idx].max(1);
+            let current = self.progress.min(target);
+            let done = idx < self.completed_tiers as usize || current >= target;
+            let ratio_01 = if done {
+                1.0
+            } else {
+                let raw = f64::from(current) / f64::from(target);
+                if raw.is_finite() {
+                    raw.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            };
+            *slot = ChallengeTierProgress {
+                tier: (idx + 1) as u8,
+                current: if done { target } else { current },
+                target,
+                ratio_01,
+                next_bar_reward: if done { 0 } else { self.tier_rewards[idx] },
+            };
+        }
+        bars
     }
 }
 

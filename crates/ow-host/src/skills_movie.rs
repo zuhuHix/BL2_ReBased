@@ -34,7 +34,8 @@ use ow_ui::movie::{AsValue, MovieError, MovieHandle, MoviePlayer};
 
 use crate::inventory_movie::status_tabs::{
     ACTION_SKILL_TREE_INDEX, MAYA_TREE_COUNT, MayaSkillTreeState, POINTS_PER_TIER,
-    SKILL_TRAINING_LEVEL, SkillNodeDesc, SkillSpendError, StatusMenuTab, point_in_rect,
+    SKILL_TRAINING_LEVEL, SkillBranchDesc, SkillNodeDesc, SkillSpendError, StatusMenuTab,
+    point_in_rect,
 };
 use crate::inventory_movie::escape_flash_html;
 use crate::pause_movie::VaultHunterClass;
@@ -489,6 +490,14 @@ pub fn tier_lock_preview_for_node(
     None
 }
 
+/// Computes the additional points needed in `branch` to unlock `tier` (`0` once already unlocked;
+/// saturating & overflow-safe; `UNVERIFIED`).
+pub fn points_needed_for_tier(branch: &SkillBranchDesc, tier: usize) -> u32 {
+    branch
+        .tier_required_points(tier)
+        .saturating_sub(branch.points_spent())
+}
+
 /// Computes the [`TierLockPreview`] for whichever skill node (Action Skill or tree cell) is
 /// currently highlighted in `skills`, or `None` when unlocked (`UNVERIFIED`).
 pub fn selected_tier_lock_preview(skills: &MayaSkillTreeState) -> Option<TierLockPreview> {
@@ -708,6 +717,149 @@ pub fn format_rank_badge_html(rank: u8, bonus: u8, max_rank: u8) -> String {
         format!("<font color='#{}'><b>{}</b></font>", badge.hex_color, badge.text)
     } else {
         format!("<font color='#{}'>{}</font>", badge.hex_color, badge.text)
+    }
+}
+
+/// Formats a plain-text `+COM` boosted-rank breakdown (`"5 + 6 = 11/5"` when `base_rank >= 1`
+/// and `com_bonus > 0`, enforcing `MAX_BOOSTED_SKILL_RANK = 11` and the `#1368` base `>= 1` rule;
+/// `UNVERIFIED` host tooltip formatter).
+pub fn format_com_boosted_rank_plain(base_rank: u8, com_bonus: u8, max_rank: u8) -> String {
+    let max_display = max_rank.max(1);
+    if base_rank == 0 {
+        if com_bonus > 0 {
+            return format!("0/{max_display} (+{com_bonus} inactive; invest 1 point)");
+        }
+        return format!("0/{max_display}");
+    }
+    if com_bonus == 0 {
+        return format!("{base_rank}/{max_display}");
+    }
+    let total = base_rank
+        .saturating_add(com_bonus)
+        .min(crate::skill_effects::MAX_BOOSTED_SKILL_RANK);
+    let active_com = total.saturating_sub(base_rank);
+    if active_com == 0 {
+        format!("{base_rank}/{max_display}")
+    } else {
+        format!("{base_rank} + {active_com} = {total}/{max_display}")
+    }
+}
+
+/// Formats a Scaleform Flash HTML `+COM` boosted-rank tooltip accented with `#33FFFF` cyan when
+/// Class Mod points are active (`e.g. <font color='#33FFFF'>5 + 6 = 11/5</font>`; `UNVERIFIED`).
+pub fn format_com_boosted_rank_tooltip(base_rank: u8, com_bonus: u8, max_rank: u8) -> String {
+    let max_display = max_rank.max(1);
+    let plain = format_com_boosted_rank_plain(base_rank, com_bonus, max_display);
+    if base_rank >= 1 && com_bonus > 0 {
+        let total = base_rank
+            .saturating_add(com_bonus)
+            .min(crate::skill_effects::MAX_BOOSTED_SKILL_RANK);
+        if total > base_rank {
+            return format!(
+                "<font color='{SKILL_COLOR_CLASS_MOD}'><b>{}</b></font>",
+                escape_flash_html(&plain)
+            );
+        }
+    }
+    if base_rank == 0 && com_bonus > 0 {
+        return format!(
+            "<font color='{SKILL_COLOR_LOCKED}'>0/{max_display}</font> <font color='{SKILL_COLOR_CLASS_MOD}'>(+{com_bonus} inactive; invest 1 point)</font>"
+        );
+    }
+    let color = if base_rank >= max_display {
+        SKILL_COLOR_MAXED
+    } else if base_rank > 0 {
+        SKILL_COLOR_CURRENT
+    } else {
+        "#E6F2FA"
+    };
+    format!(
+        "<font color='{color}'>{}</font>",
+        escape_flash_html(&plain)
+    )
+}
+
+/// Live Maya Phaselock cooldown/duration summary card ready for tooltip or panel rendering
+/// (`UNVERIFIED` host UI card).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PhaselockSummaryCard {
+    pub title: &'static str,
+    pub duration_sec: f32,
+    pub base_duration_sec: f32,
+    pub cooldown_sec: f32,
+    pub base_cooldown_sec: f32,
+    pub thoughtlock_active: bool,
+    pub active_augments: Vec<&'static str>,
+    pub plain_summary: String,
+    pub flash_html: String,
+}
+
+fn format_tenths_sec(value: f32) -> String {
+    let safe = if value.is_finite() {
+        value.clamp(0.0, 999.9)
+    } else {
+        0.0
+    };
+    let tenths = (safe * 10.0 + 0.5) as u32;
+    format!("{}.{}s", tenths / 10, tenths % 10)
+}
+
+/// Builds a live [`PhaselockSummaryCard`] from `skills`, collecting effective duration, cooldown,
+/// active augments, plain summary, and Flash HTML (`UNVERIFIED`).
+pub fn build_phaselock_summary_card(skills: &MayaSkillTreeState) -> PhaselockSummaryCard {
+    let summary = compute_phaselock_preview_summary(skills);
+    let duration_sec = if summary.effective_duration_sec.is_finite() {
+        summary.effective_duration_sec.clamp(0.0, 999.9)
+    } else {
+        0.0
+    };
+    let cooldown_sec = if summary.effective_cooldown_sec.is_finite() {
+        summary.effective_cooldown_sec.clamp(0.0, 999.9)
+    } else {
+        0.0
+    };
+    let mut active_augments = Vec::new();
+    if summary.converge_active {
+        active_augments.push("Converge");
+    }
+    if summary.helios_rank > 0 {
+        active_augments.push("Helios");
+    }
+    if summary.ruin_active {
+        active_augments.push("Ruin");
+    }
+    if summary.sweet_release_rank > 0 {
+        active_augments.push("Sweet Release");
+    }
+    if summary.sub_sequence_rank > 0 {
+        active_augments.push("Sub-Sequence");
+    }
+    if summary.cloud_kill_active {
+        active_augments.push("Cloud Kill");
+    }
+    let dur_str = format_tenths_sec(duration_sec);
+    let cd_str = format_tenths_sec(cooldown_sec);
+    let plain_summary = if active_augments.is_empty() {
+        format!("{}: {} duration | {} cooldown", summary.label, dur_str, cd_str)
+    } else {
+        format!(
+            "{}: {} duration | {} cooldown [{}]",
+            summary.label,
+            dur_str,
+            cd_str,
+            active_augments.join(", ")
+        )
+    };
+    PhaselockSummaryCard {
+        title: summary.label,
+        duration_sec,
+        base_duration_sec: summary.base_duration_sec,
+        cooldown_sec,
+        base_cooldown_sec: summary.base_cooldown_sec,
+        thoughtlock_active: summary.thoughtlock_active,
+        active_augments,
+        plain_summary,
+        flash_html: format_phaselock_preview_html(skills),
     }
 }
 

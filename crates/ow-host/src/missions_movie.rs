@@ -543,9 +543,22 @@ pub struct MissionRewardPreview {
     pub credits: u32,
     pub eridium: u32,
     pub item: Option<MissionRewardItemPreview>,
+    /// Optional concise item summary tag (e.g. `"Rare Pistol"` or `"Unique Shield"`; `UNVERIFIED`).
+    pub item_summary_tag: Option<String>,
 }
 
 impl MissionRewardPreview {
+    /// Creates a reward preview from explicit `xp`, `cash`, and `eridium` amounts (`UNVERIFIED`).
+    pub const fn new(xp: u32, cash: u32, eridium: u32) -> Self {
+        Self {
+            xp,
+            credits: cash,
+            eridium,
+            item: None,
+            item_summary_tag: None,
+        }
+    }
+
     /// Constructs a reward preview from a [`MissionRecord`]'s XP and credit fields.
     pub const fn from_mission(mission: &MissionRecord) -> Self {
         Self {
@@ -553,7 +566,19 @@ impl MissionRewardPreview {
             credits: mission.credits,
             eridium: 0,
             item: None,
+            item_summary_tag: None,
         }
+    }
+
+    /// Cash reward alias matching [`Self::credits`].
+    pub const fn cash(&self) -> u32 {
+        self.credits
+    }
+
+    /// Sets the cash reward amount (`credits`).
+    pub const fn with_cash(mut self, cash: u32) -> Self {
+        self.credits = cash;
+        self
     }
 
     pub fn with_item(mut self, item: MissionRewardItemPreview) -> Self {
@@ -566,9 +591,56 @@ impl MissionRewardPreview {
         self
     }
 
-    /// True if any reward (XP, cash, Eridium, or item) is non-zero / present.
+    /// Sets an optional concise `item_summary_tag` (whitespace-only tags become `None`; `UNVERIFIED`).
+    pub fn with_item_summary_tag(mut self, tag: impl Into<String>) -> Self {
+        let raw = tag.into();
+        let trimmed = raw.trim();
+        self.item_summary_tag = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self
+    }
+
+    /// Returns the explicit `item_summary_tag` when present.
+    pub fn item_summary_tag(&self) -> Option<&str> {
+        self.item_summary_tag.as_deref()
+    }
+
+    /// Returns the explicit `item_summary_tag`, or synthesizes one from [`Self::item`] (`UNVERIFIED`).
+    pub fn resolved_item_summary_tag(&self) -> Option<String> {
+        if let Some(tag) = self.item_summary_tag.as_deref()
+            && !tag.trim().is_empty()
+        {
+            return Some(tag.trim().to_string());
+        }
+        self.item.as_ref().map(|item| {
+            let mut label = String::new();
+            if !item.rarity_name.trim().is_empty() {
+                label.push_str(item.rarity_name.trim());
+            }
+            if !item.item_type.trim().is_empty() {
+                if !label.is_empty() {
+                    label.push(' ');
+                }
+                label.push_str(item.item_type.trim());
+            } else if !item.title.trim().is_empty() {
+                if !label.is_empty() {
+                    label.push(' ');
+                }
+                label.push_str(item.title.trim());
+            }
+            label
+        })
+    }
+
+    /// True if any reward (XP, cash, Eridium, item, or summary tag) is non-zero / present.
     pub fn has_any_reward(&self) -> bool {
-        self.xp > 0 || self.credits > 0 || self.eridium > 0 || self.item.is_some()
+        self.xp > 0
+            || self.credits > 0
+            || self.eridium > 0
+            || self.item.is_some()
+            || self
+                .item_summary_tag
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty())
     }
 
     /// Formats the XP reward using the localized bundle template (`"%d XP"`).
@@ -608,6 +680,10 @@ impl MissionRewardPreview {
                 format!("{} {}", item.rarity_name.trim(), item.title.trim())
             };
             parts.push(format!("Item: {}", label.trim()));
+        } else if let Some(tag) = self.item_summary_tag.as_deref()
+            && !tag.trim().is_empty()
+        {
+            parts.push(format!("Item: {}", tag.trim()));
         }
         if parts.is_empty() {
             return "No Rewards".to_string();
@@ -660,6 +736,14 @@ impl MissionRewardPreview {
             lines.push(format!(
                 "ITEM: <font color=\"{color}\">{}</font>",
                 escape_flash_html(&safe_item)
+            ));
+        } else if let Some(tag) = self.item_summary_tag.as_deref()
+            && !tag.trim().is_empty()
+        {
+            let safe_tag = truncate_mission_text_word_safe(tag.trim(), max_chars);
+            lines.push(format!(
+                "ITEM: <font color=\"#A4E8F3\">{}</font>",
+                escape_flash_html(&safe_tag)
             ));
         }
         lines.join("\n")
@@ -1033,6 +1117,145 @@ pub fn format_objective_badge_html(obj: &MissionObjectiveRecord) -> String {
     } else {
         body
     }
+}
+
+/// Formatted single objective line separating completed vs optional presentation (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormattedObjectiveLine {
+    pub text: String,
+    pub html: String,
+    pub is_done: bool,
+    pub is_optional: bool,
+    pub progress_label: Option<String>,
+}
+
+/// Formats a [`MissionObjectiveRecord`] with clean visual separation between completed required,
+/// completed optional, active required, and active optional objectives (`UNVERIFIED` host styling).
+pub fn format_objective_entry(obj: &MissionObjectiveRecord) -> FormattedObjectiveLine {
+    let progress_label = (obj.count > 1).then(|| {
+        let clamped = if obj.done {
+            obj.count
+        } else {
+            obj.progress.min(obj.count)
+        };
+        format!("{clamped}/{}", obj.count)
+    });
+    let text = format_objective_badge_text(obj);
+    let color = if obj.done {
+        "#8A929A"
+    } else if obj.optional {
+        "#A4E8F3"
+    } else {
+        "#E6F2FA"
+    };
+    let badge_html = format_objective_badge_html(obj);
+    let status_prefix = if obj.done { "[DONE] " } else { "[ ] " };
+    let html = format!("<font color=\"{color}\">{status_prefix}{badge_html}</font>");
+    FormattedObjectiveLine {
+        text,
+        html,
+        is_done: obj.done,
+        is_optional: obj.optional,
+        progress_label,
+    }
+}
+
+/// Formats a list of objectives as a multi-line plain-text checklist (`UNVERIFIED`).
+pub fn format_objectives_block_text(objectives: &[MissionObjectiveRecord]) -> String {
+    objectives
+        .iter()
+        .map(|obj| format_objective_entry(obj).text)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Formats a list of objectives as a multi-line escaped Flash HTML checklist (`UNVERIFIED`).
+pub fn format_objectives_block_html(objectives: &[MissionObjectiveRecord]) -> String {
+    objectives
+        .iter()
+        .map(|obj| format_objective_entry(obj).html)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Chapter/map grouping of missions produced by [`group_missions_by_chapter_or_map`] (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissionChapterGroup {
+    pub group_label: String,
+    pub pinned_count: usize,
+    pub missions: Vec<MissionRecord>,
+}
+
+/// Pins a trackable mission inside `missions` by `id` (or case-insensitive `name`), clearing
+/// `tracked` on all other missions. Returns `None` without modifying existing pin state when no
+/// trackable mission matches (`UNVERIFIED`).
+pub fn pin_active_mission(missions: &mut [MissionRecord], mission_id: &str) -> Option<String> {
+    let needle = mission_id.trim();
+    if needle.is_empty() {
+        return None;
+    }
+    let target_idx = missions.iter().position(|m| {
+        (m.id == needle || m.name.eq_ignore_ascii_case(needle))
+            && mission_status_is_trackable(m.status)
+    })?;
+    let pinned_key = if missions[target_idx].id.is_empty() {
+        missions[target_idx].name.clone()
+    } else {
+        missions[target_idx].id.clone()
+    };
+    for (idx, m) in missions.iter_mut().enumerate() {
+        m.tracked = idx == target_idx;
+    }
+    Some(pinned_key)
+}
+
+/// Groups missions by chapter/map region label, prioritizing the group containing the pinned
+/// (`tracked`) mission first and sorting pinned -> TurnIn -> Active/RequiredDone -> Complete ->
+/// Failed inside each group (`UNVERIFIED` host grouping helper).
+pub fn group_missions_by_chapter_or_map(
+    missions: &[MissionRecord],
+    region_overrides: Option<&BTreeMap<String, String>>,
+    hide_completed: bool,
+) -> Vec<MissionChapterGroup> {
+    let mut order: Vec<String> = Vec::new();
+    let mut buckets: BTreeMap<String, Vec<MissionRecord>> = BTreeMap::new();
+    for m in missions {
+        if m.status == MissionStatus::NotStarted {
+            continue;
+        }
+        if hide_completed && m.status == MissionStatus::Complete {
+            continue;
+        }
+        let label = lookup_mission_region(m, region_overrides).to_string();
+        if !buckets.contains_key(&label) {
+            order.push(label.clone());
+        }
+        buckets.entry(label).or_default().push(m.clone());
+    }
+    let mut groups: Vec<MissionChapterGroup> = order
+        .into_iter()
+        .filter_map(|group_label| {
+            let mut members = buckets.remove(&group_label)?;
+            members.sort_by_key(|m| {
+                let status_rank = match m.status {
+                    MissionStatus::TurnIn => 0u8,
+                    MissionStatus::Active | MissionStatus::RequiredDone => 1u8,
+                    MissionStatus::Complete => 2u8,
+                    MissionStatus::Failed => 3u8,
+                    MissionStatus::NotStarted => 4u8,
+                };
+                (u8::from(!m.tracked), status_rank, m.source_index)
+            });
+            let pinned_count = members.iter().filter(|m| m.tracked).count();
+            Some(MissionChapterGroup {
+                group_label,
+                pinned_count,
+                missions: members,
+            })
+        })
+        .collect();
+    groups.sort_by_key(|g| u8::from(g.pinned_count == 0));
+    groups
 }
 
 /// Structured preview snapshot for the currently selected Mission Log entry, combining checklist,
@@ -1618,6 +1841,31 @@ impl MissionLogController {
             changed |= tabs.select_mission_index(sel_idx);
         }
         changed
+    }
+
+    /// Pins a trackable mission by ID (or case-insensitive title), bumping `revision` only when
+    /// tracking state changes (`UNVERIFIED`).
+    pub fn pin_mission_by_id(&mut self, mission_id: &str) -> Option<String> {
+        let prev_tracked: Vec<bool> = self.missions.iter().map(|m| m.tracked).collect();
+        let pinned = pin_active_mission(&mut self.missions, mission_id)?;
+        let changed = self
+            .missions
+            .iter()
+            .zip(prev_tracked.iter())
+            .any(|(m, was)| m.tracked != *was);
+        if changed {
+            self.bump_revision();
+        }
+        let _ = self.select_by_id(&pinned);
+        Some(pinned)
+    }
+
+    /// Groups missions by chapter/map region with the pinned mission's group first (`UNVERIFIED`).
+    pub fn grouped_by_map(
+        &self,
+        region_overrides: Option<&BTreeMap<String, String>>,
+    ) -> Vec<MissionChapterGroup> {
+        group_missions_by_chapter_or_map(&self.missions, region_overrides, self.filter_completed)
     }
 }
 
