@@ -233,6 +233,9 @@ impl ViewModelSway {
     /// Current camera-space sway `(pos_uu, [pitch, yaw, roll]_rad)` computed from `rotation_origin_offset`,
     /// `rotation_amt`, and `translation_amt` (**UNVERIFIED**).
     pub fn local_offset(&self) -> ([f32; 3], [f32; 3]) {
+        if !self.yaw_lead_rad.is_finite() || !self.pitch_lead_rad.is_finite() {
+            return ([0.0; 3], [0.0; 3]);
+        }
         if self.yaw_lead_rad.abs() < Self::REST_EPS && self.pitch_lead_rad.abs() < Self::REST_EPS {
             return ([0.0; 3], [0.0; 3]);
         }
@@ -393,6 +396,12 @@ impl FiringGlowImpulse {
         if !(dt.is_finite() && dt > 0.0) {
             return None;
         }
+        if !self.glow_impulse_scale.is_finite() || self.glow_impulse_scale < 0.0 {
+            self.glow_impulse_scale = 0.0;
+        }
+        if !self.decay_delay_remaining_s.is_finite() || self.decay_delay_remaining_s < 0.0 {
+            self.decay_delay_remaining_s = 0.0;
+        }
         if self.glow_impulse_scale > 0.0 {
             let decay_dt = if self.decay_delay_remaining_s > 0.0 {
                 if dt <= self.decay_delay_remaining_s {
@@ -419,7 +428,9 @@ impl FiringGlowImpulse {
             self.decay_delay_remaining_s = 0.0;
         }
         let next = self.compute_final_scale();
-        if (next - self.final_glow_scale).abs() >= GLOW_SCALE_UPDATE_EPS {
+        if !self.final_glow_scale.is_finite()
+            || (next - self.final_glow_scale).abs() >= GLOW_SCALE_UPDATE_EPS
+        {
             self.final_glow_scale = next;
             Some(next)
         } else {
@@ -429,7 +440,11 @@ impl FiringGlowImpulse {
 
     /// Current `p_EmissiveScale = BaseGlowScale * (1.0 + GlowImpulseScale)`.
     pub fn emissive_scale(&self) -> f32 {
-        self.final_glow_scale
+        if self.final_glow_scale.is_finite() && self.final_glow_scale >= 0.0 {
+            self.final_glow_scale
+        } else {
+            self.compute_final_scale()
+        }
     }
 
     /// Resets the firing glow impulse back to `base_glow_scale` (e.g. on weapon equip/switch).
@@ -3574,6 +3589,22 @@ impl MuzzleKickSpring {
         }
     }
 
+    /// Constructs a [`MuzzleKickSpring`] from an optional Borderlands 2 manufacturer string
+    /// (`"Bandit"`, `"Dahl"`, `"Hyperion"`, `"Jakobs"`, `"Maliwan"`, `"Tediore"`, `"Torgue"`,
+    /// `"Vladof"`; `UNVERIFIED` host gun-feel presentation).
+    pub fn for_manufacturer_name(class: WeaponViewmodelClass, manufacturer: Option<&str>) -> Self {
+        Self::new(class, WeaponManufacturerFeel::from_name(manufacturer))
+    }
+
+    /// ADS recoil attenuation floor for `manufacturer` (`0.85` Maliwan, `0.35` default;
+    /// `UNVERIFIED` host gun-feel presentation).
+    pub const fn manufacturer_ads_recoil_floor(manufacturer: WeaponManufacturerFeel) -> f32 {
+        match manufacturer {
+            WeaponManufacturerFeel::Maliwan => 0.85,
+            _ => 0.35,
+        }
+    }
+
     /// Injects one fired shot's muzzle kick impulse, damped cleanly during ADS by
     /// `ZoomedRecoilAnimScale` (`0.9` Maliwan, `0.1` default -> soft-clamped floor `0.35` so
     /// iron-sight shots remain crisp and tactile; `UNVERIFIED` host feel).
@@ -4202,6 +4233,64 @@ pub fn evaluate_equip_holster_pose(
     )
 }
 
+/// Evaluates a C1-smooth, near-plane-safe camera-space melee swing offset `(pos_uu, [pitch, yaw, roll]_rad)`
+/// across `melee_t in 0.0..=1.0` (exact `[0.0; 3]` at `<= 0.0`, `>= 1.0`, and non-finite inputs;
+/// **UNVERIFIED** host gun-feel curve).
+pub fn evaluate_melee_swing_pose(melee_t: f32) -> ([f32; 3], [f32; 3]) {
+    if !melee_t.is_finite() || melee_t <= 0.0 || melee_t >= 1.0 {
+        return ([0.0; 3], [0.0; 3]);
+    }
+    let (pos, rot) = ads_rig_camera_offset(WeaponFamily::Pistol, CombatViewmodelPose::new(0.0, melee_t, 0.0));
+    clamp_viewmodel_offset_near_plane_safe(pos, rot)
+}
+
+/// Evaluates a C1-smooth, near-plane-safe camera-space viewmodel offset `(pos_uu, [pitch, yaw, roll]_rad)`
+/// for Maya's Siren left-hand Phaselock cast (or miss fizzle), tilting the held weapon slightly right and
+/// downward while her left hand snaps forward to cast (`UNVERIFIED` host gun-feel curve).
+///
+/// Exact `[0.0; 3]` for non-finite inputs, `elapsed_sec <= 0.0`, `elapsed_sec >= duration_sec`, or
+/// non-positive `duration_sec`.
+pub fn evaluate_phaselock_cast_offset(
+    elapsed_sec: f64,
+    duration_sec: f64,
+    is_miss: bool,
+) -> ([f32; 3], [f32; 3]) {
+    let w = crate::anim::arms::phaselock_cast_envelope(
+        elapsed_sec,
+        duration_sec,
+        crate::anim::arms::PHASELOCK_BLEND_IN_SECS,
+        crate::anim::arms::PHASELOCK_BLEND_OUT_SECS,
+    );
+    if !(w.is_finite() && w > 1e-6) {
+        return ([0.0; 3], [0.0; 3]);
+    }
+    let wf = w as f32;
+    let notify = if is_miss {
+        crate::anim::arms::PHASELOCK_MISS_HAND_FX_NOTIFY_SECS
+    } else {
+        crate::anim::arms::PHASELOCK_CAST_HAND_FX_NOTIFY_SECS
+    };
+    let snap_window = if is_miss { 0.09 } else { 0.14 };
+    let dist = (elapsed_sec - notify).abs();
+    let snap = if dist < snap_window {
+        let u = (1.0 - dist / snap_window).clamp(0.0, 1.0);
+        (u * u * (3.0 - 2.0 * u)) as f32
+    } else { 0.0 };
+    let scale = if is_miss { 0.65 } else { 1.0 };
+    clamp_viewmodel_offset_near_plane_safe(
+        [
+            (-1.4 * wf + 0.6 * snap) * scale,
+            (2.4 * wf + 0.5 * snap) * scale,
+            (-2.0 * wf + 0.8 * snap) * scale,
+        ],
+        [
+            (-0.08 * wf + 0.06 * snap) * scale,
+            (0.07 * wf) * scale,
+            (0.14 * wf + 0.04 * snap) * scale,
+        ],
+    )
+}
+
 /// Distinct phase within a weapon reload animation curve (`UNVERIFIED` host presentation).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ReloadAnimPhase {
@@ -4360,12 +4449,14 @@ pub fn evaluate_ads_viewmodel_lerp(
     aspect: f32,
 ) -> AdsViewmodelLerpSample {
     let clean_blend = if ads_blend.is_finite() { ads_blend.clamp(0.0, 1.0) } else { 0.0 };
+    let clean_base_fov = if base_fov_deg.is_finite() { base_fov_deg.clamp(20.0, 140.0) } else { 90.0 };
+    let clean_zoom_fov = if zoom_fov_deg.is_finite() { zoom_fov_deg.clamp(10.0, 120.0) } else { clean_base_fov };
     let mut ads = AdsState::new(family);
-    ads.set_zoom_fov_deg(zoom_fov_deg);
+    ads.set_zoom_fov_deg(clean_zoom_fov);
     ads.blend = clean_blend;
     let smooth_blend = ads.smooth_blend();
     let eff_aspect = if aspect.is_finite() && aspect > 0.1 { aspect } else { 16.0 / 9.0 };
-    let effective_fov_deg = ads.effective_fov_deg_with_aspect(base_fov_deg, eff_aspect);
+    let effective_fov_deg = ads.effective_fov_deg_with_aspect(clean_base_fov, eff_aspect);
     let (pos_offset_uu, rot_offset_rad) =
         class_ads_framing_offset(WeaponViewmodelClass::from_family(family), clean_blend);
     let floor = VIEW_MODEL_LEADING_ZOOMED_SCALE;
@@ -5545,6 +5636,77 @@ impl WeaponVisualSlot {
         pos.iter().all(|c| c.is_finite()).then_some(pos)
     }
 
+    /// Computes this weapon's full world-space muzzle-flash anchor (position + unit barrel forward/up
+    /// axes + resolved socket name) via [`socket_world_affine`] on its cooked `"Muzzle"` / `*Muzzle`
+    /// socket when present, or a finite per-family barrel-tip fallback when no socket exists
+    /// (**UNVERIFIED** host approximation). Returns `None` if `weapon_world` is non-finite.
+    pub fn muzzle_flash_anchor(&self, weapon_world: &Affine) -> Option<MuzzleFlashAnchor> {
+        if !weapon_world.is_finite() {
+            return None;
+        }
+        let normalize_dir = |v: [f64; 3], fallback: [f32; 3]| -> [f32; 3] {
+            let len = sqrt_f64(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            if len.is_finite() && len > 1e-6 {
+                let out = [(v[0] / len) as f32, (v[1] / len) as f32, (v[2] / len) as f32];
+                if out.iter().all(|c| c.is_finite()) {
+                    return out;
+                }
+            }
+            fallback
+        };
+        // Weapon local -Y is barrel forward, +Z is barrel up.
+        let barrel_forward_world =
+            normalize_dir(weapon_world.direction([0.0, -1.0, 0.0]), [1.0, 0.0, 0.0]);
+        let barrel_up_world =
+            normalize_dir(weapon_world.direction([0.0, 0.0, 1.0]), [0.0, 0.0, 1.0]);
+
+        if let Some(muzzle) = self.find_muzzle_socket() {
+            let relative = Placement::new(
+                muzzle.socket.relative_location,
+                muzzle.socket.relative_rotation,
+                1.0,
+                muzzle.socket.relative_scale,
+            );
+            let pose = self.anim_pose.as_ref().unwrap_or(&self.bind_pose);
+            if let Some(world) = socket_world_affine(
+                &self.skeleton,
+                pose,
+                weapon_world,
+                &muzzle.socket.bone_name,
+                &relative,
+            ) {
+                let pos = [
+                    world.translation[0] as f32,
+                    world.translation[1] as f32,
+                    world.translation[2] as f32,
+                ];
+                if pos.iter().all(|c| c.is_finite()) {
+                    return Some(MuzzleFlashAnchor {
+                        world_pos_uu: pos,
+                        barrel_forward_world,
+                        barrel_up_world,
+                        socket_name: Some(muzzle.socket.socket_name.clone()),
+                        from_cooked_socket: true,
+                    });
+                }
+            }
+        }
+        let local_tip = muzzle_fallback_local_offset(self.family);
+        let pt = weapon_world.point([
+            f64::from(local_tip[0]),
+            f64::from(local_tip[1]),
+            f64::from(local_tip[2]),
+        ]);
+        let pos = [pt[0] as f32, pt[1] as f32, pt[2] as f32];
+        pos.iter().all(|c| c.is_finite()).then_some(MuzzleFlashAnchor {
+            world_pos_uu: pos,
+            barrel_forward_world,
+            barrel_up_world,
+            socket_name: None,
+            from_cooked_socket: false,
+        })
+    }
+
     /// Finds the active weapon's cooked shell ejection port socket (`"Shell"`, `"Eject"`,
     /// `"ShellEject"`, `"EjectionPort"`, case-insensitive exact or suffix/substring match on
     /// `"shell"`, `"eject"`, `"casing"`, excluding `"muzzle"`).
@@ -5629,6 +5791,44 @@ impl WeaponVisualSlot {
         let pos = [pt[0] as f32, pt[1] as f32, pt[2] as f32];
         pos.iter().all(|c| c.is_finite()).then_some(pos)
     }
+}
+
+/// Clean weapon-local (`-Y` barrel forward, `+X` right, `+Z` up) fallback muzzle-tip offset in uu
+/// when no cooked `Muzzle` / `*Muzzle` socket is present on the assembled Gestalt mesh
+/// (**UNVERIFIED** host approximation).
+pub const fn muzzle_fallback_local_offset(family: WeaponFamily) -> [f32; 3] {
+    match family {
+        WeaponFamily::Pistol => [0.0, -24.0, 5.0],
+        WeaponFamily::Smg => [0.0, -32.0, 5.0],
+        WeaponFamily::Shotgun => [0.0, -40.0, 5.5],
+        WeaponFamily::AssaultRifle => [0.0, -44.0, 5.5],
+        WeaponFamily::SniperRifle => [0.0, -56.0, 5.5],
+        WeaponFamily::Launcher => [0.0, -46.0, 6.0],
+    }
+}
+
+/// World-space muzzle-flash anchor resolved from a weapon's cooked `"Muzzle"` / `*Muzzle` socket
+/// (or near-plane-safe fallback) with unit barrel forward and up axes (**UNVERIFIED** host helper).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MuzzleFlashAnchor {
+    pub world_pos_uu: [f32; 3],
+    pub barrel_forward_world: [f32; 3],
+    pub barrel_up_world: [f32; 3],
+    pub socket_name: Option<String>,
+    pub from_cooked_socket: bool,
+}
+
+/// World-space elemental barrel-glow anchor pairing the active weapon's muzzle/barrel socket
+/// transform with its sanitized `p_EmissiveScale` and normalized `[0.0, 1.0]` glow intensity
+/// (**UNVERIFIED** host helper).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ElementalBarrelGlowAnchor {
+    pub world_pos_uu: [f32; 3],
+    pub barrel_forward_world: [f32; 3],
+    pub emissive_scale: f32,
+    pub glow_intensity_0_to_1: f32,
+    pub socket_name: Option<String>,
+    pub from_cooked_socket: bool,
 }
 
 /// Clean weapon-local (`-Y` barrel forward, `+X` right, `+Z` up) fallback shell ejection / vent
@@ -6302,6 +6502,9 @@ impl LoadoutVisuals {
     /// plane (`>= 16.0 uu` along camera forward) so muzzle flashes and tracers never clip, and
     /// falling back to an ADS-aware eye-forward offset when the socket or placement is unavailable.
     pub fn active_muzzle_world(&self, view: &ViewPose) -> [f32; 3] {
+        if !view.eye.iter().all(|c| c.is_finite()) {
+            return [0.0; 3];
+        }
         let [fwd, right, up] = rotator_axes(view.rotation);
         if let (Some(slot), Some(world)) = (self.active_slot(), self.last_weapon_world.as_ref())
             && let Some(mut pos) = slot.muzzle_world_position(world)
@@ -6323,11 +6526,74 @@ impl LoadoutVisuals {
         let ads = f64::from(self.combat_pose.sanitized().ads_blend);
         let right_off = 11.0 * (1.0 - ads);
         let up_off = -10.0 + 4.5 * ads;
-        [
+        let out = [
             view.eye[0] + (fwd[0] * 48.0 + right[0] * right_off + up[0] * up_off) as f32,
             view.eye[1] + (fwd[1] * 48.0 + right[1] * right_off + up[1] * up_off) as f32,
             view.eye[2] + (fwd[2] * 48.0 + right[2] * right_off + up[2] * up_off) as f32,
-        ]
+        ];
+        if out.iter().all(|c| c.is_finite()) { out } else { [0.0; 3] }
+    }
+
+    /// Computes the active weapon's full near-plane-safe world-space [`MuzzleFlashAnchor`]
+    /// (position `>= 16.0 uu` ahead of camera + unit barrel forward/up axes + socket metadata),
+    /// falling back cleanly to camera forward/up axes when no weapon placement is cached yet
+    /// (**UNVERIFIED** host helper).
+    pub fn active_muzzle_flash_anchor(&self, view: &ViewPose) -> MuzzleFlashAnchor {
+        let [fwd, _, up] = rotator_axes(view.rotation);
+        let cam_fwd = [fwd[0] as f32, fwd[1] as f32, fwd[2] as f32];
+        let cam_up = [up[0] as f32, up[1] as f32, up[2] as f32];
+        if view.eye.iter().all(|c| c.is_finite())
+            && let (Some(slot), Some(world)) = (self.active_slot(), self.last_weapon_world.as_ref())
+            && let Some(mut anchor) = slot.muzzle_flash_anchor(world)
+        {
+            let dx = f64::from(anchor.world_pos_uu[0] - view.eye[0]);
+            let dy = f64::from(anchor.world_pos_uu[1] - view.eye[1]);
+            let dz = f64::from(anchor.world_pos_uu[2] - view.eye[2]);
+            let fwd_dist = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
+            if fwd_dist.is_finite() && fwd_dist < 16.0 {
+                let push = 16.0 - fwd_dist;
+                anchor.world_pos_uu[0] += (fwd[0] * push) as f32;
+                anchor.world_pos_uu[1] += (fwd[1] * push) as f32;
+                anchor.world_pos_uu[2] += (fwd[2] * push) as f32;
+            }
+            if anchor.world_pos_uu.iter().all(|c| c.is_finite()) {
+                return anchor;
+            }
+        }
+        MuzzleFlashAnchor {
+            world_pos_uu: self.active_muzzle_world(view),
+            barrel_forward_world: if cam_fwd.iter().all(|c| c.is_finite()) { cam_fwd } else { [1.0, 0.0, 0.0] },
+            barrel_up_world: if cam_up.iter().all(|c| c.is_finite()) { cam_up } else { [0.0, 0.0, 1.0] },
+            socket_name: None,
+            from_cooked_socket: false,
+        }
+    }
+
+    /// Computes the active weapon's world-space [`ElementalBarrelGlowAnchor`], pairing
+    /// [`Self::active_muzzle_flash_anchor`] with its sanitized `p_EmissiveScale` and normalized
+    /// `[0.0, 1.0]` glow intensity driven by [`FiringGlowImpulse`] (**UNVERIFIED** host helper).
+    pub fn active_elemental_barrel_glow_anchor(&self, view: &ViewPose) -> ElementalBarrelGlowAnchor {
+        let muzzle = self.active_muzzle_flash_anchor(view);
+        let emissive_scale = sanitize_weapon_emissive_scale(self.glow_impulse.emissive_scale());
+        let cap = if self.glow_impulse.max_glow_impulse_scale.is_finite()
+            && self.glow_impulse.max_glow_impulse_scale > 1e-6
+        {
+            self.glow_impulse.max_glow_impulse_scale
+        } else {
+            MAX_GLOW_IMPULSE_SCALE
+        };
+        let raw_imp = if self.glow_impulse.glow_impulse_scale.is_finite()
+            && self.glow_impulse.glow_impulse_scale > 0.0
+        { self.glow_impulse.glow_impulse_scale } else { 0.0 };
+        let glow_intensity_0_to_1 = (raw_imp / cap).clamp(0.0, 1.0);
+        ElementalBarrelGlowAnchor {
+            world_pos_uu: muzzle.world_pos_uu,
+            barrel_forward_world: muzzle.barrel_forward_world,
+            emissive_scale,
+            glow_intensity_0_to_1,
+            socket_name: muzzle.socket_name,
+            from_cooked_socket: muzzle.from_cooked_socket,
+        }
     }
 
     /// Computes the active weapon's world-space shell ejection port position, resolving cooked
