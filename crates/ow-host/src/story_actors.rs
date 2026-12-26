@@ -6668,6 +6668,657 @@ impl StoryActorLayer {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Wave 21 #2 — Story NPC Idle Liveliness & Gaze/Gesture Schedule (UNVERIFIED)
+// ---------------------------------------------------------------------------
+
+/// Maximum step delta-time (seconds) accepted by [`NpcIdleScheduleController::step`] so frame
+/// hitches never skip cooldowns or snap head-turn angles (**UNVERIFIED** host clamp).
+pub const MAX_NPC_IDLE_STEP_DT_SEC: f32 = 0.25;
+
+/// Absolute anatomical head-turn yaw ceiling (degrees) matching `SkelControlLookAt` limits so NPC
+/// necks never twist backwards (**UNVERIFIED** host constraint).
+pub const NPC_IDLE_MAX_HEAD_YAW_DEG_CAP: f32 = 75.0;
+
+/// Absolute anatomical head-turn pitch ceiling (degrees) matching `SkelControlLookAt` limits
+/// (**UNVERIFIED** host constraint).
+pub const NPC_IDLE_MAX_HEAD_PITCH_DEG_CAP: f32 = 35.0;
+
+/// High-level idle liveliness state for stationary story NPCs in Sanctuary, Liar's Berg, and
+/// opening-campaign hubs (**UNVERIFIED** host behavior state machine).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NpcIdleBehaviorState {
+    /// Calm ambient breathing idle cycle.
+    IdleBreathing,
+    /// Attentive head/eye tracking toward a nearby player within engagement distance.
+    LookAtNearbyPlayer,
+    /// Occasional periodic ambient gesture (shift weight, glance, talk/emote).
+    AmbientGesture,
+    /// Shopkeeper wave/beckon when the player approaches a vendor counter (Marcus, Zed, Moxxi, Scooter).
+    ShopkeeperBeckon,
+    /// Workbench/console tinkering cycle when the player is away (Scooter, Tannis, Zed, Claptrap).
+    Tinkering,
+}
+
+impl NpcIdleBehaviorState {
+    /// Maps this idle behavior state to a clean [`StoryAnimRole`] fallback (`select_story_clip`
+    /// degrades gracefully to `Idle` when an archetype lacks a `Work` or `Talk` clip; **UNVERIFIED**).
+    pub fn recommended_anim_role(self) -> StoryAnimRole {
+        match self {
+            Self::IdleBreathing | Self::LookAtNearbyPlayer => StoryAnimRole::Idle,
+            Self::AmbientGesture | Self::ShopkeeperBeckon => StoryAnimRole::Talk,
+            Self::Tinkering => StoryAnimRole::Work,
+        }
+    }
+}
+
+/// Per-archetype tuning profile for [`NpcIdleScheduleController`], respecting `SkelControlLookAt`
+/// head yaw/pitch bounds and outer rear-cutoff angles so necks never twist backwards
+/// (**UNVERIFIED** host behavior heuristics).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NpcIdleLivelinessProfile {
+    pub archetype: StoryActorArchetype,
+    /// Distance (uu) within which the NPC notices and looks at a nearby player.
+    pub look_at_engage_dist_uu: f32,
+    /// Hysteresis distance (uu, `>= look_at_engage_dist_uu`) beyond which look-at disengages.
+    pub look_at_disengage_dist_uu: f32,
+    /// Distance (uu) within which shopkeepers trigger [`NpcIdleBehaviorState::ShopkeeperBeckon`]
+    /// (`0.0` for non-shopkeepers).
+    pub beckon_dist_uu: f32,
+    /// Whether this NPC enters [`NpcIdleBehaviorState::Tinkering`] when idle without a nearby player.
+    pub prefers_tinkering: bool,
+    /// Whether this NPC is a vendor/shopkeeper who beckons approaching players.
+    pub is_shopkeeper: bool,
+    /// Cooldown duration (seconds) between ambient gestures or shopkeeper beckons.
+    pub gesture_cooldown_sec: f32,
+    /// Active duration (seconds) of an [`NpcIdleBehaviorState::AmbientGesture`] or
+    /// [`NpcIdleBehaviorState::ShopkeeperBeckon`].
+    pub gesture_duration_sec: f32,
+    /// Active duration (seconds) of a [`NpcIdleBehaviorState::Tinkering`] work cycle.
+    pub tinker_cycle_sec: f32,
+    /// Calm breathing oscillation frequency (Hz).
+    pub breathing_hz: f32,
+    /// Maximum head-turn yaw (degrees, `0..=75`) respecting `SkelControlLookAt` bounds.
+    pub max_head_yaw_deg: f32,
+    /// Maximum head-turn pitch (degrees, `0..=35`) respecting `SkelControlLookAt` bounds.
+    pub max_head_pitch_deg: f32,
+    /// Rear cutoff angle (degrees, matching `SkelControlLookAtSpec::outer_max_angle_deg`): targets
+    /// behind this bearing smoothly return the head to neutral instead of twisting backwards.
+    pub outer_look_at_cutoff_deg: f32,
+    /// Maximum head-turn slew rate (degrees/sec) for smooth gaze tracking.
+    pub head_slew_deg_per_sec: f32,
+    /// Deterministic per-archetype phase seed so hub NPCs do not gesture in lockstep.
+    pub phase_seed: u32,
+}
+
+impl NpcIdleLivelinessProfile {
+    /// Returns the clean-room idle liveliness & gaze-clamp profile for `archetype`, covering all
+    /// 10 named story NPCs (Claptrap, Hammerlock, Marcus, Zed, Moxxi, Scooter, Roland, Lilith,
+    /// Tannis, Crazy Earl) plus a safe default for other archetypes (**UNVERIFIED**).
+    pub fn for_archetype(archetype: StoryActorArchetype) -> Self {
+        match archetype {
+            StoryActorArchetype::Claptrap => Self {
+                archetype,
+                look_at_engage_dist_uu: 520.0,
+                look_at_disengage_dist_uu: 620.0,
+                beckon_dist_uu: 0.0,
+                prefers_tinkering: true,
+                is_shopkeeper: false,
+                gesture_cooldown_sec: 7.5,
+                gesture_duration_sec: 2.8,
+                tinker_cycle_sec: 6.0,
+                breathing_hz: 0.34,
+                max_head_yaw_deg: 38.0,
+                max_head_pitch_deg: CLAPTRAP_LOOK_AT_MAX_PITCH_DEG,
+                outer_look_at_cutoff_deg: 105.0,
+                head_slew_deg_per_sec: 120.0,
+                phase_seed: 101,
+            },
+            StoryActorArchetype::SirHammerlock => Self {
+                archetype,
+                look_at_engage_dist_uu: 480.0,
+                look_at_disengage_dist_uu: 570.0,
+                beckon_dist_uu: 0.0,
+                prefers_tinkering: false,
+                is_shopkeeper: false,
+                gesture_cooldown_sec: 11.0,
+                gesture_duration_sec: 2.6,
+                tinker_cycle_sec: 0.0,
+                breathing_hz: 0.25,
+                max_head_yaw_deg: 55.0,
+                max_head_pitch_deg: 22.0,
+                outer_look_at_cutoff_deg: 95.0,
+                head_slew_deg_per_sec: 95.0,
+                phase_seed: 202,
+            },
+            StoryActorArchetype::Marcus => Self {
+                archetype,
+                look_at_engage_dist_uu: 500.0,
+                look_at_disengage_dist_uu: 600.0,
+                beckon_dist_uu: 380.0,
+                prefers_tinkering: false,
+                is_shopkeeper: true,
+                gesture_cooldown_sec: 9.0,
+                gesture_duration_sec: 3.0,
+                tinker_cycle_sec: 0.0,
+                breathing_hz: 0.27,
+                max_head_yaw_deg: 52.0,
+                max_head_pitch_deg: 20.0,
+                outer_look_at_cutoff_deg: 95.0,
+                head_slew_deg_per_sec: 105.0,
+                phase_seed: 303,
+            },
+            StoryActorArchetype::DrZed => Self {
+                archetype,
+                look_at_engage_dist_uu: 480.0,
+                look_at_disengage_dist_uu: 580.0,
+                beckon_dist_uu: 340.0,
+                prefers_tinkering: true,
+                is_shopkeeper: true,
+                gesture_cooldown_sec: 10.0,
+                gesture_duration_sec: 2.8,
+                tinker_cycle_sec: 7.5,
+                breathing_hz: 0.28,
+                max_head_yaw_deg: 54.0,
+                max_head_pitch_deg: 22.0,
+                outer_look_at_cutoff_deg: 95.0,
+                head_slew_deg_per_sec: 100.0,
+                phase_seed: 404,
+            },
+            StoryActorArchetype::Moxxi => Self {
+                archetype,
+                look_at_engage_dist_uu: 520.0,
+                look_at_disengage_dist_uu: 620.0,
+                beckon_dist_uu: 400.0,
+                prefers_tinkering: false,
+                is_shopkeeper: true,
+                gesture_cooldown_sec: 8.5,
+                gesture_duration_sec: 3.2,
+                tinker_cycle_sec: 0.0,
+                breathing_hz: 0.26,
+                max_head_yaw_deg: 58.0,
+                max_head_pitch_deg: 24.0,
+                outer_look_at_cutoff_deg: 100.0,
+                head_slew_deg_per_sec: 90.0,
+                phase_seed: 505,
+            },
+            StoryActorArchetype::Scooter => Self {
+                archetype,
+                look_at_engage_dist_uu: 500.0,
+                look_at_disengage_dist_uu: 600.0,
+                beckon_dist_uu: 360.0,
+                prefers_tinkering: true,
+                is_shopkeeper: true,
+                gesture_cooldown_sec: 8.0,
+                gesture_duration_sec: 2.9,
+                tinker_cycle_sec: 8.0,
+                breathing_hz: 0.31,
+                max_head_yaw_deg: 56.0,
+                max_head_pitch_deg: 24.0,
+                outer_look_at_cutoff_deg: 98.0,
+                head_slew_deg_per_sec: 115.0,
+                phase_seed: 606,
+            },
+            StoryActorArchetype::Roland => Self {
+                archetype,
+                look_at_engage_dist_uu: 520.0,
+                look_at_disengage_dist_uu: 620.0,
+                beckon_dist_uu: 0.0,
+                prefers_tinkering: false,
+                is_shopkeeper: false,
+                gesture_cooldown_sec: 12.0,
+                gesture_duration_sec: 2.5,
+                tinker_cycle_sec: 0.0,
+                breathing_hz: 0.24,
+                max_head_yaw_deg: 50.0,
+                max_head_pitch_deg: 20.0,
+                outer_look_at_cutoff_deg: 95.0,
+                head_slew_deg_per_sec: 95.0,
+                phase_seed: 707,
+            },
+            StoryActorArchetype::Lilith => Self {
+                archetype,
+                look_at_engage_dist_uu: 500.0,
+                look_at_disengage_dist_uu: 600.0,
+                beckon_dist_uu: 0.0,
+                prefers_tinkering: false,
+                is_shopkeeper: false,
+                gesture_cooldown_sec: 9.5,
+                gesture_duration_sec: 2.7,
+                tinker_cycle_sec: 0.0,
+                breathing_hz: 0.28,
+                max_head_yaw_deg: 58.0,
+                max_head_pitch_deg: 24.0,
+                outer_look_at_cutoff_deg: 100.0,
+                head_slew_deg_per_sec: 105.0,
+                phase_seed: 808,
+            },
+            StoryActorArchetype::Tannis => Self {
+                archetype,
+                look_at_engage_dist_uu: 420.0,
+                look_at_disengage_dist_uu: 510.0,
+                beckon_dist_uu: 0.0,
+                prefers_tinkering: true,
+                is_shopkeeper: false,
+                gesture_cooldown_sec: 10.5,
+                gesture_duration_sec: 2.6,
+                tinker_cycle_sec: 9.0,
+                breathing_hz: 0.29,
+                max_head_yaw_deg: 48.0,
+                max_head_pitch_deg: 22.0,
+                outer_look_at_cutoff_deg: 92.0,
+                head_slew_deg_per_sec: 100.0,
+                phase_seed: 909,
+            },
+            StoryActorArchetype::CrazyEarl => Self {
+                archetype,
+                look_at_engage_dist_uu: 320.0,
+                look_at_disengage_dist_uu: 390.0,
+                beckon_dist_uu: 0.0,
+                prefers_tinkering: false,
+                is_shopkeeper: false,
+                gesture_cooldown_sec: 13.0,
+                gesture_duration_sec: 2.2,
+                tinker_cycle_sec: 0.0,
+                breathing_hz: 0.30,
+                // Matches `default_look_at_controls_for_skeleton`: Crazy Earl sits behind his door
+                // slit with zero skeletal neck twist.
+                max_head_yaw_deg: 0.0,
+                max_head_pitch_deg: 0.0,
+                outer_look_at_cutoff_deg: 85.0,
+                head_slew_deg_per_sec: 60.0,
+                phase_seed: 1010,
+            },
+            other => Self {
+                archetype: other,
+                look_at_engage_dist_uu: 440.0,
+                look_at_disengage_dist_uu: 520.0,
+                beckon_dist_uu: 0.0,
+                prefers_tinkering: false,
+                is_shopkeeper: false,
+                gesture_cooldown_sec: 12.0,
+                gesture_duration_sec: 2.4,
+                tinker_cycle_sec: 0.0,
+                breathing_hz: 0.26,
+                max_head_yaw_deg: 50.0,
+                max_head_pitch_deg: 20.0,
+                outer_look_at_cutoff_deg: 95.0,
+                head_slew_deg_per_sec: 90.0,
+                phase_seed: 1111,
+            },
+        }
+    }
+
+    /// Returns a strictly finite, bounded copy of this profile (preserving anatomical neck-clamp
+    /// ceilings and hysteresis ordering).
+    pub fn sanitized(self) -> Self {
+        let def = Self::for_archetype(self.archetype);
+        let finite_or = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        let engage = finite_or(self.look_at_engage_dist_uu, def.look_at_engage_dist_uu)
+            .clamp(50.0, 2000.0);
+        let disengage = finite_or(self.look_at_disengage_dist_uu, def.look_at_disengage_dist_uu)
+            .clamp(engage, 2400.0);
+        let beckon = if self.is_shopkeeper { finite_or(self.beckon_dist_uu, def.beckon_dist_uu).clamp(0.0, engage) } else { 0.0 };
+        Self {
+            archetype: self.archetype,
+            look_at_engage_dist_uu: engage,
+            look_at_disengage_dist_uu: disengage,
+            beckon_dist_uu: beckon,
+            prefers_tinkering: self.prefers_tinkering,
+            is_shopkeeper: self.is_shopkeeper,
+            gesture_cooldown_sec: finite_or(self.gesture_cooldown_sec, def.gesture_cooldown_sec)
+                .clamp(1.0, 60.0),
+            gesture_duration_sec: finite_or(self.gesture_duration_sec, def.gesture_duration_sec)
+                .clamp(0.4, 15.0),
+            tinker_cycle_sec: if self.prefers_tinkering { finite_or(self.tinker_cycle_sec, 6.0).clamp(1.0, 45.0) } else { 0.0 },
+            breathing_hz: finite_or(self.breathing_hz, def.breathing_hz).clamp(0.05, 1.5),
+            max_head_yaw_deg: finite_or(self.max_head_yaw_deg, def.max_head_yaw_deg)
+                .clamp(0.0, NPC_IDLE_MAX_HEAD_YAW_DEG_CAP),
+            max_head_pitch_deg: finite_or(self.max_head_pitch_deg, def.max_head_pitch_deg)
+                .clamp(0.0, NPC_IDLE_MAX_HEAD_PITCH_DEG_CAP),
+            outer_look_at_cutoff_deg: finite_or(
+                self.outer_look_at_cutoff_deg,
+                def.outer_look_at_cutoff_deg,
+            )
+            .clamp(45.0, 125.0),
+            head_slew_deg_per_sec: finite_or(
+                self.head_slew_deg_per_sec,
+                def.head_slew_deg_per_sec,
+            )
+            .clamp(10.0, 360.0),
+            phase_seed: self.phase_seed,
+        }
+    }
+}
+
+/// Evaluated clamped head-turn gaze angles for an idle story NPC (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct NpcIdleGazeAngles {
+    /// Clamped local head yaw (degrees, within `[-max_head_yaw_deg, +max_head_yaw_deg]`).
+    pub yaw_deg: f32,
+    /// Clamped local head pitch (degrees, within `[-max_head_pitch_deg, +max_head_pitch_deg]`).
+    pub pitch_deg: f32,
+    /// Smooth look-at blend weight in `[0.0, 1.0]`.
+    pub weight_01: f32,
+    /// `true` when the player is behind the NPC beyond `outer_look_at_cutoff_deg` (causing head
+    /// gaze to return safely to neutral so the neck never twists backwards).
+    pub target_behind_actor: bool,
+}
+
+/// Computes deterministic, `SkelControlLookAt`-bounded head gaze angles from `actor_pos_uu`
+/// (facing `actor_yaw_rad`) toward `target_pos_uu` (**UNVERIFIED** host helper).
+///
+/// Targets behind `profile.outer_look_at_cutoff_deg` or non-finite inputs cleanly return neutral
+/// `(0.0, 0.0)` with `weight_01 == 0.0` so necks never twist backwards.
+pub fn compute_clamped_head_gaze(
+    actor_pos_uu: [f32; 3],
+    actor_yaw_rad: f32,
+    target_pos_uu: [f32; 3],
+    profile: &NpcIdleLivelinessProfile,
+) -> NpcIdleGazeAngles {
+    let p = profile.sanitized();
+    if !actor_pos_uu.iter().all(|v| v.is_finite())
+        || !target_pos_uu.iter().all(|v| v.is_finite())
+        || !actor_yaw_rad.is_finite()
+    {
+        return NpcIdleGazeAngles::default();
+    }
+    let dx = f64::from(target_pos_uu[0]) - f64::from(actor_pos_uu[0]);
+    let dy = f64::from(target_pos_uu[1]) - f64::from(actor_pos_uu[1]);
+    let dz = f64::from(target_pos_uu[2]) - f64::from(actor_pos_uu[2]);
+    let horiz = sqrt_f64(dx * dx + dy * dy);
+    if !horiz.is_finite() || horiz < 1.0 {
+        return NpcIdleGazeAngles::default();
+    }
+
+    let target_yaw = atan2_f64(dy, dx);
+    let mut rel_yaw = (target_yaw - f64::from(actor_yaw_rad)).rem_euclid(std::f64::consts::TAU);
+    if rel_yaw > std::f64::consts::PI {
+        rel_yaw -= std::f64::consts::TAU;
+    }
+    let rel_yaw_deg = rel_yaw.to_degrees() as f32;
+    if !rel_yaw_deg.is_finite() || rel_yaw_deg.abs() > p.outer_look_at_cutoff_deg {
+        return NpcIdleGazeAngles {
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            weight_01: 0.0,
+            target_behind_actor: true,
+        };
+    }
+
+    if p.max_head_yaw_deg <= 0.0 && p.max_head_pitch_deg <= 0.0 {
+        return NpcIdleGazeAngles {
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            weight_01: 0.0,
+            target_behind_actor: false,
+        };
+    }
+
+    let rel_pitch_deg = atan2_f64(dz, horiz).to_degrees() as f32;
+    let clamped_yaw = rel_yaw_deg.clamp(-p.max_head_yaw_deg, p.max_head_yaw_deg);
+    let clamped_pitch = if rel_pitch_deg.is_finite() { rel_pitch_deg.clamp(-p.max_head_pitch_deg, p.max_head_pitch_deg) } else { 0.0 };
+
+    NpcIdleGazeAngles {
+        yaw_deg: clamped_yaw,
+        pitch_deg: clamped_pitch,
+        weight_01: 1.0,
+        target_behind_actor: false,
+    }
+}
+
+/// Deterministic, finite-guarded idle liveliness & gaze/gesture schedule controller for a story
+/// NPC (**UNVERIFIED** host behavior controller).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NpcIdleScheduleController {
+    profile: NpcIdleLivelinessProfile,
+    state: NpcIdleBehaviorState,
+    state_elapsed_sec: f32,
+    gesture_cooldown_rem_sec: f32,
+    total_elapsed_sec: f32,
+    gaze: NpcIdleGazeAngles,
+    breathing_phase_01: f32,
+    transition_count: u64,
+}
+
+impl NpcIdleScheduleController {
+    /// Creates a new controller initialized with the canonical [`NpcIdleLivelinessProfile`] for
+    /// `archetype`.
+    pub fn new(archetype: StoryActorArchetype) -> Self {
+        Self::with_profile(NpcIdleLivelinessProfile::for_archetype(archetype))
+    }
+
+    /// Creates a new controller using a custom sanitized [`NpcIdleLivelinessProfile`].
+    pub fn with_profile(profile: NpcIdleLivelinessProfile) -> Self {
+        let p = profile.sanitized();
+        // Deterministic initial cooldown staggered by `phase_seed` so hub NPCs never gesture in lockstep.
+        let stagger = ((p.phase_seed % 7) as f32) / 10.0;
+        let initial_cooldown = (p.gesture_cooldown_sec * (0.35 + stagger)).clamp(0.5, p.gesture_cooldown_sec);
+        let initial_state = if p.prefers_tinkering {
+            NpcIdleBehaviorState::Tinkering
+        } else {
+            NpcIdleBehaviorState::IdleBreathing
+        };
+        Self {
+            profile: p,
+            state: initial_state,
+            state_elapsed_sec: 0.0,
+            gesture_cooldown_rem_sec: initial_cooldown,
+            total_elapsed_sec: 0.0,
+            gaze: NpcIdleGazeAngles::default(),
+            breathing_phase_01: 0.5,
+            transition_count: 0,
+        }
+    }
+
+    pub fn state(&self) -> NpcIdleBehaviorState {
+        self.state
+    }
+
+    pub fn profile(&self) -> &NpcIdleLivelinessProfile {
+        &self.profile
+    }
+
+    pub fn gaze(&self) -> NpcIdleGazeAngles {
+        self.gaze
+    }
+
+    pub fn breathing_phase_01(&self) -> f32 {
+        self.breathing_phase_01
+    }
+
+    pub fn gesture_cooldown_remaining_sec(&self) -> f32 {
+        self.gesture_cooldown_rem_sec
+    }
+
+    pub fn transition_count(&self) -> u64 {
+        self.transition_count
+    }
+
+    fn set_state(&mut self, next: NpcIdleBehaviorState) {
+        if self.state != next {
+            self.state = next;
+            self.state_elapsed_sec = 0.0;
+            self.transition_count = self.transition_count.saturating_add(1);
+        }
+    }
+
+    /// Advances the NPC idle behavior state machine and slews clamped head gaze by `dt_sec`
+    /// (**UNVERIFIED** host schedule).
+    ///
+    /// Strictly NaN/Inf/zero-dt safe: non-finite or `<= 0.0` `dt_sec` leaves state intact and
+    /// guarantees finite outputs; non-finite player positions are treated as absent.
+    pub fn step(
+        &mut self,
+        dt_sec: f32,
+        actor_pos_uu: [f32; 3],
+        actor_yaw_rad: f32,
+        player_pos_uu: Option<[f32; 3]>,
+    ) -> NpcIdleBehaviorState {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return self.state;
+        }
+        let dt = dt_sec.min(MAX_NPC_IDLE_STEP_DT_SEC);
+        self.total_elapsed_sec = (self.total_elapsed_sec + dt).rem_euclid(86_400.0);
+        self.state_elapsed_sec += dt;
+        self.gesture_cooldown_rem_sec = (self.gesture_cooldown_rem_sec - dt).max(0.0);
+
+        let breath_wave = sin_f64(
+            f64::from(self.total_elapsed_sec)
+                * std::f64::consts::TAU
+                * f64::from(self.profile.breathing_hz),
+        );
+        self.breathing_phase_01 = ((0.5 + 0.5 * breath_wave) as f32).clamp(0.0, 1.0);
+
+        let actor_valid = actor_pos_uu.iter().all(|v| v.is_finite()) && actor_yaw_rad.is_finite();
+        let valid_player = if actor_valid {
+            player_pos_uu.filter(|p| p.iter().all(|v| v.is_finite()))
+        } else {
+            None
+        };
+
+        let (player_dist_uu, desired_gaze) = if let Some(p_pos) = valid_player {
+            let d = dist_3d_f64(actor_pos_uu, p_pos) as f32;
+            let raw_gaze = compute_clamped_head_gaze(actor_pos_uu, actor_yaw_rad, p_pos, &self.profile);
+            (if d.is_finite() { Some(d) } else { None }, raw_gaze)
+        } else {
+            (None, NpcIdleGazeAngles::default())
+        };
+
+        let was_looking = matches!(
+            self.state,
+            NpcIdleBehaviorState::LookAtNearbyPlayer | NpcIdleBehaviorState::ShopkeeperBeckon
+        );
+        let look_threshold = if was_looking {
+            self.profile.look_at_disengage_dist_uu
+        } else {
+            self.profile.look_at_engage_dist_uu
+        };
+        let player_in_look_range = player_dist_uu.is_some_and(|d| d <= look_threshold);
+        let player_in_beckon_range = self.profile.is_shopkeeper
+            && self.profile.beckon_dist_uu > 0.0
+            && !desired_gaze.target_behind_actor
+            && player_dist_uu.is_some_and(|d| d <= self.profile.beckon_dist_uu);
+
+        // State machine transitions.
+        match self.state {
+            NpcIdleBehaviorState::ShopkeeperBeckon => {
+                if self.state_elapsed_sec >= self.profile.gesture_duration_sec || !player_in_look_range
+                {
+                    self.gesture_cooldown_rem_sec = self.profile.gesture_cooldown_sec;
+                    if player_in_look_range {
+                        self.set_state(NpcIdleBehaviorState::LookAtNearbyPlayer);
+                    } else if self.profile.prefers_tinkering {
+                        self.set_state(NpcIdleBehaviorState::Tinkering);
+                    } else {
+                        self.set_state(NpcIdleBehaviorState::IdleBreathing);
+                    }
+                }
+            }
+            NpcIdleBehaviorState::AmbientGesture => {
+                if player_in_beckon_range && self.gesture_cooldown_rem_sec <= 0.0 {
+                    self.set_state(NpcIdleBehaviorState::ShopkeeperBeckon);
+                } else if self.state_elapsed_sec >= self.profile.gesture_duration_sec {
+                    self.gesture_cooldown_rem_sec = self.profile.gesture_cooldown_sec;
+                    if player_in_look_range {
+                        self.set_state(NpcIdleBehaviorState::LookAtNearbyPlayer);
+                    } else if self.profile.prefers_tinkering {
+                        self.set_state(NpcIdleBehaviorState::Tinkering);
+                    } else {
+                        self.set_state(NpcIdleBehaviorState::IdleBreathing);
+                    }
+                }
+            }
+            NpcIdleBehaviorState::LookAtNearbyPlayer => {
+                if !player_in_look_range {
+                    if self.profile.prefers_tinkering {
+                        self.set_state(NpcIdleBehaviorState::Tinkering);
+                    } else {
+                        self.set_state(NpcIdleBehaviorState::IdleBreathing);
+                    }
+                } else if player_in_beckon_range && self.gesture_cooldown_rem_sec <= 0.0 {
+                    self.set_state(NpcIdleBehaviorState::ShopkeeperBeckon);
+                } else if !self.profile.is_shopkeeper && self.gesture_cooldown_rem_sec <= 0.0 {
+                    self.set_state(NpcIdleBehaviorState::AmbientGesture);
+                }
+            }
+            NpcIdleBehaviorState::Tinkering => {
+                if player_in_beckon_range && self.gesture_cooldown_rem_sec <= 0.0 {
+                    self.set_state(NpcIdleBehaviorState::ShopkeeperBeckon);
+                } else if player_in_look_range {
+                    self.set_state(NpcIdleBehaviorState::LookAtNearbyPlayer);
+                } else if self.profile.tinker_cycle_sec > 0.0
+                    && self.state_elapsed_sec >= self.profile.tinker_cycle_sec
+                {
+                    if self.gesture_cooldown_rem_sec <= 0.0 {
+                        self.set_state(NpcIdleBehaviorState::AmbientGesture);
+                    } else {
+                        self.set_state(NpcIdleBehaviorState::IdleBreathing);
+                    }
+                }
+            }
+            NpcIdleBehaviorState::IdleBreathing => {
+                if player_in_beckon_range && self.gesture_cooldown_rem_sec <= 0.0 {
+                    self.set_state(NpcIdleBehaviorState::ShopkeeperBeckon);
+                } else if player_in_look_range {
+                    self.set_state(NpcIdleBehaviorState::LookAtNearbyPlayer);
+                } else if self.gesture_cooldown_rem_sec <= 0.0 {
+                    self.set_state(NpcIdleBehaviorState::AmbientGesture);
+                } else if self.profile.prefers_tinkering
+                    && self.state_elapsed_sec >= (self.profile.gesture_cooldown_sec * 0.45).max(1.5)
+                {
+                    self.set_state(NpcIdleBehaviorState::Tinkering);
+                }
+            }
+        }
+
+        // Smoothly slew head-turn yaw/pitch and look-at weight within anatomical bounds.
+        let active_target = if player_in_look_range && !desired_gaze.target_behind_actor {
+            desired_gaze
+        } else {
+            NpcIdleGazeAngles {
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+                weight_01: 0.0,
+                target_behind_actor: desired_gaze.target_behind_actor,
+            }
+        };
+        let max_step = self.profile.head_slew_deg_per_sec * dt;
+        let slew = |cur: f32, tgt: f32, step: f32| -> f32 {
+            let delta = tgt - cur;
+            if !delta.is_finite() { return 0.0; }
+            if delta.abs() <= step { tgt } else { cur + delta.signum() * step }
+        };
+        let next_yaw = slew(self.gaze.yaw_deg, active_target.yaw_deg, max_step)
+            .clamp(-self.profile.max_head_yaw_deg, self.profile.max_head_yaw_deg);
+        let next_pitch = slew(self.gaze.pitch_deg, active_target.pitch_deg, max_step)
+            .clamp(-self.profile.max_head_pitch_deg, self.profile.max_head_pitch_deg);
+        let weight_rate = 3.5 * dt;
+        let next_weight = slew(self.gaze.weight_01, active_target.weight_01, weight_rate)
+            .clamp(0.0, 1.0);
+
+        self.gaze = NpcIdleGazeAngles {
+            yaw_deg: next_yaw,
+            pitch_deg: next_pitch,
+            weight_01: next_weight,
+            target_behind_actor: active_target.target_behind_actor,
+        };
+
+        self.state
+    }
+
+    /// Applies the controller's recommended idle/work/talk animation role to a stationary
+    /// [`StoryActorDrawInstance`] without overriding locomotion or combat roles (**UNVERIFIED**).
+    pub fn apply_to_draw_instance(&self, inst: &mut StoryActorDrawInstance) {
+        if matches!(
+            inst.anim_role,
+            StoryAnimRole::Idle | StoryAnimRole::Work | StoryAnimRole::Talk
+        ) {
+            inst.anim_role = self.state.recommended_anim_role();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Mutex;
