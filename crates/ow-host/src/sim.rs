@@ -981,7 +981,7 @@ impl Simulation for StubWorld {
                 self.viewport = (width, height);
             }
         }
-        self.step += 1;
+        self.step = self.step.saturating_add(1);
         self.sim_time = self.sim_time.saturating_add(real_dt);
         Ok(Snapshot {
             step: self.step,
@@ -1079,6 +1079,21 @@ impl Simulation for StubWorld {
             ..Snapshot::default()
         })
     }
+}
+
+/// Clamps a `Duration` frame step safely against `max_dt` (returns `Duration::ZERO` when
+/// `max_dt` is zero; **UNVERIFIED** host guard).
+pub fn clamp_step_dt(real_dt: Duration, max_dt: Duration) -> Duration {
+    real_dt.min(max_dt)
+}
+
+/// Sanitizes an `f32` simulation delta against non-finite (`NaN`/`±inf`), negative, or
+/// excessively large values (**UNVERIFIED** host guard).
+pub fn sanitize_dt_secs(dt_sec: f32, max_dt_sec: f32) -> f32 {
+    if !dt_sec.is_finite() || dt_sec <= 0.0 || !max_dt_sec.is_finite() || max_dt_sec <= 0.0 {
+        return 0.0;
+    }
+    dt_sec.min(max_dt_sec)
 }
 
 // The message types must stay `Send` (D18): checked at compile time.

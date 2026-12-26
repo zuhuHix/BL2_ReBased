@@ -62,6 +62,264 @@ pub const SYNTHETIC_HUD_SWF_PATH: &str = "ow_host_synthetic_hud.swf";
 /// Environment variable checked first when auto-discovering the Borderlands 2 install.
 pub const INSTALL_ENV_VAR: &str = "OPENWILLOW_BL2";
 
+/// Default simulation step budget for automated headless first-hour slice checks
+/// (**UNVERIFIED** host automation guard against infinite loops).
+pub const DEFAULT_SLICE_STEP_BUDGET: u64 = 10_000;
+
+/// Strict upper bound on simulation step budgets accepted by [`clamp_step_budget`]
+/// (**UNVERIFIED** host automation guard against runaway/overflowing runs).
+pub const MAX_SLICE_STEP_BUDGET: u64 = 100_000;
+
+/// Clamps a requested headless simulation step budget into `1..=MAX_SLICE_STEP_BUDGET`
+/// (`0` selects [`DEFAULT_SLICE_STEP_BUDGET`]; **UNVERIFIED** host automation guard).
+pub const fn clamp_step_budget(requested: u64) -> u64 {
+    if requested == 0 {
+        DEFAULT_SLICE_STEP_BUDGET
+    } else if requested > MAX_SLICE_STEP_BUDGET {
+        MAX_SLICE_STEP_BUDGET
+    } else {
+        requested
+    }
+}
+
+/// Canonical first-hour chapters tracked by [`FirstHourSliceChecklist`]
+/// (**UNVERIFIED** host headless readiness summary; `AGENTS.md` rules 1 & 7).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum FirstHourChapter {
+    /// Chapter 1: Windshear Waste (`Glacial_P`).
+    Chapter1Glacial,
+    /// Chapter 2: Southern Shelf (`SouthernShelf_P`).
+    Chapter2SouthernShelf,
+    /// Chapter 3: Three Horns Divide (`Ice_P`).
+    Chapter3ThreeHorns,
+    /// Chapter 4: Sanctuary vertical slice (`Sanctuary_P`).
+    Chapter4Sanctuary,
+}
+
+impl FirstHourChapter {
+    /// All four first-hour chapters in campaign order.
+    pub const ALL: [FirstHourChapter; 4] = [
+        Self::Chapter1Glacial,
+        Self::Chapter2SouthernShelf,
+        Self::Chapter3ThreeHorns,
+        Self::Chapter4Sanctuary,
+    ];
+
+    /// 0-based index into [`FirstHourSliceChecklist::chapters`].
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Chapter1Glacial => 0,
+            Self::Chapter2SouthernShelf => 1,
+            Self::Chapter3ThreeHorns => 2,
+            Self::Chapter4Sanctuary => 3,
+        }
+    }
+
+    /// 1-based chapter number (`1..=4`).
+    pub const fn number(self) -> u8 {
+        (self.index() as u8) + 1
+    }
+
+    /// Cooked package map key for this chapter.
+    pub const fn map_key(self) -> &'static str {
+        match self {
+            Self::Chapter1Glacial => "Glacial_P",
+            Self::Chapter2SouthernShelf => "SouthernShelf_P",
+            Self::Chapter3ThreeHorns => "Ice_P",
+            Self::Chapter4Sanctuary => "Sanctuary_P",
+        }
+    }
+
+    /// Short own-words chapter label (zero verbatim game prose; `AGENTS.md` rule 1).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Chapter1Glacial => "Chapter 1: Glacial_P opening",
+            Self::Chapter2SouthernShelf => "Chapter 2: SouthernShelf_P progression",
+            Self::Chapter3ThreeHorns => "Chapter 3: Ice_P transition",
+            Self::Chapter4Sanctuary => "Chapter 4: Sanctuary_P living slice",
+        }
+    }
+}
+
+/// Strictly typed pass/fail diagnostic entry for one chapter of [`FirstHourSliceChecklist`]
+/// (**UNVERIFIED** host headless readiness summary).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChapterReadinessEntry {
+    pub chapter: FirstHourChapter,
+    pub passed: bool,
+    pub step_count: u64,
+    pub step_budget: u64,
+    pub within_budget: bool,
+    pub detail: String,
+    pub blockers: Vec<String>,
+}
+
+/// Multi-chapter headless verification summary across Chapters 1-4 (`Glacial_P`,
+/// `SouthernShelf_P`, `Ice_P`, `Sanctuary_P`) with bounded step budgets and optional
+/// [`crate::sanctuary_slice::SanctuaryLivingSliceCheck`] detail (**UNVERIFIED** host summary).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FirstHourSliceChecklist {
+    pub step_budget: u64,
+    pub chapters: [ChapterReadinessEntry; 4],
+    pub sanctuary_living: Option<crate::sanctuary_slice::SanctuaryLivingSliceCheck>,
+}
+
+impl Default for FirstHourSliceChecklist {
+    fn default() -> Self {
+        Self::new(DEFAULT_SLICE_STEP_BUDGET)
+    }
+}
+
+impl FirstHourSliceChecklist {
+    /// Creates a pending checklist with `step_budget` clamped via [`clamp_step_budget`].
+    pub fn new(step_budget: u64) -> Self {
+        let clamped = clamp_step_budget(step_budget);
+        let chapters = FirstHourChapter::ALL.map(|chapter| ChapterReadinessEntry {
+            chapter,
+            passed: false,
+            step_count: 0,
+            step_budget: clamped,
+            within_budget: true,
+            detail: "not evaluated".to_string(),
+            blockers: Vec::new(),
+        });
+        Self {
+            step_budget: clamped,
+            chapters,
+            sanctuary_living: None,
+        }
+    }
+
+    /// Records the result for `chapter`, failing strictly if `step_count > self.step_budget`.
+    pub fn set_chapter_result(
+        &mut self,
+        chapter: FirstHourChapter,
+        passed: bool,
+        step_count: u64,
+        detail: impl Into<String>,
+        mut blockers: Vec<String>,
+    ) {
+        let within_budget = step_count <= self.step_budget;
+        if !within_budget {
+            blockers.push(format!(
+                "step budget exceeded ({step_count} > {})",
+                self.step_budget
+            ));
+        }
+        let effective_passed = passed && within_budget && blockers.is_empty();
+        self.chapters[chapter.index()] = ChapterReadinessEntry {
+            chapter,
+            passed: effective_passed,
+            step_count,
+            step_budget: self.step_budget,
+            within_budget,
+            detail: detail.into(),
+            blockers,
+        };
+    }
+
+    /// Attaches a [`crate::sanctuary_slice::SanctuaryLivingSliceCheck`] and updates
+    /// [`FirstHourChapter::Chapter4Sanctuary`] from its strictly typed diagnostics.
+    pub fn set_sanctuary_living(
+        &mut self,
+        check: crate::sanctuary_slice::SanctuaryLivingSliceCheck,
+        step_count: u64,
+    ) {
+        let blockers: Vec<String> = check
+            .evaluate()
+            .into_iter()
+            .filter(|r| !r.passed)
+            .map(|r| format!("{}: {}", r.item.id(), r.detail))
+            .collect();
+        let passed = check.all_passed();
+        let detail = check.summary_line();
+        self.sanctuary_living = Some(check);
+        self.set_chapter_result(
+            FirstHourChapter::Chapter4Sanctuary,
+            passed,
+            step_count,
+            detail,
+            blockers,
+        );
+    }
+
+    /// Builder variant of [`Self::set_sanctuary_living`].
+    pub fn with_sanctuary_living(
+        mut self,
+        check: crate::sanctuary_slice::SanctuaryLivingSliceCheck,
+        step_count: u64,
+    ) -> Self {
+        self.set_sanctuary_living(check, step_count);
+        self
+    }
+
+    /// Returns the diagnostic entry for `chapter`.
+    pub fn chapter(&self, chapter: FirstHourChapter) -> &ChapterReadinessEntry {
+        &self.chapters[chapter.index()]
+    }
+
+    /// Number of chapters currently passing within the configured step budget.
+    pub fn passed_count(&self) -> usize {
+        self.chapters.iter().filter(|c| c.passed && c.within_budget).count()
+    }
+
+    /// Total number of tracked first-hour chapters (`4`).
+    pub const fn total_count(&self) -> usize {
+        FirstHourChapter::ALL.len()
+    }
+
+    /// True if every chapter stayed within `self.step_budget`.
+    pub fn all_within_budget(&self) -> bool {
+        self.chapters.iter().all(|c| c.within_budget)
+    }
+
+    /// True when all 4 chapters passed within budget and any attached
+    /// [`crate::sanctuary_slice::SanctuaryLivingSliceCheck`] also passed.
+    pub fn all_passed(&self) -> bool {
+        self.chapters.iter().all(|c| c.passed && c.within_budget)
+            && self.sanctuary_living.as_ref().is_none_or(|s| s.all_passed())
+    }
+
+    /// Chapters that have not passed (or exceeded the step budget), in campaign order.
+    pub fn failing_chapters(&self) -> Vec<FirstHourChapter> {
+        self.chapters
+            .iter()
+            .filter(|c| !c.passed || !c.within_budget)
+            .map(|c| c.chapter)
+            .collect()
+    }
+
+    /// Formats deterministic own-words summary lines labeled `UNVERIFIED` (`AGENTS.md` rule 7).
+    pub fn summary_lines(&self) -> Vec<String> {
+        let mut lines = Vec::with_capacity(self.chapters.len() + 2);
+        lines.push(format!(
+            "FirstHourSliceChecklist: {}/{} chapters ok (budget={}, within_budget={}, UNVERIFIED)",
+            self.passed_count(),
+            self.total_count(),
+            self.step_budget,
+            self.all_within_budget()
+        ));
+        for entry in &self.chapters {
+            let status = if entry.passed && entry.within_budget {
+                "ok"
+            } else {
+                "fail"
+            };
+            lines.push(format!(
+                "  ch{} {}: {} (steps {}/{}) — {}",
+                entry.chapter.number(),
+                entry.chapter.map_key(),
+                status,
+                entry.step_count,
+                entry.step_budget,
+                entry.detail
+            ));
+        }
+        lines
+    }
+}
+
 /// Configuration for `ow-host --slice-gate`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -391,9 +649,8 @@ pub struct GateOutput {
     pub windowed: Option<WindowedStats>,
 }
 
-/// Builds a minimal valid uncompressed AVM1 `FWS` v9 SWF in memory (zero game bytes, AGENTS.md rule 9)
-/// so Ruffle's HUD movie player and `UiCompositor` run even when `--ui-swf` is omitted.
-pub fn synthetic_hud_swf() -> MovieDescriptor {
+/// Fallible variant of [`synthetic_hud_swf`] returning an error instead of panicking.
+pub fn try_synthetic_hud_swf() -> Result<MovieDescriptor, String> {
     let header = Header {
         compression: Compression::None,
         version: 9,
@@ -408,14 +665,27 @@ pub fn synthetic_hud_swf() -> MovieDescriptor {
     };
     let tags = [Tag::FileAttributes(FileAttributes::empty()), Tag::ShowFrame];
     let mut bytes = Vec::new();
-    swf::write_swf(&header, &tags, &mut bytes).expect("synthetic HUD SWF serialization must succeed");
-    MovieDescriptor::new(SYNTHETIC_HUD_SWF_PATH, bytes)
+    swf::write_swf(&header, &tags, &mut bytes)
+        .map_err(|e| format!("synthetic HUD SWF serialization failed: {e}"))?;
+    Ok(MovieDescriptor::new(SYNTHETIC_HUD_SWF_PATH, bytes))
+}
+
+/// Builds a minimal valid uncompressed AVM1 `FWS` v9 SWF in memory (zero game bytes, AGENTS.md rule 9)
+/// so Ruffle's HUD movie player and `UiCompositor` run even when `--ui-swf` is omitted.
+pub fn synthetic_hud_swf() -> MovieDescriptor {
+    match try_synthetic_hud_swf() {
+        Ok(movie) => movie,
+        Err(err) => {
+            eprintln!("ow-host --slice-gate: {err}");
+            MovieDescriptor::new(SYNTHETIC_HUD_SWF_PATH, Vec::new())
+        }
+    }
 }
 
 /// Loads user-supplied `--ui-swf` descriptors, or returns the single minimal synthetic HUD SWF when empty.
 pub fn resolve_ui_movies(paths: &[PathBuf]) -> Result<(Vec<MovieDescriptor>, bool), String> {
     if paths.is_empty() {
-        return Ok((vec![synthetic_hud_swf()], true));
+        return Ok((vec![try_synthetic_hud_swf()?], true));
     }
     let mut out = Vec::with_capacity(paths.len());
     for p in paths {
@@ -657,13 +927,20 @@ pub fn grade_rows(ran: &[Option<Ran>], grading: Grading, evident: impl Fn(usize)
 
 /// Checks whether link `i` has its required evidence.
 pub fn evident(i: usize, ran: &[Option<Ran>], status: &[u8]) -> bool {
-    match LINKS[i].evidence {
-        Evidence::Row(prefix) => ran[i]
-            .as_ref()
+    let Some(spec) = LINKS.get(i) else {
+        return false;
+    };
+    match spec.evidence {
+        Evidence::Row(prefix) => ran
+            .get(i)
+            .and_then(Option::as_ref)
             .is_some_and(|r| r.new_rows.iter().any(|k| k.starts_with(prefix))),
         Evidence::Status(s) => status.get(i) == Some(&s),
         Evidence::Steps => true,
-        Evidence::Driver(_) => ran[i].as_ref().is_some_and(|r| r.evident),
+        Evidence::Driver(_) => ran
+            .get(i)
+            .and_then(Option::as_ref)
+            .is_some_and(|r| r.evident),
     }
 }
 

@@ -3257,8 +3257,10 @@ impl SlotMachineState {
         }
         let mut events = Vec::new();
         let mut remaining_dt = dt_sec;
+        /// Bounded phase-transition cap per step (**UNVERIFIED** host guard against infinite loops).
+        const MAX_STATION_STEP_TRANSITIONS: usize = 8;
 
-        loop {
+        for _ in 0..MAX_STATION_STEP_TRANSITIONS {
             match &mut self.phase {
                 SlotMachinePhase::Idle => break,
                 SlotMachinePhase::Spinning { remaining_sec } => {
@@ -3493,8 +3495,10 @@ impl GoldenChestState {
         }
         let mut events = Vec::new();
         let mut remaining_dt = dt_sec;
+        /// Bounded phase-transition cap per step (**UNVERIFIED** host guard against infinite loops).
+        const MAX_CHEST_STEP_TRANSITIONS: usize = 8;
 
-        loop {
+        for _ in 0..MAX_CHEST_STEP_TRANSITIONS {
             match &mut self.phase {
                 GoldenChestPhase::Closed => break,
                 GoldenChestPhase::Opening { remaining_sec } => {
@@ -3947,5 +3951,230 @@ impl MichaelMamarilSpawn {
             weapon_family,
             level,
         })
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ Sanctuary Living Slice Readiness Check
+
+/// Sub-checks covered by [`SanctuaryLivingSliceCheck`] for Chapter 4 (`Sanctuary_P`;
+/// **UNVERIFIED** host verification summary, `AGENTS.md` rule 7).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SanctuaryLivingCheckItem {
+    Combat,
+    Phaselock,
+    Loot,
+    Vendor,
+    HubTour,
+    SaveReload,
+    DieRespawn,
+}
+
+impl SanctuaryLivingCheckItem {
+    /// All 7 Sanctuary living-slice sub-checks in deterministic order.
+    pub const ALL: [SanctuaryLivingCheckItem; 7] = [
+        Self::Combat,
+        Self::Phaselock,
+        Self::Loot,
+        Self::Vendor,
+        Self::HubTour,
+        Self::SaveReload,
+        Self::DieRespawn,
+    ];
+
+    /// Short machine-readable identifier.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Combat => "combat",
+            Self::Phaselock => "phaselock",
+            Self::Loot => "loot",
+            Self::Vendor => "vendor",
+            Self::HubTour => "hub_tour",
+            Self::SaveReload => "save_reload",
+            Self::DieRespawn => "die_respawn",
+        }
+    }
+
+    /// Short own-words display label (zero verbatim game prose; `AGENTS.md` rule 1).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Combat => "Sanctuary combat & kill",
+            Self::Phaselock => "Maya Phaselock cast",
+            Self::Loot => "Loot container & pickup",
+            Self::Vendor => "Vendor interaction",
+            Self::HubTour => "Sanctuary hub tour",
+            Self::SaveReload => "Save/reload & Fast Travel readiness",
+            Self::DieRespawn => "FFYL down & New-U respawn",
+        }
+    }
+}
+
+/// Strictly typed pass/fail diagnostic for one [`SanctuaryLivingCheckItem`] (**UNVERIFIED**).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SanctuaryLivingCheckResult {
+    pub item: SanctuaryLivingCheckItem,
+    pub passed: bool,
+    pub detail: String,
+}
+
+/// Summarizes headless readiness of Chapter 4 (`Sanctuary_P`) across combat, Phaselock, loot,
+/// vendor, hub tour, save/reload, and die/respawn (**UNVERIFIED** host summary).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SanctuaryLivingSliceCheck {
+    pub combat_ok: bool,
+    pub phaselock_ok: bool,
+    pub loot_ok: bool,
+    pub vendor_ok: bool,
+    pub hub_tour_ok: bool,
+    pub save_reload_ok: bool,
+    pub die_respawn_ok: bool,
+    pub hub_npcs_ready: usize,
+    pub hub_stations_ready: usize,
+    pub notes: Vec<String>,
+}
+
+impl SanctuaryLivingSliceCheck {
+    /// Creates an empty pending check (all sub-checks `false`).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Builds a summary from a [`PlaySliceGateObserver`] plus explicit vendor / hub-tour results.
+    pub fn from_observer_and_hub(
+        observer: &PlaySliceGateObserver,
+        vendor_ok: bool,
+        hub_tour_ok: bool,
+        hub_npcs_ready: usize,
+        hub_stations_ready: usize,
+    ) -> Self {
+        Self {
+            combat_ok: observer.is_passed(PlaySliceLink::L4FightAndKill),
+            phaselock_ok: observer.is_passed(PlaySliceLink::L5PhaselockCast),
+            loot_ok: observer.is_passed(PlaySliceLink::L6LootContainerAndPickup),
+            vendor_ok: vendor_ok || observer.is_passed(PlaySliceLink::L8VendorInteraction),
+            hub_tour_ok,
+            save_reload_ok: observer.is_passed(PlaySliceLink::L14SaveAndFastTravelReady),
+            die_respawn_ok: observer.is_passed(PlaySliceLink::L11EnterFfyl)
+                && observer.is_passed(PlaySliceLink::L13NewURespawn),
+            hub_npcs_ready,
+            hub_stations_ready,
+            notes: Vec::new(),
+        }
+    }
+
+    /// Evaluates all 7 sub-checks into strictly typed pass/fail diagnostic rows.
+    pub fn evaluate(&self) -> Vec<SanctuaryLivingCheckResult> {
+        let row = |item: SanctuaryLivingCheckItem, passed: bool, ok_msg: &str, fail_msg: &str| {
+            SanctuaryLivingCheckResult {
+                item,
+                passed,
+                detail: if passed {
+                    ok_msg.to_string()
+                } else {
+                    fail_msg.to_string()
+                },
+            }
+        };
+        let hub_ok_msg = format!(
+            "hub tour ok (npcs={}/{}, stations={}/{})",
+            self.hub_npcs_ready,
+            SanctuaryHubNpcKind::ALL.len(),
+            self.hub_stations_ready,
+            SanctuaryHubStationKind::ALL.len()
+        );
+        let hub_fail_msg = format!(
+            "hub tour incomplete (npcs={}/{}, stations={}/{})",
+            self.hub_npcs_ready,
+            SanctuaryHubNpcKind::ALL.len(),
+            self.hub_stations_ready,
+            SanctuaryHubStationKind::ALL.len()
+        );
+        vec![
+            row(
+                SanctuaryLivingCheckItem::Combat,
+                self.combat_ok,
+                "combat fire and enemy kill observed",
+                "combat fire/kill not observed",
+            ),
+            row(
+                SanctuaryLivingCheckItem::Phaselock,
+                self.phaselock_ok,
+                "Phaselock cast observed",
+                "Phaselock cast not observed",
+            ),
+            row(
+                SanctuaryLivingCheckItem::Loot,
+                self.loot_ok,
+                "loot container/pickup observed",
+                "loot container/pickup not observed",
+            ),
+            row(
+                SanctuaryLivingCheckItem::Vendor,
+                self.vendor_ok,
+                "vendor interaction observed",
+                "vendor interaction not observed",
+            ),
+            row(
+                SanctuaryLivingCheckItem::HubTour,
+                self.hub_tour_ok,
+                &hub_ok_msg,
+                &hub_fail_msg,
+            ),
+            row(
+                SanctuaryLivingCheckItem::SaveReload,
+                self.save_reload_ok,
+                "OWSV save round-trip and Fast Travel readiness observed",
+                "save round-trip or Fast Travel readiness not observed",
+            ),
+            row(
+                SanctuaryLivingCheckItem::DieRespawn,
+                self.die_respawn_ok,
+                "FFYL down and New-U respawn observed",
+                "FFYL down and/or New-U respawn not observed",
+            ),
+        ]
+    }
+
+    /// Number of sub-checks currently passing (`0..=7`).
+    pub fn passed_count(&self) -> usize {
+        self.evaluate().into_iter().filter(|r| r.passed).count()
+    }
+
+    /// Total number of tracked sub-checks (`7`).
+    pub const fn total_count(&self) -> usize {
+        SanctuaryLivingCheckItem::ALL.len()
+    }
+
+    /// True if all 7 sub-checks passed.
+    pub fn all_passed(&self) -> bool {
+        self.combat_ok
+            && self.phaselock_ok
+            && self.loot_ok
+            && self.vendor_ok
+            && self.hub_tour_ok
+            && self.save_reload_ok
+            && self.die_respawn_ok
+    }
+
+    /// Returns failing sub-checks in deterministic order.
+    pub fn failing_items(&self) -> Vec<SanctuaryLivingCheckItem> {
+        self.evaluate()
+            .into_iter()
+            .filter(|r| !r.passed)
+            .map(|r| r.item)
+            .collect()
+    }
+
+    /// Formats a concise own-words summary line labeled `UNVERIFIED` (`AGENTS.md` rule 7).
+    pub fn summary_line(&self) -> String {
+        format!(
+            "SanctuaryLivingSliceCheck: {}/{} ok (npcs={}/{}, stations={}/{}, UNVERIFIED)",
+            self.passed_count(),
+            self.total_count(),
+            self.hub_npcs_ready,
+            SanctuaryHubNpcKind::ALL.len(),
+            self.hub_stations_ready,
+            SanctuaryHubStationKind::ALL.len()
+        )
     }
 }

@@ -94,6 +94,8 @@ const SCALAR_EXPRESSION_CLASS: &str = "Engine.MaterialExpressionScalarParameter"
 
 const BODY_WALK_CAP: usize = 64;
 const MATERIAL_WALK_CAP: usize = 64;
+const OBJECT_PATH_WALK_CAP: usize = 256;
+const PLAYER_TREE_WALK_CAP: usize = 4096;
 const INJURED_MAX_DEPTH: usize = 8;
 const INJURED_MAX_OBJECTS: usize = 256;
 
@@ -232,7 +234,12 @@ fn object_path(vm: &Vm, o: ObjRef) -> String {
         _ => {
             let mut parts = Vec::new();
             let mut cursor = Some(o);
+            let mut visited = 0usize;
             while let Some(x) = cursor {
+                if visited >= OBJECT_PATH_WALK_CAP {
+                    break;
+                }
+                visited += 1;
                 let Ok(obj) = vm.space.heap.get(x) else { break };
                 parts.push(vm.space.names.text(obj.name).to_string());
                 cursor = obj.outer;
@@ -1333,14 +1340,14 @@ fn objects_in(v: &Value, out: &mut Vec<ObjRef>) {
 }
 
 fn preload_player_tree(vm: &mut Vm) -> Result<(), VmError> {
-    let path = ObjectPath::parse(PLAYER_TREE_PATH).expect("valid path");
+    let path = ObjectPath::parse(PLAYER_TREE_PATH).map_err(|e| script_err("host-slice-gate", e.to_string()))?;
     vm.log.push(format!("harness input: preload {PLAYER_TREE_PATH} (UNVERIFIED stand-in)"));
     let found = vm.defs.find(&mut vm.space, &path);
     vm.log.extend(vm.defs.take_log());
     let Some(tree) = found.map_err(VmError::Def)? else { return Ok(()) };
     let mut seen = vec![tree];
     let mut next = 0;
-    while next < seen.len() {
+    while next < seen.len() && next < PLAYER_TREE_WALK_CAP {
         let o = seen[next];
         next += 1;
         let loaded = vm.defs.ensure_loaded(&mut vm.space, o);
