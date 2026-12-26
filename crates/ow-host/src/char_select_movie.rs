@@ -4208,6 +4208,614 @@ pub(crate) fn normalize_as_target_path(raw: &str) -> String {
 // ------------------------------------------------------------------------------------------------
 // Unit Tests
 // ------------------------------------------------------------------------------------------------
+// In-Game Quick-Change Station UI/Session Controller (UNVERIFIED host approximation)
+// ------------------------------------------------------------------------------------------------
+
+/// Active tab of the in-game Quick-Change Station (Liar's Berg, Sanctuary, etc.).
+///
+/// **UNVERIFIED** in a live `Borderlands2.exe` session: host-side clean-room controller reusing
+/// [`CharacterSelectEntry`]'s Head/Skin catalog and [`apply_skin_paint_to_gpu_texture`] live
+/// repaint pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickChangeTab {
+    Head,
+    Skin,
+    Rename,
+    RespecSkills,
+}
+
+impl QuickChangeTab {
+    pub const ALL: [Self; 4] = [Self::Head, Self::Skin, Self::Rename, Self::RespecSkills];
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Head => 0,
+            Self::Skin => 1,
+            Self::Rename => 2,
+            Self::RespecSkills => 3,
+        }
+    }
+
+    pub const fn from_index(idx: usize) -> Self {
+        match idx % 4 {
+            0 => Self::Head,
+            1 => Self::Skin,
+            2 => Self::Rename,
+            _ => Self::RespecSkills,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Head => "HEAD",
+            Self::Skin => "SKIN",
+            Self::Rename => "RENAME",
+            Self::RespecSkills => "RESPEC SKILLS",
+        }
+    }
+}
+
+/// Lifecycle state of an open [`QuickChangeSession`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickChangeStatus {
+    /// Player is actively browsing/previewing tabs.
+    Open,
+    /// Player committed edits via [`QuickChangeSession::apply`].
+    Applied,
+    /// Player cancelled via [`QuickChangeSession::cancel`] (all unapplied previews reverted).
+    Cancelled,
+}
+
+/// Result returned when executing a skill respec at a Quick-Change station.
+///
+/// **UNVERIFIED**: BL2's 7% cash cost formula is modeled as integer truncation
+/// `((u64::from(cash) * 7) / 100)` with saturation to `u32`, and `0` when `spent_points == 0` or
+/// `cash == 0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkillRespecOutcome {
+    pub applied: bool,
+    pub cost: u32,
+    pub new_cash: u32,
+    pub refunded_points: u32,
+    pub new_available_points: u32,
+}
+
+/// Snapshot returned when committing a [`QuickChangeSession`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuickChangeApplyResult {
+    pub class: VaultHunterClass,
+    pub head_index: usize,
+    pub skin_index: usize,
+    pub head_name: String,
+    pub skin_name: String,
+    pub player_name: String,
+    pub changed: bool,
+}
+
+/// Computes the Borderlands 2 Quick-Change skill respec fee (**UNVERIFIED** host rule):
+/// - `0` if `spent_points == 0` or `cash == 0`.
+/// - Otherwise `((u64::from(cash) * 7) / 100)` clamped/saturated to `u32`.
+pub const fn compute_skill_respec_cost(cash: u32, spent_points: u32) -> u32 {
+    if spent_points == 0 || cash == 0 {
+        return 0;
+    }
+    let fee = ((cash as u64) * 7) / 100;
+    if fee > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        fee as u32
+    }
+}
+
+/// UTF-8 safe character rename validator for the Quick-Change station:
+/// - Strips control characters (`!c.is_control()`).
+/// - Clamps to at most [`MAX_CHARACTER_NAME_CHARS`] (15) Unicode scalar values (never slices bytes).
+/// - Rejects blank / whitespace-only names by falling back to `fallback` (also sanitized/clamped).
+pub fn sanitize_quick_change_name(raw: &str, fallback: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_CHARACTER_NAME_CHARS)
+        .collect();
+    if cleaned.trim().is_empty() {
+        let fb: String = fallback
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(MAX_CHARACTER_NAME_CHARS)
+            .collect();
+        if fb.trim().is_empty() {
+            "Vault Hunter".to_string()
+        } else {
+            fb.trim().to_string()
+        }
+    } else {
+        cleaned.trim().to_string()
+    }
+}
+
+fn option_matches_unlocked_set(opt: &CustomizationOption, unlocked: &BTreeSet<String>) -> bool {
+    if opt.is_default {
+        return true;
+    }
+    let display_lower = opt.display_name.to_ascii_lowercase();
+    if unlocked
+        .iter()
+        .any(|id| id.eq_ignore_ascii_case(&display_lower))
+    {
+        return true;
+    }
+    if let Some(stem) = opt
+        .package_path
+        .as_deref()
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+    {
+        if unlocked.iter().any(|id| id.eq_ignore_ascii_case(stem)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Self-contained, `Send + Sync` controller for an in-game Quick-Change Station
+/// (Liar's Berg, Sanctuary, etc.).
+///
+/// Supports:
+/// - Live Head/Skin preview reusing [`CharacterSelectEntry`] and [`apply_skin_paint_to_gpu_texture`]
+/// - Revert-on-Cancel vs Commit-on-Apply semantics
+/// - UTF-8 safe character rename (`<= 15` Unicode scalar values, control-char stripping, blank fallback)
+/// - BL2 `7%` cash skill respec (**UNVERIFIED**)
+/// - Unlocked-cosmetics filter hook ready to wire into `profile.owpf`
+#[derive(Debug, Clone)]
+pub struct QuickChangeSession {
+    pub station_name: String,
+    pub entry: CharacterSelectEntry,
+    pub active_tab: QuickChangeTab,
+    pub status: QuickChangeStatus,
+    pub committed_head_index: usize,
+    pub committed_skin_index: usize,
+    pub preview_head_index: usize,
+    pub preview_skin_index: usize,
+    pub committed_name: String,
+    pub draft_name: String,
+    pub cash: u32,
+    pub spent_skill_points: u32,
+    pub available_skill_points: u32,
+    pub unlocked_heads: Option<BTreeSet<String>>,
+    pub unlocked_skins: Option<BTreeSet<String>>,
+    pub total_respecs_performed: u32,
+}
+
+impl QuickChangeSession {
+    /// Opens a Quick-Change session for `entry` at `station_name`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_entry(
+        station_name: impl Into<String>,
+        entry: CharacterSelectEntry,
+        current_name: &str,
+        head_index: usize,
+        skin_index: usize,
+        cash: u32,
+        spent_skill_points: u32,
+        available_skill_points: u32,
+    ) -> Self {
+        let clamped_head = head_index.min(entry.heads.len().saturating_sub(1));
+        let clamped_skin = skin_index.min(entry.skins.len().saturating_sub(1));
+        let initial_name = sanitize_quick_change_name(current_name, &entry.character_name);
+        Self {
+            station_name: station_name.into(),
+            entry,
+            active_tab: QuickChangeTab::Head,
+            status: QuickChangeStatus::Open,
+            committed_head_index: clamped_head,
+            committed_skin_index: clamped_skin,
+            preview_head_index: clamped_head,
+            preview_skin_index: clamped_skin,
+            committed_name: initial_name.clone(),
+            draft_name: initial_name,
+            cash,
+            spent_skill_points,
+            available_skill_points,
+            unlocked_heads: None,
+            unlocked_skins: None,
+            total_respecs_performed: 0,
+        }
+    }
+
+    /// Creates a synthetic Quick-Change session for headless/unit tests (zero game prose).
+    pub fn synthetic_default(station_name: impl Into<String>) -> Self {
+        let state = CharacterSelectState::synthetic_default();
+        let entry = state
+            .current_entry()
+            .cloned()
+            .unwrap_or_else(|| CharacterSelectEntry {
+                class: VaultHunterClass::Siren,
+                character_name: "SynthMaya".to_string(),
+                class_name: "Siren".to_string(),
+                action_skill_description: "Synth Phaselock".to_string(),
+                combat_style_description: "Synth Elemental".to_string(),
+                portrait_swf_url: portrait_export_and_url(VaultHunterClass::Siren)
+                    .1
+                    .to_string(),
+                heads: vec![CustomizationOption {
+                    display_name: "Synth Head Default".to_string(),
+                    package_path: None,
+                    is_default: true,
+                }],
+                skins: vec![CustomizationOption {
+                    display_name: "Synth Skin Default".to_string(),
+                    package_path: None,
+                    is_default: true,
+                }],
+            });
+        let name = entry.character_name.clone();
+        Self::from_entry(station_name, entry, &name, 0, 0, 10_000, 12, 3)
+    }
+
+    /// Switches the active Quick-Change tab.
+    pub fn set_tab(&mut self, tab: QuickChangeTab) {
+        if self.status == QuickChangeStatus::Open {
+            self.active_tab = tab;
+        }
+    }
+
+    /// Moves between tabs by `delta` (wrapping cleanly across all 4 tabs).
+    pub fn cycle_tab(&mut self, delta: i32) {
+        if self.status != QuickChangeStatus::Open {
+            return;
+        }
+        let next = ((self.active_tab.index() as i32 + delta).rem_euclid(4)) as usize;
+        self.active_tab = QuickChangeTab::from_index(next);
+    }
+
+    /// Installs optional unlocked Head/Skin sets (e.g. loaded from `profile.owpf`).
+    ///
+    /// When a set is `Some(...)`, default options remain unlocked and non-default options must
+    /// match an entry in the set (case-insensitive by display name or package stem). Any
+    /// committed/preview index pointing at a locked option snaps to the first selectable index.
+    pub fn set_unlocked_cosmetics(
+        &mut self,
+        unlocked_heads: Option<BTreeSet<String>>,
+        unlocked_skins: Option<BTreeSet<String>>,
+    ) {
+        self.unlocked_heads = unlocked_heads;
+        self.unlocked_skins = unlocked_skins;
+        if !self.is_head_unlocked(self.committed_head_index) {
+            self.committed_head_index = self.first_selectable_head_index();
+        }
+        if !self.is_head_unlocked(self.preview_head_index) {
+            self.preview_head_index = self.committed_head_index;
+        }
+        if !self.is_skin_unlocked(self.committed_skin_index) {
+            self.committed_skin_index = self.first_selectable_skin_index();
+        }
+        if !self.is_skin_unlocked(self.preview_skin_index) {
+            self.preview_skin_index = self.committed_skin_index;
+        }
+    }
+
+    /// Returns whether head option `index` is selectable under the active unlocked filter.
+    pub fn is_head_unlocked(&self, index: usize) -> bool {
+        let Some(opt) = self.entry.heads.get(index) else {
+            return false;
+        };
+        match self.unlocked_heads.as_ref() {
+            None => true,
+            Some(set) => option_matches_unlocked_set(opt, set),
+        }
+    }
+
+    /// Returns whether skin option `index` is selectable under the active unlocked filter.
+    pub fn is_skin_unlocked(&self, index: usize) -> bool {
+        let Some(opt) = self.entry.skins.get(index) else {
+            return false;
+        };
+        match self.unlocked_skins.as_ref() {
+            None => true,
+            Some(set) => option_matches_unlocked_set(opt, set),
+        }
+    }
+
+    /// Lists `(original_index, option)` pairs for all unlocked/selectable Head options.
+    pub fn selectable_heads(&self) -> Vec<(usize, &CustomizationOption)> {
+        self.entry
+            .heads
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| self.is_head_unlocked(*idx))
+            .collect()
+    }
+
+    /// Lists `(original_index, option)` pairs for all unlocked/selectable Skin options.
+    pub fn selectable_skins(&self) -> Vec<(usize, &CustomizationOption)> {
+        self.entry
+            .skins
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| self.is_skin_unlocked(*idx))
+            .collect()
+    }
+
+    fn first_selectable_head_index(&self) -> usize {
+        self.entry
+            .heads
+            .iter()
+            .enumerate()
+            .find(|(idx, _)| self.is_head_unlocked(*idx))
+            .map_or(0, |(idx, _)| idx)
+    }
+
+    fn first_selectable_skin_index(&self) -> usize {
+        self.entry
+            .skins
+            .iter()
+            .enumerate()
+            .find(|(idx, _)| self.is_skin_unlocked(*idx))
+            .map_or(0, |(idx, _)| idx)
+    }
+
+    /// Previews a specific head index if it exists and is unlocked. Returns `true` if changed.
+    pub fn select_head(&mut self, index: usize) -> bool {
+        if self.status != QuickChangeStatus::Open || !self.is_head_unlocked(index) {
+            return false;
+        }
+        let changed = self.preview_head_index != index;
+        self.preview_head_index = index;
+        changed
+    }
+
+    /// Previews a specific skin index if it exists and is unlocked. Returns `true` if changed.
+    pub fn select_skin(&mut self, index: usize) -> bool {
+        if self.status != QuickChangeStatus::Open || !self.is_skin_unlocked(index) {
+            return false;
+        }
+        let changed = self.preview_skin_index != index;
+        self.preview_skin_index = index;
+        changed
+    }
+
+    /// Cycles the previewed Head among unlocked options by `delta`. Returns `true` if changed.
+    pub fn cycle_head(&mut self, delta: i32) -> bool {
+        if self.status != QuickChangeStatus::Open || delta == 0 {
+            return false;
+        }
+        let indices: Vec<usize> = self
+            .entry
+            .heads
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| self.is_head_unlocked(*idx))
+            .map(|(idx, _)| idx)
+            .collect();
+        if indices.len() <= 1 {
+            return false;
+        }
+        let cur_pos = indices
+            .iter()
+            .position(|&i| i == self.preview_head_index)
+            .unwrap_or(0);
+        let len = indices.len() as i32;
+        let next_pos = ((cur_pos as i32 + delta).rem_euclid(len)) as usize;
+        let next_idx = indices[next_pos];
+        let changed = next_idx != self.preview_head_index;
+        self.preview_head_index = next_idx;
+        changed
+    }
+
+    /// Cycles the previewed Skin among unlocked options by `delta`. Returns `true` if changed.
+    pub fn cycle_skin(&mut self, delta: i32) -> bool {
+        if self.status != QuickChangeStatus::Open || delta == 0 {
+            return false;
+        }
+        let indices: Vec<usize> = self
+            .entry
+            .skins
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| self.is_skin_unlocked(*idx))
+            .map(|(idx, _)| idx)
+            .collect();
+        if indices.len() <= 1 {
+            return false;
+        }
+        let cur_pos = indices
+            .iter()
+            .position(|&i| i == self.preview_skin_index)
+            .unwrap_or(0);
+        let len = indices.len() as i32;
+        let next_pos = ((cur_pos as i32 + delta).rem_euclid(len)) as usize;
+        let next_idx = indices[next_pos];
+        let changed = next_idx != self.preview_skin_index;
+        self.preview_skin_index = next_idx;
+        changed
+    }
+
+    /// Returns the currently previewed Head option.
+    pub fn preview_head(&self) -> Option<&CustomizationOption> {
+        self.entry
+            .heads
+            .get(self.preview_head_index)
+            .or_else(|| self.entry.heads.first())
+    }
+
+    /// Returns the currently previewed Skin option.
+    pub fn preview_skin(&self) -> Option<&CustomizationOption> {
+        self.entry
+            .skins
+            .get(self.preview_skin_index)
+            .or_else(|| self.entry.skins.first())
+    }
+
+    /// Applies the active live `PlayerSkinPaintParams` repaint onto a [`GpuTexture`] diffuse map
+    /// using [`apply_skin_paint_to_gpu_texture`] (supports both RGBA8 and BC1/BC3 compressed textures).
+    pub fn apply_live_skin_preview(
+        &self,
+        diffuse: &mut Option<GpuTexture>,
+        mask: &TextureAsset,
+        paint_params: &PlayerSkinPaintParams,
+    ) -> bool {
+        apply_skin_paint_to_gpu_texture(diffuse, mask, paint_params)
+    }
+
+    /// Replaces `draft_name` with a control-char-stripped, UTF-8 safe string capped to
+    /// [`MAX_CHARACTER_NAME_CHARS`] (15) Unicode scalar values.
+    ///
+    /// Note: Blank/whitespace-only drafts are permitted while editing and automatically fall back
+    /// to `committed_name` when applied via [`Self::apply`].
+    pub fn set_draft_name(&mut self, raw: &str) {
+        if self.status != QuickChangeStatus::Open {
+            return;
+        }
+        self.draft_name = clamp_character_name(raw);
+    }
+
+    /// Appends one Unicode scalar value to `draft_name` if not a control char and under the
+    /// 15-char cap.
+    pub fn push_name_char(&mut self, ch: char) -> bool {
+        if self.status != QuickChangeStatus::Open
+            || ch.is_control()
+            || self.draft_name.chars().count() >= MAX_CHARACTER_NAME_CHARS
+        {
+            return false;
+        }
+        self.draft_name.push(ch);
+        true
+    }
+
+    /// Removes the last Unicode scalar value from `draft_name`.
+    pub fn backspace_name(&mut self) -> bool {
+        if self.status != QuickChangeStatus::Open || self.draft_name.is_empty() {
+            return false;
+        }
+        self.draft_name.pop();
+        true
+    }
+
+    /// Computes the current BL2 `7%` cash skill respec fee (**UNVERIFIED**).
+    pub const fn preview_respec_cost(&self) -> u32 {
+        compute_skill_respec_cost(self.cash, self.spent_skill_points)
+    }
+
+    /// Executes a skill respec if `spent_skill_points > 0` (**UNVERIFIED**).
+    ///
+    /// Refunds all spent points into `available_skill_points`, deducts `7%` of `cash`
+    /// (`compute_skill_respec_cost`), and increments `total_respecs_performed`.
+    pub fn execute_skill_respec(&mut self) -> SkillRespecOutcome {
+        if self.status != QuickChangeStatus::Open || self.spent_skill_points == 0 {
+            return SkillRespecOutcome {
+                applied: false,
+                cost: 0,
+                new_cash: self.cash,
+                refunded_points: 0,
+                new_available_points: self.available_skill_points,
+            };
+        }
+        let cost = compute_skill_respec_cost(self.cash, self.spent_skill_points);
+        let refunded = self.spent_skill_points;
+        self.cash = self.cash.saturating_sub(cost);
+        self.spent_skill_points = 0;
+        self.available_skill_points = self.available_skill_points.saturating_add(refunded);
+        self.total_respecs_performed = self.total_respecs_performed.saturating_add(1);
+        SkillRespecOutcome {
+            applied: true,
+            cost,
+            new_cash: self.cash,
+            refunded_points: refunded,
+            new_available_points: self.available_skill_points,
+        }
+    }
+
+    /// Reverts unapplied Head, Skin, and Name previews back to the last committed values without
+    /// closing the session.
+    pub fn revert_preview(&mut self) {
+        self.preview_head_index = self.committed_head_index;
+        self.preview_skin_index = self.committed_skin_index;
+        self.draft_name = self.committed_name.clone();
+    }
+
+    /// Cancels the Quick-Change session and reverts all unapplied Head, Skin, and Name previews.
+    ///
+    /// Skill respecs already confirmed via [`Self::execute_skill_respec`] are immediate
+    /// transactions and are preserved.
+    pub fn cancel(&mut self) {
+        self.revert_preview();
+        self.status = QuickChangeStatus::Cancelled;
+    }
+
+    /// Commits previewed Head, Skin, and validated Name, closing the session as
+    /// [`QuickChangeStatus::Applied`].
+    pub fn apply(&mut self) -> QuickChangeApplyResult {
+        let final_name = sanitize_quick_change_name(&self.draft_name, &self.committed_name);
+        let next_head = if self.is_head_unlocked(self.preview_head_index) {
+            self.preview_head_index
+        } else {
+            self.committed_head_index
+        };
+        let next_skin = if self.is_skin_unlocked(self.preview_skin_index) {
+            self.preview_skin_index
+        } else {
+            self.committed_skin_index
+        };
+        let changed = next_head != self.committed_head_index
+            || next_skin != self.committed_skin_index
+            || final_name != self.committed_name;
+        self.committed_head_index = next_head;
+        self.committed_skin_index = next_skin;
+        self.preview_head_index = next_head;
+        self.preview_skin_index = next_skin;
+        self.committed_name = final_name.clone();
+        self.draft_name = final_name.clone();
+        self.status = QuickChangeStatus::Applied;
+
+        let head_name = self
+            .entry
+            .heads
+            .get(next_head)
+            .map_or_else(|| "Default".to_string(), |o| o.display_name.clone());
+        let skin_name = self
+            .entry
+            .skins
+            .get(next_skin)
+            .map_or_else(|| "Default".to_string(), |o| o.display_name.clone());
+
+        QuickChangeApplyResult {
+            class: self.entry.class,
+            head_index: next_head,
+            skin_index: next_skin,
+            head_name,
+            skin_name,
+            player_name: final_name,
+            changed,
+        }
+    }
+
+    /// Persists the committed Quick-Change state (name, head, skin, and current wallet cash) into
+    /// `save`.
+    pub fn apply_to_save(&self, save: &mut PlayerSaveGame) {
+        save.character.character_name = self.committed_name.clone();
+        if let Some(head) = self.entry.heads.get(self.committed_head_index)
+            && !head.display_name.trim().is_empty()
+        {
+            save.character.head_customization = head.display_name.clone();
+        }
+        if let Some(skin) = self.entry.skins.get(self.committed_skin_index)
+            && !skin.display_name.trim().is_empty()
+        {
+            save.character.skin_customization = skin.display_name.clone();
+        }
+        save.wallet.money = self.cash;
+    }
+
+    /// Returns `true` when any previewed cosmetic or draft name differs from committed state.
+    pub fn has_pending_changes(&self) -> bool {
+        let candidate_name = sanitize_quick_change_name(&self.draft_name, &self.committed_name);
+        self.preview_head_index != self.committed_head_index
+            || self.preview_skin_index != self.committed_skin_index
+            || candidate_name != self.committed_name
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
