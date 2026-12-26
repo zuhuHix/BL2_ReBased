@@ -2054,6 +2054,198 @@ impl StartupIntroPass {
     }
 }
 
+// ------------------------------------------------------------------------------------------------
+// Wave 23 Shell UX Polish: Intro Skip-Hold Ring Progress (`UNVERIFIED`)
+// ------------------------------------------------------------------------------------------------
+
+/// Default hold duration in seconds to confirm skipping an intro cutscene (**UNVERIFIED**).
+pub const INTRO_SKIP_HOLD_DURATION_SEC: f32 = 0.75;
+/// Default drain rate (normalized progress per second) when released early (**UNVERIFIED**).
+pub const INTRO_SKIP_HOLD_DECAY_RATE: f32 = 2.0;
+/// Maximum per-frame delta accepted by [`IntroSkipHoldRing::step`] in seconds (**UNVERIFIED**).
+pub const INTRO_SKIP_HOLD_MAX_DT_SEC: f32 = 0.25;
+/// Minimum allowed skip-hold duration in seconds (**UNVERIFIED**).
+pub const INTRO_SKIP_HOLD_MIN_DURATION_SEC: f32 = 0.1;
+/// Maximum allowed skip-hold duration in seconds (**UNVERIFIED**).
+pub const INTRO_SKIP_HOLD_MAX_DURATION_SEC: f32 = 5.0;
+
+/// Step outcome emitted by [`IntroSkipHoldRing::step`] (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IntroSkipHoldOutcome {
+    /// Ring is empty and no skip input is held.
+    Idle,
+    /// Player is holding skip and ring progress is advancing toward `1.0`.
+    Filling,
+    /// Player released early and ring progress is draining back toward `0.0`.
+    Draining,
+    /// Hold reached `1.0`; caller should skip the active intro movie.
+    Completed,
+}
+
+/// Smooth skip-hold ring progress state machine for intro movies (`0.0..=1.0`, finite-guarded,
+/// drains smoothly on early release; **UNVERIFIED** host UI timing).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IntroSkipHoldRing {
+    hold_duration_sec: f32,
+    decay_rate: f32,
+    progress: f32,
+    holding: bool,
+    completed: bool,
+}
+
+impl Default for IntroSkipHoldRing {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IntroSkipHoldRing {
+    /// Creates a skip-hold ring with default duration and drain rate.
+    pub const fn new() -> Self {
+        Self {
+            hold_duration_sec: INTRO_SKIP_HOLD_DURATION_SEC,
+            decay_rate: INTRO_SKIP_HOLD_DECAY_RATE,
+            progress: 0.0,
+            holding: false,
+            completed: false,
+        }
+    }
+
+    /// Creates a skip-hold ring with a sanitized custom hold duration in seconds.
+    pub fn with_duration_sec(duration_sec: f32) -> Self {
+        Self::with_duration_and_decay(duration_sec, INTRO_SKIP_HOLD_DECAY_RATE)
+    }
+
+    /// Creates a skip-hold ring with sanitized custom hold duration and release drain rate.
+    pub fn with_duration_and_decay(duration_sec: f32, decay_rate: f32) -> Self {
+        let dur = if duration_sec.is_finite() {
+            duration_sec.clamp(
+                INTRO_SKIP_HOLD_MIN_DURATION_SEC,
+                INTRO_SKIP_HOLD_MAX_DURATION_SEC,
+            )
+        } else {
+            INTRO_SKIP_HOLD_DURATION_SEC
+        };
+        let decay = if decay_rate.is_finite() && decay_rate >= 0.0 {
+            decay_rate.min(20.0)
+        } else {
+            INTRO_SKIP_HOLD_DECAY_RATE
+        };
+        Self {
+            hold_duration_sec: dur,
+            decay_rate: decay,
+            progress: 0.0,
+            holding: false,
+            completed: false,
+        }
+    }
+
+    /// Current normalized ring fill progress (`0.0..=1.0`).
+    pub const fn progress(&self) -> f32 {
+        self.progress
+    }
+
+    /// Ring fill sweep angle in radians (`0.0..=TAU`).
+    pub fn angle_radians(&self) -> f32 {
+        let p = if self.progress.is_finite() {
+            self.progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        p * std::f32::consts::TAU
+    }
+
+    /// Configured hold duration in seconds.
+    pub const fn hold_duration_sec(&self) -> f32 {
+        self.hold_duration_sec
+    }
+
+    /// True while the player is currently holding the skip key.
+    pub const fn is_holding(&self) -> bool {
+        self.holding
+    }
+
+    /// True once progress has reached `1.0` until [`Self::reset`] is called.
+    pub const fn is_completed(&self) -> bool {
+        self.completed
+    }
+
+    /// True when the hold ring HUD element should be drawn.
+    pub const fn is_visible(&self) -> bool {
+        self.holding || self.progress > 0.0
+    }
+
+    /// Updates whether the skip key is currently held.
+    pub fn set_holding(&mut self, holding: bool) {
+        self.holding = holding;
+    }
+
+    /// Resets progress, hold flag, and completion flag for a new movie stage.
+    pub fn reset(&mut self) {
+        self.progress = 0.0;
+        self.holding = false;
+        self.completed = false;
+    }
+
+    /// Advances ring progress by `dt_sec` seconds, ignoring non-finite or non-positive steps.
+    pub fn step(&mut self, dt_sec: f32) -> IntroSkipHoldOutcome {
+        if !self.progress.is_finite() {
+            self.progress = 0.0;
+        }
+        if !self.hold_duration_sec.is_finite()
+            || self.hold_duration_sec < INTRO_SKIP_HOLD_MIN_DURATION_SEC
+        {
+            self.hold_duration_sec = INTRO_SKIP_HOLD_DURATION_SEC;
+        }
+        if !self.decay_rate.is_finite() || self.decay_rate < 0.0 {
+            self.decay_rate = INTRO_SKIP_HOLD_DECAY_RATE;
+        }
+        if self.completed {
+            self.progress = 1.0;
+            return IntroSkipHoldOutcome::Completed;
+        }
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return if self.holding {
+                IntroSkipHoldOutcome::Filling
+            } else if self.progress > 0.0 {
+                IntroSkipHoldOutcome::Draining
+            } else {
+                IntroSkipHoldOutcome::Idle
+            };
+        }
+        let dt = dt_sec.min(INTRO_SKIP_HOLD_MAX_DT_SEC);
+        if self.holding {
+            let next = self.progress + (dt / self.hold_duration_sec);
+            if !next.is_finite() {
+                return IntroSkipHoldOutcome::Filling;
+            }
+            if next >= 1.0 {
+                self.progress = 1.0;
+                self.completed = true;
+                IntroSkipHoldOutcome::Completed
+            } else {
+                self.progress = next.clamp(0.0, 1.0);
+                IntroSkipHoldOutcome::Filling
+            }
+        } else if self.progress > 0.0 {
+            let next = self.progress - self.decay_rate * dt;
+            self.progress = if next.is_finite() {
+                next.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            if self.progress > 0.0 {
+                IntroSkipHoldOutcome::Draining
+            } else {
+                IntroSkipHoldOutcome::Idle
+            }
+        } else {
+            self.progress = 0.0;
+            IntroSkipHoldOutcome::Idle
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

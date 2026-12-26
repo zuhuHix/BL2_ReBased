@@ -1573,6 +1573,299 @@ impl LoadCharacterMovieStage {
 }
 
 // ------------------------------------------------------------------------------------------------
+// Wave 23 Shell UX Polish: Save-Slot Health Badge & 2-Step Delete Confirmation (`UNVERIFIED`)
+// ------------------------------------------------------------------------------------------------
+
+/// Integrity/origin badge displayed alongside a save slot in `UI_Lobby_LoadCharacter`
+/// (**UNVERIFIED** host UI classification; zero verbatim game prose).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SaveSlotHealthBadge {
+    /// Native `.owsv` host save decoded cleanly with no backup recovery required.
+    Clean,
+    /// Save slot restored from a backup copy after a primary read issue.
+    RecoveredFromBackup,
+    /// Read-only imported Borderlands 2 PC `.sav` (`WSG`) save file.
+    ImportedBl2Sav,
+}
+
+impl SaveSlotHealthBadge {
+    /// Compact badge label for slot rows (**UNVERIFIED** host copy).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Clean => "CLEAN",
+            Self::RecoveredFromBackup => "RECOVERED BACKUP",
+            Self::ImportedBl2Sav => "IMPORTED BL2 SAV",
+        }
+    }
+
+    /// Own-words tooltip explaining the badge status (**UNVERIFIED** host copy).
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Clean => "Host save passed integrity validation.",
+            Self::RecoveredFromBackup => {
+                "Restored from a backup snapshot; verify progress before overwriting."
+            }
+            Self::ImportedBl2Sav => "Imported from an installed Borderlands 2 PC save file.",
+        }
+    }
+
+    /// True when the player should double-check slot contents before continuing or overwriting.
+    pub const fn is_warning(self) -> bool {
+        matches!(self, Self::RecoveredFromBackup)
+    }
+
+    /// True when this entry originates from an external Borderlands 2 `.sav` file.
+    pub const fn is_external_import(self) -> bool {
+        matches!(self, Self::ImportedBl2Sav)
+    }
+
+    /// RGBA badge accent color (`0..=255`; **UNVERIFIED** host styling).
+    pub const fn accent_rgba(self) -> [u8; 4] {
+        match self {
+            Self::Clean => [72, 208, 132, 255],
+            Self::RecoveredFromBackup => [244, 178, 56, 255],
+            Self::ImportedBl2Sav => [84, 178, 244, 255],
+        }
+    }
+
+    /// Classifies a save slot from explicit origin flags.
+    pub const fn for_save_origin(is_bl2_sav: bool, recovered_from_backup: bool) -> Self {
+        if is_bl2_sav {
+            Self::ImportedBl2Sav
+        } else if recovered_from_backup {
+            Self::RecoveredFromBackup
+        } else {
+            Self::Clean
+        }
+    }
+
+    /// Derives the health badge for a [`LoadCharacterEntry`], returning `None` for
+    /// `"Create New <Class>"` entries that have no backing save file.
+    pub fn from_entry(entry: &LoadCharacterEntry) -> Option<Self> {
+        match &entry.kind {
+            LoadCharacterEntryKind::SavedOwsv { path, .. } => {
+                let lower = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let recovered = lower.contains("backup")
+                    || lower.contains("recovered")
+                    || lower.contains(".bak");
+                Some(Self::for_save_origin(false, recovered))
+            }
+            LoadCharacterEntryKind::SavedBl2 { .. } => Some(Self::ImportedBl2Sav),
+            LoadCharacterEntryKind::CreateNew { .. } => None,
+        }
+    }
+}
+
+/// Outcome returned when advancing or cancelling [`DeleteConfirmState`] (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DeleteConfirmOutcome {
+    /// Confirmation workflow is still active (no slot deleted).
+    Pending,
+    /// Player cancelled or selection shifted (no slot deleted).
+    Cancelled,
+    /// Player completed both confirmation steps for `entry_index`.
+    ConfirmedDelete { entry_index: usize },
+}
+
+/// Two-step delete confirmation state machine protecting save slots from stray key presses
+/// (`Idle -> Armed -> AwaitingFinalConfirm -> ConfirmedDelete`; **UNVERIFIED** host UX guard).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum DeleteConfirmState {
+    #[default]
+    Idle,
+    Armed {
+        entry_index: usize,
+        character_name: String,
+        class_title: String,
+        level: u32,
+        badge: SaveSlotHealthBadge,
+    },
+    AwaitingFinalConfirm {
+        entry_index: usize,
+        character_name: String,
+        class_title: String,
+        level: u32,
+        badge: SaveSlotHealthBadge,
+    },
+}
+
+impl DeleteConfirmState {
+    /// Returns a fresh, closed confirmation state.
+    pub const fn new() -> Self {
+        Self::Idle
+    }
+
+    /// True when either confirmation step is currently open.
+    pub const fn is_open(&self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+
+    /// True when the state machine is on the final confirmation step.
+    pub const fn is_final_step(&self) -> bool {
+        matches!(self, Self::AwaitingFinalConfirm { .. })
+    }
+
+    /// Numeric step indicator (`0` = idle, `1` = armed, `2` = final confirm).
+    pub const fn step_number(&self) -> u8 {
+        match self {
+            Self::Idle => 0,
+            Self::Armed { .. } => 1,
+            Self::AwaitingFinalConfirm { .. } => 2,
+        }
+    }
+
+    /// Index of the slot currently pending deletion, if any.
+    pub const fn target_index(&self) -> Option<usize> {
+        match self {
+            Self::Idle => None,
+            Self::Armed { entry_index, .. } | Self::AwaitingFinalConfirm { entry_index, .. } => {
+                Some(*entry_index)
+            }
+        }
+    }
+
+    /// Health badge associated with the pending deletion target, if any.
+    pub const fn target_badge(&self) -> Option<SaveSlotHealthBadge> {
+        match self {
+            Self::Idle => None,
+            Self::Armed { badge, .. } | Self::AwaitingFinalConfirm { badge, .. } => Some(*badge),
+        }
+    }
+
+    /// Arms step 1 for explicit save metadata. Returns `false` if already armed for a slot.
+    pub fn request_delete_slot(
+        &mut self,
+        entry_index: usize,
+        character_name: impl Into<String>,
+        class_title: impl Into<String>,
+        level: u32,
+        badge: SaveSlotHealthBadge,
+    ) -> bool {
+        if !matches!(self, Self::Idle) {
+            return false;
+        }
+        *self = Self::Armed {
+            entry_index,
+            character_name: character_name.into(),
+            class_title: class_title.into(),
+            level: level.max(1),
+            badge,
+        };
+        true
+    }
+
+    /// Arms step 1 for a [`LoadCharacterEntry`]. Refuses `"Create New <Class>"` rows.
+    pub fn request_delete_entry(&mut self, entry_index: usize, entry: &LoadCharacterEntry) -> bool {
+        let Some(badge) = SaveSlotHealthBadge::from_entry(entry) else {
+            return false;
+        };
+        self.request_delete_slot(
+            entry_index,
+            entry.character_name.clone(),
+            entry.class_title.clone(),
+            entry.level,
+            badge,
+        )
+    }
+
+    /// Advances the 2-step confirmation flow by one explicit confirm action.
+    ///
+    /// - `Idle` -> stays `Idle` (`Pending`)
+    /// - `Armed` -> transitions to `AwaitingFinalConfirm` (`Pending`)
+    /// - `AwaitingFinalConfirm` -> resets to `Idle` and emits `ConfirmedDelete { entry_index }`
+    pub fn confirm_step(&mut self) -> DeleteConfirmOutcome {
+        let current = std::mem::take(self);
+        match current {
+            Self::Idle => DeleteConfirmOutcome::Pending,
+            Self::Armed {
+                entry_index,
+                character_name,
+                class_title,
+                level,
+                badge,
+            } => {
+                *self = Self::AwaitingFinalConfirm {
+                    entry_index,
+                    character_name,
+                    class_title,
+                    level,
+                    badge,
+                };
+                DeleteConfirmOutcome::Pending
+            }
+            Self::AwaitingFinalConfirm { entry_index, .. } => {
+                *self = Self::Idle;
+                DeleteConfirmOutcome::ConfirmedDelete { entry_index }
+            }
+        }
+    }
+
+    /// Advances the 2-step flow only if `selected_index` still matches the armed slot; otherwise
+    /// cancels safely to `Idle` so a stray keypress can never delete the wrong slot.
+    pub fn confirm_with_index(&mut self, selected_index: usize) -> DeleteConfirmOutcome {
+        if let Some(target) = self.target_index()
+            && target != selected_index
+        {
+            *self = Self::Idle;
+            return DeleteConfirmOutcome::Cancelled;
+        }
+        self.confirm_step()
+    }
+
+    /// Cancels any active confirmation prompt immediately, returning to `Idle`.
+    pub fn cancel(&mut self) -> DeleteConfirmOutcome {
+        let was_open = self.is_open();
+        *self = Self::Idle;
+        if was_open {
+            DeleteConfirmOutcome::Cancelled
+        } else {
+            DeleteConfirmOutcome::Pending
+        }
+    }
+
+    /// Automatically cancels the pending confirmation if list selection changes away from the
+    /// armed slot. Returns `true` when cancelled.
+    pub fn on_selection_changed(&mut self, new_selected_index: usize) -> bool {
+        if let Some(target) = self.target_index()
+            && target != new_selected_index
+        {
+            *self = Self::Idle;
+            return true;
+        }
+        false
+    }
+
+    /// Clean-room prompt text describing the active confirmation step (**UNVERIFIED** host copy).
+    pub fn prompt_label(&self) -> Option<String> {
+        match self {
+            Self::Idle => None,
+            Self::Armed {
+                character_name,
+                class_title,
+                level,
+                badge,
+                ..
+            } => Some(format!(
+                "Step 1/2: Delete {character_name} (Lv {level} {class_title}, {})? Confirm to continue or Esc to cancel.",
+                badge.label()
+            )),
+            Self::AwaitingFinalConfirm {
+                character_name,
+                class_title,
+                level,
+                ..
+            } => Some(format!(
+                "Step 2/2: Permanently remove {character_name} (Lv {level} {class_title})? Confirm again to erase or Esc to cancel."
+            )),
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
 // Unit Tests
 // ------------------------------------------------------------------------------------------------
 

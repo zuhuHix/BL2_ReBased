@@ -5624,6 +5624,383 @@ impl FrontendLegalStage {
     }
 }
 
+// ------------------------------------------------------------------------------------------------
+// Wave 23 Shell UX Polish: Diorama Turntable & Chapter-Scoped Loading Hints (`UNVERIFIED`)
+// ------------------------------------------------------------------------------------------------
+
+/// Default diorama turntable yaw in degrees (**UNVERIFIED** host calibration).
+pub const LOADING_DIORAMA_BASE_YAW_DEG: f32 = 108.0;
+/// Default diorama turntable rotation speed in degrees/sec (**UNVERIFIED** host calibration).
+pub const LOADING_DIORAMA_DEFAULT_SPEED_DEG_PER_SEC: f32 = 28.0;
+/// Maximum allowed diorama turntable speed in degrees/sec (**UNVERIFIED** host bound).
+pub const LOADING_DIORAMA_MAX_SPEED_DEG_PER_SEC: f32 = 180.0;
+/// Maximum per-frame delta accepted by [`LoadingDioramaTurntable::step`] in seconds (**UNVERIFIED**).
+pub const LOADING_DIORAMA_MAX_DT_SEC: f32 = 0.25;
+/// Base diorama pitch tilt in degrees (**UNVERIFIED** host calibration).
+pub const LOADING_DIORAMA_PITCH_BASE_DEG: f32 = -10.0;
+/// Gentle sinusoidal diorama pitch sway amplitude in degrees (**UNVERIFIED** host calibration).
+pub const LOADING_DIORAMA_PITCH_SWAY_DEG: f32 = 3.5;
+
+/// Finite-guarded diorama turntable rotation state for loading-screen 3D weapon/item showcases
+/// (**UNVERIFIED** host timing and framing).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoadingDioramaTurntable {
+    yaw_deg: f32,
+    pitch_deg: f32,
+    speed_deg_per_sec: f32,
+    elapsed_sec: f32,
+    paused: bool,
+}
+
+impl Default for LoadingDioramaTurntable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LoadingDioramaTurntable {
+    /// Creates a diorama turntable using default showcase speed and orientation.
+    pub const fn new() -> Self {
+        Self {
+            yaw_deg: LOADING_DIORAMA_BASE_YAW_DEG,
+            pitch_deg: LOADING_DIORAMA_PITCH_BASE_DEG,
+            speed_deg_per_sec: LOADING_DIORAMA_DEFAULT_SPEED_DEG_PER_SEC,
+            elapsed_sec: 0.0,
+            paused: false,
+        }
+    }
+
+    /// Creates a diorama turntable with a custom sanitized rotation speed (degrees/sec).
+    pub fn with_speed_deg_per_sec(speed_deg_per_sec: f32) -> Self {
+        let mut t = Self::new();
+        t.set_speed_deg_per_sec(speed_deg_per_sec);
+        t
+    }
+
+    /// Current wrapped yaw angle in degrees (`[0.0, 360.0)`).
+    pub const fn yaw_deg(&self) -> f32 {
+        self.yaw_deg
+    }
+
+    /// Current pitch angle in degrees (`[-45.0, 45.0]`).
+    pub const fn pitch_deg(&self) -> f32 {
+        self.pitch_deg
+    }
+
+    /// Current angular speed in degrees/sec.
+    pub const fn speed_deg_per_sec(&self) -> f32 {
+        self.speed_deg_per_sec
+    }
+
+    /// Accumulated elapsed sway time in seconds (`[0.0, 3600.0)`).
+    pub const fn elapsed_sec(&self) -> f32 {
+        self.elapsed_sec
+    }
+
+    /// True when automatic diorama rotation is paused.
+    pub const fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Pauses or resumes automatic turntable rotation.
+    pub fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+
+    /// Updates rotation speed, ignoring non-finite values and clamping to `[-MAX, +MAX]`.
+    pub fn set_speed_deg_per_sec(&mut self, speed_deg_per_sec: f32) {
+        if speed_deg_per_sec.is_finite() {
+            self.speed_deg_per_sec = speed_deg_per_sec.clamp(
+                -LOADING_DIORAMA_MAX_SPEED_DEG_PER_SEC,
+                LOADING_DIORAMA_MAX_SPEED_DEG_PER_SEC,
+            );
+        }
+    }
+
+    /// Manually offsets turntable yaw by `delta_deg`, finite-guarded and wrapped to `[0.0, 360.0)`.
+    pub fn rotate_by_deg(&mut self, delta_deg: f32) {
+        if !delta_deg.is_finite() {
+            return;
+        }
+        let base = if self.yaw_deg.is_finite() {
+            self.yaw_deg
+        } else {
+            LOADING_DIORAMA_BASE_YAW_DEG
+        };
+        self.yaw_deg = (base + delta_deg).rem_euclid(360.0);
+    }
+
+    /// Resets turntable yaw, pitch, elapsed sway phase, and pause flag back to defaults.
+    pub fn reset(&mut self) {
+        self.yaw_deg = LOADING_DIORAMA_BASE_YAW_DEG;
+        self.pitch_deg = LOADING_DIORAMA_PITCH_BASE_DEG;
+        self.elapsed_sec = 0.0;
+        self.paused = false;
+    }
+
+    /// Advances the diorama turntable by `dt_sec` seconds and returns `(yaw_deg, pitch_deg)`.
+    ///
+    /// Non-finite or non-positive `dt_sec` values are ignored safely without corrupting state.
+    pub fn step(&mut self, dt_sec: f32) -> (f32, f32) {
+        if !self.yaw_deg.is_finite() {
+            self.yaw_deg = LOADING_DIORAMA_BASE_YAW_DEG;
+        }
+        if !self.pitch_deg.is_finite() {
+            self.pitch_deg = LOADING_DIORAMA_PITCH_BASE_DEG;
+        }
+        if !self.speed_deg_per_sec.is_finite() {
+            self.speed_deg_per_sec = LOADING_DIORAMA_DEFAULT_SPEED_DEG_PER_SEC;
+        }
+        if !self.elapsed_sec.is_finite() {
+            self.elapsed_sec = 0.0;
+        }
+        if !dt_sec.is_finite() || dt_sec <= 0.0 || self.paused {
+            return (self.yaw_deg, self.pitch_deg);
+        }
+        let dt = dt_sec.min(LOADING_DIORAMA_MAX_DT_SEC);
+        self.elapsed_sec = (self.elapsed_sec + dt).rem_euclid(SHADER_TIME_WRAP_SEC);
+        let next_yaw = self.yaw_deg + self.speed_deg_per_sec * dt;
+        if next_yaw.is_finite() {
+            self.yaw_deg = next_yaw.rem_euclid(360.0);
+        }
+        let sway = ow_core::num::sin_f64(f64::from(self.elapsed_sec) * 0.85) as f32;
+        if sway.is_finite() {
+            self.pitch_deg = (LOADING_DIORAMA_PITCH_BASE_DEG + sway * LOADING_DIORAMA_PITCH_SWAY_DEG)
+                .clamp(-45.0, 45.0);
+        }
+        (self.yaw_deg, self.pitch_deg)
+    }
+}
+
+/// Ordered chapter progression stages for the first-hour vertical slice, used to gate loading
+/// screen hints so players never see Sanctuary hints before reaching Sanctuary (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FirstHourHintStage {
+    GlacialIntro = 0,
+    SouthernShelf = 1,
+    ThreeHorns = 2,
+    Sanctuary = 3,
+}
+
+impl FirstHourHintStage {
+    /// All four first-hour progression stages in chronological order.
+    pub const ALL: [Self; 4] = [
+        Self::GlacialIntro,
+        Self::SouthernShelf,
+        Self::ThreeHorns,
+        Self::Sanctuary,
+    ];
+
+    /// Maps a [`VerticalSliceLoadingMap`] to its corresponding progression stage.
+    pub const fn from_vertical_slice_map(map: VerticalSliceLoadingMap) -> Self {
+        match map {
+            VerticalSliceLoadingMap::Glacial => Self::GlacialIntro,
+            VerticalSliceLoadingMap::SouthernShelf => Self::SouthernShelf,
+            VerticalSliceLoadingMap::ThreeHornsDivide => Self::ThreeHorns,
+            VerticalSliceLoadingMap::Sanctuary => Self::Sanctuary,
+        }
+    }
+
+    /// Maps a cooked map name (case-insensitive, optional `.upk` suffix) to a progression stage.
+    pub fn from_map_name(map_name: &str) -> Option<Self> {
+        VerticalSliceLoadingMap::from_map_name(map_name).map(Self::from_vertical_slice_map)
+    }
+
+    /// Resolves the effective hint stage for `map_name`, never exceeding `reached_stage`.
+    pub fn resolve_for_progression(map_name: &str, reached_stage: Self) -> Self {
+        match Self::from_map_name(map_name) {
+            Some(map_stage) if map_stage <= reached_stage => map_stage,
+            _ => reached_stage,
+        }
+    }
+
+    /// Returns `true` when hints authored for `hint_stage` are allowed at `self`.
+    pub const fn allows_stage(self, hint_stage: Self) -> bool {
+        (hint_stage as u8) <= (self as u8)
+    }
+
+    /// Returns `true` only once the player has reached [`Self::Sanctuary`].
+    pub const fn allows_sanctuary_hints(self) -> bool {
+        self.allows_stage(Self::Sanctuary)
+    }
+
+    /// Clean-room display label for this progression stage (**UNVERIFIED**).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::GlacialIntro => "Windshear Waste",
+            Self::SouthernShelf => "Southern Shelf",
+            Self::ThreeHorns => "Three Horns - Divide",
+            Self::Sanctuary => "Sanctuary",
+        }
+    }
+}
+
+/// Returns `true` when `hint` belongs to the Sanctuary-only clean-room hint pool.
+pub fn is_sanctuary_hint(hint: &str) -> bool {
+    HINTS_SANCTUARY.contains(&hint)
+}
+
+/// Returns all clean-room loading hints unlocked up to and including `stage`.
+///
+/// Guarantees zero Sanctuary hints appear before [`FirstHourHintStage::Sanctuary`]
+/// (**UNVERIFIED** own-words copy; zero verbatim Gearbox tips).
+pub fn scoped_hints_for_stage(stage: FirstHourHintStage) -> Vec<&'static str> {
+    let mut out = Vec::with_capacity(
+        HINTS_GLACIAL.len()
+            + HINTS_SOUTHERN_SHELF.len()
+            + HINTS_THREE_HORNS_DIVIDE.len()
+            + HINTS_SANCTUARY.len()
+            + HINTS_GENERAL.len(),
+    );
+    out.extend_from_slice(HINTS_GLACIAL);
+    if stage.allows_stage(FirstHourHintStage::SouthernShelf) {
+        out.extend_from_slice(HINTS_SOUTHERN_SHELF);
+    }
+    if stage.allows_stage(FirstHourHintStage::ThreeHorns) {
+        out.extend_from_slice(HINTS_THREE_HORNS_DIVIDE);
+    }
+    if stage.allows_sanctuary_hints() {
+        out.extend_from_slice(HINTS_SANCTUARY);
+    }
+    out.extend_from_slice(HINTS_GENERAL);
+    out
+}
+
+/// Returns chapter-scoped clean-room loading hints filtered by both `map_name` and the player's
+/// highest `reached_stage` so Sanctuary hints are never leaked early (**UNVERIFIED**).
+pub fn scoped_hints_for_map_and_progress(
+    map_name: &str,
+    reached_stage: FirstHourHintStage,
+) -> Vec<&'static str> {
+    let effective = FirstHourHintStage::resolve_for_progression(map_name, reached_stage);
+    scoped_hints_for_stage(effective)
+}
+
+/// Deterministic, non-repeating loading hint deck scoped strictly to a [`FirstHourHintStage`]
+/// (**UNVERIFIED** host hint carousel).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChapterScopedHintDeck {
+    stage: FirstHourHintStage,
+    hints: Vec<&'static str>,
+    order: Vec<usize>,
+    cursor: usize,
+    cycle: u64,
+    seed: u64,
+    last_drawn: Option<usize>,
+}
+
+impl ChapterScopedHintDeck {
+    /// Creates a chapter-scoped deck unlocked up to `stage` with deterministic `seed`.
+    pub fn for_stage(stage: FirstHourHintStage, seed: u64) -> Self {
+        let mut deck = Self {
+            stage,
+            hints: scoped_hints_for_stage(stage),
+            order: Vec::new(),
+            cursor: 0,
+            cycle: 0,
+            seed,
+            last_drawn: None,
+        };
+        deck.reshuffle_cycle();
+        deck
+    }
+
+    /// Creates a chapter-scoped deck bounded by both `map_name` and `reached_stage`.
+    pub fn for_map_and_progress(
+        map_name: &str,
+        reached_stage: FirstHourHintStage,
+        seed: u64,
+    ) -> Self {
+        let effective = FirstHourHintStage::resolve_for_progression(map_name, reached_stage);
+        Self::for_stage(effective, seed)
+    }
+
+    fn splitmix64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    fn reshuffle_cycle(&mut self) {
+        let len = self.hints.len();
+        self.order.clear();
+        self.order.reserve(len);
+        for i in 0..len {
+            self.order.push(i);
+        }
+        let mut rng = self
+            .seed
+            .wrapping_add(self.cycle.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        for i in (1..len).rev() {
+            let j = (Self::splitmix64(&mut rng) as usize) % (i + 1);
+            self.order.swap(i, j);
+        }
+        if len > 1
+            && let Some(prev) = self.last_drawn
+            && self.order.first().copied() == Some(prev)
+        {
+            self.order.swap(0, len - 1);
+        }
+        self.cursor = 0;
+    }
+
+    /// Active progression stage gating this deck's hint pool.
+    pub const fn stage(&self) -> FirstHourHintStage {
+        self.stage
+    }
+
+    /// Total hints available in this stage's deck.
+    pub fn total_hints(&self) -> usize {
+        self.hints.len()
+    }
+
+    /// Hints remaining in the current cycle before reshuffling.
+    pub fn remaining_in_cycle(&self) -> usize {
+        self.order.len().saturating_sub(self.cursor)
+    }
+
+    /// Number of completed reshuffle cycles.
+    pub const fn cycle(&self) -> u64 {
+        self.cycle
+    }
+
+    /// Updates the progression stage and rebuilds the deck deterministically.
+    pub fn set_stage(&mut self, stage: FirstHourHintStage) {
+        if self.stage != stage {
+            self.stage = stage;
+            self.hints = scoped_hints_for_stage(stage);
+            self.cycle = 0;
+            self.last_drawn = None;
+            self.reshuffle_cycle();
+        }
+    }
+
+    /// Draws the next non-repeating hint from this chapter-scoped deck.
+    pub fn next_hint(&mut self) -> &'static str {
+        if self.hints.is_empty() {
+            return "";
+        }
+        if self.cursor >= self.order.len() {
+            self.cycle = self.cycle.wrapping_add(1);
+            self.reshuffle_cycle();
+        }
+        let idx = self.order.get(self.cursor).copied().unwrap_or(0);
+        self.cursor = self.cursor.saturating_add(1);
+        self.last_drawn = Some(idx);
+        self.hints.get(idx).copied().unwrap_or("")
+    }
+
+    /// Resets the deck back to cycle 0 with a new deterministic seed.
+    pub fn reset_with_seed(&mut self, seed: u64) {
+        self.seed = seed;
+        self.cycle = 0;
+        self.last_drawn = None;
+        self.reshuffle_cycle();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
