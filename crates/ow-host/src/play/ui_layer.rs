@@ -166,6 +166,149 @@ pub fn title_menu_split_scissor_rects_3band(
     )
 }
 
+/// Axis-aligned pixel rectangle `[x, y, width, height]` for host front-end layout geometry
+/// (**UNVERIFIED** host UI layout calibration).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UiLayoutRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl UiLayoutRect {
+    pub const ZERO: Self = Self {
+        x: 0,
+        y: 0,
+        width: 0,
+        height: 0,
+    };
+
+    pub const fn right(self) -> u32 {
+        self.x.saturating_add(self.width)
+    }
+
+    pub const fn bottom(self) -> u32 {
+        self.y.saturating_add(self.height)
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+
+    /// Returns `true` iff both rectangles have positive area and strictly share interior pixels.
+    pub const fn intersects(self, other: Self) -> bool {
+        !self.is_empty()
+            && !other.is_empty()
+            && self.x < other.right()
+            && other.x < self.right()
+            && self.y < other.bottom()
+            && other.y < self.bottom()
+    }
+}
+
+/// Non-overlapping front-end bottom-left vertical layout bands (`header -> menu_list -> motd ->
+/// logo -> footer`) plus the flat right-column `tooltips` band (**UNVERIFIED** host UI layout
+/// calibration; AI-assisted (Antigravity / Gemini Helium)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrontEndColumnLayout {
+    pub header: UiLayoutRect,
+    pub menu_list: UiLayoutRect,
+    pub motd: UiLayoutRect,
+    pub logo: UiLayoutRect,
+    pub footer: UiLayoutRect,
+    pub tooltips: UiLayoutRect,
+}
+
+/// Computes explicit non-overlapping vertical layout bands for the front-end bottom-left column
+/// (`menu_list -> motd -> logo -> footer`) and right-aligned `tooltips` band so that
+/// `a.bottom() <= b.y` holds strictly across `1280x720`, `1920x1080`, `2560x1440`, and
+/// `3840x2160` (**UNVERIFIED** host UI layout constants).
+pub fn front_end_column_layout(size: (u32, u32), header_y_ratio: f32) -> FrontEndColumnLayout {
+    let (w, h) = size;
+    if w == 0 || h == 0 {
+        return FrontEndColumnLayout {
+            header: UiLayoutRect::ZERO,
+            menu_list: UiLayoutRect::ZERO,
+            motd: UiLayoutRect::ZERO,
+            logo: UiLayoutRect::ZERO,
+            footer: UiLayoutRect::ZERO,
+            tooltips: UiLayoutRect::ZERO,
+        };
+    }
+
+    let (hdr_raw, _, right_raw) = title_menu_split_scissor_rects_3band(size, header_y_ratio);
+    let split_x = hdr_raw[2];
+    let split_y = hdr_raw[3];
+    let right_x = right_raw[0];
+    let right_w = right_raw[2];
+
+    // Horizontal inner margin for content bands inside the left 45% / right 55% columns.
+    let margin_x = ((w as f32) * 0.03).round() as u32;
+    let left_x = margin_x.min(split_x);
+    let left_w = split_x.saturating_sub(left_x.saturating_mul(2));
+
+    // Vertical gap between adjacent bottom-left bands (1% of viewport height, >= 1 px).
+    let gap_y = (((h as f32) * 0.01).round() as u32).max(1);
+    let total_gaps = gap_y.saturating_mul(5); // header->list, list->motd, motd->logo, logo->footer, footer->bottom
+    let rem_h = h.saturating_sub(split_y);
+    let usable_h = rem_h.saturating_sub(total_gaps);
+
+    // Proportional heights inside the left column below the header (`UNVERIFIED` host layout):
+    //   menu_list: 52%, motd: 22%, logo: 16%, footer: remainder (~10%).
+    let list_h = ((usable_h as f32) * 0.52).floor() as u32;
+    let motd_h = ((usable_h as f32) * 0.22).floor() as u32;
+    let logo_h = ((usable_h as f32) * 0.16).floor() as u32;
+    let footer_h = usable_h.saturating_sub(list_h.saturating_add(motd_h).saturating_add(logo_h));
+
+    let list_y = split_y.saturating_add(gap_y);
+    let motd_y = list_y.saturating_add(list_h).saturating_add(gap_y);
+    let logo_y = motd_y.saturating_add(motd_h).saturating_add(gap_y);
+    let footer_y = logo_y.saturating_add(logo_h).saturating_add(gap_y);
+
+    let tip_x = right_x.saturating_add(margin_x.min(right_w));
+    let tip_w = right_w.saturating_sub(margin_x.min(right_w).saturating_mul(2));
+
+    FrontEndColumnLayout {
+        header: UiLayoutRect {
+            x: hdr_raw[0],
+            y: hdr_raw[1],
+            width: hdr_raw[2],
+            height: hdr_raw[3],
+        },
+        menu_list: UiLayoutRect {
+            x: left_x,
+            y: list_y,
+            width: left_w,
+            height: list_h,
+        },
+        motd: UiLayoutRect {
+            x: left_x,
+            y: motd_y,
+            width: left_w,
+            height: motd_h,
+        },
+        logo: UiLayoutRect {
+            x: left_x,
+            y: logo_y,
+            width: left_w,
+            height: logo_h,
+        },
+        footer: UiLayoutRect {
+            x: left_x,
+            y: footer_y,
+            width: left_w,
+            height: footer_h,
+        },
+        tooltips: UiLayoutRect {
+            x: tip_x,
+            y: footer_y,
+            width: tip_w,
+            height: footer_h,
+        },
+    }
+}
+
 /// Reads an SWF / Scaleform GFX file from disk into a [`MovieDescriptor`] (used by `--ui-swf`).
 pub fn load_movie_descriptor(path: &Path) -> Result<MovieDescriptor, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("reading UI SWF {}: {e}", path.display()))?;

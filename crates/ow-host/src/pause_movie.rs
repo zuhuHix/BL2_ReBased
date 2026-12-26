@@ -4753,6 +4753,15 @@ pub fn format_front_end_lobby_header(state: &FrontEndMenuState) -> String {
     }
 }
 
+/// Default character width limit per line for wrapped bottom-left MOTD body text
+/// (`menu.inner.messageOfTheDay.inner.motdBody`; fits inside the left 45% tilted column at
+/// `$WillowBody` size `13`; **UNVERIFIED** host UI layout constant).
+pub const FRONT_END_MOTD_BODY_MAX_CHARS_PER_LINE: usize = 44;
+
+/// Maximum wrapped line count for bottom-left MOTD body text so it never overflows downward into
+/// the bottom-left logo / version footer band (**UNVERIFIED** host UI layout constant).
+pub const FRONT_END_MOTD_BODY_MAX_LINES: usize = 3;
+
 /// Formats the bottom-left Message of the Day header HTML (`menu.inner.messageOfTheDay.inner.motdHeader`)
 /// in exported `$WillowBody` gold (`#FFCC00`).
 pub fn format_motd_header_html(header: &str) -> String {
@@ -4768,18 +4777,121 @@ pub fn format_motd_header_html(header: &str) -> String {
     )
 }
 
-/// Formats the bottom-left Message of the Day body HTML (`menu.inner.messageOfTheDay.inner.motdBody`)
-/// in exported `$WillowBody` pale cyan (`#A4E8F3`).
-pub fn format_motd_body_html(body: &str) -> String {
-    let text = body.trim();
-    let shown = if text.is_empty() {
+/// Word-wraps and line-clamps bottom-left MOTD body text into at most `max_lines` lines of at most
+/// `max_chars_per_line` Unicode scalar values so `motdBody` stays inside its left-column safe box
+/// (**UNVERIFIED** host UI layout helper).
+pub fn wrap_and_clamp_motd_body(body: &str, max_chars_per_line: usize, max_lines: usize) -> String {
+    let trimmed = body.trim();
+    let source = if trimmed.is_empty() {
         "Press [N] for Network Mode or [C] to select a character."
     } else {
-        text
+        trimmed
     };
+    if max_chars_per_line == 0 || max_lines == 0 {
+        return String::new();
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut truncated = false;
+
+    'outer: for raw_line in source.lines() {
+        let mut current = String::new();
+        let mut current_len = 0usize;
+        let words: Vec<&str> = raw_line.split_whitespace().collect();
+        if words.is_empty() {
+            continue;
+        }
+        for word in words {
+            let word_len = word.chars().count();
+            if current_len == 0 {
+                if word_len <= max_chars_per_line {
+                    current.push_str(word);
+                    current_len = word_len;
+                } else {
+                    for ch in word.chars() {
+                        if current_len >= max_chars_per_line {
+                            if lines.len() + 1 >= max_lines {
+                                lines.push(current);
+                                truncated = true;
+                                break 'outer;
+                            }
+                            lines.push(current);
+                            current = String::new();
+                            current_len = 0;
+                        }
+                        current.push(ch);
+                        current_len += 1;
+                    }
+                }
+            } else if current_len + 1 + word_len <= max_chars_per_line {
+                current.push(' ');
+                current.push_str(word);
+                current_len += 1 + word_len;
+            } else {
+                if lines.len() + 1 >= max_lines {
+                    lines.push(current);
+                    truncated = true;
+                    break 'outer;
+                }
+                lines.push(current);
+                current = String::new();
+                current_len = 0;
+                if word_len <= max_chars_per_line {
+                    current.push_str(word);
+                    current_len = word_len;
+                } else {
+                    for ch in word.chars() {
+                        if current_len >= max_chars_per_line {
+                            if lines.len() + 1 >= max_lines {
+                                lines.push(current);
+                                truncated = true;
+                                break 'outer;
+                            }
+                            lines.push(current);
+                            current = String::new();
+                            current_len = 0;
+                        }
+                        current.push(ch);
+                        current_len += 1;
+                    }
+                }
+            }
+        }
+        if current_len > 0 {
+            if lines.len() >= max_lines {
+                truncated = true;
+                break;
+            }
+            lines.push(current);
+        }
+    }
+
+    if truncated {
+        if let Some(last) = lines.last_mut() {
+            let keep = max_chars_per_line.saturating_sub(3);
+            let mut clipped: String = last.chars().take(keep).collect();
+            clipped.push_str("...");
+            *last = clipped;
+        }
+    }
+
+    lines.join("\n")
+}
+
+/// Formats the bottom-left Message of the Day body HTML (`menu.inner.messageOfTheDay.inner.motdBody`)
+/// in exported `$WillowBody` pale cyan (`#E2F6FF`), wrapped and clamped inside the safe column
+/// box (`FRONT_END_MOTD_BODY_MAX_CHARS_PER_LINE` x `FRONT_END_MOTD_BODY_MAX_LINES`;
+/// **UNVERIFIED** host UI layout calibration).
+pub fn format_motd_body_html(body: &str) -> String {
+    let wrapped = wrap_and_clamp_motd_body(
+        body,
+        FRONT_END_MOTD_BODY_MAX_CHARS_PER_LINE,
+        FRONT_END_MOTD_BODY_MAX_LINES,
+    );
+    let escaped_lines: Vec<String> = wrapped.lines().map(escape_flash_html).collect();
+    let html_body = escaped_lines.join("<br/>");
     format!(
-        "<p align=\"left\"><font face=\"$WillowBody\" size=\"13\" color=\"#E2F6FF\">{}</font></p>",
-        escape_flash_html(shown),
+        "<p align=\"left\"><font face=\"$WillowBody\" size=\"13\" color=\"#E2F6FF\">{html_body}</font></p>",
     )
 }
 
@@ -6076,6 +6188,8 @@ impl Bl2PauseMovieDriver {
         let _ = self.set_html_text(player, &hdr_path, &header_html);
         let body_path = format!("{motd}.inner.motdBody");
         let _ = self.set_bool(player, &format!("{body_path}.embedFonts"), true);
+        let _ = self.set_bool(player, &format!("{body_path}.multiline"), true);
+        let _ = self.set_bool(player, &format!("{body_path}.wordWrap"), true);
         let _ = self.set_html_text(player, &body_path, &body_html);
         self.cached_motd_hidden = false;
         self.cached_motd_hash = Some(h);
@@ -6620,6 +6734,11 @@ impl Bl2PauseMovieDriver {
         let logo_path = format!("menu.lobbyMenuDeco.{FRONT_END_VAULT_LOGO_INSTANCE}");
         if self.clip_exists(player, &logo_path)? {
             let _ = self.set_bool(player, &format!("{logo_path}._visible"), false);
+        }
+        // 4. Guard against any direct `bl2logo` child remaining visible on `lobbyMenuDeco` and
+        //    double-drawing over the bottom-left footer / MOTD band.
+        if self.clip_exists(player, "menu.lobbyMenuDeco.bl2logo")? {
+            let _ = self.set_bool(player, "menu.lobbyMenuDeco.bl2logo._visible", false);
         }
         Ok(())
     }
