@@ -20,7 +20,7 @@
 //! mesh/shader are clean-room host visual approximations; Borderlands 2's Cascade particle systems, DecalMaterials,
 //! and shaders are not read here (AGENTS.md rule 7).
 
-use ow_core::num::{atan2_f64, cos_f64, sin_f64, sqrt_f64};
+use ow_core::num::{atan2_f64, cos_f64, sin_f64, sqrt_f64, tan_f64};
 use wgpu::util::DeviceExt;
 
 use crate::ambient_vfx::{
@@ -28,6 +28,7 @@ use crate::ambient_vfx::{
     CookedWeatherTexture, MAX_AMBIENT_QUADS, MAX_SCREEN_SNOW_SPLATS, ScreenSnowSplat,
 };
 use crate::frame::Mat4;
+use crate::loadout::WeaponFamily;
 use crate::loot::LootBeamVisual;
 use crate::render::{DEPTH_FORMAT, FRONT_FACE, supports_scene_target};
 
@@ -238,6 +239,10 @@ pub const CASING_VEL_Y_RANGE_UU_S: (f32, f32) = (100.0, 140.0);
 pub const CASING_VEL_Z_RANGE_UU_S: (f32, f32) = (120.0, 175.0);
 /// Warm metallic brass HDR linear RGB colour for ejected shell casings (**UNVERIFIED** host approximation).
 const DEFAULT_CASING_COLOR: [f32; 3] = [2.35, 1.82, 0.62];
+/// Crimson plastic shotgun shell hull HDR linear RGB colour (**UNVERIFIED** host approximation).
+pub const SHOTGUN_HULL_COLOR: [f32; 3] = [2.25, 0.34, 0.24];
+/// Heavy sniper rifle brass HDR linear RGB colour (**UNVERIFIED** host approximation).
+const SNIPER_CASING_COLOR: [f32; 3] = [2.55, 1.98, 0.70];
 
 /// Default expanding elemental nova burst ring lifetime in seconds (**UNVERIFIED** host approximation).
 pub const DEFAULT_BURST_RING_DURATION: f32 = 0.34;
@@ -314,6 +319,14 @@ pub const MAX_IMPACT_DECALS: usize = 64;
 pub const DECAY_LIFETIME_SEC: f32 = 18.0;
 /// Smooth fade-out window in seconds over the end of an impact decal's lifetime (**UNVERIFIED** host polish).
 pub const IMPACT_DECAL_FADE_OUT_SEC: f32 = 3.0;
+/// Lifetime in seconds for snow footprint decals before smooth fade-out completes (**UNVERIFIED** host polish).
+pub const SNOW_FOOTPRINT_LIFETIME_SEC: f32 = 12.0;
+/// Half-extent radius in uu for an oriented snow boot footprint decal (**UNVERIFIED** host polish).
+pub const SNOW_FOOTPRINT_RADIUS_UU: f32 = 12.0;
+/// Lateral half-stance offset in uu separating alternating left/right snow footprints (**UNVERIFIED** host polish).
+pub const SNOW_FOOTPRINT_STANCE_HALF_WIDTH_UU: f32 = 8.0;
+/// Subtly darkened snow-blue indent RGB tint for snow footprints (**UNVERIFIED** host polish).
+pub const SNOW_FOOTPRINT_COLOR_RGB: [f32; 3] = [0.24, 0.36, 0.52];
 /// World-space offset along the hit surface normal in uu to prevent Z-fighting (**UNVERIFIED** host polish).
 pub const IMPACT_DECAL_NORMAL_BIAS_UU: f32 = 1.5;
 /// Default warm-amber linear HDR exhaust core tint for Torgue gyrojets & rockets (**UNVERIFIED** host approximation).
@@ -362,6 +375,7 @@ pub enum ImpactDecalKind {
     ScorchRing,
     BloodSplat,
     IceCrack,
+    SnowFootprint,
 }
 
 /// Physical projectile visual archetype for [`VfxState::spawn_projectile_trail_fx`]
@@ -414,6 +428,8 @@ const SHAPE_SLAG_CRYSTAL: f32 = 26.0;
 const SHAPE_SHOCK_ARC: f32 = 27.0;
 const SHAPE_CRIT_STAR: f32 = 28.0;
 const SHAPE_PHASELOCK_RELEASE_RING: f32 = 29.0;
+const SHAPE_DECAL_SNOW_FOOTPRINT: f32 = 30.0;
+const SHAPE_SPOTLIGHT_CONE: f32 = 31.0;
 
 const _: () = assert!(MAX_AMBIENT_QUADS <= MAX_VFX_QUADS);
 const _: () = assert!(MAX_IMPACT_DECALS <= MAX_VFX_QUADS);
@@ -598,8 +614,9 @@ struct VertexIn {
     // 16 ground shadow, 17 Siren tendril arc, 18 Cloud Kill acid mist, 19 Sweet Release healing orb,
     // 20 blood splatter, 21 hexagonal shield ring, 22 bullet-hole decal, 23 scorch-ring decal,
     // 24 blood-splat decal, 25 ice-crack decal, 26 slag crystal facet, 27 jagged shock arc,
-    // 28 critical hit 8-point starburst, 29 phaselock release cyan ring + violet halo),
-    // y = animation phase / rotation angle
+    // 28 critical hit 8-point starburst, 29 phaselock release cyan ring + violet halo,
+    // 30 snow footprint boot indent decal, 31 additive volumetric eye spotlight cone),
+    // y = animation phase / rotation angle / left-right footprint chirality
     @location(3) style: vec2<f32>,
 };
 
@@ -620,9 +637,9 @@ fn vs_main(v: VertexIn) -> VertexOut {
     // to clear slight terrain undulations without bleeding through vertical occluders).
     if (v.style.x > 15.5 && v.style.x < 16.5 && out.clip.w > 2.0) {
         out.clip.z *= 1.0 + min(0.025, 12.0 / out.clip.w);
-    } else if (v.style.x > 21.5 && v.style.x < 25.5 && out.clip.w > 2.0) {
-        // Persistent surface impact decals (shapes 22..=25) already sit +1.5 uu along surface normal;
-        // add a small distance-scaled reverse-Z pull to stay Z-fighting-free at long range (UNVERIFIED).
+    } else if (((v.style.x > 21.5 && v.style.x < 25.5) || (v.style.x > 29.5 && v.style.x < 30.5)) && out.clip.w > 2.0) {
+        // Persistent surface impact & snow footprint decals (shapes 22..=25, 30) already sit +1.5 uu
+        // along surface normal; add a small distance-scaled reverse-Z pull to stay Z-fighting-free (UNVERIFIED).
         out.clip.z *= 1.0 + min(0.008, 3.0 / out.clip.w);
     }
     out.uv = v.uv;
@@ -1067,7 +1084,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         mask = clamp((pinpoint + star + ring_hint) * outer_cut, 0.0, 1.0);
         let crit_core = vec3<f32>(4.0, 3.65, 2.25);
         rgb = mix(in.color.rgb, crit_core, clamp(pinpoint * 0.85 + major_spikes * 0.35, 0.0, 1.0));
-    } else {
+    } else if (shape < 29.5) {
         // Phaselock release shrinking bright cyan-white ring + faint wider violet outer halo
         // (informed by REALGAME_GROUND_TRUTH.md 4.7-5.5 s captures & Part_SirenASEnemyOrbEnd; UNVERIFIED).
         if (r >= 0.98) {
@@ -1083,6 +1100,46 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let violet_halo = vec3<f32>(1.20, 0.42, 2.45);
         rgb = mix(violet_halo, in.color.rgb, clamp(inner_ring * 0.85 + 0.25, 0.0, 1.0));
         rgb = mix(rgb, cyan_white, clamp(inner_ring * 0.68, 0.0, 1.0));
+    } else if (shape < 30.5) {
+        // Subtly darkened snow-blue boot footprint indent oriented along +uv.y heading;
+        // phase >= 0.0 = left boot, phase < 0.0 = right boot (UNVERIFIED host polish).
+        if (abs(uv.x) > 0.72 || abs(uv.y) > 0.96) {
+            discard;
+        }
+        let lx = select(-uv.x, uv.x, phase >= 0.0);
+        // Forefoot/toe oval (+y) + heel oval (-y) + slightly narrowed inner arch waist.
+        let toe_d = length(vec2<f32>((lx - 0.03) / 0.30, (uv.y - 0.28) / 0.42));
+        let heel_d = length(vec2<f32>((lx + 0.02) / 0.25, (uv.y + 0.46) / 0.28));
+        let arch_d = length(vec2<f32>((lx - 0.05) / 0.20, (uv.y + 0.08) / 0.24));
+        let sole_d = min(toe_d, min(heel_d, arch_d));
+        if (sole_d >= 1.18) {
+            discard;
+        }
+        let recess = 1.0 - smoothstep(0.62, 0.96, sole_d);
+        let snow_rim = exp(-((sole_d - 0.94) * (sole_d - 0.94)) * 42.0) * 0.38;
+        let tread = 0.88 + 0.12 * sin(uv.y * 26.0);
+        let outer_cut = (1.0 - smoothstep(0.55, 0.72, abs(uv.x))) * (1.0 - smoothstep(0.84, 0.96, abs(uv.y)));
+        mask = clamp((recess * 0.90 + snow_rim) * outer_cut, 0.0, 1.0);
+        let deep_indent = in.color.rgb * tread;
+        let rim_snow = min(in.color.rgb * 1.55 + vec3<f32>(0.08, 0.12, 0.16), vec3<f32>(0.82, 0.90, 0.98));
+        rgb = mix(deep_indent, rim_snow, clamp(snow_rim * 0.95, 0.0, 1.0));
+    } else {
+        // Subtle additive volumetric eye spotlight cone (drawn in post_ink_translucent; UNVERIFIED).
+        // uv.y in [-1, 1] maps apex (-1) -> far cone end (+1); uv.x in [-1, 1] spans cone width.
+        let ax = abs(uv.x);
+        if (ax >= 0.99 || uv.y < -1.0 || uv.y > 1.0) {
+            discard;
+        }
+        let t = clamp(uv.y * 0.5 + 0.5, 0.0, 1.0);
+        let chord = sqrt(max(1.0 - ax * ax, 0.0));
+        let radial = pow(max(chord, 1e-6), 1.65);
+        let near_fade = smoothstep(0.0, 0.08, t);
+        let far_fade = pow(max(1.0 - t, 1e-6), 1.85);
+        let core_beam = exp(-ax * ax * 5.2) * 0.42 * pow(max(1.0 - t, 1e-6), 1.35);
+        let side_cut = 1.0 - smoothstep(0.82, 0.99, ax);
+        mask = clamp((radial * 0.72 + core_beam) * near_fade * far_fade * side_cut, 0.0, 1.0);
+        let core_tint = in.color.rgb * 1.35 + vec3<f32>(0.08, 0.22, 0.28);
+        rgb = mix(in.color.rgb, core_tint, clamp(core_beam * 1.1, 0.0, 1.0));
     }
 
     rgb = max(rgb, vec3<f32>(0.0));
@@ -2305,6 +2362,50 @@ impl GroundShadowVisual {
             && self.radius_minor_uu > 0.0
             && self.opacity.is_finite()
             && self.opacity > 0.0
+    }
+}
+
+/// Per-frame additive volumetric forward optic spotlight cone emitted from Claptrap's eye lens
+/// along his live `Bone_Lens` / `SkelControlLookAt` aim direction (suppressed when
+/// `claptrap_blinded == true` during Eye-Rip; drawn in Wave 8B's `post_ink_translucent` pass so
+/// sky-depth fog and black ink never crush it).
+///
+/// **Status: UNVERIFIED** clean-room host visual presentation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EyeSpotlightConeVisual {
+    /// World-space cone apex at Claptrap's eye lens (uu).
+    pub origin: [f32; 3],
+    /// World-space optic aim direction along Claptrap's live `Bone_Lens` forward axis.
+    pub forward: [f32; 3],
+    /// Volumetric cone length along `forward` in uu (**UNVERIFIED**).
+    pub length_uu: f32,
+    /// Cone flare half-angle in radians (`0 < half_angle_rad < PI / 2`; **UNVERIFIED**).
+    pub half_angle_rad: f32,
+    /// Linear HDR RGBA tint & subtle opacity `[r, g, b, a]` (**UNVERIFIED**).
+    pub color_rgba: [f32; 4],
+}
+
+impl EyeSpotlightConeVisual {
+    pub fn is_valid(&self) -> bool {
+        if !is_finite_3(self.origin)
+            || !is_finite_3(self.forward)
+            || !self.length_uu.is_finite()
+            || self.length_uu <= 0.0
+            || !self.half_angle_rad.is_finite()
+            || self.half_angle_rad <= 0.0
+            || self.half_angle_rad >= std::f32::consts::FRAC_PI_2
+            || !self.color_rgba.iter().all(|c| c.is_finite())
+            || self.color_rgba[0] < 0.0
+            || self.color_rgba[1] < 0.0
+            || self.color_rgba[2] < 0.0
+            || self.color_rgba[3] <= 0.0
+        {
+            return false;
+        }
+        let fwd_sq = f64::from(self.forward[0]) * f64::from(self.forward[0])
+            + f64::from(self.forward[1]) * f64::from(self.forward[1])
+            + f64::from(self.forward[2]) * f64::from(self.forward[2]);
+        fwd_sq.is_finite() && fwd_sq > 1e-8
     }
 }
 
@@ -3759,6 +3860,10 @@ impl VfxState {
         }
         let roll_rad = self.next_unit() * std::f32::consts::TAU;
         let phase_seed = self.next_unit() * std::f32::consts::TAU;
+        let duration = match kind {
+            ImpactDecalKind::SnowFootprint => SNOW_FOOTPRINT_LIFETIME_SEC,
+            _ => DECAY_LIFETIME_SEC,
+        };
         self.impact_decals.push(ImpactDecal {
             position: pos,
             normal: unit_normal,
@@ -3767,8 +3872,218 @@ impl VfxState {
             roll_rad,
             phase_seed,
             age: 0.0,
-            duration: DECAY_LIFETIME_SEC,
+            duration,
         });
+        true
+    }
+
+    /// Spawns an alternating left/right snow footprint indent decal at ground position `pos`
+    /// oriented along walking heading `yaw_rad` (UE3 `+X` forward, `+Y` right, `+Z` up) inside
+    /// the bounded 64-slot [`ImpactDecalRing`], fading smoothly over ~[`SNOW_FOOTPRINT_LIFETIME_SEC`]
+    /// (`12.0 s`; **UNVERIFIED** host polish).
+    ///
+    /// Rejects non-finite `pos` or `yaw_rad` cleanly (`false`) with zero unbounded growth.
+    pub fn spawn_snow_footprint(&mut self, pos: [f32; 3], yaw_rad: f32, is_left: bool) -> bool {
+        if !is_finite_3(pos) || !yaw_rad.is_finite() {
+            return false;
+        }
+        let yaw = f64::from(yaw_rad);
+        let (sy, cy) = (sin_f64(yaw), cos_f64(yaw));
+        // UE3 left-handed world axes (+X forward, +Y right, +Z up):
+        // forward = (cos(yaw), sin(yaw)), left = (sin(yaw), -cos(yaw)).
+        let side_sign = if is_left { 1.0_f64 } else { -1.0_f64 };
+        let stance = f64::from(SNOW_FOOTPRINT_STANCE_HALF_WIDTH_UU) * side_sign;
+        let foot_pos = [
+            (f64::from(pos[0]) + sy * stance) as f32,
+            (f64::from(pos[1]) - cy * stance) as f32,
+            pos[2],
+        ];
+        if !is_finite_3(foot_pos) {
+            return false;
+        }
+        self.impact_decals.push(ImpactDecal {
+            position: foot_pos,
+            normal: [0.0, 0.0, 1.0],
+            radius_uu: SNOW_FOOTPRINT_RADIUS_UU,
+            kind: ImpactDecalKind::SnowFootprint,
+            roll_rad: yaw_rad,
+            phase_seed: if is_left { 1.0 } else { -1.0 },
+            age: 0.0,
+            duration: SNOW_FOOTPRINT_LIFETIME_SEC,
+        });
+        true
+    }
+
+    /// Spawns a bounded tumbling ballistic brass casing or crimson shotgun hull from weapon
+    /// ejection port `eject_pos` oriented against weapon `forward_dir` for `family` (emitting a
+    /// bounded rear backblast smoke puff for [`WeaponFamily::Launcher`] since launchers do not
+    /// eject brass casings; **UNVERIFIED** host polish).
+    ///
+    /// Strictly bounded by [`MAX_CASINGS`] / [`MAX_COMBAT_ALPHA_PARTICLES`]; rejects non-finite
+    /// `eject_pos` or `forward_dir` (`false`). A zero-length `forward_dir` falls back cleanly to `+X`.
+    pub fn spawn_shell_casing(
+        &mut self,
+        eject_pos: [f32; 3],
+        forward_dir: [f32; 3],
+        family: WeaponFamily,
+    ) -> bool {
+        if !is_finite_3(eject_pos) || !is_finite_3(forward_dir) {
+            return false;
+        }
+        let shot_dir = normalize_or_default(forward_dir, [1.0, 0.0, 0.0]);
+        let world_up = if shot_dir[2].abs() < 0.92 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+        let right = normalize_f64(cross(world_up, shot_dir)).unwrap_or([0.0, 1.0, 0.0]);
+        let up = normalize_f64(cross(shot_dir, right)).unwrap_or([0.0, 0.0, 1.0]);
+
+        let (color, half_size_base, size_span, speed_scale, duration) = match family {
+            WeaponFamily::Pistol => (DEFAULT_CASING_COLOR, 1.55_f32, 0.40_f32, 0.88_f64, 0.34_f32),
+            WeaponFamily::Smg => (DEFAULT_CASING_COLOR, 1.45_f32, 0.35_f32, 0.96_f64, 0.32_f32),
+            WeaponFamily::Shotgun => (SHOTGUN_HULL_COLOR, 2.60_f32, 0.50_f32, 0.92_f64, 0.42_f32),
+            WeaponFamily::AssaultRifle => (
+                DEFAULT_CASING_COLOR,
+                1.90_f32,
+                0.40_f32,
+                1.00_f64,
+                DEFAULT_CASING_DURATION,
+            ),
+            WeaponFamily::SniperRifle => (SNIPER_CASING_COLOR, 2.30_f32, 0.40_f32, 0.94_f64, 0.40_f32),
+            WeaponFamily::Launcher => {
+                // Rocket launchers vent rear exhaust smoke instead of ejecting brass shell casings.
+                let roll = self.next_unit() * std::f32::consts::TAU;
+                let phase = self.next_unit() * std::f32::consts::TAU;
+                let spin = (self.next_unit() - 0.5) * 3.0;
+                self.push_combat_alpha_particle(CombatAlphaParticle {
+                    position: eject_pos,
+                    velocity: [
+                        (-shot_dir[0] * 65.0 + right[0] * 14.0) as f32,
+                        (-shot_dir[1] * 65.0 + right[1] * 14.0) as f32,
+                        (-shot_dir[2] * 65.0 + up[2] * 22.0) as f32,
+                    ],
+                    gravity_z: 28.0,
+                    drag: 2.8,
+                    start_half_size: 4.5,
+                    end_half_size: 16.5,
+                    color: [0.58, 0.52, 0.46],
+                    base_alpha: 0.42,
+                    roll_rad: roll,
+                    angular_vel: spin,
+                    shape: SHAPE_SMOKE_WISP,
+                    phase_seed: phase,
+                    age: 0.0,
+                    duration: 0.45,
+                });
+                return true;
+            }
+        };
+
+        let fwd_speed = (f64::from(CASING_VEL_X_RANGE_UU_S.0)
+            + f64::from(self.next_unit())
+                * f64::from(CASING_VEL_X_RANGE_UU_S.1 - CASING_VEL_X_RANGE_UU_S.0))
+            * speed_scale;
+        let right_speed = (f64::from(CASING_VEL_Y_RANGE_UU_S.0)
+            + f64::from(self.next_unit())
+                * f64::from(CASING_VEL_Y_RANGE_UU_S.1 - CASING_VEL_Y_RANGE_UU_S.0))
+            * speed_scale;
+        let up_speed = (f64::from(CASING_VEL_Z_RANGE_UU_S.0)
+            + f64::from(self.next_unit())
+                * f64::from(CASING_VEL_Z_RANGE_UU_S.1 - CASING_VEL_Z_RANGE_UU_S.0))
+            * speed_scale;
+        let vel = [
+            (shot_dir[0] * fwd_speed + right[0] * right_speed + up[0] * up_speed) as f32,
+            (shot_dir[1] * fwd_speed + right[1] * right_speed + up[1] * up_speed) as f32,
+            (shot_dir[2] * fwd_speed + right[2] * right_speed + up[2] * up_speed) as f32,
+        ];
+        let init_roll = self.next_unit() * std::f32::consts::TAU;
+        let spin_sign = if self.next_unit() < 0.5 { -1.0_f32 } else { 1.0_f32 };
+        let angular_vel = spin_sign * (18.0 + self.next_unit() * 18.0);
+        let half_size = half_size_base + self.next_unit() * size_span;
+        if !is_finite_3(vel) || !init_roll.is_finite() || !angular_vel.is_finite() {
+            return false;
+        }
+        if self.casings.len() >= MAX_CASINGS {
+            self.casings.remove(0);
+        }
+        self.casings.push(ShellCasing {
+            position: eject_pos,
+            velocity: vel,
+            half_size,
+            color,
+            roll_rad: init_roll,
+            angular_vel,
+            age: 0.0,
+            duration,
+        });
+        true
+    }
+
+    /// Spawns wispy rising barrel heat smoke from `muzzle_pos` after sustained firing, scaling
+    /// wisp density and opacity gently with `heat_intensity` (`0.0..=1.0`; **UNVERIFIED** host
+    /// polish).
+    ///
+    /// Strictly bounded by [`MAX_COMBAT_ALPHA_PARTICLES`]; rejects non-finite inputs or
+    /// `heat_intensity <= 0.0` (`false`). A zero-length `forward_dir` falls back cleanly to `+X`.
+    pub fn spawn_barrel_heat_smoke(
+        &mut self,
+        muzzle_pos: [f32; 3],
+        forward_dir: [f32; 3],
+        heat_intensity: f32,
+    ) -> bool {
+        if !is_finite_3(muzzle_pos)
+            || !is_finite_3(forward_dir)
+            || !heat_intensity.is_finite()
+            || heat_intensity <= 0.0
+        {
+            return false;
+        }
+        let heat = heat_intensity.clamp(0.0, 1.0);
+        let dir = normalize_or_default(forward_dir, [1.0, 0.0, 0.0]);
+        let (t1, t2) = orthonormal_basis(dir);
+        let wisp_count = if heat >= 0.55 { 2usize } else { 1usize };
+
+        for i in 0..wisp_count {
+            let fwd_off = 2.5 + (i as f64) * 2.2 + f64::from(self.next_unit()) * 1.8;
+            let lat_a = (f64::from(self.next_unit()) - 0.5) * 2.4;
+            let lat_b = (f64::from(self.next_unit()) - 0.5) * 2.4;
+            let pos = [
+                (f64::from(muzzle_pos[0]) + dir[0] * fwd_off + t1[0] * lat_a + t2[0] * lat_b)
+                    as f32,
+                (f64::from(muzzle_pos[1]) + dir[1] * fwd_off + t1[1] * lat_a + t2[1] * lat_b)
+                    as f32,
+                (f64::from(muzzle_pos[2]) + dir[2] * fwd_off + t1[2] * lat_a + t2[2] * lat_b)
+                    as f32,
+            ];
+            let drift_fwd = 8.0 + f64::from(self.next_unit()) * 14.0;
+            let drift_lat = (f64::from(self.next_unit()) - 0.5) * 10.0;
+            let rise_z = 18.0 + f64::from(heat) * 14.0 + f64::from(self.next_unit()) * 8.0;
+            let vel = [
+                (dir[0] * drift_fwd + t1[0] * drift_lat) as f32,
+                (dir[1] * drift_fwd + t1[1] * drift_lat) as f32,
+                (dir[2] * drift_fwd + rise_z) as f32,
+            ];
+            let roll = self.next_unit() * std::f32::consts::TAU;
+            let phase = self.next_unit() * std::f32::consts::TAU;
+            let spin = (self.next_unit() - 0.5) * 2.0;
+            let start_half = 2.2 + heat * 1.1 + self.next_unit() * 0.5;
+            let end_half = 8.5 + heat * 4.5 + self.next_unit() * 2.0;
+            let base_alpha = (0.14 + heat * 0.20).clamp(0.10, 0.34);
+            let dur = 0.55 + heat * 0.30 + self.next_unit() * 0.15;
+            self.push_combat_alpha_particle(CombatAlphaParticle {
+                position: pos,
+                velocity: vel,
+                gravity_z: 26.0,
+                drag: 2.6,
+                start_half_size: start_half,
+                end_half_size: end_half,
+                color: [0.64, 0.65, 0.68],
+                base_alpha,
+                roll_rad: roll,
+                angular_vel: spin,
+                shape: SHAPE_SMOKE_WISP,
+                phase_seed: phase,
+                age: 0.0,
+                duration: dur,
+            });
+        }
         true
     }
 
@@ -6799,13 +7114,20 @@ pub fn build_impact_decal_vertices_into(state: &VfxState, out: &mut Vec<u8>) -> 
             break;
         }
         let remaining = (d.duration - d.age).max(0.0);
-        let fade_t = (remaining / IMPACT_DECAL_FADE_OUT_SEC).clamp(0.0, 1.0);
+        let fade_window = match d.kind {
+            ImpactDecalKind::SnowFootprint => d.duration.max(1e-4),
+            _ => IMPACT_DECAL_FADE_OUT_SEC,
+        };
+        let fade_t = (remaining / fade_window).clamp(0.0, 1.0);
         let fade = fade_t * fade_t * (3.0 - 2.0 * fade_t);
         let (shape, color_rgb, base_alpha) = match d.kind {
             ImpactDecalKind::BulletHole => (SHAPE_DECAL_BULLET_HOLE, [0.38, 0.34, 0.28], 0.94_f32),
             ImpactDecalKind::ScorchRing => (SHAPE_DECAL_SCORCH_RING, [0.85, 0.36, 0.10], 0.92_f32),
             ImpactDecalKind::BloodSplat => (SHAPE_DECAL_BLOOD_SPLAT, [0.56, 0.028, 0.025], 0.90_f32),
             ImpactDecalKind::IceCrack => (SHAPE_DECAL_ICE_CRACK, [0.58, 0.88, 0.98], 0.88_f32),
+            ImpactDecalKind::SnowFootprint => {
+                (SHAPE_DECAL_SNOW_FOOTPRINT, SNOW_FOOTPRINT_COLOR_RGB, 0.48_f32)
+            }
         };
         let alpha = (base_alpha * fade).clamp(0.0, 1.0);
         push_surface_quad(
@@ -7456,6 +7778,139 @@ fn append_glow_flare_vertices(
     Ok(())
 }
 
+/// Appends subtle additive volumetric eye spotlight cone quads into an additive VFX vertex buffer
+/// (strictly capped at [`MAX_AMBIENT_QUADS`], drawn in Wave 8B's `post_ink_translucent` pass so
+/// sky-depth fog and comic ink outlines never crush the beam; **UNVERIFIED** host presentation).
+fn append_eye_spotlight_cone_vertices(
+    add_bytes: &mut Vec<u8>,
+    add_quads: &mut usize,
+    camera_pos: [f32; 3],
+    camera_right: [f32; 3],
+    camera_up: [f32; 3],
+    cones: &[EyeSpotlightConeVisual],
+) -> Result<usize, String> {
+    if cones.is_empty() {
+        return Ok(0);
+    }
+    if !is_finite_3(camera_pos) || !is_finite_3(camera_right) || !is_finite_3(camera_up) {
+        return Err("VFX spotlight cone camera vectors must be finite".into());
+    }
+    let cam = [
+        f64::from(camera_pos[0]),
+        f64::from(camera_pos[1]),
+        f64::from(camera_pos[2]),
+    ];
+    let right = normalize_f64([
+        f64::from(camera_right[0]),
+        f64::from(camera_right[1]),
+        f64::from(camera_right[2]),
+    ])
+    .ok_or_else(|| "VFX camera_right must be non-zero".to_string())?;
+    let up = normalize_f64([
+        f64::from(camera_up[0]),
+        f64::from(camera_up[1]),
+        f64::from(camera_up[2]),
+    ])
+    .ok_or_else(|| "VFX camera_up must be non-zero".to_string())?;
+
+    let mut emitted = 0usize;
+    for cone in cones {
+        if *add_quads >= MAX_AMBIENT_QUADS {
+            break;
+        }
+        if !cone.is_valid() {
+            continue;
+        }
+        let Some(fwd) = normalize_f64([
+            f64::from(cone.forward[0]),
+            f64::from(cone.forward[1]),
+            f64::from(cone.forward[2]),
+        ]) else {
+            continue;
+        };
+        let len = f64::from(cone.length_uu.clamp(8.0, 1200.0));
+        let half_ang = f64::from(cone.half_angle_rad.clamp(0.02, 1.35));
+        let tan_a = tan_f64(half_ang);
+        if !tan_a.is_finite() || tan_a <= 0.0 {
+            continue;
+        }
+        let r_near = (len * tan_a * 0.08).clamp(2.2, 8.0);
+        let r_far = (len * tan_a).clamp(r_near + 2.0, 480.0);
+        let apex = [
+            f64::from(cone.origin[0]),
+            f64::from(cone.origin[1]),
+            f64::from(cone.origin[2]),
+        ];
+        let far_pt = [
+            apex[0] + fwd[0] * len,
+            apex[1] + fwd[1] * len,
+            apex[2] + fwd[2] * len,
+        ];
+        let mid = [
+            (apex[0] + far_pt[0]) * 0.5,
+            (apex[1] + far_pt[1]) * 0.5,
+            (apex[2] + far_pt[2]) * 0.5,
+        ];
+        let to_cam = [cam[0] - mid[0], cam[1] - mid[1], cam[2] - mid[2]];
+        let side = normalize_f64(cross(fwd, to_cam))
+            .or_else(|| normalize_f64(cross(fwd, up)))
+            .or_else(|| normalize_f64(cross(fwd, right)))
+            .unwrap_or(right);
+        let Some(color) = sanitize_glow_color([
+            cone.color_rgba[0].clamp(0.0, 8.0),
+            cone.color_rgba[1].clamp(0.0, 8.0),
+            cone.color_rgba[2].clamp(0.0, 8.0),
+            cone.color_rgba[3].clamp(0.0, 1.0),
+        ]) else {
+            continue;
+        };
+        let style = [SHAPE_SPOTLIGHT_CONE, 0.0];
+        let pt = |base: [f64; 3], radius: f64, sign: f64| -> [f32; 3] {
+            [
+                (base[0] + side[0] * (radius * sign)) as f32,
+                (base[1] + side[1] * (radius * sign)) as f32,
+                (base[2] + side[2] * (radius * sign)) as f32,
+            ]
+        };
+        let corners = [
+            (pt(apex, r_near, -1.0), [-1.0_f32, -1.0_f32]),
+            (pt(apex, r_near, 1.0), [1.0, -1.0]),
+            (pt(far_pt, r_far, 1.0), [1.0, 1.0]),
+            (pt(far_pt, r_far, -1.0), [-1.0, 1.0]),
+        ];
+        if corners.iter().any(|(p, _)| !is_finite_3(*p)) {
+            continue;
+        }
+        for (p, uv) in corners {
+            push_vertex(add_bytes, p, uv, color, style);
+        }
+        *add_quads += 1;
+        emitted += 1;
+    }
+    Ok(emitted)
+}
+
+/// Deterministically builds little-endian GPU vertex bytes and quad count for additive volumetric
+/// eye spotlight cones (strictly capped at [`MAX_AMBIENT_QUADS`]; **UNVERIFIED** host presentation).
+pub fn build_eye_spotlight_cone_vertices(
+    camera_pos: [f32; 3],
+    camera_right: [f32; 3],
+    camera_up: [f32; 3],
+    cones: &[EyeSpotlightConeVisual],
+) -> Result<(Vec<u8>, usize), String> {
+    let mut bytes = Vec::with_capacity(cones.len().min(MAX_AMBIENT_QUADS) * 4 * VFX_VERTEX_BYTES);
+    let mut quads = 0usize;
+    let emitted = append_eye_spotlight_cone_vertices(
+        &mut bytes,
+        &mut quads,
+        camera_pos,
+        camera_right,
+        camera_up,
+        cones,
+    )?;
+    Ok((bytes, emitted))
+}
+
 /// Self-contained `wgpu 30.0.1` renderer for glowing 3D VFX drawn inside the scene's reverse-Z render pass
 /// (quad tracers/muzzle/sparks + procedural 3D Phaselock vortex mesh).
 pub struct VfxRenderer {
@@ -7474,6 +7929,7 @@ pub struct VfxRenderer {
     ambient_add_vertex_buffer: wgpu::Buffer,
     active_ambient_alpha_index_count: u32,
     active_ambient_add_index_count: u32,
+    active_eye_cone_quad_count: usize,
 
     weather_world_pipeline: wgpu::RenderPipeline,
     weather_screen_pipeline: wgpu::RenderPipeline,
@@ -8058,6 +8514,7 @@ impl VfxRenderer {
             ambient_add_vertex_buffer,
             active_ambient_alpha_index_count: 0,
             active_ambient_add_index_count: 0,
+            active_eye_cone_quad_count: 0,
             weather_world_pipeline,
             weather_screen_pipeline,
             weather_tex_layout,
@@ -8195,9 +8652,15 @@ impl VfxRenderer {
         (self.active_ambient_alpha_index_count / 6) as usize
     }
 
-    /// Number of active additive ambient quads (sparks, dust motes, hologram wisps) currently staged for [`Self::draw`].
+    /// Number of active additive ambient quads (sparks, dust motes, hologram wisps, flares, eye cones)
+    /// currently staged for [`Self::draw`].
     pub fn active_ambient_additive_quad_count(&self) -> usize {
         (self.active_ambient_add_index_count / 6) as usize
+    }
+
+    /// Number of active additive volumetric eye spotlight cone quads currently staged for [`Self::draw`].
+    pub fn active_eye_cone_quad_count(&self) -> usize {
+        self.active_eye_cone_quad_count
     }
 
     /// True when the 3D Phaselock vortex mesh is staged for [`Self::draw`].
@@ -8267,6 +8730,37 @@ impl VfxRenderer {
         ambient: Option<&AmbientVfxState>,
         glow_flares: &[GlowFlareVisual],
         ground_shadows: &[GroundShadowVisual],
+    ) -> Result<usize, String> {
+        self.update_with_ambient_actor_fx_and_cones(
+            queue,
+            view_proj,
+            camera_pos,
+            camera_right,
+            camera_up,
+            state,
+            ambient,
+            glow_flares,
+            ground_shadows,
+            &[],
+        )
+    }
+
+    /// Like [`Self::update_with_ambient_and_actor_fx`], additionally staging subtle additive
+    /// volumetric Claptrap eye spotlight cones (`eye_cones`) into the additive VFX buffer drawn
+    /// inside Wave 8B's `post_ink_translucent` pass (zero GPU reallocation; **UNVERIFIED**).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_with_ambient_actor_fx_and_cones(
+        &mut self,
+        queue: &wgpu::Queue,
+        view_proj: &Mat4,
+        camera_pos: [f32; 3],
+        camera_right: [f32; 3],
+        camera_up: [f32; 3],
+        state: &VfxState,
+        ambient: Option<&AmbientVfxState>,
+        glow_flares: &[GlowFlareVisual],
+        ground_shadows: &[GroundShadowVisual],
+        eye_cones: &[EyeSpotlightConeVisual],
     ) -> Result<usize, String> {
         if !view_proj.is_finite() {
             return Err("VFX view_proj matrix is not finite".into());
@@ -8347,6 +8841,18 @@ impl VfxRenderer {
                 glow_flares,
             )?;
         }
+        self.active_eye_cone_quad_count = if eye_cones.is_empty() {
+            0usize
+        } else {
+            append_eye_spotlight_cone_vertices(
+                &mut self.ambient_add_scratch,
+                &mut add_n,
+                camera_pos,
+                camera_right,
+                camera_up,
+                eye_cones,
+            )?
+        };
         if !self.ambient_alpha_scratch.is_empty() {
             queue.write_buffer(
                 &self.ambient_alpha_vertex_buffer,
