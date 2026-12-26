@@ -234,6 +234,47 @@ pub fn titlecard_sfx_events(boss_key: &str) -> Option<(&'static str, &'static st
 /// Maximum plausible single-frame speed (uu/s) before treating eye motion as a teleport/respawn (**UNVERIFIED**).
 const TELEPORT_SPEED_GUARD_UU: f64 = 3_000.0;
 
+/// Health ratio threshold (`< 25%`) that triggers the one-shot [`PlayAudioCue::LowHealthWarning`] sting
+/// and activates the critical low-health heartbeat pulse (**UNVERIFIED** host tuning).
+pub const LOW_HEALTH_WARNING_ENTER_RATIO: f32 = 0.25;
+
+/// Health ratio hysteresis reset threshold (`>= 35%`) that re-arms [`PlayAudioCue::LowHealthWarning`]
+/// so minor regeneration ticks never spam the sting (**UNVERIFIED** host tuning).
+pub const LOW_HEALTH_WARNING_RESET_RATIO: f32 = 0.35;
+
+/// Health ratio threshold (`>= 30%`) at which the critical low-health heartbeat pulse stops immediately
+/// (**UNVERIFIED** host tuning).
+pub const LOW_HEALTH_HEARTBEAT_STOP_RATIO: f32 = 0.30;
+
+/// Cadence (seconds) of the softer critical low-health heartbeat pulse while alive with `< 25%` HP
+/// (**UNVERIFIED** host tuning).
+pub const LOW_HEALTH_HEARTBEAT_CADENCE_SEC: f32 = 1.15;
+
+/// Linear gain scale applied to [`PlayAudioCue::FfylHeartbeat`] during critical low-health non-FFYL
+/// pulses so it sits softer than full FFYL bleed-out (**UNVERIFIED** host tuning).
+pub const LOW_HEALTH_HEARTBEAT_GAIN_SCALE: f32 = 0.65;
+
+/// Slowest FFYL heartbeat interval (seconds) at full bleed-out timer (`ffyl_remaining_ratio == 1.0`;
+/// **UNVERIFIED** host tuning).
+pub const FFYL_HEARTBEAT_MAX_CADENCE_SEC: f32 = 1.00;
+
+/// Fastest FFYL heartbeat interval (seconds) as bleed-out timer approaches `0.0`
+/// (**UNVERIFIED** host tuning).
+pub const FFYL_HEARTBEAT_MIN_CADENCE_SEC: f32 = 0.42;
+
+/// Computes the accelerating FFYL heartbeat interval (seconds) from `ffyl_remaining_ratio` in `0.0..=1.0`,
+/// interpolating linearly from [`FFYL_HEARTBEAT_MAX_CADENCE_SEC`] (`1.00 s` at `1.0`) down to
+/// [`FFYL_HEARTBEAT_MIN_CADENCE_SEC`] (`0.42 s` at `0.0`; **UNVERIFIED** host tuning).
+pub fn ffyl_heartbeat_interval_sec(ffyl_remaining_ratio: f32) -> f32 {
+    let r = if ffyl_remaining_ratio.is_finite() {
+        ffyl_remaining_ratio.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    FFYL_HEARTBEAT_MIN_CADENCE_SEC
+        + (FFYL_HEARTBEAT_MAX_CADENCE_SEC - FFYL_HEARTBEAT_MIN_CADENCE_SEC) * r
+}
+
 /// High-level gameplay audio cues routed by [`PlayAudioBridge`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -346,6 +387,7 @@ pub enum PlayAudioCue {
     BulletImpactSnow,
     BulletImpactIce,
     FfylHeartbeat,
+    LowHealthWarning,
 }
 
 impl PlayAudioCue {
@@ -478,6 +520,10 @@ impl PlayAudioCue {
         PlayAudioCue::BulletImpactIce,
         PlayAudioCue::FfylHeartbeat,
     ];
+
+    /// Wave 10 [`PlayAudioCue`] variants added beyond [`Self::ALL`], [`Self::ALL_CH2`], [`Self::ALL_WD6`],
+    /// and [`Self::ALL_P5_13`].
+    pub const ALL_W10: &'static [PlayAudioCue] = &[PlayAudioCue::LowHealthWarning];
 
     /// Returns `true` if this cue is a menu / UI feedback cue (`MenuHover`, `MenuSelect`, `MenuBack`, `MenuError`,
     /// `UiClick`, `PauseOpen`, `PauseClose`, `Vendor*`, `Inventory*`, `Echo*`, `FastTravelOpen`).
@@ -705,6 +751,7 @@ impl PlayAudioCue {
             PlayAudioCue::BulletImpactSnow => "bullet_impact_snow",
             PlayAudioCue::BulletImpactIce => "bullet_impact_ice",
             PlayAudioCue::FfylHeartbeat => "ffyl_heartbeat",
+            PlayAudioCue::LowHealthWarning => "low_health_warning",
         }
     }
 }
@@ -1278,6 +1325,13 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
             "Ak_Play_FX_Player_Down_State",
             "Ak_Play_UI_Alert_CoOp_Buddy_Down",
         ],
+        // Wave 10 critical low-health warning sting candidates (UNVERIFIED host stand-in).
+        PlayAudioCue::LowHealthWarning => &[
+            "Ak_Play_UI_Alert_Low_Health",
+            "Ak_Play_UI_Player_Low_Health",
+            "Ak_Play_UI_Alert_CoOp_Buddy_Down",
+            "Ak_Play_UI_Shield_Power_Down",
+        ],
     }
 }
 
@@ -1398,6 +1452,7 @@ pub const fn cue_default_gain(cue: PlayAudioCue) -> f32 {
         PlayAudioCue::BulletImpactSnow => 0.44,
         PlayAudioCue::BulletImpactIce => 0.46,
         PlayAudioCue::FfylHeartbeat => 0.56,
+        PlayAudioCue::LowHealthWarning => 0.58,
     }
 }
 
@@ -3464,6 +3519,11 @@ pub struct PlayAudioBridge {
     shield_was_recharging: bool,
     last_down_phase: DownPhase,
     last_second_wind_active: bool,
+    last_health_ratio: Option<f32>,
+    low_health_warning_armed: bool,
+    low_health_heartbeat_active: bool,
+    heartbeat_elapsed_sec: f32,
+    last_heartbeat_gain: f32,
     last_pause_open: bool,
     last_exp_level: Option<i32>,
     footstep_surface: FootstepSurface,
@@ -3532,6 +3592,11 @@ impl PlayAudioBridge {
             shield_was_recharging: false,
             last_down_phase: DownPhase::Alive,
             last_second_wind_active: false,
+            last_health_ratio: None,
+            low_health_warning_armed: true,
+            low_health_heartbeat_active: false,
+            heartbeat_elapsed_sec: 0.0,
+            last_heartbeat_gain: 0.0,
             last_pause_open: false,
             last_exp_level: None,
             footstep_surface: footstep_surface_for_map(map_name),
@@ -4674,6 +4739,9 @@ impl PlayAudioBridge {
         // 8. FFYL enter, Second Wind revive, and New-U respawn warp edge detection (UNVERIFIED host stand-in).
         self.update_down_respawn_audio(snap);
 
+        // 8b. Live FFYL accelerating heartbeat + critical low-health warning/heartbeat (UNVERIFIED host stand-in).
+        self.update_low_health_and_heartbeat_audio(snap, dt);
+
         // 9. Pause menu open / close edge detection (UNVERIFIED host stand-in).
         let pause_open = snap.pause_menu.is_some();
         if !self.last_pause_open && pause_open {
@@ -4790,6 +4858,126 @@ impl PlayAudioBridge {
             self.dispatch_frame_cue(PlayAudioCue::SecondWind);
         }
         self.last_second_wind_active = snap.second_wind_active;
+    }
+
+    /// Resets low-health warning hysteresis and FFYL / critical-health heartbeat timers (e.g. on map reset).
+    pub fn reset_health_audio_state(&mut self) {
+        self.last_health_ratio = None;
+        self.low_health_warning_armed = true;
+        self.low_health_heartbeat_active = false;
+        self.heartbeat_elapsed_sec = 0.0;
+        self.last_heartbeat_gain = 0.0;
+    }
+
+    /// Returns the linear gain used for the most recently emitted [`PlayAudioCue::FfylHeartbeat`] pulse
+    /// (`0.0` if none has been emitted since creation or reset).
+    pub fn last_heartbeat_gain(&self) -> f32 {
+        self.last_heartbeat_gain
+    }
+
+    fn update_low_health_and_heartbeat_audio(&mut self, snap: &Snapshot, dt: f32) {
+        let cur_phase = if snap.down_phase != DownPhase::Alive {
+            snap.down_phase
+        } else {
+            snap.hud.as_ref().map_or(DownPhase::Alive, |h| h.down_phase)
+        };
+        let in_menu = snap.pause_menu.is_some()
+            || snap.front_end_menu.is_some()
+            || snap.pause_options_open;
+
+        if in_menu {
+            self.low_health_heartbeat_active = false;
+            self.heartbeat_elapsed_sec = 0.0;
+            return;
+        }
+
+        if matches!(cur_phase, DownPhase::BleedingOut | DownPhase::Respawning) {
+            self.reset_health_audio_state();
+            return;
+        }
+
+        let safe_dt = if dt.is_finite() && dt > 0.0 {
+            dt.min(0.5)
+        } else {
+            0.0
+        };
+
+        if cur_phase == DownPhase::Downed {
+            self.low_health_heartbeat_active = false;
+            let bleed_ratio = snap
+                .ffyl_remaining_ratio
+                .filter(|r| r.is_finite())
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0);
+            let interval = ffyl_heartbeat_interval_sec(bleed_ratio);
+            self.heartbeat_elapsed_sec += safe_dt;
+            if self.heartbeat_elapsed_sec >= interval {
+                self.heartbeat_elapsed_sec =
+                    (self.heartbeat_elapsed_sec - interval).min(interval * 0.5);
+                let gain = cue_default_gain(PlayAudioCue::FfylHeartbeat);
+                self.last_heartbeat_gain = gain;
+                self.dispatch_frame_cue_with_gain(PlayAudioCue::FfylHeartbeat, gain);
+            }
+            return;
+        }
+
+        // Alive outside FFYL: evaluate health ratio for LowHealthWarning (25%/35% hysteresis)
+        // and softer critical low-health heartbeat (< 25% enter, >= 30% immediate stop).
+        let hp_ratio = snap.hud.as_ref().and_then(|h| {
+            let (cur, max) = (h.health?, h.max_health?);
+            if cur.is_finite() && max.is_finite() && max > 1e-3 {
+                Some((cur / max).clamp(0.0, 1.0))
+            } else {
+                None
+            }
+        });
+        let Some(hp_ratio) = hp_ratio else {
+            self.low_health_heartbeat_active = false;
+            self.heartbeat_elapsed_sec = 0.0;
+            return;
+        };
+        if hp_ratio <= 0.0 {
+            self.low_health_heartbeat_active = false;
+            self.heartbeat_elapsed_sec = 0.0;
+            self.last_health_ratio = Some(0.0);
+            return;
+        }
+
+        let prev_ratio = self.last_health_ratio;
+        self.last_health_ratio = Some(hp_ratio);
+
+        if hp_ratio >= LOW_HEALTH_WARNING_RESET_RATIO {
+            self.low_health_warning_armed = true;
+        } else if hp_ratio < LOW_HEALTH_WARNING_ENTER_RATIO
+            && self.low_health_warning_armed
+            && prev_ratio.is_some_and(|prev| prev >= LOW_HEALTH_WARNING_ENTER_RATIO)
+        {
+            self.low_health_warning_armed = false;
+            self.dispatch_frame_cue(PlayAudioCue::LowHealthWarning);
+        }
+
+        if hp_ratio < LOW_HEALTH_WARNING_ENTER_RATIO {
+            if !self.low_health_heartbeat_active {
+                self.low_health_heartbeat_active = true;
+                self.heartbeat_elapsed_sec = 0.0;
+            }
+        } else if hp_ratio >= LOW_HEALTH_HEARTBEAT_STOP_RATIO {
+            self.low_health_heartbeat_active = false;
+            self.heartbeat_elapsed_sec = 0.0;
+        }
+
+        if self.low_health_heartbeat_active {
+            self.heartbeat_elapsed_sec += safe_dt;
+            if self.heartbeat_elapsed_sec >= LOW_HEALTH_HEARTBEAT_CADENCE_SEC {
+                self.heartbeat_elapsed_sec = (self.heartbeat_elapsed_sec
+                    - LOW_HEALTH_HEARTBEAT_CADENCE_SEC)
+                    .min(LOW_HEALTH_HEARTBEAT_CADENCE_SEC * 0.5);
+                let gain = cue_default_gain(PlayAudioCue::FfylHeartbeat)
+                    * LOW_HEALTH_HEARTBEAT_GAIN_SCALE;
+                self.last_heartbeat_gain = gain;
+                self.dispatch_frame_cue_with_gain(PlayAudioCue::FfylHeartbeat, gain);
+            }
+        }
     }
 
     fn update_movement_audio(&mut self, snap: &Snapshot, dt: f32) {
@@ -4913,6 +5101,11 @@ impl PlayAudioBridge {
     fn dispatch_frame_cue(&mut self, cue: PlayAudioCue) {
         self.last_frame_cues.push(cue);
         let _ = self.trigger(cue);
+    }
+
+    fn dispatch_frame_cue_with_gain(&mut self, cue: PlayAudioCue, gain: f32) {
+        self.last_frame_cues.push(cue);
+        let _ = self.trigger_with_gain(cue, gain);
     }
 
     /// Returns diagnostic statistics for this audio bridge.
@@ -5070,6 +5263,7 @@ impl PlayAudioBridge {
     pub fn set_soundscape(&mut self, soundscape: ow_assets::sound_volumes::MapSoundscapeExtraction) {
         self.sound_volumes.stop_all(&mut self.engine);
         self.sound_volumes.set_soundscape(soundscape);
+        self.reset_health_audio_state();
     }
 
     /// Updates multi-layer replicated ambient sounds and interior/exterior `WwiseSoundVolume` crossfades
