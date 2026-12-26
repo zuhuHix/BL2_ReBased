@@ -1439,7 +1439,15 @@ fn blend_post_process_masked(
             base.dof_blur_kernel_size
         },
         tonemapper_scale: if mask.tonemapper_scale {
-            lerp_f32(base.tonemapper_scale, over_s.tonemapper_scale, w)
+            // Unset base (0.0) resolves via cooked `Startup.upk` `UberPostProcessEffect_0`
+            // `TonemapperScale = 1.1` (`BL2_TONEMAPPER_DEFAULT_SCALE`) so partial volume blends
+            // transition smoothly from 1.1 rather than dipping toward 0.0.
+            let base_tm = if base.tonemapper_scale > 1e-4 {
+                base.tonemapper_scale
+            } else {
+                crate::postprocess::BL2_TONEMAPPER_DEFAULT_SCALE
+            };
+            lerp_f32(base_tm, over_s.tonemapper_scale, w)
         } else {
             base.tonemapper_scale
         },
@@ -2630,7 +2638,10 @@ impl SceneLights {
                 // unbound grading volume never clobbers explicit `WorldInfo` exposure or colorize
                 // with neutral CDO defaults (**UNVERIFIED** host stacking guard).
                 let mut mask = PostProcessOverrideMask::ue3_defaults();
-                mask.tonemapper_scale = (vol.tonemapper_scale - 1.0).abs() > 1e-4;
+                // Unset (`0.0`) or neutral CDO (`1.0`) unbound grading volumes must NOT clobber
+                // inherited `WorldInfo` exposure (e.g. Sanctuary `1.5`).
+                mask.tonemapper_scale =
+                    vol.tonemapper_scale > 1e-4 && (vol.tonemapper_scale - 1.0).abs() > 1e-4;
                 mask.colorize = vol.colorize.iter().any(|&c| (c - 1.0).abs() > 1e-4);
                 mask.rim_shader_color = vol.rim_shader_color.is_some();
                 mask.color_grading_lut = vol.color_grading_lut.is_some();
@@ -5075,7 +5086,10 @@ fn parse_post_process_tagged_fields_with_mask(
         out.colorize = [1.0, 1.0, 1.0];
     }
     if !mask.tonemapper_scale {
-        out.tonemapper_scale = 1.0;
+        // Preserve unset (0.0) when `bOverride_Scene_TonemapperScale == false` so
+        // `postprocess.rs::effective_tonemapper_scale()` uses cooked `Startup.upk`
+        // `UberPostProcessEffect_0.TonemapperScale = 1.1`.
+        out.tonemapper_scale = 0.0;
     }
     if !mask.rim_shader_color {
         out.rim_shader_color = None;
@@ -5249,7 +5263,10 @@ fn read_world_info_post_process(
             settings.colorize = [1.0, 1.0, 1.0];
         }
         if !keep_tonemapper {
-            settings.tonemapper_scale = 1.0;
+            // Preserve unset (0.0) when `bOverride_Scene_TonemapperScale == false` so
+            // `postprocess.rs::effective_tonemapper_scale()` uses cooked `Startup.upk`
+            // `UberPostProcessEffect_0.TonemapperScale = 1.1`.
+            settings.tonemapper_scale = 0.0;
         }
         if !keep_rim {
             settings.rim_shader_color = None;
@@ -5390,7 +5407,10 @@ fn read_post_process_volume(
             settings.colorize = [1.0, 1.0, 1.0];
         }
         if !keep_tonemapper {
-            settings.tonemapper_scale = 1.0;
+            // Preserve unset (0.0) when `bOverride_Scene_TonemapperScale == false` so
+            // `postprocess.rs::effective_tonemapper_scale()` uses cooked `Startup.upk`
+            // `UberPostProcessEffect_0.TonemapperScale = 1.1`.
+            settings.tonemapper_scale = 0.0;
         }
         if !keep_rim {
             settings.rim_shader_color = None;
@@ -7273,7 +7293,10 @@ mod wf4_tests {
         assert!(!bvol.override_mask.tonemapper_scale);
         assert!(bvol.override_mask.bloom_scale);
         assert!(bvol.override_mask.mid_tones);
-        assert_eq!(bvol.settings.tonemapper_scale, 1.0);
+        // Unset (0.0) when `bOverride_Scene_TonemapperScale == false` so
+        // `postprocess.rs::effective_tonemapper_scale()` falls back to cooked `Startup.upk`
+        // `UberPostProcessEffect_0.TonemapperScale = 1.1`.
+        assert_eq!(bvol.settings.tonemapper_scale, 0.0);
         assert_eq!(bvol.settings.colorize, [1.0, 1.0, 1.0]);
         assert_eq!(bvol.settings.mid_tones, [1.0, 0.8, 0.6]);
     }
