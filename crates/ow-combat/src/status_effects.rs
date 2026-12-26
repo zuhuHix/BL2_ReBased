@@ -2128,6 +2128,9 @@ fn parse_active_entry(
     let (idx_total_elapsed, total_elapsed) = struct_float(vm, entry, "TotalElapsedTime", what)?;
     let (idx_accumulated, accumulated) = struct_float(vm, entry, "AccumulatedTime", what)?;
     let (_, dps) = struct_float(vm, entry, "DamagePerSecond", what)?;
+    if dps < 0.0 {
+        return Err(bad(what, format!("ActiveStatusEffect.DamagePerSecond must be non-negative ({dps})")));
+    }
     let (_, instigator) = struct_obj(vm, entry, "EventInstigator", what)?;
     if let Some(i) = instigator {
         resident(vm, i)?;
@@ -3062,7 +3065,7 @@ pub fn tick_status_effects(vm: &mut Vm, comp: ObjRef, delta_time: f32) -> Result
             if idx < active_after.len() {
                 let (_, cur_acc) = struct_float(vm, &active_after[idx], "AccumulatedTime", WHAT)
                     .map_err(|e| after_counted_writes(vm, before, e))?;
-                let dec_acc = finite_f32(WHAT, "AccumulatedTime", cur_acc - DOT_TICK_INTERVAL)
+                let dec_acc = finite_f32(WHAT, "AccumulatedTime", (cur_acc - DOT_TICK_INTERVAL).max(0.0))
                     .map_err(|e| after_counted_writes(vm, before, e))?;
                 set_struct_field(&mut active_after[idx], info.idx_accumulated, Value::Float(dec_acc), WHAT)
                     .map_err(|e| after_counted_writes(vm, before, e))?;

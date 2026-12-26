@@ -47,6 +47,17 @@ pub const RECORD_START_UP: &str = "PopulationFactoryBalancedAIPawn.ApplyAttribut
 pub const INJURED_SHARE: f32 = 0.3;
 /// The victim's amplify modifier applies above this value.
 pub const AMPLIFY_THRESHOLD: f32 = 1.0001;
+/// Stage 14 averted-death fatal-hit threshold (`health - damage <= 0.0001`; NATIVE_DAMAGE_DEATH.md §1 stage 14, UNVERIFIED).
+pub const AVERT_DEATH_HEALTH_EPSILON: f32 = 0.0001;
+/// Skill-event tag appended to `DamageTakenSkillEventsTriggered` when stage 14 averted death triggers (UNVERIFIED).
+pub const AVERT_DEATH_SKILL_EVENT_TAG: u8 = 22;
+/// Host safety cap on `TakingRadiusDamageOnHitRegions` entries per `AdjustDamage` call (prevents runaway loops).
+pub const MAX_RADIUS_HIT_REGIONS: usize = 64;
+/// Native keys bound in `ParityMode::Off` for `CalcRadiusDamageScale`.
+pub const CALC_RADIUS_DAMAGE_SCALE_KEYS: [&str; 2] = [
+    "WillowGame.WillowDamageTypeDefinition.CalcRadiusDamageScale",
+    "Engine.DamageTypeDefinition.CalcRadiusDamageScale",
+];
 /// The `EDamageType` names of the instigator element modifiers (`Instigated<Name>DamageModifier`), by enum value.
 pub const ELEMENT_MODIFIERS: [Option<&str>; 8] = [
     None,
@@ -58,6 +69,160 @@ pub const ELEMENT_MODIFIERS: [Option<&str>; 8] = [
     None,
     Some("Amp"),
 ];
+
+/// Result of [`resolve_splash_damage`]: distance-attenuated splash damage and status-effect falloff scale.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SplashFalloff {
+    /// Distance-attenuated damage scale in `[0.0, 1.0]` (`CalcRadiusDamageScale`).
+    pub damage_scale: f32,
+    /// `base_damage * damage_scale`, finite and non-negative.
+    pub scaled_damage: f32,
+    /// Distance-attenuated status-effect chance scale in `[0.0, 1.0]` (`radius_status_scale`, or `1.0` when
+    /// `no_status_falloff` is true inside the blast radius).
+    pub status_chance_scale: f32,
+}
+
+fn finite_damage(what: &str, label: &str, value: f32) -> Result<f32, VmError> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(VmError::Script {
+            function: what.to_string(),
+            message: format!("{label} is not finite ({value})"),
+        })
+    }
+}
+
+fn finite_non_negative(what: &str, label: &str, value: f32) -> Result<f32, VmError> {
+    let v = finite_damage(what, label, value)?;
+    if v < 0.0 {
+        return Err(VmError::Script {
+            function: what.to_string(),
+            message: format!("{label} must be non-negative ({v})"),
+        });
+    }
+    Ok(v)
+}
+
+/// Load-free read of an optional scalar float property on a resident object (`None` if undeclared).
+fn optional_resident_float(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<f32>, VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let Some(prop) = vm.space.prop(class, name) else {
+        return Ok(None);
+    };
+    match vm.space.read(o, ow_object::ids::PropAddr::scalar(prop))? {
+        Value::Float(f) => Ok(Some(finite_damage(what, name, *f)?)),
+        Value::Int(i) => Ok(Some(*i as f32)),
+        other => Err(VmError::Script {
+            function: what.to_string(),
+            message: format!("{name} holds {}, not a float", other.kind_name()),
+        }),
+    }
+}
+
+/// `WillowDamageTypeDefinition.CalcRadiusDamageScale(Dist, DamageRadius)` in `ParityMode::Off`
+/// (NATIVE_WEAPON_FIRING.md §3.1; confirmed live for full-damage & band formula, stock linear fallback UNVERIFIED).
+///
+/// Strictly read-only and load-free: validates residency of `damage_type`, guards `NaN`/`±Inf`, non-positive radius
+/// (returns `0.0`, zero division), and negative distance (clamped to `0.0`). Undeclared falloff fields fall back to
+/// the BL2 class defaults (`0.2 / 0.8 / 0.2`).
+pub fn calc_radius_damage_scale(
+    vm: &Vm,
+    damage_type: ObjRef,
+    distance: f32,
+    radius: f32,
+    full_damage: bool,
+) -> Result<f32, VmError> {
+    const WHAT: &str = "WillowDamageTypeDefinition.CalcRadiusDamageScale";
+    crate::links5_13_14::check_resident(vm, damage_type)?;
+    let dist = finite_damage(WHAT, "Dist", distance)?;
+    let rad = finite_damage(WHAT, "DamageRadius", radius)?;
+    if rad <= 0.0 {
+        return Ok(0.0);
+    }
+    let clamped_dist = dist.max(0.0);
+    if clamped_dist > rad {
+        return Ok(0.0);
+    }
+    let mut falloff = crate::firing::Falloff::default();
+    if let Some(v) = optional_resident_float(vm, damage_type, "MaxDamageRadius", WHAT)? {
+        falloff.max_damage_radius = f64::from(finite_non_negative(WHAT, "MaxDamageRadius", v)?);
+    }
+    if let Some(v) = optional_resident_float(vm, damage_type, "MinDamageRadius", WHAT)? {
+        falloff.min_damage_radius = f64::from(finite_non_negative(WHAT, "MinDamageRadius", v)?);
+    }
+    if let Some(v) = optional_resident_float(vm, damage_type, "MinDamagePercent", WHAT)? {
+        falloff.min_damage_percent = f64::from(finite_non_negative(WHAT, "MinDamagePercent", v)?.min(1.0));
+    }
+    let scale_f64 = crate::firing::radius_damage_scale(
+        f64::from(clamped_dist),
+        f64::from(rad),
+        &falloff,
+        full_damage,
+    );
+    let scale = finite_damage(WHAT, "radius damage scale", scale_f64 as f32)?;
+    Ok(scale.clamp(0.0, 1.0))
+}
+
+/// First-hour splash/radius damage and status-effect falloff resolver in `ParityMode::Off`
+/// (NATIVE_WEAPON_FIRING.md §§3.1, 4.2; status falloff UNVERIFIED).
+///
+/// Guards `NaN`/`±Inf`, negative base damage (clamped to `0.0`), negative distance (clamped to `0.0`), negative target
+/// cylinder radius (rejected), and zero/negative blast radius (returns all zeros with zero division).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_splash_damage(
+    vm: &Vm,
+    damage_type: Option<ObjRef>,
+    base_damage: f32,
+    distance: f32,
+    radius: f32,
+    target_cylinder_radius: f32,
+    full_damage: bool,
+    no_status_falloff: bool,
+) -> Result<SplashFalloff, VmError> {
+    const WHAT: &str = "resolve_splash_damage";
+    let base = finite_damage(WHAT, "base_damage", base_damage)?.max(0.0);
+    let dist = finite_damage(WHAT, "distance", distance)?;
+    let rad = finite_damage(WHAT, "radius", radius)?;
+    let cyl = finite_non_negative(WHAT, "target_cylinder_radius", target_cylinder_radius)?;
+    if rad <= 0.0 || dist > rad {
+        return Ok(SplashFalloff {
+            damage_scale: 0.0,
+            scaled_damage: 0.0,
+            status_chance_scale: 0.0,
+        });
+    }
+    let clamped_dist = dist.max(0.0);
+    let damage_scale = match damage_type {
+        Some(dt) => calc_radius_damage_scale(vm, dt, clamped_dist, rad, full_damage)?,
+        None => {
+            let s = crate::firing::radius_damage_scale(
+                f64::from(clamped_dist),
+                f64::from(rad),
+                &crate::firing::Falloff::default(),
+                full_damage,
+            );
+            finite_damage(WHAT, "radius damage scale", s as f32)?.clamp(0.0, 1.0)
+        }
+    };
+    let scaled_damage = finite_damage(WHAT, "scaled_damage", base * damage_scale)?.max(0.0);
+    let status_chance_scale = if no_status_falloff {
+        1.0
+    } else {
+        let s = crate::firing::radius_status_scale(
+            f64::from(clamped_dist),
+            f64::from(cyl),
+            f64::from(rad),
+        );
+        finite_damage(WHAT, "status_chance_scale", s as f32)?.clamp(0.0, 1.0)
+    };
+    Ok(SplashFalloff {
+        damage_scale,
+        scaled_damage,
+        status_chance_scale,
+    })
+}
 
 pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     // GetSurfaceDamageTypeModifier(surface, instigator) and GetPawnDamageTypeModifier(pawn) (DD section 6).
@@ -83,7 +248,49 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
                 None => 1.0,
             }))
         },
-    )
+    )?;
+    // Off only: CalcRadiusDamageScale(Dist, DamageRadius, optional bFullDamage) (Reference stays untouched).
+    if vm.parity == ParityMode::Off {
+        for key in CALC_RADIUS_DAMAGE_SCALE_KEYS {
+            bind_fn(vm, key, |c| {
+                const WHAT: &str = "WillowDamageTypeDefinition.CalcRadiusDamageScale";
+                let me = this(c, WHAT)?;
+                let dist = match c.arg(0)? {
+                    Value::Float(f) => *f,
+                    Value::Int(i) => *i as f32,
+                    other => {
+                        return Err(VmError::Script {
+                            function: WHAT.to_string(),
+                            message: format!("Dist holds {}, not a float", other.kind_name()),
+                        });
+                    }
+                };
+                let radius = match c.arg(1)? {
+                    Value::Float(f) => *f,
+                    Value::Int(i) => *i as f32,
+                    other => {
+                        return Err(VmError::Script {
+                            function: WHAT.to_string(),
+                            message: format!("DamageRadius holds {}, not a float", other.kind_name()),
+                        });
+                    }
+                };
+                let full_damage = if c.arg_count() > 2 && c.has(2) {
+                    truth(c.vm, c.arg(2)?)
+                } else {
+                    false
+                };
+                Ok(Value::Float(calc_radius_damage_scale(
+                    c.vm,
+                    me,
+                    dist,
+                    radius,
+                    full_damage,
+                )?))
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// The damage type's modifier of surface `surface` (1 flesh, 2 armor, 3 shield) evaluated with `instigator` as the
@@ -114,7 +321,11 @@ pub fn resistance(vm: &mut Vm, pawn: ObjRef, damage_type: ObjRef) -> Result<f32,
     let Some(named) = object(vm, damage_type, "CharacterDamageTypeModifierAttribute")? else {
         return Ok(1.0);
     };
-    let path = path_of(vm, Some(named));
+    let path = if vm.parity == ParityMode::Off {
+        crate::hit::access::label_of(vm, Some(named))
+    } else {
+        path_of(vm, Some(named))
+    };
     let leaf = path
         .rsplit_once('.')
         .map_or(path.as_str(), |(_, l)| l)
@@ -382,6 +593,297 @@ fn protection_applies(vm: &Vm, victim: ObjRef, instigator: Option<ObjRef>) -> Re
     crate::shield_stage::has_protection_timer_victim(vm, victim)
 }
 
+/// Appends `tag` to one of the two 8-byte skill-event tag lists (`list_idx`: `0` = taken, `1` = dealt) on `summary`,
+/// deduplicated and capped at `TAG_LIST_LEN`, keeping `TAG_END` (`255`) as terminator.
+fn push_skill_event_tag(vm: &Vm, summary: &mut Value, list_idx: usize, tag: u8) {
+    if tag == TAG_END {
+        return;
+    }
+    let Some(list_name) = TAG_LISTS.get(list_idx) else {
+        return;
+    };
+    let Some(s) = summary.struct_mut() else {
+        return;
+    };
+    let Some(name_id) = vm.space.names.find(list_name) else {
+        return;
+    };
+    let Some((first_idx, decl)) = vm
+        .space
+        .classes
+        .struct_layout(s.ty)
+        .and_then(|l| l.field(name_id))
+    else {
+        return;
+    };
+    let len = usize::try_from(decl.array_dim).unwrap_or(0).min(TAG_LIST_LEN as usize);
+    let start = first_idx as usize;
+    if start + len > s.fields.len() {
+        return;
+    }
+    for slot in &mut s.fields[start..start + len] {
+        match *slot {
+            Value::Byte(b) if b == tag => return,
+            Value::Byte(b) if b == TAG_END => {
+                *slot = Value::Byte(tag);
+                return;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Reads optional `TakingRadiusDamageOnHitRegions` array from `pipeline` in `ParityMode::Off`
+/// (NATIVE_DAMAGE_DEATH.md §1 step 2, UNVERIFIED). Returns `Ok(None)` when undeclared or empty; otherwise validates
+/// length cap (`MAX_RADIUS_HIT_REGIONS`) and residency of every region object.
+fn radius_hit_regions_off(vm: &Vm, pipeline: ObjRef) -> Result<Option<Vec<ObjRef>>, VmError> {
+    const WHAT: &str = "WillowDamagePipeline.AdjustDamage";
+    let class = vm.space.heap.get(pipeline)?.class;
+    let Some(prop) = vm.space.prop(class, "TakingRadiusDamageOnHitRegions") else {
+        return Ok(None);
+    };
+    let Value::Array(items) = vm.space.read(pipeline, ow_object::ids::PropAddr::scalar(prop))? else {
+        return Err(VmError::Script {
+            function: WHAT.to_string(),
+            message: "TakingRadiusDamageOnHitRegions holds a non-array value".to_string(),
+        });
+    };
+    if items.is_empty() {
+        return Ok(None);
+    }
+    if items.len() > MAX_RADIUS_HIT_REGIONS {
+        return Err(VmError::Script {
+            function: WHAT.to_string(),
+            message: format!(
+                "TakingRadiusDamageOnHitRegions length {} exceeds host budget ({MAX_RADIUS_HIT_REGIONS})",
+                items.len()
+            ),
+        });
+    }
+    let mut regions = Vec::with_capacity(items.len());
+    for entry in items.iter() {
+        match entry {
+            Value::Object(Some(r)) => {
+                crate::links5_13_14::check_resident(vm, *r)?;
+                regions.push(*r);
+            }
+            other => {
+                return Err(VmError::Script {
+                    function: WHAT.to_string(),
+                    message: format!(
+                        "TakingRadiusDamageOnHitRegions entry holds {}, not a non-None hit region object",
+                        other.kind_name()
+                    ),
+                });
+            }
+        }
+    }
+    Ok(Some(regions))
+}
+
+/// Float summary fields accumulated across multi-region radius damage passes (`TakingRadiusDamageOnHitRegions`,
+/// NATIVE_DAMAGE_DEATH.md §1 step 2, UNVERIFIED).
+const RADIUS_SUM_FIELDS: [&str; 15] = [
+    "InitialDamage",
+    "AIDamageScaleReduction",
+    "ExpLevelDifferenceReduction",
+    "DamageSourceReduction",
+    "InstigatorDamageTypeReduction",
+    "HitRegionReduction",
+    "ShieldReduction",
+    "DamageDealtToShields",
+    "IntrinsicArmorReduction",
+    "DamageSurfaceReduction",
+    "HitRegionCapReduction",
+    "ProtectionTimerReduction",
+    "ExtraDamageDealtDueToAmplify",
+    "FinalDamage",
+    "DamageSeverityPercent",
+];
+
+/// Merges per-region `DamageEventSummary` structs produced by `TakingRadiusDamageOnHitRegions` into one summary.
+fn merge_radius_summaries(
+    vm: &Vm,
+    pipeline: ObjRef,
+    pre_health: (f32, f32),
+    passes: &[Value],
+) -> Result<Value, VmError> {
+    const WHAT: &str = "WillowDamagePipeline.AdjustDamage";
+    let mut merged = fresh_summary(vm, pipeline)?;
+    let (health, max_health) = pre_health;
+    set_field(vm, &mut merged, "PreviousHealth", Value::Float(health));
+    set_field(
+        vm,
+        &mut merged,
+        "bWasMaxHealth",
+        Value::Bool(max_health > 0.0 && health >= max_health),
+    );
+    set_field(
+        vm,
+        &mut merged,
+        "bWasInjured",
+        Value::Bool(max_health > 0.0 && health < INJURED_SHARE * max_health),
+    );
+    let mut any_crit = false;
+    let mut last_region: Option<ObjRef> = None;
+    for pass in passes {
+        for field_name in RADIUS_SUM_FIELDS {
+            if let Some(v) = field(vm, pass, field_name) {
+                let prev = field(vm, &merged, field_name).map_or(0.0, |x| to_f32(number(&x)));
+                let add = to_f32(number(&v));
+                let sum = finite_damage(WHAT, field_name, prev + add)?;
+                set_field(vm, &mut merged, field_name, Value::Float(sum));
+            }
+        }
+        if field(vm, pass, "bWasCrit").is_some_and(|v| truth(vm, &v)) {
+            any_crit = true;
+        }
+        if let Some(Value::Object(Some(r))) = field(vm, pass, "HitRegion") {
+            last_region = Some(r);
+        }
+        if let Some(s) = pass.as_struct() {
+            for (list_idx, list_name) in TAG_LISTS.iter().enumerate() {
+                if let Some(name_id) = vm.space.names.find(list_name)
+                    && let Some((first_idx, decl)) = vm
+                        .space
+                        .classes
+                        .struct_layout(s.ty)
+                        .and_then(|l| l.field(name_id))
+                {
+                    let len = usize::try_from(decl.array_dim).unwrap_or(0).min(TAG_LIST_LEN as usize);
+                    let start = first_idx as usize;
+                    if start + len <= s.fields.len() {
+                        for slot in &s.fields[start..start + len] {
+                            if let Value::Byte(b) = *slot {
+                                if b == TAG_END {
+                                    break;
+                                }
+                                push_skill_event_tag(vm, &mut merged, list_idx, b);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if any_crit {
+        set_field(vm, &mut merged, "bWasCrit", Value::Bool(true));
+    }
+    if last_region.is_some() {
+        set_field(vm, &mut merged, "HitRegion", Value::Object(last_region));
+    }
+    Ok(merged)
+}
+
+/// Resolves stage 7's per-impact-definition response multiplier in `ParityMode::Off`
+/// (NATIVE_DAMAGE_DEATH.md §1 stage 7, UNVERIFIED): checks `region.ImpactResponses` for an entry matching
+/// `impact_def`, falling back to `region.DefaultImpactResponse.DamageModifierPercent` (or `1.0` if undeclared).
+fn impact_response_multiplier_off(
+    vm: &mut Vm,
+    region: ObjRef,
+    impact_def: Option<ObjRef>,
+) -> Result<f32, VmError> {
+    const WHAT: &str = "WillowDamagePipeline.AdjustDamage";
+    if let Some(imp) = impact_def {
+        crate::links5_13_14::check_resident(vm, imp)?;
+        if let Some(Value::Array(entries)) = get(vm, region, "ImpactResponses")? {
+            for entry in entries.iter() {
+                let matches_imp = matches!(
+                    field(vm, entry, "ImpactDefinition"),
+                    Some(Value::Object(Some(entry_imp))) if entry_imp == imp
+                );
+                if matches_imp
+                    && let Some(percent) = field(vm, entry, "DamageModifierPercent")
+                {
+                    return finite_non_negative(
+                        WHAT,
+                        "ImpactResponses.DamageModifierPercent",
+                        to_f32(number(&percent)),
+                    );
+                }
+            }
+        }
+    }
+    if let Some(response) = get(vm, region, "DefaultImpactResponse")?
+        && let Some(percent) = field(vm, &response, "DamageModifierPercent")
+    {
+        return finite_non_negative(
+            WHAT,
+            "DefaultImpactResponse.DamageModifierPercent",
+            to_f32(number(&percent)),
+        );
+    }
+    Ok(1.0)
+}
+
+/// Reads `PhysicalMaterial.PhysicalMaterialProperty.DamageSurfaceType` on a resident `PhysicalMaterial` object
+/// (`0` if absent or not a `WillowPhysicalMaterialProperty`). Load-free and write-free.
+fn phys_material_surface_off(vm: &Vm, material: ObjRef) -> Result<i64, VmError> {
+    crate::links5_13_14::check_resident(vm, material)?;
+    let mat_class = vm.space.heap.get(material)?.class;
+    let Some(p_prop) = vm.space.prop(mat_class, "PhysicalMaterialProperty") else {
+        return Ok(0);
+    };
+    let Value::Object(Some(prop_obj)) =
+        vm.space.read(material, ow_object::ids::PropAddr::scalar(p_prop))?
+    else {
+        return Ok(0);
+    };
+    let prop_obj = *prop_obj;
+    crate::links5_13_14::check_resident(vm, prop_obj)?;
+    if !crate::combat_music::is_a(vm, prop_obj, "WillowGame.WillowPhysicalMaterialProperty")? {
+        return Ok(0);
+    }
+    let prop_class = vm.space.heap.get(prop_obj)?.class;
+    let Some(s_prop) = vm.space.prop(prop_class, "DamageSurfaceType") else {
+        return Ok(0);
+    };
+    Ok(integer(vm.space.read(prop_obj, ow_object::ids::PropAddr::scalar(s_prop))?))
+}
+
+/// Resolves stage 11's damage surface in `ParityMode::Off` (NATIVE_DAMAGE_DEATH.md §1 stage 12, UNVERIFIED):
+/// 1. Hit region's `PhysicalMaterial` (`WillowPhysicalMaterialProperty.DamageSurfaceType`) if nonzero;
+/// 2. Hit region's `DefaultDamageSurfaceType` if nonzero;
+/// 3. `HitInfo.PhysMaterial` (`WillowPhysicalMaterialProperty.DamageSurfaceType`) if nonzero;
+/// 4. Victim's `DefaultDamageSurfaceType` if declared and nonzero;
+/// otherwise `0` (caller preserves the `NotRead` refusal when a damage type is present).
+fn resolve_damage_surface_off(
+    vm: &mut Vm,
+    region: Option<ObjRef>,
+    victim: Option<ObjRef>,
+    hit_info: &Value,
+) -> Result<i64, VmError> {
+    if let Some(r) = region {
+        if let Some(mat) = object(vm, r, "PhysicalMaterial")? {
+            let s = phys_material_surface_off(vm, mat)?;
+            if s != 0 {
+                return Ok(s);
+            }
+        }
+        if let Some(t) = get(vm, r, "DefaultDamageSurfaceType")? {
+            let s = integer(&t);
+            if s != 0 {
+                return Ok(s);
+            }
+        }
+    }
+    if let Some(Value::Object(Some(mat))) = field(vm, hit_info, "PhysMaterial") {
+        let s = phys_material_surface_off(vm, mat)?;
+        if s != 0 {
+            return Ok(s);
+        }
+    }
+    if let Some(v) = victim
+        && let Some(t) = get(vm, v, "DefaultDamageSurfaceType")?
+    {
+        let s = integer(&t);
+        if s != 0 {
+            return Ok(s);
+        }
+    }
+    Ok(0)
+}
+
 /// `WillowDamagePipeline.AdjustDamage(out IncomingDamage, out DamageSeverityPercent, DamagedActor, DamageInstigator,
 /// HitLocation, DamageSource, out HitMomentum, out HitInfo)` returning the summary (module documentation). In Off the
 /// summary's declarations are checked ([`check_stage_fields`]) and the freshly reset summary is built in memory
@@ -390,18 +892,34 @@ fn protection_applies(vm: &Vm, victim: ObjRef, instigator: Option<ObjRef>) -> Re
 /// partial-writes prefix via `after_counted_writes`.
 pub fn adjust_damage(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if c.vm.parity != ParityMode::Off {
-        return adjust_damage_stages(c, None, None);
+        return adjust_damage_stages(c, None, None, None, None);
     }
+    const WHAT: &str = "WillowDamagePipeline.AdjustDamage";
     let pipeline = this(c, "AdjustDamage")?;
     // Review of #824 (Sol, r1 + r2) and #840 (Sol, r2 + r3): enforce Off residency (including `pipeline.DamageTypeDef`
     // before stage 4 can trigger a lazy load), read Off victim health, and build the reset `DamageSummary` in memory
     // BEFORE stages run so preflight refusals (including stage 10 `SHIELD_ABSORBED_AMMO`) leave
     // `pipeline.DamageSummary` untouched and unmarked.
     crate::links5_13_14::check_resident(c.vm, pipeline)?;
+    let incoming_raw = to_f32(number(c.arg(0)?));
+    let mut incoming = finite_damage(WHAT, "IncomingDamage", incoming_raw)?;
+    let mut is_healing = false;
     if let Some(p) = c.vm.space.prop(c.vm.space.heap.get(pipeline)?.class, "DamageTypeDef")
         && let Value::Object(Some(dt)) = c.vm.space.read(pipeline, ow_object::ids::PropAddr::scalar(p))?
     {
-        crate::links5_13_14::check_resident(c.vm, *dt)?;
+        let dt = *dt;
+        crate::links5_13_14::check_resident(c.vm, dt)?;
+        if incoming < 0.0 {
+            let dt_class = c.vm.space.heap.get(dt)?.class;
+            if c.vm.space.prop(dt_class, "DamageType").is_some()
+                && crate::combat_music::is_a(c.vm, dt, "WillowGame.WillowDamageTypeDefinition")?
+            {
+                is_healing = crate::link34::is_healing(c.vm, dt)?;
+            }
+        }
+    }
+    if !is_healing && incoming < 0.0 {
+        incoming = 0.0;
     }
     if let Some(v) = arg_object(c, 2)? {
         crate::links5_13_14::check_resident(c.vm, v)?;
@@ -409,15 +927,42 @@ pub fn adjust_damage(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if let Some(inst) = arg_object(c, 3)? {
         crate::links5_13_14::check_resident(c.vm, inst)?;
     }
-    let (ty, _) = summary_schema(c.vm, pipeline, "WillowDamagePipeline.AdjustDamage")?;
-    check_stage_fields(c.vm, ty, "WillowDamagePipeline.AdjustDamage")?;
-    let pre_health = match arg_object(c, 2)? {
-        Some(v) => Some(crate::links5_13_14::victim_health_off(c.vm, v)?),
-        None => Some((0.0, 0.0)),
+    let (ty, _) = summary_schema(c.vm, pipeline, WHAT)?;
+    check_stage_fields(c.vm, ty, WHAT)?;
+    let pre_health_pair = match arg_object(c, 2)? {
+        Some(v) => crate::links5_13_14::victim_health_off(c.vm, v)?,
+        None => (0.0, 0.0),
     };
-    let initial_summary = fresh_summary(c.vm, pipeline)?;
+    let radius_regions = radius_hit_regions_off(c.vm, pipeline)?;
     let before = ow_world::pools::Counters::read(c.vm);
-    adjust_damage_stages(c, pre_health, Some(initial_summary))
+    if let Some(regions) = radius_regions {
+        let count = regions.len() as f32;
+        let per_region = finite_damage(WHAT, "TakingRadiusDamageOnHitRegions per-pass damage", incoming / count)?;
+        let mut pass_summaries = Vec::with_capacity(regions.len());
+        let mut remaining_health = pre_health_pair.0;
+        let max_health = pre_health_pair.1;
+        for preset in regions {
+            let pass_init = fresh_summary(c.vm, pipeline)?;
+            let s = adjust_damage_stages(
+                c,
+                Some((remaining_health, max_health)),
+                Some(pass_init),
+                Some(preset),
+                Some(per_region),
+            )
+            .map_err(|e| ow_world::pools::after_counted_writes(c.vm, before, e))?;
+            let pass_final = field(c.vm, &s, "FinalDamage").map_or(0.0, |v| to_f32(number(&v)));
+            remaining_health = (remaining_health - pass_final.max(0.0)).max(0.0);
+            pass_summaries.push(s);
+        }
+        let merged = merge_radius_summaries(c.vm, pipeline, pre_health_pair, &pass_summaries)
+            .map_err(|e| ow_world::pools::after_counted_writes(c.vm, before, e))?;
+        crate::hit::access::set(c.vm, pipeline, "DamageSummary", merged.clone())
+            .map_err(|e| ow_world::pools::after_counted_writes(c.vm, before, e))?;
+        return Ok(merged);
+    }
+    let initial_summary = fresh_summary(c.vm, pipeline)?;
+    adjust_damage_stages(c, Some(pre_health_pair), Some(initial_summary), None, Some(incoming))
         .map_err(|e| ow_world::pools::after_counted_writes(c.vm, before, e))
 }
 
@@ -426,7 +971,10 @@ fn adjust_damage_stages(
     c: &mut NativeCall<'_>,
     pre_health: Option<(f32, f32)>,
     initial_summary: Option<Value>,
+    preset_region: Option<ObjRef>,
+    override_damage: Option<f32>,
 ) -> Result<Value, VmError> {
+    const WHAT: &str = "WillowDamagePipeline.AdjustDamage";
     let pipeline = this(c, "AdjustDamage")?;
     let victim = arg_object(c, 2)?;
     let instigator = arg_object(c, 3)?;
@@ -449,7 +997,10 @@ fn adjust_damage_stages(
     } else {
         Value::None
     };
-    let mut damage = to_f32(number(c.arg(0)?));
+    let mut damage = match override_damage {
+        Some(d) => d,
+        None => to_f32(number(c.arg(0)?)),
+    };
     let vm = &mut *c.vm;
     let reset_summary_val = initial_summary.clone();
     let mut summary = match initial_summary {
@@ -509,7 +1060,9 @@ fn adjust_damage_stages(
     };
 
     // 1. AI damage scale (plan step S-e): only for an AI instigator. The globals' GlobalAIDamageScale, evaluated with
-    // the instigator as the source, multiplies the damage; the AI weapon scales are not implemented and said so.
+    // the instigator as the source, multiplies the damage. In Off, AI bullet/rocket hits also apply
+    // GlobalAIWeaponDamageScale when declared on GlobalsDefinition (UNVERIFIED; per-weapon-type global scales default
+    // to 1.0); Reference keeps the C++ note unchanged.
     {
         let before = damage;
         if let Some(inst) = instigator
@@ -517,7 +1070,15 @@ fn adjust_damage_stages(
         {
             let g = globals(vm)?;
             match get(vm, g, "GlobalAIDamageScale")? {
-                Some(scale) => damage *= evaluate_for(vm, &scale, Some(inst))?,
+                Some(scale) => {
+                    let s = evaluate_for(vm, &scale, Some(inst))?;
+                    if vm.parity == ParityMode::Off {
+                        let s = finite_non_negative(WHAT, "GlobalAIDamageScale", s)?;
+                        damage = finite_damage(WHAT, "stage 1 AI damage scale", damage * s)?;
+                    } else {
+                        damage *= s;
+                    }
+                }
                 None => left_out(
                     vm,
                     None,
@@ -526,12 +1087,23 @@ fn adjust_damage_stages(
                 )?,
             }
             if matches!(kind, Some(0) | Some(3)) {
-                left_out(
-                    vm,
-                    Some("ai weapon scale"),
-                    "AdjustDamage stage 1: the AI weapon scales of bullet and rocket damage are not implemented",
-                    Gap::NotPorted,
-                )?;
+                if vm.parity == ParityMode::Off {
+                    if let Some(ws) = get(vm, g, "GlobalAIWeaponDamageScale")? {
+                        let raw_scale = match &ws {
+                            Value::Float(f) => *f,
+                            _ => evaluate_for(vm, &ws, Some(inst))?,
+                        };
+                        let s = finite_non_negative(WHAT, "GlobalAIWeaponDamageScale", raw_scale)?;
+                        damage = finite_damage(WHAT, "stage 1 AI weapon scale", damage * s)?;
+                    }
+                } else {
+                    left_out(
+                        vm,
+                        Some("ai weapon scale"),
+                        "AdjustDamage stage 1: the AI weapon scales of bullet and rocket damage are not implemented",
+                        Gap::NotPorted,
+                    )?;
+                }
             }
         }
         store(
@@ -581,7 +1153,12 @@ fn adjust_damage_stages(
             }
         }
         let before = damage;
-        damage *= scale;
+        if vm.parity == ParityMode::Off {
+            let scale = finite_non_negative(WHAT, "level difference scale", scale)?;
+            damage = finite_damage(WHAT, "stage 2 level difference", damage * scale)?;
+        } else {
+            damage *= scale;
+        }
         store(
             vm,
             &mut summary,
@@ -605,10 +1182,22 @@ fn adjust_damage_stages(
         if let Some(k) = kind {
             let name = SOURCE_CLASSES[k].1;
             if let Some(inst) = instigator {
-                damage *= attribute(vm, inst, &format!("Instigated{name}DamageModifier"), 1.0)?;
+                let m = attribute(vm, inst, &format!("Instigated{name}DamageModifier"), 1.0)?;
+                if vm.parity == ParityMode::Off {
+                    let m = finite_non_negative(WHAT, "Instigated source damage modifier", m)?;
+                    damage = finite_damage(WHAT, "stage 3 instigated source", damage * m)?;
+                } else {
+                    damage *= m;
+                }
             }
             if let Some(mind) = victim_mind {
-                damage *= attribute(vm, mind, &format!("Received{name}DamageModifier"), 1.0)?;
+                let m = attribute(vm, mind, &format!("Received{name}DamageModifier"), 1.0)?;
+                if vm.parity == ParityMode::Off {
+                    let m = finite_non_negative(WHAT, "Received source damage modifier", m)?;
+                    damage = finite_damage(WHAT, "stage 3 received source", damage * m)?;
+                } else {
+                    damage *= m;
+                }
             }
         }
         if vm.parity == ParityMode::Off {
@@ -642,7 +1231,15 @@ fn adjust_damage_stages(
         }
         if let Some(mind) = victim_mind {
             let amplify = attribute(vm, mind, "ReceivedAmplifyDamageModifier", 1.0)?;
-            if amplify > AMPLIFY_THRESHOLD {
+            if vm.parity == ParityMode::Off {
+                let amplify = finite_non_negative(WHAT, "ReceivedAmplifyDamageModifier", amplify)?;
+                if amplify > AMPLIFY_THRESHOLD {
+                    let amp_before = damage;
+                    damage = finite_damage(WHAT, "stage 3 amplify", damage * amplify)?;
+                    let extra = finite_damage(WHAT, "ExtraDamageDealtDueToAmplify", (damage - amp_before).max(0.0))?;
+                    store(vm, &mut summary, "ExtraDamageDealtDueToAmplify", Value::Float(extra));
+                }
+            } else if amplify > AMPLIFY_THRESHOLD {
                 damage *= amplify;
             }
         }
@@ -670,7 +1267,13 @@ fn adjust_damage_stages(
             .ok()
             .and_then(|i| ELEMENT_MODIFIERS.get(i).copied().flatten());
         if let (Some(inst), Some(element), true) = (instigator, element, uses) {
-            damage *= attribute(vm, inst, &format!("Instigated{element}DamageModifier"), 1.0)?;
+            let elem_mod = attribute(vm, inst, &format!("Instigated{element}DamageModifier"), 1.0)?;
+            if vm.parity == ParityMode::Off {
+                let elem_mod = finite_non_negative(WHAT, "Instigated element modifier", elem_mod)?;
+                damage = finite_damage(WHAT, "stage 4 element damage", damage * elem_mod)?;
+            } else {
+                damage *= elem_mod;
+            }
         }
         store(
             vm,
@@ -680,12 +1283,15 @@ fn adjust_damage_stages(
         );
     }
 
-    // 6 and 7. Hit region lookup, then the critical hit and the region's own damage modifier: the region's
-    // DefaultImpactResponse is read as its modifier when the pipeline carries no impact definition (the rule's else
-    // branch); the per-material table is not read.
-    let region = match victim {
-        Some(v) => hit_region(vm, v, &hit_info)?,
-        None => None,
+    // 6 and 7. Hit region lookup (or preset region for radius split), then the critical hit and the region's own
+    // impact response modifier. In Off, `ImpactDefinition` consults `region.ImpactResponses` before falling back to
+    // `DefaultImpactResponse` (NATIVE_DAMAGE_DEATH.md §1 stage 7, UNVERIFIED); Reference keeps the C++ path unchanged.
+    let region = match preset_region {
+        Some(r) => Some(r),
+        None => match victim {
+            Some(v) => hit_region(vm, v, &hit_info)?,
+            None => None,
+        },
     };
     {
         let before = damage;
@@ -693,27 +1299,25 @@ fn adjust_damage_stages(
             && get(vm, r, "bCriticalHit")?.is_some_and(|v| truth(vm, &v))
             && kind != Some(4)
         {
-            damage *= crit_bonus(vm, inst, kind == Some(1))?;
+            let cb = crit_bonus(vm, inst, kind == Some(1))?;
+            if vm.parity == ParityMode::Off {
+                let cb = finite_non_negative(WHAT, "critical hit bonus", cb)?;
+                damage = finite_damage(WHAT, "stage 7 critical hit", damage * cb)?;
+            } else {
+                damage *= cb;
+            }
             store(vm, &mut summary, "bWasCrit", Value::Bool(true));
         }
-        // The C++ reads DefaultImpactResponse whatever the pipeline carries; the rule reads the impact definition's
-        // per-material table first, which is not written: Off refuses a region hit with an impact definition.
-        if region.is_some()
-            && vm.parity == ParityMode::Off
-            && object(vm, pipeline, "ImpactDefinition")?.is_some()
-        {
-            left_out(
-                vm,
-                None,
-                "AdjustDamage stage 7: the impact definition's per-material damage modifier (only the region's DefaultImpactResponse is read)",
-                Gap::NotPorted,
-            )?;
-        }
-        if let Some(r) = region
-            && let Some(response) = get(vm, r, "DefaultImpactResponse")?
-            && let Some(percent) = field(vm, &response, "DamageModifierPercent")
-        {
-            damage *= to_f32(number(&percent));
+        if let Some(r) = region {
+            if vm.parity == ParityMode::Off {
+                let impact_def = object(vm, pipeline, "ImpactDefinition")?;
+                let resp_mult = impact_response_multiplier_off(vm, r, impact_def)?;
+                damage = finite_damage(WHAT, "stage 7 impact response", damage * resp_mult)?;
+            } else if let Some(response) = get(vm, r, "DefaultImpactResponse")?
+                && let Some(percent) = field(vm, &response, "DamageModifierPercent")
+            {
+                damage *= to_f32(number(&percent));
+            }
         }
         store(
             vm,
@@ -723,6 +1327,25 @@ fn adjust_damage_stages(
         );
         if region.is_some() {
             store(vm, &mut summary, "HitRegion", Value::Object(region));
+        }
+    }
+
+    // 9, Off: first/last shot in clip bonus (NATIVE_DAMAGE_DEATH.md §1 stage 9, UNVERIFIED; Reference untouched).
+    if vm.parity == ParityMode::Off
+        && let Some(wpc) = instigator_wpc
+        && let Some(clip_val) = get(vm, pipeline, "BulletFromClipType")?
+    {
+        let clip_type = integer(&clip_val);
+        let clip_attr = match clip_type {
+            1 => Some("FirstShotInClipBonusModifier"),
+            2 => Some("LastShotInClipBonusModifier"),
+            _ => None,
+        };
+        if let Some(attr_name) = clip_attr
+            && let Some(v) = get(vm, wpc, attr_name)?
+        {
+            let bonus = finite_non_negative(WHAT, attr_name, to_f32(number(&v)))?;
+            damage = finite_damage(WHAT, "stage 9 clip bonus", damage * bonus)?;
         }
     }
 
@@ -772,7 +1395,19 @@ fn adjust_damage_stages(
             Some(v) => attribute(vm, v, "IntrinsicArmor", 0.0)?,
             None => 0.0,
         };
-        damage /= 1.0 + 0.01 * armor;
+        if vm.parity == ParityMode::Off {
+            let armor = finite_damage(WHAT, "IntrinsicArmor", armor)?;
+            let denom = finite_damage(WHAT, "IntrinsicArmor denominator", 1.0 + 0.01 * armor)?;
+            if denom <= 0.0 {
+                return Err(VmError::Script {
+                    function: WHAT.to_string(),
+                    message: format!("IntrinsicArmor denominator must be positive (armor={armor}, denom={denom})"),
+                });
+            }
+            damage = finite_damage(WHAT, "stage 10.5 intrinsic armor", damage / denom)?;
+        } else {
+            damage /= 1.0 + 0.01 * armor;
+        }
         store(
             vm,
             &mut summary,
@@ -781,20 +1416,26 @@ fn adjust_damage_stages(
         );
     }
 
-    // 11. Damage surface: the region's DefaultDamageSurfaceType (1 flesh, 2 armor, 3 shield; flesh when the region has
-    // none) selects the damage type's modifier, evaluated for the instigator; with a region the victim's resistance of
-    // the damage type multiplies too.
+    // 11. Damage surface: the region's physical material / DefaultDamageSurfaceType (1 flesh, 2 armor, 3 shield;
+    // in Off also checks HitInfo.PhysMaterial and victim.DefaultDamageSurfaceType before refusing an unresolved
+    // surface; Reference keeps the C++ flesh default) selects the damage type's modifier, evaluated for the
+    // instigator; with a region the victim's resistance of the damage type multiplies too.
     {
         let before = damage;
-        let mut surface = 0;
-        if let Some(r) = region
-            && let Some(t) = get(vm, r, "DefaultDamageSurfaceType")?
-        {
-            surface = integer(&t);
-        }
+        let mut surface = if vm.parity == ParityMode::Off {
+            resolve_damage_surface_off(vm, region, victim, &hit_info)?
+        } else {
+            let mut s = 0;
+            if let Some(r) = region
+                && let Some(t) = get(vm, r, "DefaultDamageSurfaceType")?
+            {
+                s = integer(&t);
+            }
+            s
+        };
         if surface == 0 {
-            // The C++ reads flesh; the rule's physical-material and pawn defaults are not read. Without a damage type
-            // the surface selects nothing, so Off refuses only a hit with one.
+            // The C++ reads flesh; in Off, if none of region, physical material or pawn named a surface and a damage
+            // type is present, refuse as NotRead.
             if type_definition.is_some() && vm.parity == ParityMode::Off {
                 left_out(
                     vm,
@@ -808,11 +1449,24 @@ fn adjust_damage_stages(
         let mut modifier = 1.0f32;
         if let Some(t) = type_definition {
             modifier = surface_modifier(vm, t, surface, instigator)?;
+            if vm.parity == ParityMode::Off {
+                modifier = finite_non_negative(WHAT, "surface modifier", modifier)?;
+            }
             if let (Some(_), Some(v)) = (region, victim) {
-                modifier *= resistance(vm, v, t)?;
+                let res = resistance(vm, v, t)?;
+                if vm.parity == ParityMode::Off {
+                    let res = finite_non_negative(WHAT, "pawn damage-type resistance", res)?;
+                    modifier = finite_damage(WHAT, "combined surface and resistance modifier", modifier * res)?;
+                } else {
+                    modifier *= res;
+                }
             }
         }
-        damage *= modifier;
+        if vm.parity == ParityMode::Off {
+            damage = finite_damage(WHAT, "stage 11 surface damage", damage * modifier)?;
+        } else {
+            damage *= modifier;
+        }
         store(
             vm,
             &mut summary,
@@ -882,15 +1536,26 @@ fn adjust_damage_stages(
             Gap::NotPorted,
         )?;
     }
-    if let Some(v) = victim
-        && attribute(vm, v, "PlayerAvertDeathChance", 0.0)? > 0.0
-    {
-        left_out(
-            vm,
-            Some("averted"),
-            "AdjustDamage averted death is not implemented (the victim's PlayerAvertDeathChance is above 0)",
-            Gap::NotPorted,
-        )?;
+    // Stage 14 (Averted death, NATIVE_DAMAGE_DEATH.md §1 stage 14, UNVERIFIED):
+    // In Off, read `PlayerAvertDeathChance` (preserving NotRead when undeclared on toy pawns); if > 0.0, defer the
+    // fatal-hit check and CRT RNG draw into the commit phase so a later preflight refusal never draws RNG.
+    // Reference keeps its `left_out` note unchanged.
+    let mut avert_death_chance = 0.0f32;
+    if let Some(v) = victim {
+        let chance = attribute(vm, v, "PlayerAvertDeathChance", 0.0)?;
+        if vm.parity == ParityMode::Off {
+            let chance = finite_damage(WHAT, "PlayerAvertDeathChance", chance)?;
+            if chance > 0.0 {
+                avert_death_chance = chance;
+            }
+        } else if chance > 0.0 {
+            left_out(
+                vm,
+                Some("averted"),
+                "AdjustDamage averted death is not implemented (the victim's PlayerAvertDeathChance is above 0)",
+                Gap::NotPorted,
+            )?;
+        }
     }
     // 15, Off: plan the protection timer (lane IMPL-STAGE15-AND-DIALOG-TEMPLATES), dry-run every pending write
     // (shield pool, hit-region tracker, protection timer, and `pipeline.DamageSummary` with `FinalDamage` populated)
@@ -916,12 +1581,16 @@ fn adjust_damage_stages(
             )
             .into());
         }
-        let preflight_prot_before = damage;
-        let prot_plan = if let Some(v) = victim
+        // If stage 14 will deterministically avert a fatal hit (`chance >= 1.0`), stage 15 sees 0 damage.
+        let guaranteed_avert =
+            avert_death_chance >= 1.0 && (health - damage) <= AVERT_DEATH_HEALTH_EPSILON;
+        let preflight_prot_before = if guaranteed_avert { 0.0 } else { damage };
+        let prot_plan = if !guaranteed_avert
+            && let Some(v) = victim
             && protection_applies(vm, v, instigator)?
         {
-            let plan = crate::shield_stage::plan_protection(vm, v, damage, health, max_health)?;
-            let preview_damage = if plan.start.is_none() { plan.damage } else { damage };
+            let plan = crate::shield_stage::plan_protection(vm, v, preflight_prot_before, health, max_health)?;
+            let preview_damage = if plan.start.is_none() { plan.damage } else { preflight_prot_before };
             store(
                 vm,
                 &mut summary,
@@ -931,7 +1600,7 @@ fn adjust_damage_stages(
             store(vm, &mut summary, "FinalDamage", Value::Float(preview_damage));
             Some(plan)
         } else {
-            store(vm, &mut summary, "FinalDamage", Value::Float(damage));
+            store(vm, &mut summary, "FinalDamage", Value::Float(preflight_prot_before));
             None
         };
         if let Some(p) = &shield_plan {
@@ -957,7 +1626,7 @@ fn adjust_damage_stages(
         if let Some(reset_val) = reset_summary_val {
             crate::hit::access::set(vm, pipeline, "DamageSummary", reset_val)?;
         }
-        // Commit in native stage order: 10 (shield) -> 13 (hit-region cap) -> 15 (protection timer).
+        // Commit in native stage order: 10 (shield) -> 13 (hit-region cap) -> 14 (averted death) -> 15 (protection timer).
         if let Some(p) = &shield_plan {
             crate::shield_stage::commit_shield(vm, p)?;
         }
@@ -998,11 +1667,37 @@ fn adjust_damage_stages(
                 store(vm, &mut summary, "HitRegionCapReduction", Value::Float(0.0));
             }
         }
-        // Stage 15 commits AFTER stage 13 settles final post-cap damage; when a shield callback ran, replan
-        // protection against the post-cap damage and post-callback health so `FinalDamage`, `HitRegionCapReduction`,
-        // and `ProtectionTimerReduction` stay consistent even when both `shield_plan` and `prot_plan` are present.
+        // Stage 14 (Averted death): evaluate fatal check and roll after shield/cap settle, before stage 15.
+        let mut death_averted = false;
+        if avert_death_chance > 0.0 {
+            let current_health = if shield_runs_hook {
+                match victim {
+                    Some(v) => crate::links5_13_14::victim_health_off(vm, v)?.0,
+                    None => health,
+                }
+            } else {
+                health
+            };
+            if (current_health - damage) <= AVERT_DEATH_HEALTH_EPSILON {
+                let triggered = if avert_death_chance >= 1.0 {
+                    true
+                } else {
+                    let roll = ow_core::rand::frand_f32(vm.rng.crt(ow_core::rand::CrtStream::StatusEffect));
+                    roll <= avert_death_chance
+                };
+                if triggered {
+                    damage = 0.0;
+                    death_averted = true;
+                    push_skill_event_tag(vm, &mut summary, 0, AVERT_DEATH_SKILL_EVENT_TAG);
+                }
+            }
+        }
+        // Stage 15 commits AFTER stage 13 & 14 settle final damage; when death was averted, damage is 0 so protection
+        // does not fire. When a shield callback ran, replan protection against post-cap damage and post-callback health.
         let prot_before = damage;
-        let prot_plan = if shield_runs_hook {
+        let prot_plan = if death_averted {
+            None
+        } else if shield_runs_hook {
             if let Some(v) = victim
                 && protection_applies(vm, v, instigator)?
             {
@@ -1019,7 +1714,7 @@ fn adjust_damage_stages(
         if let Some(p) = &prot_plan {
             damage = crate::shield_stage::commit_protection(vm, p)?;
             store(vm, &mut summary, "ProtectionTimerReduction", Value::Float(prot_before - damage));
-        } else if shield_runs_hook {
+        } else if shield_runs_hook || death_averted {
             store(vm, &mut summary, "ProtectionTimerReduction", Value::Float(0.0));
         }
         store(vm, &mut summary, "FinalDamage", Value::Float(damage));

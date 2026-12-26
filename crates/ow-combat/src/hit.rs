@@ -160,6 +160,10 @@ impl CombatState {
     pub fn set_ai_god(&mut self, on: bool) {
         self.ai_god = on;
     }
+    /// Sets the cached `GD_Globals.General.Globals` definition object.
+    pub fn set_globals(&mut self, globals: ObjRef) {
+        self.globals = Some(globals);
+    }
 }
 
 /// The archetype record of `pawn` (`CombatState::archetypes`), if its spawn made one.
