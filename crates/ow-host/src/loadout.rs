@@ -4512,7 +4512,12 @@ pub fn default_kick_profile_for_family(weapon_type: WeaponFamily) -> (f64, KickD
     let (impulse_deg, recovery_time) = match weapon_type {
         WeaponFamily::Smg => (1.2, 0.30),
         WeaponFamily::AssaultRifle => (2.2, 0.35),
-        WeaponFamily::Pistol => unreachable!(),
+        WeaponFamily::Pistol => {
+            return (
+                crate::weapon::COOKED_DAHL_PISTOL_IMPULSE_DEG,
+                crate::weapon::COOKED_PISTOL_KICK_DATA,
+            );
+        }
         WeaponFamily::SniperRifle => (5.0, 0.45),
         WeaponFamily::Shotgun => (5.5, 0.35),
         WeaponFamily::Launcher => (6.5, 0.50),
@@ -5630,6 +5635,64 @@ impl EquippedShieldStats {
                 .map(str::to_string),
             special: self.special.sanitized(),
         }
+    }
+
+    /// Projects this shield's [`ShieldSpecialKind`] into a finite-safe [`crate::stats::ShieldArchetype`]
+    /// (**UNVERIFIED** host stand-in; `armed` initializes the Nova arm state).
+    pub fn to_shield_archetype(&self, armed: bool) -> crate::stats::ShieldArchetype {
+        let parse_elem = |name: &str| {
+            let lower = name.trim().to_ascii_lowercase();
+            if lower.contains("fire") || lower.contains("incend") {
+                crate::stats::StatElement::Fire
+            } else if lower.contains("shock") || lower.contains("elect") {
+                crate::stats::StatElement::Shock
+            } else if lower.contains("corros") || lower.contains("acid") {
+                crate::stats::StatElement::Corrosive
+            } else if lower.contains("slag") {
+                crate::stats::StatElement::Slag
+            } else if lower.contains("explos") || lower.contains("blast") {
+                crate::stats::StatElement::Explosive
+            } else {
+                crate::stats::StatElement::Kinetic
+            }
+        };
+        match &self.special {
+            ShieldSpecialKind::Amp { amp_damage, amp_drain } => {
+                crate::stats::ShieldArchetype::Amp {
+                    amp_damage: *amp_damage,
+                    amp_drain: *amp_drain,
+                }
+            }
+            ShieldSpecialKind::Nova {
+                damage,
+                radius_uu,
+                element_name,
+            } => crate::stats::ShieldArchetype::Nova {
+                element: parse_elem(element_name),
+                nova_damage: *damage,
+                nova_radius_uu: *radius_uu,
+                armed,
+            },
+            ShieldSpecialKind::Spike {
+                damage,
+                element_name,
+            } => crate::stats::ShieldArchetype::Spike {
+                element: parse_elem(element_name),
+                spike_damage: *damage,
+            },
+            ShieldSpecialKind::Booster {
+                drop_chance,
+                restore_fraction,
+                ..
+            } => crate::stats::ShieldArchetype::Booster {
+                drop_chance: *drop_chance,
+                restore_frac: *restore_fraction,
+            },
+            ShieldSpecialKind::None
+            | ShieldSpecialKind::Roid { .. }
+            | ShieldSpecialKind::Absorb { .. } => crate::stats::ShieldArchetype::Standard,
+        }
+        .sanitized()
     }
 }
 

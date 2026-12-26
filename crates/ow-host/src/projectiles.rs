@@ -42,7 +42,7 @@ use ow_combat::firing::{
     radius_damage_scale, radius_status_scale, spread_offset,
 };
 use ow_core::DetMap;
-use ow_core::num::{atan2_f64, cos_f64, sin_f64, sqrt_f64};
+use ow_core::num::{acos_f64, atan2_f64, cos_f64, sin_f64, sqrt_f64};
 use ow_core::rand::{CrtStream, GameRng, frand_f32};
 use ow_core::units::Rotator;
 use ow_object::ids::ObjRef;
@@ -3020,6 +3020,257 @@ impl GrenadeDelivery {
     /// (`UNVERIFIED` host stand-in).
     pub fn from_mod_name_or_hint(name: &str) -> Self {
         Self::parse_mod_name_or_hint(name).unwrap_or(Self::Lobbed)
+    }
+}
+
+/// Hard upper bound on child sub-grenades carried by [`GrenadeDeliveryKind::Mirv`] (`<= 10`; **UNVERIFIED**).
+pub const MAX_MIRV_CHILD_COUNT: u8 = 10;
+
+/// Hard upper bound on MIRV child spread radius, uu (**UNVERIFIED**).
+pub const MAX_MIRV_CHILD_SPREAD_UU: f32 = 2_000.0;
+
+/// Default MIRV child spread radius, uu (**UNVERIFIED**).
+pub const DEFAULT_MIRV_CHILD_SPREAD_UU: f32 = 220.0;
+
+/// Maximum instant-ray range for [`GrenadeDeliveryKind::Longbow`], uu (**UNVERIFIED**).
+pub const MAX_LONGBOW_RANGE_UU: f32 = GRENADE_LONGBOW_RANGE_UU;
+
+/// Maximum clamped steering turn rate for [`GrenadeDeliveryKind::Homing`], rad/s (**UNVERIFIED**).
+pub const MAX_HOMING_TURN_RATE_RAD_S: f32 = 12.0;
+
+/// Maximum velocity damping factor for [`GrenadeDeliveryKind::Rubberized`] bounces (**UNVERIFIED**).
+pub const MAX_RUBBERIZED_BOUNCE_DAMPING: f32 = 0.98;
+
+/// Parameterized first-hour grenade delivery archetype (**UNVERIFIED** host stand-in; `AGENTS.md` rules 4 & 7).
+///
+/// Additive companion to [`GrenadeDelivery`] providing bounded MIRV child caps (`<= 10`), Longbow instant-ray
+/// placement, Rubberized bounce velocity dampening, and Homing target-seek turn rate clamping (all finite/NaN-safe).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum GrenadeDeliveryKind {
+    #[default]
+    Lobbed,
+    Longbow,
+    Rubberized,
+    Homing,
+    Mirv {
+        child_count: u8,
+        child_spread_uu: f32,
+    },
+}
+
+impl GrenadeDeliveryKind {
+    /// Returns a strictly bounded, finite-safe copy of this delivery archetype (`UNVERIFIED`).
+    ///
+    /// Clamps `Mirv::child_count` to `0..=MAX_MIRV_CHILD_COUNT` (`<= 10`) and `child_spread_uu` to
+    /// `0.0..=MAX_MIRV_CHILD_SPREAD_UU`.
+    pub fn sanitized(self) -> Self {
+        match self {
+            Self::Mirv {
+                child_count,
+                child_spread_uu,
+            } => Self::Mirv {
+                child_count: child_count.min(MAX_MIRV_CHILD_COUNT),
+                child_spread_uu: if child_spread_uu.is_finite() {
+                    child_spread_uu.clamp(0.0, MAX_MIRV_CHILD_SPREAD_UU)
+                } else {
+                    DEFAULT_MIRV_CHILD_SPREAD_UU
+                },
+            },
+            other => other,
+        }
+    }
+
+    /// Projects this delivery archetype onto the unit [`GrenadeDelivery`] enum (`UNVERIFIED`).
+    pub const fn to_grenade_delivery(self) -> GrenadeDelivery {
+        match self {
+            Self::Lobbed => GrenadeDelivery::Lobbed,
+            Self::Longbow => GrenadeDelivery::Longbow,
+            Self::Rubberized => GrenadeDelivery::Rubberized,
+            Self::Homing => GrenadeDelivery::Homing,
+            Self::Mirv { .. } => GrenadeDelivery::Mirv,
+        }
+    }
+
+    /// Computes instant-ray placement for a `Longbow` grenade (`UNVERIFIED` host stand-in).
+    ///
+    /// Returns `None` if `origin` or `dir` is non-finite/degenerate. If `hit` carries a finite `(hit_pos,
+    /// hit_normal)`, offsets `hit_pos` outward by `2.0 uu` along the hit normal (falling back to `-unit_dir`).
+    pub fn longbow_place_instant(
+        origin: [f32; 3],
+        dir: [f32; 3],
+        max_range_uu: f32,
+        hit: Option<([f32; 3], [f32; 3])>,
+    ) -> Option<[f32; 3]> {
+        if !is_finite_f3(origin) {
+            return None;
+        }
+        let unit_dir = normalize_f3(dir)?;
+        let range = if max_range_uu.is_finite() {
+            max_range_uu.clamp(0.0, MAX_LONGBOW_RANGE_UU)
+        } else {
+            MAX_LONGBOW_RANGE_UU
+        };
+        if let Some((hit_pos, hit_normal)) = hit
+            && is_finite_f3(hit_pos)
+        {
+            let delta = [
+                hit_pos[0] - origin[0],
+                hit_pos[1] - origin[1],
+                hit_pos[2] - origin[2],
+            ];
+            let dist = len_f3(delta);
+            if dist.is_finite() && dist <= range + 1e-3 {
+                let n = normalize_f3(hit_normal).unwrap_or([-unit_dir[0], -unit_dir[1], -unit_dir[2]]);
+                let placed = [
+                    hit_pos[0] + n[0] * 2.0,
+                    hit_pos[1] + n[1] * 2.0,
+                    hit_pos[2] + n[2] * 2.0,
+                ];
+                return is_finite_f3(placed).then_some(placed);
+            }
+        }
+        let end = [
+            origin[0] + unit_dir[0] * range,
+            origin[1] + unit_dir[1] * range,
+            origin[2] + unit_dir[2] * range,
+        ];
+        is_finite_f3(end).then_some(end)
+    }
+
+    /// Computes a damped reflection velocity for a `Rubberized` bounce (`UNVERIFIED` host stand-in).
+    ///
+    /// Clamps `damping` to `0.0..=MAX_RUBBERIZED_BOUNCE_DAMPING` and rejects non-finite inputs safely
+    /// (returning `[0.0; 3]` for non-finite `vel`, or damped `vel` for degenerate normals).
+    pub fn rubberized_bounce_velocity(vel: [f32; 3], normal: [f32; 3], damping: f32) -> [f32; 3] {
+        if !is_finite_f3(vel) {
+            return Default::default();
+        }
+        let safe_vel = clamp_grenade_vel_f3(vel);
+        let d = if damping.is_finite() {
+            damping.clamp(0.0, MAX_RUBBERIZED_BOUNCE_DAMPING)
+        } else {
+            GRENADE_RUBBERIZED_BOUNCE_RESTITUTION.clamp(0.0, MAX_RUBBERIZED_BOUNCE_DAMPING)
+        };
+        let Some(n) = normalize_f3(normal) else {
+            return [safe_vel[0] * d, safe_vel[1] * d, safe_vel[2] * d];
+        };
+        let vn = dot_f3(safe_vel, n);
+        let reflected = if vn < 0.0 {
+            [
+                safe_vel[0] - 2.0 * n[0] * vn,
+                safe_vel[1] - 2.0 * n[1] * vn,
+                safe_vel[2] - 2.0 * n[2] * vn,
+            ]
+        } else {
+            safe_vel
+        };
+        clamp_grenade_vel_f3([reflected[0] * d, reflected[1] * d, reflected[2] * d])
+    }
+
+    /// Computes one turn-rate-clamped steering step for a `Homing` grenade toward `target_pos` (`UNVERIFIED`).
+    ///
+    /// Clamps `turn_rate_rad_s` to `0.0..=MAX_HOMING_TURN_RATE_RAD_S`. Returns sanitized `current_vel`
+    /// unchanged when `current_pos`, `target_pos`, or `dt_s` is non-finite or `dt_s <= 0.0`.
+    pub fn homing_steer_velocity(
+        current_pos: [f32; 3],
+        current_vel: [f32; 3],
+        target_pos: [f32; 3],
+        speed_uu_s: f32,
+        turn_rate_rad_s: f32,
+        dt_s: f32,
+    ) -> [f32; 3] {
+        let safe_vel = if is_finite_f3(current_vel) {
+            clamp_grenade_vel_f3(current_vel)
+        } else {
+            Default::default()
+        };
+        if !is_finite_f3(current_pos)
+            || !is_finite_f3(target_pos)
+            || !dt_s.is_finite()
+            || dt_s <= 0.0
+        {
+            return safe_vel;
+        }
+        let speed = if speed_uu_s.is_finite() && speed_uu_s > 0.0 {
+            speed_uu_s.min(GRENADE_MAX_SPEED_UU_S)
+        } else {
+            GRENADE_HOMING_SPEED_UU_S
+        };
+        let clamped_turn = if turn_rate_rad_s.is_finite() {
+            turn_rate_rad_s.clamp(0.0, MAX_HOMING_TURN_RATE_RAD_S)
+        } else {
+            GRENADE_HOMING_TURN_RATE_RAD_S.clamp(0.0, MAX_HOMING_TURN_RATE_RAD_S)
+        };
+        if clamped_turn <= 0.0 {
+            return safe_vel;
+        }
+        let delta = [
+            target_pos[0] - current_pos[0],
+            target_pos[1] - current_pos[1],
+            target_pos[2] - current_pos[2],
+        ];
+        let Some(desired_dir) = normalize_f3(delta) else {
+            return safe_vel;
+        };
+        let cur_dir = normalize_f3(safe_vel).unwrap_or(desired_dir);
+        let dot = dot_f3(cur_dir, desired_dir).clamp(-1.0, 1.0);
+        let angle = acos_f64(f64::from(dot)) as f32;
+        let max_angle = clamped_turn * dt_s.min(GRENADE_MAX_STEP_DT_S);
+        let steer_dir = if !angle.is_finite() || angle <= 1e-5 || max_angle >= angle {
+            desired_dir
+        } else {
+            let t = (max_angle / angle).clamp(0.0, 1.0);
+            let blended = [
+                cur_dir[0] + (desired_dir[0] - cur_dir[0]) * t,
+                cur_dir[1] + (desired_dir[1] - cur_dir[1]) * t,
+                cur_dir[2] + (desired_dir[2] - cur_dir[2]) * t,
+            ];
+            normalize_f3(blended).unwrap_or(desired_dir)
+        };
+        clamp_grenade_vel_f3([steer_dir[0] * speed, steer_dir[1] * speed, steer_dir[2] * speed])
+    }
+
+    /// Generates bounded (`<= MAX_MIRV_CHILD_COUNT = 10`) evenly-spaced radial child offsets for [`Self::Mirv`]
+    /// (`UNVERIFIED` host stand-in). Returns an empty `Vec` for non-`Mirv` variants or `child_count == 0`.
+    pub fn mirv_child_offsets(self) -> Vec<[f32; 3]> {
+        let Self::Mirv {
+            child_count,
+            child_spread_uu,
+        } = self.sanitized()
+        else {
+            return Vec::new();
+        };
+        if child_count == 0 {
+            return Vec::new();
+        }
+        let count = usize::from(child_count);
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let theta = std::f64::consts::TAU * (i as f64) / (count as f64);
+            let s = sin_f64(theta) as f32;
+            let c = cos_f64(theta) as f32;
+            out.push([c * child_spread_uu, s * child_spread_uu, 0.0]);
+        }
+        out
+    }
+
+    /// Builds bounded (`<= 10`) MIRV child `(GrenadeSpec, offset_uu)` pairs from `parent_spec` (`UNVERIFIED`).
+    pub fn spawn_mirv_children_spec(self, parent_spec: GrenadeSpec) -> Vec<(GrenadeSpec, [f32; 3])> {
+        let offsets = self.mirv_child_offsets();
+        if offsets.is_empty() {
+            return Vec::new();
+        }
+        let safe_dmg = if parent_spec.damage.is_finite() { (parent_spec.damage.max(0.0) * GRENADE_MIRV_CHILD_DAMAGE_SCALE).min(1e9) } else { 0.0 };
+        let safe_rad = if parent_spec.blast_radius_uu.is_finite() { (parent_spec.blast_radius_uu.max(0.0) * GRENADE_MIRV_CHILD_RADIUS_SCALE).min(10_000.0) } else { 0.0 };
+        let child_spec = GrenadeSpec {
+            damage: safe_dmg,
+            blast_radius_uu: safe_rad,
+            fuse_time_s: GRENADE_MIRV_CHILD_FUSE_S,
+            element: parent_spec.element,
+            delivery: GrenadeDelivery::Lobbed,
+            child_count: u8::MIN,
+        };
+        offsets.into_iter().map(|off| (child_spec, off)).collect()
     }
 }
 

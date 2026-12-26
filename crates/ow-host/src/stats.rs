@@ -1313,6 +1313,260 @@ impl PlayerVitalsState {
     }
 }
 
+/// Host stand-in full-shield comparison epsilon used by [`ShieldArchetype::try_fire_amp_shot`] and
+/// [`ShieldArchetype::notify_shield_recharged`] (**UNVERIFIED**).
+pub const SHIELD_ARCHETYPE_FULL_EPS: f32 = 1e-4;
+
+/// Host stand-in upper bound for [`ShieldArchetype`] Nova blast radius, uu (**UNVERIFIED**).
+pub const MAX_SHIELD_NOVA_RADIUS_UU: f32 = 10_000.0;
+
+/// Host stand-in recharge delay multiplier for [`ShieldArchetype::TedioreFastRecharge`] (**UNVERIFIED**).
+pub const TEDIORE_FAST_RECHARGE_DELAY_MULT: f32 = 0.55;
+
+/// First-hour shield archetype behavior descriptor (**UNVERIFIED** host stand-in; `AGENTS.md` rules 4 & 7).
+///
+/// Covers `Standard`, `Amp`, `Nova`, `Spike`, `Turtle`, `Booster`, and `TedioreFastRecharge` with strictly
+/// finite, bounds-clamped, zero-panic combat helpers.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub enum ShieldArchetype {
+    #[default]
+    Standard,
+    /// Grants bonus `amp_damage` and drains `amp_drain` **only** when fired at full shield (`UNVERIFIED`).
+    Amp { amp_damage: f32, amp_drain: f32 },
+    /// Emits a one-shot elemental nova on full depletion; re-arms **only** after full recharge (`UNVERIFIED`).
+    Nova {
+        element: StatElement,
+        nova_damage: f32,
+        nova_radius_uu: f32,
+        armed: bool,
+    },
+    /// Reflects elemental `spike_damage` to melee attackers while shield charge remains `> 0.0` (`UNVERIFIED`).
+    Spike {
+        element: StatElement,
+        spike_damage: f32,
+    },
+    /// Trades maximum health (`max_hp_penalty`, clamped so max HP stays `>= 1.0`) for higher capacity (`UNVERIFIED`).
+    Turtle { max_hp_penalty: f32 },
+    /// Rolls a shield-restore booster drop (`restore_frac` of `max_shield`) on hit (`UNVERIFIED`).
+    Booster { drop_chance: f32, restore_frac: f32 },
+    /// Fast-recharge Tediore shield variant with reduced recharge delay (`UNVERIFIED`).
+    TedioreFastRecharge,
+}
+
+impl ShieldArchetype {
+    /// Returns a strictly finite, non-negative, bounds-clamped copy of this archetype (`UNVERIFIED`).
+    pub fn sanitized(self) -> Self {
+        match self {
+            Self::Standard => Self::Standard,
+            Self::Amp { amp_damage, amp_drain } => Self::Amp {
+                amp_damage: sanitize_non_neg_f32(amp_damage, 0.0, 1e9),
+                amp_drain: sanitize_non_neg_f32(amp_drain, 0.0, 1e9),
+            },
+            Self::Nova {
+                element,
+                nova_damage,
+                nova_radius_uu,
+                armed,
+            } => Self::Nova {
+                element,
+                nova_damage: sanitize_non_neg_f32(nova_damage, 0.0, 1e9),
+                nova_radius_uu: sanitize_non_neg_f32(nova_radius_uu, 0.0, MAX_SHIELD_NOVA_RADIUS_UU),
+                armed,
+            },
+            Self::Spike {
+                element,
+                spike_damage,
+            } => Self::Spike {
+                element,
+                spike_damage: sanitize_non_neg_f32(spike_damage, 0.0, 1e9),
+            },
+            Self::Turtle { max_hp_penalty } => Self::Turtle {
+                max_hp_penalty: sanitize_non_neg_f32(max_hp_penalty, 0.0, 1e9),
+            },
+            Self::Booster {
+                drop_chance,
+                restore_frac,
+            } => Self::Booster {
+                drop_chance: sanitize_non_neg_f32(drop_chance, 0.0, 1.0),
+                restore_frac: sanitize_non_neg_f32(restore_frac, 0.0, 1.0),
+            },
+            Self::TedioreFastRecharge => Self::TedioreFastRecharge,
+        }
+    }
+
+    /// Evaluates an Amp shot, returning `(bonus_damage, next_shield)`.
+    ///
+    /// Fires **only** when `current_shield >= max_shield` (within [`SHIELD_ARCHETYPE_FULL_EPS`]) with finite
+    /// positive `max_shield` and positive `amp_damage` (`UNVERIFIED`). Non-finite inputs return `(0.0, 0.0)`
+    /// safely without mutating caller expectations.
+    pub fn try_fire_amp_shot(&self, current_shield: f32, max_shield: f32) -> (f32, f32) {
+        if !max_shield.is_finite() || max_shield <= 0.0 {
+            return (0.0, 0.0);
+        }
+        let safe_max = max_shield.min(1e9);
+        let safe_cur = sanitize_non_neg_f32(current_shield, 0.0, safe_max);
+        if safe_cur + SHIELD_ARCHETYPE_FULL_EPS < safe_max {
+            return (0.0, safe_cur);
+        }
+        match *self {
+            Self::Amp { amp_damage, amp_drain } => {
+                let dmg = sanitize_non_neg_f32(amp_damage, 0.0, 1e9);
+                if dmg <= 0.0 {
+                    return (0.0, safe_cur);
+                }
+                let drain = sanitize_non_neg_f32(amp_drain, 0.0, safe_max);
+                let next = (safe_cur - drain).clamp(0.0, safe_max);
+                (dmg, next)
+            }
+            _ => (0.0, safe_cur),
+        }
+    }
+
+    /// Triggers a one-shot Nova blast on full depletion (`prev_shield > 0.0 && new_shield <= 0.0`) when
+    /// `armed == true`, disarming the shield until [`Self::notify_shield_recharged`] observes full recharge
+    /// (`UNVERIFIED`).
+    ///
+    /// Returns `Some((element, nova_damage, nova_radius_uu))` on the firing transition, otherwise `None`.
+    pub fn try_trigger_nova(
+        &mut self,
+        prev_shield: f32,
+        new_shield: f32,
+    ) -> Option<(StatElement, f32, f32)> {
+        if !prev_shield.is_finite() || !new_shield.is_finite() {
+            return None;
+        }
+        if !(prev_shield > 0.0 && new_shield <= 0.0) {
+            return None;
+        }
+        match self {
+            Self::Nova {
+                element,
+                nova_damage,
+                nova_radius_uu,
+                armed,
+            } if *armed => {
+                let dmg = sanitize_non_neg_f32(*nova_damage, 0.0, 1e9);
+                let rad = sanitize_non_neg_f32(*nova_radius_uu, 0.0, MAX_SHIELD_NOVA_RADIUS_UU);
+                if dmg <= 0.0 || rad <= 0.0 {
+                    return None;
+                }
+                *armed = false;
+                Some((*element, dmg, rad))
+            }
+            _ => None,
+        }
+    }
+
+    /// Notifies the shield of its current charge level; re-arms [`Self::Nova`] **only** when
+    /// `current_shield >= max_shield` (within [`SHIELD_ARCHETYPE_FULL_EPS`]) with finite positive `max_shield`
+    /// (`UNVERIFIED`).
+    ///
+    /// Returns `true` if a disarmed Nova transitioned back to `armed = true`.
+    pub fn notify_shield_recharged(&mut self, current_shield: f32, max_shield: f32) -> bool {
+        if !current_shield.is_finite() || !max_shield.is_finite() || max_shield <= 0.0 {
+            return false;
+        }
+        if current_shield + SHIELD_ARCHETYPE_FULL_EPS < max_shield {
+            return false;
+        }
+        if let Self::Nova { armed, .. } = self
+            && !*armed
+        {
+            *armed = true;
+            return true;
+        }
+        false
+    }
+
+    /// Returns Spike melee reflection `(element, spike_damage)` when `current_shield > 0.0` and finite
+    /// (`UNVERIFIED`).
+    pub fn spike_melee_reflection(&self, current_shield: f32) -> Option<(StatElement, f32)> {
+        if !current_shield.is_finite() || current_shield <= 0.0 {
+            return None;
+        }
+        match *self {
+            Self::Spike {
+                element,
+                spike_damage,
+            } => {
+                let dmg = sanitize_non_neg_f32(spike_damage, 0.0, 1e9);
+                if dmg > 0.0 {
+                    Some((element, dmg))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Applies a Turtle shield's max-health penalty to `base_max_hp`, clamping the result strictly `>= 1.0`
+    /// (`UNVERIFIED`). Non-finite or non-positive `base_max_hp` sanitizes to `1.0`.
+    pub fn apply_turtle_max_hp(&self, base_max_hp: f32) -> f32 {
+        let base = sanitize_pos_f32(base_max_hp, 1.0, 1e9).max(1.0);
+        match *self {
+            Self::Turtle { max_hp_penalty } => {
+                let penalty = sanitize_non_neg_f32(max_hp_penalty, 0.0, 1e9);
+                (base - penalty).max(1.0)
+            }
+            _ => base,
+        }
+    }
+
+    /// Rolls a Booster shield pickup restore amount (`max_shield * restore_frac`) when `roll_01` is in
+    /// `[0.0, drop_chance)` with finite non-negative `current_shield` and positive `max_shield` (`UNVERIFIED`).
+    pub fn roll_booster_pickup(
+        &self,
+        current_shield: f32,
+        max_shield: f32,
+        roll_01: f32,
+    ) -> Option<f32> {
+        if !current_shield.is_finite()
+            || current_shield < 0.0
+            || !max_shield.is_finite()
+            || max_shield <= 0.0
+            || !roll_01.is_finite()
+            || roll_01 < 0.0
+        {
+            return None;
+        }
+        match *self {
+            Self::Booster {
+                drop_chance,
+                restore_frac,
+            } => {
+                let chance = sanitize_non_neg_f32(drop_chance, 0.0, 1.0);
+                let frac = sanitize_non_neg_f32(restore_frac, 0.0, 1.0);
+                if chance <= 0.0 || frac <= 0.0 || roll_01 >= chance {
+                    return None;
+                }
+                let safe_max = max_shield.min(1e9);
+                let restore = (safe_max * frac).clamp(0.0, safe_max);
+                if restore > 0.0 {
+                    Some(restore)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// True for [`Self::TedioreFastRecharge`] (`UNVERIFIED`).
+    pub const fn is_tediore_fast_recharge(&self) -> bool {
+        matches!(self, Self::TedioreFastRecharge)
+    }
+
+    /// Recharge delay multiplier for this archetype (`0.55` for [`Self::TedioreFastRecharge`], `1.0` otherwise;
+    /// **UNVERIFIED**).
+    pub const fn recharge_delay_multiplier(&self) -> f32 {
+        match self {
+            Self::TedioreFastRecharge => TEDIORE_FAST_RECHARGE_DELAY_MULT,
+            _ => 1.0,
+        }
+    }
+}
+
 // =================================================================================================
 // Wave 25B #1: PlayerCombatStatsBreakdown (Base + Maya Skills + Class Mod + Relic + Badass 14-Stat)
 // AI-assisted (Antigravity / Gemini Helium).

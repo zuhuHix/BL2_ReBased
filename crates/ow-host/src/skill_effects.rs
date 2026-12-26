@@ -1194,9 +1194,55 @@ pub struct LiveMayaSkillModifiers {
     pub revision: u64,
 }
 
+/// Maximum base invested skill rank before Class Mod bonuses (`0..=5`; **UNVERIFIED** host cap).
+pub const MAX_BASE_SKILL_RANK: u8 = 5;
+
+/// Maximum Class Mod (`COM`) skill-rank bonus (`+0..=+6`; **UNVERIFIED** host cap).
+pub const MAX_COM_SKILL_BONUS: u8 = 6;
+
 /// Maximum effective skill rank after Class Mod `+Skill` bonuses (standard `5/5` invested +
 /// `+6` Blue Class Mod = `11/5`; **UNVERIFIED** host cap).
 pub const MAX_BOOSTED_SKILL_RANK: u8 = 11;
+
+/// Computes an effective skill rank in `0..=11` from `base_rank` (`0..=5`) and `com_bonus` (`0..=6`).
+///
+/// Enforces the Borderlands 2 Class Mod gating rule (**UNVERIFIED** in live repo records): a Class Mod bonus
+/// applies **only** when `base_rank >= 1`. When `base_rank == 0`, returns `0` regardless of `com_bonus`.
+pub const fn effective_skill_rank_with_com(base_rank: u8, com_bonus: u8) -> u8 {
+    if base_rank == 0 {
+        return 0;
+    }
+    let clamped_base = if base_rank > MAX_BASE_SKILL_RANK {
+        MAX_BASE_SKILL_RANK
+    } else {
+        base_rank
+    };
+    let clamped_bonus = if com_bonus > MAX_COM_SKILL_BONUS {
+        MAX_COM_SKILL_BONUS
+    } else {
+        com_bonus
+    };
+    let sum = clamped_base.saturating_add(clamped_bonus);
+    if sum > MAX_BOOSTED_SKILL_RANK {
+        MAX_BOOSTED_SKILL_RANK
+    } else {
+        sum
+    }
+}
+
+/// Computes a clamped effective rank in `0..=11` for a specific [`MayaSkillId`], capping `base_rank` at
+/// `skill.spec().max_rank` (`1` for one-point game-changers/capstones, `5` for standard skills) and applying
+/// `com_bonus` (`0..=6`) **only** when `base_rank >= 1` (**UNVERIFIED** host cap).
+pub fn clamp_maya_skill_rank_with_com(skill: MayaSkillId, base_rank: u8, com_bonus: u8) -> u8 {
+    if base_rank == 0 {
+        return 0;
+    }
+    let capped_base = base_rank.min(skill.spec().max_rank).min(MAX_BASE_SKILL_RANK);
+    let capped_bonus = com_bonus.min(MAX_COM_SKILL_BONUS);
+    capped_base
+        .saturating_add(capped_bonus)
+        .min(MAX_BOOSTED_SKILL_RANK)
+}
 
 /// Canonical alias for [`LiveMayaSkillModifiers`] used by host gameplay & Skills UI sync callers.
 pub type SkillEffectModifiers = LiveMayaSkillModifiers;
@@ -1221,7 +1267,7 @@ impl LiveMayaSkillModifiers {
                     continue;
                 }
                 let bonus = tree.skill_bonus(&node.id);
-                let effective_rank_u8 = node.rank.saturating_add(bonus).min(MAX_BOOSTED_SKILL_RANK);
+                let effective_rank_u8 = effective_skill_rank_with_com(node.rank, bonus);
                 let effective_grade = usize::from(effective_rank_u8);
 
                 let id_lower = node.id.to_ascii_lowercase();
@@ -1420,7 +1466,7 @@ impl LiveMayaSkillModifiers {
                 })
                 .map(|(_, b)| *b)
                 .fold(0u8, u8::saturating_add);
-            let effective_rank = base_rank.saturating_add(bonus).min(MAX_BOOSTED_SKILL_RANK);
+            let effective_rank = effective_skill_rank_with_com(base_rank, bonus);
             out.record_skill_rank(skill, effective_rank);
             apply_clean_room_skill_curve(&mut out, skill, effective_rank);
         }

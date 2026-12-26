@@ -2135,7 +2135,10 @@ impl VendorsState {
                     format!("BOUGHT {title}")
                 }
             }
-            VendorItemKind::BackpackSdu { .. } | VendorItemKind::EridiumPreview { .. } => unreachable!(),
+            VendorItemKind::BackpackSdu { .. } | VendorItemKind::EridiumPreview { .. } => {
+                delivery_failed = Some("UNAVAILABLE");
+                String::new()
+            }
         };
 
         if let Some(err_msg) = delivery_failed {

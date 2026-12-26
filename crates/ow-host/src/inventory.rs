@@ -64,6 +64,13 @@ pub const SECRET_STASH_CAPACITY: usize = 4;
 /// Default starter Eridium balance so the player can test Crazy Earl's Backpack SDU immediately (**UNVERIFIED**).
 pub const DEFAULT_STARTING_ERIDIUM: u32 = 8;
 
+/// Computes a Class Mod (`COM`) boosted effective skill rank in `0..=11` (`base 0..=5` + `com_bonus 0..=6`,
+/// only active when `base_rank >= 1`; **UNVERIFIED** host cap delegating to
+/// [`crate::skill_effects::effective_skill_rank_with_com`]).
+pub const fn effective_com_skill_rank(base_rank: u8, com_bonus: u8) -> u8 {
+    crate::skill_effects::effective_skill_rank_with_com(base_rank, com_bonus)
+}
+
 /// Default starter Credits balance for the Sanctuary sandbox loadout (**UNVERIFIED**).
 pub const DEFAULT_STARTING_MONEY: u32 = 1250;
 
@@ -1843,8 +1850,11 @@ impl InventoryState {
                     ..InventoryActionOutcome::default()
                 };
             }
+            if !matches!(self.backpack.get(bp_idx), Some(BackpackItem::Gear(_))) {
+                return InventoryActionOutcome::default();
+            }
             let BackpackItem::Gear(new_gear) = self.backpack.remove(bp_idx) else {
-                unreachable!();
+                return InventoryActionOutcome::default();
             };
             let title = new_gear.title.clone();
             let displaced = self.equipped_gear[target_kind.index()].replace(new_gear);
@@ -1882,7 +1892,7 @@ impl InventoryState {
                         if current_len < unlocked {
                             // Equip directly into the next open unlocked weapon slot!
                             let BackpackItem::Weapon { slot, mark, .. } = self.backpack.remove(bp_idx) else {
-                                unreachable!();
+                                return InventoryActionOutcome::default();
                             };
                             let title = slot.formatted_title();
                             let lo = loadout.get_or_insert_with(PlayLoadout::empty);
@@ -1925,7 +1935,7 @@ impl InventoryState {
                     }
                     BackpackItem::Gear(_) => {
                         let BackpackItem::Gear(new_gear) = self.backpack.remove(bp_idx) else {
-                            unreachable!();
+                            return InventoryActionOutcome::default();
                         };
                         let slot_idx = new_gear.slot.index();
                         let title = new_gear.title.clone();
@@ -2121,7 +2131,9 @@ impl InventoryState {
                 ..InventoryActionOutcome::default()
             };
         }
-        let removed = self.equipped_gear[slot_kind.index()].take().unwrap();
+        let Some(removed) = self.equipped_gear[slot_kind.index()].take() else {
+            return InventoryActionOutcome::default();
+        };
         let title = removed.title.clone();
         self.backpack.push(BackpackItem::Gear(removed));
         let msg = format!("UNEQUIPPED {title}");
@@ -2159,7 +2171,7 @@ impl InventoryState {
             return InventoryActionOutcome::default();
         }
         let BackpackItem::Weapon { slot: incoming, mark: incoming_mark, .. } = self.backpack.remove(bp_idx) else {
-            unreachable!();
+            return InventoryActionOutcome::default();
         };
         let title = incoming.formatted_title();
         let lo = loadout.get_or_insert_with(PlayLoadout::empty);
@@ -2544,7 +2556,7 @@ impl InventoryState {
                     return InventoryActionOutcome::default();
                 }
                 let BackpackItem::Gear(new_gear) = self.backpack.remove(bp_idx) else {
-                    unreachable!();
+                    return InventoryActionOutcome::default();
                 };
                 let title = new_gear.title.clone();
                 let displaced = self.equipped_gear[dst_kind.index()].replace(new_gear);
@@ -2571,7 +2583,7 @@ impl InventoryState {
                     .position(|i| i.id() == bp_id && i.gear_slot() == Some(src_kind));
                 if let Some(bp_idx) = compat_idx {
                     let BackpackItem::Gear(new_gear) = self.backpack.remove(bp_idx) else {
-                        unreachable!();
+                        return InventoryActionOutcome::default();
                     };
                     let title = new_gear.title.clone();
                     let displaced = self.equipped_gear[src_kind.index()].replace(new_gear);
