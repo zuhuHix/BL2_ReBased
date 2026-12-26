@@ -2386,14 +2386,14 @@ pub fn discover_cooked_chapter1_anchors(scene: &Scene) -> CookedChapter1Anchors 
 /// [`CookedEyeRipMatinee`] outside a live `ow_vm::Vm` heap (`PlayDrawer::set_matinee_director_camera`
 /// only reads `location`, `rotation`, `fov_angle_deg`, `fade_alpha`, `color_scale`, `camera_group`,
 /// and `transition_time`; **UNVERIFIED** host presentation handoff).
-pub(super) fn matinee_camera_sentinel_obj_ref() -> ObjRef {
-    static SENTINEL: OnceLock<ObjRef> = OnceLock::new();
+pub(super) fn matinee_camera_sentinel_obj_ref() -> Option<ObjRef> {
+    static SENTINEL: OnceLock<Option<ObjRef>> = OnceLock::new();
     *SENTINEL.get_or_init(|| {
         let mut space = ow_object::heap::ObjectSpace::new();
         let cam_cls = space
             .classes
             .define("Engine.CameraActor", None, Vec::new())
-            .expect("define sentinel Engine.CameraActor");
+            .ok()?;
         space
             .alloc(
                 cam_cls,
@@ -2401,7 +2401,7 @@ pub(super) fn matinee_camera_sentinel_obj_ref() -> ObjRef {
                 None,
                 ow_object::heap::Origin::Runtime,
             )
-            .expect("allocate sentinel director camera ObjRef")
+            .ok()
     })
 }
 
@@ -2556,7 +2556,7 @@ impl CookedEyeRipMatinee {
         let color_scale =
             (!self.color_scale.curve.keys.is_empty()).then(|| self.color_scale.eval_scale(safe_t));
         Some(DirectorCameraState {
-            view_target: matinee_camera_sentinel_obj_ref(),
+            view_target: matinee_camera_sentinel_obj_ref()?,
             camera_group: cam.group_name.clone(),
             transition_time: if transition_time.is_finite() && transition_time >= 0.0 {
                 transition_time
@@ -5939,6 +5939,7 @@ impl EarlyCampaignController {
     }
 
     pub(super) fn try_auto_open_blind_claptrap_exit_doors(&mut self, dt: f32, doors: &mut DoorsState) {
+        let dt = super::helpers::sanitize_dt(dt);
         if self.mode != MapMode::Chapter1Glacial
             || !self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
             || self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
@@ -6240,6 +6241,7 @@ impl EarlyCampaignController {
     /// stop -> dialogue/hacking -> unlock & open beat so Claptrap NEVER clips through a closed gate
     /// (**UNVERIFIED** host timing).
     pub(super) fn step_glacial_barge_gate_hack(&mut self, dt: f32, doors: &mut DoorsState) {
+        let dt = super::helpers::sanitize_dt(dt);
         if self.mode != MapMode::Chapter1Glacial {
             return;
         }
