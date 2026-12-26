@@ -718,6 +718,11 @@ impl SkillTree {
             }
         }
     }
+
+    /// Direct read of `skill`'s current grade in this tree (no object-space lookup or proficiency refusal).
+    pub fn grade_of(&self, skill: ObjRef) -> Option<i32> {
+        self.index(skill).map(|i| self.skills[i].grade)
+    }
 }
 
 /// Fields of a `SkillDefinition` that [`tree_skill`] caches into a [`TreeSkill`] record.
@@ -2449,25 +2454,236 @@ impl NativePack for Pack {
     }
 }
 
+/// Opt-in `ParityMode::Off` proxy table bridging `EngineQuery::PlayerSkill` (`PlayerSkillAttributeValueResolver`)
+/// to [`SkillTree::grade_of`] via caller-supplied synthetic proxy objects with an `Int` `Grade` property
+/// (UNVERIFIED in the running game; decision 2026-11-16-42).
+///
+/// Disabled by default and never enabled in `ParityMode::Reference`, so [`register_player_skill_query`] keeps its
+/// strict `NotYet { NotPorted }` refusal unless explicitly opted in.
+#[derive(Debug, Default)]
+pub struct PlayerSkillProxyTable {
+    enabled: bool,
+    source_trees: ow_core::DetMap<ObjRef, ObjRef>,
+    proxies: ow_core::DetMap<(ObjRef, ObjRef), ObjRef>,
+}
+
+impl PlayerSkillProxyTable {
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn proxy_count(&self) -> usize {
+        self.proxies.len()
+    }
+}
+
+/// Installs the [`PlayerSkillProxyTable`] VM service (disabled by default).
+pub fn install_player_skill_proxies(
+    vm: &mut Vm,
+) -> Result<Rc<RefCell<PlayerSkillProxyTable>>, VmError> {
+    match vm.service::<PlayerSkillProxyTable>() {
+        Some(t) => Ok(t),
+        None => vm.add_service(PlayerSkillProxyTable::default()),
+    }
+}
+
+/// Enables the opt-in `ParityMode::Off` proxy handler for `EngineQuery::PlayerSkill` (UNVERIFIED in game).
+/// Returns `Ok(false)` and leaves `vm` untouched in `ParityMode::Reference`.
+pub fn enable_player_skill_proxy_off(vm: &mut Vm) -> Result<bool, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(false);
+    }
+    let table = install_player_skill_proxies(vm)?;
+    table
+        .try_borrow_mut()
+        .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::PlayerSkillProxyTable"))?
+        .enabled = true;
+    Ok(true)
+}
+
+/// Maps `source` (for example a `WillowPlayerController`) to its `PlayerSkillTree` object for
+/// [`EngineQuery::PlayerSkill`] proxy lookup in `ParityMode::Off` (UNVERIFIED). Returns `Ok(false)` in
+/// `ParityMode::Reference`.
+pub fn bind_player_skill_source_tree(
+    vm: &mut Vm,
+    source: ObjRef,
+    tree: ObjRef,
+) -> Result<bool, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(false);
+    }
+    let table = install_player_skill_proxies(vm)?;
+    table
+        .try_borrow_mut()
+        .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::PlayerSkillProxyTable"))?
+        .source_trees
+        .insert(source, tree);
+    Ok(true)
+}
+
+/// Registers a synthetic `proxy_obj` (must be resident and carry an `Int` `Grade` property) backing
+/// `EngineQuery::PlayerSkill { definition }` for `tree` in `ParityMode::Off` (UNVERIFIED). Returns `Ok(false)` in
+/// `ParityMode::Reference` without writing or registering anything.
+pub fn bind_player_skill_proxy(
+    vm: &mut Vm,
+    tree: ObjRef,
+    definition: ObjRef,
+    proxy_obj: ObjRef,
+) -> Result<bool, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(false);
+    }
+    let grade_prop = {
+        let entry = vm.space.heap.get(proxy_obj).map_err(|e| VmError::Script {
+            function: "ow_skills::tree::bind_player_skill_proxy".to_string(),
+            message: format!("proxy object is not resident: {e}"),
+        })?;
+        let prop = vm.space.prop(entry.class, "Grade").ok_or_else(|| VmError::Script {
+            function: "ow_skills::tree::bind_player_skill_proxy".to_string(),
+            message: "proxy object has no Grade property".to_string(),
+        })?;
+        match vm.space.read(proxy_obj, PropAddr::scalar(prop)) {
+            Ok(Value::Int(_)) => prop,
+            Ok(other) => {
+                return Err(VmError::Script {
+                    function: "ow_skills::tree::bind_player_skill_proxy".to_string(),
+                    message: format!("proxy Grade property must be Int, got {other:?}"),
+                });
+            }
+            Err(e) => {
+                return Err(VmError::Script {
+                    function: "ow_skills::tree::bind_player_skill_proxy".to_string(),
+                    message: format!("failed reading proxy Grade property: {e}"),
+                });
+            }
+        }
+    };
+    let grade = {
+        let trees = install(vm)?;
+        let guard = trees
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?;
+        guard.get(tree).and_then(|t| t.grade_of(definition))
+    };
+    if let Some(g) = grade {
+        vm.space
+            .write(proxy_obj, PropAddr::scalar(grade_prop), Value::Int(g))
+            .map_err(|e| VmError::Script {
+                function: "ow_skills::tree::bind_player_skill_proxy".to_string(),
+                message: format!("failed writing proxy Grade property: {e}"),
+            })?;
+    }
+    let table = install_player_skill_proxies(vm)?;
+    table
+        .try_borrow_mut()
+        .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::PlayerSkillProxyTable"))?
+        .proxies
+        .insert((tree, definition), proxy_obj);
+    Ok(true)
+}
+
+/// Synchronizes all bound `PlayerSkill` proxy objects' `Grade` property from [`Trees`] in `ParityMode::Off`
+/// (UNVERIFIED). Returns `Ok(0)` in `ParityMode::Reference`.
+pub fn sync_player_skill_proxies(vm: &mut Vm) -> Result<usize, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(0);
+    }
+    let trees = install(vm)?;
+    let table = install_player_skill_proxies(vm)?;
+    let updates: Vec<(ObjRef, i32)> = {
+        let t_guard = trees
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::Trees"))?;
+        let p_guard = table
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("ow_skills::tree::PlayerSkillProxyTable"))?;
+        let mut out = Vec::new();
+        for (&(tree, definition), &proxy_obj) in &p_guard.proxies {
+            if let Some(grade) = t_guard.get(tree).and_then(|t| t.grade_of(definition)) {
+                out.push((proxy_obj, grade));
+            }
+        }
+        out
+    };
+    let mut synced = 0usize;
+    for (proxy_obj, grade) in updates {
+        if let Ok(entry) = vm.space.heap.get(proxy_obj)
+            && let Some(prop) = vm.space.prop(entry.class, "Grade")
+            && vm
+                .space
+                .write(proxy_obj, PropAddr::scalar(prop), Value::Int(grade))
+                .is_ok()
+        {
+            synced = synced.saturating_add(1);
+        }
+    }
+    Ok(synced)
+}
+
 /// The answer to `EngineQuery::PlayerSkill` (`PlayerSkillAttributeValueResolver`), registered on a world's query
-/// service when there is one: `NotYet { NotPorted }` naming the contract gap. The resolver (`ow-attr`) reads `Grade`
-/// on the object the query returns, but the record's value is the grade **in the tree** (NATIVE_ATTRIBUTES.md section
-/// 6), which is the tree's own memory ([`SkillTree::grade`]), not an object property. The active `Skill` object's
-/// `Grade` is `max(grade, 1)` and exists only while the skill runs, so returning it would answer 0 for a trained skill
-/// that is not active (an action skill between casts) and 1 for nothing at grade 0: a guessed value, refused here.
+/// service when there is one: `NotYet { NotPorted }` naming the contract gap by default. In `ParityMode::Off`, if
+/// [`enable_player_skill_proxy_off`] is explicitly enabled, returns the synced synthetic proxy object holding the
+/// tree's live `Grade` (or `Ok(None)` when no proxy is bound for `(tree, definition)`, UNVERIFIED in game).
 /// Contract item for the hub: a grade-valued query (decision 2026-11-16-42).
 pub fn register_player_skill_query(vm: &mut Vm) -> Result<(), VmError> {
+    use ow_attr::api::{AttrError, EngineQuery};
     use ow_world::query::{QueryFn, QueryKind, WorldQuery};
     let Some(q) = vm.service::<WorldQuery>() else {
         return Ok(());
     };
+    let trees = install(vm)?;
+    let proxies = install_player_skill_proxies(vm)?;
+    let off_mode = vm.parity == ParityMode::Off;
     let mut q = q
         .try_borrow_mut()
         .map_err(|_| VmError::ServiceBorrowed("ow_world::query::WorldQuery"))?;
     if q.has_handler(QueryKind::PlayerSkill) {
         return Ok(());
     }
-    let handler: QueryFn = Rc::new(|query, source, _w| {
+    let handler: QueryFn = Rc::new(move |query, source, w| {
+        if off_mode {
+            let definition = match query {
+                EngineQuery::PlayerSkill { definition } => Some(definition),
+                _ => None,
+            };
+            if let Some(def) = definition {
+                let proxy_lookup = {
+                    let p_guard = proxies.try_borrow().map_err(|_| {
+                        AttrError::World(
+                            "PlayerSkill: ow_skills::tree::PlayerSkillProxyTable is borrowed".into(),
+                        )
+                    })?;
+                    if !p_guard.enabled {
+                        None
+                    } else {
+                        let tree = p_guard
+                            .source_trees
+                            .get(&source)
+                            .copied()
+                            .unwrap_or(source);
+                        Some((tree, p_guard.proxies.get(&(tree, def)).copied()))
+                    }
+                };
+                if let Some((tree, maybe_proxy)) = proxy_lookup {
+                    let Some(proxy_obj) = maybe_proxy else {
+                        return Ok(None);
+                    };
+                    let live_grade = {
+                        let t_guard = trees.try_borrow().map_err(|_| {
+                            AttrError::World("PlayerSkill: ow_skills::tree::Trees is borrowed".into())
+                        })?;
+                        t_guard.get(tree).and_then(|t| t.grade_of(def))
+                    };
+                    if let Some(g) = live_grade
+                        && let Ok(entry) = w.space.heap.get(proxy_obj)
+                        && let Some(prop) = w.space.prop(entry.class, "Grade")
+                    {
+                        let _ = w.space.write(proxy_obj, PropAddr::scalar(prop), Value::Int(g));
+                    }
+                    return Ok(Some(proxy_obj));
+                }
+            }
+        }
         Err(NotYet::not_ported(
             format!("{query:?} from {source:?}: the tree's grade is not an object the resolver can read (contract item, decision 2026-11-16-42)"),
             RECORD,

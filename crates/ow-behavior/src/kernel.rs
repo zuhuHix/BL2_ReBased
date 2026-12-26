@@ -80,11 +80,12 @@
 use std::any::Any;
 use std::rc::Rc;
 
-use ow_core::{DetMap, NotYet};
+use ow_core::{DetMap, Missing, NotYet, ParityMode};
 use ow_object::heap::Step;
 use ow_object::ids::{ObjRef, PropAddr, PropId};
 use ow_object::value::Value;
 use ow_vm::api::Vm;
+use ow_vm::error::VmError;
 use ow_vm::latent::kernel_resume_at;
 
 use crate::provider::{
@@ -178,9 +179,100 @@ pub struct PayloadSchema {
     sequences: Vec<provider::PayloadSequence>,
 }
 
+/// Opt-in `ParityMode::Off` VM service permitting `ActivateBehaviorEventFromScript` same-typed scalar/vector
+/// `Parameters` entries (`BVAR_Bool`, `BVAR_Int`, `BVAR_Float`, `BVAR_Vector`) to skip binding cleanly instead of
+/// returning `NotYet { NotPorted }` (UNVERIFIED in the running game).
+///
+/// `BVAR_NamedKismetVariable`, `BVAR_Float -> BVAR_Attribute`, and `BVAR_Vector -> BVAR_DirectionVector` (`NotRead`)
+/// remain strictly refused even when enabled. Disabled by default and never enabled in `ParityMode::Reference`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ScalarPayloadFallbackOff {
+    enabled: bool,
+    skipped_bindings: u64,
+}
+
+impl ScalarPayloadFallbackOff {
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub const fn skipped_bindings(&self) -> u64 {
+        self.skipped_bindings
+    }
+}
+
+/// Enables [`ScalarPayloadFallbackOff`] on `vm` in `ParityMode::Off` (UNVERIFIED in the running game).
+/// Returns `Ok(false)` and leaves `vm` untouched in `ParityMode::Reference`.
+pub fn enable_scalar_payload_fallback_off(vm: &mut Vm) -> Result<bool, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(false);
+    }
+    let cell = match vm.service::<ScalarPayloadFallbackOff>() {
+        Some(c) => c,
+        None => vm.add_service(ScalarPayloadFallbackOff::default())?,
+    };
+    cell.try_borrow_mut()
+        .map_err(|_| VmError::ServiceBorrowed("ow_behavior::kernel::ScalarPayloadFallbackOff"))?
+        .enabled = true;
+    Ok(true)
+}
+
+fn scalar_payload_fallback_enabled(vm: &Vm) -> bool {
+    vm.parity == ParityMode::Off
+        && vm
+            .service::<ScalarPayloadFallbackOff>()
+            .and_then(|c| c.try_borrow().ok().map(|f| f.enabled))
+            .unwrap_or(false)
+}
+
+fn payload_binding_for_vm(
+    vm: Option<&Vm>,
+    element: &str,
+    variable: &str,
+    record_skip: bool,
+) -> Result<bool, NotYet> {
+    match payload_binding(element, variable) {
+        Ok(b) => Ok(b),
+        Err(n)
+            if n.missing == Missing::NotPorted
+                && vm.is_some_and(scalar_payload_fallback_enabled) =>
+        {
+            if record_skip
+                && let Some(vm) = vm
+                && let Some(cell) = vm.service::<ScalarPayloadFallbackOff>()
+                && let Ok(mut fb) = cell.try_borrow_mut()
+            {
+                fb.skipped_bindings = fb.skipped_bindings.saturating_add(1);
+            }
+            Ok(false)
+        }
+        Err(n) => Err(n),
+    }
+}
+
 impl PayloadSchema {
     /// Checks every sequence event entry matching `event` against `payload` through [`payload_binding`].
     pub fn check_payload(&self, event: &str, payload: &[PayloadElement]) -> Result<(), BehaviorError> {
+        self.check_payload_inner(None, event, payload)
+    }
+
+    /// Variant of [`PayloadSchema::check_payload`] honoring [`ScalarPayloadFallbackOff`] in `ParityMode::Off`
+    /// without mutating telemetry counters (UNVERIFIED).
+    pub fn check_payload_with_vm(
+        &self,
+        vm: &Vm,
+        event: &str,
+        payload: &[PayloadElement],
+    ) -> Result<(), BehaviorError> {
+        self.check_payload_inner(Some(vm), event, payload)
+    }
+
+    fn check_payload_inner(
+        &self,
+        vm: Option<&Vm>,
+        event: &str,
+        payload: &[PayloadElement],
+    ) -> Result<(), BehaviorError> {
         for sequence in &self.sequences {
             for entry in &sequence.events {
                 if !entry.name.eq_ignore_ascii_case(event) {
@@ -196,7 +288,7 @@ impl PayloadSchema {
                                 "variable index {v} out of range for event {event}"
                             ))
                         })?;
-                        payload_binding(&element.var_type, var_type)
+                        payload_binding_for_vm(vm, &element.var_type, var_type, false)
                             .map_err(|n| BehaviorError::Vm(n.into()))?;
                     }
                 }
@@ -209,8 +301,8 @@ impl PayloadSchema {
 /// Write-free, load-free payload preflight directly against a `BehaviorProviderDefinition` /
 /// `AIBehaviorProviderDefinition` handle (resident or unloaded): previews the effective `BehaviorSequences`
 /// (including class defaults, struct defaults, archetypes, and pending overlays) and checks every sequence event entry
-/// matching `event` against `payload` through [`payload_binding`] without calling [`Provider::new`] or mutating VM
-/// residency.
+/// matching `event` against `payload` through [`payload_binding`] (honoring [`ScalarPayloadFallbackOff`] only when
+/// explicitly enabled in `ParityMode::Off`) without calling [`Provider::new`] or mutating VM residency.
 pub fn check_payload_definition(
     vm: &Vm,
     definition: ObjRef,
@@ -220,7 +312,7 @@ pub fn check_payload_definition(
     let schema = PayloadSchema {
         sequences: provider::decode_payload_schema(vm, definition)?,
     };
-    schema.check_payload(event, payload)
+    schema.check_payload_with_vm(vm, event, payload)
 }
 
 /// Behaviors one thread runs per call before it waits for the next tick (A2).
@@ -594,7 +686,7 @@ impl Provider {
     fn handler_for(&self, vm: &Vm, class: &str) -> Result<Handler, NotYet> {
         match self.local.get(class) {
             Ok(h) => Ok(h),
-            Err(_) => registry::lookup(vm, class),
+            Err(_) => registry::lookup_with_off_fallback(vm, class),
         }
     }
 
@@ -1341,6 +1433,28 @@ impl Provider {
         link_id: i32,
         payload: &[PayloadElement],
     ) -> Result<(), BehaviorError> {
+        self.check_payload_for_link_inner(None, event, link_id, payload)
+    }
+
+    /// Variant of [`Provider::check_payload_for_link`] honoring [`ScalarPayloadFallbackOff`] in `ParityMode::Off`
+    /// without mutating telemetry counters (UNVERIFIED).
+    pub fn check_payload_for_link_with_vm(
+        &self,
+        vm: &Vm,
+        event: &str,
+        link_id: i32,
+        payload: &[PayloadElement],
+    ) -> Result<(), BehaviorError> {
+        self.check_payload_for_link_inner(Some(vm), event, link_id, payload)
+    }
+
+    fn check_payload_for_link_inner(
+        &self,
+        vm: Option<&Vm>,
+        event: &str,
+        link_id: i32,
+        payload: &[PayloadElement],
+    ) -> Result<(), BehaviorError> {
         for (s, sequence) in self.data.sequences.iter().enumerate() {
             for (e, entry) in sequence.events.iter().enumerate() {
                 if !entry.name.eq_ignore_ascii_case(event) || !self.event_has_link(s, e, link_id) {
@@ -1357,7 +1471,7 @@ impl Provider {
                                 self.data.path
                             ))
                         })?;
-                        payload_binding(&element.var_type, &variable.var_type)
+                        payload_binding_for_vm(vm, &element.var_type, &variable.var_type, false)
                             .map_err(|n| BehaviorError::Vm(n.into()))?;
                     }
                 }
@@ -1424,7 +1538,7 @@ impl Provider {
                                 })?
                                 .var_type
                                 .clone();
-                            let binds = payload_binding(&element.var_type, &var_type)
+                            let binds = payload_binding_for_vm(Some(vm), &element.var_type, &var_type, true)
                                 .map_err(|n| BehaviorError::Vm(n.after_partial_writes().into()))?;
                             if binds {
                                 let variable = &mut p.data.sequences[s].variables[v];
@@ -1455,6 +1569,26 @@ impl Provider {
     /// reopen an entry. Every Output link whose connection index is below the payload's length, every target variable,
     /// through the binding rule ([`payload_binding`]). Reads only.
     pub fn check_payload(&self, event: &str, payload: &[PayloadElement]) -> Result<(), BehaviorError> {
+        self.check_payload_inner(None, event, payload)
+    }
+
+    /// Variant of [`Provider::check_payload`] honoring [`ScalarPayloadFallbackOff`] in `ParityMode::Off`
+    /// without mutating telemetry counters (UNVERIFIED).
+    pub fn check_payload_with_vm(
+        &self,
+        vm: &Vm,
+        event: &str,
+        payload: &[PayloadElement],
+    ) -> Result<(), BehaviorError> {
+        self.check_payload_inner(Some(vm), event, payload)
+    }
+
+    fn check_payload_inner(
+        &self,
+        vm: Option<&Vm>,
+        event: &str,
+        payload: &[PayloadElement],
+    ) -> Result<(), BehaviorError> {
         for sequence in &self.data.sequences {
             for entry in &sequence.events {
                 if !entry.name.eq_ignore_ascii_case(event) {
@@ -1471,7 +1605,7 @@ impl Provider {
                                 self.data.path
                             ))
                         })?;
-                        payload_binding(&element.var_type, &variable.var_type)
+                        payload_binding_for_vm(vm, &element.var_type, &variable.var_type, false)
                             .map_err(|n| BehaviorError::Vm(n.into()))?;
                     }
                 }
@@ -1591,7 +1725,7 @@ impl Provider {
                             .var_type
                             .clone();
                         let binds = if typed {
-                            payload_binding(&element.var_type, &var_type)
+                            payload_binding_for_vm(Some(vm), &element.var_type, &var_type, true)
                                 .map_err(|n| BehaviorError::Vm(n.after_partial_writes().into()))?
                         } else {
                             var_type == "BVAR_Object"
@@ -2028,3 +2162,190 @@ impl Provider {
 pub(crate) mod fixtures;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wave25_tests {
+    use super::*;
+    use crate::provider::{Behavior, Event, Link, Sequence};
+    use crate::registry::{enable_unregistered_fallback_off, lookup};
+    use ow_attr::registry::AttributeSystem;
+    use ow_defs::DefStore;
+    use ow_object::heap::{ObjectSpace, Origin};
+
+    fn empty_vm(mode: ParityMode) -> (Vm, ObjRef) {
+        let mut space = ObjectSpace::new();
+        let obj_cls = space.classes.define("Core.Object", None, vec![]).unwrap();
+        let name = space.names.intern("BehObj");
+        let beh_obj = space
+            .heap
+            .alloc(&space.classes, obj_cls, name, None, Origin::Runtime)
+            .unwrap();
+        let vm = Vm::new(
+            space,
+            DefStore::new_empty(),
+            Rc::new(AttributeSystem::new_empty()),
+            mode,
+        );
+        (vm, beh_obj)
+    }
+
+    fn synth_provider(beh_obj: ObjRef, var_type: &str, beh_class: &str) -> Provider {
+        let seq = Sequence {
+            name: "Seq0".to_string(),
+            enabled_on_spawn: true,
+            mutex: false,
+            condition: None,
+            events: vec![Event {
+                name: "OnTest".to_string(),
+                start: 0,
+                length: 1,
+                variables: vec![VariableLink {
+                    property: "Param0".to_string(),
+                    link_type: "BVARLINK_Output".to_string(),
+                    connection: 0,
+                    variables: vec![0],
+                }],
+                enabled: true,
+                max_trigger_count: 0,
+                re_trigger_delay: 0.0,
+            }],
+            behaviors: vec![Behavior {
+                object: beh_obj,
+                class: beh_class.to_string(),
+                name: "Beh0".to_string(),
+                start: 0,
+                length: 0,
+                sequence: 0,
+                default_output: true,
+                variables: Vec::new(),
+            }],
+            links: vec![Link {
+                behavior: 0,
+                id: 0,
+                delay: 0.0,
+            }],
+            variables: vec![Variable {
+                name: "PayloadVar".to_string(),
+                var_type: var_type.to_string(),
+                object: String::new(),
+                word: 0,
+                live: None,
+            }],
+        };
+        Provider::from_data(ProviderData {
+            path: "Synth.Provider".to_string(),
+            definition: beh_obj,
+            sequences: vec![seq],
+            values_decoded: true,
+            diagnostics: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn wave25_reference_and_default_off_keep_strict_not_ported() {
+        // Reference mode ignores both opt-ins.
+        let (mut vm_ref, beh_ref) = empty_vm(ParityMode::Reference);
+        assert_eq!(enable_unregistered_fallback_off(&mut vm_ref), Ok(false));
+        assert_eq!(enable_scalar_payload_fallback_off(&mut vm_ref), Ok(false));
+        let mut p_ref = synth_provider(beh_ref, "BVAR_Int", "WillowGame.Behavior_Unknown");
+        let int_payload = [PayloadElement {
+            var_type: "BVAR_Int".to_string(),
+            object: None,
+        }];
+        assert!(matches!(
+            p_ref.check_payload_with_vm(&vm_ref, "OnTest", &int_payload),
+            Err(BehaviorError::Vm(VmError::NotYet(n))) if n.missing == Missing::NotPorted
+        ));
+        p_ref
+            .fire_event(&mut vm_ref, "OnTest", &DetMap::new(), -1, &[])
+            .unwrap();
+        assert_eq!(p_ref.errors.len(), 1);
+        assert_eq!(p_ref.not_yet.len(), 1);
+        assert!(p_ref.boundary.is_empty());
+
+        // Default Off stays strict without opt-in.
+        let (mut vm_off, beh_off) = empty_vm(ParityMode::Off);
+        let mut p_off = synth_provider(beh_off, "BVAR_Float", "WillowGame.Behavior_Unknown");
+        let float_payload = [PayloadElement {
+            var_type: "BVAR_Float".to_string(),
+            object: None,
+        }];
+        assert!(matches!(
+            p_off.check_payload_with_vm(&vm_off, "OnTest", &float_payload),
+            Err(BehaviorError::Vm(VmError::NotYet(n))) if n.missing == Missing::NotPorted
+        ));
+        p_off
+            .fire_event(&mut vm_off, "OnTest", &DetMap::new(), -1, &[])
+            .unwrap();
+        assert_eq!(p_off.errors.len(), 1);
+        assert_eq!(p_off.not_yet.len(), 1);
+    }
+
+    #[test]
+    fn wave25_opt_in_off_skips_scalar_payloads_and_routes_unregistered_to_boundary() {
+        let (mut vm_off, beh_off) = empty_vm(ParityMode::Off);
+        assert_eq!(enable_unregistered_fallback_off(&mut vm_off), Ok(true));
+        assert_eq!(enable_scalar_payload_fallback_off(&mut vm_off), Ok(true));
+        // Direct lookup remains strict even with opt-in enabled.
+        assert!(matches!(
+            lookup(&vm_off, "WillowGame.Behavior_Unknown"),
+            Err(n) if n.missing == Missing::NotPorted
+        ));
+
+        for scalar in ["BVAR_Bool", "BVAR_Int", "BVAR_Float", "BVAR_Vector"] {
+            let mut p = synth_provider(beh_off, scalar, "WillowGame.Behavior_Unknown");
+            let payload = [PayloadElement {
+                var_type: scalar.to_string(),
+                object: None,
+            }];
+            assert!(p.check_payload_with_vm(&vm_off, "OnTest", &payload).is_ok());
+            assert!(
+                p.check_payload_for_link_with_vm(&vm_off, "OnTest", 0, &payload)
+                    .is_ok()
+            );
+            let before = vm_off
+                .service::<ScalarPayloadFallbackOff>()
+                .unwrap()
+                .borrow()
+                .skipped_bindings();
+            p.fire_event_with(&mut vm_off, "OnTest", &DetMap::new(), -1, Some(&payload))
+                .unwrap();
+            let after = vm_off
+                .service::<ScalarPayloadFallbackOff>()
+                .unwrap()
+                .borrow()
+                .skipped_bindings();
+            assert_eq!(after, before + 1);
+            assert!(p.errors.is_empty());
+            assert!(p.not_yet.is_empty());
+            assert_eq!(p.boundary.len(), 1);
+            assert_eq!(p.boundary_calls.len(), 1);
+        }
+
+        // NotRead targets stay strictly refused even with ScalarPayloadFallbackOff enabled.
+        for (elem, var) in [
+            ("BVAR_Object", "BVAR_NamedKismetVariable"),
+            ("BVAR_Float", "BVAR_Attribute"),
+            ("BVAR_Vector", "BVAR_DirectionVector"),
+        ] {
+            let p = synth_provider(beh_off, var, "WillowGame.Behavior_Unknown");
+            let payload = [PayloadElement {
+                var_type: elem.to_string(),
+                object: None,
+            }];
+            assert!(matches!(
+                p.check_payload_with_vm(&vm_off, "OnTest", &payload),
+                Err(BehaviorError::Vm(VmError::NotYet(n))) if n.missing == Missing::NotRead
+            ));
+        }
+
+        // BVAR_Object -> BVAR_Object still binds normally.
+        let mut p_obj = synth_provider(beh_off, "BVAR_Object", "WillowGame.Behavior_Unknown");
+        let obj_payload = [PayloadElement::object(Some(beh_off))];
+        p_obj
+            .fire_event_with(&mut vm_off, "OnTest", &DetMap::new(), -1, Some(&obj_payload))
+            .unwrap();
+        assert_eq!(p_obj.data.sequences[0].variables[0].live, Some(beh_off));
+        assert!(p_obj.errors.is_empty());
+    }
+}

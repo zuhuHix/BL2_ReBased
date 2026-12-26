@@ -30,9 +30,10 @@
 //! each call. Changing the `HandlerFn` signature is not that route: it breaks every registered handler.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::rc::Rc;
 
-use ow_core::{DetMap, FixedHashMap, NotYet};
+use ow_core::{DetMap, FixedHashMap, Missing, NotYet, ParityMode};
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 
@@ -171,6 +172,86 @@ pub fn lookup(vm: &Vm, class: &str) -> Result<Handler, NotYet> {
     }
 }
 
+/// Maximum class names retained in [`UnregisteredBehaviorFallbackOff`]'s FIFO telemetry queue.
+pub const MAX_OFF_SKIPPED_CLASSES: usize = 256;
+
+/// Opt-in `ParityMode::Off` VM service allowing unregistered behavior classes to run as [`Handler::boundary`]
+/// instead of returning `NotYet { NotPorted }` (UNVERIFIED in the running game).
+///
+/// Disabled by default and never enabled in `ParityMode::Reference`; keeps [`Registry::get`] and [`lookup`] 100%
+/// strict. Records every fallback lookup in a bounded FIFO (cap [`MAX_OFF_SKIPPED_CLASSES`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct UnregisteredBehaviorFallbackOff {
+    enabled: bool,
+    skipped_classes: VecDeque<String>,
+    dropped_count: u64,
+    total_skipped: u64,
+}
+
+impl UnregisteredBehaviorFallbackOff {
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub const fn total_skipped(&self) -> u64 {
+        self.total_skipped
+    }
+
+    pub const fn dropped_count(&self) -> u64 {
+        self.dropped_count
+    }
+
+    pub fn skipped_classes(&self) -> &VecDeque<String> {
+        &self.skipped_classes
+    }
+
+    fn record_skip(&mut self, class: &str) {
+        self.total_skipped = self.total_skipped.saturating_add(1);
+        if self.skipped_classes.len() >= MAX_OFF_SKIPPED_CLASSES {
+            let _ = self.skipped_classes.pop_front();
+            self.dropped_count = self.dropped_count.saturating_add(1);
+        }
+        self.skipped_classes.push_back(class.to_string());
+    }
+}
+
+/// Enables [`UnregisteredBehaviorFallbackOff`] on `vm` in `ParityMode::Off` (UNVERIFIED in the running game).
+/// Returns `Ok(false)` and leaves `vm` untouched in `ParityMode::Reference`.
+pub fn enable_unregistered_fallback_off(vm: &mut Vm) -> Result<bool, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(false);
+    }
+    let cell = match vm.service::<UnregisteredBehaviorFallbackOff>() {
+        Some(c) => c,
+        None => vm.add_service(UnregisteredBehaviorFallbackOff::default())?,
+    };
+    cell.try_borrow_mut()
+        .map_err(|_| VmError::ServiceBorrowed("ow_behavior::registry::UnregisteredBehaviorFallbackOff"))?
+        .enabled = true;
+    Ok(true)
+}
+
+/// The VM registry's handler of `class`, falling back to [`Handler::boundary`] ONLY when `vm.parity ==
+/// ParityMode::Off` and [`enable_unregistered_fallback_off`] has been explicitly enabled (UNVERIFIED).
+///
+/// In `ParityMode::Reference` and default `ParityMode::Off`, this is identical to [`lookup`].
+pub fn lookup_with_off_fallback(vm: &Vm, class: &str) -> Result<Handler, NotYet> {
+    match lookup(vm, class) {
+        Ok(h) => Ok(h),
+        Err(n) if vm.parity == ParityMode::Off && n.missing == Missing::NotPorted => {
+            if let Some(cell) = vm.service::<UnregisteredBehaviorFallbackOff>()
+                && let Ok(mut fb) = cell.try_borrow_mut()
+                && fb.enabled
+            {
+                fb.record_skip(class);
+                return Ok(Handler::boundary());
+            }
+            Err(n)
+        }
+        Err(n) => Err(n),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,5 +284,59 @@ mod tests {
         assert!(r.add("A.C", Handler::boundary()).is_ok());
         // Exact class paths, as the C++ map compares them.
         assert!(!r.contains("a.c"));
+    }
+
+    #[test]
+    fn wave25_off_unregistered_fallback_is_opt_in_bounded_and_refused_in_reference() {
+        use ow_attr::registry::AttributeSystem;
+        use ow_defs::DefStore;
+        use ow_object::heap::ObjectSpace;
+
+        let mut vm_ref = Vm::new(
+            ObjectSpace::new(),
+            DefStore::new_empty(),
+            Rc::new(AttributeSystem::new_empty()),
+            ParityMode::Reference,
+        );
+        assert_eq!(enable_unregistered_fallback_off(&mut vm_ref), Ok(false));
+        assert!(matches!(
+            lookup_with_off_fallback(&vm_ref, "WillowGame.Behavior_Missing"),
+            Err(n) if n.missing == Missing::NotPorted
+        ));
+
+        let mut vm_off = Vm::new(
+            ObjectSpace::new(),
+            DefStore::new_empty(),
+            Rc::new(AttributeSystem::new_empty()),
+            ParityMode::Off,
+        );
+        // Without opt-in, still strict NotPorted.
+        assert!(matches!(
+            lookup_with_off_fallback(&vm_off, "WillowGame.Behavior_Missing"),
+            Err(n) if n.missing == Missing::NotPorted
+        ));
+        // Direct `lookup` remains strict even after opt-in.
+        assert_eq!(enable_unregistered_fallback_off(&mut vm_off), Ok(true));
+        assert!(matches!(
+            lookup(&vm_off, "WillowGame.Behavior_Missing"),
+            Err(n) if n.missing == Missing::NotPorted
+        ));
+        // Fallback returns Handler::boundary() and enforces FIFO cap.
+        for i in 0..(MAX_OFF_SKIPPED_CLASSES + 10) {
+            let h = lookup_with_off_fallback(&vm_off, &format!("Synth.Behavior_{i}"));
+            assert!(matches!(h, Ok(Handler::Boundary { .. })));
+        }
+        if let Some(cell) = vm_off.service::<UnregisteredBehaviorFallbackOff>() {
+            let fb = cell.borrow();
+            assert_eq!(fb.total_skipped(), (MAX_OFF_SKIPPED_CLASSES + 10) as u64);
+            assert_eq!(fb.dropped_count(), 10);
+            assert_eq!(fb.skipped_classes().len(), MAX_OFF_SKIPPED_CLASSES);
+            assert_eq!(
+                fb.skipped_classes().front().map(String::as_str),
+                Some("Synth.Behavior_10")
+            );
+        } else {
+            panic!("expected fallback telemetry service");
+        }
     }
 }
