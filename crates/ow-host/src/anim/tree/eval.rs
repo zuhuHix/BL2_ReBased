@@ -1892,3 +1892,140 @@ pub fn apply_skel_control_look_at(
     }
     applied
 }
+
+// --- Wave 15: Bone-Masked Additive Hit-Flinch Pose Overlay (UNVERIFIED) ---
+
+/// Per-bone additive mesh-space rotation and translation delta applied by
+/// [`apply_additive_flinch_overlay`] (**UNVERIFIED** clean-room host overlay).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdditiveBoneDelta {
+    /// Unit quaternion delta expressed in mesh space (`[0, 0, 0, 1]` = no rotation).
+    pub rotation_delta: Quat,
+    /// Translation delta expressed in mesh space (uu).
+    pub translation_delta: [f64; 3],
+    /// Bone mask blend weight in `0.0..=1.0` (`0.0` leaves the bone bit-for-bit untouched).
+    pub weight: f64,
+}
+
+impl Default for AdditiveBoneDelta {
+    fn default() -> Self {
+        Self::identity()
+    }
+}
+
+impl AdditiveBoneDelta {
+    /// Identity delta with zero weight.
+    pub const fn identity() -> Self {
+        Self {
+            rotation_delta: [0.0, 0.0, 0.0, 1.0],
+            translation_delta: [0.0; 3],
+            weight: 0.0,
+        }
+    }
+
+    /// Creates a weighted mesh-space additive delta (sanitized at application time).
+    pub const fn new(rotation_delta: Quat, translation_delta: [f64; 3], weight: f64) -> Self {
+        Self {
+            rotation_delta,
+            translation_delta,
+            weight,
+        }
+    }
+}
+
+/// Applies per-bone masked additive rotation and translation deltas onto `locals` in mesh space,
+/// preserving every bone whose mask weight is `<= 1e-6` or non-finite **bit-for-bit** (so
+/// lower-body locomotion bones stay untouched during upper-body hit flinches; **UNVERIFIED** host
+/// additive overlay).
+///
+/// Parent rotations are recomputed along the ancestor chain in topological order so nested bones
+/// (e.g. `Spine -> Neck -> Head`) apply their mesh-space deltas around exact live axes.
+/// Returns the number of bones modified.
+pub fn apply_additive_flinch_overlay(
+    skeleton: &Skeleton,
+    locals: &mut [Local],
+    deltas: &[AdditiveBoneDelta],
+) -> usize {
+    let n = skeleton.bone_count();
+    if n == 0 || locals.len() != n || deltas.len() != n {
+        return 0;
+    }
+
+    let identity_q: Quat = [0.0, 0.0, 0.0, 1.0];
+    let mut modified = 0usize;
+
+    for bone_idx in 0..n {
+        let delta = deltas[bone_idx];
+        if !delta.weight.is_finite() || delta.weight <= 1e-6 {
+            continue;
+        }
+        let w = delta.weight.clamp(0.0, 1.0);
+
+        let rot_valid = delta.rotation_delta.iter().all(|c| c.is_finite());
+        let trans_valid = delta.translation_delta.iter().all(|c| c.is_finite());
+        if !rot_valid && !trans_valid {
+            continue;
+        }
+
+        // Recompute parent mesh-space rotation from live locals (`Skeleton` guarantees parent < child).
+        let mut parent_q = identity_q;
+        let mut ancestors = Vec::new();
+        let mut cur = skeleton.parents.get(bone_idx).copied().flatten();
+        while let Some(p) = cur {
+            if p >= n || ancestors.len() >= n {
+                break;
+            }
+            ancestors.push(p);
+            cur = skeleton.parents.get(p).copied().flatten();
+        }
+        for &a in ancestors.iter().rev() {
+            if let Some(lq) = normalize(locals[a].rotation)
+                && let Some(mq) = normalize(mul(parent_q, lq))
+            {
+                parent_q = mq;
+            }
+        }
+        let inv_parent_q = [ -parent_q[0], -parent_q[1], -parent_q[2], parent_q[3] ];
+
+        let mut changed = false;
+        if rot_valid
+            && let Some(norm_delta) = normalize(delta.rotation_delta)
+            && let Some(weighted_mesh_q) = nlerp(identity_q, norm_delta, w)
+            && (1.0 - weighted_mesh_q[3].abs()) > 1e-12
+        {
+            let q_step_parent = mul(inv_parent_q, mul(weighted_mesh_q, parent_q));
+            if let Some(next_local) = normalize(mul(q_step_parent, locals[bone_idx].rotation))
+                && next_local.iter().all(|c| c.is_finite())
+            {
+                locals[bone_idx].rotation = next_local;
+                changed = true;
+            }
+        }
+
+        if trans_valid {
+            let scaled_mesh = [
+                delta.translation_delta[0] * w,
+                delta.translation_delta[1] * w,
+                delta.translation_delta[2] * w,
+            ];
+            let mag_sq = scaled_mesh[0] * scaled_mesh[0]
+                + scaled_mesh[1] * scaled_mesh[1]
+                + scaled_mesh[2] * scaled_mesh[2];
+            if mag_sq.is_finite() && mag_sq > 1e-12 {
+                let local_offset = quat_rotate(inv_parent_q, scaled_mesh);
+                if local_offset.iter().all(|c| c.is_finite()) {
+                    for k in 0..3 {
+                        locals[bone_idx].translation[k] += local_offset[k];
+                    }
+                    changed = true;
+                }
+            }
+        }
+
+        if changed {
+            modified += 1;
+        }
+    }
+
+    modified
+}
