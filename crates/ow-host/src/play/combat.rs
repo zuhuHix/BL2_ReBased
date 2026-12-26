@@ -2958,6 +2958,12 @@ impl PlayWorld {
                     hit_pos: impact_pos,
                     shield_normal,
                 });
+                self.push_audio_cue(PlayAudioCue::RiotShieldRicochet);
+                self.push_wave14_spatial_audio_cue(
+                    PlayAudioCue::RiotShieldRicochet,
+                    impact_pos,
+                    1_800.0,
+                );
             }
             self.trigger_hitmarker_with_kind(
                 crate::overlay::HitmarkerKind::Blocked,
@@ -3138,7 +3144,101 @@ impl PlayWorld {
             self.trigger_hitmarker_with_kind(hm_kind, outcome.killed, elem_rgb);
         }
 
+        // Wave 14/15 live enemy hit-flinch, emissive reaction flash, elemental death FX/dissolve,
+        // and elemental agony collapse curves (`UNVERIFIED` host stand-in).
+        let (w14_actor_id, w14_active_dot, w14_enemy_yaw_deg, w14_hh, w14_boss_id) = self
+            .world_encounters
+            .as_ref()
+            .and_then(|d| d.enemy(entity_id))
+            .map(|e| {
+                (
+                    e.scripted_id
+                        .clone()
+                        .unwrap_or_else(|| world_enemy_target_name(entity_id)),
+                    e.active_dots.first().map(|d| d.kind),
+                    e.yaw_deg,
+                    e.collision_cylinder_uu().1,
+                    e.boss_id.clone(),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    world_enemy_target_name(entity_id),
+                    None,
+                    0.0,
+                    archetype.collision_cylinder_uu().1,
+                    None,
+                )
+            });
+        let hit_dir_local = {
+            let yaw_rad = f64::from(if w14_enemy_yaw_deg.is_finite() {
+                w14_enemy_yaw_deg
+            } else {
+                0.0
+            })
+            .to_radians();
+            let src = hit_pos
+                .filter(|p| p.iter().all(|c| c.is_finite()))
+                .unwrap_or(self.mover.location);
+            let dx = src[0] - enemy_loc[0];
+            let dy = src[1] - enemy_loc[1];
+            let cy = cos_f64(yaw_rad);
+            let sy = sin_f64(yaw_rad);
+            [(dx * cy + dy * sy) as f32, (-dx * sy + dy * cy) as f32, 0.0]
+        };
+        let death_elem_kind = element
+            .map(super::world_impl_b::ai_element_to_death_kind)
+            .or_else(|| w14_active_dot.map(super::world_impl_b::ai_element_to_death_kind))
+            .or_else(|| {
+                let active_vfx = self.active_vfx_element();
+                match active_vfx {
+                    Some(VfxElement::Explosive) => Some(crate::vfx::ElementalDeathKind::ExplosiveGib),
+                    Some(VfxElement::Fire) => Some(crate::vfx::ElementalDeathKind::IncendiaryAsh),
+                    Some(VfxElement::Shock) => Some(crate::vfx::ElementalDeathKind::ShockElectrocute),
+                    Some(VfxElement::Corrosive) => Some(crate::vfx::ElementalDeathKind::CorrosiveMelt),
+                    Some(VfxElement::Slag) => Some(crate::vfx::ElementalDeathKind::SlagShatter),
+                    _ => None,
+                }
+            });
+        if outcome.total_damage > 0.0 && !outcome.killed {
+            let heavy_stagger = outcome.total_damage >= 45.0
+                || matches!(death_elem_kind, Some(crate::vfx::ElementalDeathKind::ExplosiveGib));
+            self.record_wave14_enemy_hit(
+                &w14_actor_id,
+                hit_dir_local,
+                is_crit,
+                heavy_stagger,
+                death_elem_kind,
+            );
+        }
+
         if outcome.killed {
+            let boss_choreo_kind = match (w14_boss_id.as_deref(), archetype) {
+                (Some("knuckle_dragger"), _) | (_, crate::ai::WorldEnemyKind::BossKnuckleDragger) => {
+                    Some(crate::anim::pawns::FirstHourBossKind::KnuckleDragger)
+                }
+                (Some("boom_bewm"), _) | (_, crate::ai::WorldEnemyKind::BossBoomBewm) => {
+                    Some(crate::anim::pawns::FirstHourBossKind::BoomBewm)
+                }
+                (Some("captain_flynt"), _) | (_, crate::ai::WorldEnemyKind::BossCaptainFlynt) => {
+                    Some(crate::anim::pawns::FirstHourBossKind::CaptainFlynt)
+                }
+                _ => None,
+            };
+            let kill_origin = [
+                enemy_loc[0] as f32,
+                enemy_loc[1] as f32,
+                (enemy_loc[2] - w14_hh * 0.25) as f32,
+            ];
+            let fx_scale = if boss_choreo_kind.is_some() { 1.45 } else { 1.0 };
+            self.record_wave14_enemy_kill(
+                &w14_actor_id,
+                kill_origin,
+                death_elem_kind,
+                hit_dir_local,
+                fx_scale,
+                boss_choreo_kind,
+            );
             self.handle_world_enemy_kill(entity_id, archetype, enemy_loc, outcome.loot.clone());
         }
         Some(outcome)
@@ -3218,6 +3318,22 @@ impl PlayWorld {
             .unwrap_or((None, None, None, archetype.collision_cylinder_uu().1, self.player_level.max(1)));
 
         let mut boss_pool_spawned = false;
+        let first_hour_boss_id = match (enemy_boss_id.as_deref(), archetype) {
+            (Some("knuckle_dragger"), _) | (_, crate::ai::WorldEnemyKind::BossKnuckleDragger) => {
+                Some(crate::loot::FirstHourBossId::KnuckleDragger)
+            }
+            (Some("boom_bewm"), _) | (_, crate::ai::WorldEnemyKind::BossBoomBewm) => {
+                Some(crate::loot::FirstHourBossId::BoomBewm)
+            }
+            (Some("captain_flynt"), _) | (_, crate::ai::WorldEnemyKind::BossCaptainFlynt) => {
+                Some(crate::loot::FirstHourBossId::CaptainFlynt)
+            }
+            (Some("midgemong" | "midge_mong"), _) => Some(crate::loot::FirstHourBossId::Midgemong),
+            (Some("savage_lee"), _) => Some(crate::loot::FirstHourBossId::SavageLee),
+            (Some("boll"), _) => Some(crate::loot::FirstHourBossId::Boll),
+            (Some("doc_mercy"), _) => Some(crate::loot::FirstHourBossId::DocMercy),
+            _ => None,
+        };
         let boss_pool_opt = match (enemy_boss_id.as_deref(), archetype) {
             (Some("knuckle_dragger"), _) | (_, crate::ai::WorldEnemyKind::BossKnuckleDragger) => {
                 Some(crate::loot::BossLootPoolKind::KnuckleDragger)
@@ -3235,6 +3351,13 @@ impl PlayWorld {
             enemy_loc[1] as f32,
             (enemy_loc[2] - enemy_hh) as f32,
         ];
+        if let Some(boss_id) = first_hour_boss_id {
+            let _ = self.spawn_first_hour_boss_dedicated_drop_live(
+                boss_id,
+                feet_pos,
+                enemy_level.max(1),
+            );
+        }
         if let Some(exp) = loot {
             self.award_player_xp(exp.xp_awarded);
             if let Some(pool) = boss_pool_opt {
@@ -3520,6 +3643,7 @@ impl PlayWorld {
             let absorb = self.try_absorb_incoming_bullet(true, active_family, absorb_roll);
             if absorb.absorbed {
                 self.push_audio_cue(PlayAudioCue::ShieldHit);
+                self.push_audio_cue(PlayAudioCue::ShieldAbsorb);
                 let player_pos = [
                     self.mover.location[0] as f32,
                     self.mover.location[1] as f32,
@@ -3640,6 +3764,14 @@ impl PlayWorld {
                     0.0,
                     attacker_pos.iter().all(|c| c.is_finite()).then_some(attacker_pos),
                 );
+                self.push_audio_cue(PlayAudioCue::ShieldSpikeZap);
+                if attacker_pos.iter().all(|c| c.is_finite()) {
+                    self.push_wave14_spatial_audio_cue(
+                        PlayAudioCue::ShieldSpikeZap,
+                        [attacker_pos[0] as f32, attacker_pos[1] as f32, attacker_pos[2] as f32],
+                        1_500.0,
+                    );
+                }
             }
         }
         self.on_player_shield_damaged(prev_shield);
@@ -3648,6 +3780,8 @@ impl PlayWorld {
             let is_shield_hit = prev_shield > 0.0 && self.host_health >= hp_before;
             self.push_directional_damage_arc(attacker_pos, is_shield_hit);
         }
+        let flinch_sev = (reduced_damage / self.host_max_health.max(40.0)).clamp(0.18, 1.0);
+        self.add_wave14_damage_flinch(attacker_pos, flinch_sev);
         if self.host_health < hp_before {
             self.host_down_health_override = true;
             // Harmony `Recompense`: non-recursive reflection of health damage taken onto the attacker (`UNVERIFIED`).
@@ -3842,6 +3976,7 @@ impl PlayWorld {
                 // Blazing charge shockwave pushes the player radially outward (`UNVERIFIED` host stand-in).
                 if is_flynt_cloak_active && hit.damage >= 18.0 {
                     let _ = self.apply_radial_player_knockback(origin, 360.0, 180.0, 1200.0);
+                    self.add_wave14_boss_slam_trauma(origin, 900.0, 0.85);
                     "flynt_flame_cloak_shockwave"
                 } else {
                     "flynt_flame_cloak_aura"
@@ -3851,6 +3986,7 @@ impl PlayWorld {
             {
                 // Captain Flynt fiery melee slam knockback (`UNVERIFIED` host stand-in).
                 let _ = self.apply_radial_player_knockback(origin, 260.0, 140.0, 1200.0);
+                self.add_wave14_boss_slam_trauma(origin, 800.0, 0.78);
                 "flynt_melee_slam"
             } else {
                 "world_encounter_melee"
@@ -4485,16 +4621,25 @@ impl PlayWorld {
             } else {
                 clip_time
             };
+            let w14_mod = self.wave14_actor_visual_mod(&actor_id);
             let mut inst = StoryActorDrawInstance::new(
                 actor_id.clone(),
                 enemy.story_actor_archetype(),
-                feet_pos_uu,
+                [
+                    feet_pos_uu[0] + w14_mod.pos_offset_uu[0],
+                    feet_pos_uu[1] + w14_mod.pos_offset_uu[1],
+                    feet_pos_uu[2] + w14_mod.pos_offset_uu[2],
+                ],
                 yaw_rad,
             );
             inst.anim_role = anim_role;
             inst.anim_time_sec = effective_clip_time;
-            inst.visible = true;
-            inst.emissive_tint = emissive_tint;
+            inst.visible = !w14_mod.dissolved_out;
+            inst.emissive_tint = [
+                emissive_tint[0] + w14_mod.emissive_add[0],
+                emissive_tint[1] + w14_mod.emissive_add[1],
+                emissive_tint[2] + w14_mod.emissive_add[2],
+            ];
             story_actors.push(inst);
 
             let held_prop = (is_kd && enemy.is_alive()).then_some(StoryHeldPropKind::ClaptrapEye);
@@ -4502,8 +4647,8 @@ impl PlayWorld {
                 actor_id,
                 StoryActorPoseOverride {
                     anim_time_override: Some(effective_clip_time),
-                    pitch_deg: 0.0,
-                    roll_deg: 0.0,
+                    pitch_deg: w14_mod.pitch_deg_add,
+                    roll_deg: w14_mod.roll_deg_add,
                     combat_role,
                     held_prop,
                 },
@@ -6436,6 +6581,43 @@ impl PlayWorld {
         };
         let base_fov = self.fov_deg as f32;
         let zoom_fov = self.ads_state.zoom_fov_deg;
+        let reload_progress_for_w14 = self.gun.reload_state().map(|rel| {
+            if rel.duration > 1e-4 && rel.elapsed.is_finite() {
+                (rel.elapsed / rel.duration).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            }
+        });
+        let vx = self.mover.velocity[0];
+        let vy = self.mover.velocity[1];
+        let walk_blend = if self.mover.physics == Physics::Walking {
+            (sqrt_f64(vx * vx + vy * vy) / self.mover.params.ground_speed.max(1.0)).clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        let is_scoped = matches!(self.ads_state.optic_kind(), WeaponOpticKind::MagnifyingScope);
+        let (w14_p, w14_r) = self.step_wave14_viewmodel_feel(
+            dt_sec,
+            family,
+            is_scoped,
+            self.ads_state.blend,
+            walk_blend,
+            self.sprint_active,
+            self.fire || self.fire_latched,
+            reload_progress_for_w14,
+        );
+        self.last_muzzle_kick_offset = (
+            [
+                self.last_muzzle_kick_offset.0[0] + w14_p[0],
+                self.last_muzzle_kick_offset.0[1] + w14_p[1],
+                self.last_muzzle_kick_offset.0[2] + w14_p[2],
+            ],
+            [
+                self.last_muzzle_kick_offset.1[0] + w14_r[0],
+                self.last_muzzle_kick_offset.1[1] + w14_r[1],
+                self.last_muzzle_kick_offset.1[2] + w14_r[2],
+            ],
+        );
         self.last_ads_viewmodel_sample = Some(crate::viewmodel::evaluate_ads_viewmodel_lerp(
             family,
             self.ads_state.blend,

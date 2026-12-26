@@ -1511,3 +1511,76 @@ pub(super) fn emit_vehicle_damage_telemetry_vfx(
     (emitted_smoke, emitted_fire, emitted_pulse)
 }
 
+/// Dispatches a bounded slice of Wave 14 enemy elemental death FX events into
+/// [`VfxState::spawn_elemental_death_fx`] (`IncendiaryAsh`, `ShockElectrocute`, `CorrosiveMelt`,
+/// `SlagShatter`, `ExplosiveGib`), returning the number of spawned bursts (`UNVERIFIED`).
+pub(super) fn dispatch_wave14_elemental_death_fx(
+    vfx: &mut VfxState,
+    events: &[super::super::world_impl_b::Wave14ElementalDeathEvent],
+) -> usize {
+    let mut spawned = 0usize;
+    for ev in events
+        .iter()
+        .take(super::super::world_impl_b::MAX_WAVE14_ELEMENTAL_DEATHS)
+    {
+        if let Some(kind) = ev.kind
+            && vfx.spawn_elemental_death_fx(ev.origin_uu, kind, ev.scale)
+        {
+            spawned += 1;
+        }
+    }
+    spawned
+}
+
+/// Fallback extraction of 3D [`crate::overlay::WorldMissionMarker`]s directly from a [`Snapshot`]
+/// when no [`ActionBridge`] Wave 14 frame was attached (`UNVERIFIED` host stand-in).
+pub(super) fn extract_fallback_world_mission_markers(
+    snapshot: &Snapshot,
+) -> Vec<crate::overlay::WorldMissionMarker> {
+    use crate::overlay::{
+        MAX_WORLD_MISSION_MARKERS, WorldMissionMarker, WorldMissionMarkerKind,
+    };
+    let Some(view) = snapshot.view else {
+        return Vec::new();
+    };
+    if !view.eye.iter().all(|c| c.is_finite()) {
+        return Vec::new();
+    }
+    let bob_phase = snapshot.sim_time.as_secs_f32();
+    let mut out = Vec::new();
+    for npc in &snapshot.campaign_npc_markers {
+        if out.len() >= MAX_WORLD_MISSION_MARKERS {
+            break;
+        }
+        if !npc.location_uu.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        let pos = [
+            npc.location_uu[0] as f32,
+            npc.location_uu[1] as f32,
+            npc.location_uu[2] as f32 + 105.0,
+        ];
+        let dx = f64::from(pos[0]) - f64::from(view.eye[0]);
+        let dy = f64::from(pos[1]) - f64::from(view.eye[1]);
+        let dz = f64::from(pos[2]) - f64::from(view.eye[2]);
+        let d2 = dx * dx + dy * dy + dz * dz;
+        let dist = if d2.is_finite() { sqrt_f64(d2) as f32 } else { 0.0 };
+        let kind = match npc.kind {
+            crate::sanctuary_slice::NpcMarkerKind::AvailableExclamation => {
+                WorldMissionMarkerKind::AvailableGiver
+            }
+            crate::sanctuary_slice::NpcMarkerKind::TurnInQuestion => {
+                WorldMissionMarkerKind::ReadyTurnIn
+            }
+        };
+        out.push(WorldMissionMarker::new(
+            pos,
+            kind,
+            dist,
+            Some(npc.npc_name.clone()),
+            bob_phase,
+        ));
+    }
+    out
+}
+

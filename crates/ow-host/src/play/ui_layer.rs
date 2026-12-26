@@ -5425,6 +5425,40 @@ impl WindowedUiLayer {
         self.bl2_hud.as_ref().map(Bl2HudDriver::hud_toast_queue)
     }
 
+    /// Synchronizes projected 3D world-space mission markers (`!`, `?`, objective diamonds) into
+    /// the live [`Bl2HudDriver`]'s Scaleform `_root.__ow_mission_markers` bridge (Wave 14C live
+    /// wire; **UNVERIFIED** host stand-in).
+    pub fn sync_world_mission_markers(
+        &mut self,
+        vp: &Mat4,
+        size: (u32, u32),
+        markers: &[crate::overlay::WorldMissionMarker],
+    ) -> Result<crate::overlay::WorldMissionMarkerSync, String> {
+        let (Some(driver), Some(player)) = (self.bl2_hud.as_mut(), self.player.as_mut()) else {
+            return Ok(Bl2HudDriver::build_world_mission_marker_sync(
+                size.0, size.1, vp, markers,
+            ));
+        };
+        let sync = driver
+            .sync_world_mission_markers(player, size.0, size.1, vp, markers)
+            .map_err(|e| e.to_string())?;
+        if !sync.markers.is_empty() {
+            self.hud_cache.invalidate();
+        }
+        Ok(sync)
+    }
+
+    /// Clears `_root.__ow_mission_markers` on the live [`Bl2HudDriver`] (Wave 14C live wire;
+    /// **UNVERIFIED**).
+    pub fn clear_world_mission_markers(&mut self) -> Result<(), String> {
+        let (Some(driver), Some(player)) = (self.bl2_hud.as_mut(), self.player.as_mut()) else {
+            return Ok(());
+        };
+        driver
+            .clear_world_mission_markers(player)
+            .map_err(|e| e.to_string())
+    }
+
     /// Loads `pending_bl2_inventory` into `self.player` (rewriting its stage rect to `1280x720`)
     /// and initializes [`Bl2InventoryDriver`] without stepping any boot ticks. Shared by both
     /// incremental [`Self::prewarm_inventory_step`] and on-open [`Self::ensure_inventory_loaded`]
