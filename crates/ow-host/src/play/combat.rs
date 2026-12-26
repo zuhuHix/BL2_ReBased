@@ -3192,9 +3192,38 @@ impl PlayWorld {
                     impact_pos,
                     1_800.0,
                 );
+                let inline_feedback = self
+                    .world_encounters
+                    .as_ref()
+                    .and_then(|d| d.pending_shield_blocks().last().cloned())
+                    .map(|event| {
+                        let is_boss_shield = event.cue_tag == crate::ai::BAD_MAW_SHIELD_RICOCHET_SFX
+                            || is_boss;
+                        let max_audible_distance_uu = if is_boss_shield { 3_400.0 } else { 2_600.0 };
+                        crate::ai::LiveShieldBlockFeedback {
+                            suggested_sfx_event: event.cue_tag,
+                            is_boss_shield,
+                            max_audible_distance_uu,
+                            event,
+                        }
+                    });
                 self.with_wave36_juice_mut(|st| {
                     st.inline_shield_blocks_this_tick =
                         st.inline_shield_blocks_this_tick.saturating_add(1);
+                    st.inline_shield_blocks_left_in_director =
+                        st.inline_shield_blocks_left_in_director.saturating_add(1);
+                    if st.pending_inline_spark_impacts.len() < MAX_RETAINED_WAVE36_SHIELD_BLOCKS {
+                        st.pending_inline_spark_impacts
+                            .push((impact_pos, shield_normal));
+                    }
+                    if let Some(sb) = inline_feedback {
+                        if st.dispatched_shield_blocks.len() >= MAX_RETAINED_WAVE36_SHIELD_BLOCKS {
+                            st.dispatched_shield_blocks.pop_front();
+                        }
+                        st.dispatched_shield_blocks.push_back(sb);
+                        st.total_shield_blocks_routed =
+                            st.total_shield_blocks_routed.saturating_add(1);
+                    }
                 });
             }
             self.trigger_hitmarker_with_kind(
@@ -3202,7 +3231,6 @@ impl PlayWorld {
                 false,
                 None,
             );
-            self.flush_live_combat_juice();
             return Some(outcome);
         }
         if let Some((ref bid, ref mid, cur_hp, cur_max_hp)) = boss_sync
@@ -3465,7 +3493,13 @@ impl PlayWorld {
             );
             self.handle_world_enemy_kill(entity_id, archetype, enemy_loc, outcome.loot.clone());
         }
-        self.flush_live_combat_juice();
+        let preserve_inline_blocks = self
+            .with_wave36_juice_ref(|st| st.is_some_and(|s| s.inline_shield_blocks_this_tick > 0));
+        if preserve_inline_blocks {
+            self.flush_live_combat_barks_and_sfx_only();
+        } else {
+            self.flush_live_combat_juice();
+        }
         Some(outcome)
     }
 
@@ -4152,11 +4186,45 @@ impl PlayWorld {
         // Wave 36 (#1501): drain `LiveCombatJuiceFrame` (throttled Wwise combat barks, bounded
         // frontal riot-shield deflection feedback, spatial SFX, and overflow telemetry) alongside
         // any barks drained into `report.combat_barks` during `step_with_collision` (`UNVERIFIED`).
-        let mut juice_frame = self
-            .world_encounters
-            .as_mut()
-            .map(crate::ai::WorldEncounterDirector::drain_live_combat_juice_frame)
-            .unwrap_or_default();
+        // When `damage_world_enemy_inner` recorded an inline frontal shield block on this exact
+        // tick, preserve `director.pending_shield_blocks` through this tick's return so external
+        // callers inspecting `drain_pending_shield_blocks()` immediately after `step()` still see
+        // the `RiotShieldBlockEvent`, while Wave 36 spark VFX, audio, and `LiveShieldBlockFeedback`
+        // are already routed cleanly without duplication.
+        let (had_inline_blocks_this_tick, inline_sparks) = self.with_wave36_juice_mut(|st| {
+            let had = st.inline_shield_blocks_this_tick > 0;
+            st.inline_shield_blocks_this_tick = 0;
+            let sparks = std::mem::take(&mut st.pending_inline_spark_impacts);
+            (had, sparks)
+        });
+        for (pos, norm) in inline_sparks {
+            frame_visuals
+                .impacts
+                .push((pos, norm, DamageElement::Normal));
+        }
+        let mut juice_frame = if had_inline_blocks_this_tick {
+            self.world_encounters
+                .as_mut()
+                .map(|d| crate::ai::LiveCombatJuiceFrame {
+                    barks: d
+                        .drain_pending_combat_barks()
+                        .into_iter()
+                        .map(|event| crate::ai::LiveCombatBarkDispatch {
+                            wwise: event.wwise_route(),
+                            event,
+                        })
+                        .collect(),
+                    shield_blocks: Vec::new(),
+                    sfx_events: d.drain_pending_sfx_events(),
+                    ..crate::ai::LiveCombatJuiceFrame::default()
+                })
+                .unwrap_or_default()
+        } else {
+            self.world_encounters
+                .as_mut()
+                .map(crate::ai::WorldEncounterDirector::drain_live_combat_juice_frame)
+                .unwrap_or_default()
+        };
         if !report.combat_barks.is_empty() {
             let mut merged_barks: Vec<crate::ai::LiveCombatBarkDispatch> = report
                 .combat_barks
@@ -4189,9 +4257,9 @@ impl PlayWorld {
         }
         if !juice_frame.is_empty() {
             self.route_live_combat_juice_frame(juice_frame, Some(frame_visuals));
-        } else {
+        } else if !had_inline_blocks_this_tick {
             self.with_wave36_juice_mut(|st| {
-                st.inline_shield_blocks_this_tick = 0;
+                st.inline_shield_blocks_left_in_director = 0;
             });
         }
 
@@ -7894,16 +7962,23 @@ impl PlayWorld {
         }
 
         // 3. Route `LiveShieldBlockFeedback` into metallic ricochet spark VFX + clang audio cue
-        //    (avoiding duplicate Wave 13 VFX / audio when `damage_world_enemy_inner` already
-        //    emitted inline cues on this same tick; `UNVERIFIED`).
-        let mut inline_budget = self.with_wave36_juice_mut(|st| {
-            let prev = st.inline_shield_blocks_this_tick;
-            st.inline_shield_blocks_this_tick = 0;
+        //    (skipping any inline blocks already routed during `damage_world_enemy_inner` on a
+        //    prior tick and left in `director.pending_shield_blocks` for backwards-compatible
+        //    inspection; `UNVERIFIED`).
+        let mut skip_already_routed_inline = self.with_wave36_juice_mut(|st| {
+            let prev = st.inline_shield_blocks_left_in_director;
+            if !juice.shield_blocks.is_empty() {
+                st.inline_shield_blocks_left_in_director = 0;
+            }
             prev
         });
         let eye = self.mover.eye();
         let mut valid_blocks: Vec<crate::ai::LiveShieldBlockFeedback> = Vec::new();
         for block in juice.shield_blocks {
+            if skip_already_routed_inline > 0 {
+                skip_already_routed_inline -= 1;
+                continue;
+            }
             if !block.event.hit_origin_uu.iter().all(|c| c.is_finite())
                 || !block.event.facing_dot.is_finite()
                 || !block.max_audible_distance_uu.is_finite()
@@ -7957,31 +8032,27 @@ impl PlayWorld {
                 vis.impacts
                     .push((hit_pos, shield_normal, DamageElement::Normal));
             }
-            if inline_budget > 0 {
-                inline_budget -= 1;
-            } else {
-                let max_dist = block.max_audible_distance_uu.clamp(800.0, 4_200.0);
-                self.push_wave13_vfx_event(super::world_impl_b::Wave13VfxEvent::RiotShieldDeflect {
-                    hit_pos,
-                    shield_normal,
-                });
-                self.push_audio_cue(PlayAudioCue::BulletImpactMetal);
-                self.push_audio_cue(PlayAudioCue::RiotShieldRicochet);
-                self.push_wave14_spatial_audio_cue(
-                    PlayAudioCue::RiotShieldRicochet,
-                    hit_pos,
-                    max_dist,
+            let max_dist = block.max_audible_distance_uu.clamp(800.0, 4_200.0);
+            self.push_wave13_vfx_event(super::world_impl_b::Wave13VfxEvent::RiotShieldDeflect {
+                hit_pos,
+                shield_normal,
+            });
+            self.push_audio_cue(PlayAudioCue::BulletImpactMetal);
+            self.push_audio_cue(PlayAudioCue::RiotShieldRicochet);
+            self.push_wave14_spatial_audio_cue(
+                PlayAudioCue::RiotShieldRicochet,
+                hit_pos,
+                max_dist,
+            );
+            if self.pending_world_sfx_events.len() < MAX_PENDING_WORLD_SFX_EVENTS {
+                self.pending_world_sfx_events.push(
+                    crate::early_campaign::StoryWorldSfxEvent {
+                        event_name: block.suggested_sfx_event,
+                        position_uu: hit_pos,
+                        gain: if block.is_boss_shield { 0.94 } else { 0.85 },
+                        max_distance_uu: max_dist,
+                    },
                 );
-                if self.pending_world_sfx_events.len() < MAX_PENDING_WORLD_SFX_EVENTS {
-                    self.pending_world_sfx_events.push(
-                        crate::early_campaign::StoryWorldSfxEvent {
-                            event_name: block.suggested_sfx_event,
-                            position_uu: hit_pos,
-                            gain: if block.is_boss_shield { 0.94 } else { 0.85 },
-                            max_distance_uu: max_dist,
-                        },
-                    );
-                }
             }
             valid_blocks.push(block);
         }
@@ -8018,6 +8089,29 @@ impl PlayWorld {
                 st.total_shield_blocks_routed = st.total_shield_blocks_routed.saturating_add(1);
             }
         });
+    }
+
+    fn flush_live_combat_barks_and_sfx_only(&mut self) {
+        let Some(juice) = self.world_encounters.as_mut().map(|d| {
+            crate::ai::LiveCombatJuiceFrame {
+                barks: d
+                    .drain_pending_combat_barks()
+                    .into_iter()
+                    .map(|event| crate::ai::LiveCombatBarkDispatch {
+                        wwise: event.wwise_route(),
+                        event,
+                    })
+                    .collect(),
+                shield_blocks: Vec::new(),
+                sfx_events: d.drain_pending_sfx_events(),
+                ..crate::ai::LiveCombatJuiceFrame::default()
+            }
+        }) else {
+            return;
+        };
+        if !juice.is_empty() {
+            self.route_live_combat_juice_frame(juice, None);
+        }
     }
 
     /// Drains any pending [`crate::ai::LiveCombatJuiceFrame`] from [`PlayWorld::world_encounters`]
@@ -8174,6 +8268,8 @@ struct Wave36CombatJuiceState {
     dropped_barks_queue_cap: u64,
     evicted_barks_priority: u64,
     inline_shield_blocks_this_tick: usize,
+    inline_shield_blocks_left_in_director: usize,
+    pending_inline_spark_impacts: Vec<([f32; 3], [f32; 3])>,
 }
 
 impl Wave36CombatJuiceState {
@@ -8190,6 +8286,8 @@ impl Wave36CombatJuiceState {
             dropped_barks_queue_cap: 0,
             evicted_barks_priority: 0,
             inline_shield_blocks_this_tick: 0,
+            inline_shield_blocks_left_in_director: 0,
+            pending_inline_spark_impacts: Vec::new(),
         }
     }
 }
