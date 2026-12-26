@@ -87,6 +87,15 @@ pub const MAX_VISIBLE_WORLD_PICKUPS: usize = 64;
 pub const MAX_WORLD_PICKUP_DRAW_DIST_UU: f32 = 3_500.0;
 /// Maximum texture dimension uploaded for 3D world pickup meshes (**UNVERIFIED**).
 pub const WORLD_PICKUP_MIP_CAP: u32 = 256;
+/// Maximum cached 3D world pickup mesh templates held by [`WorldPickupMeshLayer`] (**UNVERIFIED**
+/// host cache cap).
+pub const MAX_WORLD_PICKUP_TEMPLATE_CACHE: usize = 256;
+/// Maximum negative-cache entries memorized for failed world pickup decodes (**UNVERIFIED** host
+/// cache cap).
+pub const MAX_WORLD_PICKUP_FAILED_KEYS: usize = 512;
+/// Maximum raw base-Gestalt `NativeSkeletalMesh` entries cached by [`WorldPickupMeshLayer`]
+/// (**UNVERIFIED** host cache cap).
+pub const MAX_WORLD_PICKUP_GEAR_BASE_CACHE: usize = 64;
 
 /// Opening-progress threshold at which a mechanical loot container's status indicator flips from
 /// closed/lootable green (`< 0.05`) to opened red (`>= 0.05`; **UNVERIFIED** host calibration).
@@ -1767,7 +1776,7 @@ pub fn derive_led_indicators(
             hits_by_bone.into_iter().collect();
         ranked_bones.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
 
-        let top_hits = ranked_bones[0].1.len();
+        let top_hits = ranked_bones.first().map_or(0, |(_, hits)| hits.len());
         let mut cooked_specs: Vec<LootLedIndicatorSpec> = Vec::new();
         for (bone_idx, hits) in ranked_bones {
             if cooked_specs.len() >= MAX_LED_INDICATORS_PER_CONTAINER {
@@ -1784,8 +1793,10 @@ pub fn derive_led_indicators(
             }
             let avg_n = normalize_vec3(sum_n).unwrap_or_else(|| {
                 let c = aabb.center();
-                let p0 = hits[0].0;
-                normalize_vec3([p0[0] - c[0], p0[1] - c[1], p0[2] - c[2]])
+                hits.first()
+                    .and_then(|(p0, _)| {
+                        normalize_vec3([p0[0] - c[0], p0[1] - c[1], p0[2] - c[2]])
+                    })
                     .unwrap_or_else(|| default_front_axis_for_hint(hint, ext))
             });
             let aligned: Vec<[f32; 3]> = hits
@@ -3858,10 +3869,10 @@ impl LootContainerMeshLayer {
         // slot across camera movement (avoiding spurious re-skins when distance order swaps).
         let mut by_hint: DetMap<LootContainerMeshHint, Vec<usize>> = DetMap::new();
         for (_, c_idx) in ranked {
-            by_hint
-                .entry(containers[c_idx].mesh_hint)
-                .or_default()
-                .push(c_idx);
+            let Some(c) = containers.get(c_idx) else {
+                continue;
+            };
+            by_hint.entry(c.mesh_hint).or_default().push(c_idx);
         }
 
         for (hint, indices) in by_hint {
@@ -3874,20 +3885,32 @@ impl LootContainerMeshLayer {
 
             // Pass 1: preserve existing slot ownership for visible containers.
             for (pos, &c_idx) in indices.iter().enumerate() {
-                let cid = containers[c_idx].id;
+                let Some(c) = containers.get(c_idx) else {
+                    continue;
+                };
+                let cid = c.id;
                 if let Some(slot_idx) = pool
                     .iter()
                     .enumerate()
-                    .position(|(si, s)| !claimed[si] && s.owner_container_id == Some(cid))
+                    .position(|(si, s)| {
+                        !claimed.get(si).copied().unwrap_or(true)
+                            && s.owner_container_id == Some(cid)
+                    })
                 {
-                    claimed[slot_idx] = true;
-                    assignments[pos] = Some(slot_idx);
+                    if let Some(flag) = claimed.get_mut(slot_idx) {
+                        *flag = true;
+                    }
+                    if let Some(assign) = assignments.get_mut(pos) {
+                        *assign = Some(slot_idx);
+                    }
                 }
             }
 
             // Pass 2: reuse any unclaimed slot or allocate a fresh slot on demand.
             for (pos, &c_idx) in indices.iter().enumerate() {
-                let c = &containers[c_idx];
+                let Some(c) = containers.get(c_idx) else {
+                    continue;
+                };
                 // Compose full cooked UE3 actor 3D rotation/scale + `SkeletalMeshComponent`
                 // offset/scale + bounded flat-bottom floor lift (`0.0` for intentionally buried
                 // skirts/posts or definitions with cooked component Z offsets).
@@ -6157,6 +6180,50 @@ impl WorldPickupMeshLayer {
         self.pending_async_keys.len()
     }
 
+    /// Inserts a template into `self.templates` while enforcing [`MAX_WORLD_PICKUP_TEMPLATE_CACHE`],
+    /// evicting an inactive non-fallback entry (and its GPU pool) when full (**UNVERIFIED** cap).
+    fn insert_template_bounded(&mut self, key: WorldPickupMeshKey, tmpl: WorldPickupTemplate) {
+        if !self.templates.contains_key(&key)
+            && self.templates.len() >= MAX_WORLD_PICKUP_TEMPLATE_CACHE
+        {
+            let evict_key = self
+                .templates
+                .keys()
+                .find(|k| {
+                    !matches!(k, WorldPickupMeshKey::FallbackBox(_))
+                        && !self.active_draws.iter().any(|(ak, _)| ak == *k)
+                })
+                .cloned();
+            if let Some(old_key) = evict_key {
+                self.templates.remove(&old_key);
+                self.pools.remove(&old_key);
+            }
+        }
+        self.templates.insert(key, tmpl);
+    }
+
+    /// Memorizes a failed decode key while enforcing [`MAX_WORLD_PICKUP_FAILED_KEYS`]
+    /// (**UNVERIFIED** cap).
+    fn record_failed_key_bounded(&mut self, key: WorldPickupMeshKey) {
+        if !self.failed_keys.contains(&key)
+            && self.failed_keys.len() >= MAX_WORLD_PICKUP_FAILED_KEYS
+            && let Some(old) = self.failed_keys.iter().next().cloned()
+        {
+            self.failed_keys.remove(&old);
+        }
+        self.failed_keys.insert(key);
+    }
+
+    /// Caps `self.gear_base_cache` at [`MAX_WORLD_PICKUP_GEAR_BASE_CACHE`] (**UNVERIFIED** cap).
+    fn prune_gear_base_cache(&mut self) {
+        while self.gear_base_cache.len() > MAX_WORLD_PICKUP_GEAR_BASE_CACHE {
+            let Some(old) = self.gear_base_cache.keys().next().cloned() else {
+                break;
+            };
+            self.gear_base_cache.remove(&old);
+        }
+    }
+
     /// Ingests a pre-decoded [`PrewarmedStaticPickupCatalog`] into the template cache so all static
     /// pickups resolve immediately on the render thread with zero `DefStore::open` or builder calls.
     /// Returns the number of templates ingested.
@@ -6167,7 +6234,7 @@ impl WorldPickupMeshLayer {
             self.failed_keys.remove(&key);
             self.pending_async_keys.remove(&key);
             self.pools.remove(&key);
-            self.templates.insert(key, tmpl);
+            self.insert_template_bounded(key, tmpl);
             count += 1;
         }
         count
@@ -6226,28 +6293,30 @@ impl WorldPickupMeshLayer {
     /// Non-blocking poll draining completed [`PickupDecodeResponse`]s from the attached async
     /// channel into the template cache. Returns the number of newly cached templates.
     pub fn drain_async_results(&mut self) -> usize {
-        let mut ingested = 0usize;
+        let mut drained: Vec<PickupDecodeResponse> = Vec::new();
         let mut disconnected = false;
         if let Some(rx) = self.async_res_rx.as_ref() {
             loop {
                 match rx.try_recv() {
-                    Ok(resp) => {
-                        self.pending_async_keys.remove(&resp.key);
-                        if let Some(tmpl) = resp.template {
-                            self.failed_keys.remove(&resp.key);
-                            self.pools.remove(&resp.key);
-                            self.templates.insert(resp.key, tmpl);
-                            ingested += 1;
-                        } else {
-                            self.failed_keys.insert(resp.key);
-                        }
-                    }
+                    Ok(resp) => drained.push(resp),
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
                         disconnected = true;
                         break;
                     }
                 }
+            }
+        }
+        let mut ingested = 0usize;
+        for resp in drained {
+            self.pending_async_keys.remove(&resp.key);
+            if let Some(tmpl) = resp.template {
+                self.failed_keys.remove(&resp.key);
+                self.pools.remove(&resp.key);
+                self.insert_template_bounded(resp.key, tmpl);
+                ingested += 1;
+            } else {
+                self.record_failed_key_bounded(resp.key);
             }
         }
         if disconnected {
@@ -6318,9 +6387,9 @@ impl WorldPickupMeshLayer {
             }
             let rgb = fallback_rgb_for_pickup(&pickup.kind);
             let fb_key = WorldPickupMeshKey::FallbackBox(quantize_rgb_u8(rgb));
-            self.templates
-                .entry(fb_key.clone())
-                .or_insert_with(|| WorldPickupTemplate::fallback_box(rgb));
+            if !self.templates.contains_key(&fb_key) {
+                self.insert_template_bounded(fb_key.clone(), WorldPickupTemplate::fallback_box(rgb));
+            }
             return fb_key;
         }
 
@@ -6329,14 +6398,16 @@ impl WorldPickupMeshLayer {
                 LootPickup3dKind::StaticPickup { spec, rarity_color }
                 | LootPickup3dKind::Gear { spec, rarity_color, .. } => {
                     if let Some(builder) = gear_builder.as_deref_mut() {
-                        builder(
+                        let res = builder(
                             spec,
                             *rarity_color,
                             Some(WORLD_PICKUP_MIP_CAP),
                             prewarmed_startup,
                             &mut self.gear_base_cache,
                         )
-                        .ok()
+                        .ok();
+                        self.prune_gear_base_cache();
+                        res
                     } else {
                         None
                     }
@@ -6352,7 +6423,7 @@ impl WorldPickupMeshLayer {
             if let Some(visual_slot) = built
                 && let Some(tmpl) = WorldPickupTemplate::from_visual_slot(visual_slot)
             {
-                self.templates.insert(primary_key.clone(), tmpl);
+                self.insert_template_bounded(primary_key.clone(), tmpl);
                 return primary_key;
             }
             // Only memoize permanent failures when a builder was actually supplied; when builders
@@ -6364,15 +6435,15 @@ impl WorldPickupMeshLayer {
                 }
             };
             if had_builder {
-                self.failed_keys.insert(primary_key);
+                self.record_failed_key_bounded(primary_key);
             }
         }
 
         let rgb = fallback_rgb_for_pickup(&pickup.kind);
         let fb_key = WorldPickupMeshKey::FallbackBox(quantize_rgb_u8(rgb));
-        self.templates
-            .entry(fb_key.clone())
-            .or_insert_with(|| WorldPickupTemplate::fallback_box(rgb));
+        if !self.templates.contains_key(&fb_key) {
+            self.insert_template_bounded(fb_key.clone(), WorldPickupTemplate::fallback_box(rgb));
+        }
         fb_key
     }
 
@@ -6580,7 +6651,9 @@ impl WorldPickupMeshLayer {
         // rigid stationary pickups dispatch compute skinning ONLY ONCE when created/placed.
         let mut by_key: DetMap<WorldPickupMeshKey, Vec<(usize, Mat4)>> = DetMap::new();
         for (_, p_idx) in ranked {
-            let p = &pickups[p_idx];
+            let Some(p) = pickups.get(p_idx) else {
+                continue;
+            };
             let key = self.resolve_or_cache_key(
                 p,
                 &mut gear_builder,
@@ -6597,11 +6670,17 @@ impl WorldPickupMeshLayer {
                 // flat/tilted shelves (`basis[2][2].abs() > 0.65`) so items on tilted lockers sit
                 // flush on the shelf without drifting sideways into the walls, while leaving
                 // vertical/sideways weapon & shield racks untouched (**UNVERIFIED**).
-                if basis[2][2].abs() > 0.65 && tmpl.ground_lift_z_uu > 0.0 {
+                if basis[2][2].is_finite()
+                    && basis[2][2].abs() > 0.65
+                    && tmpl.ground_lift_z_uu.is_finite()
+                    && tmpl.ground_lift_z_uu > 0.0
+                {
                     let lift = tmpl.ground_lift_z_uu * p.scale;
-                    render_pos[0] += basis[2][0] * lift;
-                    render_pos[1] += basis[2][1] * lift;
-                    render_pos[2] += basis[2][2] * lift;
+                    if lift.is_finite() {
+                        render_pos[0] += basis[2][0] * lift;
+                        render_pos[1] += basis[2][1] * lift;
+                        render_pos[2] += basis[2][2] * lift;
+                    }
                 }
                 let Some(m) = world_pickup_matrix_from_basis(render_pos, basis, p.scale) else {
                     continue;
@@ -6612,8 +6691,14 @@ impl WorldPickupMeshLayer {
                 // (`min_z < 0`) so they sit flush ON TOP of open container trays (including tilted
                 // ramps/barges up to ~35 deg) and floor surfaces without clipping, while leaving
                 // vertical weapon-rack slots (`|pitch| >= 40 deg`) untouched (**UNVERIFIED**).
-                if p.pitch_deg.abs() < 40.0 && tmpl.ground_lift_z_uu > 0.0 {
-                    render_pos[2] += tmpl.ground_lift_z_uu * p.scale;
+                if p.pitch_deg.abs() < 40.0
+                    && tmpl.ground_lift_z_uu.is_finite()
+                    && tmpl.ground_lift_z_uu > 0.0
+                {
+                    let lift = tmpl.ground_lift_z_uu * p.scale;
+                    if lift.is_finite() {
+                        render_pos[2] += lift;
+                    }
                 }
                 let Some(m) = world_pickup_matrix(render_pos, p.yaw_deg, p.pitch_deg, p.scale)
                 else {
@@ -6657,25 +6742,40 @@ impl WorldPickupMeshLayer {
 
             // Pass 1: preserve existing slot ownership per pickup id.
             for (pos, &(p_idx, _)) in items.iter().enumerate() {
-                let pid = pickups[p_idx].id;
+                let Some(p) = pickups.get(p_idx) else {
+                    continue;
+                };
+                let pid = p.id;
                 if let Some(slot_idx) = pool
                     .iter()
                     .enumerate()
-                    .position(|(si, s)| !claimed[si] && s.owner_pickup_id == Some(pid))
+                    .position(|(si, s)| {
+                        !claimed.get(si).copied().unwrap_or(true)
+                            && s.owner_pickup_id == Some(pid)
+                    })
                 {
-                    claimed[slot_idx] = true;
-                    assignments[pos] = Some(slot_idx);
+                    if let Some(flag) = claimed.get_mut(slot_idx) {
+                        *flag = true;
+                    }
+                    if let Some(assign) = assignments.get_mut(pos) {
+                        *assign = Some(slot_idx);
+                    }
                 }
             }
 
             // Pass 2: reuse unclaimed slots or allocate fresh slots on demand, skipping compute
             // skinning whenever `skinned_once` is already true and the world transform is unchanged.
             for (pos, &(p_idx, world_mat)) in items.iter().enumerate() {
-                let pid = pickups[p_idx].id;
-                let slot_idx = if let Some(si) = assignments[pos] {
+                let Some(p) = pickups.get(p_idx) else {
+                    continue;
+                };
+                let pid = p.id;
+                let slot_idx = if let Some(si) = assignments.get(pos).copied().flatten() {
                     si
                 } else if let Some(free_si) = claimed.iter().position(|&used| !used) {
-                    claimed[free_si] = true;
+                    if let Some(flag) = claimed.get_mut(free_si) {
+                        *flag = true;
+                    }
                     free_si
                 } else {
                     match tmpl.build_slot(device, queue, Arc::clone(&shared)) {

@@ -189,12 +189,15 @@ pub struct GearVisualSpec {
 }
 
 impl GearVisualSpec {
-    /// True when this spec names a Gestalt definition with at least one fragment.
+    /// True when this spec names a Gestalt definition with at least one non-empty fragment.
     pub fn is_gestalt(&self) -> bool {
         self.gestalt_def_path
             .as_deref()
             .is_some_and(|p| !p.trim().is_empty())
-            && !self.gestalt_fragments.is_empty()
+            && self
+                .gestalt_fragments
+                .iter()
+                .any(|f| !f.trim().is_empty())
     }
 
     /// True when this spec names a known `StaticMesh` pickup asset (Ammo Box, Grenade Pickup, Health Vial,
@@ -3063,11 +3066,13 @@ fn build_shield_stats_and_element(
                 vals.get(2).map(|(_, v)| *v).unwrap_or(0.0),
             )
         } else {
-            (
-                eval.external.fold(SHIELD_STATS[0].1, f64::from(SHIELD_POOL_BASE), false),
-                eval.external.fold(SHIELD_STATS[1].1, f64::from(SHIELD_POOL_BASE), false),
-                eval.external.fold(SHIELD_STATS[2].1, f64::from(SHIELD_POOL_BASE), false),
-            )
+            let fold_stat = |idx: usize| -> f64 {
+                SHIELD_STATS
+                    .get(idx)
+                    .map(|(_, attr)| eval.external.fold(attr, f64::from(SHIELD_POOL_BASE), false))
+                    .unwrap_or(0.0)
+            };
+            (fold_stat(0), fold_stat(1), fold_stat(2))
         };
 
     // UNVERIFIED fallback when a synthetic/enemy shield balance lacks ShieldPool external effects.
