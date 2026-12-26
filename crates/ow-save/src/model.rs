@@ -1581,6 +1581,12 @@ impl PlayerSaveGame {
     pub fn decode_host_session(bytes: &[u8]) -> Result<Self, SaveError> {
         decode_host_session(bytes)
     }
+
+    /// Read and decode an `OWSV` v1 host-session snapshot from `path`, falling back to its clean
+    /// `.bak` sibling if the primary file is missing, truncated, or corrupted.
+    pub fn load_with_backup_fallback(path: &Path) -> Result<(Self, LoadRecovery), SaveError> {
+        read_host_session_file_with_backup_fallback(path)
+    }
 }
 
 /// Decode and validate an `OWSV` v1 OpenWillow host-session binary buffer (`UNVERIFIED` host
@@ -1985,39 +1991,94 @@ pub fn decode_host_session(bytes: &[u8]) -> Result<PlayerSaveGame, SaveError> {
     Ok(save)
 }
 
-/// Atomically persist `save` in the `OWSV` v1 host-session format by writing to a unique sibling
-/// temporary file, flushing it to disk, and renaming it into place.
-///
-/// Validates and encodes `save` before touching the filesystem, so an invalid save never modifies
-/// an existing file on disk.
-pub fn write_host_session_file(path: &Path, save: &PlayerSaveGame) -> Result<(), SaveError> {
-    let encoded = save.encode_host_session()?;
+/// Recovery status reported when loading a host save or profile file with backup fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LoadRecovery {
+    /// The primary file decoded and validated cleanly.
+    Primary,
+    /// The primary file was missing, truncated, or corrupted; recovered from the clean `.bak` copy.
+    RecoveredFromBackup,
+}
 
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent).map_err(|source| SaveError::Io {
-            operation: "create_dir_all",
-            source,
-        })?;
+/// Return the sibling backup path for `path` by appending `.bak` to its filename (e.g.,
+/// `slot_01.owsv` -> `slot_01.owsv.bak`, `profile.owpf` -> `profile.owpf.bak`).
+pub fn backup_path(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".bak");
+    PathBuf::from(os)
+}
+
+pub(crate) fn read_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+    open_op: &'static str,
+    stat_op: &'static str,
+    read_op: &'static str,
+) -> Result<Vec<u8>, SaveError> {
+    let file = File::open(path).map_err(|source| SaveError::Io {
+        operation: open_op,
+        source,
+    })?;
+    let meta = file.metadata().map_err(|source| SaveError::Io {
+        operation: stat_op,
+        source,
+    })?;
+    if !meta.is_file() {
+        return Err(SaveError::Io {
+            operation: stat_op,
+            source: io::Error::new(io::ErrorKind::InvalidInput, "path is not a regular file"),
+        });
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(SaveError::PayloadTooLarge {
+            size: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+            max: max_bytes,
+        });
     }
 
-    let tmp_path = sibling_temp_path(path);
+    let cap = usize::try_from(meta.len())
+        .unwrap_or(max_bytes)
+        .min(max_bytes);
+    let mut bytes = Vec::with_capacity(cap);
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|source| SaveError::Io {
+            operation: read_op,
+            source,
+        })?;
+    if bytes.len() > max_bytes {
+        return Err(SaveError::PayloadTooLarge {
+            size: bytes.len(),
+            max: max_bytes,
+        });
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn write_bytes_with_temp_file(
+    target: &Path,
+    bytes: &[u8],
+    create_op: &'static str,
+    write_op: &'static str,
+    sync_op: &'static str,
+) -> Result<PathBuf, SaveError> {
+    let tmp_path = sibling_temp_path(target);
     let write_result = (|| -> Result<(), SaveError> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&tmp_path)
             .map_err(|source| SaveError::Io {
-                operation: "create temp session file",
+                operation: create_op,
                 source,
             })?;
-        file.write_all(&encoded).map_err(|source| SaveError::Io {
-            operation: "write temp session file",
+        file.write_all(bytes).map_err(|source| SaveError::Io {
+            operation: write_op,
             source,
         })?;
         file.sync_all().map_err(|source| SaveError::Io {
-            operation: "sync temp session file",
+            operation: sync_op,
             source,
         })?;
         Ok(())
@@ -2027,11 +2088,95 @@ pub fn write_host_session_file(path: &Path, save: &PlayerSaveGame) -> Result<(),
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
+    Ok(tmp_path)
+}
+
+pub(crate) fn write_file_with_backup_rotation<F>(
+    path: &Path,
+    encoded: &[u8],
+    max_bytes: usize,
+    validate_existing: F,
+    label: &'static str,
+) -> Result<(), SaveError>
+where
+    F: FnOnce(&[u8]) -> bool,
+{
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|source| SaveError::Io {
+            operation: "create_dir_all",
+            source,
+        })?;
+    }
+
+    // Write the new payload to a sibling temp file and sync it before touching either primary or
+    // backup so any write/sync failure leaves existing files byte-identical.
+    let tmp_path = write_bytes_with_temp_file(
+        path,
+        encoded,
+        if label == "profile" {
+            "create temp profile file"
+        } else {
+            "create temp session file"
+        },
+        if label == "profile" {
+            "write temp profile file"
+        } else {
+            "write temp session file"
+        },
+        if label == "profile" {
+            "sync temp profile file"
+        } else {
+            "sync temp session file"
+        },
+    )?;
+
+    // Only rotate `path` -> `path.bak` when the existing primary is a valid regular file; never
+    // overwrite a clean backup with a truncated or corrupted primary.
+    let existing_valid_bytes = read_file_bounded(
+        path,
+        max_bytes,
+        "open existing file for backup",
+        "stat existing file for backup",
+        "read existing file for backup",
+    )
+    .ok()
+    .filter(|bytes| validate_existing(bytes));
+
+    if let Some(old_bytes) = existing_valid_bytes {
+        let bak_path = backup_path(path);
+        let bak_tmp = match write_bytes_with_temp_file(
+            &bak_path,
+            &old_bytes,
+            "create temp backup file",
+            "write temp backup file",
+            "sync temp backup file",
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        };
+        if let Err(source) = fs::rename(&bak_tmp, &bak_path) {
+            let _ = fs::remove_file(&bak_tmp);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(SaveError::Io {
+                operation: "rename temp backup file",
+                source,
+            });
+        }
+    }
 
     if let Err(source) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(SaveError::Io {
-            operation: "rename temp session file",
+            operation: if label == "profile" {
+                "rename temp profile file"
+            } else {
+                "rename temp session file"
+            },
             source,
         });
     }
@@ -2039,45 +2184,63 @@ pub fn write_host_session_file(path: &Path, save: &PlayerSaveGame) -> Result<(),
     Ok(())
 }
 
+/// Atomically persist `save` in the `OWSV` v1 host-session format by writing to a unique sibling
+/// temporary file, flushing it to disk, rotating a clean `.bak` copy when the existing primary
+/// file validates cleanly, and renaming the new file into place.
+///
+/// Validates and encodes `save` before touching the filesystem, so an invalid save never modifies
+/// an existing file or backup on disk. A truncated or corrupted primary never overwrites a clean
+/// `.bak` copy.
+pub fn write_host_session_file(path: &Path, save: &PlayerSaveGame) -> Result<(), SaveError> {
+    let encoded = save.encode_host_session()?;
+    write_file_with_backup_rotation(
+        path,
+        &encoded,
+        MAX_SESSION_BYTES,
+        |existing| decode_host_session(existing).is_ok(),
+        "session",
+    )
+}
+
 /// Read, size-check, and decode an `OWSV` v1 host-session snapshot from `path`.
 ///
 /// Enforces `MAX_SESSION_BYTES` both via file metadata and via a bounded reader so an oversized
 /// file is rejected without unbounded memory allocation.
 pub fn read_host_session_file(path: &Path) -> Result<PlayerSaveGame, SaveError> {
-    let file = File::open(path).map_err(|source| SaveError::Io {
-        operation: "open session file",
-        source,
-    })?;
-    let meta = file.metadata().map_err(|source| SaveError::Io {
-        operation: "stat session file",
-        source,
-    })?;
-    if meta.len() > MAX_SESSION_BYTES as u64 {
-        return Err(SaveError::PayloadTooLarge {
-            size: usize::try_from(meta.len()).unwrap_or(usize::MAX),
-            max: MAX_SESSION_BYTES,
-        });
-    }
-
-    let cap = usize::try_from(meta.len())
-        .unwrap_or(MAX_SESSION_BYTES)
-        .min(MAX_SESSION_BYTES);
-    let mut bytes = Vec::with_capacity(cap);
-    let limit = (MAX_SESSION_BYTES as u64).saturating_add(1);
-    file.take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|source| SaveError::Io {
-            operation: "read session file",
-            source,
-        })?;
-    if bytes.len() > MAX_SESSION_BYTES {
-        return Err(SaveError::PayloadTooLarge {
-            size: bytes.len(),
-            max: MAX_SESSION_BYTES,
-        });
-    }
-
+    let bytes = read_file_bounded(
+        path,
+        MAX_SESSION_BYTES,
+        "open session file",
+        "stat session file",
+        "read session file",
+    )?;
     decode_host_session(&bytes)
+}
+
+/// Read an `OWSV` v1 host-session snapshot from `path`, cleanly falling back to its sibling
+/// `.bak` copy if the primary file is missing, truncated, or corrupted.
+///
+/// Strictly non-mutating: never overwrites or deletes files on disk. When recovery falls back to
+/// `.bak`, returns `Ok((save, LoadRecovery::RecoveredFromBackup))`. If both primary and backup fail,
+/// returns the primary file's [`SaveError`].
+pub fn read_host_session_file_with_backup_fallback(
+    path: &Path,
+) -> Result<(PlayerSaveGame, LoadRecovery), SaveError> {
+    match read_host_session_file(path) {
+        Ok(save) => Ok((save, LoadRecovery::Primary)),
+        Err(primary_err) => {
+            let bak = backup_path(path);
+            match read_host_session_file(&bak) {
+                Ok(save) => Ok((save, LoadRecovery::RecoveredFromBackup)),
+                Err(_) => Err(primary_err),
+            }
+        }
+    }
+}
+
+/// Convenience alias for [`read_host_session_file_with_backup_fallback`].
+pub fn load_with_backup_fallback(path: &Path) -> Result<(PlayerSaveGame, LoadRecovery), SaveError> {
+    read_host_session_file_with_backup_fallback(path)
 }
 
 pub(crate) fn sibling_temp_path(target: &Path) -> PathBuf {
@@ -4017,12 +4180,16 @@ mod tests {
         let still_valid = read_host_session_file(&save_path).expect("existing file intact");
         assert_eq!(still_valid, updated);
 
-        // No stray temporary files should remain in the directory.
-        let remaining_entries: Vec<_> = fs::read_dir(&unique_dir)
+        // Primary and rotated backup exist; zero stray temporary files should remain.
+        let mut entry_names: Vec<String> = fs::read_dir(&unique_dir)
             .expect("read test dir")
             .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(remaining_entries.len(), 1);
+        entry_names.sort();
+        assert_eq!(entry_names, vec!["slot_07.owsv", "slot_07.owsv.bak"]);
+        let bak_loaded = read_host_session_file(&backup_path(&save_path)).expect("read backup");
+        assert_eq!(bak_loaded, first);
 
         let _ = fs::remove_dir_all(&unique_dir);
     }

@@ -20,13 +20,16 @@ pub use campaign::{
     resolve_first_hour_map_from_station_or_map,
 };
 pub use model::{
-    PlayerSaveGame, SaveError, decode_host_session, read_host_session_file,
-    write_host_session_file,
+    LoadRecovery, PlayerSaveGame, SaveError, backup_path, decode_host_session,
+    load_with_backup_fallback, read_host_session_file,
+    read_host_session_file_with_backup_fallback, write_host_session_file,
 };
 pub use profile::{
     MAX_COSMETIC_ID_LEN, MAX_GOLDEN_KEYS, MAX_PROFILE_BYTES, MAX_UNLOCKED_COSMETICS,
-    PROFILE_BADASS_STAT_COUNT, PROFILE_MAGIC, PROFILE_VERSION, PlayerProfile, SECRET_STASH_SLOTS,
-    decode_profile, encode_profile, read_profile_file, write_profile_file,
+    PROFILE_BADASS_STAT_COUNT, PROFILE_MAGIC, PROFILE_VERSION, PlayerProfile, ProfileSyncReport,
+    SECRET_STASH_SLOTS, decode_profile, encode_profile, read_profile_file,
+    read_profile_file_with_backup_fallback, reconcile_profile_and_save, validate_profile_sync,
+    write_profile_file,
 };
 
 #[cfg(test)]
