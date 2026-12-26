@@ -152,10 +152,11 @@ fn ink_clamp_coord(c: vec2<i32>, max_c: vec2<i32>) -> vec2<i32> {
 }
 
 // Resolution-scaled BL2 EdgeDetectionPostProcessEffect_0 tap stride:
-// `offset = 2.0`, scaled above 1080p by `max(W / 1920.0, 1.0)` and `max(H / 1080.0, 1.0)`.
+// `offset = 2.0`, scaled above 1080p by `max(W / 1920.0, 1.0)` and `max(H / 1080.0, 1.0)`,
+// clamped to `[2, 16]` for extreme-viewport safety (`UNVERIFIED` host bound).
 fn ink_tap_stride(width: f32, height: f32) -> vec2<i32> {
-    let sx = max(i32(round(2.0 * max(width / 1920.0, 1.0))), 2);
-    let sy = max(i32(round(2.0 * max(height / 1080.0, 1.0))), 2);
+    let sx = clamp(i32(round(2.0 * max(width / 1920.0, 1.0))), 2, 16);
+    let sy = clamp(i32(round(2.0 * max(height / 1080.0, 1.0))), 2, 16);
     return vec2<i32>(sx, sy);
 }
 
@@ -319,6 +320,9 @@ fn compute_bl2_ink_alpha_4tap(
     near_plane: f32,
     strength: f32,
 ) -> f32 {
+    if (!(near_plane > 1e-4) || near_plane >= 65000.0) {
+        return 0.0;
+    }
     let d_sky_cutoff = near_plane * (1.0 / 65000.0);
     if (!(d_c > 1e-6) || d_c <= d_sky_cutoff || strength <= 1e-4) {
         return 0.0;
@@ -337,7 +341,7 @@ fn compute_bl2_ink_alpha_4tap(
         return 0.0;
     }
 
-    let d_sky = near_plane * (1.0 / 65536.0);
+    let d_sky = max(near_plane * (1.0 / 65536.0), 1e-10);
     let rel_t = ink_rel_depth_one_sided(d_c, d_t, d_sky);
     let rel_l = ink_rel_depth_one_sided(d_c, d_l, d_sky);
     let rel_r = ink_rel_depth_one_sided(d_c, d_r, d_sky);
@@ -371,6 +375,9 @@ fn compute_bl2_ink_alpha(
     detail_weight: f32,
 ) -> f32 {
     let _unused = inv_fx + inv_fy + normal_weight + detail_weight;
+    if (!(near_plane > 1e-4) || near_plane >= 65000.0) {
+        return 0.0;
+    }
     let d_sky_cutoff = near_plane * (1.0 / 65000.0);
     if (!(d_c > 1e-6) || d_c <= d_sky_cutoff || strength <= 1e-4) {
         return 0.0;
@@ -397,7 +404,7 @@ fn compute_bl2_ink_alpha(
     }
 
     // One-sided direct reverse-Z depth ratio: closer neighbors clamp to 0 so ink only strokes foreground sides.
-    let d_sky = near_plane * (1.0 / 65536.0);
+    let d_sky = max(near_plane * (1.0 / 65536.0), 1e-10);
     let rel_tl = ink_rel_depth_one_sided(d_c, d_tl, d_sky);
     let rel_t  = ink_rel_depth_one_sided(d_c, d_t,  d_sky);
     let rel_tr = ink_rel_depth_one_sided(d_c, d_tr, d_sky);
@@ -490,6 +497,9 @@ fn compute_bl2_ink_alpha_4tap_tuned(
     far_fade_start_uu: f32,
     far_fade_end_uu: f32,
 ) -> f32 {
+    if (!(near_plane > 1e-4) || near_plane >= 65000.0) {
+        return 0.0;
+    }
     let d_sky_cutoff = near_plane * (1.0 / 65000.0);
     if (!(d_c > 1e-6) || d_c <= d_sky_cutoff || strength <= 1e-4) {
         return 0.0;
@@ -512,7 +522,7 @@ fn compute_bl2_ink_alpha_4tap_tuned(
         return 0.0;
     }
 
-    let d_sky = near_plane * (1.0 / 65536.0);
+    let d_sky = max(near_plane * (1.0 / 65536.0), 1e-10);
     var grazing_gate = 1.0;
     if (normal_threshold_scale > 1e-4) {
         let curv = max(
@@ -566,6 +576,9 @@ fn compute_bl2_ink_alpha_tuned(
     far_fade_start_uu: f32,
     far_fade_end_uu: f32,
 ) -> f32 {
+    if (!(near_plane > 1e-4) || near_plane >= 65000.0) {
+        return 0.0;
+    }
     let d_sky_cutoff = near_plane * (1.0 / 65000.0);
     if (!(d_c > 1e-6) || d_c <= d_sky_cutoff || strength <= 1e-4) {
         return 0.0;
@@ -595,7 +608,7 @@ fn compute_bl2_ink_alpha_tuned(
         return 0.0;
     }
 
-    let d_sky = near_plane * (1.0 / 65536.0);
+    let d_sky = max(near_plane * (1.0 / 65536.0), 1e-10);
     var grazing_gate = 1.0;
     if (normal_threshold_scale > 1e-4) {
         let curv_hv = max(
@@ -672,6 +685,9 @@ fn compute_bl2_foreground_ink_alpha(
     vm_near: f32,
     strength: f32,
 ) -> f32 {
+    if (!(vm_near > 1e-4) || vm_near >= 65000.0) {
+        return 0.0;
+    }
     let d_sky_cutoff = vm_near * (1.0 / 65000.0);
     if (!(d_vm_c > 1e-6) || d_vm_c <= d_sky_cutoff || strength <= 1e-4) {
         return 0.0;
@@ -705,7 +721,7 @@ fn compute_bl2_foreground_ink_alpha(
 
     // Two-sided direct reverse-Z depth ratio (`rel_i = d_vm_c / d_eff_i - 1.0 == z_i / z_c - 1.0`):
     // outlines both outer contours and interior hand/weapon depth overlaps cleanly on the foreground viewmodel.
-    let d_sky = vm_near * (1.0 / 65536.0);
+    let d_sky = max(vm_near * (1.0 / 65536.0), 1e-10);
     let rel_tl = ink_rel_depth_two_sided(d_vm_c, d_tl, d_sky);
     let rel_t  = ink_rel_depth_two_sided(d_vm_c, d_t,  d_sky);
     let rel_tr = ink_rel_depth_two_sided(d_vm_c, d_tr, d_sky);
@@ -808,22 +824,27 @@ impl InkLiveOverrides {
 
 /// CPU mirror of WGSL `ink_tap_stride`: returns the resolution-scaled BL2 `TexelOffset = 2`
 /// neighbor tap stride `(stride_x, stride_y)` (`(2, 2)` at `<= 1920x1080`, scaling proportionally
-/// above 1080p by `max(W / 1920, 1.0)` and `max(H / 1080, 1.0)`).
+/// above 1080p by `max(W / 1920, 1.0)` and `max(H / 1080, 1.0)`, clamped to `2..=16`).
 pub fn willow_ink_tap_stride(width: u32, height: u32) -> (i32, i32) {
     let sx = ((2.0 * (width.max(1) as f32 / WILLOW_INK_REF_WIDTH).max(1.0)).round() as i32)
-        .max(WILLOW_INK_TEXEL_OFFSET);
+        .clamp(WILLOW_INK_TEXEL_OFFSET, 16);
     let sy = ((2.0 * (height.max(1) as f32 / WILLOW_INK_REF_HEIGHT).max(1.0)).round() as i32)
-        .max(WILLOW_INK_TEXEL_OFFSET);
+        .clamp(WILLOW_INK_TEXEL_OFFSET, 16);
     (sx, sy)
 }
 
 /// CPU mirror of WGSL `ink_pair_convexity`: returns `0.0` on any flat affine grazing plane in
 /// reverse-Z and `1.0` on true silhouettes and 90-degree corners (**UNVERIFIED** host calibration).
 pub fn eval_willow_ink_pair_convexity(d_c: f32, d_a: f32, d_b: f32, near_plane: f32) -> f32 {
-    if !d_c.is_finite() || !(d_c > 1e-6) || !near_plane.is_finite() || !(near_plane > 0.0) {
+    if !d_c.is_finite()
+        || !(d_c > 1e-6)
+        || !near_plane.is_finite()
+        || !(near_plane > 1e-4)
+        || near_plane >= WILLOW_INK_SKY_DEPTH_UU
+    {
         return 0.0;
     }
-    let d_sky = near_plane * (1.0 / 65_536.0);
+    let d_sky = (near_plane * (1.0 / 65_536.0)).max(1e-10);
     let da = if d_a.is_finite() && d_a > 1e-6 {
         d_a.max(d_sky)
     } else {
@@ -1121,13 +1142,18 @@ pub fn eval_willow_ink_fog_attenuation(
 /// directly from reverse-Z depths `d_c` and `d_i` (`d_c / max(d_i, d_sky) - 1.0`, clamped to `>= 0`)
 /// without dividing `near_plane / d_i` (**UNVERIFIED**).
 pub fn eval_willow_ink_rel_depth_reverse_z(d_c: f32, d_i: f32, near_plane: f32) -> f32 {
-    if !d_c.is_finite() || !(d_c > 1e-6) || !near_plane.is_finite() || !(near_plane > 0.0) {
+    if !d_c.is_finite()
+        || !(d_c > 1e-6)
+        || !near_plane.is_finite()
+        || !(near_plane > 1e-4)
+        || near_plane >= WILLOW_INK_SKY_DEPTH_UU
+    {
         return 0.0;
     }
     if d_i.is_finite() && d_i >= d_c {
         return 0.0;
     }
-    let d_sky = near_plane * (1.0 / 65_536.0);
+    let d_sky = (near_plane * (1.0 / 65_536.0)).max(1e-10);
     let d_eff = if d_i.is_finite() && d_i > 1e-6 {
         d_i.max(d_sky)
     } else {
@@ -1154,7 +1180,8 @@ pub fn eval_willow_ink_edge_reverse_z_tuned(
     let eff_strength = overrides.sanitized().ink_strength.unwrap_or(strength);
     if !d_c.is_finite()
         || !near_plane.is_finite()
-        || !(near_plane > 0.0)
+        || !(near_plane > 1e-4)
+        || near_plane >= WILLOW_INK_SKY_DEPTH_UU
         || !eff_strength.is_finite()
         || eff_strength <= 1e-4
     {
@@ -1280,7 +1307,8 @@ pub fn eval_willow_ink_edge_reverse_z_4tap(
 ) -> f32 {
     if !d_c.is_finite()
         || !near_plane.is_finite()
-        || !(near_plane > 0.0)
+        || !(near_plane > 1e-4)
+        || near_plane >= WILLOW_INK_SKY_DEPTH_UU
         || !strength.is_finite()
         || strength <= 1e-4
     {
