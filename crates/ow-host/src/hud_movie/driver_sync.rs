@@ -1,9 +1,10 @@
 use super::driver_core::{
-    HUD_DENIED_TOAST_DEFAULT_DURATION_SEC, HUD_DENIED_TOAST_FADE_OUT_SEC,
-    HUD_DENIED_TOAST_MAX_DURATION_SEC, HUD_DENIED_TOAST_MIN_DURATION_SEC,
-    HUD_DENIED_TOAST_ROOT_CLIP, HUD_DENIED_TOAST_ROOT_DEPTH, HUD_DENIED_TOAST_STAGE_RECT,
-    HUD_TOAST_MAX_TEXT_CHARS, HUD_TOAST_ROOT_CLIP, HUD_TOAST_ROOT_DEPTH, HUD_TOAST_STAGE_RECT,
-    parse_pickup_denied_status_toast, scrub_hud_stat_text,
+    HUD_BOSS_BAR_ROOT_CLIP, HUD_BOSS_BAR_ROOT_DEPTH, HUD_DENIED_TOAST_DEFAULT_DURATION_SEC,
+    HUD_DENIED_TOAST_FADE_OUT_SEC, HUD_DENIED_TOAST_MAX_DURATION_SEC,
+    HUD_DENIED_TOAST_MIN_DURATION_SEC, HUD_DENIED_TOAST_ROOT_CLIP, HUD_DENIED_TOAST_ROOT_DEPTH,
+    HUD_DENIED_TOAST_STAGE_RECT, HUD_TOAST_MAX_TEXT_CHARS, HUD_TOAST_ROOT_CLIP,
+    HUD_TOAST_ROOT_DEPTH, HUD_TOAST_STAGE_RECT, parse_pickup_denied_status_toast,
+    scrub_hud_stat_text,
 };
 use super::*;
 
@@ -4086,6 +4087,131 @@ impl Bl2HudDriver {
         let _ = self.set_string(player, &format!("{ROOT}.serialized"), "");
         for i in 0..crate::overlay::MAX_WORLD_MISSION_MARKERS {
             let _ = self.set_bool(player, &format!("{ROOT}.s{i}_visible"), false);
+        }
+        Ok(())
+    }
+
+    /// Synchronizes 1–2 simultaneous boss health/shield/status bars (such as Boom & Bewm) into
+    /// bounded Scaleform `_root.__ow_boss_bar` using safe AS2 properties, returning the active
+    /// synced boss count (`0..=2`). Falls back cleanly to root-level vars on minimal synthetic
+    /// SWFs without `createEmptyMovieClip`
+    /// (Wave 20 #3; AI-assisted (Antigravity / Gemini Helium); **UNVERIFIED** host HUD stand-in).
+    pub fn sync_boss_bars(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        player_level: u32,
+        bosses: &[crate::overlay::BossHealthBarView],
+    ) -> Result<usize, MovieError> {
+        let active = Self::sanitize_boss_bars_for_sync(bosses);
+        let count = active.len().min(crate::overlay::MAX_BOSS_HEALTH_BARS);
+        let serialized = active
+            .iter()
+            .map(|b| b.to_serialized_token(player_level))
+            .collect::<Vec<_>>()
+            .join(";");
+
+        let exists = player
+            .get_variable(self.movie, HUD_BOSS_BAR_ROOT_CLIP)
+            .ok()
+            .is_some_and(|v| !matches!(v, AsValue::Undefined | AsValue::Null));
+        let mut use_clip = exists;
+        if !exists
+            && self
+                .invoke_raw(
+                    player,
+                    "createEmptyMovieClip",
+                    &[
+                        AsValue::String(HUD_BOSS_BAR_ROOT_CLIP.to_string()),
+                        AsValue::Number(HUD_BOSS_BAR_ROOT_DEPTH),
+                    ],
+                )
+                .is_ok()
+        {
+            use_clip = true;
+        }
+
+        if use_clip {
+            let _ = self.set_bool(player, &format!("{HUD_BOSS_BAR_ROOT_CLIP}._visible"), count > 0);
+            self.set_number(
+                player,
+                &format!("{HUD_BOSS_BAR_ROOT_CLIP}.count"),
+                count as f64,
+            )?;
+            self.set_number(
+                player,
+                &format!("{HUD_BOSS_BAR_ROOT_CLIP}.player_level"),
+                f64::from(player_level.max(1)),
+            )?;
+            self.set_string(
+                player,
+                &format!("{HUD_BOSS_BAR_ROOT_CLIP}.serialized"),
+                &serialized,
+            )?;
+            for i in 0..crate::overlay::MAX_BOSS_HEALTH_BARS {
+                let prefix = format!("{HUD_BOSS_BAR_ROOT_CLIP}.s{i}_");
+                if let Some(boss) = active.get(i) {
+                    let aff_tags = boss
+                        .active_afflictions()
+                        .into_iter()
+                        .map(crate::overlay::BossAfflictionKind::tag)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    self.set_bool(player, &format!("{prefix}visible"), true)?;
+                    self.set_string(player, &format!("{prefix}name"), &boss.display_name)?;
+                    self.set_number(player, &format!("{prefix}level"), f64::from(boss.level))?;
+                    self.set_bool(
+                        player,
+                        &format!("{prefix}skull"),
+                        boss.is_skull_danger(player_level),
+                    )?;
+                    self.set_number(
+                        player,
+                        &format!("{prefix}health_frac"),
+                        f64::from(boss.health_frac),
+                    )?;
+                    self.set_number(
+                        player,
+                        &format!("{prefix}trail_frac"),
+                        f64::from(boss.trail_frac),
+                    )?;
+                    self.set_bool(player, &format!("{prefix}has_shield"), boss.has_shield)?;
+                    self.set_number(
+                        player,
+                        &format!("{prefix}shield_frac"),
+                        f64::from(boss.shield_frac),
+                    )?;
+                    self.set_number(
+                        player,
+                        &format!("{prefix}shield_trail_frac"),
+                        f64::from(boss.shield_trail_frac),
+                    )?;
+                    self.set_bool(player, &format!("{prefix}burning"), boss.burning)?;
+                    self.set_bool(player, &format!("{prefix}shock"), boss.electrocuted)?;
+                    self.set_bool(player, &format!("{prefix}corrode"), boss.corroding)?;
+                    self.set_bool(player, &format!("{prefix}slag"), boss.slagged)?;
+                    self.set_bool(player, &format!("{prefix}phaselocked"), boss.phaselocked)?;
+                    self.set_string(player, &format!("{prefix}afflictions"), &aff_tags)?;
+                } else {
+                    let _ = self.set_bool(player, &format!("{prefix}visible"), false);
+                }
+            }
+        } else {
+            self.set_number(player, "__ow_boss_bar_count", count as f64)?;
+            self.set_string(player, "__ow_boss_bar_serialized", &serialized)?;
+        }
+
+        Ok(count)
+    }
+
+    /// Hides `_root.__ow_boss_bar` and zeroes its active count cleanly
+    /// (Wave 20 #3; **UNVERIFIED** host HUD stand-in).
+    pub fn clear_boss_bars(&mut self, player: &mut RuffleMoviePlayer) -> Result<(), MovieError> {
+        let _ = self.set_bool(player, &format!("{HUD_BOSS_BAR_ROOT_CLIP}._visible"), false);
+        let _ = self.set_number(player, &format!("{HUD_BOSS_BAR_ROOT_CLIP}.count"), 0.0);
+        let _ = self.set_string(player, &format!("{HUD_BOSS_BAR_ROOT_CLIP}.serialized"), "");
+        for i in 0..crate::overlay::MAX_BOSS_HEALTH_BARS {
+            let prefix = format!("{HUD_BOSS_BAR_ROOT_CLIP}.s{i}_");
+            let _ = self.set_bool(player, &format!("{prefix}visible"), false);
         }
         Ok(())
     }

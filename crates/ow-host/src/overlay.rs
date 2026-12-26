@@ -3837,6 +3837,30 @@ impl OverlayRenderer {
     ) {
         push_world_mission_markers_into(&mut self.rects, viewport.0, viewport.1, view_proj, markers);
     }
+
+    /// Appends 1–2 dedicated top-center boss health/shield/status bars (supporting dual Boom & Bewm
+    /// encounters) with skull danger badges, delayed yellow-white damage-drain trails, and active
+    /// elemental affliction chips (Wave 20 #3; **UNVERIFIED** host HUD stand-in).
+    pub fn push_boss_health_bars(
+        &mut self,
+        viewport: (u32, u32),
+        player_level: u32,
+        bosses: &[BossHealthBarView],
+    ) {
+        push_boss_health_bars_into(&mut self.rects, viewport.0, viewport.1, player_level, bosses);
+    }
+
+    /// Appends the active kill-skill and action-skill buff icon strip above the XP bar, capped at
+    /// [`MAX_HUD_BUFF_ICONS`] (Wave 20 #3; **UNVERIFIED** host HUD stand-in).
+    pub fn push_skill_buff_strip(&mut self, viewport: (u32, u32), buffs: &[HudBuffIconEntry]) {
+        push_skill_buff_strip_into(&mut self.rects, viewport.0, viewport.1, buffs);
+    }
+
+    /// Appends the smooth XP bar gain delta pulse (with golden threshold flash on level-up) along
+    /// the bottom-center XP bar track (Wave 20 #3; **UNVERIFIED** host HUD stand-in).
+    pub fn push_xp_bar_gain_pulse(&mut self, viewport: (u32, u32), pulse: &XpBarGainPulse) {
+        push_xp_bar_gain_pulse_into(&mut self.rects, viewport.0, viewport.1, pulse);
+    }
 }
 
 fn push_radar_circle_ring(
@@ -9558,6 +9582,1308 @@ impl Bl2ScopeMovieDriver {
         self.avm_calls_total = self.avm_calls_total.saturating_add(1);
         player.invoke(self.movie, method, args)
     }
+}
+
+// ================================================================================================
+// Wave 20 #3: Dedicated Boss Health/Shield/Status Bar (Dual Boom & Bewm!), Active Maya Kill-Skill
+// Buff Icon Strip & Smooth XP Gain Delta Pulse.
+//
+// AI-assisted (Antigravity / Gemini Helium). Clean-room host HUD stand-ins; ALL layouts, colors,
+// segment counts, skull icon pixel art, icon badges, and trail/pulse decay curves are UNVERIFIED
+// against running `Borderlands2.exe`.
+// ================================================================================================
+
+/// Hard cap on simultaneous top-center boss health bars (supports dual Boom & Bewm; **UNVERIFIED**).
+pub const MAX_BOSS_HEALTH_BARS: usize = 2;
+/// Level delta at or above which a boss displays the red skull danger badge (`boss >= player + 3`;
+/// **UNVERIFIED** native threshold).
+pub const BOSS_SKULL_LEVEL_DELTA: u32 = 3;
+/// Maximum sanitized Unicode scalar count stored for a boss nameplate (**UNVERIFIED** host cap).
+pub const BOSS_BAR_NAME_MAX_CHARS: usize = 32;
+/// Brief hold window (seconds) after taking damage before the yellow-white trail begins draining
+/// (**UNVERIFIED** host tuning).
+pub const BOSS_TRAIL_HOLD_SEC: f32 = 0.25;
+/// Delayed yellow-white damage-drain trail speed in bar-fraction per second (**UNVERIFIED**).
+pub const BOSS_TRAIL_DRAIN_PER_SEC: f32 = 0.72;
+/// Maximum per-step `dt_sec` accepted by trail/pulse steppers so hitches never explode state
+/// (**UNVERIFIED** host guard).
+pub const BOSS_BAR_MAX_DT_SEC: f32 = 0.50;
+/// Number of visual segments dividing boss shield and health bars (**UNVERIFIED** host tuning).
+pub const BOSS_HEALTH_BAR_SEGMENTS: usize = 10;
+/// Hard upper bound on rectangles emitted by [`rects_boss_health_bars`] (**UNVERIFIED**).
+pub const BOSS_HEALTH_BAR_MAX_RECTS: usize = 768;
+
+/// Hard cap on active kill-skill / action-skill buff icons above the XP bar (**UNVERIFIED**).
+pub const MAX_HUD_BUFF_ICONS: usize = 8;
+/// Maximum sanitized Unicode scalar count for a buff icon label (**UNVERIFIED** host cap).
+pub const HUD_BUFF_LABEL_MAX_CHARS: usize = 20;
+/// Hard upper bound on rectangles emitted by [`rects_skill_buff_strip`] (**UNVERIFIED**).
+pub const HUD_BUFF_STRIP_MAX_RECTS: usize = 1024;
+
+/// Default duration (seconds) of the smooth XP chunk gain highlight pulse (**UNVERIFIED**).
+pub const XP_PULSE_DURATION_SEC: f32 = 1.25;
+/// Default duration (seconds) of the golden flash when crossing a level-up threshold (**UNVERIFIED**).
+pub const XP_LEVEL_UP_FLASH_DURATION_SEC: f32 = 1.50;
+/// Hard upper bound on rectangles emitted by [`rects_xp_bar_gain_pulse`] (**UNVERIFIED**).
+pub const XP_BAR_GAIN_PULSE_MAX_RECTS: usize = 192;
+
+// Host stand-in palettes for Wave 20 #3 (ALL UNVERIFIED against running `Borderlands2.exe`).
+const BOSS_FRAME_BG: [u8; 4] = [10, 14, 20, 228];
+const BOSS_FRAME_BORDER: [u8; 4] = [128, 38, 42, 238];
+const BOSS_FRAME_BORDER_SKULL: [u8; 4] = [232, 42, 42, 250];
+const BOSS_TRACK_BG: [u8; 4] = [22, 24, 30, 242];
+const BOSS_SEGMENT_DIVIDER: [u8; 4] = [10, 12, 16, 175];
+const BOSS_HEALTH_CRIMSON: [u8; 4] = [214, 34, 42, 255];
+const BOSS_SHIELD_BLUE: [u8; 4] = [54, 176, 242, 255];
+const BOSS_DAMAGE_TRAIL_YELLOW_WHITE: [u8; 4] = [255, 244, 172, 238];
+const BOSS_SKULL_BG: [u8; 4] = [152, 18, 22, 248];
+const BOSS_SKULL_BORDER: [u8; 4] = [255, 198, 72, 250];
+const BOSS_SKULL_INK: [u8; 4] = [250, 244, 238, 255];
+const BOSS_CHIP_TEXT_DARK: [u8; 4] = [12, 14, 18, 255];
+
+const BUFF_TILE_BG: [u8; 4] = [12, 18, 26, 224];
+const BUFF_TILE_TRACK: [u8; 4] = [26, 32, 42, 236];
+const BUFF_BADGE_BG: [u8; 4] = [18, 22, 28, 240];
+const BUFF_BADGE_TEXT: [u8; 4] = [255, 236, 130, 255];
+const BUFF_ICON_TEXT: [u8; 4] = [244, 248, 252, 255];
+
+const XP_BAR_TRACK_BG: [u8; 4] = [14, 18, 26, 220];
+const XP_BAR_BORDER: [u8; 4] = [62, 184, 224, 225];
+const XP_BAR_FILL_CYAN: [u8; 4] = [56, 206, 244, 240];
+const XP_BAR_PULSE_RGB: [u8; 3] = [235, 252, 255];
+const XP_BAR_LEVEL_FLASH_RGB: [u8; 3] = [255, 212, 62];
+const XP_BAR_LEVEL_BORDER_RGB: [u8; 3] = [255, 168, 36];
+
+/// Sanitizes a HUD string: strips control chars, collapses whitespace, drops serialization
+/// delimiters (`;`, `|`, `,`), and caps Unicode scalar count cleanly.
+fn sanitize_hud_token_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_ws = false;
+    for ch in raw.chars() {
+        let mapped = if ch.is_control() || matches!(ch, ';' | '|' | ',') {
+            ' '
+        } else {
+            ch
+        };
+        if mapped.is_whitespace() {
+            if !out.is_empty() && !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            if out.chars().count() >= max_chars {
+                break;
+            }
+            out.push(mapped);
+            prev_ws = false;
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// Sanitizes a unit fraction to finite `[0.0, 1.0]`, returning `0.0` on non-finite input.
+fn clamp_unit_or_zero(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
+}
+
+/// Sanitizes a delayed trail fraction to finite `[floor, 1.0]`, returning `floor` on non-finite.
+fn clamp_trail_or_floor(trail: f32, floor: f32) -> f32 {
+    if trail.is_finite() { trail.clamp(floor, 1.0) } else { floor }
+}
+
+/// Formats a normalized `0.0..=1.0` fraction as integer permille (`0..=1000`), N6-clean.
+fn unit_frac_permille(v: f32) -> u32 {
+    if !v.is_finite() { return 0; }
+    (v.clamp(0.0, 1.0) * 1000.0 + 0.5).floor().clamp(0.0, 1000.0) as u32
+}
+
+/// Active elemental status affliction chip displayed on a boss health bar
+/// (Wave 20 #3; **UNVERIFIED** host HUD stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BossAfflictionKind {
+    Burn,
+    Shock,
+    Corrode,
+    Slag,
+}
+
+impl BossAfflictionKind {
+    /// Full uppercase chip label (`"BURN"`, `"SHOCK"`, `"CORRODE"`, `"SLAG"`).
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::Burn => "BURN",
+            Self::Shock => "SHOCK",
+            Self::Corrode => "CORRODE",
+            Self::Slag => "SLAG",
+        }
+    }
+
+    /// Compact 3-letter chip label for narrow dual-boss bars (**UNVERIFIED**).
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            Self::Burn => "BRN",
+            Self::Shock => "SHK",
+            Self::Corrode => "COR",
+            Self::Slag => "SLG",
+        }
+    }
+
+    /// Host stand-in sRGB chip background color (**UNVERIFIED**).
+    pub const fn color_srgb(self) -> [u8; 4] {
+        match self {
+            Self::Burn => STATUS_BADGE_FIRE,
+            Self::Shock => STATUS_BADGE_SHK,
+            Self::Corrode => STATUS_BADGE_COR,
+            Self::Slag => STATUS_BADGE_SLAG,
+        }
+    }
+
+    /// Host stand-in hex accent color for Scaleform consumers (**UNVERIFIED**).
+    pub const fn hex_color(self) -> &'static str {
+        match self {
+            Self::Burn => "#F88C24",
+            Self::Shock => "#44D4F8",
+            Self::Corrode => "#5CE04E",
+            Self::Slag => "#B862FC",
+        }
+    }
+}
+
+/// Returns `true` when `boss_level >= player_level + BOSS_SKULL_LEVEL_DELTA` (`+3` default;
+/// **UNVERIFIED** native threshold).
+pub const fn boss_bar_is_skull_danger(boss_level: u32, player_level: u32) -> bool {
+    boss_level.saturating_sub(player_level) >= BOSS_SKULL_LEVEL_DELTA
+}
+
+/// Dedicated top-center boss health/shield/status bar state supporting 1–2 simultaneous bosses
+/// (such as Boom & Bewm) with smooth delayed damage-drain trails and elemental affliction chips
+/// (Wave 20 #3; **UNVERIFIED** host HUD stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct BossHealthBarView {
+    pub display_name: String,
+    pub level: u32,
+    pub health_frac: f32,
+    pub shield_frac: f32,
+    pub has_shield: bool,
+    pub trail_frac: f32,
+    pub shield_trail_frac: f32,
+    pub trail_hold_sec: f32,
+    pub burning: bool,
+    pub electrocuted: bool,
+    pub corroding: bool,
+    pub slagged: bool,
+    pub phaselocked: bool,
+}
+
+impl BossHealthBarView {
+    /// Creates a new sanitized boss bar with `trail_frac` initialized to `health_frac` and
+    /// `shield_trail_frac` initialized to `shield_frac`.
+    pub fn new(
+        display_name: impl Into<String>,
+        level: u32,
+        health_frac: f32,
+        shield_frac: f32,
+        has_shield: bool,
+    ) -> Self {
+        let h = clamp_unit_or_zero(health_frac);
+        let s = if has_shield { clamp_unit_or_zero(shield_frac) } else { 0.0 };
+        Self {
+            display_name: sanitize_hud_token_text(&display_name.into(), BOSS_BAR_NAME_MAX_CHARS),
+            level: level.max(1),
+            health_frac: h,
+            shield_frac: s,
+            has_shield,
+            trail_frac: h,
+            shield_trail_frac: s,
+            trail_hold_sec: 0.0,
+            burning: false,
+            electrocuted: false,
+            corroding: false,
+            slagged: false,
+            phaselocked: false,
+        }
+    }
+
+    /// Sets all four elemental affliction chip flags (`Burn`, `Shock`, `Corrode`, `Slag`).
+    pub fn with_afflictions(
+        mut self,
+        burning: bool,
+        electrocuted: bool,
+        corroding: bool,
+        slagged: bool,
+    ) -> Self {
+        self.burning = burning;
+        self.electrocuted = electrocuted;
+        self.corroding = corroding;
+        self.slagged = slagged;
+        self
+    }
+
+    /// Sets the optional Siren Phaselock indicator chip flag.
+    pub fn with_phaselocked(mut self, phaselocked: bool) -> Self {
+        self.phaselocked = phaselocked;
+        self
+    }
+
+    /// Sets the delayed health damage-drain trail fraction (clamped to `[health_frac, 1.0]`).
+    pub fn with_trail_frac(mut self, trail_frac: f32) -> Self {
+        let h = clamp_unit_or_zero(self.health_frac);
+        self.trail_frac = clamp_trail_or_floor(trail_frac, h);
+        self
+    }
+
+    /// Sets the delayed shield damage-drain trail fraction (clamped to `[shield_frac, 1.0]`).
+    pub fn with_shield_trail_frac(mut self, shield_trail_frac: f32) -> Self {
+        let s = if self.has_shield { clamp_unit_or_zero(self.shield_frac) } else { 0.0 };
+        self.shield_trail_frac = if self.has_shield { clamp_trail_or_floor(shield_trail_frac, s) } else { 0.0 };
+        self
+    }
+
+    /// Returns `true` when the boss has finite positive health remaining.
+    pub fn is_alive(&self) -> bool {
+        self.health_frac.is_finite() && self.health_frac > 0.0
+    }
+
+    /// Returns `true` when `self.level >= player_level + BOSS_SKULL_LEVEL_DELTA`.
+    pub const fn is_skull_danger(&self, player_level: u32) -> bool {
+        boss_bar_is_skull_danger(self.level, player_level)
+    }
+
+    /// Returns a fully sanitized copy with finite clamped fractions and bounded nameplate text.
+    pub fn sanitized(&self) -> Self {
+        let h = clamp_unit_or_zero(self.health_frac);
+        let s = if self.has_shield { clamp_unit_or_zero(self.shield_frac) } else { 0.0 };
+        let trail = clamp_trail_or_floor(self.trail_frac, h);
+        let s_trail = if self.has_shield { clamp_trail_or_floor(self.shield_trail_frac, s) } else { 0.0 };
+        let hold = if self.trail_hold_sec.is_finite() { self.trail_hold_sec.clamp(0.0, 2.0) } else { 0.0 };
+        Self {
+            display_name: sanitize_hud_token_text(&self.display_name, BOSS_BAR_NAME_MAX_CHARS),
+            level: self.level.max(1),
+            health_frac: h,
+            shield_frac: s,
+            has_shield: self.has_shield,
+            trail_frac: trail,
+            shield_trail_frac: s_trail,
+            trail_hold_sec: hold,
+            burning: self.burning,
+            electrocuted: self.electrocuted,
+            corroding: self.corroding,
+            slagged: self.slagged,
+            phaselocked: self.phaselocked,
+        }
+    }
+
+    /// Active elemental afflictions in deterministic display order (`Burn`, `Shock`, `Corrode`, `Slag`).
+    pub fn active_afflictions(&self) -> Vec<BossAfflictionKind> {
+        let mut out = Vec::with_capacity(4);
+        if self.burning {
+            out.push(BossAfflictionKind::Burn);
+        }
+        if self.electrocuted {
+            out.push(BossAfflictionKind::Shock);
+        }
+        if self.corroding {
+            out.push(BossAfflictionKind::Corrode);
+        }
+        if self.slagged {
+            out.push(BossAfflictionKind::Slag);
+        }
+        out
+    }
+
+    /// Updates live health and shield fractions while preserving delayed yellow-white damage trails
+    /// (resetting [`BOSS_TRAIL_HOLD_SEC`] when damage drops either bar, and snapping trails up on heals).
+    pub fn apply_health_shield(&mut self, health_frac: f32, shield_frac: f32, has_shield: bool) {
+        let prev_h = clamp_unit_or_zero(self.health_frac);
+        let prev_s = if self.has_shield { clamp_unit_or_zero(self.shield_frac) } else { 0.0 };
+        let prev_trail = clamp_trail_or_floor(self.trail_frac, prev_h);
+        let prev_s_trail = if self.has_shield { clamp_trail_or_floor(self.shield_trail_frac, prev_s) } else { 0.0 };
+        let next_h = if health_frac.is_finite() { health_frac.clamp(0.0, 1.0) } else { prev_h };
+        let next_s = if has_shield && shield_frac.is_finite() { shield_frac.clamp(0.0, 1.0) } else { 0.0 };
+
+        let took_damage = next_h + 1.0e-5 < prev_h || (has_shield && next_s + 1.0e-5 < prev_s);
+        self.health_frac = next_h;
+        self.shield_frac = next_s;
+        self.has_shield = has_shield;
+        self.trail_frac = if next_h >= prev_trail {
+            next_h
+        } else {
+            prev_trail.max(next_h)
+        };
+        self.shield_trail_frac = if !has_shield {
+            0.0
+        } else if next_s >= prev_s_trail {
+            next_s
+        } else {
+            prev_s_trail.max(next_s)
+        };
+        if took_damage {
+            self.trail_hold_sec = BOSS_TRAIL_HOLD_SEC;
+        }
+    }
+
+    /// Advances the delayed damage-drain trails smoothly with strict NaN/negative/hitch `dt` guards
+    /// (**UNVERIFIED** decay curve).
+    pub fn step_trail(&mut self, dt_sec: f32) {
+        let safe_h = clamp_unit_or_zero(self.health_frac);
+        let safe_s = if self.has_shield { clamp_unit_or_zero(self.shield_frac) } else { 0.0 };
+        self.health_frac = safe_h;
+        self.shield_frac = safe_s;
+        if !self.trail_frac.is_finite() || self.trail_frac < safe_h {
+            self.trail_frac = safe_h;
+        } else {
+            self.trail_frac = self.trail_frac.min(1.0);
+        }
+        if !self.has_shield {
+            self.shield_trail_frac = 0.0;
+        } else if !self.shield_trail_frac.is_finite() || self.shield_trail_frac < safe_s {
+            self.shield_trail_frac = safe_s;
+        } else {
+            self.shield_trail_frac = self.shield_trail_frac.min(1.0);
+        }
+        if !self.trail_hold_sec.is_finite() || self.trail_hold_sec < 0.0 {
+            self.trail_hold_sec = 0.0;
+        }
+
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return;
+        }
+        let mut dt = dt_sec.min(BOSS_BAR_MAX_DT_SEC);
+        if self.trail_hold_sec > 0.0 {
+            if dt <= self.trail_hold_sec {
+                self.trail_hold_sec -= dt;
+                return;
+            }
+            dt -= self.trail_hold_sec;
+            self.trail_hold_sec = 0.0;
+        }
+        let step_amt = dt * BOSS_TRAIL_DRAIN_PER_SEC;
+        if self.trail_frac > safe_h {
+            self.trail_frac = (self.trail_frac - step_amt).max(safe_h);
+        }
+        if self.has_shield && self.shield_trail_frac > safe_s {
+            self.shield_trail_frac = (self.shield_trail_frac - step_amt).max(safe_s);
+        }
+    }
+
+    /// Formats a deterministic, N6-clean serialized boss bar token for `_root.__ow_boss_bar`.
+    pub fn to_serialized_token(&self, player_level: u32) -> String {
+        let clean = self.sanitized();
+        let skull = u8::from(clean.is_skull_danger(player_level));
+        let has_s = u8::from(clean.has_shield);
+        let aff_list: String = clean
+            .active_afflictions()
+            .into_iter()
+            .map(BossAfflictionKind::tag)
+            .collect::<Vec<_>>()
+            .join(",");
+        let name = if clean.display_name.is_empty() {
+            "BOSS"
+        } else {
+            clean.display_name.as_str()
+        };
+        format!(
+            "{name}|lv={}|sk={skull}|hp={}|ht={}|sh={has_s}|sp={}|st={}|af={aff_list}|pl={}",
+            clean.level,
+            unit_frac_permille(clean.health_frac),
+            unit_frac_permille(clean.trail_frac),
+            unit_frac_permille(clean.shield_frac),
+            unit_frac_permille(clean.shield_trail_frac),
+            u8::from(clean.phaselocked),
+        )
+    }
+}
+
+/// Compact 5x7 skull pixel art for boss skull danger badges (**UNVERIFIED** host UI stand-in).
+const SKULL_GLYPH_5X7: [u8; 7] = [0b01110, 0b11111, 0b10101, 0b11111, 0b01110, 0b01010, 0b00000];
+
+fn push_skull_danger_badge(
+    out: &mut Vec<Rect>,
+    x0: f32,
+    y0: f32,
+    size: f32,
+    pixel_scale: f32,
+) {
+    let x1 = x0 + size;
+    let y1 = y0 + size;
+    out.push(Rect::new(x0, y0, x1, y1, BOSS_SKULL_BG));
+    push_frame_outline(out, x0, y0, x1, y1, 1.0, BOSS_SKULL_BORDER);
+    let glyph_w = 5.0 * pixel_scale;
+    let glyph_h = 6.0 * pixel_scale;
+    let gx = x0 + (size - glyph_w) * 0.5;
+    let gy = y0 + (size - glyph_h) * 0.5;
+    for (ry, &bits) in SKULL_GLYPH_5X7.iter().enumerate() {
+        if bits == 0 {
+            continue;
+        }
+        let py0 = gy + (ry as f32) * pixel_scale;
+        let py1 = py0 + pixel_scale;
+        let mut col = 0u8;
+        while col < 5 {
+            if (bits & (1u8 << (4 - col))) != 0 {
+                let start = col;
+                while col < 5 && (bits & (1u8 << (4 - col))) != 0 {
+                    col += 1;
+                }
+                out.push(Rect::new(
+                    gx + f32::from(start) * pixel_scale,
+                    py0,
+                    gx + f32::from(col) * pixel_scale,
+                    py1,
+                    BOSS_SKULL_INK,
+                ));
+            } else {
+                col += 1;
+            }
+        }
+    }
+}
+
+fn push_boss_segmented_bar(
+    out: &mut Vec<Rect>,
+    x0: f32,
+    y0: f32,
+    width: f32,
+    height: f32,
+    fill_frac: f32,
+    trail_frac: f32,
+    fill_color: [u8; 4],
+) {
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let f = clamp_unit_or_zero(fill_frac);
+    let t = clamp_trail_or_floor(trail_frac, f);
+    out.push(Rect::new(x0, y0, x0 + width, y0 + height, BOSS_TRACK_BG));
+    if t > f {
+        out.push(Rect::new(
+            x0 + width * f,
+            y0,
+            x0 + width * t,
+            y0 + height,
+            BOSS_DAMAGE_TRAIL_YELLOW_WHITE,
+        ));
+    }
+    if f > 0.0 {
+        out.push(Rect::new(x0, y0, x0 + width * f, y0 + height, fill_color));
+    }
+    // Subtle vertical segment dividers matching BL2's segmented boss gauge look (UNVERIFIED).
+    let seg_w = width / (BOSS_HEALTH_BAR_SEGMENTS as f32);
+    if seg_w >= 8.0 {
+        for seg in 1..BOSS_HEALTH_BAR_SEGMENTS {
+            let sx = x0 + (seg as f32) * seg_w;
+            out.push(Rect::new(sx - 0.5, y0, sx + 0.5, y0 + height, BOSS_SEGMENT_DIVIDER));
+        }
+    }
+}
+
+/// Builds top-center dedicated boss health/shield/status bar rectangles for 1–2 simultaneous bosses
+/// (Wave 20 #3; **UNVERIFIED** host HUD stand-in layout, colors, and trail curves).
+///
+/// Skips dead (`health_frac <= 0.0`) or non-finite entries and caps output at
+/// [`MAX_BOSS_HEALTH_BARS`] bars and [`BOSS_HEALTH_BAR_MAX_RECTS`] rectangles.
+pub fn rects_boss_health_bars(
+    width: u32,
+    height: u32,
+    player_level: u32,
+    bosses: &[BossHealthBarView],
+) -> Vec<Rect> {
+    let mut out = Vec::new();
+    push_boss_health_bars_into(&mut out, width, height, player_level, bosses);
+    out
+}
+
+fn push_boss_health_bars_into(
+    out: &mut Vec<Rect>,
+    width: u32,
+    height: u32,
+    player_level: u32,
+    bosses: &[BossHealthBarView],
+) {
+    if width < 4 || height < 4 || bosses.is_empty() {
+        return;
+    }
+    let alive: Vec<BossHealthBarView> = bosses
+        .iter()
+        .filter(|b| b.is_alive())
+        .take(MAX_BOSS_HEALTH_BARS)
+        .map(BossHealthBarView::sanitized)
+        .collect();
+    if alive.is_empty() {
+        return;
+    }
+
+    let (w, h) = (width as f32, height as f32);
+    let vp_scale = (h / 720.0).clamp(0.55, 1.5);
+    let is_dual = alive.len() == 2;
+    let gap = if is_dual { (18.0 * vp_scale).round().max(6.0) } else { 0.0 };
+    let margin_x = (12.0 * vp_scale).min(w * 0.05);
+    let avail_w = (w - margin_x * 2.0 - gap).max(2.0);
+    let desired_bar_w = if is_dual {
+        (w * 0.34).clamp(180.0 * vp_scale, 440.0 * vp_scale)
+    } else {
+        (w * 0.42).clamp(280.0 * vp_scale, 560.0 * vp_scale)
+    };
+    let bar_frame_w = desired_bar_w.min(if is_dual { avail_w * 0.5 } else { avail_w });
+    let total_w = bar_frame_w * (alive.len() as f32) + gap;
+    let start_x = ((w - total_w) * 0.5).max(0.0);
+    let top_y = (h * 0.032).clamp(4.0, (h * 0.12).max(4.0));
+
+    let pad_x = (10.0 * vp_scale).max(4.0);
+    let pad_y = (6.0 * vp_scale).max(3.0);
+    let name_scale = (1.5 * vp_scale).clamp(1.0, 2.2);
+    let name_h = 7.0 * name_scale;
+    let badge_size = (name_h + 4.0 * vp_scale).clamp(10.0, 22.0);
+    let shield_h = (6.0 * vp_scale).round().max(3.0);
+    let health_h = (11.0 * vp_scale).round().max(5.0);
+    let bar_gap = (3.0 * vp_scale).max(1.0);
+    let chip_scale = (1.0 * vp_scale).clamp(0.85, 1.4);
+    let chip_pad_x = (4.0 * vp_scale).max(2.0);
+    let chip_pad_y = (2.0 * vp_scale).max(1.0);
+    let chip_h = 7.0 * chip_scale + chip_pad_y * 2.0;
+
+    let start_len = out.len();
+    for (idx, boss) in alive.iter().enumerate() {
+        if out.len().saturating_sub(start_len) >= BOSS_HEALTH_BAR_MAX_RECTS {
+            break;
+        }
+        let fx0 = start_x + (idx as f32) * (bar_frame_w + gap);
+        let fx1 = fx0 + bar_frame_w;
+        let skull = boss.is_skull_danger(player_level);
+        let afflictions = boss.active_afflictions();
+        let has_chips = !afflictions.is_empty() || boss.phaselocked;
+        let bars_h = health_h + if boss.has_shield { shield_h + bar_gap } else { 0.0 };
+        let frame_h = pad_y
+            + name_h.max(badge_size)
+            + 5.0 * vp_scale
+            + bars_h
+            + if has_chips { 4.0 * vp_scale + chip_h } else { 0.0 }
+            + pad_y;
+        let fy0 = top_y;
+        let fy1 = fy0 + frame_h;
+
+        // Outer frame backdrop + border (brighter crimson border on skull-danger bosses).
+        out.push(Rect::new(fx0, fy0, fx1, fy1, BOSS_FRAME_BG));
+        let border_col = if skull {
+            BOSS_FRAME_BORDER_SKULL
+        } else {
+            BOSS_FRAME_BORDER
+        };
+        push_frame_outline(out, fx0, fy0, fx1, fy1, 1.5, border_col);
+        out.push(Rect::new(fx0, fy0, fx1, fy0 + 2.0, border_col));
+
+        // Header row: optional skull badge + level badge + boss nameplate.
+        let mut cursor_x = fx0 + pad_x;
+        let header_mid_y = fy0 + pad_y + name_h.max(badge_size) * 0.5;
+        let name_y = header_mid_y - name_h * 0.5;
+        if skull {
+            let skull_px = (badge_size / 8.0).max(1.0);
+            push_skull_danger_badge(out, cursor_x, header_mid_y - badge_size * 0.5, badge_size, skull_px);
+            cursor_x += badge_size + 6.0 * vp_scale;
+        }
+        let lv_text = format!("LV {}", boss.level);
+        let lv_col = if skull { BOSS_SKULL_BORDER } else { VENDOR_GOLD };
+        push_shadowed_bitmap_text(out, cursor_x, name_y, name_scale, &lv_text, lv_col);
+        cursor_x += text_width_5x7(&lv_text, name_scale) + 8.0 * vp_scale;
+
+        let inner_right = fx1 - pad_x;
+        let avail_name_w = (inner_right - cursor_x).max(0.0);
+        let char_adv = 6.0 * name_scale;
+        let max_chars = ((avail_name_w + name_scale) / char_adv).floor().max(0.0) as usize;
+        let name_raw = if boss.display_name.is_empty() {
+            "BOSS"
+        } else {
+            boss.display_name.as_str()
+        };
+        if max_chars >= 1 {
+            let fitted = fit_text(name_raw, max_chars);
+            push_shadowed_bitmap_text(out, cursor_x, name_y, name_scale, &fitted, HUD_TEXT_MAIN);
+        }
+
+        // Segmented Shield (blue) + Health (crimson) bars with delayed yellow-white trails.
+        let bx0 = fx0 + pad_x;
+        let bw = (inner_right - bx0).max(0.0);
+        let mut by = fy0 + pad_y + name_h.max(badge_size) + 5.0 * vp_scale;
+        if boss.has_shield {
+            push_boss_segmented_bar(
+                out,
+                bx0,
+                by,
+                bw,
+                shield_h,
+                boss.shield_frac,
+                boss.shield_trail_frac,
+                BOSS_SHIELD_BLUE,
+            );
+            by += shield_h + bar_gap;
+        }
+        push_boss_segmented_bar(
+            out,
+            bx0,
+            by,
+            bw,
+            health_h,
+            boss.health_frac,
+            boss.trail_frac,
+            BOSS_HEALTH_CRIMSON,
+        );
+        by += health_h + 4.0 * vp_scale;
+
+        // Active elemental affliction chips (`Burn`/`Shock`/`Corrode`/`Slag`) + optional `LOCK`.
+        if has_chips {
+            let mut chip_x = bx0;
+            for aff in afflictions {
+                let tag = if is_dual { aff.short_tag() } else { aff.tag() };
+                let cw = text_width_5x7(tag, chip_scale) + chip_pad_x * 2.0;
+                if chip_x + cw > inner_right {
+                    break;
+                }
+                let bg = aff.color_srgb();
+                out.push(Rect::new(chip_x, by, chip_x + cw, by + chip_h, bg));
+                push_frame_outline(out, chip_x, by, chip_x + cw, by + chip_h, 1.0, BOSS_SEGMENT_DIVIDER);
+                push_bitmap_text(
+                    out,
+                    chip_x + chip_pad_x,
+                    by + chip_pad_y,
+                    chip_scale,
+                    tag,
+                    BOSS_CHIP_TEXT_DARK,
+                );
+                chip_x += cw + 4.0 * vp_scale;
+            }
+            if boss.phaselocked {
+                let tag = "LOCK";
+                let cw = text_width_5x7(tag, chip_scale) + chip_pad_x * 2.0;
+                if chip_x + cw <= inner_right {
+                    out.push(Rect::new(chip_x, by, chip_x + cw, by + chip_h, STATUS_BADGE_LOCK));
+                    push_frame_outline(out, chip_x, by, chip_x + cw, by + chip_h, 1.0, BOSS_SEGMENT_DIVIDER);
+                    push_bitmap_text(
+                        out,
+                        chip_x + chip_pad_x,
+                        by + chip_pad_y,
+                        chip_scale,
+                        tag,
+                        BOSS_CHIP_TEXT_DARK,
+                    );
+                }
+            }
+        }
+    }
+
+    if out.len().saturating_sub(start_len) > BOSS_HEALTH_BAR_MAX_RECTS {
+        out.truncate(start_len + BOSS_HEALTH_BAR_MAX_RECTS);
+    }
+    clamp_rects_from(out, start_len, w, h);
+}
+
+/// Active Maya kill-skill and triggered buff icon kinds displayed above the XP bar
+/// (Wave 20 #3; **UNVERIFIED** host HUD stand-in order, tags, and palettes).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HudBuffSkillKind {
+    Wreck,
+    Accelerate,
+    Inertia,
+    KineticReflection,
+    LifeTap,
+    Elated,
+    Reaper,
+    ChainReaction,
+    BlightPhoenix,
+    CloudKill,
+}
+
+impl HudBuffSkillKind {
+    /// Full canonical display name.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Wreck => "Wreck",
+            Self::Accelerate => "Accelerate",
+            Self::Inertia => "Inertia",
+            Self::KineticReflection => "Kinetic Reflection",
+            Self::LifeTap => "Life Tap",
+            Self::Elated => "Elated",
+            Self::Reaper => "Reaper",
+            Self::ChainReaction => "Chain Reaction",
+            Self::BlightPhoenix => "Blight Phoenix",
+            Self::CloudKill => "Cloud Kill",
+        }
+    }
+
+    /// Compact 3-character badge glyph rendered inside the buff icon tile (**UNVERIFIED**).
+    pub const fn short_tag(self) -> &'static str {
+        match self {
+            Self::Wreck => "WRK",
+            Self::Accelerate => "ACC",
+            Self::Inertia => "INR",
+            Self::KineticReflection => "KRF",
+            Self::LifeTap => "LTP",
+            Self::Elated => "ELT",
+            Self::Reaper => "RPR",
+            Self::ChainReaction => "CHR",
+            Self::BlightPhoenix => "BPH",
+            Self::CloudKill => "CLK",
+        }
+    }
+
+    /// Maya skill tree owning this skill (`"Motion"`, `"Harmony"`, or `"Cataclysm"`).
+    pub const fn tree_name(self) -> &'static str {
+        match self {
+            Self::Accelerate | Self::Inertia | Self::KineticReflection => "Motion",
+            Self::Wreck | Self::LifeTap | Self::Elated => "Harmony",
+            Self::Reaper | Self::ChainReaction | Self::BlightPhoenix | Self::CloudKill => "Cataclysm",
+        }
+    }
+
+    /// True for kill-triggered skills (`Inertia`, `KineticReflection`, `LifeTap`, `BlightPhoenix`).
+    pub const fn is_kill_skill(self) -> bool {
+        matches!(
+            self,
+            Self::Inertia | Self::KineticReflection | Self::LifeTap | Self::BlightPhoenix
+        )
+    }
+
+    /// Host stand-in tree accent sRGB color (**UNVERIFIED**).
+    pub const fn accent_srgb(self) -> [u8; 4] {
+        match self {
+            Self::Accelerate | Self::Inertia | Self::KineticReflection => [76, 214, 255, 255],
+            Self::Wreck | Self::LifeTap | Self::Elated => [108, 232, 132, 255],
+            Self::Reaper | Self::ChainReaction | Self::BlightPhoenix | Self::CloudKill => [255, 138, 56, 255],
+        }
+    }
+
+    /// Deterministic display sort order (Motion -> Harmony -> Cataclysm; **UNVERIFIED**).
+    pub const fn sort_order(self) -> u8 {
+        match self {
+            Self::Accelerate => 0,
+            Self::Inertia => 1,
+            Self::KineticReflection => 2,
+            Self::Wreck => 3,
+            Self::Elated => 4,
+            Self::LifeTap => 5,
+            Self::Reaper => 6,
+            Self::ChainReaction => 7,
+            Self::BlightPhoenix => 8,
+            Self::CloudKill => 9,
+        }
+    }
+
+    /// Resolves a skill token name (case-insensitive, ignoring spaces/underscores) into a kind.
+    pub fn from_token(token: &str) -> Option<Self> {
+        let key: String = token
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        match key.as_str() {
+            "wreck" | "wrk" => Some(Self::Wreck),
+            "accelerate" | "acc" => Some(Self::Accelerate),
+            "inertia" | "inr" => Some(Self::Inertia),
+            "kineticreflection" | "krf" => Some(Self::KineticReflection),
+            "lifetap" | "ltp" => Some(Self::LifeTap),
+            "elated" | "elt" => Some(Self::Elated),
+            "reaper" | "rpr" => Some(Self::Reaper),
+            "chainreaction" | "chr" => Some(Self::ChainReaction),
+            "blightphoenix" | "bph" => Some(Self::BlightPhoenix),
+            "cloudkill" | "clk" => Some(Self::CloudKill),
+            _ => None,
+        }
+    }
+}
+
+/// Entry in the active kill-skill and action-skill buff strip rendered above the XP bar
+/// (Wave 20 #3; **UNVERIFIED** host HUD stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct HudBuffIconEntry {
+    pub skill: HudBuffSkillKind,
+    pub label: String,
+    pub remaining_frac_01: f32,
+    pub stacks: u32,
+    pub rank: u32,
+    pub is_active: bool,
+}
+
+impl HudBuffIconEntry {
+    /// Creates an active buff icon entry with sanitized `remaining_frac_01`.
+    pub fn new(skill: HudBuffSkillKind, remaining_frac_01: f32, stacks: u32, rank: u32) -> Self {
+        let rem = clamp_unit_or_zero(remaining_frac_01);
+        Self {
+            skill,
+            label: skill.display_name().to_string(),
+            remaining_frac_01: rem,
+            stacks,
+            rank,
+            is_active: rem > 0.0,
+        }
+    }
+
+    /// Overrides the sanitized label string.
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = sanitize_hud_token_text(&label.into(), HUD_BUFF_LABEL_MAX_CHARS);
+        self
+    }
+
+    /// Explicitly toggles active visibility.
+    pub fn with_active(mut self, active: bool) -> Self {
+        self.is_active = active;
+        self
+    }
+
+    /// Returns `true` when this buff is active with finite positive remaining fraction.
+    pub fn is_visible(&self) -> bool {
+        self.is_active && self.remaining_frac_01.is_finite() && self.remaining_frac_01 > 0.0
+    }
+
+    /// Returns a sanitized copy with clamped `remaining_frac_01` and bounded label.
+    pub fn sanitized(&self) -> Self {
+        let rem = clamp_unit_or_zero(self.remaining_frac_01);
+        Self {
+            skill: self.skill,
+            label: sanitize_hud_token_text(&self.label, HUD_BUFF_LABEL_MAX_CHARS),
+            remaining_frac_01: rem,
+            stacks: self.stacks,
+            rank: self.rank,
+            is_active: self.is_active && rem > 0.0,
+        }
+    }
+
+    /// Compact stack/rank badge text rendered on the icon corner (`xN` when `stacks > 1`, else
+    /// `RN` when `rank > 0`; **UNVERIFIED** host format).
+    pub fn badge_text(&self) -> Option<String> {
+        if self.stacks > 1 {
+            Some(format!("X{}", self.stacks.min(99)))
+        } else if self.rank > 0 {
+            Some(format!("R{}", self.rank.min(99)))
+        } else {
+            None
+        }
+    }
+}
+
+/// Builds the BL2-style hexagonal/square kill-skill & action-skill buff icon strip positioned
+/// above the bottom-center XP bar, capped at [`MAX_HUD_BUFF_ICONS`]
+/// (Wave 20 #3; **UNVERIFIED** host HUD stand-in).
+pub fn rects_skill_buff_strip(width: u32, height: u32, buffs: &[HudBuffIconEntry]) -> Vec<Rect> {
+    let mut out = Vec::new();
+    push_skill_buff_strip_into(&mut out, width, height, buffs);
+    out
+}
+
+fn push_skill_buff_strip_into(
+    out: &mut Vec<Rect>,
+    width: u32,
+    height: u32,
+    buffs: &[HudBuffIconEntry],
+) {
+    if width < 4 || height < 4 || buffs.is_empty() {
+        return;
+    }
+    let visible: Vec<HudBuffIconEntry> = buffs
+        .iter()
+        .filter(|b| b.is_visible())
+        .take(MAX_HUD_BUFF_ICONS)
+        .map(HudBuffIconEntry::sanitized)
+        .collect();
+    if visible.is_empty() {
+        return;
+    }
+
+    let (w, h) = (width as f32, height as f32);
+    let vp_scale = (h / 720.0).clamp(0.55, 1.5);
+    let tile_size = (42.0 * vp_scale).round().clamp(24.0, 62.0);
+    let gap = (8.0 * vp_scale).round().max(3.0);
+    let count = visible.len() as f32;
+    let total_w = tile_size * count + gap * (count - 1.0);
+    let start_x = ((w - total_w) * 0.5).max(4.0);
+    // Anchored cleanly above the bottom-center XP bar (`y0 ~ 0.915 * h`).
+    let tile_y1 = (h * 0.892).min(h - 6.0).max(tile_size + 2.0);
+    let tile_y0 = (tile_y1 - tile_size).max(2.0);
+    let chamfer = (5.0 * vp_scale).round().clamp(2.0, 8.0);
+    let fill_h = (5.0 * vp_scale).round().clamp(3.0, 8.0);
+    let tag_scale = (1.15 * vp_scale).clamp(0.85, 1.6);
+    let badge_scale = (0.9 * vp_scale).clamp(0.75, 1.25);
+
+    let start_len = out.len();
+    for (idx, buff) in visible.iter().enumerate() {
+        if out.len().saturating_sub(start_len) >= HUD_BUFF_STRIP_MAX_RECTS {
+            break;
+        }
+        let x0 = start_x + (idx as f32) * (tile_size + gap);
+        let x1 = x0 + tile_size;
+        let accent = buff.skill.accent_srgb();
+
+        // Chamfered hexagonal/square BL2-style buff tile backing (3 overlapping rects).
+        out.push(Rect::new(x0 + chamfer, tile_y0, x1 - chamfer, tile_y1, BUFF_TILE_BG));
+        out.push(Rect::new(x0, tile_y0 + chamfer, x1, tile_y1 - chamfer, BUFF_TILE_BG));
+        // Outer accent frame bars emphasizing top/sides/bottom without covering chamfered corners.
+        out.push(Rect::new(x0 + chamfer, tile_y0, x1 - chamfer, tile_y0 + 2.0, accent));
+        out.push(Rect::new(x0 + chamfer, tile_y1 - 1.5, x1 - chamfer, tile_y1, accent));
+        out.push(Rect::new(x0, tile_y0 + chamfer, x0 + 2.0, tile_y1 - chamfer, accent));
+        out.push(Rect::new(x1 - 2.0, tile_y0 + chamfer, x1, tile_y1 - chamfer, accent));
+
+        // Centered 3-character skill glyph tag (`WRK`, `ACC`, `INR`, ...).
+        let tag = buff.skill.short_tag();
+        let tw = text_width_5x7(tag, tag_scale);
+        let th = 7.0 * tag_scale;
+        let tx = x0 + (tile_size - tw) * 0.5;
+        let ty = tile_y0 + ((tile_size - fill_h - 4.0 * vp_scale) - th) * 0.5 + 1.0;
+        push_shadowed_bitmap_text(out, tx, ty, tag_scale, tag, BUFF_ICON_TEXT);
+
+        // Live `remaining_frac_01` timer drain bar along bottom interior of the tile.
+        let bar_x0 = x0 + 4.0 * vp_scale;
+        let bar_x1 = x1 - 4.0 * vp_scale;
+        let bar_w = (bar_x1 - bar_x0).max(2.0);
+        let bar_y1 = tile_y1 - 3.0 * vp_scale;
+        let bar_y0 = bar_y1 - fill_h;
+        out.push(Rect::new(bar_x0, bar_y0, bar_x1, bar_y1, BUFF_TILE_TRACK));
+        let rem = buff.remaining_frac_01.clamp(0.0, 1.0);
+        if rem > 0.0 {
+            out.push(Rect::new(bar_x0, bar_y0, bar_x0 + bar_w * rem, bar_y1, accent));
+        }
+
+        // Stack/rank badge pill on the top-right corner (`x3`, `R5`).
+        if let Some(badge) = buff.badge_text() {
+            let bw = text_width_5x7(&badge, badge_scale) + 4.0 * vp_scale;
+            let bh = 7.0 * badge_scale + 3.0 * vp_scale;
+            let bx1 = x1 + 2.0 * vp_scale;
+            let bx0 = bx1 - bw;
+            let by0 = (tile_y0 - 3.0 * vp_scale).max(0.0);
+            let by1 = by0 + bh;
+            out.push(Rect::new(bx0, by0, bx1, by1, BUFF_BADGE_BG));
+            push_frame_outline(out, bx0, by0, bx1, by1, 1.0, accent);
+            push_bitmap_text(
+                out,
+                bx0 + 2.0 * vp_scale,
+                by0 + 1.5 * vp_scale,
+                badge_scale,
+                &badge,
+                BUFF_BADGE_TEXT,
+            );
+        }
+    }
+
+    if out.len().saturating_sub(start_len) > HUD_BUFF_STRIP_MAX_RECTS {
+        out.truncate(start_len + HUD_BUFF_STRIP_MAX_RECTS);
+    }
+    clamp_rects_from(out, start_len, w, h);
+}
+
+/// Smooth XP bar gain delta pulse state highlighting recently gained XP chunks and triggering a
+/// golden flash when crossing a level-up threshold (Wave 20 #3; **UNVERIFIED** host HUD stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct XpBarGainPulse {
+    pub prev_xp_frac_01: f32,
+    pub curr_xp_frac_01: f32,
+    pub last_xp_gain: u32,
+    pub age_sec: f32,
+    pub duration_sec: f32,
+    pub level_up_flash_age_sec: f32,
+    pub level_up_flash_duration_sec: f32,
+    pub level_up_active: bool,
+    pub new_level: u32,
+}
+
+impl Default for XpBarGainPulse {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl XpBarGainPulse {
+    /// Creates an idle XP bar gain pulse state.
+    pub fn new() -> Self {
+        Self {
+            prev_xp_frac_01: 0.0,
+            curr_xp_frac_01: 0.0,
+            last_xp_gain: 0,
+            age_sec: XP_PULSE_DURATION_SEC,
+            duration_sec: XP_PULSE_DURATION_SEC,
+            level_up_flash_age_sec: XP_LEVEL_UP_FLASH_DURATION_SEC,
+            level_up_flash_duration_sec: XP_LEVEL_UP_FLASH_DURATION_SEC,
+            level_up_active: false,
+            new_level: 1,
+        }
+    }
+
+    /// Triggers a smooth delta pulse from `prev_frac` to `new_frac`, optionally firing the golden
+    /// level-up threshold flash when `crossed_level_up` is true.
+    pub fn trigger_gain(
+        &mut self,
+        prev_frac: f32,
+        new_frac: f32,
+        xp_amount: u32,
+        crossed_level_up: bool,
+        new_level: u32,
+    ) {
+        let p = clamp_unit_or_zero(prev_frac);
+        let c = clamp_unit_or_zero(new_frac);
+        self.prev_xp_frac_01 = if crossed_level_up { 0.0 } else { p.min(c) };
+        self.curr_xp_frac_01 = c;
+        self.last_xp_gain = xp_amount;
+        self.age_sec = 0.0;
+        self.duration_sec = if self.duration_sec.is_finite() && self.duration_sec > 0.0 {
+            self.duration_sec
+        } else {
+            XP_PULSE_DURATION_SEC
+        };
+        if crossed_level_up {
+            self.level_up_active = true;
+            self.level_up_flash_age_sec = 0.0;
+            self.level_up_flash_duration_sec = if self.level_up_flash_duration_sec.is_finite()
+                && self.level_up_flash_duration_sec > 0.0
+            {
+                self.level_up_flash_duration_sec
+            } else {
+                XP_LEVEL_UP_FLASH_DURATION_SEC
+            };
+            self.new_level = new_level.max(1);
+        }
+    }
+
+    /// Advances pulse and golden level-up flash timers with NaN/negative/hitch `dt` guards.
+    pub fn step(&mut self, dt_sec: f32) {
+        if !self.duration_sec.is_finite() || self.duration_sec <= 0.0 {
+            self.duration_sec = XP_PULSE_DURATION_SEC;
+        }
+        if !self.level_up_flash_duration_sec.is_finite()
+            || self.level_up_flash_duration_sec <= 0.0
+        {
+            self.level_up_flash_duration_sec = XP_LEVEL_UP_FLASH_DURATION_SEC;
+        }
+        if !self.age_sec.is_finite() || self.age_sec < 0.0 {
+            self.age_sec = self.duration_sec;
+        }
+        if !self.level_up_flash_age_sec.is_finite() || self.level_up_flash_age_sec < 0.0 {
+            self.level_up_flash_age_sec = self.level_up_flash_duration_sec;
+            self.level_up_active = false;
+        }
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return;
+        }
+        let dt = dt_sec.min(BOSS_BAR_MAX_DT_SEC);
+        self.age_sec = (self.age_sec + dt).min(self.duration_sec);
+        if self.level_up_active {
+            self.level_up_flash_age_sec =
+                (self.level_up_flash_age_sec + dt).min(self.level_up_flash_duration_sec);
+            if self.level_up_flash_age_sec >= self.level_up_flash_duration_sec {
+                self.level_up_active = false;
+            }
+        }
+    }
+
+    /// Smooth quadratic ease-out intensity (`1.0 -> 0.0`) for the recent XP gain delta highlight
+    /// (**UNVERIFIED** decay curve).
+    pub fn pulse_intensity(&self) -> f32 {
+        if self.last_xp_gain == 0
+            || !self.age_sec.is_finite()
+            || !self.duration_sec.is_finite()
+            || self.duration_sec <= 0.0
+            || self.age_sec >= self.duration_sec
+        {
+            return 0.0;
+        }
+        let t = (self.age_sec / self.duration_sec).clamp(0.0, 1.0);
+        let inv = 1.0 - t;
+        inv * inv
+    }
+
+    /// Smooth golden flash intensity (`1.0 -> 0.0`) when crossing a level-up threshold
+    /// (**UNVERIFIED** decay curve).
+    pub fn level_up_flash_intensity(&self) -> f32 {
+        if !self.level_up_active
+            || !self.level_up_flash_age_sec.is_finite()
+            || !self.level_up_flash_duration_sec.is_finite()
+            || self.level_up_flash_duration_sec <= 0.0
+            || self.level_up_flash_age_sec >= self.level_up_flash_duration_sec
+        {
+            return 0.0;
+        }
+        let t = (self.level_up_flash_age_sec / self.level_up_flash_duration_sec).clamp(0.0, 1.0);
+        let inv = 1.0 - t;
+        inv * inv
+    }
+
+    /// Returns `true` while either the XP chunk pulse or golden level-up flash is visible.
+    pub fn is_active(&self) -> bool {
+        self.pulse_intensity() > 0.0 || self.level_up_flash_intensity() > 0.0
+    }
+
+    /// Clamped `[start, end]` chunk fraction on `0.0..=1.0` highlighted by the pulse.
+    pub fn chunk_span(&self) -> (f32, f32) {
+        let end = clamp_unit_or_zero(self.curr_xp_frac_01);
+        let start = if self.prev_xp_frac_01.is_finite() { self.prev_xp_frac_01.clamp(0.0, end) } else { 0.0 };
+        (start, end)
+    }
+
+    /// Returns a sanitized copy with finite clamped fields.
+    pub fn sanitized(&self) -> Self {
+        let (start, end) = self.chunk_span();
+        let dur = if self.duration_sec.is_finite() && self.duration_sec > 0.0 {
+            self.duration_sec
+        } else {
+            XP_PULSE_DURATION_SEC
+        };
+        let lu_dur = if self.level_up_flash_duration_sec.is_finite()
+            && self.level_up_flash_duration_sec > 0.0
+        {
+            self.level_up_flash_duration_sec
+        } else {
+            XP_LEVEL_UP_FLASH_DURATION_SEC
+        };
+        Self {
+            prev_xp_frac_01: start,
+            curr_xp_frac_01: end,
+            last_xp_gain: self.last_xp_gain,
+            age_sec: if self.age_sec.is_finite() {
+                self.age_sec.clamp(0.0, dur)
+            } else {
+                dur
+            },
+            duration_sec: dur,
+            level_up_flash_age_sec: if self.level_up_flash_age_sec.is_finite() {
+                self.level_up_flash_age_sec.clamp(0.0, lu_dur)
+            } else {
+                lu_dur
+            },
+            level_up_flash_duration_sec: lu_dur,
+            level_up_active: self.level_up_active,
+            new_level: self.new_level.max(1),
+        }
+    }
+}
+
+/// Builds bottom-center XP bar gain pulse rectangles (and golden level-up flash when crossing a
+/// level-up threshold) (Wave 20 #3; **UNVERIFIED** host HUD stand-in).
+pub fn rects_xp_bar_gain_pulse(width: u32, height: u32, pulse: &XpBarGainPulse) -> Vec<Rect> {
+    let mut out = Vec::new();
+    push_xp_bar_gain_pulse_into(&mut out, width, height, pulse);
+    out
+}
+
+fn push_xp_bar_gain_pulse_into(
+    out: &mut Vec<Rect>,
+    width: u32,
+    height: u32,
+    pulse: &XpBarGainPulse,
+) {
+    if width < 4 || height < 4 {
+        return;
+    }
+    let clean = pulse.sanitized();
+    let pulse_i = clean.pulse_intensity();
+    let flash_i = clean.level_up_flash_intensity();
+    if pulse_i <= 0.0 && flash_i <= 0.0 {
+        return;
+    }
+
+    let (w, h) = (width as f32, height as f32);
+    let vp_scale = (h / 720.0).clamp(0.55, 1.5);
+    let bar_w = (w * 0.42).clamp(220.0 * vp_scale, 640.0 * vp_scale).min(w - 16.0).max(2.0);
+    let bar_h = (10.0 * vp_scale).round().clamp(5.0, 16.0);
+    let x0 = ((w - bar_w) * 0.5).max(0.0);
+    let x1 = x0 + bar_w;
+    let y0 = (h * 0.918).min(h - bar_h - 4.0).max(2.0);
+    let y1 = y0 + bar_h;
+    let start_len = out.len();
+
+    // Base XP bar track + border.
+    out.push(Rect::new(x0, y0, x1, y1, XP_BAR_TRACK_BG));
+    let border_col = if flash_i > 0.0 {
+        [
+            XP_BAR_LEVEL_BORDER_RGB[0],
+            XP_BAR_LEVEL_BORDER_RGB[1],
+            XP_BAR_LEVEL_BORDER_RGB[2],
+            scale_alpha(250, 0.5 + 0.5 * flash_i),
+        ]
+    } else {
+        XP_BAR_BORDER
+    };
+    push_frame_outline(out, x0, y0, x1, y1, 1.0, border_col);
+
+    // Current XP fill.
+    let (span_start, span_end) = clean.chunk_span();
+    if span_end > 0.0 {
+        out.push(Rect::new(x0, y0 + 1.0, x0 + bar_w * span_end, y1 - 1.0, XP_BAR_FILL_CYAN));
+    }
+
+    // Highlighted recently gained XP chunk pulse with smooth decay.
+    if pulse_i > 0.0 {
+        let p_alpha = scale_alpha(245, pulse_i);
+        if p_alpha > 0 && span_end > span_start {
+            out.push(Rect::new(
+                x0 + bar_w * span_start,
+                y0,
+                x0 + bar_w * span_end,
+                y1,
+                [XP_BAR_PULSE_RGB[0], XP_BAR_PULSE_RGB[1], XP_BAR_PULSE_RGB[2], p_alpha],
+            ));
+        }
+        // Subtle expanding white-cyan shimmer line above the gained chunk.
+        let glow_h = (2.0 * vp_scale).max(1.0);
+        let glow_a = scale_alpha(180, pulse_i);
+        if glow_a > 0 && span_end > span_start {
+            out.push(Rect::new(
+                x0 + bar_w * span_start,
+                (y0 - glow_h - 1.0).max(0.0),
+                x0 + bar_w * span_end,
+                (y0 - 1.0).max(0.0),
+                [XP_BAR_PULSE_RGB[0], XP_BAR_PULSE_RGB[1], XP_BAR_PULSE_RGB[2], glow_a],
+            ));
+        }
+    }
+
+    // Golden flash across the entire XP bar when crossing a level-up threshold.
+    if flash_i > 0.0 {
+        let flash_a = scale_alpha(235, flash_i);
+        if flash_a > 0 {
+            out.push(Rect::new(
+                x0,
+                y0,
+                x1,
+                y1,
+                [
+                    XP_BAR_LEVEL_FLASH_RGB[0],
+                    XP_BAR_LEVEL_FLASH_RGB[1],
+                    XP_BAR_LEVEL_FLASH_RGB[2],
+                    flash_a,
+                ],
+            ));
+            let halo = (3.0 * vp_scale).max(1.0);
+            let halo_a = scale_alpha(150, flash_i);
+            if halo_a > 0 {
+                let halo_col = [XP_BAR_LEVEL_BORDER_RGB[0], XP_BAR_LEVEL_BORDER_RGB[1], XP_BAR_LEVEL_BORDER_RGB[2], halo_a];
+                push_frame_outline(out, (x0 - halo).max(0.0), (y0 - halo).max(0.0), (x1 + halo).min(w), (y1 + halo).min(h), 1.5, halo_col);
+            }
+            let badge_scale = (1.15 * vp_scale).clamp(0.85, 1.5);
+            let label = format!("LVL {}", clean.new_level);
+            let lw = text_width_5x7(&label, badge_scale);
+            let lh = 7.0 * badge_scale;
+            let lx = (x1 - lw).max(x0);
+            let ly = (y0 - lh - 4.0 * vp_scale).max(0.0);
+            push_shadowed_bitmap_text(
+                out,
+                lx,
+                ly,
+                badge_scale,
+                &label,
+                [
+                    XP_BAR_LEVEL_FLASH_RGB[0],
+                    XP_BAR_LEVEL_FLASH_RGB[1],
+                    XP_BAR_LEVEL_FLASH_RGB[2],
+                    scale_alpha(255, flash_i.max(0.35)),
+                ],
+            );
+        }
+    }
+
+    if out.len().saturating_sub(start_len) > XP_BAR_GAIN_PULSE_MAX_RECTS {
+        out.truncate(start_len + XP_BAR_GAIN_PULSE_MAX_RECTS);
+    }
+    clamp_rects_from(out, start_len, w, h);
 }
 
 #[cfg(test)]
