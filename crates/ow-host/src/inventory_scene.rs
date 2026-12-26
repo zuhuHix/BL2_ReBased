@@ -3156,6 +3156,594 @@ pub fn inspect_rarity_rim_lights_all() -> [InspectRimLight; 8] {
     ]
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Wave 25 #3: 3D Inventory Backdrop Slot-Focus Presets, Rarity Fill Interpolation & Orbit/Zoom Rig (UNVERIFIED)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Default exponential lerp rate (`1/s`) for rarity-tinted studio fill light interpolation (`UNVERIFIED`).
+pub const INVENTORY_BACKDROP_LIGHT_LERP_RATE: f32 = 8.0;
+/// Default exponential lerp rate (`1/s`) for [`InventoryBackdropRig`] slot-focus camera framing (`UNVERIFIED`).
+pub const INVENTORY_BACKDROP_FOCUS_LERP_RATE: f32 = 9.5;
+/// Convergence threshold for [`InventoryBackdropLightRig`] channel deltas (`UNVERIFIED`).
+pub const INVENTORY_BACKDROP_LIGHT_SETTLE_EPS: f32 = 0.001;
+
+/// Camera-framing presets for Borderlands 2's 3D Inventory backdrop by equipment slot
+/// (**UNVERIFIED** clean-room host UX tuning).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum EquipSlotFocus {
+    Weapon,
+    Shield,
+    ClassMod,
+    Grenade,
+    Relic,
+    #[default]
+    BackpackOverview,
+}
+
+impl EquipSlotFocus {
+    /// All six 3D Inventory backdrop camera-framing presets in UI cycle order.
+    pub const ALL: [Self; 6] = [
+        Self::Weapon,
+        Self::Shield,
+        Self::ClassMod,
+        Self::Grenade,
+        Self::Relic,
+        Self::BackpackOverview,
+    ];
+
+    /// Short human-readable label for UI hints (`UNVERIFIED`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Weapon => "Weapon",
+            Self::Shield => "Shield",
+            Self::ClassMod => "Class Mod",
+            Self::Grenade => "Grenade",
+            Self::Relic => "Relic",
+            Self::BackpackOverview => "Backpack Overview",
+        }
+    }
+
+    /// Parses a slot identifier case-insensitively, defaulting to [`Self::BackpackOverview`].
+    pub fn from_slot_name(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().replace([' ', '-', '_'], "").as_str() {
+            "weapon" | "weapons" | "gun" | "guns" | "equippedweapon" => Self::Weapon,
+            "shield" | "shields" => Self::Shield,
+            "classmod" | "com" | "class" => Self::ClassMod,
+            "grenade" | "grenades" | "grenademod" => Self::Grenade,
+            "relic" | "relics" | "artifact" => Self::Relic,
+            _ => Self::BackpackOverview,
+        }
+    }
+
+    /// Smooth target framing pose for this equipment slot (`UNVERIFIED` clean-room host tuning).
+    /// Every angle, zoom, and NDC center offset lies strictly inside [`InspectOrbitController`]
+    /// bounds (`yaw` in `[0, 360)`, `pitch` in `[-70, 70]`, `zoom` in `[0.55, 2.2]`, `ndc` in `[-0.9, 0.9]`).
+    pub const fn target_pose(self) -> InspectPresetPose {
+        match self {
+            Self::Weapon => InspectPresetPose {
+                yaw_deg: 24.0,
+                pitch_deg: -6.0,
+                zoom: 1.38,
+                center_offset_ndc: [0.18, -0.02],
+            },
+            Self::Shield => InspectPresetPose {
+                yaw_deg: 342.0,
+                pitch_deg: 4.0,
+                zoom: 1.32,
+                center_offset_ndc: [0.24, 0.08],
+            },
+            Self::ClassMod => InspectPresetPose {
+                yaw_deg: 12.0,
+                pitch_deg: -2.0,
+                zoom: 1.46,
+                center_offset_ndc: [0.20, 0.06],
+            },
+            Self::Grenade => InspectPresetPose {
+                yaw_deg: 326.0,
+                pitch_deg: 10.0,
+                zoom: 1.54,
+                center_offset_ndc: [0.22, -0.06],
+            },
+            Self::Relic => InspectPresetPose {
+                yaw_deg: 38.0,
+                pitch_deg: -10.0,
+                zoom: 1.62,
+                center_offset_ndc: [0.16, 0.10],
+            },
+            Self::BackpackOverview => InspectPresetPose {
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+                zoom: INSPECT_ORBIT_ZOOM_DEFAULT,
+                center_offset_ndc: [0.0, 0.0],
+            },
+        }
+    }
+
+    /// Advances to the next equipment-slot framing preset in cycle order.
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Weapon => Self::Shield,
+            Self::Shield => Self::ClassMod,
+            Self::ClassMod => Self::Grenade,
+            Self::Grenade => Self::Relic,
+            Self::Relic => Self::BackpackOverview,
+            Self::BackpackOverview => Self::Weapon,
+        }
+    }
+
+    /// Steps backward to the previous equipment-slot framing preset in cycle order.
+    pub const fn prev(self) -> Self {
+        match self {
+            Self::Weapon => Self::BackpackOverview,
+            Self::Shield => Self::Weapon,
+            Self::ClassMod => Self::Shield,
+            Self::Grenade => Self::ClassMod,
+            Self::Relic => Self::Grenade,
+            Self::BackpackOverview => Self::Relic,
+        }
+    }
+}
+
+fn lerp_f32_finite(a: f32, b: f32, t: f32, fallback: f32) -> f32 {
+    if !t.is_finite() {
+        return if a.is_finite() { a } else { fallback };
+    }
+    let tc = t.clamp(0.0, 1.0);
+    let safe_a = if a.is_finite() { a } else { fallback };
+    let safe_b = if b.is_finite() { b } else { fallback };
+    let out = safe_a + (safe_b - safe_a) * tc;
+    if out.is_finite() { out } else { fallback }
+}
+
+fn lerp_rgb_finite(a: [f32; 3], b: [f32; 3], t: f32, fallback: [f32; 3]) -> [f32; 3] {
+    [
+        lerp_f32_finite(a[0], b[0], t, fallback[0]).max(0.0),
+        lerp_f32_finite(a[1], b[1], t, fallback[1]).max(0.0),
+        lerp_f32_finite(a[2], b[2], t, fallback[2]).max(0.0),
+    ]
+}
+
+/// Interpolable rarity-tinted studio fill, bounce, rim, and backdrop light snapshot for the 3D
+/// Inventory backdrop (**UNVERIFIED** clean-room host palette).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InventoryBackdropLightState {
+    /// Linear RGB * brightness for upper/softbox studio fill light (rarity-tinted).
+    pub fill_color: [f32; 3],
+    /// Linear RGB * brightness for lower studio bounce light.
+    pub bounce_color: [f32; 3],
+    /// Linear RGB rarity silhouette rim highlight colour.
+    pub rim_color: [f32; 3],
+    /// Rim highlight blend strength in `0.0..=1.0`.
+    pub rim_strength: f32,
+    /// Subtle dark studio backdrop vignette tint in `0.0..=1.0`.
+    pub backdrop_tint: [f32; 3],
+    /// Studio exposure multiplier (`> 0.0`).
+    pub exposure: f32,
+}
+
+impl Default for InventoryBackdropLightState {
+    fn default() -> Self {
+        Self::from_rarity_tier(InspectRarityTier::Common)
+    }
+}
+
+impl InventoryBackdropLightState {
+    /// Builds a studio backdrop lighting snapshot for one of the 7 canonical [`InspectRarityTier`]s.
+    pub fn from_rarity_tier(tier: InspectRarityTier) -> Self {
+        let preset = inspect_studio_lighting_preset(tier);
+        let rim = inspect_rarity_rim_light(tier.label());
+        Self {
+            fill_color: preset.fill_color,
+            bounce_color: preset.bounce_color,
+            rim_color: rim.color,
+            rim_strength: rim.intensity,
+            backdrop_tint: rim.backdrop_tint,
+            exposure: preset.exposure,
+        }
+    }
+
+    /// Builds a studio backdrop lighting snapshot for any of the 8 BL2 rarity names (including
+    /// `"Seraph"` / `"Pink"`), falling back cleanly to `"Common"` (`UNVERIFIED`).
+    pub fn from_rarity_name(rarity_name: &str) -> Self {
+        let tier = InspectRarityTier::from_rarity_name(rarity_name);
+        let rim = inspect_rarity_rim_light(rarity_name);
+        let preset = inspect_studio_lighting_preset(tier);
+        // Subtle rarity-tinted studio fill blending the base cool softbox toward the exact 8-tier rim
+        // colour so Seraph / Pink distinguishes smoothly from E-Tech / Magenta as well.
+        let base_fill = [0.38_f32, 0.48, 0.62];
+        let tint_weight = if rim.rarity_label == "Seraph" {
+            0.29_f32
+        } else {
+            // Recompute canonical fill_color weight from preset directly to stay exact for the 7 tiers.
+            return Self {
+                fill_color: preset.fill_color,
+                bounce_color: preset.bounce_color,
+                rim_color: rim.color,
+                rim_strength: rim.intensity,
+                backdrop_tint: rim.backdrop_tint,
+                exposure: preset.exposure,
+            };
+        };
+        let inv = 1.0 - tint_weight;
+        Self {
+            fill_color: [
+                base_fill[0] * inv + rim.color[0] * tint_weight,
+                base_fill[1] * inv + rim.color[1] * tint_weight,
+                base_fill[2] * inv + rim.color[2] * tint_weight,
+            ],
+            bounce_color: preset.bounce_color,
+            rim_color: rim.color,
+            rim_strength: rim.intensity,
+            backdrop_tint: rim.backdrop_tint,
+            exposure: preset.exposure,
+        }
+    }
+
+    /// Finite-guarded linear interpolation from `self` toward `target` by `t` (clamped to `[0.0, 1.0]`).
+    pub fn lerp(&self, target: &Self, t: f32) -> Self {
+        let def = Self::default();
+        Self {
+            fill_color: lerp_rgb_finite(self.fill_color, target.fill_color, t, def.fill_color),
+            bounce_color: lerp_rgb_finite(
+                self.bounce_color,
+                target.bounce_color,
+                t,
+                def.bounce_color,
+            ),
+            rim_color: lerp_rgb_finite(self.rim_color, target.rim_color, t, def.rim_color),
+            rim_strength: lerp_f32_finite(
+                self.rim_strength,
+                target.rim_strength,
+                t,
+                def.rim_strength,
+            )
+            .clamp(0.0, 1.0),
+            backdrop_tint: lerp_rgb_finite(
+                self.backdrop_tint,
+                target.backdrop_tint,
+                t,
+                def.backdrop_tint,
+            ),
+            exposure: lerp_f32_finite(self.exposure, target.exposure, t, def.exposure).max(0.01),
+        }
+    }
+
+    /// Maximum per-channel absolute difference against `other`, or `f32::INFINITY` if non-finite.
+    pub fn max_delta(&self, other: &Self) -> f32 {
+        if !self.is_finite() || !other.is_finite() {
+            return f32::INFINITY;
+        }
+        let mut m = (self.rim_strength - other.rim_strength)
+            .abs()
+            .max((self.exposure - other.exposure).abs());
+        for k in 0..3 {
+            m = m
+                .max((self.fill_color[k] - other.fill_color[k]).abs())
+                .max((self.bounce_color[k] - other.bounce_color[k]).abs())
+                .max((self.rim_color[k] - other.rim_color[k]).abs())
+                .max((self.backdrop_tint[k] - other.backdrop_tint[k]).abs());
+        }
+        m
+    }
+
+    /// True when every channel is finite and within valid studio lighting bounds.
+    pub fn is_finite(&self) -> bool {
+        let valid_rgb = |c: [f32; 3]| c.iter().all(|v| v.is_finite() && *v >= 0.0);
+        let valid_tint = |c: [f32; 3]| c.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v));
+        valid_rgb(self.fill_color)
+            && valid_rgb(self.bounce_color)
+            && valid_tint(self.rim_color)
+            && valid_tint(self.backdrop_tint)
+            && self.rim_strength.is_finite()
+            && (0.0..=1.0).contains(&self.rim_strength)
+            && self.exposure.is_finite()
+            && self.exposure > 0.0
+    }
+
+    /// Converts this interpolated studio state into a host [`Lighting`] aligned to the camera basis
+    /// `(cam_fwd, cam_right, cam_up)`, falling back cleanly on degenerate/non-finite basis vectors.
+    pub fn to_lighting(&self, cam_fwd: [f64; 3], cam_right: [f64; 3], cam_up: [f64; 3]) -> Lighting {
+        let preset = inspect_studio_lighting_preset_for_basis(
+            cam_fwd,
+            cam_right,
+            cam_up,
+            InspectRarityTier::Common,
+        );
+        let safe = if self.is_finite() { *self } else { Self::default() };
+        Lighting {
+            sun_direction: preset.key_direction,
+            sun: preset.key_color,
+            sky_upper: safe.fill_color,
+            sky_lower: safe.bounce_color,
+            exposure: safe.exposure,
+            fog: FogParams::disabled(),
+        }
+        .with_rim_color(Some(safe.rim_color))
+    }
+}
+
+/// Smooth frame-rate-independent rarity-tinted studio fill/rim/backdrop light interpolator for the
+/// 3D Inventory backdrop (**UNVERIFIED** clean-room host UX tuning).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InventoryBackdropLightRig {
+    current: InventoryBackdropLightState,
+    target: InventoryBackdropLightState,
+    lerp_rate: f32,
+    transitioning: bool,
+}
+
+impl Default for InventoryBackdropLightRig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InventoryBackdropLightRig {
+    /// Creates a resting studio light rig initialized to `"Common"`.
+    pub fn new() -> Self {
+        let state = InventoryBackdropLightState::default();
+        Self {
+            current: state,
+            target: state,
+            lerp_rate: INVENTORY_BACKDROP_LIGHT_LERP_RATE,
+            transitioning: false,
+        }
+    }
+
+    /// Overrides the exponential lerp rate (`1/s`, clamped to `[0.5, 60.0]`; non-finite ignored).
+    pub fn with_lerp_rate(mut self, rate: f32) -> Self {
+        if rate.is_finite() {
+            self.lerp_rate = rate.clamp(0.5, 60.0);
+        }
+        self
+    }
+
+    /// Smoothly transitions studio fill/rim/backdrop tint toward `rarity_name`.
+    pub fn set_target_rarity(&mut self, rarity_name: &str) {
+        self.target = InventoryBackdropLightState::from_rarity_name(rarity_name);
+        self.transitioning = self.current.max_delta(&self.target) > INVENTORY_BACKDROP_LIGHT_SETTLE_EPS;
+    }
+
+    /// Smoothly transitions studio fill/rim/backdrop tint toward `tier`.
+    pub fn set_target_tier(&mut self, tier: InspectRarityTier) {
+        self.target = InventoryBackdropLightState::from_rarity_tier(tier);
+        self.transitioning = self.current.max_delta(&self.target) > INVENTORY_BACKDROP_LIGHT_SETTLE_EPS;
+    }
+
+    /// Immediately snaps studio fill/rim/backdrop tint to `rarity_name` with no delay.
+    pub fn set_target_immediate(&mut self, rarity_name: &str) {
+        let state = InventoryBackdropLightState::from_rarity_name(rarity_name);
+        self.current = state;
+        self.target = state;
+        self.transitioning = false;
+    }
+
+    /// Advances smooth exponential interpolation by `dt_sec` seconds. Returns `false` without
+    /// mutating state if `dt_sec` is non-finite or `<= 0.0`.
+    pub fn step(&mut self, dt_sec: f32) -> bool {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return false;
+        }
+        if !self.transitioning {
+            return true;
+        }
+        let dt = f64::from(dt_sec.min(INSPECT_ORBIT_MAX_DT_SEC));
+        let alpha = (1.0 - exp_f64(-f64::from(self.lerp_rate).max(0.5) * dt)) as f32;
+        if self.current.max_delta(&self.target) <= INVENTORY_BACKDROP_LIGHT_SETTLE_EPS {
+            self.current = self.target;
+            self.transitioning = false;
+            return true;
+        }
+        let next = self.current.lerp(&self.target, alpha);
+        if next.max_delta(&self.target) <= INVENTORY_BACKDROP_LIGHT_SETTLE_EPS {
+            self.current = self.target;
+            self.transitioning = false;
+        } else {
+            self.current = next;
+        }
+        true
+    }
+
+    pub fn current(&self) -> InventoryBackdropLightState {
+        self.current
+    }
+
+    pub fn target(&self) -> InventoryBackdropLightState {
+        self.target
+    }
+
+    pub fn is_transitioning(&self) -> bool {
+        self.transitioning
+    }
+
+    pub fn is_finite(&self) -> bool {
+        self.current.is_finite()
+            && self.target.is_finite()
+            && self.lerp_rate.is_finite()
+            && self.lerp_rate > 0.0
+    }
+}
+
+/// Unified 3D Inventory backdrop rig combining [`EquipSlotFocus`] camera-framing presets, smooth
+/// finite-guarded orbit/zoom inertia ([`InspectOrbitController`]), and rarity-tinted studio fill
+/// light interpolation ([`InventoryBackdropLightRig`]; **UNVERIFIED** clean-room host UX tuning).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InventoryBackdropRig {
+    focus: EquipSlotFocus,
+    current_pose: InspectPresetPose,
+    orbit: InspectOrbitController,
+    lights: InventoryBackdropLightRig,
+    lerp_rate: f32,
+    transitioning: bool,
+}
+
+impl Default for InventoryBackdropRig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InventoryBackdropRig {
+    /// Creates a resting rig settled at [`EquipSlotFocus::BackpackOverview`] with `"Common"` studio light.
+    pub fn new() -> Self {
+        let focus = EquipSlotFocus::BackpackOverview;
+        Self {
+            focus,
+            current_pose: focus.target_pose(),
+            orbit: InspectOrbitController::new().with_auto_turntable(false, 0.0, 4.0),
+            lights: InventoryBackdropLightRig::new(),
+            lerp_rate: INVENTORY_BACKDROP_FOCUS_LERP_RATE,
+            transitioning: false,
+        }
+    }
+
+    /// Overrides the exponential camera-focus transition rate (`1/s`, clamped to `[0.5, 60.0]`).
+    pub fn with_focus_lerp_rate(mut self, rate: f32) -> Self {
+        if rate.is_finite() {
+            self.lerp_rate = rate.clamp(0.5, 60.0);
+        }
+        self
+    }
+
+    /// Overrides the studio fill-light interpolation rate (`1/s`, clamped to `[0.5, 60.0]`).
+    pub fn with_light_lerp_rate(mut self, rate: f32) -> Self {
+        self.lights = self.lights.with_lerp_rate(rate);
+        self
+    }
+
+    /// Smoothly frames `slot` and resets manual orbit offset back toward zero inertia.
+    pub fn select_slot(&mut self, slot: EquipSlotFocus) {
+        self.focus = slot;
+        self.transitioning = true;
+        self.orbit.reset();
+    }
+
+    /// Immediately snaps framing to `slot` with zero manual orbit offset.
+    pub fn select_slot_immediate(&mut self, slot: EquipSlotFocus) {
+        self.focus = slot;
+        self.current_pose = slot.target_pose();
+        self.transitioning = false;
+        self.orbit.reset();
+    }
+
+    /// Applies finite-guarded interactive orbit drag over `dt_sec`. Rejects non-finite inputs or
+    /// negative `dt_sec` without mutating state.
+    pub fn apply_orbit_drag(
+        &mut self,
+        delta_yaw_deg: f32,
+        delta_pitch_deg: f32,
+        dt_sec: f32,
+    ) -> bool {
+        self.orbit.apply_drag_delta(delta_yaw_deg, delta_pitch_deg, dt_sec)
+    }
+
+    /// Applies a finite-guarded smooth zoom delta clamped strictly into `[0.55, 2.2]`.
+    pub fn apply_zoom_delta(&mut self, delta_zoom: f32) -> bool {
+        self.orbit.apply_zoom_delta(delta_zoom)
+    }
+
+    /// Smoothly interpolates rarity-tinted studio fill/rim/backdrop lighting toward `rarity_name`.
+    pub fn set_rarity(&mut self, rarity_name: &str) {
+        self.lights.set_target_rarity(rarity_name);
+    }
+
+    /// Immediately snaps rarity-tinted studio fill/rim/backdrop lighting to `rarity_name`.
+    pub fn set_rarity_immediate(&mut self, rarity_name: &str) {
+        self.lights.set_target_immediate(rarity_name);
+    }
+
+    /// Advances slot-focus camera framing, damped orbit/zoom smoothing, and rarity fill-light
+    /// interpolation by `dt_sec`. Returns `false` without mutating state when `dt_sec` is
+    /// non-finite or `<= 0.0`.
+    pub fn step(&mut self, dt_sec: f32) -> bool {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return false;
+        }
+        let dt = f64::from(dt_sec.min(INSPECT_ORBIT_MAX_DT_SEC));
+        if self.transitioning {
+            let alpha = (1.0 - exp_f64(-f64::from(self.lerp_rate).max(0.5) * dt)) as f32;
+            let target = self.focus.target_pose();
+            let dyaw = shortest_yaw_delta_deg(self.current_pose.yaw_deg, target.yaw_deg);
+            let dpitch = target.pitch_deg - self.current_pose.pitch_deg;
+            let dzoom = target.zoom - self.current_pose.zoom;
+            let dcx = target.center_offset_ndc[0] - self.current_pose.center_offset_ndc[0];
+            let dcy = target.center_offset_ndc[1] - self.current_pose.center_offset_ndc[1];
+
+            let max_err = dyaw
+                .abs()
+                .max(dpitch.abs())
+                .max(dzoom.abs() * 10.0)
+                .max(dcx.abs() * 10.0)
+                .max(dcy.abs() * 10.0);
+
+            if !max_err.is_finite() || max_err <= INSPECT_PRESET_SETTLE_EPS {
+                self.current_pose = target;
+                self.transitioning = false;
+            } else {
+                self.current_pose = InspectPresetPose {
+                    yaw_deg: wrap_orbit_yaw_deg(self.current_pose.yaw_deg + dyaw * alpha),
+                    pitch_deg: clamp_orbit_pitch_deg(self.current_pose.pitch_deg + dpitch * alpha),
+                    zoom: clamp_orbit_zoom(self.current_pose.zoom + dzoom * alpha),
+                    center_offset_ndc: [
+                        (self.current_pose.center_offset_ndc[0] + dcx * alpha).clamp(-0.9, 0.9),
+                        (self.current_pose.center_offset_ndc[1] + dcy * alpha).clamp(-0.9, 0.9),
+                    ],
+                };
+            }
+        }
+        self.orbit.step(dt_sec);
+        self.lights.step(dt_sec);
+        true
+    }
+
+    /// Returns finite-guarded combined [`InspectViewParams`] merging the active slot-focus framing
+    /// pose with smooth manual orbit yaw/pitch and zoom offsets.
+    pub fn effective_view_params(&self) -> InspectViewParams {
+        let yaw = wrap_orbit_yaw_deg(self.current_pose.yaw_deg + self.orbit.yaw_deg());
+        let pitch = clamp_orbit_pitch_deg(self.current_pose.pitch_deg + self.orbit.pitch_deg());
+        let zoom = clamp_orbit_zoom(self.current_pose.zoom * self.orbit.zoom());
+        let cx = if self.current_pose.center_offset_ndc[0].is_finite() {
+            self.current_pose.center_offset_ndc[0].clamp(-0.9, 0.9)
+        } else {
+            0.0
+        };
+        let cy = if self.current_pose.center_offset_ndc[1].is_finite() {
+            self.current_pose.center_offset_ndc[1].clamp(-0.9, 0.9)
+        } else {
+            0.0
+        };
+        InspectViewParams::new(yaw, pitch, zoom).with_center_offset_ndc([cx, cy])
+    }
+
+    pub fn active_focus(&self) -> EquipSlotFocus {
+        self.focus
+    }
+
+    pub fn current_pose(&self) -> InspectPresetPose {
+        self.current_pose
+    }
+
+    pub fn orbit(&self) -> &InspectOrbitController {
+        &self.orbit
+    }
+
+    pub fn lights(&self) -> &InventoryBackdropLightRig {
+        &self.lights
+    }
+
+    pub fn is_transitioning(&self) -> bool {
+        self.transitioning || self.lights.is_transitioning()
+    }
+
+    pub fn is_finite(&self) -> bool {
+        self.current_pose.is_finite()
+            && self.orbit.is_finite()
+            && self.lights.is_finite()
+            && self.lerp_rate.is_finite()
+            && self.lerp_rate > 0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

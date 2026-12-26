@@ -1077,6 +1077,86 @@ pub fn union_aabb(a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3])) -> ([f32; 3]
     )
 }
 
+/// Returns `true` when an AABB `(min, max)` has strictly finite coordinates with `min[k] <= max[k]`
+/// on every axis (`UNVERIFIED` host bounds guard).
+pub fn is_valid_aabb(bounds: ([f32; 3], [f32; 3])) -> bool {
+    let (lo, hi) = bounds;
+    (0..3).all(|k| lo[k].is_finite() && hi[k].is_finite() && lo[k] <= hi[k])
+}
+
+/// Component-wise union of two AABBs that returns `None` if either input is non-finite or inverted
+/// (`UNVERIFIED` host bounds guard).
+pub fn union_aabb_finite(
+    a: ([f32; 3], [f32; 3]),
+    b: ([f32; 3], [f32; 3]),
+) -> Option<([f32; 3], [f32; 3])> {
+    if !is_valid_aabb(a) || !is_valid_aabb(b) {
+        return None;
+    }
+    let u = union_aabb(a, b);
+    is_valid_aabb(u).then_some(u)
+}
+
+/// Axis-aligned-derived bounding sphere for distance/frustum culling checks with strict finiteness
+/// guards (`UNVERIFIED` host culling helper).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoundingSphere {
+    pub center: [f32; 3],
+    pub radius: f32,
+}
+
+impl BoundingSphere {
+    /// Builds a finite bounding sphere enclosing `bounds`, or `None` if `bounds` is non-finite,
+    /// inverted (`min > max`), or overflows `f32` (`UNVERIFIED` host culling helper).
+    pub fn from_aabb(bounds: ([f32; 3], [f32; 3])) -> Option<Self> {
+        if !is_valid_aabb(bounds) {
+            return None;
+        }
+        let (lo, hi) = bounds;
+        let cx = (f64::from(lo[0]) + f64::from(hi[0])) * 0.5;
+        let cy = (f64::from(lo[1]) + f64::from(hi[1])) * 0.5;
+        let cz = (f64::from(lo[2]) + f64::from(hi[2])) * 0.5;
+        let hx = (f64::from(hi[0]) - f64::from(lo[0])) * 0.5;
+        let hy = (f64::from(hi[1]) - f64::from(lo[1])) * 0.5;
+        let hz = (f64::from(hi[2]) - f64::from(lo[2])) * 0.5;
+        let r = sqrt_f64(hx * hx + hy * hy + hz * hz);
+        let sphere = Self {
+            center: [cx as f32, cy as f32, cz as f32],
+            radius: r as f32,
+        };
+        sphere.is_valid().then_some(sphere)
+    }
+
+    /// Returns `true` when `center` is strictly finite and `radius` is finite and `>= 0.0`.
+    pub fn is_valid(&self) -> bool {
+        self.center.iter().all(|c| c.is_finite()) && self.radius.is_finite() && self.radius >= 0.0
+    }
+
+    /// Euclidean center distance from `point` in `f64`, rounded to `f32`, or `None` if invalid.
+    pub fn distance_to_point(&self, point: [f32; 3]) -> Option<f32> {
+        if !self.is_valid() || !point.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        let dx = f64::from(self.center[0]) - f64::from(point[0]);
+        let dy = f64::from(self.center[1]) - f64::from(point[1]);
+        let dz = f64::from(self.center[2]) - f64::from(point[2]);
+        let d = sqrt_f64(dx * dx + dy * dy + dz * dz) as f32;
+        d.is_finite().then_some(d)
+    }
+
+    /// Returns `true` when the sphere surface lies within `max_distance` of `point`. Non-finite
+    /// spheres, points, or distances (and negative `max_distance`) return `false` conservatively.
+    pub fn is_within_distance(&self, point: [f32; 3], max_distance: f32) -> bool {
+        if !max_distance.is_finite() || max_distance < 0.0 {
+            return false;
+        }
+        let Some(dist) = self.distance_to_point(point) else {
+            return false;
+        };
+        (dist - self.radius) <= max_distance
+    }
+}
+
 /// Computes the enclosing world-space AABB for a slice of `instances` of a mesh with `local` bounds, or `None`
 /// if `local` is `None`, `instances` is empty, or any instance transform produces a non-finite corner.
 pub fn instances_world_bounds(
@@ -1118,6 +1198,9 @@ pub struct BatchKey {
 /// (the shader normalises), and a flattened transform (determinant 0) keeps its cross products. Computed in `f64` and
 /// rounded to `f32` once.
 pub fn normal_matrix(affine: &Affine) -> [[f32; 3]; 3] {
+    if !affine.rows.iter().flatten().all(|v| v.is_finite()) {
+        return [[0.0; 3]; 3];
+    }
     let cross = |u: [f64; 3], v: [f64; 3]| {
         [
             u[1] * v[2] - u[2] * v[1],
@@ -1131,7 +1214,64 @@ pub fn normal_matrix(affine: &Affine) -> [[f32; 3]; 3] {
     } else {
         1.0
     };
-    [cross(b, c), cross(c, a), cross(a, b)].map(|col| col.map(|v| (v * sign) as f32))
+    [cross(b, c), cross(c, a), cross(a, b)].map(|col| {
+        col.map(|v| {
+            let out = (v * sign) as f32;
+            if out.is_finite() { out } else { 0.0 }
+        })
+    })
+}
+
+/// Returns `true` when the upper-left 3x3 scale/basis block of a column-major engine matrix is
+/// non-finite, has any near-zero axis column (`len^2 <= 1e-12`), or has near-zero determinant
+/// (`|det| <= 1e-12`; `UNVERIFIED` host transform guard).
+pub fn is_scale_matrix_degenerate(cols: &[[f32; 4]; 4]) -> bool {
+    for c in 0..3 {
+        if !(0..3).all(|r| cols[c][r].is_finite()) {
+            return true;
+        }
+        let len_sq = f64::from(cols[c][0]) * f64::from(cols[c][0])
+            + f64::from(cols[c][1]) * f64::from(cols[c][1])
+            + f64::from(cols[c][2]) * f64::from(cols[c][2]);
+        if !len_sq.is_finite() || len_sq <= 1e-12 {
+            return true;
+        }
+    }
+    let a = [
+        f64::from(cols[0][0]),
+        f64::from(cols[0][1]),
+        f64::from(cols[0][2]),
+    ];
+    let b = [
+        f64::from(cols[1][0]),
+        f64::from(cols[1][1]),
+        f64::from(cols[1][2]),
+    ];
+    let c = [
+        f64::from(cols[2][0]),
+        f64::from(cols[2][1]),
+        f64::from(cols[2][2]),
+    ];
+    let det = a[0] * (b[1] * c[2] - b[2] * c[1])
+        - a[1] * (b[0] * c[2] - b[2] * c[0])
+        + a[2] * (b[0] * c[1] - b[1] * c[0]);
+    !det.is_finite() || det.abs() <= 1e-12
+}
+
+/// Finite-guarded variant of [`normal_matrix`] that falls back to the 3x3 identity matrix when
+/// `affine` is non-finite or all three cofactor columns collapse to zero (`UNVERIFIED` host guard).
+pub fn sanitize_normal_matrix(affine: &Affine) -> [[f32; 3]; 3] {
+    if !affine.rows.iter().flatten().all(|v| v.is_finite()) {
+        return [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    }
+    let m = normal_matrix(affine);
+    let all_finite = m.iter().flatten().all(|v| v.is_finite());
+    let any_nonzero = m.iter().flatten().any(|&v| v.abs() > 1e-12);
+    if all_finite && any_nonzero {
+        m
+    } else {
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    }
 }
 
 /// How an instance's light map is applied ([`InstanceLight::mode`]).
@@ -1590,9 +1730,16 @@ pub fn back_to_front_into(
 ) {
     scratch.clear();
     scratch.reserve(items.len().saturating_sub(scratch.capacity()));
+    let eye_finite = eye.iter().all(|c| c.is_finite());
     for &(b, i, o) in items {
-        let d = [0, 1, 2].map(|k| f64::from(o[k]) - f64::from(eye[k]));
-        scratch.push((d[0] * d[0] + d[1] * d[1] + d[2] * d[2], b, i));
+        let dist_sq = if eye_finite && o.iter().all(|c| c.is_finite()) {
+            let d = [0, 1, 2].map(|k| f64::from(o[k]) - f64::from(eye[k]));
+            let s = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+            if s.is_finite() { s } else { -1.0 }
+        } else {
+            -1.0
+        };
+        scratch.push((dist_sq, b, i));
     }
     scratch.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
 }
@@ -1704,7 +1851,137 @@ pub fn world_affine(pose: &Pose) -> Option<Affine> {
     }
 }
 
+/// Deterministic draw-batch health, bounds, transform, and budget telemetry summary computed from a
+/// [`DrawPlan`] without mutating it or panicking on malformed indices/floats (`UNVERIFIED` host
+/// diagnostic helper).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DrawBatchBudgetSummary {
+    pub total_batches: usize,
+    pub total_instances: usize,
+    pub bounded_batches: usize,
+    pub uncullable_batches: usize,
+    pub non_finite_bound_batches: usize,
+    pub invalid_sphere_batches: usize,
+    pub degenerate_scale_instances: usize,
+    pub non_finite_transform_instances: usize,
+    pub invalid_mesh_ref_batches: usize,
+    pub invalid_material_ref_batches: usize,
+    pub invalid_lighting_ref_batches: usize,
+    pub max_instances_per_batch: usize,
+    pub spatial_split_cap_violations: usize,
+    pub opaque_batches: usize,
+    pub masked_batches: usize,
+    pub translucent_batches: usize,
+    pub additive_batches: usize,
+    pub modulate_batches: usize,
+    pub sky_batches: usize,
+    pub total_triangles: u64,
+}
+
+impl DrawBatchBudgetSummary {
+    /// Returns `true` when all batch bounds, bounding spheres, transforms, resource indices, and
+    /// spatial split sub-batch counts are valid and free of NaN/Inf/degenerate-scale anomalies.
+    pub fn is_healthy(&self) -> bool {
+        self.non_finite_bound_batches == 0
+            && self.invalid_sphere_batches == 0
+            && self.degenerate_scale_instances == 0
+            && self.non_finite_transform_instances == 0
+            && self.invalid_mesh_ref_batches == 0
+            && self.invalid_material_ref_batches == 0
+            && self.invalid_lighting_ref_batches == 0
+            && self.spatial_split_cap_violations == 0
+    }
+}
+
+/// Computes a deterministic [`DrawBatchBudgetSummary`] across all batches in `plan` using strictly
+/// checked lookups and finite bounding-sphere / scale-matrix validation (`UNVERIFIED`).
+pub fn summarize_draw_batch_budget(plan: &DrawPlan) -> DrawBatchBudgetSummary {
+    let mut summary = DrawBatchBudgetSummary::default();
+    let mut key_sub_batch_counts: DetMap<BatchKey, usize> = DetMap::new();
+
+    for batch in &plan.batches {
+        summary.total_batches += 1;
+        let inst_count = batch.instances.len();
+        summary.total_instances = summary.total_instances.saturating_add(inst_count);
+        summary.max_instances_per_batch = summary.max_instances_per_batch.max(inst_count);
+        *key_sub_batch_counts.entry(batch.key).or_insert(0) += 1;
+
+        match batch.bounds {
+            Some(bounds) => {
+                summary.bounded_batches += 1;
+                if !is_valid_aabb(bounds) {
+                    summary.non_finite_bound_batches += 1;
+                    summary.invalid_sphere_batches += 1;
+                } else if BoundingSphere::from_aabb(bounds).is_none() {
+                    summary.invalid_sphere_batches += 1;
+                }
+            }
+            None => summary.uncullable_batches += 1,
+        }
+
+        let mesh_opt = plan.meshes.get(batch.key.mesh as usize);
+        let section_opt = mesh_opt.and_then(|m| m.sections.get(batch.key.section as usize));
+        if section_opt.is_none() {
+            summary.invalid_mesh_ref_batches += 1;
+        } else if let Some(sec) = section_opt {
+            let tris_per_inst = u64::from(sec.index_count / 3);
+            summary.total_triangles = summary
+                .total_triangles
+                .saturating_add(tris_per_inst.saturating_mul(inst_count as u64));
+        }
+
+        let slot_opt = match batch.key.material {
+            Some(mat_idx) => match plan.slots.get(mat_idx as usize) {
+                Some(s) => Some(s),
+                None => {
+                    summary.invalid_material_ref_batches += 1;
+                    None
+                }
+            },
+            None => None,
+        };
+        if let Some(light_idx) = batch.key.lighting
+            && plan.lightings.get(light_idx as usize).is_none()
+        {
+            summary.invalid_lighting_ref_batches += 1;
+        }
+
+        match slot_opt {
+            Some(s) if s.sky.is_some() => summary.sky_batches += 1,
+            Some(s) => match s.blend {
+                Blend::Opaque => summary.opaque_batches += 1,
+                Blend::Masked => summary.masked_batches += 1,
+                Blend::Translucent => summary.translucent_batches += 1,
+                Blend::Additive => summary.additive_batches += 1,
+                Blend::Modulate => summary.modulate_batches += 1,
+            },
+            None => summary.opaque_batches += 1,
+        }
+
+        for inst in &batch.instances {
+            if !inst.world.is_finite() || !inst.normal.iter().flatten().all(|v| v.is_finite()) {
+                summary.non_finite_transform_instances += 1;
+            }
+            if is_scale_matrix_degenerate(&inst.world.cols) {
+                summary.degenerate_scale_instances += 1;
+            }
+        }
+    }
+
+    for count in key_sub_batch_counts.into_values() {
+        if count > SPATIAL_CLUSTER_MAX_SUB_BATCHES {
+            summary.spatial_split_cap_violations += 1;
+        }
+    }
+    summary
+}
+
 impl DrawPlan {
+    /// Returns a deterministic [`DrawBatchBudgetSummary`] for this plan (`UNVERIFIED`).
+    pub fn batch_budget_summary(&self) -> DrawBatchBudgetSummary {
+        summarize_draw_batch_budget(self)
+    }
+
     /// The plan for every placement of `scene` that is not hidden, its materials by named diffuse only (stage 2).
     pub fn build(scene: &Scene) -> DrawPlan {
         Self::build_with(scene, None)
@@ -1845,7 +2122,10 @@ impl DrawPlan {
                     ],
                 };
             }
-            let mesh = &meshes[mesh_id as usize];
+            let Some(mesh) = meshes.get(mesh_id as usize) else {
+                stats.no_mesh += 1;
+                continue;
+            };
             let sm1d_opt = lighting
                 .and_then(|l| l.shadow_1d_for(key))
                 .filter(|s| s.samples.len() == mesh.vertices.len());
@@ -2428,6 +2708,13 @@ pub fn split_wide_opaque_batch(
     local_bounds: ([f32; 3], [f32; 3]),
     full_bounds: ([f32; 3], [f32; 3]),
 ) -> Vec<Batch> {
+    if !is_valid_aabb(local_bounds) || !is_valid_aabb(full_bounds) {
+        return vec![Batch {
+            key,
+            instances,
+            bounds: is_valid_aabb(full_bounds).then_some(full_bounds),
+        }];
+    }
     if instances.len() < SPATIAL_CLUSTER_MIN_INSTANCES {
         return vec![Batch {
             key,
@@ -2558,6 +2845,65 @@ pub fn split_wide_opaque_batch(
             break;
         }
         cell_size *= 1.5;
+    }
+
+    // Strictly enforce `SPATIAL_CLUSTER_MAX_SUB_BATCHES` even on extreme world-span distributions:
+    // deterministically merge the smallest excess cell into its nearest remaining cell centroid.
+    while chosen_cells.len() > max_sub_batches {
+        let Some((&merge_key, _)) = chosen_cells
+            .iter()
+            .min_by_key(|&(&k, v)| (v.len(), k))
+        else {
+            break;
+        };
+        let Some(merge_idxs) = chosen_cells.remove(&merge_key) else {
+            break;
+        };
+        if merge_idxs.is_empty() {
+            continue;
+        }
+        let centroid = |idxs: &[usize]| -> [f64; 3] {
+            let mut sum = [0.0f64; 3];
+            let mut n = 0usize;
+            for &i in idxs {
+                let c = items[i].2;
+                sum[0] += c[0];
+                sum[1] += c[1];
+                sum[2] += c[2];
+                n += 1;
+            }
+            if n == 0 {
+                sum
+            } else {
+                let inv = 1.0 / (n as f64);
+                [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+            }
+        };
+        let mc = centroid(&merge_idxs);
+        let mut best_target: Option<(f64, (i32, i32, i32))> = None;
+        for (&tk, tlist) in &chosen_cells {
+            if tlist.is_empty() {
+                continue;
+            }
+            let tc = centroid(tlist);
+            let d2 = (tc[0] - mc[0]) * (tc[0] - mc[0])
+                + (tc[1] - mc[1]) * (tc[1] - mc[1])
+                + (tc[2] - mc[2]) * (tc[2] - mc[2]);
+            let better = match best_target {
+                None => true,
+                Some((best_d2, best_k)) => {
+                    d2 < best_d2 - 1e-6 || ((d2 - best_d2).abs() <= 1e-6 && tk < best_k)
+                }
+            };
+            if better {
+                best_target = Some((d2, tk));
+            }
+        }
+        if let Some((_, tk)) = best_target
+            && let Some(target) = chosen_cells.get_mut(&tk)
+        {
+            target.extend(merge_idxs);
+        }
     }
 
     if chosen_cells.len() <= 1 {

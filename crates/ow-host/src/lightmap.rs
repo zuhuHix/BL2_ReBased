@@ -246,6 +246,46 @@ impl SdfShadowParameters {
         let remapped = ((distance + self.p_x) * self.p_y).clamp(0.0, 1.0);
         ow_core::num::pow_f32(remapped, self.shadow_exponent)
     }
+
+    /// Returns `true` when every parameter is finite and within valid SDF domain bounds
+    /// (`light_source_angle >= 0.0`, `penumbra_size` in `[MIN_PENUMBRA_SIZE, MAX_PENUMBRA_SIZE]`,
+    /// `shadow_exponent > 0.0`, `p_y > 0.0`).
+    pub fn is_finite(&self) -> bool {
+        self.light_source_angle.is_finite()
+            && self.light_source_angle >= 0.0
+            && self.penumbra_size.is_finite()
+            && (MIN_PENUMBRA_SIZE..=MAX_PENUMBRA_SIZE).contains(&self.penumbra_size)
+            && self.shadow_exponent.is_finite()
+            && self.shadow_exponent > 0.0
+            && self.p_x.is_finite()
+            && self.p_y.is_finite()
+            && self.p_y > 0.0
+    }
+
+    /// Returns `*self` bit-identically when [`Self::is_finite`] is true; otherwise rebuilds a safe
+    /// directional-light parameter set via [`Self::from_directional_light`] (`UNVERIFIED` host guard).
+    pub fn sanitized(&self) -> Self {
+        if self.is_finite() {
+            *self
+        } else {
+            Self::from_directional_light(self.light_source_angle, self.shadow_exponent)
+        }
+    }
+
+    /// Finite-guarded SDF visibility evaluation that sanitizes both `self` and `distance` and
+    /// guarantees a finite result inside `[0.0, 1.0]` (`UNVERIFIED` host guard).
+    pub fn evaluate_sanitized(&self, distance: f32) -> f32 {
+        if !distance.is_finite() {
+            return 1.0;
+        }
+        let safe = self.sanitized();
+        let vis = safe.evaluate(distance);
+        if vis.is_finite() {
+            vis.clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
 }
 
 impl Default for SdfShadowParameters {
@@ -556,6 +596,96 @@ pub enum LightMap {
     },
 }
 
+/// Upper sanity ceiling for [`sanitize_lightmap_scale_clamped`] (`UNVERIFIED` host guard;
+/// ordinary [`sanitize_lightmap_scale`] preserves every finite positive value bit-identically).
+pub const MAX_LIGHTMAP_SCALE: f32 = 1024.0;
+
+/// Sanitizes one directional lightmap RGB scale vector to finite non-negative floats (mapping NaN,
+/// Inf, or negative values to `0.0`, preserving finite positive values bit-identically; `UNVERIFIED`
+/// host guard).
+pub fn sanitize_lightmap_scale(v: [f32; 3]) -> [f32; 3] {
+    [
+        if v[0].is_finite() && v[0] > 0.0 { v[0] } else { 0.0 },
+        if v[1].is_finite() && v[1] > 0.0 { v[1] } else { 0.0 },
+        if v[2].is_finite() && v[2] > 0.0 { v[2] } else { 0.0 },
+    ]
+}
+
+/// Variant of [`sanitize_lightmap_scale`] that additionally caps finite positive channels at
+/// [`MAX_LIGHTMAP_SCALE`] (`UNVERIFIED` host safety ceiling).
+pub fn sanitize_lightmap_scale_clamped(v: [f32; 3]) -> [f32; 3] {
+    let s = sanitize_lightmap_scale(v);
+    [
+        s[0].min(MAX_LIGHTMAP_SCALE),
+        s[1].min(MAX_LIGHTMAP_SCALE),
+        s[2].min(MAX_LIGHTMAP_SCALE),
+    ]
+}
+
+/// Sanitizes a directional lightmap RGB bias vector by replacing non-finite components with `0.0`
+/// while preserving all finite values bit-identically (`UNVERIFIED` host guard).
+pub fn sanitize_lightmap_bias(v: [f32; 3]) -> [f32; 3] {
+    [
+        if v[0].is_finite() { v[0] } else { 0.0 },
+        if v[1].is_finite() { v[1] } else { 0.0 },
+        if v[2].is_finite() { v[2] } else { 0.0 },
+    ]
+}
+
+/// Returns `true` when `(uv_scale, uv_bias)` are all finite and both scale components are non-zero.
+pub fn is_valid_lightmap_uv_rect(uv_scale: [f32; 2], uv_bias: [f32; 2]) -> bool {
+    uv_scale[0].is_finite()
+        && uv_scale[1].is_finite()
+        && uv_bias[0].is_finite()
+        && uv_bias[1].is_finite()
+        && uv_scale[0] != 0.0
+        && uv_scale[1] != 0.0
+}
+
+/// Validates a lightmap/shadowmap atlas UV transform rectangle `(uv_scale, uv_bias)`, returning
+/// `Some((uv_scale, uv_bias))` bit-identically when valid or `None` when any value is non-finite
+/// or a scale axis is zero (`UNVERIFIED` host guard).
+pub fn sanitize_lightmap_uv_rect(
+    uv_scale: [f32; 2],
+    uv_bias: [f32; 2],
+) -> Option<([f32; 2], [f32; 2])> {
+    is_valid_lightmap_uv_rect(uv_scale, uv_bias).then_some((uv_scale, uv_bias))
+}
+
+/// Clamps a lightmap/shadowmap UV coordinate into `[0.0, 1.0]^2`, replacing non-finite components
+/// with `0.0` (`UNVERIFIED` host guard).
+pub fn clamp_lightmap_uv(uv: [f32; 2]) -> [f32; 2] {
+    let c = |x: f32| if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.0 };
+    [c(uv[0]), c(uv[1])]
+}
+
+/// Computes `uv * uv_scale + uv_bias` in `f64`, then clamps to `[0.0, 1.0]^2`; returns `[0.0, 0.0]`
+/// when any input or intermediate value is non-finite (`UNVERIFIED` host guard).
+pub fn transform_and_clamp_lightmap_uv(
+    uv: [f32; 2],
+    uv_scale: [f32; 2],
+    uv_bias: [f32; 2],
+) -> [f32; 2] {
+    if !uv[0].is_finite()
+        || !uv[1].is_finite()
+        || !uv_scale[0].is_finite()
+        || !uv_scale[1].is_finite()
+        || !uv_bias[0].is_finite()
+        || !uv_bias[1].is_finite()
+    {
+        return [0.0, 0.0];
+    }
+    let u = f64::from(uv[0]) * f64::from(uv_scale[0]) + f64::from(uv_bias[0]);
+    let v = f64::from(uv[1]) * f64::from(uv_scale[1]) + f64::from(uv_bias[1]);
+    if !u.is_finite() || !v.is_finite() {
+        return [0.0, 0.0];
+    }
+    [
+        (u.clamp(0.0, 1.0)) as f32,
+        (v.clamp(0.0, 1.0)) as f32,
+    ]
+}
+
 impl LightMap {
     /// Returns the two active BL2 directional lightmap per-component scale vectors (`LightMapScale[0..2]`:
     /// slot 0 environment bounce, slot 1 dominant directional bounce). BL2 has no `LightMapAdd` bias and
@@ -570,14 +700,26 @@ impl LightMap {
     /// (mapping NaN, Inf, or negative values to `0.0`).
     pub fn sanitized_active_scales(&self) -> [[f32; 3]; ACTIVE_LIGHTMAP_CHANNELS] {
         let raw = self.active_scales();
-        let clean = |v: [f32; 3]| {
-            [
-                if v[0].is_finite() && v[0] > 0.0 { v[0] } else { 0.0 },
-                if v[1].is_finite() && v[1] > 0.0 { v[1] } else { 0.0 },
-                if v[2].is_finite() && v[2] > 0.0 { v[2] } else { 0.0 },
-            ]
-        };
-        [clean(raw[0]), clean(raw[1])]
+        [sanitize_lightmap_scale(raw[0]), sanitize_lightmap_scale(raw[1])]
+    }
+
+    /// Returns `true` when both active BL2 lightmap scale vectors contain strictly finite values.
+    pub fn has_finite_scales(&self) -> bool {
+        self.active_scales()
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite())
+    }
+
+    /// Returns the validated `(uv_scale, uv_bias)` rectangle for a texture light map, or `None` for
+    /// per-vertex light maps or invalid/non-finite rectangles (`UNVERIFIED` host guard).
+    pub fn sanitized_uv_rect(&self) -> Option<([f32; 2], [f32; 2])> {
+        match self {
+            Self::Texture {
+                uv_scale, uv_bias, ..
+            } => sanitize_lightmap_uv_rect(*uv_scale, *uv_bias),
+            Self::Vertex { .. } => None,
+        }
     }
 
     /// Returns the two active BL2 directional lightmap texture keys (`LightMapTextures[0..2]`), or `None`
@@ -602,6 +744,20 @@ pub struct ShadowMap {
     /// `bIsShadowFactorTexture` (class default true): false on SDF shadow maps (`FSignedDistanceFieldShadowTexturePolicy`),
     /// true on direct linear factor maps (`FShadowTexturePolicy`).
     pub shadow_factor: bool,
+}
+
+impl ShadowMap {
+    /// Returns the validated `(uv_scale, uv_bias)` shadow atlas rectangle, or `None` if non-finite
+    /// or degenerate (`UNVERIFIED` host guard).
+    pub fn sanitized_uv_rect(&self) -> Option<([f32; 2], [f32; 2])> {
+        sanitize_lightmap_uv_rect(self.uv_scale, self.uv_bias)
+    }
+
+    /// Transforms a mesh lightmap UV coordinate into clamped `[0.0, 1.0]^2` shadow-atlas UV space
+    /// (`UNVERIFIED` host guard).
+    pub fn sample_uv(&self, mesh_uv: [f32; 2]) -> [f32; 2] {
+        transform_and_clamp_lightmap_uv(mesh_uv, self.uv_scale, self.uv_bias)
+    }
 }
 
 /// What a placed component's LOD 0 holds.
@@ -1480,10 +1636,12 @@ fn float_of(entries: &[PropEntry], name: &str) -> Option<f32> {
         })
 }
 
-/// A `Vector2D` struct property's (X, Y).
+/// A `Vector2D` struct property's (X, Y), rejecting non-finite floats.
 fn vector2_of(entries: &[PropEntry], name: &str) -> Option<[f32; 2]> {
     let f = struct_fields(entries, name)?;
-    Some([float_of(f, "X")?, float_of(f, "Y")?])
+    let x = float_of(f, "X")?;
+    let y = float_of(f, "Y")?;
+    (x.is_finite() && y.is_finite()).then_some([x, y])
 }
 
 /// A `Guid` struct property's (A, B, C, D).
