@@ -101,6 +101,40 @@ thread_local! {
         const { RefCell::new(BTreeMap::new()) };
     static WAVE32_DRAWER_STATE_MAP: RefCell<BTreeMap<usize, DrawerWave32Entry>> =
         const { RefCell::new(BTreeMap::new()) };
+    static WAVE37_DRAWER_ACOUSTIC_STATE_MAP: RefCell<BTreeMap<usize, DrawerWave37AcousticEntry>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+/// Enclosure threshold on `1.0 - weather_exposure` (or `SoundVolumeManager::interior_blend`)
+/// above which the listener is classified indoors for First-Hour acoustic transitions
+/// (**UNVERIFIED** host threshold).
+const ACOUSTIC_INDOOR_ENCLOSURE_THRESHOLD: f32 = 0.5;
+
+/// ABA-safe `Weak`-liveness-pruned per-[`PlayDrawer`] Wave 37 live indoor/outdoor acoustic zone
+/// and smoothed [`crate::audio::IndoorAcousticParams`] state (**UNVERIFIED** host DSP tuning).
+struct DrawerWave37AcousticEntry {
+    owner: std::rc::Weak<RefCell<PlayDrawReport>>,
+    last_zone: crate::audio::FirstHourAcousticZone,
+    last_params: crate::audio::IndoorAcousticParams,
+}
+
+impl DrawerWave37AcousticEntry {
+    fn new(report: &Rc<RefCell<PlayDrawReport>>) -> Self {
+        Self {
+            owner: Rc::downgrade(report),
+            last_zone: crate::audio::FirstHourAcousticZone::OutdoorBlizzard,
+            last_params: crate::audio::FirstHourAcousticZone::OutdoorBlizzard.acoustic_params(),
+        }
+    }
+
+    fn is_live_for(&self, report: &Rc<RefCell<PlayDrawReport>>) -> bool {
+        self.owner.strong_count() > 0 && std::ptr::eq(self.owner.as_ptr(), Rc::as_ptr(report))
+    }
+
+    fn reset(&mut self) {
+        self.last_zone = crate::audio::FirstHourAcousticZone::OutdoorBlizzard;
+        self.last_params = crate::audio::FirstHourAcousticZone::OutdoorBlizzard.acoustic_params();
+    }
 }
 
 /// ABA-safe `Weak`-liveness-pruned per-[`PlayDrawer`] Wave 32 live camera feel & boss title-card
@@ -2533,6 +2567,7 @@ impl PlayDrawer {
         if self.map_name != next {
             self.reset_camera_post_process_transition();
             self.reset_wave32_camera_state();
+            self.reset_live_acoustic_state();
         }
         self.map_name = next;
         self
@@ -3037,6 +3072,9 @@ impl PlayDrawer {
         snapshot: &Snapshot,
         dt_sec: f32,
     ) -> Option<bool> {
+        // Wave 37: advance live indoor/outdoor First-Hour acoustic zone & smooth reverb/occlusion
+        // transition on every snapshot frame (**UNVERIFIED** host DSP tuning).
+        let _ = self.step_live_acoustic_zone(snapshot, dt_sec);
         let Some(view) = snapshot.view.or(self.view) else {
             return None;
         };
@@ -3242,6 +3280,7 @@ impl PlayDrawer {
         self.last_music_map = None;
         self.soundscape_active = false;
         self.pending_soundscape = None;
+        self.reset_live_acoustic_state();
         if let Some(audio) = self.audio.as_mut() {
             audio.engine_mut().stop_map_audio();
         }
@@ -3320,6 +3359,7 @@ impl PlayDrawer {
         self.transient_lights = TransientLightPool::new();
         self.render_interp = RenderFrameInterpolator::new();
         self.reset_wave32_camera_state();
+        self.reset_live_acoustic_state();
         self.clear_transient_map_presentation_state(entering_front_end);
         if entering_front_end {
             match self.front_end_menu.as_mut() {
@@ -3370,6 +3410,7 @@ impl PlayDrawer {
         self.soundscape_active = false;
         self.pending_soundscape = None;
         self.pending_ambient_sounds = None;
+        self.reset_live_acoustic_state();
         self.clear_transient_map_presentation_state(is_front_end_menu_map(clean));
         let preset = crate::ambient_vfx::AmbientWeatherPreset::for_map(clean);
         let palette = crate::ambient_vfx::AmbientBiomePalette::for_map(clean);
@@ -3880,6 +3921,213 @@ impl PlayDrawer {
     /// load, Fast Travel, or return to Main Menu (**UNVERIFIED**).
     pub fn reset_wave32_camera_state(&mut self) {
         self.with_wave32_drawer_mut(DrawerWave32Entry::reset);
+    }
+
+    fn with_wave37_acoustic_mut<R>(
+        &self,
+        f: impl FnOnce(&mut DrawerWave37AcousticEntry) -> R,
+    ) -> R {
+        let key = Rc::as_ptr(&self.report) as usize;
+        WAVE37_DRAWER_ACOUSTIC_STATE_MAP.with(|map| {
+            let mut guard = map.borrow_mut();
+            guard.retain(|_, entry| entry.owner.strong_count() > 0);
+            let needs_fresh = guard
+                .get(&key)
+                .is_none_or(|entry| !entry.is_live_for(&self.report));
+            if needs_fresh {
+                guard.insert(key, DrawerWave37AcousticEntry::new(&self.report));
+            }
+            if let Some(entry) = guard.get_mut(&key) {
+                f(entry)
+            } else {
+                let mut fallback = DrawerWave37AcousticEntry::new(&self.report);
+                f(&mut fallback)
+            }
+        })
+    }
+
+    fn with_wave37_acoustic_ref<R>(
+        &self,
+        f: impl FnOnce(Option<&DrawerWave37AcousticEntry>) -> R,
+    ) -> R {
+        let key = Rc::as_ptr(&self.report) as usize;
+        WAVE37_DRAWER_ACOUSTIC_STATE_MAP.with(|map| {
+            let guard = map.borrow();
+            let live = guard
+                .get(&key)
+                .filter(|entry| entry.is_live_for(&self.report));
+            f(live)
+        })
+    }
+
+    /// Returns the latest live [`crate::audio::FirstHourAcousticZone`] classified by this drawer
+    /// (`OutdoorBlizzard` by default and after map-transition reset; **UNVERIFIED**).
+    pub fn last_live_acoustic_zone(&self) -> crate::audio::FirstHourAcousticZone {
+        self.with_wave37_acoustic_ref(|e| {
+            e.map_or(
+                crate::audio::FirstHourAcousticZone::OutdoorBlizzard,
+                |st| st.last_zone,
+            )
+        })
+    }
+
+    /// Returns the latest smoothed [`crate::audio::IndoorAcousticParams`] applied by this drawer
+    /// (**UNVERIFIED** host DSP tuning).
+    pub fn last_live_acoustic_params(&self) -> crate::audio::IndoorAcousticParams {
+        self.with_wave37_acoustic_ref(|e| {
+            e.map_or_else(
+                || crate::audio::FirstHourAcousticZone::OutdoorBlizzard.acoustic_params(),
+                |st| st.last_params,
+            )
+        })
+    }
+
+    /// Cleanly resets live Wave 37 indoor/outdoor acoustic zone & smoothed reverb/occlusion state
+    /// back to [`crate::audio::FirstHourAcousticZone::OutdoorBlizzard`] on map load, map
+    /// transition, or front-end return (**UNVERIFIED**).
+    pub fn reset_live_acoustic_state(&mut self) {
+        self.with_wave37_acoustic_mut(DrawerWave37AcousticEntry::reset);
+        if let Some(audio) = self.audio.as_mut() {
+            audio
+                .engine_mut()
+                .set_first_hour_acoustic_zone(crate::audio::FirstHourAcousticZone::OutdoorBlizzard);
+        }
+    }
+
+    /// Classifies the live [`crate::audio::FirstHourAcousticZone`] from the active map name,
+    /// roof-occlusion `weather_exposure` (`0.0` indoors .. `1.0` open sky), optional cooked
+    /// `WwiseSoundVolume` interior zone / reverb hints, and front-end menu state (**UNVERIFIED**
+    /// host acoustic rules).
+    pub fn classify_live_first_hour_acoustic_zone(
+        map_name: &str,
+        weather_exposure: f32,
+        sound_volume_interior_zone: Option<&str>,
+        sound_volume_reverb_effect: Option<&str>,
+        sound_volume_interior_blend: Option<f32>,
+        front_end_menu_open: bool,
+    ) -> crate::audio::FirstHourAcousticZone {
+        use crate::audio::FirstHourAcousticZone;
+        if front_end_menu_open || is_front_end_menu_map(map_name) {
+            return FirstHourAcousticZone::OutdoorBlizzard;
+        }
+        let exposure = if weather_exposure.is_finite() {
+            weather_exposure.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let roof_enclosure = (1.0 - exposure).clamp(0.0, 1.0);
+        let volume_enclosure = sound_volume_interior_blend
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.0, 1.0))
+            .unwrap_or(0.0);
+        let is_indoor = sound_volume_interior_zone.is_some()
+            || volume_enclosure >= ACOUSTIC_INDOOR_ENCLOSURE_THRESHOLD
+            || roof_enclosure >= ACOUSTIC_INDOOR_ENCLOSURE_THRESHOLD;
+        if !is_indoor {
+            return FirstHourAcousticZone::OutdoorBlizzard;
+        }
+        if let Some(hint) = sound_volume_reverb_effect {
+            let from_reverb = FirstHourAcousticZone::from_zone_hint(Some(hint));
+            if from_reverb != FirstHourAcousticZone::OutdoorBlizzard {
+                return from_reverb;
+            }
+        }
+        if let Some(zone_path) = sound_volume_interior_zone {
+            let from_zone = FirstHourAcousticZone::from_zone_hint(Some(zone_path));
+            if from_zone != FirstHourAcousticZone::OutdoorBlizzard {
+                return from_zone;
+            }
+        }
+        let map_lc = map_name.trim().to_ascii_lowercase();
+        if map_lc.contains("glacial")
+            || map_lc.contains("ice")
+            || map_lc.contains("windshear")
+            || map_lc.contains("claptrap")
+            || map_lc.contains("cave")
+            || map_lc.contains("frostburn")
+        {
+            return FirstHourAcousticZone::IndoorCaveMetal;
+        }
+        if map_lc.contains("southernshelf")
+            || map_lc.contains("southern_shelf")
+            || map_lc.contains("flynt")
+            || map_lc.contains("liar")
+            || map_lc.contains("berg")
+            || map_lc.contains("ship")
+            || map_lc.contains("cove")
+            || map_lc.contains("dock")
+        {
+            return FirstHourAcousticZone::IndoorShackShip;
+        }
+        if map_lc.contains("sanctuary")
+            || map_lc.contains("moxxi")
+            || map_lc.contains("marcus")
+            || map_lc.contains("raider")
+            || map_lc.contains("hq")
+        {
+            return FirstHourAcousticZone::IndoorSanctuaryInterior;
+        }
+        let fallback = FirstHourAcousticZone::from_zone_hint(Some(map_name));
+        if fallback != FirstHourAcousticZone::OutdoorBlizzard {
+            fallback
+        } else {
+            FirstHourAcousticZone::IndoorSanctuaryInterior
+        }
+    }
+
+    /// Evaluates the live [`crate::audio::FirstHourAcousticZone`] and advances smooth indoor
+    /// reverb & blizzard low-pass occlusion via [`crate::audio::AudioEngine::apply_acoustic_zone_transition`]
+    /// (with headless fallback to [`crate::audio::apply_acoustic_zone_transition`], strictly
+    /// finite/clamped `dt`, zero panics; **UNVERIFIED** host DSP tuning).
+    pub fn step_live_acoustic_zone(
+        &mut self,
+        snapshot: &Snapshot,
+        dt_sec: f32,
+    ) -> crate::audio::IndoorAcousticParams {
+        let safe_dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.min(crate::audio::MAX_ACOUSTIC_TRANSITION_DT_SEC)
+        } else {
+            0.0
+        };
+        let (sv_zone, sv_reverb, sv_blend) = if let Some(audio) = self.audio.as_ref() {
+            let svm = audio.sound_volume_manager();
+            let has_volumes = self.soundscape_active || svm.volume_count() > 0;
+            if has_volumes {
+                (
+                    svm.active_interior_zone().map(str::to_owned),
+                    svm.active_reverb_effect().map(str::to_owned),
+                    Some(svm.interior_blend()),
+                )
+            } else {
+                (None, None, None)
+            }
+        } else {
+            (None, None, None)
+        };
+        let target_zone = Self::classify_live_first_hour_acoustic_zone(
+            &self.map_name,
+            snapshot.weather_exposure,
+            sv_zone.as_deref(),
+            sv_reverb.as_deref(),
+            sv_blend,
+            snapshot.front_end_menu.is_some(),
+        );
+        let prev_params = self.last_live_acoustic_params();
+        let tau = crate::audio::DEFAULT_ACOUSTIC_ZONE_TRANSITION_TAU_SEC;
+        let next_params = if let Some(audio) = self.audio.as_mut() {
+            let engine = audio.engine_mut();
+            if engine.indoor_acoustic_params() != prev_params {
+                engine.set_indoor_acoustic_params(prev_params);
+            }
+            engine.apply_acoustic_zone_transition(target_zone, safe_dt, tau)
+        } else {
+            crate::audio::apply_acoustic_zone_transition(prev_params, target_zone, safe_dt, tau)
+        };
+        self.with_wave37_acoustic_mut(|entry| {
+            entry.last_zone = target_zone;
+            entry.last_params = next_params;
+        });
+        next_params
     }
 
     /// Cancels any active [`crate::camera::BossCardCameraBlend`] without disturbing player aim
