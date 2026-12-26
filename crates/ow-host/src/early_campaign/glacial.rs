@@ -5922,7 +5922,12 @@ impl EarlyCampaignController {
                 .unwrap_or(crevasse_dir_target);
             (self.resolve_door_side_waypoint(back_pos, far, true, 140.0), BlindExitStage::ToBackExit)
         } else if let Some(container_pos) = crevasse_container_pos {
-            if !self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED) {
+            // Only promote `FLAG_GLACIAL_GATE_UNLOCKED` on mid-beat reload when a cooked
+            // `BackExit` door actually exists and has already cleared (`ToCrevasseContainer`
+            // resume); never hijack the flag in doorless / Beat 8 synthetic scenes.
+            if doors.door_by_tag(DOOR_TAG_GLACIAL_BACK_EXIT).is_some()
+                && !self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED)
+            {
                 self.save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
                 self.activate_encounter_actors("knuckle_dragger_wave");
             }
@@ -5935,10 +5940,6 @@ impl EarlyCampaignController {
                 BlindExitStage::ToCrevasseContainer,
             )
         } else {
-            if !self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED) {
-                self.save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
-                self.activate_encounter_actors("knuckle_dragger_wave");
-            }
             (crevasse_dir_target, BlindExitStage::Done)
         };
 
