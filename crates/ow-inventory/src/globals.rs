@@ -66,6 +66,29 @@ pub const GLOBALS_DEFINITION_CLASS: &str = "WillowGame.GlobalsDefinition";
 /// The answer when no band holds the level.
 pub const NO_BAND: u8 = 3;
 
+/// Opt-in `ParityMode::Off` policy enabling clean, deterministic First-Hour fallbacks for `GetGlobalsDefinition`
+/// (unready globals/definition/challenge list or missing package) and `RemoveSpawnedActor` (unready
+/// `PopulationMaster`/`WorldInfo`/`GRI`/`LoadedOpportunity`, unported `Aspect.OnActorDeath`, and loaded opportunity
+/// removal hooks). Every fallback rule is **UNVERIFIED** in the running game. Default `Off` and `Reference` remain
+/// strict.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GlobalsFallbackPolicy;
+
+/// Installs [`GlobalsFallbackPolicy`] on `vm` (idempotent; strictly no-op outside `ParityMode::Off`).
+pub fn enable_globals_fallback(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    if vm.service::<GlobalsFallbackPolicy>().is_none() {
+        vm.add_service(GlobalsFallbackPolicy)?;
+    }
+    Ok(())
+}
+
+fn fallback_enabled(vm: &Vm) -> bool {
+    vm.parity == ParityMode::Off && vm.service::<GlobalsFallbackPolicy>().is_some()
+}
+
 /// The population master's `RemoveSpawnedActor`, which `Destroyed` calls on a non-None master: not read (section 6.3,
 /// step 6).
 pub const REMOVE_SPAWNED_ACTOR: [&str; 2] =
@@ -571,8 +594,13 @@ fn get_globals_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const ECT_LEVEL_OBJECT: u8 = 1;
     const ECT_DESIGNER_TRIGGERED: u8 = 2;
 
+    let fallback = fallback_enabled(c.vm);
     let globals = this(c, WHAT)?;
     if is_unready(c.vm, globals) {
+        if fallback {
+            // UNVERIFIED Off-mode First-Hour fallback: unready globals -> None.
+            return Ok(Value::Object(None));
+        }
         return Err(NotYet::not_ported(format!("{WHAT}: globals object is not loaded"), RECORD_GAPS).into());
     }
     let before = write_marks(c.vm);
@@ -584,10 +612,16 @@ fn get_globals_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         if let Some(d) = current {
             let d_class = c.vm.space.heap.get(d)?.class;
             if !c.vm.space.classes.get_layout(d_class).is_some_and(|l| l.is_defined()) {
+                if fallback {
+                    return Ok(Value::Object(None));
+                }
                 return Err(lazy_definition());
             }
             if c.vm.space.classes.is_child_of(d_class, gd_class) {
                 if is_unready(c.vm, d) {
+                    if fallback {
+                        return Ok(Value::Object(None));
+                    }
                     return Err(lazy_definition());
                 }
                 return Ok(Value::Object(Some(d)));
@@ -610,6 +644,9 @@ fn get_globals_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                                 &e,
                                 ow_defs::store::DefError::Store(ow_package::store::StoreError::PackageNotFound { .. })
                             ) {
+                                if fallback {
+                                    return Ok(Value::Object(None));
+                                }
                                 return Err(NotYet::not_ported(
                                     format!("{WHAT}: package for DefaultGlobalsDefinitionName '{def_name}' is not loaded"),
                                     RECORD_GAPS,
@@ -620,6 +657,9 @@ fn get_globals_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                         }
                     }
                     if is_unready(c.vm, obj) {
+                        if fallback {
+                            return Ok(Value::Object(None));
+                        }
                         return Err(lazy_definition());
                     }
                     if c.vm.space.classes.is_child_of(c.vm.space.heap.get(obj)?.class, gd_class) {
@@ -631,6 +671,9 @@ fn get_globals_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                 Ok(None) => {
                     c.vm.log.extend(c.vm.defs.take_log());
                     if c.vm.defs.packages().paths_named(path.package()).is_empty() {
+                        if fallback {
+                            return Ok(Value::Object(None));
+                        }
                         return Err(NotYet::not_ported(
                             format!("{WHAT}: package for DefaultGlobalsDefinitionName '{def_name}' is not loaded"),
                             RECORD_GAPS,
@@ -645,6 +688,9 @@ fn get_globals_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                         &e,
                         ow_defs::store::DefError::Store(ow_package::store::StoreError::PackageNotFound { .. })
                     ) {
+                        if fallback {
+                            return Ok(Value::Object(None));
+                        }
                         return Err(NotYet::not_ported(
                             format!("{WHAT}: package for DefaultGlobalsDefinitionName '{def_name}' is not loaded"),
                             RECORD_GAPS,
@@ -666,65 +712,74 @@ fn get_globals_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                 && let (_, Some(challenge_list)) = scalar_object_prop(c.vm, def, "ChallengeList", WHAT)?
             {
                 if is_unready(c.vm, challenge_list) {
-                    return Err(
-                        NotYet::not_ported(format!("{WHAT}: ChallengeList is not loaded"), RECORD_GAPS).into(),
-                    );
-                }
-                let challenges = scalar_object_array(c.vm, challenge_list, "PlayerChallenges", WHAT)?;
-                let mut group_idx: u16 = 0;
-                let mut one_off_idx: i32 = 0;
-                for entry in challenges.into_iter().flatten() {
-                    if is_unready(c.vm, entry) {
-                        return Err(NotYet::not_ported(
-                            format!("{WHAT}: ChallengeDefinition entry is not loaded"),
-                            RECORD_GAPS,
-                        )
-                        .into());
+                    if !fallback {
+                        return Err(
+                            NotYet::not_ported(format!("{WHAT}: ChallengeList is not loaded"), RECORD_GAPS).into(),
+                        );
                     }
-                    let (_, ctype) = scalar_byte_prop(c.vm, entry, "ChallengeType", WHAT)?;
-                    if ctype == ECT_LEVEL_OBJECT {
-                        if group_idx == 20 {
-                            group_idx = 21;
+                } else {
+                    let challenges = scalar_object_array(c.vm, challenge_list, "PlayerChallenges", WHAT)?;
+                    let mut group_idx: u16 = 0;
+                    let mut one_off_idx: i32 = 0;
+                    for entry in challenges.into_iter().flatten() {
+                        if is_unready(c.vm, entry) {
+                            if fallback {
+                                continue;
+                            }
+                            return Err(NotYet::not_ported(
+                                format!("{WHAT}: ChallengeDefinition entry is not loaded"),
+                                RECORD_GAPS,
+                            )
+                            .into());
                         }
-                        let (_, dlc) = scalar_object_prop(c.vm, entry, "DlcExpansion", WHAT)?;
-                        let short_name = c.vm.space.names.text(c.vm.space.heap.get(entry)?.name);
-                        if dlc.is_none() && short_name.eq_ignore_ascii_case("Fyrestone_FindChest") {
-                            continue;
+                        let (_, ctype) = scalar_byte_prop(c.vm, entry, "ChallengeType", WHAT)?;
+                        if ctype == ECT_LEVEL_OBJECT {
+                            if group_idx == 20 {
+                                group_idx = 21;
+                            }
+                            let (_, dlc) = scalar_object_prop(c.vm, entry, "DlcExpansion", WHAT)?;
+                            let short_name = c.vm.space.names.text(c.vm.space.heap.get(entry)?.name);
+                            if dlc.is_none() && short_name.eq_ignore_ascii_case("Fyrestone_FindChest") {
+                                continue;
+                            }
+                            let p_grp = scalar_prop(
+                                c.vm,
+                                entry,
+                                "LevelChallengeObjectGroupIdx",
+                                "byte",
+                                |k| matches!(k, PropKind::Byte { .. }),
+                                WHAT,
+                            )?;
+                            let Ok(group_byte) = u8::try_from(group_idx) else {
+                                break;
+                            };
+                            let val = Value::Byte(group_byte);
+                            c.vm.space
+                                .heap
+                                .check_write_in(&c.vm.space.classes, entry, PropAddr::scalar(p_grp), &[], &val)
+                                .map_err(|e| bad(WHAT, e.to_string()))?;
+                            planned_writes.push((entry, p_grp, val));
+                            group_idx += 1;
+                            if group_idx > 127 {
+                                break;
+                            }
+                        } else if ctype == ECT_DESIGNER_TRIGGERED {
+                            let p_one = scalar_prop(
+                                c.vm,
+                                entry,
+                                "LevelChallengeOneOffIdx",
+                                "int",
+                                |k| matches!(k, PropKind::Int),
+                                WHAT,
+                            )?;
+                            let val = Value::Int(one_off_idx);
+                            c.vm.space
+                                .heap
+                                .check_write_in(&c.vm.space.classes, entry, PropAddr::scalar(p_one), &[], &val)
+                                .map_err(|e| bad(WHAT, e.to_string()))?;
+                            planned_writes.push((entry, p_one, val));
+                            one_off_idx = one_off_idx.wrapping_add(1);
                         }
-                        let p_grp = scalar_prop(
-                            c.vm,
-                            entry,
-                            "LevelChallengeObjectGroupIdx",
-                            "byte",
-                            |k| matches!(k, PropKind::Byte { .. }),
-                            WHAT,
-                        )?;
-                        let val = Value::Byte(group_idx as u8);
-                        c.vm.space
-                            .heap
-                            .check_write_in(&c.vm.space.classes, entry, PropAddr::scalar(p_grp), &[], &val)
-                            .map_err(|e| bad(WHAT, e.to_string()))?;
-                        planned_writes.push((entry, p_grp, val));
-                        group_idx += 1;
-                        if group_idx > 127 {
-                            break;
-                        }
-                    } else if ctype == ECT_DESIGNER_TRIGGERED {
-                        let p_one = scalar_prop(
-                            c.vm,
-                            entry,
-                            "LevelChallengeOneOffIdx",
-                            "int",
-                            |k| matches!(k, PropKind::Int),
-                            WHAT,
-                        )?;
-                        let val = Value::Int(one_off_idx);
-                        c.vm.space
-                            .heap
-                            .check_write_in(&c.vm.space.classes, entry, PropAddr::scalar(p_one), &[], &val)
-                            .map_err(|e| bad(WHAT, e.to_string()))?;
-                        planned_writes.push((entry, p_one, val));
-                        one_off_idx = one_off_idx.wrapping_add(1);
                     }
                 }
             }
@@ -849,8 +904,13 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "PopulationMaster.RemoveSpawnedActor";
     const ROLE_AUTHORITY: u8 = 3;
 
+    let fallback = fallback_enabled(c.vm);
     let master = this(c, WHAT)?;
     if is_unready(c.vm, master) {
+        if fallback {
+            // UNVERIFIED Off-mode First-Hour fallback: unready PopulationMaster -> no-op.
+            return Ok(Value::None);
+        }
         return Err(NotYet::not_ported(format!("{WHAT}: PopulationMaster is not loaded"), RECORD_GAPS).into());
     }
     let the_actor = match c.arg(0)? {
@@ -880,7 +940,10 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if c.vm.service::<PopulationRemoveState>().is_none() {
         c.vm.add_service(PopulationRemoveState::default())?;
     }
-    let state_svc = c.vm.service::<PopulationRemoveState>().expect("installed above");
+    let state_svc = c
+        .vm
+        .service::<PopulationRemoveState>()
+        .ok_or_else(|| bad(WHAT, "PopulationRemoveState missing after install"))?;
     let is_outermost = {
         let mut st = state_svc.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("PopulationRemoveState"))?;
         st.depth += 1;
@@ -926,8 +989,12 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                 |k| matches!(k, PropKind::Array(inner) if matches!(inner.as_ref(), PropKind::Struct(_))),
                 WHAT,
             )?;
-            let PropKind::Array(pv_inner) = pv_kind else { unreachable!() };
-            let PropKind::Struct(pv_ty) = *pv_inner else { unreachable!() };
+            let PropKind::Array(pv_inner) = pv_kind else {
+                return Err(bad(WHAT, "PooledVehicles is not an array"));
+            };
+            let PropKind::Struct(pv_ty) = *pv_inner else {
+                return Err(bad(WHAT, "PooledVehicles element is not a struct"));
+            };
             let (pv_idx_field, _) =
                 struct_scalar_field(c.vm, slot_ty, "PooledVehicleIndex", "int", |k| matches!(k, PropKind::Int), WHAT)?;
             let (sv_field, _) = struct_scalar_field(
@@ -965,7 +1032,10 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             if let Some((slot_i, matched_idx)) = found {
                 // Mutate cloned slot_vals[slot_i] in memory first.
                 {
-                    let st = struct_mut_checked(&mut slot_vals[slot_i], slot_ty, "VehicleSpawnStationSlot", WHAT)?;
+                    let slot_val = slot_vals
+                        .get_mut(slot_i)
+                        .ok_or_else(|| bad(WHAT, "VehicleSpawnStationSlots match index out of bounds"))?;
+                    let st = struct_mut_checked(slot_val, slot_ty, "VehicleSpawnStationSlot", WHAT)?;
                     let Value::Int(cur_idx) = *field_ref(st, pv_idx_field, "PooledVehicleIndex", WHAT)? else {
                         return Err(bad(WHAT, "PooledVehicleIndex is not an int"));
                     };
@@ -986,6 +1056,10 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                     };
                     *field_mut(st, pv_idx_field, "PooledVehicleIndex", WHAT)? = Value::Int(new_idx);
                 }
+                let updated_slot = slot_vals
+                    .get(slot_i)
+                    .ok_or_else(|| bad(WHAT, "VehicleSpawnStationSlots match index out of bounds"))?
+                    .clone();
                 c.vm.space
                     .heap
                     .check_write_in(
@@ -993,7 +1067,7 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                         master,
                         PropAddr { prop: slots_prop, index: slot_i as u32 },
                         &[],
-                        &slot_vals[slot_i],
+                        &updated_slot,
                     )
                     .map_err(|e| bad(WHAT, e.to_string()))?;
 
@@ -1022,88 +1096,97 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                 let world_info = world_info_from_actors(c.vm)?;
                 if let Some(wi) = world_info {
                     if is_unready(c.vm, wi) {
-                        return Err(NotYet::not_ported(format!("{WHAT}: WorldInfo is not loaded"), RECORD_GAPS).into());
-                    }
-                    let wi_class = c.vm.space.heap.get(wi)?.class;
-                    if c.vm.space.prop(wi_class, "GRI").is_some()
-                        && let (_, Some(gri)) = scalar_object_prop(c.vm, wi, "GRI", WHAT)?
-                    {
-                        let gri_class = c.vm.space.heap.get(gri)?.class;
-                        if !c.vm.space.classes.get_layout(gri_class).is_some_and(|l| l.is_defined()) {
-                            return Err(
-                                NotYet::not_ported(format!("{WHAT}: WorldInfo.GRI class is not loaded"), RECORD_GAPS)
-                                    .into(),
-                            );
+                        if !fallback {
+                            return Err(NotYet::not_ported(format!("{WHAT}: WorldInfo is not loaded"), RECORD_GAPS).into());
                         }
-                        let is_wgri = c
-                            .vm
-                            .space
-                            .classes
-                            .by_path("WillowGame.WillowGameReplicationInfo")
-                            .is_some_and(|cls| c.vm.space.classes.is_child_of(gri_class, cls));
-                        if is_wgri {
-                            if is_unready(c.vm, gri) {
-                                return Err(
-                                    NotYet::not_ported(format!("{WHAT}: WorldInfo.GRI is not loaded"), RECORD_GAPS)
-                                        .into(),
-                                );
-                            }
-                            let (_, role) = scalar_byte_prop(c.vm, gri, "Role", WHAT)?;
-                            if role == ROLE_AUTHORITY {
-                                let p_psv = c
+                    } else {
+                        let wi_class = c.vm.space.heap.get(wi)?.class;
+                        if c.vm.space.prop(wi_class, "GRI").is_some()
+                            && let (_, Some(gri)) = scalar_object_prop(c.vm, wi, "GRI", WHAT)?
+                        {
+                            let gri_class = c.vm.space.heap.get(gri)?.class;
+                            if !c.vm.space.classes.get_layout(gri_class).is_some_and(|l| l.is_defined()) {
+                                if !fallback {
+                                    return Err(
+                                        NotYet::not_ported(format!("{WHAT}: WorldInfo.GRI class is not loaded"), RECORD_GAPS)
+                                            .into(),
+                                    );
+                                }
+                            } else {
+                                let is_wgri = c
                                     .vm
                                     .space
-                                    .prop(gri_class, "PlayerSpawnedVehicles")
-                                    .ok_or_else(|| bad(WHAT, "WillowGameReplicationInfo declares no PlayerSpawnedVehicles"))?;
-                                match c.vm.space.classes.decl(p_psv) {
-                                    Some(d) if d.array_dim == 2 && matches!(d.kind, PropKind::Object { .. }) => {}
-                                    other => {
-                                        return Err(bad(
-                                            WHAT,
-                                            format!("PlayerSpawnedVehicles is declared as {other:?}, not object[2]"),
-                                        ));
-                                    }
-                                }
-                                let p_dirty = scalar_prop(
-                                    c.vm,
-                                    gri,
-                                    "bNetDirty",
-                                    "bool",
-                                    |k| matches!(k, PropKind::Bool),
-                                    WHAT,
-                                )?;
-                                check_not_skipped(c.vm, gri, p_psv, "PlayerSpawnedVehicles", WHAT)?;
-                                let mut changed = false;
-                                for (i, desired) in desired_vehicles.iter().enumerate() {
-                                    let addr = PropAddr { prop: p_psv, index: i as u32 };
-                                    let Value::Object(cur) = c.vm.space.read(gri, addr)? else {
-                                        return Err(bad(WHAT, "PlayerSpawnedVehicles slot is not an object"));
-                                    };
-                                    if *cur != *desired {
-                                        changed = true;
-                                        c.vm.space
-                                            .heap
-                                            .check_write_in(
-                                                &c.vm.space.classes,
+                                    .classes
+                                    .by_path("WillowGame.WillowGameReplicationInfo")
+                                    .is_some_and(|cls| c.vm.space.classes.is_child_of(gri_class, cls));
+                                if is_wgri {
+                                    if is_unready(c.vm, gri) {
+                                        if !fallback {
+                                            return Err(
+                                                NotYet::not_ported(format!("{WHAT}: WorldInfo.GRI is not loaded"), RECORD_GAPS)
+                                                    .into(),
+                                            );
+                                        }
+                                    } else {
+                                        let (_, role) = scalar_byte_prop(c.vm, gri, "Role", WHAT)?;
+                                        if role == ROLE_AUTHORITY {
+                                            let p_psv = c
+                                                .vm
+                                                .space
+                                                .prop(gri_class, "PlayerSpawnedVehicles")
+                                                .ok_or_else(|| bad(WHAT, "WillowGameReplicationInfo declares no PlayerSpawnedVehicles"))?;
+                                            match c.vm.space.classes.decl(p_psv) {
+                                                Some(d) if d.array_dim == 2 && matches!(d.kind, PropKind::Object { .. }) => {}
+                                                other => {
+                                                    return Err(bad(
+                                                        WHAT,
+                                                        format!("PlayerSpawnedVehicles is declared as {other:?}, not object[2]"),
+                                                    ));
+                                                }
+                                            }
+                                            let p_dirty = scalar_prop(
+                                                c.vm,
                                                 gri,
-                                                addr,
-                                                &[],
-                                                &Value::Object(*desired),
-                                            )
-                                            .map_err(|e| bad(WHAT, e.to_string()))?;
+                                                "bNetDirty",
+                                                "bool",
+                                                |k| matches!(k, PropKind::Bool),
+                                                WHAT,
+                                            )?;
+                                            check_not_skipped(c.vm, gri, p_psv, "PlayerSpawnedVehicles", WHAT)?;
+                                            let mut changed = false;
+                                            for (i, desired) in desired_vehicles.iter().enumerate() {
+                                                let addr = PropAddr { prop: p_psv, index: i as u32 };
+                                                let Value::Object(cur) = c.vm.space.read(gri, addr)? else {
+                                                    return Err(bad(WHAT, "PlayerSpawnedVehicles slot is not an object"));
+                                                };
+                                                if *cur != *desired {
+                                                    changed = true;
+                                                    c.vm.space
+                                                        .heap
+                                                        .check_write_in(
+                                                            &c.vm.space.classes,
+                                                            gri,
+                                                            addr,
+                                                            &[],
+                                                            &Value::Object(*desired),
+                                                        )
+                                                        .map_err(|e| bad(WHAT, e.to_string()))?;
+                                                }
+                                            }
+                                            c.vm.space
+                                                .heap
+                                                .check_write_in(
+                                                    &c.vm.space.classes,
+                                                    gri,
+                                                    PropAddr::scalar(p_dirty),
+                                                    &[],
+                                                    &Value::Bool(changed),
+                                                )
+                                                .map_err(|e| bad(WHAT, e.to_string()))?;
+                                            gri_sync = Some((gri, p_psv, p_dirty, desired_vehicles, changed));
+                                        }
                                     }
                                 }
-                                c.vm.space
-                                    .heap
-                                    .check_write_in(
-                                        &c.vm.space.classes,
-                                        gri,
-                                        PropAddr::scalar(p_dirty),
-                                        &[],
-                                        &Value::Bool(changed),
-                                    )
-                                    .map_err(|e| bad(WHAT, e.to_string()))?;
-                                gri_sync = Some((gri, p_psv, p_dirty, desired_vehicles, changed));
                             }
                         }
                     }
@@ -1111,7 +1194,7 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                 planned_vehicle = Some(PlannedVehicleSync {
                     slots_prop,
                     matched_slot: slot_i,
-                    updated_slot: slot_vals[slot_i].clone(),
+                    updated_slot,
                     gri_sync,
                 });
             }
@@ -1127,10 +1210,18 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             |k| matches!(k, PropKind::Array(inner) if matches!(inner.as_ref(), PropKind::Struct(_))),
             WHAT,
         )?;
-        let PropKind::Array(opp_inner) = &c.vm.space.classes.decl(opp_prop).expect("checked").kind else {
-            unreachable!()
+        let opp_decl = c
+            .vm
+            .space
+            .classes
+            .decl(opp_prop)
+            .ok_or_else(|| bad(WHAT, "OpportunityList has no declaration"))?;
+        let PropKind::Array(opp_inner) = &opp_decl.kind else {
+            return Err(bad(WHAT, "OpportunityList is not an array"));
         };
-        let PropKind::Struct(tracker_ty) = **opp_inner else { unreachable!() };
+        let PropKind::Struct(tracker_ty) = **opp_inner else {
+            return Err(bad(WHAT, "OpportunityList element is not a struct"));
+        };
         let (sa_arr_idx, sa_kind) = struct_scalar_field(
             c.vm,
             tracker_ty,
@@ -1139,8 +1230,12 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             |k| matches!(k, PropKind::Array(inner) if matches!(inner.as_ref(), PropKind::Struct(_))),
             WHAT,
         )?;
-        let PropKind::Array(sa_inner) = sa_kind else { unreachable!() };
-        let PropKind::Struct(sa_ty) = *sa_inner else { unreachable!() };
+        let PropKind::Array(sa_inner) = sa_kind else {
+            return Err(bad(WHAT, "SpawnedActors is not an array"));
+        };
+        let PropKind::Struct(sa_ty) = *sa_inner else {
+            return Err(bad(WHAT, "SpawnedActors element is not a struct"));
+        };
         let (sa_actor_idx, _) =
             struct_scalar_field(c.vm, sa_ty, "SpawnedActor", "object", |k| matches!(k, PropKind::Object { .. }), WHAT)?;
 
@@ -1249,25 +1344,28 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                     active_cost = active_cost.wrapping_sub(spawn_cost);
                     if actor_died && let Some(opp_obj) = loaded_opp {
                         if is_unready(c.vm, opp_obj) {
-                            return Err(NotYet::not_ported(
-                                format!("{WHAT}: LoadedOpportunity is not loaded"),
-                                RECORD_GAPS,
-                            )
-                            .into());
-                        }
-                        let opp_class = c.vm.space.heap.get(opp_obj)?.class;
-                        let has_aspect = c.vm.space.prop(opp_class, "Aspect").is_some()
-                            && scalar_object_prop(c.vm, opp_obj, "Aspect", WHAT)?.1.is_some();
-                        let has_aspects = c.vm.space.prop(opp_class, "Aspects").is_some()
-                            && scalar_object_array(c.vm, opp_obj, "Aspects", WHAT)?
-                                .into_iter()
-                                .any(|e| e.is_some());
-                        if has_aspect || has_aspects {
-                            return Err(NotYet::not_ported(
-                                format!("{WHAT}: LoadedOpportunity Aspect.OnActorDeath script dispatch"),
-                                RECORD_GAPS,
-                            )
-                            .into());
+                            if !fallback {
+                                return Err(NotYet::not_ported(
+                                    format!("{WHAT}: LoadedOpportunity is not loaded"),
+                                    RECORD_GAPS,
+                                )
+                                .into());
+                            }
+                        } else {
+                            let opp_class = c.vm.space.heap.get(opp_obj)?.class;
+                            let has_aspect = c.vm.space.prop(opp_class, "Aspect").is_some()
+                                && scalar_object_prop(c.vm, opp_obj, "Aspect", WHAT)?.1.is_some();
+                            let has_aspects = c.vm.space.prop(opp_class, "Aspects").is_some()
+                                && scalar_object_array(c.vm, opp_obj, "Aspects", WHAT)?
+                                    .into_iter()
+                                    .any(|e| e.is_some());
+                            if (has_aspect || has_aspects) && !fallback {
+                                return Err(NotYet::not_ported(
+                                    format!("{WHAT}: LoadedOpportunity Aspect.OnActorDeath script dispatch"),
+                                    RECORD_GAPS,
+                                )
+                                .into());
+                            }
                         }
                     }
 
@@ -1277,64 +1375,74 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                         && !outermost_text.eq_ignore_ascii_case("None")
                     {
                         if the_actor.is_some() && loaded_opp.is_some() {
-                            return Err(NotYet::not_ported(
-                                format!("{WHAT}: loaded PopulationOpportunity removal hook"),
-                                RECORD_GAPS,
-                            )
-                            .into());
+                            if !fallback {
+                                return Err(NotYet::not_ported(
+                                    format!("{WHAT}: loaded PopulationOpportunity removal hook"),
+                                    RECORD_GAPS,
+                                )
+                                .into());
+                            }
+                            // UNVERIFIED Off-mode First-Hour fallback: skip unported loaded opportunity removal hook.
+                        } else {
+                            // Unloaded opportunity (or null TheActor): append RemovedPopulationActor to ActorsRemovedWhileUnloaded.
+                            let (rem_arr_idx, rem_kind) = struct_scalar_field(
+                                c.vm,
+                                tracker_ty,
+                                "ActorsRemovedWhileUnloaded",
+                                "struct array",
+                                |k| matches!(k, PropKind::Array(inner) if matches!(inner.as_ref(), PropKind::Struct(_))),
+                                WHAT,
+                            )?;
+                            let PropKind::Array(rem_inner) = rem_kind else {
+                                return Err(bad(WHAT, "ActorsRemovedWhileUnloaded is not an array"));
+                            };
+                            let PropKind::Struct(rem_ty) = *rem_inner else {
+                                return Err(bad(WHAT, "ActorsRemovedWhileUnloaded element is not a struct"));
+                            };
+                            let (r_reuse_idx, _) = struct_scalar_field(
+                                c.vm,
+                                rem_ty,
+                                "bReuseActor",
+                                "bool",
+                                |k| matches!(k, PropKind::Bool),
+                                WHAT,
+                            )?;
+                            let (r_cflags_idx, _) = struct_scalar_field(
+                                c.vm,
+                                rem_ty,
+                                "CreationFlags",
+                                "int",
+                                |k| matches!(k, PropKind::Int),
+                                WHAT,
+                            )?;
+                            let (r_fp_idx, r_fp_kind) = struct_scalar_field(
+                                c.vm,
+                                rem_ty,
+                                "FactoryPath",
+                                "struct",
+                                |k| matches!(k, PropKind::Struct(_)),
+                                WHAT,
+                            )?;
+                            let PropKind::Struct(fp_ty) = r_fp_kind else {
+                                return Err(bad(WHAT, "FactoryPath is not a struct"));
+                            };
+                            let mut rem_val = c.vm.space.classes.zero_value(&PropKind::Struct(rem_ty));
+                            let fp_val = build_name_based_object_path(c.vm, fp_ty, spawn_factory, WHAT)?;
+                            {
+                                let rem_st = struct_mut_checked(&mut rem_val, rem_ty, "RemovedPopulationActor", WHAT)?;
+                                *field_mut(rem_st, r_reuse_idx, "bReuseActor", WHAT)? = Value::Bool(reuse);
+                                *field_mut(rem_st, r_cflags_idx, "CreationFlags", WHAT)? = Value::Int(cflags);
+                                *field_mut(rem_st, r_fp_idx, "FactoryPath", WHAT)? = fp_val;
+                            }
+                            let opp_val = opps
+                                .get_mut(opp_i)
+                                .ok_or_else(|| bad(WHAT, "OpportunityList match index out of bounds"))?;
+                            let ts_mut = struct_mut_checked(opp_val, tracker_ty, "OpportunityList entry", WHAT)?;
+                            let rem_arr = field_mut(ts_mut, rem_arr_idx, "ActorsRemovedWhileUnloaded", WHAT)?
+                                .array_mut()
+                                .ok_or_else(|| bad(WHAT, "ActorsRemovedWhileUnloaded is not an array"))?;
+                            rem_arr.push(rem_val);
                         }
-                        // Unloaded opportunity (or null TheActor): append RemovedPopulationActor to ActorsRemovedWhileUnloaded.
-                        let (rem_arr_idx, rem_kind) = struct_scalar_field(
-                            c.vm,
-                            tracker_ty,
-                            "ActorsRemovedWhileUnloaded",
-                            "struct array",
-                            |k| matches!(k, PropKind::Array(inner) if matches!(inner.as_ref(), PropKind::Struct(_))),
-                            WHAT,
-                        )?;
-                        let PropKind::Array(rem_inner) = rem_kind else { unreachable!() };
-                        let PropKind::Struct(rem_ty) = *rem_inner else { unreachable!() };
-                        let (r_reuse_idx, _) = struct_scalar_field(
-                            c.vm,
-                            rem_ty,
-                            "bReuseActor",
-                            "bool",
-                            |k| matches!(k, PropKind::Bool),
-                            WHAT,
-                        )?;
-                        let (r_cflags_idx, _) = struct_scalar_field(
-                            c.vm,
-                            rem_ty,
-                            "CreationFlags",
-                            "int",
-                            |k| matches!(k, PropKind::Int),
-                            WHAT,
-                        )?;
-                        let (r_fp_idx, r_fp_kind) = struct_scalar_field(
-                            c.vm,
-                            rem_ty,
-                            "FactoryPath",
-                            "struct",
-                            |k| matches!(k, PropKind::Struct(_)),
-                            WHAT,
-                        )?;
-                        let PropKind::Struct(fp_ty) = r_fp_kind else { unreachable!() };
-                        let mut rem_val = c.vm.space.classes.zero_value(&PropKind::Struct(rem_ty));
-                        let fp_val = build_name_based_object_path(c.vm, fp_ty, spawn_factory, WHAT)?;
-                        {
-                            let rem_st = struct_mut_checked(&mut rem_val, rem_ty, "RemovedPopulationActor", WHAT)?;
-                            *field_mut(rem_st, r_reuse_idx, "bReuseActor", WHAT)? = Value::Bool(reuse);
-                            *field_mut(rem_st, r_cflags_idx, "CreationFlags", WHAT)? = Value::Int(cflags);
-                            *field_mut(rem_st, r_fp_idx, "FactoryPath", WHAT)? = fp_val;
-                        }
-                        let opp_val = opps
-                            .get_mut(opp_i)
-                            .ok_or_else(|| bad(WHAT, "OpportunityList match index out of bounds"))?;
-                        let ts_mut = struct_mut_checked(opp_val, tracker_ty, "OpportunityList entry", WHAT)?;
-                        let rem_arr = field_mut(ts_mut, rem_arr_idx, "ActorsRemovedWhileUnloaded", WHAT)?
-                            .array_mut()
-                            .ok_or_else(|| bad(WHAT, "ActorsRemovedWhileUnloaded is not an array"))?;
-                        rem_arr.push(rem_val);
                     }
                 }
 
@@ -1360,7 +1468,10 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         }
 
         let do_compact = {
-            let svc = c.vm.service::<PopulationRemoveState>().expect("installed");
+            let svc = c
+                .vm
+                .service::<PopulationRemoveState>()
+                .ok_or_else(|| bad(WHAT, "PopulationRemoveState missing"))?;
             let st = svc.try_borrow().map_err(|_| VmError::ServiceBorrowed("PopulationRemoveState"))?;
             is_outermost && (mark_compaction || st.needs_compaction)
         };
@@ -1421,7 +1532,10 @@ fn remove_spawned_actor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             c.vm.space.write(master, PropAddr::scalar(opp_prop), Value::array(opps))?;
         }
         if do_compact || mark_compaction {
-            let svc = c.vm.service::<PopulationRemoveState>().expect("installed");
+            let svc = c
+                .vm
+                .service::<PopulationRemoveState>()
+                .ok_or_else(|| bad(WHAT, "PopulationRemoveState missing"))?;
             let mut st = svc.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("PopulationRemoveState"))?;
             st.needs_compaction = !do_compact;
         }

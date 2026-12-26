@@ -85,6 +85,33 @@ pub const GAPS_RECORD: &str = "docs/verification/NATIVE_GESTALT_AND_ACTOR_TAKE_G
 pub const BUILD_COMPOSITE_MESH: &str = "WillowWeapon.BuildCompositeMesh(object,weapondefinitiondata)";
 pub const INIT_GESTALT_MESH_DATA: &str = "SkeletalMeshComponent.InitGestaltMeshDataFromOther(object)";
 
+/// Opt-in `ParityMode::Off` policy enabling clean, deterministic First-Hour fallbacks for unloaded/stand-in
+/// gestalt definitions, undecoded arrays/slots, unloaded component classes, and multi-mesh non-gestalt merges.
+/// Every fallback rule is **UNVERIFIED** in the running game. Default `Off` and `Reference` remain strict.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GestaltFallbackPolicy;
+
+/// Installs [`GestaltFallbackPolicy`] on `vm` (idempotent; strictly no-op outside `ParityMode::Off`).
+pub fn enable_gestalt_fallback(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    if vm.service::<GestaltFallbackPolicy>().is_none() {
+        vm.add_service(GestaltFallbackPolicy)?;
+    }
+    Ok(())
+}
+
+/// Returns true only in `ParityMode::Off` when [`GestaltFallbackPolicy`] is installed.
+pub(crate) fn fallback_enabled(vm: &Vm) -> bool {
+    vm.parity == ParityMode::Off && vm.service::<GestaltFallbackPolicy>().is_some()
+}
+
+/// Whether `e` is a `NotYet { NotPorted }` refusal eligible for [`GestaltFallbackPolicy`] fallback.
+pub(crate) fn is_not_ported(e: &VmError) -> bool {
+    matches!(e, VmError::NotYet(n) if n.missing == ow_core::Missing::NotPorted)
+}
+
 /// The absent layer of the non-gestalt path with two or more meshes.
 pub const MERGE_LAYER: &str = "a skeletal mesh merge";
 
@@ -287,8 +314,13 @@ pub(crate) fn complete(vm: &Vm, v: &Value, kind: &PropKind, dim: i32) -> bool {
                 && u32::try_from(sv.fields.len()).ok() == Some(layout.slot_count())
                 && layout.fields().all(|(at, d)| {
                     (0..d.array_dim.max(1)).all(|i| {
-                        let i = at as usize + usize::try_from(i).unwrap_or(0);
-                        sv.fields.get(i).is_some_and(|f| complete(vm, f, &d.kind, 1))
+                        let Some(idx) = usize::try_from(at)
+                            .ok()
+                            .and_then(|base| usize::try_from(i).ok().and_then(|off| base.checked_add(off)))
+                        else {
+                            return false;
+                        };
+                        sv.fields.get(idx).is_some_and(|f| complete(vm, f, &d.kind, 1))
                     })
                 })
         }
@@ -309,15 +341,26 @@ pub(crate) fn complete(vm: &Vm, v: &Value, kind: &PropKind, dim: i32) -> bool {
 /// The plan of `BuildCompositeMesh` for definition data `data`: steps 1 to 4 of the module documentation. `None` when
 /// `D.WeaponTypeDefinition` is None. It reads only resident objects and writes nothing.
 pub fn composite_plan(vm: &Vm, data: &Value) -> Result<Option<CompositePlan>, VmError> {
+    let fallback = fallback_enabled(vm);
     let Some(ty) = object_of(&data_field(vm, data, "WeaponTypeDefinition")?, "WeaponTypeDefinition")? else {
         return Ok(None);
     };
-    resident_definition(vm, ty)?;
-    let gestalt = match object_field(vm, ty, "GestaltMesh", BUILD)? {
-        Some(g) => {
-            resident_definition(vm, g)?;
-            object_field(vm, g, "GestaltSkeletalMesh", BUILD)?.map(|mesh| (g, mesh))
+    if let Err(e) = resident_definition(vm, ty) {
+        if fallback && is_not_ported(&e) {
+            // UNVERIFIED Off-mode First-Hour fallback: unloaded/stand-in WeaponTypeDefinition -> no mesh.
+            return Ok(None);
         }
+        return Err(e);
+    }
+    let gestalt = match object_field(vm, ty, "GestaltMesh", BUILD)? {
+        Some(g) => match resident_definition(vm, g) {
+            Ok(()) => object_field(vm, g, "GestaltSkeletalMesh", BUILD)?.map(|mesh| (g, mesh)),
+            Err(e) if fallback && is_not_ported(&e) => {
+                // UNVERIFIED Off-mode First-Hour fallback: unloaded/stand-in GestaltMesh -> non-gestalt path.
+                None
+            }
+            Err(e) => return Err(e),
+        },
         None => None,
     };
     let mut names = Vec::new();
@@ -326,7 +369,13 @@ pub fn composite_plan(vm: &Vm, data: &Value) -> Result<Option<CompositePlan>, Vm
         let Some(part) = object_of(&data_field(vm, data, slot)?, slot)? else {
             continue;
         };
-        resident_definition(vm, part)?;
+        if let Err(e) = resident_definition(vm, part) {
+            if fallback && is_not_ported(&e) {
+                // UNVERIFIED Off-mode First-Hour fallback: skip unloaded/stand-in part.
+                continue;
+            }
+            return Err(e);
+        }
         let gestalt_mode = bool_field(vm, part, "bIsGestaltMode", BUILD)?;
         if gestalt.is_some() {
             let name = if gestalt_mode {
@@ -362,19 +411,36 @@ pub fn plan_build(
     component: Option<ObjRef>,
     data: &Value,
 ) -> Result<(Option<ObjRef>, Option<SlotWrite>), VmError> {
+    let fallback = fallback_enabled(vm);
     match composite_plan(vm, data)? {
         None => Ok((None, None)),
         Some(CompositePlan::Gestalt { definition, mesh, names }) => {
             let c = component.ok_or_else(|| bad(BUILD, "BuildCompositeMesh: the component is None"))?;
-            is_component(vm, c, "the component", BUILD)?;
+            if let Err(e) = is_component(vm, c, "the component", BUILD) {
+                if fallback && is_not_ported(&e) {
+                    // UNVERIFIED Off-mode First-Hour fallback: unloaded component class -> return mesh without write.
+                    return Ok((Some(mesh), None));
+                }
+                return Err(e);
+            }
             has_gestalt_data(vm, c, BUILD)?;
-            resident(vm, c, COMPONENT_NOT_LOADED, BUILD_RECORD)?;
-            let fill = crate::gestalt_data::plan_fill(vm, c, definition, &names)?;
-            Ok((Some(mesh), Some(fill)))
+            if let Err(e) = resident(vm, c, COMPONENT_NOT_LOADED, BUILD_RECORD) {
+                if fallback && is_not_ported(&e) {
+                    // UNVERIFIED Off-mode First-Hour fallback: unloaded component -> return mesh without write.
+                    return Ok((Some(mesh), None));
+                }
+                return Err(e);
+            }
+            let fill = crate::gestalt_data::plan_fill_opt(vm, c, definition, &names)?;
+            Ok((Some(mesh), fill))
         }
         Some(CompositePlan::Meshes(m)) => match m.as_slice() {
             [] => Ok((None, None)),
             [one] => Ok((Some(*one), None)),
+            [first, ..] if fallback => {
+                // UNVERIFIED Off-mode First-Hour fallback: select the first part mesh when merge layer is absent.
+                Ok((Some(*first), None))
+            }
             _ => Err(NotYet::layer_absent(MERGE, MERGE_LAYER, BUILD_RECORD).into()),
         },
     }
@@ -392,12 +458,33 @@ pub fn build_composite_mesh(vm: &mut Vm, component: Option<ObjRef>, data: &Value
 /// The write-free preflight of `InitGestaltMeshDataFromOther(from)` on `this` (module documentation): `None` for a
 /// self-copy (nothing to write), else the planned whole-slot copy.
 pub fn plan_init(vm: &Vm, this: Option<ObjRef>, from: Option<ObjRef>) -> Result<Option<SlotWrite>, VmError> {
-    let this = receiver(vm, this)?;
-    let from = operand(vm, from, "InitGestaltMeshDataFromOther: ComponentToCopyFrom is None", "ComponentToCopyFrom", ARGUMENT_NOT_LOADED)?;
+    let fallback = fallback_enabled(vm);
+    let this = match receiver(vm, this) {
+        Ok(o) => o,
+        Err(e) if fallback && is_not_ported(&e) => {
+            // UNVERIFIED Off-mode First-Hour fallback: unloaded receiver or class -> no-op copy.
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let from = match operand(
+        vm,
+        from,
+        "InitGestaltMeshDataFromOther: ComponentToCopyFrom is None",
+        "ComponentToCopyFrom",
+        ARGUMENT_NOT_LOADED,
+    ) {
+        Ok(o) => o,
+        Err(e) if fallback && is_not_ported(&e) => {
+            // UNVERIFIED Off-mode First-Hour fallback: unloaded source or class -> no-op copy.
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
     if from == this {
         return Ok(None);
     }
-    crate::gestalt_data::plan_copy(vm, this, from).map(Some)
+    crate::gestalt_data::plan_copy_opt(vm, this, from)
 }
 
 /// Checks 1 and 2 for one operand of the copy, in one order (lane FOLLOWUP-GESTALT-OPERAND-ORDER): None is a data error
@@ -435,7 +522,12 @@ fn build_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 fn init_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     // The receiver first, whole (review r1 of #634): its None, residency, class and field are answered before argument
     // 0 is read or converted, so a bad argument never hides a receiver's refusal.
-    receiver(c.vm, c.this)?;
+    if let Err(e) = receiver(c.vm, c.this) {
+        if fallback_enabled(c.vm) && is_not_ported(&e) {
+            return Ok(Value::None);
+        }
+        return Err(e);
+    }
     let from = object_of(c.arg(0)?, INIT)?;
     init_gestalt_mesh_data(c.vm, c.this, from)?;
     Ok(Value::None)

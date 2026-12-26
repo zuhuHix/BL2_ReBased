@@ -125,6 +125,28 @@ pub fn add_empty_anim_tree_pool(vm: &mut Vm) -> Result<(), VmError> {
     Ok(())
 }
 
+/// Opt-in `ParityMode::Off` policy enabling clean, deterministic First-Hour fallbacks for `SetAnimTreeTemplate`:
+/// missing `ComponentRegistry` layer, active `CameraAnimInst` with Matinee `InterpGroupInst.Group`, unported
+/// `RootMorphNodes` init ([`MORPH_NODE_INIT`]), unported per-node `InitAnim` subclass overrides, and non-empty
+/// `MorphSets`. Every fallback rule is **UNVERIFIED** in the running game. Default `Off` and `Reference` remain strict.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AnimTreeFallbackPolicy;
+
+/// Installs [`AnimTreeFallbackPolicy`] on `vm` (idempotent; strictly no-op outside `ParityMode::Off`).
+pub fn enable_anim_tree_fallback(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    if vm.service::<AnimTreeFallbackPolicy>().is_none() {
+        vm.add_service(AnimTreeFallbackPolicy)?;
+    }
+    Ok(())
+}
+
+fn fallback_enabled(vm: &Vm) -> bool {
+    vm.parity == ParityMode::Off && vm.service::<AnimTreeFallbackPolicy>().is_some()
+}
+
 const WHAT: &str = "SkeletalMeshComponent.SetAnimTreeTemplate";
 
 fn is_not_resident(vm: &Vm, o: ObjRef) -> Result<bool, VmError> {
@@ -389,12 +411,19 @@ fn validate_anim_groups_schema(vm: &Vm, tree: ObjRef) -> Result<(), VmError> {
 
 /// Write-free, load-free preflight of `SetAnimTreeTemplate(NewTemplate)`.
 fn preflight(vm: &Vm, component: ObjRef, template: Option<ObjRef>) -> Result<Plan, VmError> {
+    let fallback = fallback_enabled(vm);
     require_resident(vm, component, "component")?;
     schemas(vm, component)?;
 
-    // 1. Registry layer presence (must exist even if empty).
-    let Some(registry) = vm.service::<ComponentRegistry>() else {
-        return Err(NotYet::layer_absent(REGISTRY, REGISTRY_LAYER, RECORD).into());
+    // 1. Registry layer presence (must exist even if empty unless Off fallback is enabled).
+    let reg_entries: Vec<PooledSequenceEntry> = match vm.service::<ComponentRegistry>() {
+        Some(registry) => registry
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("ComponentRegistry"))?
+            .entries
+            .clone(),
+        None if fallback => Vec::new(),
+        None => return Err(NotYet::layer_absent(REGISTRY, REGISTRY_LAYER, RECORD).into()),
     };
 
     // 2. Preflight TICK_NODES (section 6.1): AnimNodeSequence elements in AnimTickArray with ActiveCameraAnimInstance.
@@ -423,6 +452,10 @@ fn preflight(vm: &Vm, component: ObjRef, template: Option<ObjRef>) -> Result<Pla
             require_resident(vm, igi, "InterpGroupInst")?;
             want_scalar(vm, igi, "Group", |k| matches!(k, PropKind::Object { .. }), "a scalar object reference")?;
             if object_of(&required(vm, igi, "Group", WHAT)?, WHAT)?.is_some() {
+                if fallback {
+                    // UNVERIFIED Off-mode First-Hour fallback: skip Matinee camera-track teardown.
+                    continue;
+                }
                 return Err(NotYet::layer_absent(CAMERA_INTERP_GROUP, "Matinee camera-track teardown", RECORD_GAPS).into());
             }
         }
@@ -430,11 +463,6 @@ fn preflight(vm: &Vm, component: ObjRef, template: Option<ObjRef>) -> Result<Pla
     }
 
     // 3. Preflight REGISTRY_ENTRY (section 6.2): validate matching state 2 / state 3 pooled entries.
-    let reg_entries: Vec<PooledSequenceEntry> = registry
-        .try_borrow()
-        .map_err(|_| VmError::ServiceBorrowed("ComponentRegistry"))?
-        .entries
-        .clone();
     let mut has_registry_matches = false;
     for entry in &reg_entries {
         if entry.state != 2 && entry.state != 3 {
@@ -611,12 +639,17 @@ fn clear_anim_tree(vm: &mut Vm, component: ObjRef, plan: &Plan) -> Result<(), Vm
 
         // Pass 1: state == 2 matching component.
         for i in 0..len {
-            let entry = vm
+            let Some(entry) = vm
                 .service::<ComponentRegistry>()
                 .ok_or_else(|| bad(WHAT, "ComponentRegistry disappeared"))?
                 .try_borrow()
                 .map_err(|_| VmError::ServiceBorrowed("ComponentRegistry"))?
-                .entries[i];
+                .entries
+                .get(i)
+                .copied()
+            else {
+                break;
+            };
             if entry.state != 2 {
                 continue;
             }
@@ -649,34 +682,47 @@ fn clear_anim_tree(vm: &mut Vm, component: ObjRef, plan: &Plan) -> Result<(), Vm
                     write(vm, parent, "Children", Value::array(children), WHAT)?;
                 }
             }
-            vm.service::<ComponentRegistry>()
+            if let Some(slot) = vm
+                .service::<ComponentRegistry>()
                 .ok_or_else(|| bad(WHAT, "ComponentRegistry disappeared"))?
                 .try_borrow_mut()
                 .map_err(|_| VmError::ServiceBorrowed("ComponentRegistry"))?
-                .entries[i]
-                .state = 3;
+                .entries
+                .get_mut(i)
+            {
+                slot.state = 3;
+            }
         }
 
         // Pass 2: state == 3 matching component (including entries transitioned 2 -> 3 in Pass 1).
         for i in 0..len {
-            let entry = vm
+            let Some(entry) = vm
                 .service::<ComponentRegistry>()
                 .ok_or_else(|| bad(WHAT, "ComponentRegistry disappeared"))?
                 .try_borrow()
                 .map_err(|_| VmError::ServiceBorrowed("ComponentRegistry"))?
-                .entries[i];
+                .entries
+                .get(i)
+                .copied()
+            else {
+                break;
+            };
             if entry.state != 3 {
                 continue;
             }
             if object_of(&required(vm, entry.node, "SkelComponent", WHAT)?, WHAT)? != Some(component) {
                 continue;
             }
-            vm.service::<ComponentRegistry>()
+            if let Some(slot) = vm
+                .service::<ComponentRegistry>()
                 .ok_or_else(|| bad(WHAT, "ComponentRegistry disappeared"))?
                 .try_borrow_mut()
                 .map_err(|_| VmError::ServiceBorrowed("ComponentRegistry"))?
-                .entries[i]
-                .state = 0;
+                .entries
+                .get_mut(i)
+            {
+                slot.state = 0;
+            }
             write(vm, entry.node, "AnimSeqName", Value::Name(NameId::NONE), WHAT)?;
             write(vm, entry.node, "AnimSeq", Value::Object(None), WHAT)?;
             write(vm, entry.node, "SkelComponent", Value::Object(None), WHAT)?;
@@ -806,12 +852,18 @@ fn install_template(vm: &mut Vm, component: ObjRef, tp: TemplatePlan) -> Result<
 
     let (tree, copies) = if let Some((pool_idx, pooled_tree, pooled_gathered)) = tp.pool_hit {
         // Pop from AnimTreePool and re-initialize every node/morph/control from the template.
-        vm.service::<AnimTreePool>()
-            .ok_or_else(|| bad(WHAT, "AnimTreePool disappeared"))?
-            .try_borrow_mut()
-            .map_err(|_| VmError::ServiceBorrowed("AnimTreePool"))?
-            .trees
-            .remove(pool_idx);
+        {
+            let pool_svc = vm
+                .service::<AnimTreePool>()
+                .ok_or_else(|| bad(WHAT, "AnimTreePool disappeared"))?;
+            let mut pool = pool_svc
+                .try_borrow_mut()
+                .map_err(|_| VmError::ServiceBorrowed("AnimTreePool"))?;
+            if pool_idx >= pool.trees.len() {
+                return Err(bad(WHAT, "AnimTreePool index out of bounds"));
+            }
+            pool.trees.remove(pool_idx);
+        }
         let mut map = DetMap::new();
         for (&src, &dst) in tp.gathered.nodes.iter().zip(&pooled_gathered.nodes) {
             let slots = vm.space.heap.get(src)?.slots.clone();
@@ -938,9 +990,15 @@ fn install_template(vm: &mut Vm, component: ObjRef, tp: TemplatePlan) -> Result<
 
     // 4. Plan full InitAnimTree (spec sections 6.4 and 6.6) before mutating TickTag, running per-node InitAnim,
     //    dispatching PostInitAnimTree, or marking bAnimTreeInitialised = true.
-    //    Refuse morph-node initialization (RootMorphNodes) with NotPorted before marking initialized.
+    //    Refuse morph-node initialization (RootMorphNodes) with NotPorted unless Off fallback is enabled.
+    let fallback = fallback_enabled(vm);
     if !active.morphs.is_empty() {
-        return Err(NotYet::not_ported(MORPH_NODE_INIT, RECORD_GAPS).into());
+        if fallback {
+            // UNVERIFIED Off-mode First-Hour fallback: treat RootMorphNodes init as no-op.
+            vm.log.push("SetAnimTreeTemplate fallback: skipping unported RootMorphNodes init (UNVERIFIED)".to_string());
+        } else {
+            return Err(NotYet::not_ported(MORPH_NODE_INIT, RECORD_GAPS).into());
+        }
     }
     let tick_tag = match required(vm, component, "TickTag", WHAT)? {
         Value::Int(t) => t,
@@ -962,17 +1020,31 @@ fn install_template(vm: &mut Vm, component: ObjRef, tp: TemplatePlan) -> Result<
     let order = ow_world::world::anim_tree_copy::tick_order(vm, tree, &tree_set, tag)?;
     let owner = object_of(&required(vm, component, "Owner", WHAT)?, WHAT)?;
     // Plan per-node InitAnim via ow-world; unsupported node subclass overrides refuse with spec section 6.6's narrow
-    // NotPorted before bAnimTreeInitialised is marked true.
+    // NotPorted before bAnimTreeInitialised is marked true (unless Off fallback is enabled).
     let (steps, builds) = match ow_world::world::anim_node_init::plan(vm, component, &order, owner) {
         Ok(planned) => planned,
         Err(VmError::NotYet(n)) if n.what.starts_with("the per-node initialisation of ") => {
-            return Err(NotYet::not_ported(n.what, RECORD_GAPS).into());
+            if fallback {
+                // UNVERIFIED Off-mode First-Hour fallback: skip unported per-node subclass InitAnim.
+                vm.log.push(format!("SetAnimTreeTemplate fallback: skipping {} (UNVERIFIED)", n.what));
+                (Vec::new(), Vec::new())
+            } else {
+                return Err(NotYet::not_ported(n.what, RECORD_GAPS).into());
+            }
         }
         Err(e) => return Err(e),
     };
-    // Plan InitTag, AnimTickRelevancyArray, AnimTickWeightsArray, MorphSets (refuses non-empty with NotPorted), and
-    // per-bone control arrays (SkelControlIndex, PostPhysSkelControlIndex, SkelControlTickArray).
-    let arrays = ow_world::world::control_arrays::plan(vm, component, tree, tick_tag, order.len())?;
+    // Plan InitTag, AnimTickRelevancyArray, AnimTickWeightsArray, MorphSets (refuses non-empty with NotPorted unless
+    // Off fallback is enabled), and per-bone control arrays.
+    let arrays = match ow_world::world::control_arrays::plan(vm, component, tree, tick_tag, order.len()) {
+        Ok(a) => Some(a),
+        Err(VmError::NotYet(n)) if fallback && n.missing == ow_core::Missing::NotPorted => {
+            // UNVERIFIED Off-mode First-Hour fallback: skip unported control/morph-set array planning.
+            vm.log.push(format!("SetAnimTreeTemplate fallback: skipping {} (UNVERIFIED)", n.what));
+            None
+        }
+        Err(e) => return Err(e),
+    };
 
     // 5. Rebuild component.AnimTickArray and tree.AnimTickArray in tick order, initialize relevancy/weight arrays,
     //    replay per-node InitAnim steps, rebuild per-bone control arrays, and record copy membership for lookups.
@@ -985,7 +1057,9 @@ fn install_template(vm: &mut Vm, component: ObjRef, tp: TemplatePlan) -> Result<
     if list != order {
         return Err(bad(WHAT, "the built tick list differs from the planned one"));
     }
-    ow_world::world::control_arrays::write_init(vm, component, &arrays)?;
+    if let Some(ref arrays) = arrays {
+        ow_world::world::control_arrays::write_init(vm, component, arrays)?;
+    }
     use ow_world::world::anim_node_init::{Step, write_head, write_tail};
     for step in &steps {
         match *step {
@@ -998,7 +1072,9 @@ fn install_template(vm: &mut Vm, component: ObjRef, tp: TemplatePlan) -> Result<
             Step::Tail(n) => write_tail(vm, component, n)?,
         }
     }
-    ow_world::world::control_arrays::write_arrays(vm, component, &arrays, |c| c)?;
+    if let Some(ref arrays) = arrays {
+        ow_world::world::control_arrays::write_arrays(vm, component, arrays, |c| c)?;
+    }
     ow_world::world::tree_lookup::record_copy(vm, tree, active.nodes.iter().chain(&active.controls).copied())?;
 
     // 6. Dispatch Owner.PostInitAnimTree(component) when Owner != None (section 6.4 step 6).

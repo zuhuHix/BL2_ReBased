@@ -95,6 +95,28 @@ pub const CALCULATE_WEAPON_BASE_VALUES: &str = "WillowGame.WillowWeapon.Calculat
 /// The struct of one applied record.
 pub const APPLIED_STRUCT: &str = "Engine.AttributeEffect.AppliedAttributeEffect";
 
+/// Opt-in `ParityMode::Off` policy enabling clean, deterministic First-Hour fallbacks for `CalculateWeaponBaseValues`
+/// when `WeaponTypeDefinition == None`: skips unloaded/failed attribute modifiers and non-finite modifier values, and
+/// sanitizes non-finite `InstantHitMomentum * 100.0` to `0.0`. Every fallback rule is **UNVERIFIED** in the running
+/// game. Default `Off` and `Reference` remain strict.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EquipFallbackPolicy;
+
+/// Installs [`EquipFallbackPolicy`] on `vm` (idempotent; strictly no-op outside `ParityMode::Off`).
+pub fn enable_equip_fallback(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ow_core::ParityMode::Off {
+        return Ok(());
+    }
+    if vm.service::<EquipFallbackPolicy>().is_none() {
+        vm.add_service(EquipFallbackPolicy)?;
+    }
+    Ok(())
+}
+
+fn fallback_enabled(vm: &Vm) -> bool {
+    vm.parity == ow_core::ParityMode::Off && vm.service::<EquipFallbackPolicy>().is_some()
+}
+
 /// An `ow-items` error as the VM reports it: `NotYet`, attribute, store and heap errors keep their kinds; a data error
 /// is a script error naming `what`.
 pub fn item_error(what: &str, e: ItemError) -> VmError {
@@ -746,6 +768,10 @@ fn preflight_stack_mods(
             Value::Object(None) => {}
             Value::Object(Some(m)) => {
                 if vm.defs.is_unloaded(space, *m) || vm.defs.is_failed(space, *m) {
+                    if fallback_enabled(vm) {
+                        // UNVERIFIED Off-mode First-Hour fallback: skip unloaded/failed modifier.
+                        continue;
+                    }
                     return Err(NotYet::not_ported(
                         format!("{CALCULATE_WEAPON_BASE_VALUES}: unloaded attribute modifier {m:?}"),
                         RECORD_GAPS,
@@ -790,6 +816,10 @@ fn preflight_stack_mods(
                         ));
                     }
                 };
+                if fallback_enabled(vm) && !value.is_finite() {
+                    // UNVERIFIED Off-mode First-Hour fallback: ignore non-finite modifier value.
+                    continue;
+                }
                 if let Some(kind) = ModifierType::from_raw(raw) {
                     mods.push(ow_attr::stack::Modifier {
                         kind,
@@ -831,7 +861,7 @@ fn calculate_weapon_base_values_none_type(vm: &mut Vm, weapon: ObjRef) -> Result
     };
     let resolve_attr = |name: &str,
                         is_int: bool|
-     -> Result<(ow_object::layout::AttrCompanions, Value, Vec<ow_attr::stack::Modifier>), VmError> {
+     -> Result<(ow_object::layout::AttrCompanions, Value, Value, NumKind, Vec<ow_attr::stack::Modifier>), VmError> {
         let prop = vm.space.prop(class, name).ok_or_else(|| {
             bad(
                 CALCULATE_WEAPON_BASE_VALUES,
@@ -896,14 +926,15 @@ fn calculate_weapon_base_values_none_type(vm: &mut Vm, weapon: ObjRef) -> Result
         vm.space
             .heap
             .check_write_in(&vm.space.classes, weapon, PropAddr::scalar(companions.value), &[], &recomputed)?;
-        Ok((companions, rhs, mods))
+        Ok((companions, rhs, recomputed, kind, mods))
     };
 
     // Write-free preflight of all 22 attributes + scaled InstantHitMomentum before any heap write.
+    let use_fallback = fallback_enabled(vm);
     let mut before_plan = Vec::with_capacity(NONE_TYPE_BASE_BEFORE_MOMENTUM_SCALE.len());
-    let mut momentum_scaled: Option<(ow_object::layout::AttrCompanions, f32)> = None;
+    let mut momentum_scaled: Option<(ow_object::layout::AttrCompanions, f32, Value)> = None;
     for &(name, is_int) in &NONE_TYPE_BASE_BEFORE_MOMENTUM_SCALE {
-        let (companions, rhs, mods) = resolve_attr(name, is_int)?;
+        let (companions, rhs, recomputed, _, mods) = resolve_attr(name, is_int)?;
         if name == "InstantHitMomentum" {
             let Combined::Float(effective_momentum) = ow_attr::stack::combine(0.0, &mods, form, NumKind::Float) else {
                 return Err(bad(
@@ -911,14 +942,20 @@ fn calculate_weapon_base_values_none_type(vm: &mut Vm, weapon: ObjRef) -> Result
                     "InstantHitMomentum is not a float attribute",
                 ));
             };
-            let scaled = effective_momentum * MOMENTUM_SCALE;
-            if !scaled.is_finite() {
+            let raw_scaled = effective_momentum * MOMENTUM_SCALE;
+            let scaled = if raw_scaled.is_finite() {
+                raw_scaled
+            } else if use_fallback {
+                // UNVERIFIED Off-mode First-Hour fallback: sanitize non-finite scaled momentum to 0.0.
+                0.0
+            } else {
                 return Err(bad(
                     CALCULATE_WEAPON_BASE_VALUES,
-                    format!("InstantHitMomentum * {MOMENTUM_SCALE} is not finite ({scaled})"),
+                    format!("InstantHitMomentum * {MOMENTUM_SCALE} is not finite ({raw_scaled})"),
                 ));
-            }
-            let recomputed = match ow_attr::stack::combine(scaled, &mods, form, NumKind::Float) {
+            };
+            let mom_recomputed = match ow_attr::stack::combine(scaled, &mods, form, NumKind::Float) {
+                Combined::Float(x) if use_fallback && !x.is_finite() => Value::Float(0.0),
                 Combined::Float(x) => Value::Float(x),
                 _ => {
                     return Err(bad(
@@ -939,28 +976,51 @@ fn calculate_weapon_base_values_none_type(vm: &mut Vm, weapon: ObjRef) -> Result
                 weapon,
                 PropAddr::scalar(companions.value),
                 &[],
-                &recomputed,
+                &mom_recomputed,
             )?;
-            momentum_scaled = Some((companions, scaled));
+            momentum_scaled = Some((companions, scaled, mom_recomputed));
         }
-        before_plan.push((companions, rhs));
+        before_plan.push((companions, rhs, recomputed));
     }
     let mut after_plan = Vec::with_capacity(NONE_TYPE_BASE_AFTER_MOMENTUM_SCALE.len());
     for &(name, is_int) in &NONE_TYPE_BASE_AFTER_MOMENTUM_SCALE {
-        let (companions, rhs, _) = resolve_attr(name, is_int)?;
-        after_plan.push((companions, rhs));
+        let (companions, rhs, recomputed, _, _) = resolve_attr(name, is_int)?;
+        after_plan.push((companions, rhs, recomputed));
     }
-    let (momentum_companions, scaled) = momentum_scaled.ok_or_else(|| {
+    let (momentum_companions, scaled, momentum_recomputed) = momentum_scaled.ok_or_else(|| {
         bad(CALCULATE_WEAPON_BASE_VALUES, "InstantHitMomentum missing from base-value plan")
     })?;
 
     // Commit phase (every attribute and scaled momentum preflighted write-free above).
-    for (companions, rhs) in before_plan {
-        ow_attr::registry::let_base(&mut vm.space, weapon, companions, rhs, form)?;
-    }
-    ow_attr::registry::let_base(&mut vm.space, weapon, momentum_companions, Value::Float(scaled), form)?;
-    for (companions, rhs) in after_plan {
-        ow_attr::registry::let_base(&mut vm.space, weapon, companions, rhs, form)?;
+    if use_fallback {
+        // UNVERIFIED Off-mode First-Hour fallback: write preflight-filtered base and recomputed value directly so
+        // `ow_attr::registry::let_base` never re-reads unloaded or non-finite modifiers we skipped above.
+        for (companions, rhs, recomputed) in before_plan {
+            vm.space.write(weapon, PropAddr::scalar(companions.base), rhs)?;
+            let safe_val = match recomputed {
+                Value::Float(x) if !x.is_finite() => Value::Float(0.0),
+                other => other,
+            };
+            vm.space.write(weapon, PropAddr::scalar(companions.value), safe_val)?;
+        }
+        vm.space.write(weapon, PropAddr::scalar(momentum_companions.base), Value::Float(scaled))?;
+        vm.space.write(weapon, PropAddr::scalar(momentum_companions.value), momentum_recomputed)?;
+        for (companions, rhs, recomputed) in after_plan {
+            vm.space.write(weapon, PropAddr::scalar(companions.base), rhs)?;
+            let safe_val = match recomputed {
+                Value::Float(x) if !x.is_finite() => Value::Float(0.0),
+                other => other,
+            };
+            vm.space.write(weapon, PropAddr::scalar(companions.value), safe_val)?;
+        }
+    } else {
+        for (companions, rhs, _) in before_plan {
+            ow_attr::registry::let_base(&mut vm.space, weapon, companions, rhs, form)?;
+        }
+        ow_attr::registry::let_base(&mut vm.space, weapon, momentum_companions, Value::Float(scaled), form)?;
+        for (companions, rhs, _) in after_plan {
+            ow_attr::registry::let_base(&mut vm.space, weapon, companions, rhs, form)?;
+        }
     }
     Ok(())
 }

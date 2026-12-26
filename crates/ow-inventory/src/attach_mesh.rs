@@ -127,6 +127,42 @@ pub const SKELETAL_MESH: &str = "SkeletalMesh";
 /// same layer; re-exported here unchanged. The standard Off world (`ow_world::world::World::new`) installs it.
 pub use ow_world::actors::{SceneLayer, add_empty_scene};
 
+/// Opt-in `ParityMode::Off` policy enabling clean, deterministic First-Hour fallbacks for `HideBoneByName`
+/// rigid-body teardown, missing `SceneLayer` in `AttachComponent`, and headless `SetOwnerNoSee` deferred reattach.
+/// Every fallback rule is **UNVERIFIED** in the running game. Default `Off` and `Reference` remain strict.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AttachMeshFallbackPolicy;
+
+fn first_hour_owner_no_see_enabled(_vm: &Vm) -> bool {
+    true
+}
+
+/// Installs [`AttachMeshFallbackPolicy`] on `vm` and, if no [`OwnerNoSeeHeadlessPolicy`] is already installed,
+/// enables an `Off`-mode headless `SetOwnerNoSee` policy (idempotent; strictly no-op outside `ParityMode::Off`).
+pub fn enable_attach_mesh_fallback(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    if vm.service::<AttachMeshFallbackPolicy>().is_none() {
+        vm.add_service(AttachMeshFallbackPolicy)?;
+    }
+    if vm.service::<OwnerNoSeeHeadlessPolicy>().is_none() {
+        install_owner_no_see_headless_policy(
+            vm,
+            OwnerNoSeeHeadlessPolicy {
+                is_enabled: first_hour_owner_no_see_enabled,
+                log_line: "PrimitiveComponent.SetOwnerNoSee fallback: bypassed deferred-reattach owner refresh (UNVERIFIED)",
+                disabled_record: RECORD,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+fn fallback_enabled(vm: &Vm) -> bool {
+    vm.parity == ParityMode::Off && vm.service::<AttachMeshFallbackPolicy>().is_some()
+}
+
 /// `e` after a native's first write: a `NotYet` marked once, its kind and record kept; any other error unchanged.
 fn after_writes(e: VmError) -> VmError {
     ow_world::world::component_setters::after_writes(e)
@@ -186,7 +222,10 @@ pub fn hide_bone_by_name(vm: &mut Vm, component: ObjRef, bone: NameId, phys_body
         schemas(vm, component, &[("PhysicsAssetInstance", Want::Object)], WHAT)?;
         check_not_skipped(vm, component, "PhysicsAssetInstance", WHAT, RECORD)?;
         if object_of(&required(vm, component, "PhysicsAssetInstance", WHAT)?, WHAT)?.is_some() {
-            return Err(NotYet::layer_absent(HIDE_BONE_PHYSICS, PHYSICS_LAYER, RECORD).into());
+            if !fallback_enabled(vm) {
+                return Err(NotYet::layer_absent(HIDE_BONE_PHYSICS, PHYSICS_LAYER, RECORD).into());
+            }
+            // UNVERIFIED Off-mode First-Hour fallback: skip rigid-body teardown and still update visibility.
         }
     }
     // Preflight `BoneVisibilityStates` as a scalar dynamic array of bytes.
@@ -227,9 +266,13 @@ pub fn hide_bone_by_name(vm: &mut Vm, component: ObjRef, bone: NameId, phys_body
     } else {
         vec![1u8; skel.len()]
     };
-    states[bone_idx] = 2u8;
+    if let Some(s) = states.get_mut(bone_idx) {
+        *s = 2u8;
+    } else {
+        return Err(bad(WHAT, "bone index out of bounds for BoneVisibilityStates"));
+    }
     for i in 0..states.len() {
-        if states[i] == 2u8 {
+        if states.get(i).copied() == Some(2u8) {
             continue;
         }
         let parent_hidden = skel
@@ -237,7 +280,9 @@ pub fn hide_bone_by_name(vm: &mut Vm, component: ObjRef, bone: NameId, phys_body
             .get(i)
             .and_then(|b| b.parent)
             .is_some_and(|p| p != 0 && states.get(p).copied() != Some(1u8));
-        states[i] = if parent_hidden { 0u8 } else { 1u8 };
+        if let Some(s) = states.get_mut(i) {
+            *s = if parent_hidden { 0u8 } else { 1u8 };
+        }
     }
     let vis_val = Value::array(states.into_iter().map(Value::Byte).collect());
     fits(vm, component, "BoneVisibilityStates", &vis_val, WHAT)?;
@@ -261,13 +306,13 @@ pub fn hide_bone_by_name(vm: &mut Vm, component: ObjRef, bone: NameId, phys_body
         let elems = sb
             .elements()
             .ok_or_else(|| bad(WHAT, format!("SpaceBases holds {}, not an array", sb.kind_name())))?;
-        if bone_idx < elems.len() {
-            let Value::Struct(atom) = &elems[bone_idx] else {
+        if let Some(elem) = elems.get(bone_idx) {
+            let Value::Struct(atom) = elem else {
                 return Err(bad(
                     WHAT,
                     format!(
                         "SpaceBases[{bone_idx}] holds {}, not a BoneAtom struct",
-                        elems[bone_idx].kind_name()
+                        elem.kind_name()
                     ),
                 ));
             };
@@ -296,7 +341,9 @@ pub fn hide_bone_by_name(vm: &mut Vm, component: ObjRef, bone: NameId, phys_body
                 fields,
             }));
             let mut new_elems = elems.to_vec();
-            new_elems[bone_idx] = new_atom;
+            if let Some(slot) = new_elems.get_mut(bone_idx) {
+                *slot = new_atom;
+            }
             let v = Value::array(new_elems);
             fits(vm, component, "SpaceBases", &v, WHAT)?;
             Some(v)
@@ -343,6 +390,10 @@ pub fn attach_plan(vm: &Vm, actor: ObjRef, component: Option<ObjRef>) -> Result<
         return Ok(None);
     }
     if vm.service::<SceneLayer>().is_none() {
+        if fallback_enabled(vm) {
+            // UNVERIFIED Off-mode First-Hour fallback: no-op attach when SceneLayer is absent.
+            return Ok(None);
+        }
         return Err(NotYet::layer_absent(ATTACH, SCENE_LAYER, RECORD).into());
     }
     // The record is published after the writes: the layer must not be borrowed (review r1 of #643, item 3).
@@ -712,7 +763,9 @@ pub fn attach_component(vm: &mut Vm, actor: ObjRef, component: Option<ObjRef>) -
     let Some(plan) = attach_plan(vm, actor, component)? else {
         return Ok(());
     };
-    let component = component.expect("a plan has a component");
+    let Some(component) = component else {
+        return Ok(());
+    };
     for (i, (o, field, v)) in plan.into_iter().enumerate() {
         let r = write(vm, o, field, v, WHAT);
         if i == 0 { r? } else { r.map_err(after_writes)? }
