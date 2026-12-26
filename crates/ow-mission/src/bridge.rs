@@ -98,6 +98,7 @@
 //! needs to write to one makes its own object first (`DefStore::instance`; decision 2026-11-16-48, open items).
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 
 use ow_attr::api::EvalCx;
@@ -164,6 +165,37 @@ pub const ITEM_SPAWNED_TELEMETRY_REFUSAL: &str =
 /// UNVERIFIED).
 pub const MISSION_REWARD_TELEMETRY_SOURCE: u8 = 3;
 
+/// Maximum number of recent telemetry source bytes kept in the bounded `Off` sink ring buffer (UNVERIFIED).
+pub const MAX_ITEM_SPAWNED_TELEMETRY_EVENTS: usize = 64;
+
+/// Maximum number of per-call telemetry log lines emitted to `vm.log` before emitting a single cap notice (UNVERIFIED).
+pub const MAX_ITEM_SPAWNED_TELEMETRY_LOG_LINES: usize = 64;
+
+/// Single notice emitted once when `vm.log` reaches [`MAX_ITEM_SPAWNED_TELEMETRY_LOG_LINES`] (UNVERIFIED).
+pub const ITEM_SPAWNED_TELEMETRY_CAP_LINE: &str = "harness input: \
+     WillowLeviathanService.RecordItemSpawnedEventForPlayer: per-call log cap reached (further events counted in \
+     bounded telemetry sink; Hub ruling 2 of 2026-12-04-29; UNVERIFIED)";
+
+/// Read-only snapshot of the bounded `ParityMode::Off` item-spawned telemetry sink (UNVERIFIED).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemSpawnedTelemetrySnapshot {
+    pub total_recorded: u64,
+    pub dropped_oldest: u64,
+    pub recent_sources: Vec<u8>,
+    pub per_source_counts: Vec<(u8, u64)>,
+    pub log_capped: bool,
+}
+
+#[derive(Debug, Default)]
+struct ItemSpawnedTelemetryLog {
+    total_recorded: u64,
+    dropped_oldest: u64,
+    recent_sources: VecDeque<u8>,
+    per_source_counts: DetMap<u8, u64>,
+    log_lines_emitted: usize,
+    log_capped: bool,
+}
+
 /// Enables [`ItemSpawnedTelemetryNoOp`] in `ParityMode::Off`, logging [`ITEM_SPAWNED_TELEMETRY_INPUT`].
 /// Refused in `ParityMode::Reference` (and on duplicate enablement) with `VmError::Registration`.
 pub fn enable_item_spawned_telemetry_no_op(vm: &mut Vm) -> Result<(), VmError> {
@@ -174,14 +206,42 @@ pub fn enable_item_spawned_telemetry_no_op(vm: &mut Vm) -> Result<(), VmError> {
         });
     }
     vm.add_service(ItemSpawnedTelemetryNoOp)?;
+    if vm.service::<ItemSpawnedTelemetryLog>().is_none() {
+        vm.add_service(ItemSpawnedTelemetryLog::default())?;
+    }
     vm.log.push(ITEM_SPAWNED_TELEMETRY_INPUT.to_string());
     Ok(())
 }
 
+/// Returns a read-only snapshot of the bounded `ParityMode::Off` item-spawned telemetry sink (`Ok(None)` when not
+/// enabled). Refused in `ParityMode::Reference` with `VmError::Registration`.
+pub fn item_spawned_telemetry_snapshot(vm: &Vm) -> Result<Option<ItemSpawnedTelemetrySnapshot>, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "ItemSpawnedTelemetryNoOp".to_string(),
+            reason: "item_spawned_telemetry_snapshot is Off-only; Reference binds nothing",
+        });
+    }
+    let Some(sink) = vm.service::<ItemSpawnedTelemetryLog>() else {
+        return Ok(None);
+    };
+    let state = sink.try_borrow().map_err(|_| VmError::ServiceBorrowed("ItemSpawnedTelemetryLog"))?;
+    let mut per_source_counts: Vec<(u8, u64)> = state.per_source_counts.iter().map(|(&k, &v)| (k, v)).collect();
+    per_source_counts.sort_by_key(|&(k, _)| k);
+    Ok(Some(ItemSpawnedTelemetrySnapshot {
+        total_recorded: state.total_recorded,
+        dropped_oldest: state.dropped_oldest,
+        recent_sources: state.recent_sources.iter().copied().collect(),
+        per_source_counts,
+        log_capped: state.log_capped,
+    }))
+}
+
 /// Handles the post-generation `WillowLeviathanService.RecordItemSpawnedEventForPlayer` telemetry call (source 3 for
 /// mission rewards; Hub ruling 2 in `2026-12-04-29`, `UNVERIFIED` in game):
-/// - In `ParityMode::Off`, logs [`ITEM_SPAWNED_TELEMETRY_LINE`] (or includes `source` when non-3) and no-ops when
-///   [`ItemSpawnedTelemetryNoOp`] is enabled, else refuses with typed `NotYet { NotPorted }`.
+/// - In `ParityMode::Off`, records into the bounded sink (ring size [`MAX_ITEM_SPAWNED_TELEMETRY_EVENTS`]) and logs
+///   [`ITEM_SPAWNED_TELEMETRY_LINE`] (or includes `source` when non-3) up to [`MAX_ITEM_SPAWNED_TELEMETRY_LOG_LINES`]
+///   when [`ItemSpawnedTelemetryNoOp`] is enabled, else refuses with typed `NotYet { NotPorted }`.
 /// - In `ParityMode::Reference`, returns `VmError::Registration` (Reference never invokes the Off stand-in).
 pub fn record_item_spawned_telemetry(vm: &mut Vm, source: u8) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
@@ -191,13 +251,40 @@ pub fn record_item_spawned_telemetry(vm: &mut Vm, source: u8) -> Result<(), VmEr
         });
     }
     if vm.service::<ItemSpawnedTelemetryNoOp>().is_some() {
-        if source == MISSION_REWARD_TELEMETRY_SOURCE {
-            vm.log.push(ITEM_SPAWNED_TELEMETRY_LINE.to_string());
-        } else {
-            vm.log.push(format!(
-                "harness input: WillowLeviathanService.RecordItemSpawnedEventForPlayer (source={source}): \
-                 no telemetry service in the port (no-op; Hub ruling 2 of 2026-12-04-29; UNVERIFIED)"
-            ));
+        let mut emit_line = true;
+        let mut emit_cap_notice = false;
+        if let Some(sink) = vm.service::<ItemSpawnedTelemetryLog>()
+            && let Ok(mut state) = sink.try_borrow_mut()
+        {
+            state.total_recorded = state.total_recorded.saturating_add(1);
+            let entry = state.per_source_counts.entry(source).or_insert(0);
+            *entry = entry.saturating_add(1);
+            if state.recent_sources.len() >= MAX_ITEM_SPAWNED_TELEMETRY_EVENTS {
+                state.recent_sources.pop_front();
+                state.dropped_oldest = state.dropped_oldest.saturating_add(1);
+            }
+            state.recent_sources.push_back(source);
+            if state.log_lines_emitted < MAX_ITEM_SPAWNED_TELEMETRY_LOG_LINES {
+                state.log_lines_emitted = state.log_lines_emitted.saturating_add(1);
+            } else {
+                emit_line = false;
+                if !state.log_capped {
+                    state.log_capped = true;
+                    emit_cap_notice = true;
+                }
+            }
+        }
+        if emit_line {
+            if source == MISSION_REWARD_TELEMETRY_SOURCE {
+                vm.log.push(ITEM_SPAWNED_TELEMETRY_LINE.to_string());
+            } else {
+                vm.log.push(format!(
+                    "harness input: WillowLeviathanService.RecordItemSpawnedEventForPlayer (source={source}): \
+                     no telemetry service in the port (no-op; Hub ruling 2 of 2026-12-04-29; UNVERIFIED)"
+                ));
+            }
+        } else if emit_cap_notice {
+            vm.log.push(ITEM_SPAWNED_TELEMETRY_CAP_LINE.to_string());
         }
         return Ok(());
     }
@@ -570,7 +657,15 @@ fn player_archetype(vm: &mut Vm, controller: ObjRef) -> Result<Option<ObjRef>, M
     if vm.defs.is_unloaded(&vm.space, definition) || vm.defs.is_failed(&vm.space, definition) {
         return Err(not_loaded());
     }
-    let path = match get(&vm.space, definition, "PawnArchetypePath")? {
+    let path_prop = required_prop(&vm.space, definition, "PawnArchetypePath")?;
+    if vm.defs.is_skipped_or_inherited(&vm.space, definition, path_prop) {
+        return Err(VmError::NotYet(NotYet::not_read(
+            "WillowPlayerController.PlayerClass.PawnArchetypePath was skipped during decode",
+            RECORD_PAWN_SOURCE,
+        ))
+        .into());
+    }
+    let path = match vm.space.read(definition, PropAddr::scalar(path_prop)).map_err(VmError::from)?.clone() {
         Value::Str(s) => s.to_string(),
         other => {
             return Err(data(format!(
@@ -579,6 +674,9 @@ fn player_archetype(vm: &mut Vm, controller: ObjRef) -> Result<Option<ObjRef>, M
             )));
         }
     };
+    if path.trim().is_empty() {
+        return Err(not_loaded());
+    }
     let found = match ow_world::world::pawn_data::find_already_loaded(vm, controller, &path) {
         Ok(found) => found,
         Err(VmError::NotYet(_)) => return Err(not_loaded()),
@@ -590,7 +688,11 @@ fn player_archetype(vm: &mut Vm, controller: ObjRef) -> Result<Option<ObjRef>, M
     let pawn_class = vm.find_class(PLAYER_PAWN_CLASS)?;
     let a = vm.space.heap.get(archetype).map_err(VmError::from)?;
     let slotless = vm.space.classes.get_layout(a.class).is_some_and(|l| a.slots.len() < l.slot_count() as usize);
-    if vm.defs.is_unloaded(&vm.space, archetype) || slotless || !vm.space.classes.is_child_of(a.class, pawn_class) {
+    if vm.defs.is_unloaded(&vm.space, archetype)
+        || vm.defs.is_failed(&vm.space, archetype)
+        || slotless
+        || !vm.space.classes.is_child_of(a.class, pawn_class)
+    {
         return Err(not_loaded());
     }
     Ok(Some(archetype))
@@ -1121,7 +1223,18 @@ impl MissionScript {
             .globals();
         let vm = &mut world.vm;
         let not_read = |what: &str| -> MissionError { VmError::NotYet(NotYet::not_read(what.to_string(), RECORD_MAP_ROUTE)).into() };
+        let ensure_resident = |vm: &Vm, o: ObjRef, what: &str| -> Result<(), MissionError> {
+            let obj = vm.space.heap.get(o).map_err(VmError::from)?;
+            let slotless = matches!(obj.origin, Origin::Resource { .. } | Origin::Export { .. })
+                && obj.slots.is_empty()
+                && vm.space.classes.get_layout(obj.class).is_some_and(|l| l.slot_count() > 0);
+            if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) || slotless {
+                return Err(not_read(&format!("{what} on the map world is not resident")));
+            }
+            Ok(())
+        };
         let world_info = world_info.ok_or_else(|| not_read("the map world's WorldInfo (the map load places it first)"))?;
+        ensure_resident(vm, world_info, "WorldInfo")?;
         let object = |vm: &Vm, o: ObjRef, name: &str| -> Result<Option<ObjRef>, MissionError> {
             match get(&vm.space, o, name)? {
                 Value::Object(x) => Ok(x),
@@ -1131,13 +1244,17 @@ impl MissionScript {
         let replication = object(vm, world_info, "GRI")?.ok_or_else(|| {
             not_read("WorldInfo.GRI on the map world (the game info's PreBeginPlay spawns it; it waits on GotoState('Auto'))")
         })?;
+        ensure_resident(vm, replication, "WorldInfo.GRI")?;
         let tracker = object(vm, replication, "MissionTracker")?.ok_or_else(|| {
             not_read("GRI.MissionTracker on the map world (WillowGameInfo's PreBeginPlay override spawns it)")
         })?;
+        ensure_resident(vm, tracker, "GRI.MissionTracker")?;
         let controller = controller
             .ok_or_else(|| not_read("a local player controller on the map world (the map load's local-player spawn)"))?;
+        ensure_resident(vm, controller, "the local player controller")?;
         let pri = object(vm, controller, "PlayerReplicationInfo")?
             .ok_or_else(|| not_read("the local player controller's PlayerReplicationInfo on the map world"))?;
+        ensure_resident(vm, pri, "the local player controller's PlayerReplicationInfo")?;
         let globals = globals.ok_or_else(|| -> MissionError {
             VmError::NotYet(NotYet::layer_absent(
                 "the world's globals object",
@@ -1146,6 +1263,7 @@ impl MissionScript {
             ))
             .into()
         })?;
+        ensure_resident(vm, globals, "the world's globals object")?;
         for path in GLOBALS_NATIVES {
             if let Ok(f) = native_at(vm, path)
                 && !vm.is_bound_unaudited(f)
@@ -1165,15 +1283,25 @@ impl MissionScript {
             .ok_or_else(|| data("mission script bridge: ENetRole has no ROLE_Authority".to_string()))?;
         let authority = u8::try_from(authority)
             .map_err(|_| data("mission script bridge: ROLE_Authority is past the byte range".to_string()))?;
-        let playthrough = playthrough_record(vm, controller)?;
+        let existing_len = get(&vm.space, controller, "MissionPlaythroughs")?
+            .elements()
+            .map_or(0, <[Value]>::len);
+        let playthrough = if existing_len == 0 { Some(playthrough_record(vm, controller)?) } else { None };
         let package = mission_package(vm, mission)?;
-        // The first write.
-        vm.log.push(
-            "harness input: the mission bridge's playthrough record on the map world (one empty playthrough, no save \
-             loaded; SLICE_MAPLOAD.md Q6, UNVERIFIED)"
-                .to_string(),
-        );
-        set(&mut vm.space, controller, "MissionPlaythroughs", Value::array(vec![playthrough]))?;
+        // The first write (or preserve existing non-empty MissionPlaythroughs on map worlds; UNVERIFIED).
+        if let Some(playthrough) = playthrough {
+            vm.log.push(
+                "harness input: the mission bridge's playthrough record on the map world (one empty playthrough, no save \
+                 loaded; SLICE_MAPLOAD.md Q6, UNVERIFIED)"
+                    .to_string(),
+            );
+            set(&mut vm.space, controller, "MissionPlaythroughs", Value::array(vec![playthrough]))?;
+        } else {
+            vm.log.push(format!(
+                "harness input: the adopted controller already carries {existing_len} MissionPlaythroughs record(s); \
+                 keeping them unchanged (SLICE_MAPLOAD.md Q6, UNVERIFIED)"
+            ));
+        }
         #[cfg(test)]
         if adopt_fault::after_first_write() {
             return Err(VmError::NotYet(NotYet::not_read("a test refusal after adopt's first write", RECORD_MAP_ROUTE)).into());
@@ -1936,13 +2064,24 @@ impl MissionScript {
         });
         // int64 -> float, the nearest float, as the C++ float(int64_t).
         let cap = self.required(vm, MAX_LEVEL)? as f32;
+        if vm.parity == ParityMode::Off && (!cap.is_finite() || cap <= 0.0) {
+            return Ok(());
+        }
         let mut s = self.inner.state.borrow_mut();
+        if vm.parity == ParityMode::Off && !s.pool.is_finite() {
+            s.pool = 0.0;
+        }
         if s.pool >= cap {
             return Ok(());
         }
         let scale = 1.0f32;
         // The record's bounds (never below 0, never above the cap), the C++ std::clamp.
-        let next = (s.pool + amount as f32 * scale).clamp(0.0, cap);
+        let raw = s.pool + amount as f32 * scale;
+        let next = if vm.parity == ParityMode::Off && !raw.is_finite() {
+            if raw.is_sign_negative() || raw.is_nan() { s.pool } else { cap }
+        } else {
+            raw.clamp(0.0, cap)
+        };
         if next > s.pool {
             let gained = ow_core::num::trunc_i32(next - s.pool);
             s.gains.push(Gain::Experience(gained));
@@ -3144,13 +3283,20 @@ impl MissionScript {
             return outside_binding(c);
         }
         let mission = if c.has(0) { c.arg(0)?.clone() } else { Value::Object(None) };
-        let Some(definition) = self.inner.state.borrow().globals_definition else {
-            return Err(NotYet::layer_absent(
-                "RefreshBalanceDataFromMissionCompletion: the globals definition",
-                "the bridge's globals definition lookup (not made in this world yet; the lookup loads)",
-                balance::RECORD,
-            )
-            .into());
+        let definition = if self.inner.adopted {
+            // Adopted map worlds read `globals.TheGlobalsDefinition` live and load-free on every call (never cached
+            // in `self.inner.state.globals_definition`).
+            self.globals_definition(c.vm)?
+        } else {
+            let Some(definition) = self.inner.state.borrow().globals_definition else {
+                return Err(NotYet::layer_absent(
+                    "RefreshBalanceDataFromMissionCompletion: the globals definition",
+                    "the bridge's globals definition lookup (not made in this world yet; the lookup loads)",
+                    balance::RECORD,
+                )
+                .into());
+            };
+            definition
         };
         let playthrough = self.current_playthrough(c.vm)?;
         let out = balance::plan(c.vm, self.inner.o.controller, &mission, definition, playthrough)?;
@@ -3163,8 +3309,8 @@ impl MissionScript {
     /// The harness preload for `RefreshBalanceDataFromMissionCompletion` (lane IMPL-REFRESH-BALANCE-DATA, the hub's
     /// ruling on #559's residency question), Off only, at set-up before any step runs: the bridge's globals definition
     /// looked up (a load), then every `GameBalanceDefinition` its `RegionBalanceData` names loaded. Returns their paths
-    /// for the harness log. A harness input, UNVERIFIED: the game has them resident. The expansions' tables are not
-    /// preloaded (the slice's mission has none).
+    /// for the harness log (deduplicated in first-seen order). A harness input, UNVERIFIED: the game has them
+    /// resident. The expansions' tables are not preloaded (the slice's mission has none).
     pub fn preload_balance_definitions(&self, vm: &mut Vm) -> Result<Vec<String>, MissionError> {
         if vm.parity != ParityMode::Off {
             return Ok(Vec::new());
@@ -3173,6 +3319,7 @@ impl MissionScript {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
+        let mut seen: DetSet<ObjRef> = DetSet::new();
         let Some(table) = prop(&vm.space, definition, "RegionBalanceData")? else {
             return Ok(out);
         };
@@ -3182,6 +3329,17 @@ impl MissionScript {
             };
             for b in list.elements().map(<[Value]>::to_vec).unwrap_or_default() {
                 if let Value::Object(Some(o)) = b {
+                    if !seen.insert(o) {
+                        continue;
+                    }
+                    if vm.defs.is_failed(&vm.space, o) {
+                        let path = ow_vm::path_name::path_name(vm, o).unwrap_or_else(|_| format!("{o:?}"));
+                        return Err(NotYet::not_read(
+                            crate::balance_refresh::unloaded_balance(&path),
+                            crate::balance_refresh::RECORD,
+                        )
+                        .into());
+                    }
                     if vm.defs.is_unloaded(&vm.space, o) {
                         let loaded = vm.defs.ensure_loaded(&mut vm.space, o);
                         vm.log.extend(vm.defs.take_log());
