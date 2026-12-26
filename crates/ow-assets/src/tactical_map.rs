@@ -720,7 +720,7 @@ pub fn parse_fog_blobs(swf_bytes: &[u8]) -> Result<Vec<String>, TacticalMapError
     let mut blobs = BTreeSet::new();
     let mut pos = header_end;
     while pos < body.len() {
-        if pos + 2 > body.len() {
+        if pos.checked_add(2).is_none_or(|e| e > body.len()) {
             return Err(TacticalMapError::MalformedSwf {
                 reason: "truncated 2-byte SWF tag header".to_string(),
             });
@@ -730,7 +730,7 @@ pub fn parse_fog_blobs(swf_bytes: &[u8]) -> Result<Vec<String>, TacticalMapError
         let code = tag_word >> 6;
         let short_len = usize::from(tag_word & 0x3F);
         let len = if short_len == 0x3F {
-            if pos + 4 > body.len() {
+            if pos.checked_add(4).is_none_or(|e| e > body.len()) {
                 return Err(TacticalMapError::MalformedSwf {
                     reason: format!("truncated long length for SWF tag {code}"),
                 });
@@ -1258,6 +1258,12 @@ fn compute_volume_metadata(
                 reason: "ElemBox has non-finite or missing Min/Max XY".to_string(),
             });
         };
+        if lx > hx || ly > hy {
+            return Err(TacticalMapError::VolumeMissingBrush {
+                volume_path: volume_path.to_string(),
+                reason: "ElemBox has inverted Min/Max XY bounds".to_string(),
+            });
+        }
         if lx < min_x {
             min_x = lx;
         }

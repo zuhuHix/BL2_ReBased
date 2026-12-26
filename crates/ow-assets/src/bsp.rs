@@ -290,6 +290,14 @@ impl From<PropError> for BspError {
     }
 }
 
+fn try_vec_with_capacity<T>(cap: usize) -> Result<Vec<T>, BspError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(cap).map_err(|_| BspError::InvalidArrayCount {
+        count: u32::try_from(cap).unwrap_or(u32::MAX),
+    })?;
+    Ok(out)
+}
+
 /// Bounds-checked little-endian slice cursor matching `tools/bsp_decode.py` `Cursor`.
 struct Cursor<'a> {
     bytes: &'a [u8],
@@ -314,8 +322,16 @@ impl<'a> Cursor<'a> {
             });
         }
         let start = self.offset;
-        self.offset = start + size;
-        Ok(&self.bytes[start..self.offset])
+        let end = start.checked_add(size).ok_or(BspError::TruncatedPayload {
+            needed: size,
+            remaining,
+        })?;
+        let slice = self.bytes.get(start..end).ok_or(BspError::TruncatedPayload {
+            needed: size,
+            remaining,
+        })?;
+        self.offset = end;
+        Ok(slice)
     }
 
     fn read_u16(&mut self) -> Result<u16, BspError> {
@@ -360,7 +376,11 @@ impl<'a> Cursor<'a> {
         }
         let count = self.read_u32()?;
         let stride_usize = stride as usize;
-        if count > MAX_ITEMS || (count as usize) > self.remaining() / stride_usize {
+        let max_by_remaining = self
+            .remaining()
+            .checked_div(stride_usize)
+            .ok_or(BspError::InvalidArrayCount { count })?;
+        if count > MAX_ITEMS || (count as usize) > max_by_remaining {
             return Err(BspError::InvalidArrayCount { count });
         }
         Ok(count as usize)
@@ -623,7 +643,12 @@ fn native_slice<'a>(
 ) -> Result<&'a [u8], BspError> {
     let (_, object_end) = props::property_range(package, index, property_offset)?;
     let walked = props::read_tagged(package, index, property_offset, typer)?;
-    let base = package.object(index)?.offset as usize;
+    let base = usize::try_from(package.object(index)?.offset).map_err(|_| {
+        BspError::TruncatedPayload {
+            needed: 0,
+            remaining: 0,
+        }
+    })?;
     let start = base.checked_add(walked.end).ok_or(BspError::TruncatedPayload {
         needed: 0,
         remaining: 0,
@@ -693,7 +718,7 @@ pub fn decode_model_native(
     }
 
     let vector_count = c.array_count(VECTOR_STRIDE, true)?;
-    let mut vectors = Vec::with_capacity(vector_count);
+    let mut vectors = try_vec_with_capacity(vector_count)?;
     for _ in 0..vector_count {
         vectors.push([
             c.read_finite_f32()?,
@@ -703,7 +728,7 @@ pub fn decode_model_native(
     }
 
     let point_count = c.array_count(POINT_STRIDE, true)?;
-    let mut points = Vec::with_capacity(point_count);
+    let mut points = try_vec_with_capacity(point_count)?;
     for _ in 0..point_count {
         points.push([
             c.read_finite_f32()?,
@@ -713,7 +738,7 @@ pub fn decode_model_native(
     }
 
     let node_count = c.array_count(NODE_STRIDE, true)?;
-    let mut raw_nodes = Vec::with_capacity(node_count);
+    let mut raw_nodes = try_vec_with_capacity(node_count)?;
     for _ in 0..node_count {
         let plane = [c.read_f32()?, c.read_f32()?, c.read_f32()?, c.read_f32()?];
         let mut ints = [0i32; 12];
@@ -732,7 +757,7 @@ pub fn decode_model_native(
     }
 
     let surface_count = c.array_count(SURFACE_STRIDE, false)?;
-    let mut raw_surfaces = Vec::with_capacity(surface_count);
+    let mut raw_surfaces = try_vec_with_capacity(surface_count)?;
     for _ in 0..surface_count {
         let mut head = [0i32; 8];
         for slot in &mut head {
@@ -744,7 +769,7 @@ pub fn decode_model_native(
     }
 
     let vertex_count = c.array_count(VERTEX_STRIDE, true)?;
-    let mut vertex_points = Vec::with_capacity(vertex_count);
+    let mut vertex_points = try_vec_with_capacity(vertex_count)?;
     for _ in 0..vertex_count {
         let point_index = c.read_i32()?;
         let _side_index = c.read_i32()?;
@@ -755,15 +780,13 @@ pub fn decode_model_native(
 
     let consumed_native_bytes = c.offset;
     let remainder_bytes = c.remaining();
-    let num_shared_sides = if remainder_bytes >= 4 {
-        let b = &native[consumed_native_bytes..consumed_native_bytes + 4];
-        Some(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    } else {
-        None
-    };
+    let num_shared_sides = consumed_native_bytes
+        .checked_add(4)
+        .and_then(|end| native.get(consumed_native_bytes..end))
+        .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
 
-    let mut surfaces = Vec::with_capacity(raw_surfaces.len());
-    let mut surface_materials: Vec<Option<String>> = Vec::with_capacity(raw_surfaces.len());
+    let mut surfaces = try_vec_with_capacity(raw_surfaces.len())?;
+    let mut surface_materials: Vec<Option<String>> = try_vec_with_capacity(raw_surfaces.len())?;
     for &(head, plane) in &raw_surfaces {
         let mat_path = resolve_material(head[0])?;
         surface_materials.push(mat_path.clone());
@@ -781,7 +804,7 @@ pub fn decode_model_native(
         });
     }
 
-    let mut polygons = Vec::with_capacity(raw_nodes.len());
+    let mut polygons = try_vec_with_capacity(raw_nodes.len())?;
     for (node_idx, &(node_plane, ints)) in raw_nodes.iter().enumerate() {
         let first = ints[0];
         let surface_i32 = ints[1];
@@ -944,7 +967,7 @@ pub fn decode_component_native(
         });
     }
 
-    let mut elements = Vec::with_capacity(element_count as usize);
+    let mut elements = try_vec_with_capacity(element_count as usize)?;
     let mut union_nodes: Vec<u16> = Vec::new();
     for _ in 0..element_count {
         let kind = c.read_u32()?;
@@ -952,7 +975,10 @@ pub fn decode_component_native(
             LIGHTING_BLOCK_KIND_NONE => {}
             LIGHTING_BLOCK_KIND_MAP => {
                 let ids = c.array_count(16, false)?;
-                c.take(ids * 16)?;
+                let ids_bytes = ids.checked_mul(16).ok_or(BspError::InvalidArrayCount {
+                    count: u32::try_from(ids).unwrap_or(u32::MAX),
+                })?;
+                c.take(ids_bytes)?;
                 c.take(LIGHTING_BLOCK_FIXED_BYTES)?;
             }
             _ => return Err(BspError::UnsupportedLightingBlock { kind }),
@@ -966,7 +992,7 @@ pub fn decode_component_native(
         }
         let material = c.read_i32()?;
         let node_count = c.array_count(2, false)?;
-        let mut node_ids = Vec::with_capacity(node_count);
+        let mut node_ids = try_vec_with_capacity(node_count)?;
         let mut seen = DetSet::new();
         for _ in 0..node_count {
             let id = c.read_u16()?;
@@ -976,9 +1002,15 @@ pub fn decode_component_native(
             node_ids.push(id);
         }
         let aux_count = c.array_count(4, false)?;
-        c.take(aux_count * 4)?;
+        let aux_bytes = aux_count.checked_mul(4).ok_or(BspError::InvalidArrayCount {
+            count: u32::try_from(aux_count).unwrap_or(u32::MAX),
+        })?;
+        c.take(aux_bytes)?;
         let ident_count = c.array_count(16, false)?;
-        c.take(ident_count * 16)?;
+        let ident_bytes = ident_count.checked_mul(16).ok_or(BspError::InvalidArrayCount {
+            count: u32::try_from(ident_count).unwrap_or(u32::MAX),
+        })?;
+        c.take(ident_bytes)?;
 
         if node_ids.is_empty() {
             return Err(BspError::InvalidElementMembership);
@@ -1001,7 +1033,7 @@ pub fn decode_component_native(
 
     let ordinal = c.read_u16()?;
     let comp_node_count = c.array_count(2, false)?;
-    let mut comp_nodes = Vec::with_capacity(comp_node_count);
+    let mut comp_nodes = try_vec_with_capacity(comp_node_count)?;
     let mut seen_comp = DetSet::new();
     for _ in 0..comp_node_count {
         let id = c.read_u16()?;
@@ -1261,7 +1293,9 @@ pub fn build_surface_batches_with_stats(
             });
             idx
         };
-        let batch = &mut batches[batch_idx];
+        let batch = batches
+            .get_mut(batch_idx)
+            .ok_or(BspError::VertexIndexOverflow)?;
 
         let base_vertex =
             u32::try_from(batch.vertices.len()).map_err(|_| BspError::VertexIndexOverflow)?;
@@ -1284,24 +1318,27 @@ pub fn build_surface_batches_with_stats(
             });
         }
         for &[a, b, c] in &poly.triangles {
+            let a_u32 = u32::try_from(a).map_err(|_| BspError::VertexIndexOverflow)?;
+            let b_u32 = u32::try_from(b).map_err(|_| BspError::VertexIndexOverflow)?;
+            let c_u32 = u32::try_from(c).map_err(|_| BspError::VertexIndexOverflow)?;
             let ia = base_vertex
-                .checked_add(a as u32)
+                .checked_add(a_u32)
                 .ok_or(BspError::VertexIndexOverflow)?;
             let ib = base_vertex
-                .checked_add(b as u32)
+                .checked_add(b_u32)
                 .ok_or(BspError::VertexIndexOverflow)?;
             let ic = base_vertex
-                .checked_add(c as u32)
+                .checked_add(c_u32)
                 .ok_or(BspError::VertexIndexOverflow)?;
             if options.reverse_winding_for_ue3_front_face {
                 batch.indices.extend_from_slice(&[ia, ic, ib]);
             } else {
                 batch.indices.extend_from_slice(&[ia, ib, ic]);
             }
-            stats.triangles += 1;
+            stats.triangles = stats.triangles.saturating_add(1);
         }
         batch.node_indices.push(poly.node);
-        stats.rendered_polygons += 1;
+        stats.rendered_polygons = stats.rendered_polygons.saturating_add(1);
     }
 
     stats.batches = batches.len();

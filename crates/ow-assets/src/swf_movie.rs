@@ -2918,6 +2918,7 @@ fn extract_swf_texture_exports(
     let next = AtomicUsize::new(0);
     let mut ordered: Vec<Option<Result<(String, Option<RgbaImage>), SwfMovieError>>> =
         (0..count).map(|_| None).collect();
+    let mut worker_err: Option<SwfMovieError> = None;
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
@@ -2935,16 +2936,33 @@ fn extract_swf_texture_exports(
             }));
         }
         for handle in handles {
-            let chunk = handle.join().expect("texture decode worker panicked");
-            for (idx, res) in chunk {
-                ordered[idx] = Some(res);
+            match handle.join() {
+                Ok(chunk) => {
+                    for (idx, res) in chunk {
+                        if let Some(slot) = ordered.get_mut(idx) {
+                            *slot = Some(res);
+                        }
+                    }
+                }
+                Err(_) => {
+                    worker_err = Some(SwfMovieError::Io {
+                        path: "texture_worker".to_string(),
+                        message: "texture decode worker panicked".to_string(),
+                    });
+                }
             }
         }
     });
+    if let Some(err) = worker_err {
+        return Err(err);
+    }
 
     let mut textures = BTreeMap::new();
     for slot in ordered {
-        let (leaf, img_opt) = slot.expect("every texture export slot must be decoded")?;
+        let (leaf, img_opt) = slot.ok_or_else(|| SwfMovieError::Io {
+            path: "texture_worker".to_string(),
+            message: "missing texture decode worker result".to_string(),
+        })??;
         if let Some(img) = img_opt {
             textures.insert(leaf, img);
         }
@@ -3033,13 +3051,14 @@ pub fn zlib_decompress(input: &[u8], max_out: usize) -> Result<Vec<u8>, SwfMovie
     zlib_decompress_with_hint(input, max_out, hint)
 }
 
-fn fixed_huffman_trees() -> &'static (HuffmanTree, HuffmanTree) {
-    static FIXED: OnceLock<(HuffmanTree, HuffmanTree)> = OnceLock::new();
-    FIXED.get_or_init(|| {
-        let lit = HuffmanTree::fixed_lit().expect("RFC 1951 fixed literal tree is valid");
-        let dist = HuffmanTree::fixed_dist().expect("RFC 1951 fixed distance tree is valid");
-        (lit, dist)
-    })
+fn fixed_huffman_trees() -> Result<&'static (HuffmanTree, HuffmanTree), SwfMovieError> {
+    static FIXED: OnceLock<Result<(HuffmanTree, HuffmanTree), SwfMovieError>> = OnceLock::new();
+    let res = FIXED.get_or_init(|| {
+        let lit = HuffmanTree::fixed_lit()?;
+        let dist = HuffmanTree::fixed_dist()?;
+        Ok((lit, dist))
+    });
+    res.as_ref().map_err(Clone::clone)
 }
 
 fn zlib_decompress_with_hint(
@@ -3102,7 +3121,7 @@ fn zlib_decompress_with_hint(
                 out.extend_from_slice(slice);
             }
             1 => {
-                let (fixed_lit, fixed_dist) = fixed_huffman_trees();
+                let (fixed_lit, fixed_dist) = fixed_huffman_trees()?;
                 inflate_huffman_block(&mut bits, fixed_lit, fixed_dist, &mut out, max_out)?;
             }
             2 => {
@@ -3764,6 +3783,9 @@ impl<'a> CompactedReader<'a> {
 }
 
 fn sign_extend_u128(value: u128, bits: u32) -> i32 {
+    if bits == 0 || bits >= 128 {
+        return 0;
+    }
     let sign_bit = 1u128 << (bits - 1);
     if (value & sign_bit) != 0 {
         (value as i128 - (1i128 << bits)) as i32
@@ -3893,7 +3915,10 @@ fn decode_compacted_font(tag: &[u8]) -> Result<CompactedFont, SwfMovieError> {
         )));
     }
 
-    let mut glyphs = Vec::with_capacity(count);
+    let mut glyphs = Vec::new();
+    glyphs.try_reserve_exact(count).map_err(|_| {
+        SwfMovieError::MalformedCompactedFont(format!("glyph allocation failed for count {count}"))
+    })?;
     let mut skipped = Vec::new();
     for i in 0..count {
         let entry_at = table + i * 8;
@@ -3944,7 +3969,10 @@ fn decode_compacted_font(tag: &[u8]) -> Result<CompactedFont, SwfMovieError> {
     let rest = &tag[table_end..];
     let usable = rest.len() - (rest.len() % 6);
     let kern_start = rest.len() - usable;
-    let mut kerning = Vec::with_capacity(usable / 6);
+    let mut kerning = Vec::new();
+    kerning.try_reserve_exact(usable / 6).map_err(|_| {
+        SwfMovieError::MalformedCompactedFont("kerning allocation failed".to_string())
+    })?;
     let mut at = kern_start;
     while at < rest.len() {
         let a = u16::from_le_bytes([rest[at], rest[at + 1]]);
@@ -5154,10 +5182,10 @@ fn encode_image_jobs(
     jobs: &[ImageEncodeJob<'_>],
     tag_count: usize,
     force_workers: Option<usize>,
-) -> Vec<Option<Vec<u8>>> {
+) -> Result<Vec<Option<Vec<u8>>>, SwfMovieError> {
     let mut precomputed: Vec<Option<Vec<u8>>> = (0..tag_count).map(|_| None).collect();
     if jobs.is_empty() {
-        return precomputed;
+        return Ok(precomputed);
     }
     let workers = force_workers
         .unwrap_or_else(|| parallel_worker_count(jobs.len()))
@@ -5173,12 +5201,15 @@ fn encode_image_jobs(
                 job.x2,
                 job.y2,
             );
-            precomputed[job.tag_idx] = Some(body);
+            if let Some(slot) = precomputed.get_mut(job.tag_idx) {
+                *slot = Some(body);
+            }
         }
-        return precomputed;
+        return Ok(precomputed);
     }
 
     let next = AtomicUsize::new(0);
+    let mut worker_err: Option<SwfMovieError> = None;
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
@@ -5205,13 +5236,27 @@ fn encode_image_jobs(
             }));
         }
         for handle in handles {
-            let chunk = handle.join().expect("SWF image conversion worker panicked");
-            for (tag_idx, body) in chunk {
-                precomputed[tag_idx] = Some(body);
+            match handle.join() {
+                Ok(chunk) => {
+                    for (tag_idx, body) in chunk {
+                        if let Some(slot) = precomputed.get_mut(tag_idx) {
+                            *slot = Some(body);
+                        }
+                    }
+                }
+                Err(_) => {
+                    worker_err = Some(SwfMovieError::Io {
+                        path: "swf_image_worker".to_string(),
+                        message: "SWF image conversion worker panicked".to_string(),
+                    });
+                }
             }
         }
     });
-    precomputed
+    if let Some(err) = worker_err {
+        return Err(err);
+    }
+    Ok(precomputed)
 }
 
 struct Converter<'a> {
@@ -5411,7 +5456,7 @@ impl<'a> Converter<'a> {
                     .unwrap_or_else(|| parallel_worker_count(batch.jobs.len()));
                 if batch.jobs.len() >= PARALLEL_IMAGE_THRESHOLD || workers > 1 {
                     precomputed_images =
-                        encode_image_jobs(&batch.jobs, tags.len(), self.force_image_workers);
+                        encode_image_jobs(&batch.jobs, tags.len(), self.force_image_workers)?;
                     planned_atlases = batch.atlases;
                     planned_ext_meta = batch.ext_meta;
                 }
@@ -6208,9 +6253,12 @@ fn stage_optional_icon_specs_batch(
             }));
         }
         for handle in handles {
-            let chunk = handle.join().expect("optional icon worker panicked");
-            for (idx, res) in chunk {
-                results[idx] = res;
+            if let Ok(chunk) = handle.join() {
+                for (idx, res) in chunk {
+                    if let Some(slot) = results.get_mut(idx) {
+                        *slot = res;
+                    }
+                }
             }
         }
     });
@@ -6395,9 +6443,12 @@ fn stage_optional_echo_portraits_with_fp(
                 }));
             }
             for handle in handles {
-                let chunk = handle.join().expect("echo portrait worker panicked");
-                for (pos, res) in chunk {
-                    converted_slots[pos] = res;
+                if let Ok(chunk) = handle.join() {
+                    for (pos, res) in chunk {
+                        if let Some(slot) = converted_slots.get_mut(pos) {
+                            *slot = res;
+                        }
+                    }
                 }
             }
         });
