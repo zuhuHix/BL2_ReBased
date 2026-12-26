@@ -47,6 +47,14 @@ pub const MAX_MATINEE_TRACKS: usize = 128;
 /// Prevents infinite loops in cyclic Kismet graphs.
 pub const MAX_KISMET_STEPS_PER_TICK: usize = 256;
 
+/// Recommended maximum causal chain depth for a single Kismet impulse wave (`UNVERIFIED` host
+/// cycle-protection cap; opt in via [`StoryKismetRunner::with_default_chain_depth_cap`] or
+/// [`StoryKismetRunner::set_max_chain_depth`]).
+///
+/// [`StoryKismetRunner::new`] defaults `max_chain_depth` to [`MAX_KISMET_STEPS_PER_TICK`] so
+/// existing step-budget cycle tests retain exact backward-compatible step counts.
+pub const MAX_KISMET_CHAIN_DEPTH: usize = 64;
+
 /// Hard upper bound on queued impulses inside a single [`StoryKismetRunner::step`] call to bound
 /// memory growth on pathological fan-out cycles (`UNVERIFIED` host safety cap; lane WD-9).
 pub const MAX_KISMET_QUEUE_PER_TICK: usize = MAX_KISMET_STEPS_PER_TICK * 8;
@@ -1735,7 +1743,13 @@ pub struct StoryKismetRunner {
     edge_order_seq: u64,
     total_steps_executed: u64,
     step_budget_exceeded_count: u64,
+    chain_depth_exceeded_count: u64,
+    duplicate_events_dropped_count: u64,
+    missing_actor_refs_dropped_count: u64,
+    non_finite_timers_sanitized_count: u64,
     max_steps_per_tick: usize,
+    max_chain_depth: usize,
+    known_actors: Option<DetSet<String>>,
 }
 
 impl StoryKismetRunner {
@@ -1761,7 +1775,13 @@ impl StoryKismetRunner {
             edge_order_seq: 0,
             total_steps_executed: 0,
             step_budget_exceeded_count: 0,
+            chain_depth_exceeded_count: 0,
+            duplicate_events_dropped_count: 0,
+            missing_actor_refs_dropped_count: 0,
+            non_finite_timers_sanitized_count: 0,
             max_steps_per_tick: MAX_KISMET_STEPS_PER_TICK,
+            max_chain_depth: MAX_KISMET_STEPS_PER_TICK,
+            known_actors: None,
         };
         runner.reindex_graph_nodes();
         runner.reset_runtime_state();
@@ -1799,6 +1819,10 @@ impl StoryKismetRunner {
         self.edge_order_seq = 0;
         self.total_steps_executed = 0;
         self.step_budget_exceeded_count = 0;
+        self.chain_depth_exceeded_count = 0;
+        self.duplicate_events_dropped_count = 0;
+        self.missing_actor_refs_dropped_count = 0;
+        self.non_finite_timers_sanitized_count = 0;
 
         for node in &self.graph.nodes {
             match &node.kind {
@@ -1948,6 +1972,67 @@ impl StoryKismetRunner {
         self.max_steps_per_tick = cap.clamp(1, MAX_KISMET_STEPS_PER_TICK);
     }
 
+    /// Configures the per-impulse causal chain depth cap (clamped to `1..=MAX_KISMET_STEPS_PER_TICK`;
+    /// `UNVERIFIED` cycle-protection guard).
+    pub fn set_max_chain_depth(&mut self, cap: usize) {
+        self.max_chain_depth = cap.clamp(1, MAX_KISMET_STEPS_PER_TICK);
+    }
+
+    /// Returns the active causal chain depth cap (`UNVERIFIED`).
+    pub const fn max_chain_depth(&self) -> usize {
+        self.max_chain_depth
+    }
+
+    /// Builder enabling the default [`MAX_KISMET_CHAIN_DEPTH`] causal chain depth cap (`UNVERIFIED`).
+    pub fn with_default_chain_depth_cap(mut self) -> Self {
+        self.max_chain_depth = MAX_KISMET_CHAIN_DEPTH;
+        self
+    }
+
+    /// Number of outgoing impulses dropped because their causal chain exceeded `max_chain_depth`.
+    pub const fn chain_depth_exceeded_count(&self) -> u64 {
+        self.chain_depth_exceeded_count
+    }
+
+    /// Number of duplicate one-shot / `LevelLoaded` / trigger events ignored.
+    pub const fn duplicate_events_dropped_count(&self) -> u64 {
+        self.duplicate_events_dropped_count
+    }
+
+    /// Number of actor/door/portal commands dropped because their target reference was empty or
+    /// absent from the installed `known_actors` table (`UNVERIFIED`).
+    pub const fn missing_actor_refs_dropped_count(&self) -> u64 {
+        self.missing_actor_refs_dropped_count
+    }
+
+    /// Number of non-finite (`NaN`/`Inf`) delta, delay, or Matinee timer values sanitized.
+    pub const fn non_finite_timers_sanitized_count(&self) -> u64 {
+        self.non_finite_timers_sanitized_count
+    }
+
+    /// Installs an optional case-insensitive whitelist of live actor/door/portal tags. Commands
+    /// referencing an empty tag or a tag absent from this set are dropped safely and counted in
+    /// [`Self::missing_actor_refs_dropped_count`] (`UNVERIFIED`).
+    pub fn set_known_actors<I, S>(&mut self, actors: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut set = DetSet::new();
+        for a in actors {
+            let trimmed = a.into().trim().to_ascii_lowercase();
+            if !trimmed.is_empty() {
+                set.insert(trimmed);
+            }
+        }
+        self.known_actors = Some(set);
+    }
+
+    /// Clears any installed `known_actors` whitelist (empty tags remain rejected).
+    pub fn clear_known_actors(&mut self) {
+        self.known_actors = None;
+    }
+
     /// Current open state of a `Gate` node, if present.
     pub fn is_gate_open(&self, node_id: NodeId) -> Option<bool> {
         self.gate_open.get(&node_id).copied()
@@ -1974,43 +2059,64 @@ impl StoryKismetRunner {
         player_pos: [f32; 3],
         external_signals: &[StoryKismetSignal],
     ) -> Vec<StoryKismetCommand> {
+        if !dt_sec.is_finite() {
+            self.non_finite_timers_sanitized_count =
+                self.non_finite_timers_sanitized_count.saturating_add(1);
+        }
         let dt = sanitize_dt(dt_sec);
+        if !self.elapsed_total_sec.is_finite() {
+            self.elapsed_total_sec = 0.0;
+            self.non_finite_timers_sanitized_count =
+                self.non_finite_timers_sanitized_count.saturating_add(1);
+        }
         self.elapsed_total_sec += f64::from(dt);
 
         let mut commands: Vec<StoryKismetCommand> = Vec::new();
-        let mut queue: VecDeque<(NodeId, usize)> = VecDeque::new();
+        let mut queue: VecDeque<(NodeId, usize, usize)> = VecDeque::new();
 
         // 1. LevelLoaded fires once on the first step after map load.
         if !self.level_loaded_fired {
             self.level_loaded_fired = true;
             for (&node_id, &idx) in &self.node_index {
                 if matches!(self.graph.nodes[idx].kind, KismetNodeKind::LevelLoaded) {
-                    queue.push_back((node_id, 0));
+                    queue.push_back((node_id, 0, 0));
                 }
             }
         }
 
-        // 2. Advance active Delay nodes in deterministic NodeId order.
+        // 2. Advance active Delay nodes in deterministic NodeId order (guarding against non-finite state).
         if !self.delay_remaining.is_empty() {
             let mut finished_delays = Vec::new();
+            let mut sanitized_here = 0u64;
             for (&node_id, remaining) in self.delay_remaining.iter_mut() {
+                if !remaining.is_finite() {
+                    *remaining = 0.0;
+                    sanitized_here = sanitized_here.saturating_add(1);
+                }
                 *remaining -= dt;
                 if *remaining <= 0.0 {
                     finished_delays.push(node_id);
                 }
             }
+            self.non_finite_timers_sanitized_count =
+                self.non_finite_timers_sanitized_count.saturating_add(sanitized_here);
             for node_id in finished_delays {
                 self.delay_remaining.remove(&node_id);
-                self.enqueue_output_edges(node_id, 0, &mut queue);
+                self.enqueue_output_edges(node_id, 0, 0, &mut queue);
             }
         }
 
-        // 3. Flush any pending link-level delayed edges whose due time has arrived.
+        // 3. Flush any pending link-level delayed edges whose due time has arrived (dropping non-finite due_sec).
         if !self.delayed_edges.is_empty() {
             let now = self.elapsed_total_sec;
             let mut ready = Vec::new();
             let mut still_pending = Vec::new();
             for edge in self.delayed_edges.drain(..) {
+                if !edge.due_sec.is_finite() {
+                    self.non_finite_timers_sanitized_count =
+                        self.non_finite_timers_sanitized_count.saturating_add(1);
+                    continue;
+                }
                 if edge.due_sec <= now {
                     ready.push(edge);
                 } else {
@@ -2024,7 +2130,7 @@ impl StoryKismetRunner {
                     .then_with(|| a.order.cmp(&b.order))
             });
             for edge in ready {
-                queue.push_back((edge.target_node, edge.target_input));
+                queue.push_back((edge.target_node, edge.target_input, 0));
             }
         }
 
@@ -2050,6 +2156,15 @@ impl StoryKismetRunner {
                 let Some(state) = self.matinee_state.get_mut(&node_id) else {
                     continue;
                 };
+                let mut sanitized_here = 0u64;
+                if !state.duration_sec.is_finite() || state.duration_sec < 0.0 {
+                    state.duration_sec = sanitize_duration(state.duration_sec);
+                    sanitized_here = sanitized_here.saturating_add(1);
+                }
+                if !state.elapsed_sec.is_finite() || state.elapsed_sec < 0.0 {
+                    state.elapsed_sec = 0.0;
+                    sanitized_here = sanitized_here.saturating_add(1);
+                }
                 let mut completed_output: Option<usize> = None;
                 if state.reverse {
                     state.elapsed_sec = (state.elapsed_sec - dt).max(0.0);
@@ -2065,15 +2180,20 @@ impl StoryKismetRunner {
                     }
                 }
                 let sample_time = state.elapsed_sec;
+                self.non_finite_timers_sanitized_count =
+                    self.non_finite_timers_sanitized_count.saturating_add(sanitized_here);
                 if let Some((pos, yaw_deg)) = sample_matinee_keyframes(&keyframes, sample_time) {
-                    commands.push(StoryKismetCommand::MoveStoryActor {
+                    let cmd = StoryKismetCommand::MoveStoryActor {
                         actor_tag,
                         pos,
                         yaw_deg,
-                    });
+                    };
+                    if self.validate_command_actor_ref(&cmd) {
+                        commands.push(cmd);
+                    }
                 }
                 if let Some(out_pin) = completed_output {
-                    self.enqueue_output_edges(node_id, out_pin, &mut queue);
+                    self.enqueue_output_edges(node_id, out_pin, 0, &mut queue);
                 }
             }
         }
@@ -2106,7 +2226,7 @@ impl StoryKismetRunner {
                 };
                 if inside && !*was_inside && (!once_only || !*has_fired) {
                     *has_fired = true;
-                    queue.push_back((node_id, 0));
+                    queue.push_back((node_id, 0, 0));
                 }
                 *was_inside = inside;
             }
@@ -2118,12 +2238,24 @@ impl StoryKismetRunner {
                 StoryKismetSignal::PulseNode { node_id, input_idx } => {
                     if let Some(&idx) = self.node_index.get(node_id) {
                         let allowed = match &self.graph.nodes[idx].kind {
+                            KismetNodeKind::LevelLoaded => {
+                                self.duplicate_events_dropped_count =
+                                    self.duplicate_events_dropped_count.saturating_add(1);
+                                false
+                            }
                             KismetNodeKind::RemoteEvent { once_only: true, .. } => {
-                                self.signal_fired.insert(*node_id)
+                                let fresh = self.signal_fired.insert(*node_id);
+                                if !fresh {
+                                    self.duplicate_events_dropped_count =
+                                        self.duplicate_events_dropped_count.saturating_add(1);
+                                }
+                                fresh
                             }
                             KismetNodeKind::TriggerVolumeTouch { once_only: true, .. } => {
                                 if let Some((_, has_fired)) = self.trigger_state.get_mut(node_id) {
                                     if *has_fired {
+                                        self.duplicate_events_dropped_count =
+                                            self.duplicate_events_dropped_count.saturating_add(1);
                                         false
                                     } else {
                                         *has_fired = true;
@@ -2136,19 +2268,19 @@ impl StoryKismetRunner {
                             _ => true,
                         };
                         if allowed && queue.len() < MAX_KISMET_QUEUE_PER_TICK {
-                            queue.push_back((*node_id, *input_idx));
+                            queue.push_back((*node_id, *input_idx, 0));
                         }
                     }
                 }
                 _ => {
-                    self.enqueue_matching_remote_events(signal, &mut queue);
+                    self.enqueue_matching_remote_events(signal, 0, &mut queue);
                 }
             }
         }
 
         // 7. Bounded impulse propagation loop.
         let mut steps_this_tick = 0usize;
-        while let Some((node_id, input_idx)) = queue.pop_front() {
+        while let Some((node_id, input_idx, depth)) = queue.pop_front() {
             if steps_this_tick >= self.max_steps_per_tick {
                 self.step_budget_exceeded_count = self.step_budget_exceeded_count.saturating_add(1);
                 break;
@@ -2165,7 +2297,7 @@ impl StoryKismetRunner {
                 | KismetNodeKind::TriggerVolumeTouch { .. }
                 | KismetNodeKind::RemoteEvent { .. }
                 | KismetNodeKind::PassThrough => {
-                    self.enqueue_output_edges(node_id, 0, &mut queue);
+                    self.enqueue_output_edges(node_id, 0, depth, &mut queue);
                 }
                 KismetNodeKind::ToggleHidden { target_tag, hidden } => {
                     let cur = self.toggle_hidden_state.entry(node_id).or_insert(hidden);
@@ -2176,21 +2308,27 @@ impl StoryKismetRunner {
                         _ => *cur,
                     };
                     *cur = next_hidden;
-                    commands.push(StoryKismetCommand::SetActorHidden {
+                    let cmd = StoryKismetCommand::SetActorHidden {
                         target_tag,
                         hidden: next_hidden,
-                    });
-                    self.enqueue_output_edges(node_id, 0, &mut queue);
+                    };
+                    if self.validate_command_actor_ref(&cmd) {
+                        commands.push(cmd);
+                    }
+                    self.enqueue_output_edges(node_id, 0, depth, &mut queue);
                 }
                 KismetNodeKind::Teleport {
                     target_tag,
                     destination_tag,
                 } => {
-                    commands.push(StoryKismetCommand::TeleportActor {
+                    let cmd = StoryKismetCommand::TeleportActor {
                         target_tag,
                         destination_tag,
-                    });
-                    self.enqueue_output_edges(node_id, 0, &mut queue);
+                    };
+                    if self.validate_command_actor_ref(&cmd) {
+                        commands.push(cmd);
+                    }
+                    self.enqueue_output_edges(node_id, 0, depth, &mut queue);
                 }
                 KismetNodeKind::ToggleAction {
                     target_tag,
@@ -2222,9 +2360,11 @@ impl StoryKismetRunner {
                             value: next_state,
                         },
                     };
-                    self.record_command_side_effects(&cmd);
-                    commands.push(cmd);
-                    self.enqueue_output_edges(node_id, 0, &mut queue);
+                    if self.validate_command_actor_ref(&cmd) {
+                        self.record_command_side_effects(&cmd);
+                        commands.push(cmd);
+                    }
+                    self.enqueue_output_edges(node_id, 0, depth, &mut queue);
                 }
                 KismetNodeKind::Gate { auto_close, .. } => {
                     let open = self.gate_open.entry(node_id).or_insert(false);
@@ -2234,7 +2374,7 @@ impl StoryKismetRunner {
                                 if auto_close {
                                     *open = false;
                                 }
-                                self.enqueue_output_edges(node_id, 0, &mut queue);
+                                self.enqueue_output_edges(node_id, 0, depth, &mut queue);
                             }
                         }
                         GATE_INPUT_OPEN => *open = true,
@@ -2245,17 +2385,21 @@ impl StoryKismetRunner {
                 }
                 KismetNodeKind::Delay { duration_sec } => match input_idx {
                     DELAY_INPUT_START => {
+                        if !duration_sec.is_finite() {
+                            self.non_finite_timers_sanitized_count =
+                                self.non_finite_timers_sanitized_count.saturating_add(1);
+                        }
                         let dur = sanitize_duration(duration_sec);
                         if dur <= 0.0 {
                             self.delay_remaining.remove(&node_id);
-                            self.enqueue_output_edges(node_id, 0, &mut queue);
+                            self.enqueue_output_edges(node_id, 0, depth, &mut queue);
                         } else {
                             self.delay_remaining.insert(node_id, dur);
                         }
                     }
                     DELAY_INPUT_STOP => {
                         if self.delay_remaining.remove(&node_id).is_some() {
-                            self.enqueue_output_edges(node_id, 1, &mut queue);
+                            self.enqueue_output_edges(node_id, 1, depth, &mut queue);
                         }
                     }
                     _ => {}
@@ -2267,7 +2411,7 @@ impl StoryKismetRunner {
                             entry.0 = entry.0.saturating_add(1);
                             if !entry.1 && entry.0 >= target_count {
                                 entry.1 = true;
-                                self.enqueue_output_edges(node_id, 0, &mut queue);
+                                self.enqueue_output_edges(node_id, 0, depth, &mut queue);
                             }
                         }
                         COUNTER_INPUT_RESET => {
@@ -2283,22 +2427,29 @@ impl StoryKismetRunner {
                     keyframes,
                     duration_sec,
                 } => {
+                    if !duration_sec.is_finite() {
+                        self.non_finite_timers_sanitized_count =
+                            self.non_finite_timers_sanitized_count.saturating_add(1);
+                    }
                     let dur = sanitize_duration(duration_sec);
                     match input_idx {
                         MATINEE_INPUT_PLAY => {
-                            if let Some((pos, yaw_deg)) = sample_matinee_keyframes(&keyframes, 0.0) {
-                                commands.push(StoryKismetCommand::MoveStoryActor {
+                            let start_cmd = if let Some((pos, yaw_deg)) = sample_matinee_keyframes(&keyframes, 0.0) {
+                                StoryKismetCommand::MoveStoryActor {
                                     actor_tag: actor_tag.clone(),
                                     pos,
                                     yaw_deg,
-                                });
+                                }
                             } else {
-                                commands.push(StoryKismetCommand::PlayMatinee {
+                                StoryKismetCommand::PlayMatinee {
                                     track_id: track_id.clone(),
                                     actor_tag: actor_tag.clone(),
                                     duration_sec: dur,
                                     reverse: false,
-                                });
+                                }
+                            };
+                            if self.validate_command_actor_ref(&start_cmd) {
+                                commands.push(start_cmd);
                             }
                             if dur <= 0.0 {
                                 let max_finite_t = keyframes
@@ -2310,11 +2461,14 @@ impl StoryKismetRunner {
                                     && let Some((pos, yaw_deg)) =
                                         sample_matinee_keyframes(&keyframes, max_t)
                                 {
-                                    commands.push(StoryKismetCommand::MoveStoryActor {
+                                    let end_cmd = StoryKismetCommand::MoveStoryActor {
                                         actor_tag,
                                         pos,
                                         yaw_deg,
-                                    });
+                                    };
+                                    if self.validate_command_actor_ref(&end_cmd) {
+                                        commands.push(end_cmd);
+                                    }
                                 }
                                 self.matinee_state.insert(
                                     node_id,
@@ -2325,7 +2479,7 @@ impl StoryKismetRunner {
                                         duration_sec: 0.0,
                                     },
                                 );
-                                self.enqueue_output_edges(node_id, 0, &mut queue);
+                                self.enqueue_output_edges(node_id, 0, depth, &mut queue);
                             } else {
                                 self.matinee_state.insert(
                                     node_id,
@@ -2342,21 +2496,24 @@ impl StoryKismetRunner {
                             let start_time = self
                                 .matinee_state
                                 .get(&node_id)
-                                .map(|s| if s.elapsed_sec > 0.0 { s.elapsed_sec } else { dur })
+                                .map(|s| if s.elapsed_sec.is_finite() && s.elapsed_sec > 0.0 { s.elapsed_sec } else { dur })
                                 .unwrap_or(dur);
-                            if let Some((pos, yaw_deg)) = sample_matinee_keyframes(&keyframes, start_time) {
-                                commands.push(StoryKismetCommand::MoveStoryActor {
+                            let rev_cmd = if let Some((pos, yaw_deg)) = sample_matinee_keyframes(&keyframes, start_time) {
+                                StoryKismetCommand::MoveStoryActor {
                                     actor_tag,
                                     pos,
                                     yaw_deg,
-                                });
+                                }
                             } else {
-                                commands.push(StoryKismetCommand::PlayMatinee {
+                                StoryKismetCommand::PlayMatinee {
                                     track_id,
                                     actor_tag,
                                     duration_sec: dur,
                                     reverse: true,
-                                });
+                                }
+                            };
+                            if self.validate_command_actor_ref(&rev_cmd) {
+                                commands.push(rev_cmd);
                             }
                             if dur <= 0.0 || start_time <= 0.0 {
                                 self.matinee_state.insert(
@@ -2368,7 +2525,7 @@ impl StoryKismetRunner {
                                         duration_sec: dur,
                                     },
                                 );
-                                self.enqueue_output_edges(node_id, 1, &mut queue);
+                                self.enqueue_output_edges(node_id, 1, depth, &mut queue);
                             } else {
                                 self.matinee_state.insert(
                                     node_id,
@@ -2390,26 +2547,83 @@ impl StoryKismetRunner {
                     }
                 }
                 KismetNodeKind::EmitCommand(cmd) => {
-                    self.record_command_side_effects(&cmd);
-                    commands.push(cmd);
-                    self.enqueue_output_edges(node_id, 0, &mut queue);
+                    if self.validate_command_actor_ref(&cmd) {
+                        self.record_command_side_effects(&cmd);
+                        commands.push(cmd);
+                    }
+                    self.enqueue_output_edges(node_id, 0, depth, &mut queue);
                 }
                 KismetNodeKind::OneShotCommand(cmd) => {
                     if self.one_shot_action_fired.insert(node_id) {
-                        self.record_command_side_effects(&cmd);
-                        commands.push(cmd);
-                        self.enqueue_output_edges(node_id, 0, &mut queue);
+                        if self.validate_command_actor_ref(&cmd) {
+                            self.record_command_side_effects(&cmd);
+                            commands.push(cmd);
+                        }
+                        self.enqueue_output_edges(node_id, 0, depth, &mut queue);
+                    } else {
+                        self.duplicate_events_dropped_count =
+                            self.duplicate_events_dropped_count.saturating_add(1);
                     }
                 }
                 KismetNodeKind::ActivateRemoteEvent { event_name } => {
                     let sig = StoryKismetSignal::RemoteEvent(event_name);
-                    self.enqueue_matching_remote_events(&sig, &mut queue);
-                    self.enqueue_output_edges(node_id, 0, &mut queue);
+                    self.enqueue_matching_remote_events(&sig, depth, &mut queue);
+                    self.enqueue_output_edges(node_id, 0, depth, &mut queue);
                 }
             }
         }
 
         commands
+    }
+
+    fn validate_command_actor_ref(&mut self, cmd: &StoryKismetCommand) -> bool {
+        let check_tag = |tag: &str, known: Option<&DetSet<String>>| -> bool {
+            let trimmed = tag.trim();
+            if trimmed.is_empty() {
+                return false;
+            }
+            match known {
+                Some(set) => set.contains(&trimmed.to_ascii_lowercase()),
+                None => true,
+            }
+        };
+        let known = self.known_actors.as_ref();
+        let ok = match cmd {
+            StoryKismetCommand::UnlockDoor { tag }
+            | StoryKismetCommand::OpenDoor { tag }
+            | StoryKismetCommand::CloseDoor { tag }
+            | StoryKismetCommand::SetDoorOpen { tag, .. } => check_tag(tag, known),
+            StoryKismetCommand::EnablePortal { portal_tag, .. } => check_tag(portal_tag, known),
+            StoryKismetCommand::SetActorHidden { target_tag, .. } => check_tag(target_tag, known),
+            StoryKismetCommand::TeleportActor {
+                target_tag,
+                destination_tag,
+            } => {
+                let target_ok = check_tag(target_tag, known);
+                let dest_ok = match known {
+                    Some(_) => check_tag(destination_tag, known),
+                    None => true,
+                };
+                target_ok && dest_ok
+            }
+            StoryKismetCommand::MoveStoryActor { actor_tag, pos, yaw_deg } => {
+                check_tag(actor_tag, known) && is_finite_vec3(*pos) && yaw_deg.is_finite()
+            }
+            StoryKismetCommand::PlayMatinee { actor_tag, .. } => {
+                // Allow empty actor_tag on generic Matinee playback handoffs only when no whitelist is active.
+                if actor_tag.trim().is_empty() {
+                    known.is_none()
+                } else {
+                    check_tag(actor_tag, known)
+                }
+            }
+            _ => true,
+        };
+        if !ok {
+            self.missing_actor_refs_dropped_count =
+                self.missing_actor_refs_dropped_count.saturating_add(1);
+        }
+        ok
     }
 
     fn record_command_side_effects(&mut self, cmd: &StoryKismetCommand) {
@@ -2437,11 +2651,13 @@ impl StoryKismetRunner {
         &mut self,
         node_id: NodeId,
         output_idx: usize,
-        queue: &mut VecDeque<(NodeId, usize)>,
+        parent_depth: usize,
+        queue: &mut VecDeque<(NodeId, usize, usize)>,
     ) {
         let Some(&idx) = self.node_index.get(&node_id) else {
             return;
         };
+        let next_depth = parent_depth.saturating_add(1);
         let edges = self.graph.nodes[idx].outputs.clone();
         for edge in edges {
             if edge.output_idx != output_idx {
@@ -2449,6 +2665,10 @@ impl StoryKismetRunner {
             }
             if !self.node_index.contains_key(&edge.target_node) {
                 continue;
+            }
+            if !edge.delay_sec.is_finite() {
+                self.non_finite_timers_sanitized_count =
+                    self.non_finite_timers_sanitized_count.saturating_add(1);
             }
             let delay = sanitize_duration(edge.delay_sec);
             if delay > 0.0 {
@@ -2461,8 +2681,11 @@ impl StoryKismetRunner {
                         target_input: edge.target_input,
                     });
                 }
+            } else if next_depth > self.max_chain_depth {
+                self.chain_depth_exceeded_count =
+                    self.chain_depth_exceeded_count.saturating_add(1);
             } else if queue.len() < MAX_KISMET_QUEUE_PER_TICK {
-                queue.push_back((edge.target_node, edge.target_input));
+                queue.push_back((edge.target_node, edge.target_input, next_depth));
             }
         }
     }
@@ -2470,8 +2693,10 @@ impl StoryKismetRunner {
     fn enqueue_matching_remote_events(
         &mut self,
         signal: &StoryKismetSignal,
-        queue: &mut VecDeque<(NodeId, usize)>,
+        parent_depth: usize,
+        queue: &mut VecDeque<(NodeId, usize, usize)>,
     ) {
+        let next_depth = parent_depth.saturating_add(1);
         let matching_ids: Vec<(NodeId, bool)> = self
             .node_index
             .iter()
@@ -2489,10 +2714,17 @@ impl StoryKismetRunner {
 
         for (node_id, once_only) in matching_ids {
             if once_only && !self.signal_fired.insert(node_id) {
+                self.duplicate_events_dropped_count =
+                    self.duplicate_events_dropped_count.saturating_add(1);
+                continue;
+            }
+            if next_depth > self.max_chain_depth {
+                self.chain_depth_exceeded_count =
+                    self.chain_depth_exceeded_count.saturating_add(1);
                 continue;
             }
             if queue.len() < MAX_KISMET_QUEUE_PER_TICK {
-                queue.push_back((node_id, 0));
+                queue.push_back((node_id, 0, next_depth));
             }
         }
     }

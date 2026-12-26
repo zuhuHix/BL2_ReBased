@@ -2139,6 +2139,220 @@ impl PlayLoadout {
             .map(|slot| sdu.max_ammo_reserve(slot.weapon_type))
             .collect()
     }
+
+    /// Clamps `active` strictly within `0..slots.len()` (or `0` when empty) and returns the
+    /// normalized active index (`UNVERIFIED` invariant guard).
+    pub fn validate_active(&mut self) -> usize {
+        if self.slots.is_empty() {
+            self.active = 0;
+        } else if self.active >= self.slots.len() {
+            self.active = self.slots.len() - 1;
+        }
+        self.active
+    }
+
+    /// Swaps two weapon slots `a` and `b` in bounds, keeping `active` pointing at the same
+    /// equipped weapon and returning `true` when the two distinct slots were swapped
+    /// (`UNVERIFIED` host helper).
+    pub fn swap_slots(&mut self, a: usize, b: usize) -> bool {
+        if a >= self.slots.len() || b >= self.slots.len() || a == b {
+            return false;
+        }
+        self.validate_active();
+        if let Some(current) = self.slots.get_mut(self.active) {
+            current.gun.abort_reload();
+        }
+        self.slots.swap(a, b);
+        if self.active == a {
+            self.active = b;
+        } else if self.active == b {
+            self.active = a;
+        }
+        true
+    }
+
+    /// Atomically replaces the weapon at `index`, aborting any active reload on that outgoing
+    /// weapon and returning it on success. Returns `Err(incoming)` untouched if `index` is out
+    /// of bounds (`UNVERIFIED` host helper).
+    pub fn replace_slot(&mut self, index: usize, incoming: LoadoutSlot) -> Result<LoadoutSlot, LoadoutSlot> {
+        let Some(slot) = self.slots.get_mut(index) else {
+            return Err(incoming);
+        };
+        slot.gun.abort_reload();
+        Ok(std::mem::replace(slot, incoming))
+    }
+
+    /// Removes and returns the weapon at `index` (if in bounds), aborting its reload and keeping
+    /// `active` strictly within `0..slots.len()` (or `0` when empty; `UNVERIFIED` host helper).
+    pub fn remove_slot(&mut self, index: usize) -> Option<LoadoutSlot> {
+        if index >= self.slots.len() {
+            return None;
+        }
+        let mut removed = self.slots.remove(index);
+        removed.gun.abort_reload();
+        if self.slots.is_empty() {
+            self.active = 0;
+        } else if index < self.active {
+            self.active -= 1;
+        } else if self.active >= self.slots.len() {
+            self.active = self.slots.len() - 1;
+        }
+        Some(removed)
+    }
+}
+
+/// Failure reasons returned by atomic weapon/gear swap and unequip transactions (`UNVERIFIED`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadoutSwapError {
+    SlotOutOfBounds { index: usize, limit: usize },
+    SlotLocked { index: usize, unlocked: usize },
+    BackpackFull { capacity: usize, occupied: usize },
+    BackpackIndexOutOfBounds { index: usize, len: usize },
+    WrongGearSlotKind { expected: GearSlotKind, actual: GearSlotKind },
+    EmptyEquippedSlot { slot: GearSlotKind },
+}
+
+/// Atomically swaps or equips a backpack weapon into `loadout` slot `weapon_slot` (`UNVERIFIED`).
+///
+/// Enforces:
+/// - `weapon_slot < MAX_LOADOUT_SLOTS` and `weapon_slot < unlocked_slots.clamp(2, MAX_LOADOUT_SLOTS)`.
+/// - Swapping into an occupied slot succeeds even when `backpack.len() == backpack_capacity`.
+/// - On any error, both `loadout` and `backpack` remain completely untouched.
+pub fn try_swap_weapon_with_backpack(
+    loadout: &mut PlayLoadout,
+    unlocked_slots: usize,
+    weapon_slot: usize,
+    backpack: &mut Vec<LoadoutSlot>,
+    backpack_index: usize,
+    _backpack_capacity: usize,
+) -> Result<(), LoadoutSwapError> {
+    let unlocked = unlocked_slots.clamp(2, MAX_LOADOUT_SLOTS);
+    if weapon_slot >= MAX_LOADOUT_SLOTS {
+        return Err(LoadoutSwapError::SlotOutOfBounds {
+            index: weapon_slot,
+            limit: MAX_LOADOUT_SLOTS,
+        });
+    }
+    if weapon_slot >= unlocked {
+        return Err(LoadoutSwapError::SlotLocked {
+            index: weapon_slot,
+            unlocked,
+        });
+    }
+    if backpack_index >= backpack.len() {
+        return Err(LoadoutSwapError::BackpackIndexOutOfBounds {
+            index: backpack_index,
+            len: backpack.len(),
+        });
+    }
+    if weapon_slot < loadout.slots.len() {
+        loadout.slots[weapon_slot].gun.abort_reload();
+        std::mem::swap(&mut loadout.slots[weapon_slot], &mut backpack[backpack_index]);
+        loadout.validate_active();
+        Ok(())
+    } else if weapon_slot == loadout.slots.len() {
+        let mut incoming = backpack.remove(backpack_index);
+        incoming.gun.abort_reload();
+        loadout.slots.push(incoming);
+        loadout.validate_active();
+        Ok(())
+    } else {
+        Err(LoadoutSwapError::SlotOutOfBounds {
+            index: weapon_slot,
+            limit: loadout.slots.len().saturating_add(1),
+        })
+    }
+}
+
+/// Atomically unequips `loadout` slot `weapon_slot` into `backpack`, rejecting without mutation
+/// whenever `backpack.len() >= backpack_capacity` (`UNVERIFIED`).
+pub fn try_unequip_weapon_to_backpack(
+    loadout: &mut PlayLoadout,
+    weapon_slot: usize,
+    backpack: &mut Vec<LoadoutSlot>,
+    backpack_capacity: usize,
+) -> Result<(), LoadoutSwapError> {
+    if weapon_slot >= loadout.slots.len() {
+        return Err(LoadoutSwapError::SlotOutOfBounds {
+            index: weapon_slot,
+            limit: loadout.slots.len(),
+        });
+    }
+    if backpack.len() >= backpack_capacity {
+        return Err(LoadoutSwapError::BackpackFull {
+            capacity: backpack_capacity,
+            occupied: backpack.len(),
+        });
+    }
+    let Some(removed) = loadout.remove_slot(weapon_slot) else {
+        return Err(LoadoutSwapError::SlotOutOfBounds {
+            index: weapon_slot,
+            limit: loadout.slots.len(),
+        });
+    };
+    backpack.push(removed);
+    Ok(())
+}
+
+/// Atomically swaps or equips a backpack gear item (`Shield`, `GrenadeMod`, `ClassMod`, `Relic`)
+/// into `equipped_gear[slot.index()]` and returns sanitized aggregated combat stats (`UNVERIFIED`).
+///
+/// Swapping into an occupied slot succeeds even when the backpack is full; kind mismatches or
+/// out-of-bounds indices leave both `equipped_gear` and `backpack` untouched.
+pub fn try_swap_gear_with_backpack(
+    equipped_gear: &mut [Option<GearItem>; 4],
+    slot: GearSlotKind,
+    backpack: &mut Vec<GearItem>,
+    backpack_index: usize,
+    _backpack_capacity: usize,
+) -> Result<EquippedGearCombatStats, LoadoutSwapError> {
+    let Some(candidate) = backpack.get(backpack_index) else {
+        return Err(LoadoutSwapError::BackpackIndexOutOfBounds {
+            index: backpack_index,
+            len: backpack.len(),
+        });
+    };
+    if candidate.slot != slot {
+        return Err(LoadoutSwapError::WrongGearSlotKind {
+            expected: slot,
+            actual: candidate.slot,
+        });
+    }
+    let slot_idx = slot.index();
+    if equipped_gear[slot_idx].is_some() {
+        let displaced = equipped_gear[slot_idx].take();
+        let incoming = std::mem::replace(&mut backpack[backpack_index], displaced.expect("checked is_some"));
+        equipped_gear[slot_idx] = Some(incoming);
+    } else {
+        let incoming = backpack.remove(backpack_index);
+        equipped_gear[slot_idx] = Some(incoming);
+    }
+    Ok(EquippedGearCombatStats::from_equipped_cards(equipped_gear))
+}
+
+/// Atomically unequips `equipped_gear[slot.index()]` into `backpack`, rejecting without mutation
+/// when the slot is empty or `backpack.len() >= backpack_capacity` (`UNVERIFIED`).
+pub fn try_unequip_gear_to_backpack(
+    equipped_gear: &mut [Option<GearItem>; 4],
+    slot: GearSlotKind,
+    backpack: &mut Vec<GearItem>,
+    backpack_capacity: usize,
+) -> Result<EquippedGearCombatStats, LoadoutSwapError> {
+    let slot_idx = slot.index();
+    if equipped_gear[slot_idx].is_none() {
+        return Err(LoadoutSwapError::EmptyEquippedSlot { slot });
+    }
+    if backpack.len() >= backpack_capacity {
+        return Err(LoadoutSwapError::BackpackFull {
+            capacity: backpack_capacity,
+            occupied: backpack.len(),
+        });
+    }
+    if let Some(removed) = equipped_gear[slot_idx].take() {
+        backpack.push(removed);
+    }
+    Ok(EquippedGearCombatStats::from_equipped_cards(equipped_gear))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -5708,10 +5922,19 @@ fn parse_shield_card(card: &GearCardRef<'_>, out: &mut EquippedGearCombatStats) 
             recharge_delay_s = sanitize_non_neg_f32(row.value, MAX_SHIELD_RECHARGE_DELAY_S);
         } else if key.contains("maxhealth") || label.contains("max health") {
             if row.display.contains('%') {
-                out.max_health_bonus += parse_percent_row_fraction(row.value, row.display);
+                out.max_health_bonus = sanitize_signed_f32(
+                    out.max_health_bonus + parse_percent_row_fraction(row.value, row.display),
+                    MIN_GEAR_BONUS_FRACTION,
+                    MAX_GEAR_BONUS_FRACTION,
+                );
             } else {
-                out.max_health_flat_bonus += sanitize_signed_f32(
-                    row.value,
+                out.max_health_flat_bonus = sanitize_signed_f32(
+                    out.max_health_flat_bonus
+                        + sanitize_signed_f32(
+                            row.value,
+                            -MAX_FLAT_HEALTH_BONUS,
+                            MAX_FLAT_HEALTH_BONUS,
+                        ),
                     -MAX_FLAT_HEALTH_BONUS,
                     MAX_FLAT_HEALTH_BONUS,
                 );
@@ -5928,23 +6151,52 @@ fn accumulate_passive_gear_rows(card: &GearCardRef<'_>, is_class_mod: bool, out:
             continue;
         }
 
-        // 3. Passive percentage/flat stat bonuses.
+        // 3. Passive percentage/flat stat bonuses (clamped after each accumulation to prevent INF - INF = NaN).
         if key.contains("cooldown") || label.contains("cooldown") || key.contains("actionskill") {
-            out.cooldown_rate_bonus += parse_percent_row_fraction(row.value, row.display);
+            out.cooldown_rate_bonus = sanitize_signed_f32(
+                out.cooldown_rate_bonus + parse_percent_row_fraction(row.value, row.display),
+                MIN_GEAR_BONUS_FRACTION,
+                MAX_GEAR_BONUS_FRACTION,
+            );
         } else if key.contains("firerate") || label.contains("fire rate") || key.contains("fireinterval") {
-            out.fire_rate_bonus += parse_percent_row_fraction(row.value, row.display);
+            out.fire_rate_bonus = sanitize_signed_f32(
+                out.fire_rate_bonus + parse_percent_row_fraction(row.value, row.display),
+                MIN_GEAR_BONUS_FRACTION,
+                MAX_GEAR_BONUS_FRACTION,
+            );
         } else if key.contains("reload") || label.contains("reload") {
-            out.reload_speed_bonus += parse_percent_row_fraction(row.value, row.display);
+            out.reload_speed_bonus = sanitize_signed_f32(
+                out.reload_speed_bonus + parse_percent_row_fraction(row.value, row.display),
+                MIN_GEAR_BONUS_FRACTION,
+                MAX_GEAR_BONUS_FRACTION,
+            );
         } else if key.contains("crit") || label.contains("crit") {
-            out.critical_damage_bonus += parse_percent_row_fraction(row.value, row.display);
+            out.critical_damage_bonus = sanitize_signed_f32(
+                out.critical_damage_bonus + parse_percent_row_fraction(row.value, row.display),
+                MIN_GEAR_BONUS_FRACTION,
+                MAX_GEAR_BONUS_FRACTION,
+            );
         } else if key.contains("melee") || label.contains("melee") {
-            out.melee_damage_bonus += parse_percent_row_fraction(row.value, row.display);
+            out.melee_damage_bonus = sanitize_signed_f32(
+                out.melee_damage_bonus + parse_percent_row_fraction(row.value, row.display),
+                MIN_GEAR_BONUS_FRACTION,
+                MAX_GEAR_BONUS_FRACTION,
+            );
         } else if key.contains("maxhealth") || label.contains("max health") || key.contains("healthmax") {
             if row.display.contains('%') {
-                out.max_health_bonus += parse_percent_row_fraction(row.value, row.display);
+                out.max_health_bonus = sanitize_signed_f32(
+                    out.max_health_bonus + parse_percent_row_fraction(row.value, row.display),
+                    MIN_GEAR_BONUS_FRACTION,
+                    MAX_GEAR_BONUS_FRACTION,
+                );
             } else {
-                out.max_health_flat_bonus += sanitize_signed_f32(
-                    row.value,
+                out.max_health_flat_bonus = sanitize_signed_f32(
+                    out.max_health_flat_bonus
+                        + sanitize_signed_f32(
+                            row.value,
+                            -MAX_FLAT_HEALTH_BONUS,
+                            MAX_FLAT_HEALTH_BONUS,
+                        ),
                     -MAX_FLAT_HEALTH_BONUS,
                     MAX_FLAT_HEALTH_BONUS,
                 );
@@ -5952,14 +6204,22 @@ fn accumulate_passive_gear_rows(card: &GearCardRef<'_>, is_class_mod: bool, out:
         } else if (key.contains("ammo") || label.contains("ammo") || label.contains("stockpile"))
             && !label.contains("grenade")
         {
-            out.ammo_pool_bonus += parse_percent_row_fraction(row.value, row.display);
+            out.ammo_pool_bonus = sanitize_signed_f32(
+                out.ammo_pool_bonus + parse_percent_row_fraction(row.value, row.display),
+                MIN_GEAR_BONUS_FRACTION,
+                MAX_GEAR_BONUS_FRACTION,
+            );
         } else if key == "elemental"
             || key.contains("elementalchance")
             || label.contains("elemental chance")
             || label.contains("elemental effect")
             || label.contains("status effect")
         {
-            out.elemental_effect_chance_bonus += parse_percent_row_fraction(row.value, row.display);
+            out.elemental_effect_chance_bonus = sanitize_signed_f32(
+                out.elemental_effect_chance_bonus + parse_percent_row_fraction(row.value, row.display),
+                MIN_GEAR_BONUS_FRACTION,
+                MAX_GEAR_BONUS_FRACTION,
+            );
         } else if (key.contains("elemental")
             || key.contains("firedamage")
             || key.contains("shockdamage")
@@ -5974,7 +6234,11 @@ fn accumulate_passive_gear_rows(card: &GearCardRef<'_>, is_class_mod: bool, out:
             || label.contains("slag bonus"))
             && !label.contains("resist")
         {
-            out.elemental_damage_bonus += parse_percent_row_fraction(row.value, row.display);
+            out.elemental_damage_bonus = sanitize_signed_f32(
+                out.elemental_damage_bonus + parse_percent_row_fraction(row.value, row.display),
+                MIN_GEAR_BONUS_FRACTION,
+                MAX_GEAR_BONUS_FRACTION,
+            );
         } else if key.contains("grenadedamage") || label.contains("grenade damage") {
             let frac = parse_percent_row_fraction(row.value, row.display);
             if out.grenade.damage > 0.0 {
@@ -5993,7 +6257,11 @@ fn accumulate_passive_gear_rows(card: &GearCardRef<'_>, is_class_mod: bool, out:
                     || label.contains("sniper")
                     || label.contains("launcher")))
         {
-            out.gun_damage_bonus += parse_percent_row_fraction(row.value, row.display);
+            out.gun_damage_bonus = sanitize_signed_f32(
+                out.gun_damage_bonus + parse_percent_row_fraction(row.value, row.display),
+                MIN_GEAR_BONUS_FRACTION,
+                MAX_GEAR_BONUS_FRACTION,
+            );
         } else if (key == "capacity" || key == "shieldcapacity" || label.contains("shield capacity"))
             && out.shield.capacity > 0.0
         {
@@ -6203,6 +6471,47 @@ impl EquippedGearCombatStats {
             MAX_FLAT_HEALTH_BONUS,
         );
         (base * (1.0 + pct) + flat).clamp(1.0, MAX_FLAT_HEALTH_BONUS)
+    }
+
+    /// Returns `true` when every scalar combat stat field (including shield and grenade fields)
+    /// is finite (`!NaN && !Inf`).
+    pub fn is_finite(&self) -> bool {
+        let special_ok = match &self.shield.special {
+            ShieldSpecialKind::None => true,
+            ShieldSpecialKind::Nova {
+                damage, radius_uu, ..
+            } => damage.is_finite() && radius_uu.is_finite(),
+            ShieldSpecialKind::Spike { damage, .. } => damage.is_finite(),
+            ShieldSpecialKind::Amp {
+                amp_damage,
+                amp_drain,
+            } => amp_damage.is_finite() && amp_drain.is_finite(),
+            ShieldSpecialKind::Roid { melee_bonus } => melee_bonus.is_finite(),
+            ShieldSpecialKind::Absorb { absorb_chance } => absorb_chance.is_finite(),
+            ShieldSpecialKind::Booster {
+                drop_chance,
+                restore_fraction,
+                cooldown_s,
+            } => drop_chance.is_finite() && restore_fraction.is_finite() && cooldown_s.is_finite(),
+        };
+        special_ok
+            && self.shield.capacity.is_finite()
+            && self.shield.recharge_rate.is_finite()
+            && self.shield.recharge_delay_s.is_finite()
+            && self.grenade.damage.is_finite()
+            && self.grenade.blast_radius_uu.is_finite()
+            && self.grenade.fuse_time_s.is_finite()
+            && self.gun_damage_bonus.is_finite()
+            && self.fire_rate_bonus.is_finite()
+            && self.reload_speed_bonus.is_finite()
+            && self.cooldown_rate_bonus.is_finite()
+            && self.max_health_bonus.is_finite()
+            && self.max_health_flat_bonus.is_finite()
+            && self.melee_damage_bonus.is_finite()
+            && self.elemental_damage_bonus.is_finite()
+            && self.elemental_effect_chance_bonus.is_finite()
+            && self.critical_damage_bonus.is_finite()
+            && self.ammo_pool_bonus.is_finite()
     }
 }
 
@@ -7024,6 +7333,29 @@ pub struct MayaCampaignLoadoutBundle {
     pub equipped_gear: [Option<GearItem>; 4],
     pub gear_combat_stats: EquippedGearCombatStats,
     pub eridium_sdu: EridiumSduState,
+}
+
+impl MayaCampaignLoadoutBundle {
+    /// Monotonically advances `unlocked_weapon_slots` along `2 -> 3 -> 4` (clamped to
+    /// `2..=MAX_LOADOUT_SLOTS`; never downgrades below the current unlocked count; `UNVERIFIED`).
+    pub fn unlock_weapon_slots(&mut self, target_slots: usize) -> usize {
+        let current = self.unlocked_weapon_slots.clamp(2, MAX_LOADOUT_SLOTS);
+        let requested = target_slots.clamp(2, MAX_LOADOUT_SLOTS);
+        self.unlocked_weapon_slots = current.max(requested);
+        self.loadout.validate_active();
+        self.unlocked_weapon_slots
+    }
+
+    /// True when zero-based `slot_index` is unlocked within `2..=MAX_LOADOUT_SLOTS` (`UNVERIFIED`).
+    pub fn can_equip_weapon_slot(&self, slot_index: usize) -> bool {
+        slot_index < self.unlocked_weapon_slots.clamp(2, MAX_LOADOUT_SLOTS)
+    }
+
+    /// Recomputes and sanitizes [`Self::gear_combat_stats`] from [`Self::equipped_gear`].
+    pub fn refresh_gear_combat_stats(&mut self) -> &EquippedGearCombatStats {
+        self.gear_combat_stats = EquippedGearCombatStats::from_equipped_cards(&self.equipped_gear);
+        &self.gear_combat_stats
+    }
 }
 
 /// The four elemental damage trials featured in the Sanctuary Firing Range (**UNVERIFIED**).

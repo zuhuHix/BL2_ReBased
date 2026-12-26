@@ -24,13 +24,14 @@
 //!   `SkeletalMeshActor_2`'s serialized transform (`Location = (8424, 632, 544)`, `DrawScale = 0.67`, identical to
 //!   `Episode_8.InterpData_0` `"Spire"` key 0) and per-triangle collision brushes are host approximations (**UNVERIFIED**).
 
+use std::collections::VecDeque;
 use std::fmt;
 
 use ow_assets::anim_seq;
 use ow_assets::movement::collide::{Brush, BrushError};
 use ow_assets::skeletal_lods::{self, NativeSkeletalMesh};
 use ow_assets::texture::{PixelFormat, TextureAsset, TextureMip, read_texture};
-use ow_core::DetMap;
+use ow_core::{DetMap, DetSet};
 use ow_core::num::sqrt_f64;
 use ow_core::units::Rotator;
 use ow_defs::DefStore;
@@ -243,13 +244,64 @@ impl SanctuaryPillar {
     /// Appends the pillar's single skinned mesh, four opaque `Master_SancSpire` material slots, and four
     /// instanced draw batches onto the end of `plan` without disturbing any existing batch or dynamic-placement
     /// indices.
+    ///
+    /// **Hardening (`UNVERIFIED`):** guards against empty geometry, non-finite transforms/bounds, and duplicate
+    /// re-appends (idempotent on reload when `plan.meshes` already contains `self.mesh.path`).
     pub fn append_to_draw_plan(&self, plan: &mut DrawPlan) {
+        if self.mesh.vertices.is_empty()
+            || self.mesh.indices.is_empty()
+            || self.mesh.sections.is_empty()
+            || !self.world_affine.is_finite()
+            || !self.world_aabb.min.iter().all(|c| c.is_finite())
+            || !self.world_aabb.max.iter().all(|c| c.is_finite())
+        {
+            return;
+        }
+        // Idempotent reload guard: avoid duplicating the pillar mesh/slots/batches if already appended.
+        if !self.mesh.path.is_empty() && plan.meshes.iter().any(|m| m.path == self.mesh.path) {
+            return;
+        }
         let Ok(mesh_id) = u32::try_from(plan.meshes.len()) else {
             return;
         };
-        plan.meshes.push(self.mesh.clone());
 
+        let mirrored = self.world_affine.mirrors();
+        let instance = Instance::new(&self.world_affine);
         let base_slot = plan.slots.len();
+        let mut pending_batches = Vec::with_capacity(self.mesh.sections.len());
+
+        for (sec_idx, section) in self.mesh.sections.iter().enumerate() {
+            if section.index_count == 0 {
+                continue;
+            }
+            let slot_idx = self.section_slots.get(sec_idx).copied().unwrap_or(sec_idx);
+            if slot_idx >= SPIRE_SLOTS.len() {
+                continue;
+            }
+            let mat_id = u32::try_from(base_slot + slot_idx).ok();
+            let Ok(sec_u32) = u32::try_from(sec_idx) else {
+                continue;
+            };
+            pending_batches.push(Batch::new(
+                BatchKey {
+                    mesh: mesh_id,
+                    section: sec_u32,
+                    material: mat_id,
+                    lighting: None,
+                    // Draw two-sided so grated interior channels and thin shell plates never disappear from behind.
+                    two_sided: true,
+                    mirrored,
+                },
+                vec![instance],
+                Some((self.world_aabb.min, self.world_aabb.max)),
+            ));
+        }
+
+        if pending_batches.is_empty() {
+            return;
+        }
+
+        plan.meshes.push(self.mesh.clone());
         for (slot_idx, recipe) in SPIRE_SLOTS.iter().enumerate() {
             let tex_key = self
                 .slot_texture_keys
@@ -280,63 +332,45 @@ impl SanctuaryPillar {
             });
         }
 
-        let mirrored = self.world_affine.mirrors();
-        let instance = Instance::new(&self.world_affine);
-        let mut added_instances = 0usize;
-
-        for (sec_idx, section) in self.mesh.sections.iter().enumerate() {
-            if section.index_count == 0 {
-                continue;
-            }
-            let slot_idx = self.section_slots.get(sec_idx).copied().unwrap_or(sec_idx);
-            let mat_id = u32::try_from(base_slot + slot_idx).ok();
-            let Ok(sec_u32) = u32::try_from(sec_idx) else {
-                continue;
-            };
-            plan.batches.push(Batch::new(
-                BatchKey {
-                    mesh: mesh_id,
-                    section: sec_u32,
-                    material: mat_id,
-                    lighting: None,
-                    // Draw two-sided so grated interior channels and thin shell plates never disappear from behind.
-                    two_sided: true,
-                    mirrored,
-                },
-                vec![instance],
-                Some((self.world_aabb.min, self.world_aabb.max)),
-            ));
-            added_instances += 1;
-        }
-
-        if added_instances > 0 {
-            plan.stats.drawn += 1;
-            plan.stats.instances += added_instances;
-            plan.stats.by_blend[0] += added_instances;
-        }
+        let added_instances = pending_batches.len();
+        plan.batches.extend(pending_batches);
+        plan.stats.drawn = plan.stats.drawn.saturating_add(1);
+        plan.stats.instances = plan.stats.instances.saturating_add(added_instances);
+        plan.stats.by_blend[0] = plan.stats.by_blend[0].saturating_add(added_instances);
     }
 
     /// Builds world-space per-triangle collision brushes from the skinned pillar mesh (skipping degenerate
-    /// triangles) so the player walks solidly against the central monolith and cannot fall into the plinth hole.
+    /// or non-finite triangles) so the player walks solidly against the central monolith and cannot fall into
+    /// the plinth hole.
     pub fn collision_brushes(&self, source: u32) -> Vec<Brush> {
+        if !self.world_affine.is_finite()
+            || self.mesh.vertices.is_empty()
+            || self.mesh.indices.len() < 3
+        {
+            return Vec::new();
+        }
         let mut brushes = Vec::with_capacity(self.mesh.indices.len() / 3);
-        let world_pts: Vec<[f64; 3]> = self
+        let world_pts: Vec<Option<[f64; 3]>> = self
             .mesh
             .vertices
             .iter()
             .map(|v| {
-                self.world_affine.point([
+                if !v.position.iter().all(|c| c.is_finite()) {
+                    return None;
+                }
+                let wp = self.world_affine.point([
                     f64::from(v.position[0]),
                     f64::from(v.position[1]),
                     f64::from(v.position[2]),
-                ])
+                ]);
+                wp.iter().all(|c| c.is_finite()).then_some(wp)
             })
             .collect();
         for tri in self.mesh.indices.chunks_exact(3) {
-            let (Some(&a), Some(&b), Some(&c)) = (
-                world_pts.get(tri[0] as usize),
-                world_pts.get(tri[1] as usize),
-                world_pts.get(tri[2] as usize),
+            let (Some(Some(a)), Some(Some(b)), Some(Some(c))) = (
+                world_pts.get(tri[0] as usize).copied(),
+                world_pts.get(tri[1] as usize).copied(),
+                world_pts.get(tri[2] as usize).copied(),
             ) else {
                 continue;
             };
@@ -356,6 +390,188 @@ impl SanctuaryPillar {
             self.mesh.indices.len() / 3,
             self.textures.len(),
         )
+    }
+}
+
+/// Maximum buffered choreography events kept by [`PillarChoreography`] (`UNVERIFIED` host cap).
+pub const MAX_PILLAR_EVENTS: usize = 64;
+/// Maximum single-step delta time (seconds) accepted by [`PillarChoreography::step`] (`UNVERIFIED` guard).
+pub const MAX_PILLAR_STEP_DT_SEC: f32 = 60.0;
+/// Maximum cumulative choreography elapsed time (seconds) to avoid float saturation (`UNVERIFIED` guard).
+const MAX_PILLAR_ELAPSED_SEC: f32 = 1.0e9;
+
+/// Monotonic lifecycle stage for the Sanctuary central pillar host choreography state machine
+/// (`UNVERIFIED` clean-room host stand-in; zero verbatim game prose).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PillarStage {
+    Landed = 0,
+    PoweringUp = 1,
+    Takeoff = 2,
+    Airborne = 3,
+}
+
+impl PillarStage {
+    /// Strict monotonic stage rank (`0..=3`).
+    pub const fn rank(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Bounded event emitted by [`PillarChoreography`] (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PillarEvent {
+    StageEntered(PillarStage),
+    StageRejected {
+        from: PillarStage,
+        requested: PillarStage,
+    },
+    ReloadApplied {
+        epoch: u64,
+        stage: PillarStage,
+    },
+}
+
+/// Clean-room choreography state controller for the Sanctuary central pillar (`UNVERIFIED` host stand-in).
+///
+/// Guarantees:
+/// - **Monotonic stage transitions**: only strictly forward advances (`next.rank() > current.rank()`) succeed.
+/// - **Reload idempotency**: repeating [`Self::apply_reload_epoch`] with the same epoch is a no-op.
+/// - **NaN/Inf timer guards**: non-finite or negative `dt_sec` sanitize to `0.0` and clamp to
+///   [`MAX_PILLAR_STEP_DT_SEC`].
+/// - **Bounded event queue**: never retains more than [`MAX_PILLAR_EVENTS`] entries (drops oldest).
+#[derive(Debug, Clone)]
+pub struct PillarChoreography {
+    stage: PillarStage,
+    stage_elapsed_sec: f32,
+    total_elapsed_sec: f32,
+    last_reload_epoch: Option<u64>,
+    reload_count: u64,
+    events: VecDeque<PillarEvent>,
+    dropped_events: u64,
+}
+
+impl Default for PillarChoreography {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PillarChoreography {
+    /// Creates a new choreography controller starting in [`PillarStage::Landed`].
+    pub fn new() -> Self {
+        Self {
+            stage: PillarStage::Landed,
+            stage_elapsed_sec: 0.0,
+            total_elapsed_sec: 0.0,
+            last_reload_epoch: None,
+            reload_count: 0,
+            events: VecDeque::new(),
+            dropped_events: 0,
+        }
+    }
+
+    pub const fn stage(&self) -> PillarStage {
+        self.stage
+    }
+
+    pub const fn stage_elapsed_sec(&self) -> f32 {
+        self.stage_elapsed_sec
+    }
+
+    pub const fn total_elapsed_sec(&self) -> f32 {
+        self.total_elapsed_sec
+    }
+
+    pub const fn reload_count(&self) -> u64 {
+        self.reload_count
+    }
+
+    pub const fn last_reload_epoch(&self) -> Option<u64> {
+        self.last_reload_epoch
+    }
+
+    pub fn pending_events(&self) -> usize {
+        self.events.len()
+    }
+
+    pub const fn dropped_events(&self) -> u64 {
+        self.dropped_events
+    }
+
+    /// Attempts a strictly monotonic stage transition (`next.rank() > self.stage.rank()`).
+    /// Returns `true` when entered; backward or duplicate transitions return `false` without
+    /// mutating stage or timers.
+    pub fn try_advance(&mut self, next: PillarStage) -> bool {
+        if next.rank() <= self.stage.rank() {
+            self.push_event(PillarEvent::StageRejected {
+                from: self.stage,
+                requested: next,
+            });
+            return false;
+        }
+        self.stage = next;
+        self.stage_elapsed_sec = 0.0;
+        self.push_event(PillarEvent::StageEntered(next));
+        true
+    }
+
+    /// Advances choreography timers by `dt_sec`, sanitizing NaN/Inf/negative deltas to `0.0`
+    /// and clamping to [`MAX_PILLAR_STEP_DT_SEC`].
+    pub fn step(&mut self, dt_sec: f32) {
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.min(MAX_PILLAR_STEP_DT_SEC)
+        } else {
+            0.0
+        };
+        if !self.stage_elapsed_sec.is_finite() || self.stage_elapsed_sec < 0.0 {
+            self.stage_elapsed_sec = 0.0;
+        }
+        if !self.total_elapsed_sec.is_finite() || self.total_elapsed_sec < 0.0 {
+            self.total_elapsed_sec = 0.0;
+        }
+        self.stage_elapsed_sec = (self.stage_elapsed_sec + dt).clamp(0.0, MAX_PILLAR_ELAPSED_SEC);
+        self.total_elapsed_sec = (self.total_elapsed_sec + dt).clamp(0.0, MAX_PILLAR_ELAPSED_SEC);
+    }
+
+    /// Applies an idempotent reload barrier keyed by `epoch`. Calling again with the same `epoch`
+    /// returns `false` and leaves stage, timers, counters, and events untouched.
+    pub fn apply_reload_epoch(&mut self, epoch: u64) -> bool {
+        if self.last_reload_epoch == Some(epoch) {
+            return false;
+        }
+        self.last_reload_epoch = Some(epoch);
+        self.reload_count = self.reload_count.saturating_add(1);
+        self.push_event(PillarEvent::ReloadApplied {
+            epoch,
+            stage: self.stage,
+        });
+        true
+    }
+
+    /// Drains all buffered events in FIFO order.
+    pub fn drain_events(&mut self) -> Vec<PillarEvent> {
+        self.events.drain(..).collect()
+    }
+
+    /// Explicitly resets choreography state back to [`PillarStage::Landed`].
+    pub fn reset(&mut self) {
+        self.stage = PillarStage::Landed;
+        self.stage_elapsed_sec = 0.0;
+        self.total_elapsed_sec = 0.0;
+        self.last_reload_epoch = None;
+        self.reload_count = 0;
+        self.events.clear();
+        self.dropped_events = 0;
+    }
+
+    fn push_event(&mut self, event: PillarEvent) {
+        if self.events.len() >= MAX_PILLAR_EVENTS {
+            self.events.pop_front();
+            self.dropped_events = self.dropped_events.saturating_add(1);
+        }
+        self.events.push_back(event);
     }
 }
 
@@ -1147,8 +1363,30 @@ pub struct SkeletalPropMaterialSpec {
     pub emissive_color: [f32; 3],
 }
 
+fn sanitize_non_neg_rgb(rgb: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+    [
+        if rgb[0].is_finite() && rgb[0] >= 0.0 {
+            rgb[0]
+        } else {
+            fallback[0]
+        },
+        if rgb[1].is_finite() && rgb[1] >= 0.0 {
+            rgb[1]
+        } else {
+            fallback[1]
+        },
+        if rgb[2].is_finite() && rgb[2] >= 0.0 {
+            rgb[2]
+        } else {
+            fallback[2]
+        },
+    ]
+}
+
 impl SkeletalPropMaterialSpec {
     fn to_material_slot(&self) -> MaterialSlot {
+        let diffuse_tint = sanitize_non_neg_rgb(self.diffuse_tint, [1.0, 1.0, 1.0]);
+        let emissive_color = sanitize_non_neg_rgb(self.emissive_color, [0.0, 0.0, 0.0]);
         let diffuse = match self.texture_key.as_deref() {
             Some(key) if !key.is_empty() => vec![DiffuseCandidate {
                 path: key.to_string(),
@@ -1157,7 +1395,7 @@ impl SkeletalPropMaterialSpec {
             }],
             _ => Vec::new(),
         };
-        let constant = diffuse.is_empty().then_some(self.diffuse_tint);
+        let constant = diffuse.is_empty().then_some(diffuse_tint);
         MaterialSlot {
             path: self.material_path.clone(),
             diffuse,
@@ -1169,8 +1407,8 @@ impl SkeletalPropMaterialSpec {
             normal_candidates: Vec::new(),
             emissive_candidates: Vec::new(),
             specular_candidates: Vec::new(),
-            diffuse_tint: self.diffuse_tint,
-            emissive_color: self.emissive_color,
+            diffuse_tint,
+            emissive_color,
             specular_color: crate::material::DEFAULT_DIELECTRIC_SPECULAR_COLOR,
             specular_power: crate::material::DEFAULT_SPECULAR_POWER,
             snow_overlay: [0.0; 4],
@@ -1428,6 +1666,12 @@ impl SanctuarySkeletalProps {
         let mut mat_slot_ids: DetMap<String, (Option<u32>, Blend, bool)> = DetMap::new();
 
         for prop in &self.props {
+            if !prop.world_affine.is_finite()
+                || !prop.world_aabb.min.iter().all(|c| c.is_finite())
+                || !prop.world_aabb.max.iter().all(|c| c.is_finite())
+            {
+                continue;
+            }
             let mesh_key = prop.mesh_path.to_ascii_lowercase();
             let Some(decoded) = self.meshes.get(&mesh_key) else {
                 continue;
@@ -1438,15 +1682,34 @@ impl SanctuarySkeletalProps {
             {
                 continue;
             }
+            // Idempotent reload guard: skip props already represented in plan.batches.
+            let prop_bounds = Some((prop.world_aabb.min, prop.world_aabb.max));
+            let already_appended = plan.batches.iter().any(|b| {
+                b.bounds == prop_bounds
+                    && plan
+                        .meshes
+                        .get(b.key.mesh as usize)
+                        .is_some_and(|m| m.path == decoded.mesh.path)
+            });
+            if already_appended {
+                continue;
+            }
             let mesh_id = match mesh_ids.get(&mesh_key) {
                 Some(&id) => id,
                 None => {
-                    let Ok(id) = u32::try_from(plan.meshes.len()) else {
-                        continue;
-                    };
-                    plan.meshes.push(decoded.mesh.clone());
-                    mesh_ids.insert(mesh_key.clone(), id);
-                    id
+                    if let Some(existing_idx) = plan.meshes.iter().position(|m| m.path == decoded.mesh.path)
+                        && let Ok(id) = u32::try_from(existing_idx)
+                    {
+                        mesh_ids.insert(mesh_key.clone(), id);
+                        id
+                    } else {
+                        let Ok(id) = u32::try_from(plan.meshes.len()) else {
+                            continue;
+                        };
+                        plan.meshes.push(decoded.mesh.clone());
+                        mesh_ids.insert(mesh_key.clone(), id);
+                        id
+                    }
                 }
             };
 
@@ -2081,9 +2344,13 @@ fn resolve_skeletal_prop_material(
     let mut diffuse_tint = [1.0f32, 1.0, 1.0];
     let mut emissive_color = [0.0f32, 0.0, 0.0];
 
-    // Walk up to 6 Parent hops across loaded scene packages.
+    // Walk up to 6 Parent hops across loaded scene packages, guarding against multi-hop cycles.
     let mut cur_path = mat_path.to_string();
+    let mut visited_mats: DetSet<String> = DetSet::new();
     for _ in 0..6 {
+        if !visited_mats.insert(cur_path.to_ascii_lowercase()) {
+            break;
+        }
         let Some((_, pkg, exp)) = pkgs.iter().find_map(|&(lname, pkg)| {
             pkg.find_export(&cur_path)
                 .ok()
@@ -2749,5 +3016,163 @@ mod tests {
         assert_eq!(classify_dynamic_skeletal_mesh(PYLON_FUEL_CELL_MESH_PATH), Some(SanctuarySkeletalPropKind::PylonFuelCell));
         assert_eq!(classify_dynamic_skeletal_mesh(SHIELD_GENERATOR_MESH_PATH), Some(SanctuarySkeletalPropKind::ShieldGenerator));
         assert_eq!(classify_dynamic_skeletal_mesh(PILLAR_MESH_PATH), None);
+    }
+
+    #[test]
+    fn wave25_pillar_and_skeletal_prop_draw_plan_idempotency_and_guards() {
+        use crate::draw::PlanStats;
+
+        let empty_plan = || DrawPlan {
+            meshes: Vec::new(),
+            slots: Vec::new(),
+            lightings: Vec::new(),
+            batches: Vec::new(),
+            dynamic_placements: DetMap::new(),
+            stats: PlanStats::default(),
+        };
+
+        let actor = Placement::new(
+            PREFLIGHT_LOCATION,
+            Rotator::default(),
+            PREFLIGHT_DRAW_SCALE,
+            [1.0, 1.0, 1.0],
+        );
+        let comp = Placement::new([0.0; 3], Rotator::default(), 1.0, [1.0, 1.0, 1.0]);
+        let valid_affine = component_to_world(&comp, &actor).unwrap();
+        let aabb = Aabb {
+            min: [8290.0, 498.0, 3894.0],
+            max: [8558.0, 766.0, 3894.0],
+        };
+
+        // Empty mesh produces no orphaned mesh/slots/batches.
+        let empty_pillar = SanctuaryPillar {
+            mesh: MeshData {
+                path: "Synth:EmptyPillar".into(),
+                vertices: Vec::new(),
+                indices: Vec::new(),
+                sections: Vec::new(),
+                lightmap_uvs: false,
+            },
+            section_slots: Vec::new(),
+            textures: DetMap::new(),
+            slot_texture_keys: (0..4).map(SanctuaryPillar::slot_texture_key).collect(),
+            world_affine: valid_affine,
+            world_aabb: aabb,
+            top_world_aabb: aabb,
+            bone_count: EXPECTED_BONES,
+            frame0_bind_max_delta_uu: 0.0,
+        };
+        let mut plan = empty_plan();
+        empty_pillar.append_to_draw_plan(&mut plan);
+        assert!(plan.meshes.is_empty());
+        assert!(plan.slots.is_empty());
+        assert!(plan.batches.is_empty());
+
+        // Non-finite affine produces no draw entries and no collision brushes.
+        let mut bad_affine = valid_affine;
+        bad_affine.translation[0] = f64::NAN;
+        let tri_mesh = MeshData {
+            path: "Synth:ValidPillar".into(),
+            vertices: vec![
+                Vertex { position: [-100.0, -100.0, 4000.0], normal: [0.0, 0.0, 1.0], uv: [0.0, 0.0], lightmap_uv: [0.0, 0.0] },
+                Vertex { position: [100.0, -100.0, 4000.0], normal: [0.0, 0.0, 1.0], uv: [1.0, 0.0], lightmap_uv: [1.0, 0.0] },
+                Vertex { position: [0.0, 100.0, 4000.0], normal: [0.0, 0.0, 1.0], uv: [0.5, 1.0], lightmap_uv: [0.5, 1.0] },
+            ],
+            indices: vec![0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2],
+            sections: vec![
+                SectionRange { first_index: 0, index_count: 3 },
+                SectionRange { first_index: 3, index_count: 3 },
+                SectionRange { first_index: 6, index_count: 3 },
+                SectionRange { first_index: 9, index_count: 3 },
+            ],
+            lightmap_uvs: false,
+        };
+        let bad_pillar = SanctuaryPillar {
+            mesh: tri_mesh.clone(),
+            section_slots: vec![0, 1, 2, 3],
+            textures: DetMap::new(),
+            slot_texture_keys: (0..4).map(SanctuaryPillar::slot_texture_key).collect(),
+            world_affine: bad_affine,
+            world_aabb: aabb,
+            top_world_aabb: aabb,
+            bone_count: EXPECTED_BONES,
+            frame0_bind_max_delta_uu: 0.0,
+        };
+        bad_pillar.append_to_draw_plan(&mut plan);
+        assert!(plan.meshes.is_empty());
+        assert!(bad_pillar.collision_brushes(1).is_empty());
+
+        // Valid pillar appends once and is idempotent on reload re-append.
+        let pillar = SanctuaryPillar {
+            mesh: tri_mesh,
+            section_slots: vec![0, 1, 2, 3],
+            textures: DetMap::new(),
+            slot_texture_keys: (0..4).map(SanctuaryPillar::slot_texture_key).collect(),
+            world_affine: valid_affine,
+            world_aabb: aabb,
+            top_world_aabb: aabb,
+            bone_count: EXPECTED_BONES,
+            frame0_bind_max_delta_uu: 0.0,
+        };
+        pillar.append_to_draw_plan(&mut plan);
+        pillar.append_to_draw_plan(&mut plan);
+        assert_eq!(plan.meshes.len(), 1);
+        assert_eq!(plan.slots.len(), 4);
+        assert_eq!(plan.batches.len(), 4);
+        assert_eq!(plan.stats.drawn, 1);
+        assert_eq!(plan.stats.instances, 4);
+
+        // Skeletal prop reload idempotency + non-finite tint/emissive sanitization.
+        let local_positions = vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 20.0]];
+        let prop_mesh = DecodedSkeletalPropMesh {
+            mesh_path: "Prop_Flags_Px.Meshes.SynthBanner_Cloth".into(),
+            mesh: MeshData {
+                path: "Synth:Banner".into(),
+                vertices: local_positions
+                    .iter()
+                    .map(|&p| Vertex {
+                        position: p,
+                        normal: [0.0, 0.0, 1.0],
+                        uv: [0.0, 0.0],
+                        lightmap_uv: [0.0, 0.0],
+                    })
+                    .collect(),
+                indices: vec![0, 1, 2],
+                sections: vec![SectionRange { first_index: 0, index_count: 3 }],
+                lightmap_uvs: false,
+            },
+            section_slots: vec![0],
+            default_materials: vec!["Prop_Flags_Px.Materials.SynthBanner".into()],
+            local_positions: local_positions.clone(),
+        };
+        let prop_aabb = Aabb::from_transformed_points(&local_positions, &valid_affine).unwrap();
+        let props = SanctuarySkeletalProps::from_synthetic(
+            vec![prop_mesh],
+            vec![SkeletalPropMaterialSpec {
+                material_path: "Prop_Flags_Px.Materials.SynthBanner".into(),
+                texture_key: Some(format!("{SKELETAL_PROP_TEXTURE_PREFIX}synth_0")),
+                blend: Blend::Masked,
+                two_sided: true,
+                diffuse_tint: [f32::NAN, -2.0, f32::INFINITY],
+                emissive_color: [f32::NEG_INFINITY, f32::NAN, -1.0],
+            }],
+            vec![PlacedSkeletalProp {
+                level: CLOTH_LEVEL.into(),
+                actor_path: "TheWorld.PersistentLevel.SkeletalMeshActor_99".into(),
+                mesh_path: "Prop_Flags_Px.Meshes.SynthBanner_Cloth".into(),
+                kind: SanctuarySkeletalPropKind::ClothBanner,
+                world_affine: valid_affine,
+                world_aabb: prop_aabb,
+                material_overrides: Vec::new(),
+            }],
+            DetMap::new(),
+        );
+        let mut prop_plan = empty_plan();
+        props.append_to_draw_plan(&mut prop_plan);
+        props.append_to_draw_plan(&mut prop_plan);
+        assert_eq!(prop_plan.batches.len(), 1);
+        assert_eq!(prop_plan.slots.len(), 1);
+        assert!(prop_plan.slots[0].diffuse_tint.iter().all(|c| c.is_finite() && *c >= 0.0));
+        assert!(prop_plan.slots[0].emissive_color.iter().all(|c| c.is_finite() && *c >= 0.0));
     }
 }
