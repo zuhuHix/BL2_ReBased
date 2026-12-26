@@ -8089,6 +8089,7 @@ struct Wave14WorldEntry {
     moxxi_tip_jar_pos: [f32; 3],
     slot_machine_pos: [f32; 3],
     golden_chest_pos: [f32; 3],
+    sanctuary_hub_origin_uu: [f64; 3],
     last_chatter_event: Option<crate::sanctuary_slice::NpcChatterEvent>,
     // 2. 3D World-Space Mission Markers (#1376)
     last_world_mission_markers: Vec<crate::overlay::WorldMissionMarker>,
@@ -8151,6 +8152,7 @@ impl Wave14WorldEntry {
             moxxi_tip_jar_pos: DEFAULT_MOXXI_TIP_JAR_POS,
             slot_machine_pos: DEFAULT_SLOT_MACHINE_POS,
             golden_chest_pos: DEFAULT_GOLDEN_CHEST_POS,
+            sanctuary_hub_origin_uu: [0.0, 0.0, 64.0],
             last_chatter_event: None,
             last_world_mission_markers: Vec::new(),
             pending_elemental_deaths: std::collections::VecDeque::new(),
@@ -8188,9 +8190,17 @@ impl Wave14WorldEntry {
     }
 
     fn reset_transient_for_map_or_rewind(&mut self, map_label_hash: u64, sim_time_sec: f32) {
+        let seed_base = map_label_hash ^ 0x14C1_5C20_2612_2601;
         self.map_label_hash = map_label_hash;
         self.prev_sim_time_sec = if sim_time_sec.is_finite() { sim_time_sec } else { 0.0 };
         self.sanctuary_initialized = false;
+        self.sanctuary_chatter_anchors.clear();
+        self.sanctuary_hub_origin_uu = [0.0, 0.0, 64.0];
+        self.last_chatter_event = None;
+        self.slot_machine = crate::sanctuary_slice::SlotMachineState::new(seed_base ^ 0x5107);
+        self.golden_chest = crate::sanctuary_slice::GoldenChestState::new(seed_base ^ 0x601D);
+        self.michael_mamaril = crate::sanctuary_slice::MichaelMamarilSpawn::new(seed_base ^ 0xA4A4);
+        self.npc_chatter = crate::sanctuary_slice::NpcChatterCoordinator::new();
         self.pending_elemental_deaths.clear();
         self.pending_enemy_hit_reactions.clear();
         self.enemy_hit_flinches.clear();
@@ -8343,7 +8353,7 @@ fn build_synthetic_sanctuary_weapon_slot(
 impl PlayWorld {
     #[inline]
     fn wave14_state_key(&self) -> usize {
-        self as *const PlayWorld as usize
+        Rc::as_ptr(&self.mission_turn_in) as usize
     }
 
     fn is_sanctuary_hub_map(&self) -> bool {
@@ -8486,16 +8496,85 @@ impl PlayWorld {
         {
             chest_pos = [ft.location[0] + 160.0, ft.location[1] + 60.0, ft.location[2]];
         }
+        let hub_origin = self
+            .cooked_sanctuary_anchors
+            .as_ref()
+            .and_then(|ca| ca.roland.or(ca.moxxi).or(ca.marcus))
+            .filter(|p| p.location_uu.iter().all(|c| c.is_finite()))
+            .map(|p| {
+                [
+                    f64::from(p.location_uu[0]),
+                    f64::from(p.location_uu[1]),
+                    f64::from(p.location_uu[2]),
+                ]
+            })
+            .unwrap_or([0.0, 0.0, 64.0]);
         self.with_wave14_state_mut(|entry| {
             entry.sanctuary_initialized = true;
             entry.sanctuary_chatter_anchors = anchors;
             entry.moxxi_tip_jar_pos = moxxi_pos;
             entry.slot_machine_pos = slot_pos;
             entry.golden_chest_pos = chest_pos;
+            entry.sanctuary_hub_origin_uu = hub_origin;
             if !entry.michael_mamaril.is_present() && !entry.michael_mamaril.gift_claimed() {
                 let _ = entry.michael_mamaril.roll_visit();
             }
         });
+    }
+
+    fn michael_mamaril_world_pos_from_entry(entry: &Wave14WorldEntry) -> Option<[f64; 3]> {
+        let spot = entry.michael_mamaril.active_spot()?;
+        let pos = [
+            entry.sanctuary_hub_origin_uu[0] + spot.offset_hint_uu[0],
+            entry.sanctuary_hub_origin_uu[1] + spot.offset_hint_uu[1],
+            entry.sanctuary_hub_origin_uu[2] + spot.offset_hint_uu[2],
+        ];
+        pos.iter().all(|c| c.is_finite()).then_some(pos)
+    }
+
+    /// Returns `(moxxi_tip_jar_pos, slot_machine_pos, golden_chest_pos)` when on `Sanctuary_P`,
+    /// or `None` on non-Sanctuary maps (`UNVERIFIED` host stand-in).
+    pub fn sanctuary_station_positions(&self) -> Option<([f32; 3], [f32; 3], [f32; 3])> {
+        if !self.is_sanctuary_hub_map() {
+            return None;
+        }
+        Some(self.with_wave14_state_ref(|e| match e {
+            Some(st) if st.sanctuary_initialized => {
+                (st.moxxi_tip_jar_pos, st.slot_machine_pos, st.golden_chest_pos)
+            }
+            _ => (
+                DEFAULT_MOXXI_TIP_JAR_POS,
+                DEFAULT_SLOT_MACHINE_POS,
+                DEFAULT_GOLDEN_CHEST_POS,
+            ),
+        }))
+    }
+
+    /// Returns Michael Mamaril's active Sanctuary world position if spawned on `Sanctuary_P`,
+    /// or `None` if absent or on a non-Sanctuary map (`UNVERIFIED` host stand-in).
+    pub fn sanctuary_michael_mamaril_world_pos(&self) -> Option<[f64; 3]> {
+        if !self.is_sanctuary_hub_map() {
+            return None;
+        }
+        self.with_wave14_state_ref(|e| e.and_then(Self::michael_mamaril_world_pos_from_entry))
+    }
+
+    /// Returns the most recent completed or in-flight [`crate::sanctuary_slice::SlotMachineSpinResult`]
+    /// on `Sanctuary_P`, or `None` on non-Sanctuary maps (`UNVERIFIED`).
+    pub fn sanctuary_slot_machine_last_result(
+        &self,
+    ) -> Option<crate::sanctuary_slice::SlotMachineSpinResult> {
+        if !self.is_sanctuary_hub_map() {
+            return None;
+        }
+        self.with_wave14_state_ref(|e| e.and_then(|st| st.slot_machine.last_result().cloned()))
+    }
+
+    /// Public `[E]` interaction dispatch for Sanctuary living-world stations (Moxxi's Tip Jar,
+    /// Slot Machine, Golden Chest, Michael Mamaril); returns `false` with zero side-effects on
+    /// non-Sanctuary maps (`UNVERIFIED`).
+    pub fn try_interact_sanctuary_station(&mut self) -> bool {
+        self.try_interact_sanctuary_living_world()
     }
 
     /// Sets the player's Golden Key balance for Sanctuary's Golden Chest (`UNVERIFIED`).
@@ -8511,19 +8590,23 @@ impl PlayWorld {
     }
 
     /// Forces Michael Mamaril to spawn at one of his 10 Sanctuary spots (`0..10`) for testing
-    /// or hub event wiring (`UNVERIFIED`).
+    /// or hub event wiring (`None` on non-Sanctuary maps; `UNVERIFIED`).
     pub fn force_spawn_michael_mamaril_at_spot(
         &mut self,
         spot_index: u8,
     ) -> Option<crate::sanctuary_slice::MichaelMamarilSpot> {
+        if !self.is_sanctuary_hub_map() {
+            return None;
+        }
         self.ensure_sanctuary_living_world_initialized();
         self.with_wave14_state_mut(|entry| entry.michael_mamaril.force_spawn_at_spot(spot_index))
     }
 
     /// Returns a read-only summary of all Sanctuary living-world station states (`UNVERIFIED`).
     pub(super) fn sanctuary_living_world_summary(&self) -> SanctuaryLivingWorldSummary {
+        let on_sanctuary = self.is_sanctuary_hub_map();
         self.with_wave14_state_ref(|entry_opt| match entry_opt {
-            Some(entry) => SanctuaryLivingWorldSummary {
+            Some(entry) if on_sanctuary => SanctuaryLivingWorldSummary {
                 moxxi_cumulative_tipped: entry.moxxi_tip_jar.cumulative_tipped(),
                 moxxi_bad_touch_awarded: entry.moxxi_tip_jar.bad_touch_awarded(),
                 moxxi_good_touch_count: entry.moxxi_tip_jar.good_touch_count(),
@@ -8539,6 +8622,20 @@ impl PlayWorld {
                     .last_chatter_event
                     .as_ref()
                     .map(|e| e.display_line.clone()),
+            },
+            Some(entry) => SanctuaryLivingWorldSummary {
+                moxxi_cumulative_tipped: entry.moxxi_tip_jar.cumulative_tipped(),
+                moxxi_bad_touch_awarded: entry.moxxi_tip_jar.bad_touch_awarded(),
+                moxxi_good_touch_count: entry.moxxi_tip_jar.good_touch_count(),
+                slot_spin_count: 0,
+                slot_locked: false,
+                golden_keys: entry.golden_keys,
+                golden_chest_open_count: 0,
+                golden_chest_phase: crate::sanctuary_slice::GoldenChestPhase::Closed,
+                michael_present: false,
+                michael_gift_claimed: false,
+                michael_spot_index: None,
+                last_chatter_line: None,
             },
             None => SanctuaryLivingWorldSummary {
                 moxxi_cumulative_tipped: 0,
@@ -8600,6 +8697,17 @@ impl PlayWorld {
         &mut self,
         amount: crate::sanctuary_slice::MoxxiTipAmount,
     ) -> crate::sanctuary_slice::MoxxiTipActionResult {
+        if !self.is_sanctuary_hub_map() {
+            let cumulative_tipped = self.sanctuary_moxxi_status().0;
+            return crate::sanctuary_slice::MoxxiTipActionResult {
+                accepted: false,
+                amount_paid: 0,
+                cumulative_tipped,
+                gratitude: None,
+                toast: "Moxxi's Tip Jar is only available in Sanctuary.".to_string(),
+                reward: None,
+            };
+        }
         self.ensure_sanctuary_living_world_initialized();
         let level = self.player_level.clamp(1, 80);
         let mut cash = self.player_money;
@@ -8608,6 +8716,15 @@ impl PlayWorld {
             (r, entry.moxxi_tip_jar_pos)
         });
         self.player_money = cash;
+        if let Some(gratitude) = res.gratitude {
+            let line = gratitude.neutral_line();
+            self.enqueue_dialog_subtitle(
+                "Moxxi",
+                line,
+                Self::dialog_subtitle_duration_sec(line, None),
+            );
+            self.push_audio_cue(PlayAudioCue::NpcVoiceMoxxi);
+        }
         if res.accepted {
             self.push_audio_cue(PlayAudioCue::MoxxiTipChime);
             self.push_wave14_spatial_audio_cue(PlayAudioCue::MoxxiTipChime, jar_pos, 1_400.0);
@@ -8630,13 +8747,16 @@ impl PlayWorld {
                 let drop_pos = [
                     (self.mover.location[0] + 48.0) as f32,
                     self.mover.location[1] as f32,
-                    self.mover.location[2] as f32,
+                    (self.mover.location[2] + 24.0) as f32,
                 ];
-                let _ = self.loot.spawn_pickup(
+                let _ = self.spawn_ground_pickup_ballistic(
                     drop_pos,
+                    [45.0, 0.0, 150.0],
+                    Some((self.mover.location[2] - 42.0) as f32),
                     LootPickupKind::Weapon {
                         slot: Box::new(slot),
                     },
+                    None,
                     None,
                 );
                 let detail = format!("Lv.{} {} SMG", reward.level, reward.element_name);
@@ -8657,6 +8777,9 @@ impl PlayWorld {
         crate::sanctuary_slice::SlotMachineSpinResult,
         crate::sanctuary_slice::SlotMachinePullError,
     > {
+        if !self.is_sanctuary_hub_map() {
+            return Err(crate::sanctuary_slice::SlotMachinePullError::Busy);
+        }
         self.ensure_sanctuary_living_world_initialized();
         let level = self.player_level.clamp(1, 80);
         let mut cash = self.player_money;
@@ -8691,6 +8814,9 @@ impl PlayWorld {
         crate::sanctuary_slice::GoldenChestLootPair,
         crate::sanctuary_slice::GoldenChestOpenError,
     > {
+        if !self.is_sanctuary_hub_map() {
+            return Err(crate::sanctuary_slice::GoldenChestOpenError::Busy);
+        }
         self.ensure_sanctuary_living_world_initialized();
         let level = self.player_level.clamp(1, 80);
         let (res, chest_pos) = self.with_wave14_state_mut(|entry| {
@@ -8729,15 +8855,15 @@ impl PlayWorld {
     pub fn try_claim_michael_mamaril_gift(
         &mut self,
     ) -> Option<crate::sanctuary_slice::MichaelMamarilGift> {
+        if !self.is_sanctuary_hub_map() {
+            return None;
+        }
         self.ensure_sanctuary_living_world_initialized();
         let level = self.player_level.clamp(1, 80);
         let fallback_loc = self.mover.location;
         let (gift_opt, spot_pos) = self.with_wave14_state_mut(|entry| {
-            let spot_pos = entry
-                .michael_mamaril
-                .active_spot()
-                .map(|s| s.offset_hint_uu)
-                .unwrap_or(fallback_loc);
+            let spot_pos =
+                Self::michael_mamaril_world_pos_from_entry(entry).unwrap_or(fallback_loc);
             let gift = entry.michael_mamaril.claim_gift(level);
             (gift, spot_pos)
         });
@@ -8747,23 +8873,27 @@ impl PlayWorld {
             4 => "Epic",
             _ => "Rare",
         };
+        let family = weapon_family_from_label(gift.weapon_family);
         let slot = build_synthetic_sanctuary_weapon_slot(
             &gift.display_label,
             "Dahl",
-            WeaponFamily::AssaultRifle,
+            family,
             rarity_name,
             gift.level,
             None,
         );
-        let _ = self.loot.spawn_pickup(
+        let _ = self.spawn_ground_pickup_ballistic(
             [
                 spot_pos[0] as f32,
                 spot_pos[1] as f32,
-                (spot_pos[2] + 24.0) as f32,
+                (spot_pos[2] + 30.0) as f32,
             ],
+            [55.0, 20.0, 160.0],
+            Some(spot_pos[2] as f32),
             LootPickupKind::Weapon {
                 slot: Box::new(slot),
             },
+            None,
             None,
         );
         self.push_audio_cue(PlayAudioCue::MoxxiTipChime);
@@ -8817,12 +8947,12 @@ impl PlayWorld {
                     format!("[E] OPEN GOLDEN CHEST ({} KEYS)", entry.golden_keys),
                 ));
             }
-            if let Some(spot) = entry.michael_mamaril.active_spot()
+            if let Some(mike_pos) = Self::michael_mamaril_world_pos_from_entry(entry)
                 && !entry.michael_mamaril.gift_claimed()
             {
-                let dx = loc[0] - spot.offset_hint_uu[0];
-                let dy = loc[1] - spot.offset_hint_uu[1];
-                let dz = loc[2] - spot.offset_hint_uu[2];
+                let dx = loc[0] - mike_pos[0];
+                let dy = loc[1] - mike_pos[1];
+                let dz = loc[2] - mike_pos[2];
                 let d_mike = dx * dx + dy * dy + dz * dz;
                 if d_mike <= max_r2 && best.as_ref().is_none_or(|(bd, _)| d_mike < *bd) {
                     best = Some((d_mike, "[E] TALK TO MICHAEL MAMARIL".to_string()));
@@ -8869,12 +8999,12 @@ impl PlayWorld {
             if d_chest <= max_r2 && best.as_ref().is_none_or(|(bd, _)| d_chest < *bd) {
                 best = Some((d_chest, StationKind::GoldenChest));
             }
-            if let Some(spot) = entry.michael_mamaril.active_spot()
+            if let Some(mike_pos) = Self::michael_mamaril_world_pos_from_entry(entry)
                 && !entry.michael_mamaril.gift_claimed()
             {
-                let dx = loc[0] - spot.offset_hint_uu[0];
-                let dy = loc[1] - spot.offset_hint_uu[1];
-                let dz = loc[2] - spot.offset_hint_uu[2];
+                let dx = loc[0] - mike_pos[0];
+                let dy = loc[1] - mike_pos[1];
+                let dz = loc[2] - mike_pos[2];
                 let d_mike = dx * dx + dy * dy + dz * dz;
                 if d_mike <= max_r2 && best.as_ref().is_none_or(|(bd, _)| d_mike < *bd) {
                     best = Some((d_mike, StationKind::MichaelMamaril));
@@ -8912,6 +9042,7 @@ impl PlayWorld {
         if !self.is_sanctuary_hub_map() || !dt_sec.is_finite() || dt_sec <= 0.0 {
             return;
         }
+        let dt_sec = dt_sec.min(0.25);
         self.ensure_sanctuary_living_world_initialized();
         let can_chatter = self.host_down.phase() == DownPhase::Alive
             && !self.front_end_menu.open
@@ -9006,12 +9137,15 @@ impl PlayWorld {
                             level,
                             None,
                         );
-                        let drop_pos = [slot_pos[0], slot_pos[1], slot_pos[2] + 32.0];
-                        let _ = self.loot.spawn_pickup(
+                        let drop_pos = [slot_pos[0], slot_pos[1], slot_pos[2] + 36.0];
+                        let _ = self.spawn_ground_pickup_ballistic(
                             drop_pos,
+                            [-65.0, 20.0, 175.0],
+                            Some(slot_pos[2]),
                             LootPickupKind::Weapon {
                                 slot: Box::new(slot),
                             },
+                            None,
                             None,
                         );
                         if is_jackpot {
@@ -9065,11 +9199,14 @@ impl PlayWorld {
                     );
                     let offset = if idx == 0 { -22.0_f32 } else { 22.0_f32 };
                     let drop_pos = [chest_pos[0] + offset, chest_pos[1], chest_pos[2] + 36.0];
-                    let _ = self.loot.spawn_pickup(
+                    let _ = self.spawn_ground_pickup_ballistic(
                         drop_pos,
+                        [offset * 2.5, 45.0, 170.0],
+                        Some(chest_pos[2]),
                         LootPickupKind::Weapon {
                             slot: Box::new(slot),
                         },
+                        None,
                         None,
                     );
                 }
@@ -9079,13 +9216,8 @@ impl PlayWorld {
         // Deliver NPC proximity chatter greeting subtitle & voice cue.
         if let Some(ev) = chatter_ev {
             let (speaker, voice_cue) = sanctuary_npc_display_and_voice(ev.npc);
-            if self.dialog_subtitle.is_none() {
-                self.dialog_subtitle = Some(DialogSubtitleView {
-                    speaker: speaker.to_string(),
-                    line: ev.display_line,
-                    remaining_sec: 3.5,
-                });
-            }
+            let dur = Self::dialog_subtitle_duration_sec(&ev.display_line, None);
+            self.enqueue_dialog_subtitle(speaker, ev.display_line, dur);
             if let Some(cue) = voice_cue {
                 self.push_audio_cue(cue);
             }
