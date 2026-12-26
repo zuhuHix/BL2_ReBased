@@ -578,9 +578,18 @@ fn check_targetable_list_empty(vm: &Vm, what: &str) -> Result<(), VmError> {
     Ok(())
 }
 
-/// Validates `GearboxPawn.DyingScream` (`Engine.AkEvent.AkPlayingInfo`) and returns whether an active sound record is
-/// present (`SourceComponent != None && AkPlayingId != 0`).
-fn dying_scream_active(vm: &Vm, pawn: ObjRef, what: &str) -> Result<bool, VmError> {
+/// Validated `GearboxPawn.DyingScream` (`Engine.AkEvent.AkPlayingInfo`) snapshot for preflight & `Off`-mode clearing.
+struct DyingScreamInfo {
+    prop: PropId,
+    cleared: Value,
+    active: bool,
+    source_component: Option<ObjRef>,
+    ak_playing_id: i32,
+}
+
+/// Validates `GearboxPawn.DyingScream` (`Engine.AkEvent.AkPlayingInfo`) and captures both whether an active sound
+/// record is present (`SourceComponent != None && AkPlayingId != 0`) and its cleared struct value.
+fn dying_scream_info(vm: &Vm, pawn: ObjRef, what: &str) -> Result<DyingScreamInfo, VmError> {
     let (prop, kind) = scalar_prop(vm, pawn, "DyingScream", what)?;
     let PropKind::Struct(sid) = kind else {
         return Err(bad(what, "DyingScream is not declared as an AkPlayingInfo struct"));
@@ -631,7 +640,21 @@ fn dying_scream_active(vm: &Vm, pawn: ObjRef, what: &str) -> Result<bool, VmErro
         Some(other) => return Err(bad(what, format!("DyingScream.AkPlayingId holds {}, not an int", other.kind_name()))),
         None => return Err(bad(what, "DyingScream missing AkPlayingId")),
     };
-    Ok(src.is_some() && id != 0)
+    let mut cleared_fields = sv.fields.clone();
+    if let Some(slot) = cleared_fields.get_mut(f_src) {
+        *slot = Value::Object(None);
+    }
+    if let Some(slot) = cleared_fields.get_mut(f_id) {
+        *slot = Value::Int(0);
+    }
+    let cleared = Value::Struct(std::rc::Rc::new(StructValue { ty: sid, fields: cleared_fields }));
+    Ok(DyingScreamInfo {
+        prop,
+        cleared,
+        active: src.is_some() && id != 0,
+        source_component: src,
+        ak_playing_id: id,
+    })
 }
 
 /// Checks `InstigatedBy` (`WillowPlayerController.PlayerStats`; Approved Hub Ruling R2 in `2026-12-05-06` &
@@ -947,9 +970,14 @@ pub(crate) fn try_full_body_gib(
         }
         check_targetable_list_empty(vm, WHAT)?;
         // NATIVE_TRY_FULL_BODY_GIB.md §1.5: empty DyingScream is a native no-op; active DyingScream refuses under
-        // either HeadlessPresentation setting (do not extend 2026-12-04-05 to clear an active record).
-        if dying_scream_active(vm, pawn, WHAT)? {
-            return Err(NotYet::not_ported(GIB_DYING_SCREAM_NOT_PORTED, RECORD_TRY_GIB).into());
+        // either HeadlessPresentation setting (do not extend 2026-12-04-05 to clear an active record). An explicit
+        // Off-only `HeadlessDyingScream` opt-in clears SourceComponent/AkPlayingId after write preflight (UNVERIFIED).
+        let scream = dying_scream_info(vm, pawn, WHAT)?;
+        if scream.active {
+            if !crate::bleed_natives::headless_dying_scream(vm) {
+                return Err(NotYet::not_ported(GIB_DYING_SCREAM_NOT_PORTED, RECORD_TRY_GIB).into());
+            }
+            check_write(vm, pawn, scream.prop, &scream.cleared)?;
         }
         check_write(vm, pawn, p_gibbed, &Value::Bool(true))?;
         if !cur_hidden {
@@ -1020,6 +1048,13 @@ pub(crate) fn try_full_body_gib(
                     ));
                 }
                 vm.log.push(crate::bleed_natives::SET_HIDDEN_HEADLESS_LINE.to_string());
+                crate::bleed_natives::record_presentation_event(
+                    vm,
+                    crate::bleed_natives::OffPresentationEvent::SetHidden {
+                        actor: pawn,
+                        hidden: true,
+                    },
+                );
             }
             vm.space
                 .write(pawn, PropAddr::scalar(p_hidden), Value::Bool(true))
@@ -1032,13 +1067,29 @@ pub(crate) fn try_full_body_gib(
         // GearboxEngineGlobals.TheTargetableList — live re-check after OnDeathGib.
         check_targetable_list_empty(vm, WHAT).map_err(|e| wrap(vm, before, e))?;
 
-        // GearboxPawn.DyingScream — live re-check after OnDeathGib (active record refuses under either setting).
-        if dying_scream_active(vm, pawn, WHAT).map_err(|e| wrap(vm, before, e))? {
-            return Err(wrap(
+        // GearboxPawn.DyingScream — live re-check after OnDeathGib (active record refuses under HeadlessPresentation
+        // alone; cleared when explicit Off-only HeadlessDyingScream is enabled, UNVERIFIED in game).
+        let scream = dying_scream_info(vm, pawn, WHAT).map_err(|e| wrap(vm, before, e))?;
+        if scream.active {
+            if !crate::bleed_natives::headless_dying_scream(vm) {
+                return Err(wrap(
+                    vm,
+                    before,
+                    NotYet::not_ported(GIB_DYING_SCREAM_NOT_PORTED, RECORD_TRY_GIB).into(),
+                ));
+            }
+            vm.space
+                .write(pawn, PropAddr::scalar(scream.prop), scream.cleared)
+                .map_err(|e| wrap(vm, before, e.into()))?;
+            vm.log.push(crate::bleed_natives::GIB_DYING_SCREAM_HEADLESS_LINE.to_string());
+            crate::bleed_natives::record_presentation_event(
                 vm,
-                before,
-                NotYet::not_ported(GIB_DYING_SCREAM_NOT_PORTED, RECORD_TRY_GIB).into(),
-            ));
+                crate::bleed_natives::OffPresentationEvent::DyingScreamStopped {
+                    pawn,
+                    source_component: scream.source_component,
+                    ak_playing_id: scream.ak_playing_id,
+                },
+            );
         }
     }
 

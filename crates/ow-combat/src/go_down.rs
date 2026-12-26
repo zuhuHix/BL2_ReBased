@@ -67,6 +67,11 @@ pub const SET_SHADOW_CASTING_REATTACH: &str =
 pub const SET_SHADOW_CASTING_HEADLESS_LINE: &str =
     "harness input: WillowPlayerPawn.SetShadowCasting wrote CastShadow/bCastDynamicShadow and skipped \
      BeginDeferredReattach (headless presentation stand-in, hub ruling 2026-12-04-19 extending 2026-12-04-05; UNVERIFIED)";
+/// Per-call harness-input log line when `GearboxDialogComponent.StopTalking` clears live line state without Wwise
+/// stop or interface/manager notifications under `HeadlessPresentation` (`ParityMode::Off` only; UNVERIFIED in game).
+pub const STOP_TALKING_HEADLESS_LINE: &str =
+    "harness input: GearboxDialogComponent.StopTalking cleared live line state without Wwise audio stop or \
+     notifications (headless presentation stand-in; UNVERIFIED)";
 
 /// The layer `Actor.Trace` needs.
 pub const COLLISION_LAYER: &str = "the world's collision";
@@ -553,28 +558,135 @@ fn set_shadow_casting(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return Err(NotYet::not_ported(SET_SHADOW_CASTING_REATTACH, RECORD_STAGE15).into());
     }
 
+    let component_count = targets.len();
     for (comp, p_cast, p_dyn) in targets {
         c.vm.space.write(comp, PropAddr::scalar(p_cast), Value::Bool(cast_shadows))?;
         c.vm.space.write(comp, PropAddr::scalar(p_dyn), Value::Bool(cast_shadows))?;
     }
     c.vm.log.push(SET_SHADOW_CASTING_HEADLESS_LINE.to_string());
+    crate::bleed_natives::record_presentation_event(
+        c.vm,
+        crate::bleed_natives::OffPresentationEvent::SetShadowCasting {
+            pawn: me,
+            cast_shadows,
+            component_count,
+        },
+    );
     Ok(Value::None)
 }
 
+/// Optional scalar field write helper for `StopTalking` live-line cleanup (preflighted before any write).
+fn optional_scalar_write(
+    vm: &Vm,
+    obj: ObjRef,
+    name: &str,
+    expected_kind: fn(&PropKind) -> bool,
+    value: Value,
+    what: &str,
+) -> Result<Option<(ObjRef, PropId, Value)>, VmError> {
+    let class = vm.space.heap.get(obj)?.class;
+    let Some(prop) = vm.space.prop(class, name) else {
+        return Ok(None);
+    };
+    let Some(decl) = vm.space.classes.decl(prop) else {
+        return Err(error(format!("{what}: {name} has no declaration")));
+    };
+    if decl.array_dim != 1 || !expected_kind(&decl.kind) {
+        return Ok(None);
+    }
+    vm.space
+        .heap
+        .check_write_in(&vm.space.classes, obj, PropAddr::scalar(prop), &[], &value)
+        .map_err(|e| error(format!("{what}: {name} write preflight failed: {e}")))?;
+    Ok(Some((obj, prop, value)))
+}
+
 /// `GearboxDialogComponent.StopTalking(optional Tag, optional bool)` (NATIVE_DIALOG.md): with no live line (the
-/// component's `EventData` None, or its `LiveTalkAction` None) and the flag clear, it does nothing. Every other case
-/// writes through steps this lane does not port: `NotPorted`.
+/// component's `EventData` None, or its `LiveTalkAction` None) and the flag clear, it does nothing. When a live line
+/// or the force flag is set:
+/// - with `HeadlessPresentation` off: returns `NotPorted` write-free (preserving existing contracts);
+/// - with `HeadlessPresentation` on in `ParityMode::Off` (UNVERIFIED in game): preflights and clears the live line
+///   fields (`LiveTalkAction`, optional `LiveTalkActionDataID`/`LastTalker`, and the component's `EventData` when
+///   stopping a live line), logs [`STOP_TALKING_HEADLESS_LINE`], and records bounded presentation telemetry.
 fn stop_talking(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "GearboxDialogComponent.StopTalking";
     let me = this(c, WHAT)?;
-    let live = match object_required(c.vm, me, "EventData", WHAT)? {
+    let event_data = object_required(c.vm, me, "EventData", WHAT)?;
+    let live = match event_data {
         None => false,
         Some(data) => object_required(c.vm, data, "LiveTalkAction", WHAT)?.is_some(),
     };
-    if !live && !arg_truth(c, 1)? {
+    let forced = arg_truth(c, 1)?;
+    if !live && !forced {
         return Ok(Value::None);
     }
-    Err(NotYet::not_ported("GearboxDialogComponent.StopTalking: the stop of a live line and its notifications", RECORD_DIALOG).into())
+    if c.vm.service::<crate::bleed_natives::HeadlessPresentation>().is_none() {
+        return Err(
+            NotYet::not_ported("GearboxDialogComponent.StopTalking: the stop of a live line and its notifications", RECORD_DIALOG)
+                .into(),
+        );
+    }
+
+    // Write-free preflight before committing any cleared dialog state.
+    let mut writes: Vec<(ObjRef, PropId, Value)> = Vec::new();
+    if live {
+        if let Some(data) = event_data {
+            let (p_act, d_act) = scalar_decl(c.vm, data, "LiveTalkAction", WHAT)?;
+            if !matches!(d_act.kind, PropKind::Object { .. }) {
+                return Err(error(format!("{WHAT}: LiveTalkAction is not declared as an object")));
+            }
+            c.vm.space
+                .heap
+                .check_write_in(&c.vm.space.classes, data, PropAddr::scalar(p_act), &[], &Value::Object(None))
+                .map_err(|e| error(format!("{WHAT}: LiveTalkAction write preflight failed: {e}")))?;
+            writes.push((data, p_act, Value::Object(None)));
+
+            if let Some(w) = optional_scalar_write(
+                c.vm,
+                data,
+                "LiveTalkActionDataID",
+                |k| matches!(k, PropKind::Int),
+                Value::Int(0),
+                WHAT,
+            )? {
+                writes.push(w);
+            }
+            if let Some(w) = optional_scalar_write(
+                c.vm,
+                data,
+                "LastTalker",
+                |k| matches!(k, PropKind::Object { .. }),
+                Value::Object(None),
+                WHAT,
+            )? {
+                writes.push(w);
+            }
+
+            let (p_ev, d_ev) = scalar_decl(c.vm, me, "EventData", WHAT)?;
+            if !matches!(d_ev.kind, PropKind::Object { .. }) {
+                return Err(error(format!("{WHAT}: EventData is not declared as an object")));
+            }
+            c.vm.space
+                .heap
+                .check_write_in(&c.vm.space.classes, me, PropAddr::scalar(p_ev), &[], &Value::Object(None))
+                .map_err(|e| error(format!("{WHAT}: EventData write preflight failed: {e}")))?;
+            writes.push((me, p_ev, Value::Object(None)));
+        }
+    }
+
+    for (obj, prop, val) in writes {
+        c.vm.space.write(obj, PropAddr::scalar(prop), val)?;
+    }
+    c.vm.log.push(STOP_TALKING_HEADLESS_LINE.to_string());
+    crate::bleed_natives::record_presentation_event(
+        c.vm,
+        crate::bleed_natives::OffPresentationEvent::StopTalking {
+            component: me,
+            forced,
+            had_live_line: live,
+        },
+    );
+    Ok(Value::None)
 }
 
 #[cfg(test)]
