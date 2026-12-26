@@ -180,6 +180,25 @@ impl EarlyCampaignController {
         } else {
             0.0
         };
+        let eye_rip_done = save.has_story_flag(FLAG_EYE_RIP_COMPLETED)
+            || save.has_story_flag(FLAG_GOT_FIRST_GUN)
+            || save.has_story_flag(FLAG_FIRST_GUN_LOOTED);
+        let eye_returned = save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
+            || save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED)
+            || save.mission_status(MISSION_BLINDSIDED) == MissionSaveStatus::Completed;
+        // Mid-Chapter-1 saves that already progressed past the opening/shelter (e.g., gun looted,
+        // gate unlocked, Knuckle Dragger defeated, or eye picked up/returned) cannot be in the
+        // fresh pre-ECHO snow-wake opening (`UNVERIFIED` host reload consistency).
+        let past_opening_ch1 = mode == MapMode::Chapter1Glacial
+            && (eye_rip_done
+                || eye_returned
+                || save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED)
+                || save.has_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED)
+                || save.has_story_flag(FLAG_CLAPTRAP_EYE_PICKED_UP)
+                || save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER));
+        if past_opening_ch1 {
+            save.mark_story_flag(FLAG_HUD_BOOTED);
+        }
         let fresh_glacial_opening =
             mode == MapMode::Chapter1Glacial && !save.has_story_flag(FLAG_HUD_BOOTED);
         let opening_phase = if fresh_glacial_opening {
@@ -187,12 +206,6 @@ impl EarlyCampaignController {
         } else {
             OpeningCinematicPhase::Complete
         };
-        let eye_rip_done = save.has_story_flag(FLAG_EYE_RIP_COMPLETED)
-            || save.has_story_flag(FLAG_GOT_FIRST_GUN)
-            || save.has_story_flag(FLAG_FIRST_GUN_LOOTED);
-        let eye_returned = save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
-            || save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED)
-            || save.mission_status(MISSION_BLINDSIDED) == MissionSaveStatus::Completed;
         // Prevent save/reload deadlock if the player saved right after returning Claptrap's eye
         // before the 5.5 s barge gate hack finished (`UNVERIFIED` host reload consistency).
         if mode == MapMode::Chapter1Glacial && eye_returned {
@@ -1679,6 +1692,53 @@ impl EarlyCampaignController {
     /// handover; **UNVERIFIED** host gating for Wave 2 HUD chrome visibility).
     pub fn is_hud_booted(&self) -> bool {
         self.mode != MapMode::Chapter1Glacial || self.save.has_story_flag(FLAG_HUD_BOOTED)
+    }
+
+    /// Returns `true` while Chapter 1 (`Glacial_P` / Windshear Waste) world mission markers must
+    /// stay suppressed: before the ECHO HUD is booted (`!FLAG_HUD_BOOTED`), while `p1.init`
+    /// bootup is still running (`hud_bootup_remaining_sec > 0.0`), or while the cooked 2-act
+    /// opening cinematic is still active (`opening_phase != Complete`; matches
+    /// [`Self::chapter1_world_mission_markers`]; **UNVERIFIED** host guard).
+    pub fn should_suppress_world_mission_markers(&self) -> bool {
+        self.mode == MapMode::Chapter1Glacial
+            && (!self.save.has_story_flag(FLAG_HUD_BOOTED)
+                || self.hud_bootup_remaining_sec > 0.0
+                || !matches!(self.opening_phase, OpeningCinematicPhase::Complete))
+    }
+
+    /// Returns `true` when this controller already owns live cooked-anchor world markers for a
+    /// [`CampaignMissionRunner`] placeholder NPC marker (matching either an active First-Hour
+    /// story mission ID or an actor controlled on the current map), so unhydrated placeholder
+    /// coordinates near world origin do not duplicate or float hundreds of meters away from
+    /// [`Self::active_chapter_world_mission_markers`] (**UNVERIFIED** host guard).
+    pub fn owns_campaign_npc_marker(&self, mission_id: &str, npc_name: &str) -> bool {
+        if self.mode == MapMode::Unknown {
+            return false;
+        }
+        let mission_owned = match self.mode {
+            MapMode::Chapter1Glacial => {
+                mission_id.eq_ignore_ascii_case(MISSION_MY_FIRST_GUN)
+                    || mission_id.eq_ignore_ascii_case(MISSION_BLINDSIDED)
+            }
+            MapMode::Chapter2SouthernShelf => {
+                mission_id.eq_ignore_ascii_case(MISSION_BLINDSIDED)
+                    || mission_id.eq_ignore_ascii_case(MISSION_CLEANING_UP_THE_BERG)
+                    || mission_id.eq_ignore_ascii_case(MISSION_BEST_MINION_EVER)
+            }
+            MapMode::Chapter3ThreeHornsDivide | MapMode::SanctuaryHub => {
+                mission_id.eq_ignore_ascii_case(MISSION_ROAD_TO_SANCTUARY)
+            }
+            MapMode::Unknown => false,
+        };
+        if mission_owned {
+            return true;
+        }
+        let trimmed = npc_name.trim();
+        !trimmed.is_empty()
+            && self.actors.iter().any(|actor| {
+                actor.id.eq_ignore_ascii_case(trimmed)
+                    || actor.display_name.eq_ignore_ascii_case(trimmed)
+            })
     }
 
     pub(crate) fn wake_elapsed_sec(&self) -> Option<f32> {

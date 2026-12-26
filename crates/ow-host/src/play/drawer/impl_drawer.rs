@@ -1020,11 +1020,13 @@ impl Drawer for PlayDrawer {
             .and_then(super::super::world_impl_b::take_wave14_bridge_frame)
         {
             self.ingest_wave14_bridge_frame(w14_frame)
-        } else {
+        } else if self.action_bridge.is_none() {
             let fallback_markers = draw_world::extract_fallback_world_mission_markers(snapshot);
             self.with_wave14_drawer_mut(|entry| {
                 entry.world_mission_markers = fallback_markers;
             });
+            (Vec::new(), false)
+        } else {
             (Vec::new(), false)
         };
         if w14_draw_began

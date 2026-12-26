@@ -5801,7 +5801,21 @@ impl Simulation for PlayWorld {
         } else {
             crate::sim::STUB_CLEAR
         };
-        let campaign_npc_markers = self.campaign_missions.npc_markers_for_map(&self.map_label);
+        let campaign_npc_markers = if self
+            .early_campaign
+            .as_ref()
+            .is_some_and(EarlyCampaignController::should_suppress_world_mission_markers)
+        {
+            Vec::new()
+        } else if self.early_campaign.is_some() {
+            self.campaign_missions
+                .npc_markers_for_map(&self.map_label)
+                .into_iter()
+                .filter(|npc| !self.should_skip_campaign_npc_marker(npc))
+                .collect()
+        } else {
+            self.campaign_missions.npc_markers_for_map(&self.map_label)
+        };
         let (camp_title, camp_lines) = self.campaign_missions.hud_tracker_lines();
         let campaign_tracker_lines = (!camp_title.is_empty()).then_some((camp_title, camp_lines));
         let deployed_actor = self

@@ -368,45 +368,49 @@ pub const SUBTITLE_BOX_X: f64 = 190.0;
 /// Width (`1280x720` stage px) of the native `$WillowBody` dialogue subtitle box (`x = 190..1090`).
 pub const SUBTITLE_BOX_W: f64 = 900.0;
 /// Bottom-aligned anchor Y (`1280x720` stage px) for the native `$WillowBody` dialogue subtitle
-/// block, calibrated against `ref_angel_live.png` (`white y = 537..561`, `black y = 535..563`;
-/// `560.0 - 29.0 = 531.0` lands unbolded `$WillowBody` white glyphs at `y = 539..561`, well above
-/// `HUD_XP_BAR_TOP_Y = 661.0`; **UNVERIFIED** fitted host calibration).
-pub const SUBTITLE_BOTTOM_Y: f64 = 560.0;
+/// block, calibrated against `ref_hud_bootup_start.png` and live `opening_after/t63_hud_done.png`
+/// (`572.0 - 26.0 = 546.0` lands 1-line unbolded `$WillowBody` glyphs 28 px below `p1.init`'s
+/// `518.0 px` progress bar and well above `HUD_XP_BAR_TOP_Y = 661.0`; **UNVERIFIED** fitted host
+/// calibration).
+pub const SUBTITLE_BOTTOM_Y: f64 = 572.0;
 /// Minimum top Y ceiling (`1280x720` stage px) for bottom-aligned multi-line subtitles, sitting
-/// strictly below `p1.init`'s horizontal cyan progress bar (`<= 508.0`; **UNVERIFIED**).
-pub const SUBTITLE_MIN_TOP_Y: f64 = 512.0;
-/// Nominal 1-line `textHeight` (px) of unbolded `$WillowBody` at [`SUBTITLE_FONT_SIZE_PX`] used
-/// when a synthetic headless SWF omits embedded font outlines (`textHeight == 0`; **UNVERIFIED**).
-pub const SUBTITLE_SINGLE_LINE_HEIGHT_PX: f64 = 29.0;
+/// strictly 8 px below `p1.init`'s horizontal cyan progress bar (`<= 518.0`; **UNVERIFIED**).
+pub const SUBTITLE_MIN_TOP_Y: f64 = 526.0;
+/// Nominal 1-line `textHeight` (px) of unbolded `$WillowBody` at [`SUBTITLE_FONT_SIZE_PX`] (`20`)
+/// used when a synthetic headless SWF omits embedded font outlines (`textHeight == 0`; **UNVERIFIED**).
+pub const SUBTITLE_SINGLE_LINE_HEIGHT_PX: f64 = 26.0;
 /// Default 1-line top Y (`1280x720` stage px; `SUBTITLE_BOTTOM_Y - SUBTITLE_SINGLE_LINE_HEIGHT_PX`
-/// = `531.0`, placing 1-line white glyphs at `y ~= 539..561` per `ref_angel_live.png`; **UNVERIFIED**).
+/// = `546.0`, sitting 28 px below `p1.init`'s `518.0 px` bar while keeping `546 + 68 + 4 = 618`
+/// clear of every `Hud3dWarp` region; **UNVERIFIED**).
 pub const SUBTITLE_BOX_TOP_Y: f64 = SUBTITLE_BOTTOM_Y - SUBTITLE_SINGLE_LINE_HEIGHT_PX;
 /// TextField height (`1280x720` stage px) providing headroom for up to 2 lines of unbolded
-/// `$WillowBody` glyphs (`512 + 84 = 596 < 618`, strictly clearing all 5 `Hud3dWarp` regions;
+/// `$WillowBody` glyphs (`526 + 68 = 594 < 618` and `546 + 68 + 4 = 618 <= 618`, strictly clearing
+/// all 5 `Hud3dWarp` regions; **UNVERIFIED**).
+pub const SUBTITLE_BOX_H: f64 = 68.0;
+/// Subtitle font size in points (unbolded `$WillowBody`; calibrated so ~87-char captions fit
+/// cleanly on 1 single line inside `SUBTITLE_BOX_W = 900.0`, matching `ref_hud_bootup_start.png`;
 /// **UNVERIFIED**).
-pub const SUBTITLE_BOX_H: f64 = 84.0;
-/// Subtitle font size in points (unbolded `$WillowBody`; calibrated against `ref_angel_live.png`'s
-/// `25 px` white glyph height; **UNVERIFIED**).
-pub const SUBTITLE_FONT_SIZE_PX: u32 = 22;
+pub const SUBTITLE_FONT_SIZE_PX: u32 = 20;
 /// Maximum visible lines per paginated subtitle segment (`<= 2` lines so captions stay compact
 /// and strictly clear of all 5 `Hud3dWarp` regions and the XP bar at `y = 661.0`; **UNVERIFIED**).
 pub const SUBTITLE_MAX_VISIBLE_LINES: usize = 2;
-/// Maximum Ruffle-measured `textHeight` (px) for a single subtitle page at `size="22"`
-/// (1 line `<= 32 px`, 2 lines `<= 64 px`; triggers re-pagination on line 3+; **UNVERIFIED**).
-pub const SUBTITLE_MAX_TEXT_HEIGHT_PX: f64 = 64.0;
+/// Maximum Ruffle-measured `textHeight` (px) for a single subtitle page at `size="20"`
+/// (1 line `<= 29 px`, 2 lines `<= 58 px`; triggers re-pagination on line 3+; **UNVERIFIED**).
+pub const SUBTITLE_MAX_TEXT_HEIGHT_PX: f64 = 58.0;
 /// Conservative per-page character budget for crisp 1–2 line unbolded `$WillowBody` chunks inside
 /// `SUBTITLE_BOX_W` (`900 px`, matching BL2's ~70–100 char subtitle cadence; **UNVERIFIED**).
 pub const SUBTITLE_MAX_PAGE_CHARS: usize = 104;
 /// Lower bound on character budget when live Ruffle font-metric tightening splits wide glyphs.
 const SUBTITLE_MIN_PAGE_CHARS: usize = 48;
-/// Bottom edge of `p1.init`'s horizontal cyan progress bar (`y = 497..508`; **UNVERIFIED**).
-pub const P1_INIT_CYAN_BAR_BOTTOM_Y: f64 = 508.0;
+/// Bottom edge of `p1.init`'s horizontal cyan progress bar (measured live at `y <= 518.0` in
+/// `opening_after/t63_hud_done.png`; **UNVERIFIED**).
+pub const P1_INIT_CYAN_BAR_BOTTOM_Y: f64 = 518.0;
 /// Top edge of the bottom-center XP bar (`x = 440..573, y = 661..670`; **UNVERIFIED**).
 pub const HUD_XP_BAR_TOP_Y: f64 = 661.0;
 
 /// Computes the bottom-aligned Y coordinate (`1280x720` stage px) for a subtitle block of measured
-/// `textHeight`, keeping 1-line subtitles at `ref_angel_live.png`'s band (`531.0`) while growing
-/// upward cleanly below `p1.init` (`>= SUBTITLE_MIN_TOP_Y = 512.0`) and strictly above
+/// `textHeight`, keeping 1-line subtitles at `546.0` (28 px below `p1.init`) while growing upward
+/// cleanly below `p1.init` (`>= SUBTITLE_MIN_TOP_Y = 526.0 > 518.0`) and strictly above
 /// `HUD_XP_BAR_TOP_Y = 661.0` (**UNVERIFIED** fitted host calibration).
 pub fn subtitle_box_y_for_text_height(text_height_px: f64) -> f64 {
     let h = if text_height_px.is_finite() && text_height_px > 0.0 {

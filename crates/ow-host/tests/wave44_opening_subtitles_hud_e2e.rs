@@ -1,7 +1,8 @@
 //! Wave 44 Opening Fix #2 end-to-end pure-CPU tests (zero `wgpu`, zero game payloads):
 //! - `Hud3dWarp::clears_stage_rect` proves mathematically zero overlap between the relocated
-//!   subtitle box (`x = 190..1090, y = 512..596`) and all 5 regions of
-//!   `Hud3dWarp::default_bl2_gameplay()` (including Region 4 `[0, 560, 180, 618]`).
+//!   subtitle box (`x = 190..1090, y = 526..594`, 1-line `y = 546..614`, +4 px stroke pad
+//!   `y <= 618`) and all 5 regions of `Hud3dWarp::default_bl2_gameplay()` (including Region 4
+//!   `[0, 560, 180, 618]`), while clearing `p1.init`'s `518.0 px` progress bar (`526.0 > 518.0`).
 //! - Opening 208-char speech paginates cleanly into `>= 2` compact pages of
 //!   `<= SUBTITLE_MAX_PAGE_CHARS` (`104`) chars on clean sentence/word boundaries, and all 9
 //!   subtitle `TextField`s lock `autoSize = "none"` and `_width = 900.0`.
@@ -17,8 +18,9 @@
 use ow_host::hud_movie::{
     Bl2HudDriver, Bl2HudState, HUD_BOOTUP_HEALTH_SWF_RATE_SCALE, HUD_XP_BAR_TOP_Y,
     HudBootupHudState, HudBootupModule, P1_INIT_CYAN_BAR_BOTTOM_Y, PLAY_FALLBACK_XP_FRACTION,
-    SUBTITLE_BOX_H, SUBTITLE_BOX_TOP_Y, SUBTITLE_BOX_W, SUBTITLE_BOX_X, SUBTITLE_MAX_PAGE_CHARS,
-    SUBTITLE_MAX_TEXT_HEIGHT_PX, SUBTITLE_MAX_VISIBLE_LINES, SUBTITLE_MIN_TOP_Y,
+    SUBTITLE_BOTTOM_Y, SUBTITLE_BOX_H, SUBTITLE_BOX_TOP_Y, SUBTITLE_BOX_W, SUBTITLE_BOX_X,
+    SUBTITLE_FONT_SIZE_PX, SUBTITLE_MAX_PAGE_CHARS, SUBTITLE_MAX_TEXT_HEIGHT_PX,
+    SUBTITLE_MAX_VISIBLE_LINES, SUBTITLE_MIN_TOP_Y, SUBTITLE_SINGLE_LINE_HEIGHT_PX,
     SUBTITLE_STROKE_CARDINAL_OFFSET_PX, normalize_subtitle_whitespace, paginate_subtitle_text,
     xp_frame,
 };
@@ -196,21 +198,31 @@ fn build_synthetic_opening_hud_swf() -> Vec<u8> {
 fn subtitle_box_clears_all_five_gameplay_hud3d_warp_regions() {
     assert!((SUBTITLE_BOX_X - 190.0).abs() < 1e-6);
     assert!((SUBTITLE_BOX_W - 900.0).abs() < 1e-6);
-    assert!((SUBTITLE_BOX_H - 84.0).abs() < 1e-6);
+    assert!((SUBTITLE_BOX_H - 68.0).abs() < 1e-6);
+    assert_eq!(SUBTITLE_FONT_SIZE_PX, 20);
+    assert!((SUBTITLE_SINGLE_LINE_HEIGHT_PX - 26.0).abs() < 1e-6);
+    assert!((SUBTITLE_BOTTOM_Y - 572.0).abs() < 1e-6);
+    assert!((SUBTITLE_BOX_TOP_Y - 546.0).abs() < 1e-6);
+    assert!((P1_INIT_CYAN_BAR_BOTTOM_Y - 518.0).abs() < 1e-6);
+    assert!((SUBTITLE_MIN_TOP_Y - 526.0).abs() < 1e-6);
     assert_eq!(SUBTITLE_MAX_VISIBLE_LINES, 2);
-    assert!((SUBTITLE_MAX_TEXT_HEIGHT_PX - 64.0).abs() < 1e-6);
+    assert!((SUBTITLE_MAX_TEXT_HEIGHT_PX - 58.0).abs() < 1e-6);
     assert_eq!(SUBTITLE_MAX_PAGE_CHARS, 104);
 
-    // Centered horizontally at x = 640.0 with 190 px margins on both sides and 10 px clearance
-    // from Region 4 (x1 = 180.0).
+    // Centered horizontally at x = 640.0 with 190 px margins on both sides, 10 px clearance from
+    // Region 4 (x1 = 180.0), and 8 px strict vertical clearance below `p1.init`'s 518.0 px bar.
     assert!(((SUBTITLE_BOX_X + SUBTITLE_BOX_W * 0.5) - 640.0).abs() < 1e-6);
-    assert!(SUBTITLE_MIN_TOP_Y > P1_INIT_CYAN_BAR_BOTTOM_Y);
+    assert!(
+        SUBTITLE_MIN_TOP_Y > P1_INIT_CYAN_BAR_BOTTOM_Y
+            && SUBTITLE_MIN_TOP_Y - P1_INIT_CYAN_BAR_BOTTOM_Y >= 8.0,
+        "SUBTITLE_MIN_TOP_Y ({SUBTITLE_MIN_TOP_Y}) must clear P1_INIT_CYAN_BAR_BOTTOM_Y ({P1_INIT_CYAN_BAR_BOTTOM_Y}) by >= 8 px"
+    );
     assert!(SUBTITLE_MIN_TOP_Y + SUBTITLE_BOX_H < HUD_XP_BAR_TOP_Y);
 
     let warp = Hud3dWarp::default_bl2_gameplay();
     assert_eq!(warp.regions().len(), 5);
 
-    // Full multi-line subtitle box: x = 190..1090, y = 512..596.
+    // Full 2-line subtitle box: x = 190..1090, y = 526..594.
     let subtitle_rect = [
         SUBTITLE_BOX_X,
         SUBTITLE_MIN_TOP_Y,
@@ -219,11 +231,11 @@ fn subtitle_box_clears_all_five_gameplay_hud3d_warp_regions() {
     ];
     assert!(
         warp.clears_stage_rect(subtitle_rect),
-        "subtitle box {subtitle_rect:?} must have zero overlap with all 5 Hud3dWarp regions"
+        "2-line subtitle box {subtitle_rect:?} must have zero overlap with all 5 Hud3dWarp regions"
     );
 
-    // Default 1-line subtitle box (`y = 531..615`) and cardinal outline-expanded box also clear
-    // all 5 Hud3dWarp regions with room to spare.
+    // Default 1-line subtitle box (`y = 546..614`) and both cardinal & full 4 px stroke-padded
+    // 1-line and 2-line boxes also clear all 5 Hud3dWarp regions (`546 + 68 + 4 = 618 <= 618`).
     let one_line_rect = [
         SUBTITLE_BOX_X,
         SUBTITLE_BOX_TOP_Y,
@@ -234,17 +246,28 @@ fn subtitle_box_clears_all_five_gameplay_hud3d_warp_regions() {
         warp.clears_stage_rect(one_line_rect),
         "1-line subtitle box {one_line_rect:?} must clear all 5 Hud3dWarp regions"
     );
-    let pad = SUBTITLE_STROKE_CARDINAL_OFFSET_PX;
-    let outlined_rect = [
-        SUBTITLE_BOX_X - pad,
-        SUBTITLE_MIN_TOP_Y - pad,
-        SUBTITLE_BOX_X + SUBTITLE_BOX_W + pad,
-        SUBTITLE_BOX_TOP_Y + SUBTITLE_BOX_H + pad,
-    ];
-    assert!(
-        warp.clears_stage_rect(outlined_rect),
-        "outline-expanded subtitle box {outlined_rect:?} must clear all 5 Hud3dWarp regions"
-    );
+    for pad in [SUBTITLE_STROKE_CARDINAL_OFFSET_PX, 4.0] {
+        let two_line_padded = [
+            SUBTITLE_BOX_X - pad,
+            SUBTITLE_MIN_TOP_Y - pad,
+            SUBTITLE_BOX_X + SUBTITLE_BOX_W + pad,
+            SUBTITLE_MIN_TOP_Y + SUBTITLE_BOX_H + pad,
+        ];
+        assert!(
+            warp.clears_stage_rect(two_line_padded),
+            "2-line +{pad} px padded subtitle box {two_line_padded:?} must clear all 5 Hud3dWarp regions"
+        );
+        let one_line_padded = [
+            SUBTITLE_BOX_X - pad,
+            SUBTITLE_BOX_TOP_Y - pad,
+            SUBTITLE_BOX_X + SUBTITLE_BOX_W + pad,
+            SUBTITLE_BOX_TOP_Y + SUBTITLE_BOX_H + pad,
+        ];
+        assert!(
+            warp.clears_stage_rect(one_line_padded),
+            "1-line +{pad} px padded subtitle box {one_line_padded:?} must clear all 5 Hud3dWarp regions"
+        );
+    }
 
     // Regression check: the old `x = 110..1170, y = 512..624` box collided with Region 4
     // (`[0, 560, 180, 618]`) and bottom Regions 0/1 (`y >= 618`), so `clears_stage_rect` MUST

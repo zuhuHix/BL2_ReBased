@@ -3087,17 +3087,30 @@
         assert!((fg_y - SUBTITLE_BOX_TOP_Y).abs() < 0.5, "SUB_TOP_Y must be {SUBTITLE_BOX_TOP_Y}, got {fg_y}");
         assert!((fg_h - SUBTITLE_BOX_H).abs() < 0.5, "SUB_H must be {SUBTITLE_BOX_H}, got {fg_h}");
 
-        // Bottom-aligned anchor keeps 1-line subtitles at `ref_angel_live.png`'s band and clamps
-        // multi-line captions cleanly below `p1.init` (`SUBTITLE_MIN_TOP_Y > 508.0`) and above XP bar.
-        let y_1line = subtitle_box_y_for_text_height(29.0);
-        let y_2line = subtitle_box_y_for_text_height(58.0);
+        // Bottom-aligned anchor keeps 1-line subtitles 28 px below `p1.init` (`546.0`) and clamps
+        // multi-line captions cleanly below `p1.init` (`SUBTITLE_MIN_TOP_Y = 526.0 > 518.0`) and
+        // above the XP bar.
+        let y_1line = subtitle_box_y_for_text_height(SUBTITLE_SINGLE_LINE_HEIGHT_PX);
+        let y_2line = subtitle_box_y_for_text_height(SUBTITLE_MAX_TEXT_HEIGHT_PX);
         let y_3line = subtitle_box_y_for_text_height(87.0);
-        assert!((y_1line - 531.0).abs() < 1e-6, "1-line band must be 531.0, got {y_1line}");
+        assert!(
+            (y_1line - 546.0).abs() < 1e-6,
+            "1-line band must be 546.0, got {y_1line}"
+        );
         assert!(y_2line >= SUBTITLE_MIN_TOP_Y && y_2line > P1_INIT_CYAN_BAR_BOTTOM_Y);
         assert!(y_3line >= SUBTITLE_MIN_TOP_Y && y_3line + 87.0 < 618.0);
 
         // Extreme / non-finite heights must NEVER breach `SUBTITLE_MIN_TOP_Y` or turn negative.
-        for extreme in [0.0, -1.0, 29.0, 150.0, 700.0, f64::MAX, f64::NAN, f64::INFINITY] {
+        for extreme in [
+            0.0,
+            -1.0,
+            SUBTITLE_SINGLE_LINE_HEIGHT_PX,
+            150.0,
+            700.0,
+            f64::MAX,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
             let y = subtitle_box_y_for_text_height(extreme);
             assert!(
                 y.is_finite() && y >= SUBTITLE_MIN_TOP_Y && y <= SUBTITLE_BOTTOM_Y,
@@ -3113,7 +3126,7 @@
         assert_eq!(subtitle_box_y_for_text_height(f64::MAX), SUBTITLE_MIN_TOP_Y);
 
         // Using `$WillowBody` measured metrics, centered at x = 640: horizontal glyph span fits
-        // inside 270..1010 and vertical 1-line span sits inside y = 530..570.
+        // inside 270..1010 and vertical 1-line span sits inside y = 540..576 (28 px below p1.init).
         let center_x = fg_x + fg_w * 0.5;
         let measured_65ch_w = 662.0_f64;
         let measured_1line_h = SUBTITLE_SINGLE_LINE_HEIGHT_PX;
@@ -3126,17 +3139,20 @@
             "65-char centered line ({glyph_x0}..{glyph_x1}) must sit inside x 270..1010"
         );
         assert!(
-            glyph_y0 >= 530.0 && glyph_y1 <= 570.0,
-            "1-line subtitle ({glyph_y0}..{glyph_y1}) must sit inside y 530..570"
+            glyph_y0 >= 540.0 && glyph_y1 <= 576.0,
+            "1-line subtitle ({glyph_y0}..{glyph_y1}) must sit inside y 540..576"
         );
 
-        // (c) Minimum top Y clears p1.init's cyan progress strip (<= 508.0), subtitle box clears
+        // (c) Minimum top Y clears p1.init's cyan progress strip (<= 518.0), subtitle box clears
         // all 5 Hud3dWarp regions (including Region 4 x1 = 180.0), and stays strictly above the XP bar.
         assert!((SUBTITLE_BOX_X - 190.0).abs() < 1e-6);
         assert!((SUBTITLE_BOX_W - 900.0).abs() < 1e-6);
-        assert!((SUBTITLE_BOX_H - 84.0).abs() < 1e-6);
+        assert!((SUBTITLE_BOX_H - 68.0).abs() < 1e-6);
+        assert_eq!(SUBTITLE_FONT_SIZE_PX, 20);
         assert_eq!(SUBTITLE_MAX_VISIBLE_LINES, 2);
-        assert!((SUBTITLE_MAX_TEXT_HEIGHT_PX - 64.0).abs() < 1e-6);
+        assert!((SUBTITLE_MAX_TEXT_HEIGHT_PX - 58.0).abs() < 1e-6);
+        assert!((P1_INIT_CYAN_BAR_BOTTOM_Y - 518.0).abs() < 1e-6);
+        assert!((SUBTITLE_MIN_TOP_Y - 526.0).abs() < 1e-6);
         assert_eq!(SUBTITLE_MAX_PAGE_CHARS, 104);
         assert!(
             SUBTITLE_MIN_TOP_Y > P1_INIT_CYAN_BAR_BOTTOM_Y,

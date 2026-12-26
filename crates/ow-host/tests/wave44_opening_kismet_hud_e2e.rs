@@ -8,8 +8,10 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
 
 use ow_attr::AttributeSystem;
+use ow_core::units::Rotator;
 use ow_core::{PackageName, ParityMode};
 use ow_defs::DefStore;
 use ow_defs::identity::IdentityPolicy;
@@ -19,10 +21,15 @@ use ow_host::early_campaign::{
     EarlyCampaignController, FLAG_CLAPTRAP_EYE_PICKED_UP, FLAG_EYE_RIP_COMPLETED,
     FLAG_GLACIAL_EXIT_UNLOCKED, FLAG_GLACIAL_GATE_UNLOCKED, FLAG_GOT_FIRST_GUN,
     MISSION_BLINDSIDED, MISSION_MY_FIRST_GUN, OPENING_ACT1_DURATION_SEC,
-    OPENING_ACT2_ECHO_HANDOVER_SEC,
+    OPENING_ACT2_ECHO_HANDOVER_SEC, OpeningCinematicPhase,
 };
 use ow_host::fast_travel_station::LevelTravelPortalSet;
+use ow_host::movement::{Brush, CollisionWorld, MovementParams, Mover};
 use ow_host::overlay::WorldMissionMarkerKind;
+use ow_host::play::{ActionBridge, PlayDrawReport, PlayDrawer, PlayStats, PlayWorld};
+use ow_host::render::Drawer;
+use ow_host::sanctuary_slice::{CampaignMissionRunner, NpcMarkerKind, NpcWorldMarker};
+use ow_host::sim::{HostCommand, PlayInput, Simulation};
 use ow_host::world::kismet_runtime::KismetRuntime;
 use ow_host::world::matinee::MatineeRuntime;
 use ow_object::heap::ObjectSpace;
@@ -573,5 +580,279 @@ fn chapter1_world_markers_track_only_the_single_active_objective_across_all_stag
             "Southern Shelf Exit".to_string(),
             WorldMissionMarkerKind::ActiveObjective
         )]
+    );
+}
+
+fn synthetic_glacial_floor_world() -> CollisionWorld {
+    // Wide synthetic floor spanning realistic cooked `Glacial_P` spawn coordinates (~546 m from
+    // world XY origin `[0, 0, 0]`) so phantom origin markers stand out unambiguously.
+    let lo = [-60_000.0_f64, -60_000.0, -64.0];
+    let hi = [10_000.0_f64, 10_000.0, 0.0];
+    let mut points = Vec::with_capacity(8);
+    for i in 0..8 {
+        points.push([
+            if (i & 4) == 0 { lo[0] } else { hi[0] },
+            if (i & 2) == 0 { lo[1] } else { hi[1] },
+            if (i & 1) == 0 { lo[2] } else { hi[2] },
+        ]);
+    }
+    CollisionWorld::new(vec![
+        Brush::from_hull(&points, &[], 1).expect("synthetic floor brush"),
+    ])
+}
+
+fn synthetic_glacial_anchors_near(origin: [f32; 3]) -> CookedChapter1Anchors {
+    let mut anchors = CookedChapter1Anchors::default();
+    let make_gate = |role: Chapter1RendezvousRole, dx: f32| CookedRendezvousGate {
+        role,
+        trigger: CookedTriggerShape::Cylinder {
+            center_uu: [origin[0] + dx, origin[1], origin[2]],
+            radius_uu: 120.0,
+            half_height_uu: 120.0,
+        },
+        secondary_trigger: None,
+        claptrap_wait_node_uu: [origin[0] + dx, origin[1], origin[2]],
+        claptrap_action_node_uu: None,
+    };
+    anchors.rendezvous_gates[Chapter1RendezvousRole::Signpost.index()] =
+        Some(make_gate(Chapter1RendezvousRole::Signpost, 1_200.0));
+    anchors.rendezvous_gates[Chapter1RendezvousRole::FrontDoor.index()] =
+        Some(make_gate(Chapter1RendezvousRole::FrontDoor, 2_500.0));
+    anchors.rendezvous_gates[Chapter1RendezvousRole::ShelterStage.index()] =
+        Some(make_gate(Chapter1RendezvousRole::ShelterStage, 3_500.0));
+    anchors
+}
+
+fn make_glacial_play_world_and_drawer() -> (PlayWorld, PlayDrawer, ActionBridge) {
+    let bridge = ActionBridge::default();
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    // Spawn ~546 m from `[0, 0, 0]` (matching cooked `Glacial_P` spawn offset from world origin).
+    let spawn = [-40_700.0_f64, -36_500.0, 90.0];
+    let spawn_f32 = [spawn[0] as f32, spawn[1] as f32, 0.0];
+    let mover = Mover::spawn(MovementParams::maya(), spawn, Rotator::new(0, 0, 0));
+    let world = PlayWorld::new(synthetic_glacial_floor_world(), mover, None, stats)
+        .with_map_name("Glacial_P")
+        .with_cooked_chapter1_anchors(synthetic_glacial_anchors_near(spawn_f32))
+        .with_campaign_missions(CampaignMissionRunner::new())
+        .with_action_bridge(bridge.clone());
+    let drawer = PlayDrawer::new_headless(Rc::new(RefCell::new(PlayDrawReport::default())))
+        .with_map_name("Glacial_P")
+        .with_action_bridge(bridge.clone());
+    (world, drawer, bridge)
+}
+
+#[test]
+fn glacial_play_world_suppresses_world_and_campaign_markers_through_opening_and_bootup() {
+    let (mut world, mut drawer, _bridge) = make_glacial_play_world_and_drawer();
+    let tick_dt = Duration::from_millis(20);
+    let idle = [HostCommand::Play(PlayInput::default())];
+
+    // 1. Fresh `Act1SnowWake` with default `CampaignMissionRunner::new()`: 0 world & 0 campaign markers.
+    let snap_act1 = world.step(&idle, tick_dt).expect("step Act1");
+    drawer.snapshot(&snap_act1);
+    assert!(
+        world
+            .early_campaign()
+            .expect("Glacial_P early_campaign")
+            .should_suppress_world_mission_markers(),
+        "Act1SnowWake must suppress world mission markers"
+    );
+    assert!(
+        world.last_world_mission_markers().is_empty(),
+        "Act1SnowWake must emit 0 world_mission_markers, got {:?}",
+        world.last_world_mission_markers()
+    );
+    assert!(
+        snap_act1.campaign_npc_markers.is_empty(),
+        "Act1SnowWake must emit 0 campaign_npc_markers, got {:?}",
+        snap_act1.campaign_npc_markers
+    );
+    assert!(drawer.active_world_mission_markers().is_empty());
+
+    // 2. Advance into `Act2WelcomeEcho` (before ECHO handover finishes): still 0 markers.
+    let mut doors = DoorsState::empty();
+    let spawn_f32 = [-40_700.0_f32, -36_500.0, 0.0];
+    {
+        let ec = world.early_campaign_mut().expect("early_campaign");
+        let steps_into_act2 = ((OPENING_ACT1_DURATION_SEC + 2.0) / 0.25) as usize;
+        for _ in 0..steps_into_act2 {
+            ec.step(0.25, spawn_f32, 0.0, &mut doors);
+        }
+        assert!(matches!(
+            ec.opening_phase(),
+            OpeningCinematicPhase::Act2WelcomeEcho { .. }
+        ));
+        assert!(ec.should_suppress_world_mission_markers());
+    }
+    let snap_act2 = world.step(&idle, tick_dt).expect("step Act2");
+    drawer.snapshot(&snap_act2);
+    assert!(
+        world.last_world_mission_markers().is_empty(),
+        "Act2WelcomeEcho must emit 0 world_mission_markers, got {:?}",
+        world.last_world_mission_markers()
+    );
+    assert!(
+        snap_act2.campaign_npc_markers.is_empty(),
+        "Act2WelcomeEcho must emit 0 campaign_npc_markers, got {:?}",
+        snap_act2.campaign_npc_markers
+    );
+    assert!(drawer.active_world_mission_markers().is_empty());
+
+    // 3. `skip_opening_cinematic()` marks opening Complete & `FLAG_HUD_BOOTED`, while `p1.init`
+    //    bootup (`hud_bootup_remaining_sec > 0.0`) is still running: STILL 0 markers everywhere!
+    {
+        let ec = world.early_campaign_mut().expect("early_campaign");
+        ec.skip_opening_cinematic();
+        assert_eq!(ec.opening_phase(), OpeningCinematicPhase::Complete);
+        assert!(ec.save_state().has_story_flag(FLAG_HUD_BOOTED));
+        assert!(
+            ec.should_suppress_world_mission_markers(),
+            "active p1.init HUD bootup must still suppress world mission markers"
+        );
+    }
+    let snap_bootup = world.step(&idle, tick_dt).expect("step p1.init bootup");
+    drawer.snapshot(&snap_bootup);
+    assert!(
+        world.last_world_mission_markers().is_empty(),
+        "active p1.init bootup must emit 0 world_mission_markers, got {:?}",
+        world.last_world_mission_markers()
+    );
+    assert!(
+        snap_bootup.campaign_npc_markers.is_empty(),
+        "active p1.init bootup must emit 0 campaign_npc_markers, got {:?}",
+        snap_bootup.campaign_npc_markers
+    );
+    assert!(drawer.active_world_mission_markers().is_empty());
+}
+
+#[test]
+fn post_boot_glacial_play_world_emits_only_real_anchor_markers_never_origin_phantom() {
+    let (mut world, mut drawer, _bridge) = make_glacial_play_world_and_drawer();
+    let tick_dt = Duration::from_millis(20);
+    let idle = [HostCommand::Play(PlayInput::default())];
+
+    // Step once to lazily attach `EarlyCampaignController`, then finish opening + 15 s bootup.
+    let _ = world.step(&idle, tick_dt).expect("initial step");
+    let mut doors = DoorsState::empty();
+    let spawn_f32 = [-40_700.0_f32, -36_500.0, 0.0];
+    {
+        let ec = world.early_campaign_mut().expect("early_campaign");
+        ec.skip_opening_cinematic();
+        for _ in 0..64 {
+            ec.step(0.25, spawn_f32, 0.0, &mut doors);
+        }
+        assert!(!ec.should_suppress_world_mission_markers());
+    }
+
+    let snap = world.step(&idle, tick_dt).expect("post-boot step");
+    drawer.snapshot(&snap);
+
+    assert!(
+        snap.campaign_npc_markers.is_empty(),
+        "post-boot Glacial_P snapshot must never carry unhydrated origin/duplicate campaign_npc_markers, got {:?}",
+        snap.campaign_npc_markers
+    );
+    let world_markers = world.last_world_mission_markers();
+    let drawer_markers = drawer.active_world_mission_markers();
+    assert_eq!(world_markers.len(), 1, "expected exactly 1 live marker, got {world_markers:?}");
+    assert_eq!(drawer_markers.len(), 1);
+    assert_eq!(world_markers[0].label.as_deref(), Some("Claptrap"));
+    assert_eq!(world_markers[0].kind, WorldMissionMarkerKind::ActiveObjective);
+    // Real Claptrap anchor is right next to spawn (~3 m), NEVER the 546 m phantom at `[0, 0, *]`!
+    assert!(
+        world_markers[0].distance_uu < 2_000.0,
+        "post-boot Claptrap marker must sit near real spawn, not 546m away at origin: {:?}",
+        world_markers[0]
+    );
+    assert!(
+        !(world_markers[0].world_pos[0].abs() <= 1.0 && world_markers[0].world_pos[1].abs() <= 1.0),
+        "post-boot marker must never sit at world XY origin: {:?}",
+        world_markers[0]
+    );
+
+    // Also verify an explicit `[0.0, 0.0, 0.0]` unhydrated origin marker on a non-story map
+    // (`self.early_campaign.is_none()`) is never emitted into `world_mission_markers`.
+    let mut origin_missions = CampaignMissionRunner::new().missions().to_vec();
+    if let Some(first) = origin_missions.first_mut() {
+        first.giver_map = "Cove_P".to_string();
+        first.giver_location_uu = [0.0, 0.0, 0.0];
+    }
+    let stats2 = Rc::new(RefCell::new(PlayStats::default()));
+    let mover2 = Mover::spawn(MovementParams::maya(), [-500.0, -500.0, 90.0], Rotator::new(0, 0, 0));
+    let mut cove_world = PlayWorld::new(synthetic_glacial_floor_world(), mover2, None, stats2)
+        .with_map_name("Cove_P")
+        .with_campaign_missions(CampaignMissionRunner::from_missions(origin_missions));
+    let _ = cove_world.step(&idle, tick_dt).expect("step Cove_P origin test");
+    assert!(
+        cove_world.last_world_mission_markers().is_empty(),
+        "unhydrated [0, 0, 0] origin marker must be skipped even without early_campaign, got {:?}",
+        cove_world.last_world_mission_markers()
+    );
+}
+
+#[test]
+fn play_drawer_with_action_bridge_preserves_world_markers_on_intermediate_render_frames() {
+    let (mut world, mut drawer, _bridge) = make_glacial_play_world_and_drawer();
+    let tick_dt = Duration::from_millis(20);
+    let idle = [HostCommand::Play(PlayInput::default())];
+
+    // Part A: Suppressed opening frame delivers 0 markers across ActionBridge. An intermediate
+    // render frame (`take_wave14_bridge_frame == None`) carrying a phantom fallback marker on
+    // `snapshot.campaign_npc_markers` MUST NOT inject that phantom marker into `PlayDrawer`.
+    let snap_suppressed = world.step(&idle, tick_dt).expect("step suppressed");
+    drawer.snapshot(&snap_suppressed);
+    assert!(drawer.active_world_mission_markers().is_empty());
+
+    let mut polluted = snap_suppressed.clone();
+    polluted.campaign_npc_markers.push(NpcWorldMarker {
+        mission_id: "synth_phantom".to_string(),
+        npc_name: "Claptrap".to_string(),
+        location_uu: [0.0, 0.0, 120.0],
+        map_name: "Glacial_P".to_string(),
+        kind: NpcMarkerKind::AvailableExclamation,
+    });
+    // Intermediate render frame (bridge already drained -> `take_wave14_bridge_frame` is `None`).
+    drawer.snapshot(&polluted);
+    assert!(
+        drawer.active_world_mission_markers().is_empty(),
+        "PlayDrawer with active ActionBridge must NOT overwrite markers with fallback snapshot markers on intermediate frames"
+    );
+
+    // Part B: Post-boot frame delivers 1 real Claptrap marker. An intermediate render frame with
+    // polluted fallback markers MUST preserve the real bridge marker untouched.
+    let mut doors = DoorsState::empty();
+    let spawn_f32 = [-40_700.0_f32, -36_500.0, 0.0];
+    {
+        let ec = world.early_campaign_mut().expect("early_campaign");
+        ec.skip_opening_cinematic();
+        for _ in 0..64 {
+            ec.step(0.25, spawn_f32, 0.0, &mut doors);
+        }
+    }
+    let snap_post_boot = world.step(&idle, tick_dt).expect("step post-boot");
+    drawer.snapshot(&snap_post_boot);
+    let live_markers = drawer.active_world_mission_markers();
+    assert_eq!(live_markers.len(), 1);
+    assert_eq!(live_markers[0].kind, WorldMissionMarkerKind::ActiveObjective);
+
+    drawer.snapshot(&polluted);
+    let preserved = drawer.active_world_mission_markers();
+    assert_eq!(
+        preserved.len(),
+        1,
+        "intermediate render frame must preserve existing bridge markers, got {preserved:?}"
+    );
+    assert_eq!(preserved[0].world_pos, live_markers[0].world_pos);
+    assert_eq!(preserved[0].kind, live_markers[0].kind);
+    assert_eq!(preserved[0].label, live_markers[0].label);
+
+    // Part C: When NO ActionBridge is attached, fallback extraction from `snapshot` still works.
+    let mut bridge_less = PlayDrawer::new_headless(Rc::new(RefCell::new(PlayDrawReport::default())))
+        .with_map_name("Cove_P");
+    bridge_less.snapshot(&polluted);
+    assert_eq!(
+        bridge_less.active_world_mission_markers().len(),
+        1,
+        "PlayDrawer without ActionBridge should still extract fallback markers from snapshot"
     );
 }
