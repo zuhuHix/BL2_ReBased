@@ -153,6 +153,9 @@ pub const MATERIAL_FLAG_TRANSLUCENT_WATER: u32 = 1 << 6;
 /// crystalline specular boost and neon-clamped grazing reflection on frozen pond and glacier ice
 /// surfaces (`UNVERIFIED`).
 pub const MATERIAL_FLAG_FROZEN_ICE_SHEEN: u32 = 1 << 7;
+/// Dedicated material uniform flag bit (`material.flags.y` on non-sky draws) identifying cutout
+/// two-sided `BLEND_Masked` foliage materials across all maps (`UNVERIFIED` host classification).
+pub const MATERIAL_FLAG_CUTOUT_FOLIAGE: u32 = 1 << 8;
 /// Base path for BL2's shared world environment master shader.
 pub const MASTER_WORLD_PATH: &str = "Common_Materials.Environment.Master_World";
 /// Base path for BL2's shared rock/cliff master shader (`Mati_GlacierRocks*`, `Mati_SlateRock*`,
@@ -276,6 +279,105 @@ pub const MIN_SPECULAR_POWER: f32 = 4.0;
 pub const MAX_SPECULAR_POWER: f32 = 128.0;
 /// The opacity mask clip value of a base material that declares none (UE3's `Material` default, 1/3).
 pub const DEFAULT_CLIP: f32 = 0.3333;
+/// Finite lower bound on sanitized `OpacityMaskClipValue` thresholds (`UNVERIFIED` host guard).
+pub const MIN_OPACITY_MASK_CLIP: f32 = 0.01;
+/// Finite upper bound on sanitized `OpacityMaskClipValue` thresholds (`UNVERIFIED` host guard).
+pub const MAX_OPACITY_MASK_CLIP: f32 = 0.99;
+
+/// Sanitizes an `OpacityMaskClipValue` threshold to a finite value in [`MIN_OPACITY_MASK_CLIP`]..=[`MAX_OPACITY_MASK_CLIP`],
+/// falling back to [`DEFAULT_CLIP`] when non-finite (`UNVERIFIED` host guard).
+pub fn sanitize_opacity_mask_clip(raw: f32) -> f32 {
+    if raw.is_finite() {
+        raw.clamp(MIN_OPACITY_MASK_CLIP, MAX_OPACITY_MASK_CLIP)
+    } else {
+        DEFAULT_CLIP
+    }
+}
+
+/// Explicitly verified BL2 cutout foliage master materials observed across First-Hour maps
+/// (`Menumap`, `Glacial_P`, `SouthernShelf_P`, `Ice_P`, `Sanctuary_P`; **UNVERIFIED** against live
+/// `Borderlands2.exe` draw-time shader flags).
+const KNOWN_CUTOUT_FOLIAGE_MASTERS: &[&str] = &[
+    "Prop_Plants.Materials.Foliage3TypeCombiner",
+    "Prop_Plants.Materials.Foliage3TypeCombinerWiggle",
+    "Prop_Plants.Materials.Mat_InterludeDeadGrass",
+    "Prop_Plants.Materials.Mat_MainMenuDeadGrass",
+    "Prop_Plants.Materials.Mat_Shrub_01",
+    "Prop_Plants.Mat_Prop_Shrub",
+    "Prop_Trees.Materials.Mat_SwampBranch",
+];
+
+/// Shared BL2 masked swaying/cutout environment master shaders frequently instanced by foliage props
+/// across `Menumap`, `Glacial_P`, `SouthernShelf_P`, `Ice_P`, and `Sanctuary_P` (**UNVERIFIED**).
+const SHARED_MASKED_FOLIAGE_MASTERS: &[&str] = &[
+    "Common_Materials.Environment.Master_WorldMasked",
+    "Common_Materials.Environment.Master_Wind",
+    "Common_Materials.Environment.Master_HangingSwayingObjectsMasked",
+];
+
+fn has_foliage_path_token(short_path: &str) -> bool {
+    let lower = short_path.to_ascii_lowercase();
+    if lower.starts_with("fx_")
+        || lower.contains("decal")
+        || lower.contains("skybox")
+        || lower.contains("terrain")
+        || lower.starts_with("env_grass.")
+        || lower.starts_with("env_ice.")
+    {
+        return false;
+    }
+    const TOKENS: &[&str] = &[
+        "foliage", "prop_plants.", "prop_trees.", "prop_foliage.", "shrub", "bush", "leaf",
+        "leaves", "branch", "fern", "vine", "deadgrass", "deadtree", "stactus", "lily",
+        "grass_card", "grasscard",
+    ];
+    TOKENS.iter().any(|tok| lower.contains(tok))
+}
+
+/// Returns `true` when `path` / `info` represents a cutout `BLEND_Masked` foliage material across
+/// any BL2 map (not limited to `Menumap`'s `Foliage3TypeCombiner`), strictly excluding `NoDraw`,
+/// collision/editor helpers, sky, decals, FX particles, and opaque terrain grass (**UNVERIFIED**
+/// host visual classification).
+pub fn is_cutout_foliage_material(path: &str, info: &MaterialInfo) -> bool {
+    if info.sky.is_some() {
+        return false;
+    }
+    let short = strip_package_prefix(path).trim();
+    if short.is_empty()
+        || short.eq_ignore_ascii_case(NO_DRAW_MASTER)
+        || crate::draw::is_collision_or_editor_material(short)
+    {
+        return false;
+    }
+    let base = info.base.as_deref().map(strip_package_prefix);
+    if base.is_some_and(|b| b.eq_ignore_ascii_case(NO_DRAW_MASTER)) {
+        return false;
+    }
+    if KNOWN_CUTOUT_FOLIAGE_MASTERS.iter().any(|m| {
+        short.eq_ignore_ascii_case(m) || base.is_some_and(|b| b.eq_ignore_ascii_case(m))
+    }) {
+        return matches!(info.blend, Blend::Masked | Blend::Opaque);
+    }
+    if info.blend != Blend::Masked {
+        return false;
+    }
+    if has_foliage_path_token(short) {
+        return true;
+    }
+    if let Some(b) = base {
+        if has_foliage_path_token(b) {
+            return true;
+        }
+        if SHARED_MASKED_FOLIAGE_MASTERS
+            .iter()
+            .any(|m| b.eq_ignore_ascii_case(m))
+            && has_foliage_path_token(short)
+        {
+            return true;
+        }
+    }
+    false
+}
 /// How many parents a chain may have.
 const MAX_CHAIN: usize = 32;
 /// Upper bound on linear RGB tint/colour vector components accepted from cooked `VectorParameterValues`
@@ -4990,11 +5092,8 @@ impl MaterialLibrary {
             emissive_color,
         );
 
-        let alpha_clip = (info.blend == Blend::Masked).then_some(if info.opacity_mask_clip.is_finite() {
-            info.opacity_mask_clip.clamp(0.0, 1.0)
-        } else {
-            DEFAULT_CLIP
-        });
+        let alpha_clip = (info.blend == Blend::Masked)
+            .then_some(sanitize_opacity_mask_clip(info.opacity_mask_clip));
         let constant_color = info.diffuse.constant_color();
 
         SkinnedMaterialResolved {
@@ -6646,7 +6745,7 @@ impl Reader<'_> {
         }
         info.opacity_mask_clip = read_float(self.space, m, "OpacityMaskClipValue")
             .ok()
-            .filter(|v| v.is_finite())
+            .map(sanitize_opacity_mask_clip)
             .unwrap_or(DEFAULT_CLIP);
         for e in read_objects(self.space, m, "Expressions")?
             .into_iter()

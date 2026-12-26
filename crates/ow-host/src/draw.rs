@@ -525,6 +525,13 @@ pub const SPATIAL_CLUSTER_CELL_SIZE_UU: f64 = 4_096.0;
 /// props tighten frustum AABBs without blowing up GPU draw call counts (`UNVERIFIED` host policy).
 pub const SPATIAL_CLUSTER_MAX_SUB_BATCHES: usize = 16;
 
+/// Hard per-batch instance cap preventing unbounded GPU instance buffer growth on corrupt or
+/// pathological instanced foliage scenes (`UNVERIFIED` host safety cap).
+pub const MAX_INSTANCES_PER_BATCH: usize = 16_384;
+
+/// Hard per-plan total instance cap across all draw batches (`UNVERIFIED` host safety cap).
+pub const MAX_TOTAL_PLAN_INSTANCES: usize = 262_144;
+
 /// Whether `material` is accepted for `DecalActor` quad projection (delegates to [`is_supported_decal_material`],
 /// unlocking all valid `BLEND_Modulate` / `BLEND_Translucent` / `BLEND_Additive` / `BLEND_Masked` decals).
 pub fn is_allowlisted_decal_material(material: &str) -> bool {
@@ -1475,6 +1482,9 @@ pub struct PlanStats {
     /// Map-wide opaque/masked instanced batches split into multiple spatial sub-batches for tighter
     /// frustum culling (`UNVERIFIED` host policy).
     pub spatial_split_batches: usize,
+    /// Section instances dropped because either [`MAX_INSTANCES_PER_BATCH`] or
+    /// [`MAX_TOTAL_PLAN_INSTANCES`] was reached (`UNVERIFIED` host safety cap).
+    pub capped_instances: usize,
 }
 
 impl PlanStats {
@@ -1622,9 +1632,14 @@ impl MaterialSlot {
             extra: None,
         };
         if let Some(info) = info {
-            slot.blend = info.blend;
+            let is_cutout_foliage = crate::material::is_cutout_foliage_material(path, info);
+            slot.blend = if is_cutout_foliage {
+                Blend::Masked
+            } else {
+                info.blend
+            };
             slot.unlit = info.unlit();
-            slot.clip = info.opacity_mask_clip;
+            slot.clip = crate::material::sanitize_opacity_mask_clip(info.opacity_mask_clip);
             slot.sky = info.sky.clone();
             slot.diffuse_tint = info.diffuse_tint;
             slot.emissive_color = info.emissive_color;
@@ -2348,8 +2363,14 @@ impl DrawPlan {
                     continue;
                 }
                 let two_sided = library
-                    .and_then(|l| path.and_then(|m| l.materials.get(m)))
-                    .and_then(|i| i.two_sided)
+                    .and_then(|l| path.and_then(|m| l.materials.get(m).map(|i| (m, i))))
+                    .and_then(|(m, i)| {
+                        if crate::material::is_cutout_foliage_material(m, i) {
+                            Some(true)
+                        } else {
+                            i.two_sided
+                        }
+                    })
                     .or_else(|| material.and_then(|(_, sm)| sm.two_sided))
                     .unwrap_or(true);
                 let batch = BatchKey {
@@ -2360,7 +2381,15 @@ impl DrawPlan {
                     two_sided,
                     mirrored,
                 };
+                if stats.instances >= MAX_TOTAL_PLAN_INSTANCES {
+                    stats.capped_instances += 1;
+                    continue;
+                }
                 let list = batches.entry(batch).or_default();
+                if list.len() >= MAX_INSTANCES_PER_BATCH {
+                    stats.capped_instances += 1;
+                    continue;
+                }
                 let instance_index = list.len();
                 list.push(instance);
                 if is_dynamic_owner_class(&p.owner_class) || door_attachment_keys.contains(key) {
