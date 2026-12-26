@@ -417,6 +417,171 @@ pub(super) const VO_EP1_ANGEL_ECHO_DURATION_SEC: f32 = 7.1;
 pub(super) const VO_EP1_ADDED_SECURITY_DURATION_SEC: f32 = 5.2;
 pub(super) const VO_EP1_EYE_RIP_ECHO_DURATION_SEC: f32 = 1.5;
 pub(super) const VO_EP1_EYE_RIP_BLIND_DURATION_SEC: f32 = 1.5;
+
+/// Minimum and maximum bounds (seconds) enforced on measured fallback VO durations so localized
+/// subtitles and ECHO caller portraits stay legible without stalling indefinitely
+/// (`measured from local Audio_Banks.pck WEM headers; host subtitle hold pacing UNVERIFIED`;
+/// AI-assisted (Antigravity / remote zuhuPC worker)).
+pub const COOKED_VO_DURATION_MIN_SEC: f32 = 1.5;
+pub const COOKED_VO_DURATION_MAX_SEC: f32 = 25.0;
+
+/// Measured Wwise WEM fallback VO durations (seconds) for Chapter 2 (`SouthernShelf_P`) story
+/// beats (`measured from local Audio_Banks.pck WEM headers; host subtitle hold pacing UNVERIFIED`;
+/// AI-assisted (Antigravity / remote zuhuPC worker)).
+pub(super) const VO_EP2_LIARS_BERG_ARRIVAL_DURATION_SEC: f32 = 12.8;
+pub(super) const VO_EP2_CLAPTRAP_LIARS_BERG_WELCOME_DURATION_SEC: f32 = 13.4;
+pub(super) const VO_EP2_HAMMERLOCK_GREETING_DURATION_SEC: f32 = 3.2;
+pub(super) const VO_EP2_HAMMERLOCK_EYE_REPAIR_DURATION_SEC: f32 = 2.3;
+pub(super) const VO_EP2_CLAPTRAP_EYE_REPAIRED_DURATION_SEC: f32 = 7.2;
+pub(super) const VO_EP2_HAMMERLOCK_BERG_CLEARED_DURATION_SEC: f32 = 8.1;
+pub(super) const VO_EP2_HAMMERLOCK_SHIELD_GIFT_DURATION_SEC: f32 = 3.1;
+pub(super) const VO_EP2_HAMMERLOCK_BEST_MINION_DURATION_SEC: f32 = 18.1;
+pub(super) const VO_EP2_CLAPTRAP_FUSE_BOX_DURATION_SEC: f32 = 7.4;
+pub(super) const VO_EP2_BOOM_BEWM_ENCOUNTER_DURATION_SEC: f32 = 8.8;
+pub(super) const VO_EP2_BOOM_BEWM_TAUNT_DURATION_SEC: f32 = 2.2;
+pub(super) const VO_EP2_BOOM_BEWM_DEFEAT_DURATION_SEC: f32 = 5.6;
+pub(super) const VO_EP2_FLYNT_SHIP_ELEVATOR_DURATION_SEC: f32 = 6.0;
+pub(super) const VO_EP2_FLYNT_TAUNT_DURATION_SEC: f32 = 13.2;
+pub(super) const VO_EP2_FLYNT_FLAME_TAUNT_DURATION_SEC: f32 = 12.8;
+pub(super) const VO_EP2_FLYNT_DEFEAT_DURATION_SEC: f32 = 3.3;
+pub(super) const VO_EP2_BOARD_CLAPTRAP_BOAT_DURATION_SEC: f32 = 6.6;
+
+/// Measured Wwise WEM fallback VO durations (seconds) for Chapter 3 (`Ice_P`) story beats
+/// (`measured from local Audio_Banks.pck WEM headers; host subtitle hold pacing UNVERIFIED`;
+/// `VO_EP3_SANCTUARY_GATE_POWERED` uses its primary/longest simultaneous action layer;
+/// AI-assisted (Antigravity / remote zuhuPC worker)).
+pub(super) const VO_EP3_ARRIVAL_ANGEL_DURATION_SEC: f32 = 9.9;
+pub(super) const VO_EP3_ARRIVAL_SCOOTER_DURATION_SEC: f32 = 9.8;
+pub(super) const VO_EP3_CATCH_A_RIDE_ONLINE_DURATION_SEC: f32 = 4.0;
+pub(super) const VO_EP3_BRIDGE_COLLAPSE_DURATION_SEC: f32 = 7.6;
+pub(super) const VO_EP3_REISS_DISTRESS_DURATION_SEC: f32 = 6.2;
+pub(super) const VO_EP3_REISS_BANDITS_CLEARED_DURATION_SEC: f32 = 10.9;
+pub(super) const VO_EP3_REISS_BANDITS_CLEARED_SCOOTER_DURATION_SEC: f32 = 8.4;
+pub(super) const VO_EP3_POWER_CORE_PICKUP_DURATION_SEC: f32 = 12.3;
+pub(super) const VO_EP3_SANCTUARY_GATE_DAVIS_DURATION_SEC: f32 = 4.2;
+pub(super) const VO_EP3_SANCTUARY_GATE_POWERED_DURATION_SEC: f32 = 12.8;
+
+/// Measured Wwise WEM fallback VO durations (seconds) for Chapter 4 (`Sanctuary_P`) arrival and
+/// hub NPC beats (`measured from local Audio_Banks.pck WEM headers; host subtitle hold pacing
+/// UNVERIFIED`; `RanSeqCntr` contextual greetings hold near the upper variant take, floored at
+/// `1.5 s`; AI-assisted (Antigravity / remote zuhuPC worker)).
+pub(super) const VO_SANCTUARY_ARRIVAL_ANGEL_DURATION_SEC: f32 = 11.3;
+pub(super) const VO_SANCTUARY_FIRST_ARRIVAL_DURATION_SEC: f32 = 10.8;
+pub(super) const VO_SANCTUARY_DAVIS_MOONSHOTS_DURATION_SEC: f32 = 6.0;
+pub(super) const VO_SANCTUARY_DAVIS_OPEN_GATE_DURATION_SEC: f32 = 10.3;
+pub(super) const VO_SANCTUARY_JACK_BROADCAST_DURATION_SEC: f32 = 7.2;
+pub(super) const VO_SANCTUARY_SCOOTER_GREET_DURATION_SEC: f32 = 15.0;
+pub(super) const VO_SANCTUARY_SCOOTER_PLAN_B_DURATION_SEC: f32 = 21.8;
+pub(super) const VO_SANCTUARY_ROLAND_HQ_DURATION_SEC: f32 = 18.1;
+pub(super) const VO_SANCTUARY_ZED_GREET_DURATION_SEC: f32 = 6.1;
+pub(super) const VO_SANCTUARY_TANNIS_GREET_DURATION_SEC: f32 = 3.2;
+pub(super) const VO_SANCTUARY_MARCUS_INTRO_DURATION_SEC: f32 = 1.9;
+pub(super) const VO_SANCTUARY_MARCUS_GREET_DURATION_SEC: f32 = 2.5;
+pub(super) const VO_SANCTUARY_EARL_GREET_DURATION_SEC: f32 = 11.5;
+pub(super) const VO_SANCTUARY_MOXXI_GREET_DURATION_SEC: f32 = 2.6;
+pub(super) const VO_SANCTUARY_LILITH_GREET_DURATION_SEC: f32 = 1.5;
+pub(super) const VO_SANCTUARY_HAMMERLOCK_GREET_DURATION_SEC: f32 = 4.6;
+pub(super) const VO_SANCTUARY_CLAPTRAP_GREET_DURATION_SEC: f32 = 3.4;
+
+const COOKED_VO_FALLBACK_DURATIONS: &[(&str, f32)] = &[
+    // Chapter 1 (`Glacial_P`)
+    (VO_EP1_INTRO_DIG, VO_EP1_INTRO_DIG_DURATION_SEC),
+    (VO_EP1_INTRO_ALIVE, VO_EP1_INTRO_ALIVE_DURATION_SEC),
+    (VO_EP1_INTRO_ECHO, VO_EP1_INTRO_ECHO_DURATION_SEC),
+    (VO_EP1_ECHO_HANDOVER, VO_EP1_ECHO_HANDOVER_DURATION_SEC),
+    (VO_EP1_FOLLOW_GO, VO_EP1_FOLLOW_GO_DURATION_SEC),
+    (VO_EP1_ANGEL_ECHO, VO_EP1_ANGEL_ECHO_DURATION_SEC),
+    (VO_EP1_ADDED_SECURITY, VO_EP1_ADDED_SECURITY_DURATION_SEC),
+    (VO_EP1_EYE_RIP_ECHO, VO_EP1_EYE_RIP_ECHO_DURATION_SEC),
+    (VO_EP1_EYE_RIP_BLIND, VO_EP1_EYE_RIP_BLIND_DURATION_SEC),
+    // Chapter 2 (`SouthernShelf_P`)
+    (VO_EP2_LIARS_BERG_ARRIVAL, VO_EP2_LIARS_BERG_ARRIVAL_DURATION_SEC),
+    (VO_EP2_CLAPTRAP_LIARS_BERG_WELCOME, VO_EP2_CLAPTRAP_LIARS_BERG_WELCOME_DURATION_SEC),
+    (VO_EP2_HAMMERLOCK_GREETING, VO_EP2_HAMMERLOCK_GREETING_DURATION_SEC),
+    (VO_EP2_HAMMERLOCK_EYE_REPAIR, VO_EP2_HAMMERLOCK_EYE_REPAIR_DURATION_SEC),
+    (VO_EP2_CLAPTRAP_EYE_REPAIRED, VO_EP2_CLAPTRAP_EYE_REPAIRED_DURATION_SEC),
+    (VO_EP2_HAMMERLOCK_BERG_CLEARED, VO_EP2_HAMMERLOCK_BERG_CLEARED_DURATION_SEC),
+    (VO_EP2_HAMMERLOCK_SHIELD_GIFT, VO_EP2_HAMMERLOCK_SHIELD_GIFT_DURATION_SEC),
+    (VO_EP2_HAMMERLOCK_BEST_MINION, VO_EP2_HAMMERLOCK_BEST_MINION_DURATION_SEC),
+    (VO_EP2_CLAPTRAP_FUSE_BOX, VO_EP2_CLAPTRAP_FUSE_BOX_DURATION_SEC),
+    (VO_EP2_BOOM_BEWM_ENCOUNTER, VO_EP2_BOOM_BEWM_ENCOUNTER_DURATION_SEC),
+    (VO_EP2_BOOM_BEWM_TAUNT, VO_EP2_BOOM_BEWM_TAUNT_DURATION_SEC),
+    (VO_EP2_BOOM_BEWM_DEFEAT, VO_EP2_BOOM_BEWM_DEFEAT_DURATION_SEC),
+    (VO_EP2_FLYNT_SHIP_ELEVATOR, VO_EP2_FLYNT_SHIP_ELEVATOR_DURATION_SEC),
+    (VO_EP2_FLYNT_TAUNT, VO_EP2_FLYNT_TAUNT_DURATION_SEC),
+    (VO_EP2_FLYNT_FLAME_TAUNT, VO_EP2_FLYNT_FLAME_TAUNT_DURATION_SEC),
+    (VO_EP2_FLYNT_DEFEAT, VO_EP2_FLYNT_DEFEAT_DURATION_SEC),
+    (VO_EP2_BOARD_CLAPTRAP_BOAT, VO_EP2_BOARD_CLAPTRAP_BOAT_DURATION_SEC),
+    // Chapter 3 (`Ice_P`)
+    (VO_EP3_ARRIVAL_ANGEL, VO_EP3_ARRIVAL_ANGEL_DURATION_SEC),
+    (VO_EP3_ARRIVAL_SCOOTER, VO_EP3_ARRIVAL_SCOOTER_DURATION_SEC),
+    (VO_EP3_CATCH_A_RIDE_ONLINE, VO_EP3_CATCH_A_RIDE_ONLINE_DURATION_SEC),
+    (VO_EP3_BRIDGE_COLLAPSE, VO_EP3_BRIDGE_COLLAPSE_DURATION_SEC),
+    (VO_EP3_REISS_DISTRESS, VO_EP3_REISS_DISTRESS_DURATION_SEC),
+    (VO_EP3_REISS_BANDITS_CLEARED, VO_EP3_REISS_BANDITS_CLEARED_DURATION_SEC),
+    (VO_EP3_REISS_BANDITS_CLEARED_SCOOTER, VO_EP3_REISS_BANDITS_CLEARED_SCOOTER_DURATION_SEC),
+    (VO_EP3_POWER_CORE_PICKUP, VO_EP3_POWER_CORE_PICKUP_DURATION_SEC),
+    (VO_EP3_SANCTUARY_GATE_DAVIS, VO_EP3_SANCTUARY_GATE_DAVIS_DURATION_SEC),
+    (VO_EP3_SANCTUARY_GATE_POWERED, VO_EP3_SANCTUARY_GATE_POWERED_DURATION_SEC),
+    // Chapter 4 (`Sanctuary_P`)
+    (VO_SANCTUARY_ARRIVAL_ANGEL, VO_SANCTUARY_ARRIVAL_ANGEL_DURATION_SEC),
+    (VO_SANCTUARY_FIRST_ARRIVAL, VO_SANCTUARY_FIRST_ARRIVAL_DURATION_SEC),
+    (VO_SANCTUARY_DAVIS_MOONSHOTS, VO_SANCTUARY_DAVIS_MOONSHOTS_DURATION_SEC),
+    (VO_SANCTUARY_DAVIS_OPEN_GATE, VO_SANCTUARY_DAVIS_OPEN_GATE_DURATION_SEC),
+    (VO_SANCTUARY_JACK_BROADCAST, VO_SANCTUARY_JACK_BROADCAST_DURATION_SEC),
+    (VO_SANCTUARY_SCOOTER_GREET, VO_SANCTUARY_SCOOTER_GREET_DURATION_SEC),
+    (VO_SANCTUARY_SCOOTER_PLAN_B, VO_SANCTUARY_SCOOTER_PLAN_B_DURATION_SEC),
+    (VO_SANCTUARY_ROLAND_HQ, VO_SANCTUARY_ROLAND_HQ_DURATION_SEC),
+    (VO_SANCTUARY_ZED_GREET, VO_SANCTUARY_ZED_GREET_DURATION_SEC),
+    (VO_SANCTUARY_TANNIS_GREET, VO_SANCTUARY_TANNIS_GREET_DURATION_SEC),
+    (VO_SANCTUARY_MARCUS_INTRO, VO_SANCTUARY_MARCUS_INTRO_DURATION_SEC),
+    (VO_SANCTUARY_MARCUS_GREET, VO_SANCTUARY_MARCUS_GREET_DURATION_SEC),
+    (VO_SANCTUARY_EARL_GREET, VO_SANCTUARY_EARL_GREET_DURATION_SEC),
+    (VO_SANCTUARY_MOXXI_GREET, VO_SANCTUARY_MOXXI_GREET_DURATION_SEC),
+    (VO_SANCTUARY_LILITH_GREET, VO_SANCTUARY_LILITH_GREET_DURATION_SEC),
+    (VO_SANCTUARY_HAMMERLOCK_GREET, VO_SANCTUARY_HAMMERLOCK_GREET_DURATION_SEC),
+    (VO_SANCTUARY_CLAPTRAP_GREET, VO_SANCTUARY_CLAPTRAP_GREET_DURATION_SEC),
+];
+
+fn vo_event_name_matches(candidate: &str, canonical: &str) -> bool {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.eq_ignore_ascii_case(canonical) {
+        return true;
+    }
+    let cand_no_ak = trimmed
+        .get(..3)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("ak_"))
+        .map_or(trimmed, |_| &trimmed[3..]);
+    let canon_no_ak = canonical
+        .get(..3)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("ak_"))
+        .map_or(canonical, |_| &canonical[3..]);
+    cand_no_ak.eq_ignore_ascii_case(canon_no_ak)
+}
+
+/// Looks up the measured Wwise WEM fallback duration (seconds, bounded finite `1.5..=25.0 s`) for
+/// a wired Chapter 1–4 VO event name (ASCII case-insensitive, accepting optional `Ak_` prefix),
+/// returning `None` for unknown or empty event names.
+///
+/// Provenance: `measured from local Audio_Banks.pck WEM headers; host subtitle hold pacing
+/// UNVERIFIED` (AI-assisted (Antigravity / remote zuhuPC worker)).
+pub fn cooked_vo_fallback_duration_sec(event_name: &str) -> Option<f32> {
+    let trimmed = event_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    for &(canonical, duration_sec) in COOKED_VO_FALLBACK_DURATIONS {
+        if vo_event_name_matches(trimmed, canonical) {
+            return duration_sec
+                .is_finite()
+                .then(|| duration_sec.clamp(COOKED_VO_DURATION_MIN_SEC, COOKED_VO_DURATION_MAX_SEC));
+        }
+    }
+    None
+}
 /// Host `HudBootupModule::Health` duration (`12.0 s`) so `44.87 + 12.0 = 56.87 s <= 57.25 s`,
 /// letting `"WINDSHEAR WASTE"` discovery and `"MY FIRST GUN"` accepted fanfare fire cleanly
 /// BEFORE Act 2 finishes and Claptrap starts escort (**UNVERIFIED** host pacing).

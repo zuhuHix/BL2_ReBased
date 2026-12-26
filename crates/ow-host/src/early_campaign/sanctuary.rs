@@ -839,7 +839,7 @@ impl EarlyCampaignController {
                         DialogDelivery {
                             is_echo: true,
                             priority: 87,
-                            duration_sec: 3.8,
+                            duration_sec: constants::VO_SANCTUARY_ARRIVAL_ANGEL_DURATION_SEC,
                         },
                         Some(constants::VO_SANCTUARY_ARRIVAL_ANGEL),
                     );
@@ -849,7 +849,7 @@ impl EarlyCampaignController {
                 if self.save.mark_story_flag(FLAG_SANC_ARRIVAL_DAVIS_MOONSHOTS) {
                     self.save.mark_story_flag(FLAG_SANC_ARRIVAL_TRIGGER_12);
                     if let Some(davis) = self.actors.iter_mut().find(|a| a.id == "lt_davis") {
-                        davis.talk_timer_sec = 3.5;
+                        davis.talk_timer_sec = constants::VO_SANCTUARY_DAVIS_MOONSHOTS_DURATION_SEC;
                     }
                     self.queue_dialog_with_event(
                         "Lt. Davis",
@@ -858,7 +858,7 @@ impl EarlyCampaignController {
                         DialogDelivery {
                             is_echo: false,
                             priority: 86,
-                            duration_sec: 3.2,
+                            duration_sec: constants::VO_SANCTUARY_DAVIS_MOONSHOTS_DURATION_SEC,
                         },
                         Some(constants::VO_SANCTUARY_DAVIS_MOONSHOTS),
                     );
@@ -875,7 +875,7 @@ impl EarlyCampaignController {
                     }
                     if let Some(davis) = self.actors.iter_mut().find(|a| a.id == "lt_davis") {
                         davis.wave_timer_sec = 1.6;
-                        davis.talk_timer_sec = 3.0;
+                        davis.talk_timer_sec = constants::VO_SANCTUARY_DAVIS_OPEN_GATE_DURATION_SEC;
                     }
                     self.queue_dialog_with_event(
                         "Lt. Davis",
@@ -884,7 +884,7 @@ impl EarlyCampaignController {
                         DialogDelivery {
                             is_echo: false,
                             priority: 87,
-                            duration_sec: 3.0,
+                            duration_sec: constants::VO_SANCTUARY_DAVIS_OPEN_GATE_DURATION_SEC,
                         },
                         Some(constants::VO_SANCTUARY_DAVIS_OPEN_GATE),
                     );
@@ -901,7 +901,7 @@ impl EarlyCampaignController {
                             DialogDelivery {
                                 is_echo: true,
                                 priority: 88,
-                                duration_sec: 4.0,
+                                duration_sec: constants::VO_SANCTUARY_FIRST_ARRIVAL_DURATION_SEC,
                             },
                             Some(VO_SANCTUARY_FIRST_ARRIVAL),
                         );
@@ -913,7 +913,7 @@ impl EarlyCampaignController {
                         DialogDelivery {
                             is_echo: false,
                             priority: 72,
-                            duration_sec: 2.8,
+                            duration_sec: constants::VO_SANCTUARY_HAMMERLOCK_GREET_DURATION_SEC,
                         },
                         Some(VO_SANCTUARY_HAMMERLOCK_GREET),
                     );
@@ -929,7 +929,7 @@ impl EarlyCampaignController {
                         DialogDelivery {
                             is_echo: true,
                             priority: 92,
-                            duration_sec: 4.5,
+                            duration_sec: constants::VO_SANCTUARY_JACK_BROADCAST_DURATION_SEC,
                         },
                         Some(constants::VO_SANCTUARY_JACK_BROADCAST),
                     );
@@ -955,7 +955,7 @@ impl EarlyCampaignController {
                         DialogDelivery {
                             is_echo: false,
                             priority: 85,
-                            duration_sec: 3.5,
+                            duration_sec: constants::VO_SANCTUARY_SCOOTER_GREET_DURATION_SEC,
                         },
                         Some(VO_SANCTUARY_SCOOTER_GREET),
                     );
@@ -1004,7 +1004,7 @@ impl EarlyCampaignController {
                         DialogDelivery {
                             is_echo: true,
                             priority: 90,
-                            duration_sec: 4.0,
+                            duration_sec: constants::VO_SANCTUARY_ROLAND_HQ_DURATION_SEC,
                         },
                         Some(constants::VO_SANCTUARY_ROLAND_HQ),
                     );
@@ -1015,7 +1015,7 @@ impl EarlyCampaignController {
                         DialogDelivery {
                             is_echo: false,
                             priority: 65,
-                            duration_sec: 2.5,
+                            duration_sec: constants::VO_SANCTUARY_MARCUS_GREET_DURATION_SEC,
                         },
                         Some(VO_SANCTUARY_MARCUS_GREET),
                     );
@@ -1052,7 +1052,7 @@ impl EarlyCampaignController {
                 DialogDelivery {
                     is_echo: false,
                     priority: 76,
-                    duration_sec: 3.0,
+                    duration_sec: constants::VO_SANCTUARY_DAVIS_OPEN_GATE_DURATION_SEC,
                 },
                 constants::VO_SANCTUARY_DAVIS_OPEN_GATE,
             ),
@@ -1064,7 +1064,7 @@ impl EarlyCampaignController {
                 DialogDelivery {
                     is_echo: true,
                     priority: 82,
-                    duration_sec: 3.8,
+                    duration_sec: constants::VO_SANCTUARY_ROLAND_HQ_DURATION_SEC,
                 },
                 constants::VO_SANCTUARY_ROLAND_HQ,
             ),
@@ -1076,7 +1076,7 @@ impl EarlyCampaignController {
                 DialogDelivery {
                     is_echo: false,
                     priority: 78,
-                    duration_sec: 3.6,
+                    duration_sec: constants::VO_SANCTUARY_SCOOTER_PLAN_B_DURATION_SEC,
                 },
                 constants::VO_SANCTUARY_SCOOTER_PLAN_B,
             ),
@@ -1088,7 +1088,7 @@ impl EarlyCampaignController {
                 DialogDelivery {
                     is_echo: false,
                     priority: 75,
-                    duration_sec: 3.0,
+                    duration_sec: constants::VO_SANCTUARY_ZED_GREET_DURATION_SEC,
                 },
                 constants::VO_SANCTUARY_ZED_GREET,
             ),
@@ -1100,7 +1100,7 @@ impl EarlyCampaignController {
                 DialogDelivery {
                     is_echo: false,
                     priority: 75,
-                    duration_sec: 3.4,
+                    duration_sec: constants::VO_SANCTUARY_TANNIS_GREET_DURATION_SEC,
                 },
                 constants::VO_SANCTUARY_TANNIS_GREET,
             ),
@@ -1112,7 +1112,7 @@ impl EarlyCampaignController {
                 DialogDelivery {
                     is_echo: false,
                     priority: 75,
-                    duration_sec: 3.0,
+                    duration_sec: constants::VO_SANCTUARY_MARCUS_INTRO_DURATION_SEC,
                 },
                 constants::VO_SANCTUARY_MARCUS_INTRO,
             ),
@@ -1124,7 +1124,7 @@ impl EarlyCampaignController {
                 DialogDelivery {
                     is_echo: false,
                     priority: 75,
-                    duration_sec: 3.0,
+                    duration_sec: constants::VO_SANCTUARY_MOXXI_GREET_DURATION_SEC,
                 },
                 constants::VO_SANCTUARY_MOXXI_GREET,
             ),
@@ -1136,7 +1136,7 @@ impl EarlyCampaignController {
                 DialogDelivery {
                     is_echo: false,
                     priority: 74,
-                    duration_sec: 3.0,
+                    duration_sec: constants::VO_SANCTUARY_EARL_GREET_DURATION_SEC,
                 },
                 constants::VO_SANCTUARY_EARL_GREET,
             ),
@@ -1148,7 +1148,7 @@ impl EarlyCampaignController {
                 DialogDelivery {
                     is_echo: false,
                     priority: 76,
-                    duration_sec: 3.0,
+                    duration_sec: constants::VO_SANCTUARY_LILITH_GREET_DURATION_SEC,
                 },
                 constants::VO_SANCTUARY_LILITH_GREET,
             ),
@@ -1160,7 +1160,7 @@ impl EarlyCampaignController {
                 DialogDelivery {
                     is_echo: false,
                     priority: 74,
-                    duration_sec: 2.8,
+                    duration_sec: constants::VO_SANCTUARY_HAMMERLOCK_GREET_DURATION_SEC,
                 },
                 VO_SANCTUARY_HAMMERLOCK_GREET,
             ),
@@ -1172,7 +1172,7 @@ impl EarlyCampaignController {
                 DialogDelivery {
                     is_echo: false,
                     priority: 74,
-                    duration_sec: 2.8,
+                    duration_sec: constants::VO_SANCTUARY_CLAPTRAP_GREET_DURATION_SEC,
                 },
                 VO_SANCTUARY_CLAPTRAP_GREET,
             ),
