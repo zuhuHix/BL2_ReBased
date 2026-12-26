@@ -407,6 +407,18 @@ pub enum PlayAudioCue {
     SlotMachineJackpot,
     GoldenChestOpen,
     MoxxiTipChime,
+    // Wave 20 combat, elemental barrel, Phaselock skill, badass/psycho & Quick-Change hub cues.
+    BarrelLeakHiss,
+    BarrelDetonateElemental,
+    PileSmash,
+    PhaselockConvergePull,
+    PhaselockRuinBurst,
+    SweetReleaseHealOrb,
+    CloudKillAcid,
+    QuickChangeChime,
+    SkillRespecWhoosh,
+    BadassEnemySpawnHorn,
+    SuicidePsychoBeep,
 }
 
 impl PlayAudioCue {
@@ -584,6 +596,39 @@ impl PlayAudioCue {
         PlayAudioCue::MoxxiTipChime,
     ];
 
+    /// Wave 20 new [`PlayAudioCue`] variants (11 variants added beyond Wave 14; [`PlayAudioCue::PhaselockCast`]
+    /// already resides in [`Self::ALL`] and joins them in [`Self::WAVE20_SYNTH_CUES`]).
+    pub const ALL_W20: &'static [PlayAudioCue] = &[
+        PlayAudioCue::BarrelLeakHiss,
+        PlayAudioCue::BarrelDetonateElemental,
+        PlayAudioCue::PileSmash,
+        PlayAudioCue::PhaselockConvergePull,
+        PlayAudioCue::PhaselockRuinBurst,
+        PlayAudioCue::SweetReleaseHealOrb,
+        PlayAudioCue::CloudKillAcid,
+        PlayAudioCue::QuickChangeChime,
+        PlayAudioCue::SkillRespecWhoosh,
+        PlayAudioCue::BadassEnemySpawnHorn,
+        PlayAudioCue::SuicidePsychoBeep,
+    ];
+
+    /// All 12 Wave 17-19 combat, Phaselock, barrel, and hub cues that provide dedicated procedural
+    /// stereo synth fallbacks via [`synthesize_cue_fallback_clip`] (**UNVERIFIED** host synth stand-in).
+    pub const WAVE20_SYNTH_CUES: &'static [PlayAudioCue] = &[
+        PlayAudioCue::BarrelLeakHiss,
+        PlayAudioCue::BarrelDetonateElemental,
+        PlayAudioCue::PileSmash,
+        PlayAudioCue::PhaselockCast,
+        PlayAudioCue::PhaselockConvergePull,
+        PlayAudioCue::PhaselockRuinBurst,
+        PlayAudioCue::SweetReleaseHealOrb,
+        PlayAudioCue::CloudKillAcid,
+        PlayAudioCue::QuickChangeChime,
+        PlayAudioCue::SkillRespecWhoosh,
+        PlayAudioCue::BadassEnemySpawnHorn,
+        PlayAudioCue::SuicidePsychoBeep,
+    ];
+
     /// Maps this cue to its [`VoicePriority`] tier for [`crate::audio::AudioMixer`] polyphony capping
     /// (**UNVERIFIED** host policy).
     pub const fn voice_priority(self) -> VoicePriority {
@@ -603,6 +648,8 @@ impl PlayAudioCue {
             | PlayAudioCue::SlotMachineJackpot
             | PlayAudioCue::GoldenChestOpen
             | PlayAudioCue::MoxxiTipChime
+            | PlayAudioCue::QuickChangeChime
+            | PlayAudioCue::SkillRespecWhoosh
             | PlayAudioCue::RespawnWarp
             | PlayAudioCue::SkillSpend
             | PlayAudioCue::FastTravelWarp => VoicePriority::CriticalUi,
@@ -613,7 +660,10 @@ impl PlayAudioCue {
             | PlayAudioCue::BullymongIceSmash
             | PlayAudioCue::BullymongGrabTear
             | PlayAudioCue::ClaptrapPanicSparks
-            | PlayAudioCue::FlyntFlameGrateWhoosh => VoicePriority::BossAndThreat,
+            | PlayAudioCue::FlyntFlameGrateWhoosh
+            | PlayAudioCue::BarrelDetonateElemental
+            | PlayAudioCue::BadassEnemySpawnHorn
+            | PlayAudioCue::SuicidePsychoBeep => VoicePriority::BossAndThreat,
             c if c.is_footstep() => VoicePriority::FootstepFoley,
             PlayAudioCue::Jump | PlayAudioCue::Land => VoicePriority::FootstepFoley,
             PlayAudioCue::DoorOpen
@@ -622,6 +672,8 @@ impl PlayAudioCue {
             | PlayAudioCue::LootCrateOpen
             | PlayAudioCue::LootLockerOpen
             | PlayAudioCue::LootIcePileBreak
+            | PlayAudioCue::BarrelLeakHiss
+            | PlayAudioCue::PileSmash
             | PlayAudioCue::PickupCash
             | PlayAudioCue::PickupAmmo
             | PlayAudioCue::PickupHealth
@@ -881,6 +933,17 @@ impl PlayAudioCue {
             PlayAudioCue::SlotMachineJackpot => "slot_machine_jackpot",
             PlayAudioCue::GoldenChestOpen => "golden_chest_open",
             PlayAudioCue::MoxxiTipChime => "moxxi_tip_chime",
+            PlayAudioCue::BarrelLeakHiss => "barrel_leak_hiss",
+            PlayAudioCue::BarrelDetonateElemental => "barrel_detonate_elemental",
+            PlayAudioCue::PileSmash => "pile_smash",
+            PlayAudioCue::PhaselockConvergePull => "phaselock_converge_pull",
+            PlayAudioCue::PhaselockRuinBurst => "phaselock_ruin_burst",
+            PlayAudioCue::SweetReleaseHealOrb => "sweet_release_heal_orb",
+            PlayAudioCue::CloudKillAcid => "cloud_kill_acid",
+            PlayAudioCue::QuickChangeChime => "quick_change_chime",
+            PlayAudioCue::SkillRespecWhoosh => "skill_respec_whoosh",
+            PlayAudioCue::BadassEnemySpawnHorn => "badass_enemy_spawn_horn",
+            PlayAudioCue::SuicidePsychoBeep => "suicide_psycho_beep",
         }
     }
 }
@@ -1527,6 +1590,63 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
             "Ak_Play_Obj_Pickup_Cash",
             "Ak_Play_UI_Vending_Buy",
         ],
+        // Wave 20 combat, elemental barrel, Phaselock skill, badass/psycho & Quick-Change hub cues
+        // (primary Wwise names + bank-verified fallbacks; pairs with procedural synth fallbacks, UNVERIFIED).
+        PlayAudioCue::BarrelLeakHiss => &[
+            "Ak_Play_Barrel_Leak_Loop",
+            "Ak_Play_Amb_Steam_Leak",
+            "Ak_Play_FX_Elemental_Corrosive_Loop",
+        ],
+        PlayAudioCue::BarrelDetonateElemental => &[
+            "Ak_Play_Exp_Elemental_Explosive_MED",
+            "Ak_Play_Exp_Elemental_Incendiary_MED",
+            "Ak_Play_Exp_Grenade_Explosive",
+        ],
+        PlayAudioCue::PileSmash => &[
+            "Ak_Play_Imp_Break_Ice_Pile",
+            "Ak_Play_Imp_Break_Bone_Pile",
+            "Ak_Play_Imp_Debris_Rock_Med",
+        ],
+        PlayAudioCue::PhaselockConvergePull => &[
+            "Ak_Play_FX_Player_Phaselock_Converge",
+            "Ak_Play_FX_Player_Phaselock_Start",
+            "Ak_Play_FX_Player_Phaselock_Loop",
+        ],
+        PlayAudioCue::PhaselockRuinBurst => &[
+            "Ak_Play_FX_Player_Phaselock_Ruin",
+            "Ak_Play_Exp_Elemental_Slag_MED",
+            "Ak_Play_FX_Player_Phaselock_End",
+        ],
+        PlayAudioCue::SweetReleaseHealOrb => &[
+            "Ak_Play_FX_Player_SweetRelease_Orb",
+            "Ak_Play_Obj_Pickup_Health",
+            "Ak_Play_UI_Shield_Confirm",
+        ],
+        PlayAudioCue::CloudKillAcid => &[
+            "Ak_Play_FX_Player_CloudKill_Loop",
+            "Ak_Play_Exp_Elemental_Corrosive_SML",
+            "Ak_Play_FX_Elemental_Corrosive_Hit",
+        ],
+        PlayAudioCue::QuickChangeChime => &[
+            "Ak_Play_UI_QuickChange_Select",
+            "Ak_Play_UI_Generic_InGame_Select",
+            "Ak_Play_UI_HUD_Token_Unlocked",
+        ],
+        PlayAudioCue::SkillRespecWhoosh => &[
+            "Ak_Play_UI_QuickChange_Respec",
+            "Ak_Play_UI_Skill_Respec",
+            "Ak_Play_UI_Alert_Level_Up",
+        ],
+        PlayAudioCue::BadassEnemySpawnHorn => &[
+            "Ak_Play_UI_Alert_Badass_Spawn",
+            "Ak_Play_UI_Badass_Rank_Up",
+            "Ak_Play_Mon_BMong_Vox_Roar",
+        ],
+        PlayAudioCue::SuicidePsychoBeep => &[
+            "Ak_Play_Wep_Grenade_Beep",
+            "Ak_Play_UI_Alert_CoOp_Ding",
+            "Ak_Play_UI_Shield_Power_Down",
+        ],
     }
 }
 
@@ -1663,27 +1783,48 @@ pub const fn cue_default_gain(cue: PlayAudioCue) -> f32 {
         PlayAudioCue::SlotMachineJackpot => 0.64,
         PlayAudioCue::GoldenChestOpen => 0.60,
         PlayAudioCue::MoxxiTipChime => 0.50,
+        // Wave 20 combat, barrel, Phaselock skill, badass/psycho & Quick-Change stand-in gains (UNVERIFIED).
+        PlayAudioCue::BarrelLeakHiss => 0.48,
+        PlayAudioCue::BarrelDetonateElemental => 0.66,
+        PlayAudioCue::PileSmash => 0.50,
+        PlayAudioCue::PhaselockConvergePull => 0.58,
+        PlayAudioCue::PhaselockRuinBurst => 0.64,
+        PlayAudioCue::SweetReleaseHealOrb => 0.52,
+        PlayAudioCue::CloudKillAcid => 0.54,
+        PlayAudioCue::QuickChangeChime => 0.48,
+        PlayAudioCue::SkillRespecWhoosh => 0.56,
+        PlayAudioCue::BadassEnemySpawnHorn => 0.68,
+        PlayAudioCue::SuicidePsychoBeep => 0.60,
     }
 }
 
-/// Minimum dedup/cooldown window (seconds) for rapid-fire Wave 14 combat and hub cues so shotgun pellets,
-/// rapid ricochets, or repeated UI triggers never spam-stack identical voices (**UNVERIFIED** host tuning).
+/// Minimum dedup/cooldown window (seconds) for rapid-fire Wave 14 / Wave 20 combat and hub cues so
+/// shotgun pellets, rapid ricochets, elemental barrels, or repeated UI triggers never spam-stack
+/// identical voices (**UNVERIFIED** host tuning).
 ///
 /// Pre-Wave-14 cues return `0.0` for full backwards compatibility.
 pub const fn cue_cooldown_sec(cue: PlayAudioCue) -> f32 {
     match cue {
         PlayAudioCue::HitmarkerShield | PlayAudioCue::HitmarkerBlocked => 0.035,
         PlayAudioCue::RiotShieldRicochet => 0.045,
+        PlayAudioCue::PileSmash => 0.060,
         PlayAudioCue::ShieldAbsorb
         | PlayAudioCue::ShieldSpikeZap
-        | PlayAudioCue::ShieldBoosterDrop => 0.080,
-        PlayAudioCue::SlotMachineSpin | PlayAudioCue::MoxxiTipChime => 0.150,
-        PlayAudioCue::FlyntFlameGrateWhoosh => 0.250,
+        | PlayAudioCue::ShieldBoosterDrop
+        | PlayAudioCue::SweetReleaseHealOrb => 0.080,
+        PlayAudioCue::BarrelDetonateElemental | PlayAudioCue::SuicidePsychoBeep => 0.090,
+        PlayAudioCue::PhaselockConvergePull | PlayAudioCue::PhaselockRuinBurst => 0.100,
+        PlayAudioCue::BarrelLeakHiss | PlayAudioCue::CloudKillAcid => 0.120,
+        PlayAudioCue::SlotMachineSpin
+        | PlayAudioCue::MoxxiTipChime
+        | PlayAudioCue::QuickChangeChime => 0.150,
+        PlayAudioCue::FlyntFlameGrateWhoosh | PlayAudioCue::SkillRespecWhoosh => 0.250,
         PlayAudioCue::LevelUpFanfare
         | PlayAudioCue::BadassRankUp
         | PlayAudioCue::ChallengeCompleted
         | PlayAudioCue::SlotMachineJackpot
         | PlayAudioCue::GoldenChestOpen => 0.300,
+        PlayAudioCue::BadassEnemySpawnHorn => 0.400,
         _ => 0.0,
     }
 }
@@ -1710,10 +1851,11 @@ fn synth_env_ad(t: f64, attack: f64, duration: f64) -> f64 {
 }
 
 /// Synthesizes a distinct, finite-clamped stereo `f32` fallback [`PcmClip`] for each of the 15
-/// [`PlayAudioCue::WAVE14_SYNTH_CUES`] when no installed Wwise bank event resolves (**UNVERIFIED**
-/// pure-Rust procedural stand-in; zero external crates, zero panics).
+/// [`PlayAudioCue::WAVE14_SYNTH_CUES`] and 12 [`PlayAudioCue::WAVE20_SYNTH_CUES`] when no installed
+/// Wwise bank event resolves (**UNVERIFIED** pure-Rust procedural stand-in; zero external crates,
+/// zero panics).
 ///
-/// Returns `None` for cues outside [`PlayAudioCue::WAVE14_SYNTH_CUES`] or when `sample_rate == 0`.
+/// Returns `None` for unsupported cues or when `sample_rate == 0`.
 pub fn synthesize_cue_fallback_clip(cue: PlayAudioCue, sample_rate: u32) -> Option<PcmClip> {
     if sample_rate == 0 {
         return None;
@@ -1735,6 +1877,18 @@ pub fn synthesize_cue_fallback_clip(cue: PlayAudioCue, sample_rate: u32) -> Opti
         PlayAudioCue::SlotMachineJackpot => 0.560,
         PlayAudioCue::GoldenChestOpen => 0.540,
         PlayAudioCue::MoxxiTipChime => 0.250,
+        PlayAudioCue::BarrelLeakHiss => 0.340,
+        PlayAudioCue::BarrelDetonateElemental => 0.460,
+        PlayAudioCue::PileSmash => 0.220,
+        PlayAudioCue::PhaselockCast => 0.320,
+        PlayAudioCue::PhaselockConvergePull => 0.280,
+        PlayAudioCue::PhaselockRuinBurst => 0.380,
+        PlayAudioCue::SweetReleaseHealOrb => 0.260,
+        PlayAudioCue::CloudKillAcid => 0.360,
+        PlayAudioCue::QuickChangeChime => 0.240,
+        PlayAudioCue::SkillRespecWhoosh => 0.400,
+        PlayAudioCue::BadassEnemySpawnHorn => 0.520,
+        PlayAudioCue::SuicidePsychoBeep => 0.140,
         _ => return None,
     };
     let frames = ((duration_sec * f64::from(sr)).round() as usize).clamp(64, 96_000);
@@ -1914,6 +2068,159 @@ pub fn synthesize_cue_fallback_clip(cue: PlayAudioCue, sample_rate: u32) -> Opti
                 let v = (b1 * 0.52 + b2 * 0.58) * 0.80;
                 (v * 1.02, v * 0.98)
             }
+            // Pressurized barrel leak hiss (high-passed noise + modulating valve whistle).
+            PlayAudioCue::BarrelLeakHiss => {
+                let frac = (t / duration_sec).clamp(0.0, 1.0);
+                let env = synth_env_ad(t, 0.020, duration_sec);
+                let n = lcg_noise(&mut rng);
+                lp_state += 0.22 * (n - lp_state);
+                let hp = n - lp_state;
+                let whistle_hz = 2_800.0 + 320.0 * sin_f64(tau * 6.5 * t);
+                phase_a += tau * whistle_hz * dt;
+                let v = (0.68 * hp + 0.22 * sin_f64(phase_a)) * env * 0.78;
+                let pan_mod = 0.06 * sin_f64(tau * 9.0 * frac);
+                (v * (1.0 - pan_mod), v * (1.0 + pan_mod))
+            }
+            // Elemental barrel detonation (deep sub-drop + low-passed blast + elemental sizzle).
+            PlayAudioCue::BarrelDetonateElemental => {
+                let frac = (t / duration_sec).clamp(0.0, 1.0);
+                let inv = 1.0 - frac;
+                let sub_hz = 38.0 + 102.0 * inv * inv;
+                phase_a += tau * sub_hz * dt;
+                let n = lcg_noise(&mut rng);
+                lp_state += (0.05 + 0.18 * inv) * (n - lp_state);
+                let blast_env = synth_env_ad(t, 0.004, duration_sec);
+                let sizzle = 0.24 * sin_f64(tau * (1_850.0 + 380.0 * n) * t)
+                    * synth_env_ad(t - 0.02, 0.015, 0.34);
+                let v = (0.58 * sin_f64(phase_a) + 0.56 * lp_state) * blast_env + sizzle;
+                let clamped = (v * 0.86).clamp(-1.0, 1.0);
+                (clamped * 0.98, clamped * 1.02)
+            }
+            // Crunchy pile/ice/skag-mound smash (staggered shatter knocks + band-limited crunch).
+            PlayAudioCue::PileSmash => {
+                let n = lcg_noise(&mut rng);
+                lp_state += 0.26 * (n - lp_state);
+                let crunch = lp_state * synth_env_ad(t, 0.002, duration_sec);
+                let k0 = synth_env_ad(t, 0.002, 0.065) * sin_f64(tau * 185.0 * t);
+                let k1 = synth_env_ad(t - 0.032, 0.002, 0.070) * sin_f64(tau * 290.0 * (t - 0.032));
+                let k2 = synth_env_ad(t - 0.068, 0.002, 0.080) * sin_f64(tau * 410.0 * (t - 0.068));
+                let v = (0.58 * crunch + 0.42 * k0 + 0.32 * k1 + 0.24 * k2) * 0.82;
+                (v * 1.03, v * 0.97)
+            }
+            // Siren Phaselock cast (ethereal rising phase sweep + fifth harmonic chorus).
+            PlayAudioCue::PhaselockCast => {
+                let frac = (t / duration_sec).clamp(0.0, 1.0);
+                let freq = 340.0 + 620.0 * frac * (2.0 - frac);
+                phase_a += tau * freq * dt;
+                phase_b += tau * (freq * 1.5) * dt;
+                let env = synth_env_ad(t, 0.014, duration_sec);
+                let l = (0.58 * sin_f64(phase_a) + 0.34 * sin_f64(phase_b + 0.25)) * env * 0.84;
+                let r = (0.58 * sin_f64(phase_a + 0.18) + 0.34 * sin_f64(phase_b)) * env * 0.84;
+                (l, r)
+            }
+            // Phaselock Converge singularity inward pull (vacuum whoosh + downward gravity implosion).
+            PlayAudioCue::PhaselockConvergePull => {
+                let frac = (t / duration_sec).clamp(0.0, 1.0);
+                let inv = 1.0 - frac;
+                let sweep_hz = 190.0 + 530.0 * inv * inv;
+                phase_a += tau * sweep_hz * dt;
+                let n = lcg_noise(&mut rng);
+                lp_state += (0.06 + 0.20 * frac) * (n - lp_state);
+                let swell = sin_f64(std::f64::consts::PI * frac);
+                let snap = synth_env_ad(t - 0.19, 0.002, 0.07) * sin_f64(tau * 980.0 * (t - 0.19));
+                let v = (0.52 * sin_f64(phase_a) + 0.45 * lp_state) * swell * 0.82 + snap * 0.45;
+                (v * 0.96, v * 1.04)
+            }
+            // Phaselock Ruin multi-elemental burst (slag sub-boom + shock crackle + radiant chord).
+            PlayAudioCue::PhaselockRuinBurst => {
+                let frac = (t / duration_sec).clamp(0.0, 1.0);
+                let inv = 1.0 - frac;
+                let sub_hz = 62.0 + 118.0 * inv * inv;
+                phase_a += tau * sub_hz * dt;
+                let n = lcg_noise(&mut rng);
+                lp_state += 0.28 * (n - lp_state);
+                let hp = n - lp_state;
+                let env = synth_env_ad(t, 0.004, duration_sec);
+                let chord = 0.24 * sin_f64(tau * 523.25 * t)
+                    + 0.22 * sin_f64(tau * 783.99 * t)
+                    + 0.18 * sin_f64(tau * 1_174.66 * t);
+                let v = (0.48 * sin_f64(phase_a) + 0.34 * hp + chord) * env * 0.86;
+                (v * 1.04, v * 0.96)
+            }
+            // Sweet Release healing orb (warm ascending crystalline triad E5 -> A5 -> C#6).
+            PlayAudioCue::SweetReleaseHealOrb => {
+                let n0 = synth_env_ad(t, 0.006, 0.14) * sin_f64(tau * 659.25 * t);
+                let n1 = synth_env_ad(t - 0.055, 0.006, 0.15) * sin_f64(tau * 880.0 * (t - 0.055));
+                let n2 = synth_env_ad(t - 0.110, 0.008, 0.15)
+                    * (0.72 * sin_f64(tau * 1_108.73 * (t - 0.110))
+                        + 0.28 * sin_f64(tau * 2_217.46 * (t - 0.110)));
+                let v = (n0 * 0.46 + n1 * 0.52 + n2 * 0.60) * 0.80;
+                (v * 0.98, v * 1.02)
+            }
+            // Cloud Kill corrosive acid cloud (bubbling modulated sizzle + droplet pops).
+            PlayAudioCue::CloudKillAcid => {
+                let env = synth_env_ad(t, 0.015, duration_sec);
+                let n = lcg_noise(&mut rng);
+                lp_state += 0.18 * (n - lp_state);
+                let bp = (n - lp_state) * (0.65 + 0.35 * sin_f64(tau * 19.0 * t));
+                let bubble_period = 0.048;
+                let lt = t % bubble_period;
+                let b_freq = 640.0 + 720.0 * (lt / bubble_period);
+                phase_a += tau * b_freq * dt;
+                let bubble = synth_env_ad(lt, 0.002, 0.028) * sin_f64(phase_a);
+                let v = (0.58 * bp + 0.42 * bubble) * env * 0.82;
+                (v * 0.97, v * 1.03)
+            }
+            // Quick-Change customization station two-tone chime (A5 -> E6 with sparkle).
+            PlayAudioCue::QuickChangeChime => {
+                let n0 = synth_env_ad(t, 0.004, 0.12) * sin_f64(tau * 880.0 * t);
+                let n1 = synth_env_ad(t - 0.065, 0.004, 0.175)
+                    * (0.70 * sin_f64(tau * 1_318.51 * (t - 0.065))
+                        + 0.30 * sin_f64(tau * 2_637.02 * (t - 0.065)));
+                let v = (n0 * 0.50 + n1 * 0.62) * 0.80;
+                (v * 1.02, v * 0.98)
+            }
+            // Skill tree respec sweeping energy reset whoosh + bright triad release.
+            PlayAudioCue::SkillRespecWhoosh => {
+                let frac = (t / duration_sec).clamp(0.0, 1.0);
+                let arc = sin_f64(std::f64::consts::PI * frac);
+                let sweep_hz = 260.0 + 680.0 * (1.0 - (2.0 * frac - 1.0).abs());
+                phase_a += tau * sweep_hz * dt;
+                let n = lcg_noise(&mut rng);
+                lp_state += (0.05 + 0.22 * arc) * (n - lp_state);
+                let triad_t = (t - 0.14).max(0.0);
+                let triad_env = synth_env_ad(triad_t, 0.015, 0.26);
+                let triad = (0.35 * sin_f64(tau * 440.0 * triad_t)
+                    + 0.35 * sin_f64(tau * 554.37 * triad_t)
+                    + 0.30 * sin_f64(tau * 659.25 * triad_t))
+                    * triad_env;
+                let v = ((0.44 * sin_f64(phase_a) + 0.40 * lp_state) * arc + 0.55 * triad) * 0.82;
+                (v * 0.97, v * 1.03)
+            }
+            // Menacing low brass Badass spawn war-horn (110 Hz + 165 Hz + 220 Hz with slow vibrato).
+            PlayAudioCue::BadassEnemySpawnHorn => {
+                let frac = (t / duration_sec).clamp(0.0, 1.0);
+                let vib = 1.0 + 0.012 * sin_f64(tau * 5.2 * t);
+                let base_hz = (110.0 - 8.0 * frac) * vib;
+                phase_a += tau * base_hz * dt;
+                phase_b += tau * (base_hz * 1.5) * dt;
+                let env = synth_env_ad(t, 0.045, duration_sec);
+                let horn = 0.52 * sin_f64(phase_a)
+                    + 0.28 * sin_f64(phase_b)
+                    + 0.20 * sin_f64(2.0 * phase_a)
+                    + 0.12 * sin_f64(3.0 * phase_a);
+                let v = (horn * env * 0.84).clamp(-1.0, 1.0);
+                (v * 0.99, v * 1.01)
+            }
+            // Urgent Suicide Psycho proximity/fuse double-beep (1980 Hz crisp dual pulse).
+            PlayAudioCue::SuicidePsychoBeep => {
+                let p0 = synth_env_ad(t, 0.002, 0.052);
+                let p1 = synth_env_ad(t - 0.072, 0.002, 0.058);
+                let tone = 0.72 * sin_f64(tau * 1_980.0 * t)
+                    + 0.28 * sin_f64(tau * 3_960.0 * t);
+                let v = tone * (p0 + p1) * 0.84;
+                (v, v)
+            }
             _ => (0.0, 0.0),
         };
         let fl = if l.is_finite() { (l as f32).clamp(-1.0, 1.0) } else { 0.0 };
@@ -1955,7 +2262,11 @@ pub const fn cue_switches(cue: PlayAudioCue) -> &'static [u32] {
         PlayAudioCue::HitmarkerBlocked | PlayAudioCue::RiotShieldRicochet => {
             &[SWITCH_FIRST_PERSON, SWITCH_PM_ARMOR]
         }
-        PlayAudioCue::FlyntFlameGrateWhoosh => &[],
+        PlayAudioCue::FlyntFlameGrateWhoosh
+        | PlayAudioCue::BarrelLeakHiss
+        | PlayAudioCue::BarrelDetonateElemental
+        | PlayAudioCue::BadassEnemySpawnHorn
+        | PlayAudioCue::SuicidePsychoBeep => &[],
         // Cinematic, monster, and Claptrap world/cutscene cues are not FirstPerson player foley.
         PlayAudioCue::EyeRipCinematic
         | PlayAudioCue::BullymongRoar
@@ -3091,6 +3402,289 @@ pub struct AudioBridgeStats {
     pub total_triggered: u64,
 }
 
+/// Hysteresis decay cooldown (seconds) before dynamic combat/boss music returns smoothly to
+/// exploration after combat ends (**UNVERIFIED** host tuning).
+pub const MUSIC_COMBAT_DECAY_COOLDOWN_SEC: f32 = COMBAT_MUSIC_COOLDOWN_SEC;
+
+/// Hysteresis decay cooldown (seconds) before [`MusicIntensityState::AmbientTension`] returns to
+/// [`MusicIntensityState::Explore`] once nearby tension clears (**UNVERIFIED** host tuning).
+pub const MUSIC_TENSION_DECAY_COOLDOWN_SEC: f32 = 3.0;
+
+/// Crisp pulse duration (seconds) of [`MusicIntensityState::VictoryStinger`] on boss defeat before
+/// returning smoothly to [`MusicIntensityState::Explore`] (**UNVERIFIED** host tuning).
+pub const MUSIC_VICTORY_STINGER_DURATION_SEC: f32 = 2.5;
+
+/// Fast crossfade rise duration (seconds) when escalating into `Combat` or `BossFight`
+/// (**UNVERIFIED** host tuning).
+pub const MUSIC_CROSSFADE_RISE_SEC: f32 = 0.65;
+
+/// Smooth crossfade fall duration (seconds) when returning to `Explore` (**UNVERIFIED** host tuning).
+pub const MUSIC_CROSSFADE_FALL_SEC: f32 = 2.0;
+
+/// High-level dynamic combat/boss music intensity state (**UNVERIFIED** host state machine).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum MusicIntensityState {
+    #[default]
+    Explore,
+    AmbientTension,
+    Combat,
+    BossFight,
+    VictoryStinger,
+}
+
+impl MusicIntensityState {
+    /// Concise diagnostic label for this intensity state.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Explore => "explore",
+            Self::AmbientTension => "ambient_tension",
+            Self::Combat => "combat",
+            Self::BossFight => "boss_fight",
+            Self::VictoryStinger => "victory_stinger",
+        }
+    }
+
+    /// Returns `true` when active high-intensity combat or boss music is playing.
+    pub const fn is_high_intensity(self) -> bool {
+        matches!(self, Self::Combat | Self::BossFight)
+    }
+
+    /// Target exploration music layer gain in `0.0..=1.0` (**UNVERIFIED** host mix curve).
+    pub const fn target_explore_weight(self) -> f32 {
+        match self {
+            Self::Explore => 1.0,
+            Self::AmbientTension => 0.80,
+            Self::Combat => 0.15,
+            Self::BossFight => 0.0,
+            Self::VictoryStinger => 0.25,
+        }
+    }
+
+    /// Target combat/boss music layer gain in `0.0..=1.0` (**UNVERIFIED** host mix curve).
+    pub const fn target_combat_weight(self) -> f32 {
+        match self {
+            Self::Explore => 0.0,
+            Self::AmbientTension => 0.30,
+            Self::Combat => 0.85,
+            Self::BossFight => 1.0,
+            Self::VictoryStinger => 0.0,
+        }
+    }
+}
+
+/// Per-frame gameplay intensity inputs consumed by [`DynamicMusicStateMachine::update`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MusicIntensitySignals {
+    /// Nearby enemies alerted or ambient threat present (drives `AmbientTension`).
+    pub tension_active: bool,
+    /// Active combat engagement (drives `Combat`).
+    pub combat_active: bool,
+    /// Boss fight active (drives `BossFight`).
+    pub boss_active: bool,
+    /// Boss defeated edge (drives crisp `VictoryStinger` pulse -> smooth `Explore`).
+    pub boss_defeated: bool,
+}
+
+/// Result emitted by [`DynamicMusicStateMachine::update`] each frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MusicIntensityTransition {
+    pub state: MusicIntensityState,
+    pub previous_state: MusicIntensityState,
+    pub state_changed: bool,
+    pub victory_stinger_triggered: bool,
+    pub explore_gain: f32,
+    pub combat_gain: f32,
+    pub cooldown_remaining_sec: f32,
+}
+
+/// Deterministic, zero-allocation, NaN/Inf/dt-guarded dynamic combat/boss music state machine
+/// (**UNVERIFIED** host timing and hysteresis curves).
+///
+/// Features:
+/// - Immediate escalation on `boss_active` (`BossFight`) or `combat_active` (`Combat`);
+/// - `6.0 s` hysteresis cooldown (`MUSIC_COMBAT_DECAY_COOLDOWN_SEC`) before combat decays back to
+///   `Explore` (or `AmbientTension`);
+/// - Crisp `VictoryStinger` pulse (`2.5 s`) on boss defeat followed by smooth return to `Explore`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DynamicMusicStateMachine {
+    state: MusicIntensityState,
+    combat_decay_sec: f32,
+    tension_decay_sec: f32,
+    victory_stinger_duration_sec: f32,
+    cooldown_remaining_sec: f32,
+    victory_remaining_sec: f32,
+    explore_gain: f32,
+    combat_gain: f32,
+}
+
+impl Default for DynamicMusicStateMachine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DynamicMusicStateMachine {
+    /// Creates a new state machine settled in [`MusicIntensityState::Explore`].
+    pub const fn new() -> Self {
+        Self {
+            state: MusicIntensityState::Explore,
+            combat_decay_sec: MUSIC_COMBAT_DECAY_COOLDOWN_SEC,
+            tension_decay_sec: MUSIC_TENSION_DECAY_COOLDOWN_SEC,
+            victory_stinger_duration_sec: MUSIC_VICTORY_STINGER_DURATION_SEC,
+            cooldown_remaining_sec: 0.0,
+            victory_remaining_sec: 0.0,
+            explore_gain: 1.0,
+            combat_gain: 0.0,
+        }
+    }
+
+    /// Current [`MusicIntensityState`].
+    pub const fn state(&self) -> MusicIntensityState {
+        self.state
+    }
+
+    /// Remaining hysteresis decay cooldown in seconds (`0.0` when settled).
+    pub const fn cooldown_remaining_sec(&self) -> f32 {
+        self.cooldown_remaining_sec
+    }
+
+    /// Remaining [`MusicIntensityState::VictoryStinger`] pulse duration in seconds.
+    pub const fn victory_remaining_sec(&self) -> f32 {
+        self.victory_remaining_sec
+    }
+
+    /// Current smoothed exploration layer gain (`0.0..=1.0`).
+    pub const fn explore_gain(&self) -> f32 {
+        self.explore_gain
+    }
+
+    /// Current smoothed combat/boss layer gain (`0.0..=1.0`).
+    pub const fn combat_gain(&self) -> f32 {
+        self.combat_gain
+    }
+
+    /// Resets immediately to settled [`MusicIntensityState::Explore`].
+    pub fn reset(&mut self) {
+        self.state = MusicIntensityState::Explore;
+        self.cooldown_remaining_sec = 0.0;
+        self.victory_remaining_sec = 0.0;
+        self.explore_gain = 1.0;
+        self.combat_gain = 0.0;
+    }
+
+    /// Advances the dynamic music state machine by `dt` seconds (strictly NaN/Inf/non-positive `dt`
+    /// guarded; zero heap allocations).
+    pub fn update(&mut self, signals: MusicIntensitySignals, dt: f32) -> MusicIntensityTransition {
+        let safe_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+        let previous_state = self.state;
+        let mut victory_stinger_triggered = false;
+
+        if signals.boss_defeated {
+            self.state = MusicIntensityState::VictoryStinger;
+            self.victory_remaining_sec = self.victory_stinger_duration_sec;
+            self.cooldown_remaining_sec = 0.0;
+            victory_stinger_triggered = previous_state != MusicIntensityState::VictoryStinger;
+        } else if signals.boss_active {
+            self.state = MusicIntensityState::BossFight;
+            self.cooldown_remaining_sec = self.combat_decay_sec;
+            self.victory_remaining_sec = 0.0;
+        } else if signals.combat_active {
+            self.state = MusicIntensityState::Combat;
+            self.cooldown_remaining_sec = self.combat_decay_sec;
+            self.victory_remaining_sec = 0.0;
+        } else {
+            match self.state {
+                MusicIntensityState::VictoryStinger => {
+                    self.victory_remaining_sec = (self.victory_remaining_sec - safe_dt).max(0.0);
+                    if self.victory_remaining_sec <= 0.0 {
+                        if signals.tension_active {
+                            self.state = MusicIntensityState::AmbientTension;
+                            self.cooldown_remaining_sec = self.tension_decay_sec;
+                        } else {
+                            self.state = MusicIntensityState::Explore;
+                            self.cooldown_remaining_sec = 0.0;
+                        }
+                    }
+                }
+                MusicIntensityState::BossFight | MusicIntensityState::Combat => {
+                    self.cooldown_remaining_sec = (self.cooldown_remaining_sec - safe_dt).max(0.0);
+                    if self.cooldown_remaining_sec <= 0.0 {
+                        if signals.tension_active {
+                            self.state = MusicIntensityState::AmbientTension;
+                            self.cooldown_remaining_sec = self.tension_decay_sec;
+                        } else {
+                            self.state = MusicIntensityState::Explore;
+                            self.cooldown_remaining_sec = 0.0;
+                        }
+                    }
+                }
+                MusicIntensityState::AmbientTension => {
+                    if signals.tension_active {
+                        self.cooldown_remaining_sec = self.tension_decay_sec;
+                    } else {
+                        self.cooldown_remaining_sec =
+                            (self.cooldown_remaining_sec - safe_dt).max(0.0);
+                        if self.cooldown_remaining_sec <= 0.0 {
+                            self.state = MusicIntensityState::Explore;
+                        }
+                    }
+                }
+                MusicIntensityState::Explore => {
+                    if signals.tension_active {
+                        self.state = MusicIntensityState::AmbientTension;
+                        self.cooldown_remaining_sec = self.tension_decay_sec;
+                    } else {
+                        self.cooldown_remaining_sec = 0.0;
+                    }
+                }
+            }
+        }
+
+        let target_explore = self.state.target_explore_weight();
+        let target_combat = self.state.target_combat_weight();
+        self.explore_gain = step_music_layer_gain(self.explore_gain, target_explore, safe_dt);
+        self.combat_gain = step_music_layer_gain(self.combat_gain, target_combat, safe_dt);
+
+        MusicIntensityTransition {
+            state: self.state,
+            previous_state,
+            state_changed: self.state != previous_state,
+            victory_stinger_triggered,
+            explore_gain: self.explore_gain,
+            combat_gain: self.combat_gain,
+            cooldown_remaining_sec: self.cooldown_remaining_sec,
+        }
+    }
+}
+
+#[inline]
+fn step_music_layer_gain(current: f32, target: f32, dt: f32) -> f32 {
+    let cur = if current.is_finite() {
+        current.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let tgt = if target.is_finite() {
+        target.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if !dt.is_finite() || dt <= 0.0 || (cur - tgt).abs() <= 1e-6 {
+        return if (cur - tgt).abs() <= 1e-6 { tgt } else { cur };
+    }
+    let duration = if tgt > cur {
+        MUSIC_CROSSFADE_RISE_SEC
+    } else {
+        MUSIC_CROSSFADE_FALL_SEC
+    };
+    let step = (dt / duration.max(1e-4)).clamp(0.0, 1.0);
+    if tgt > cur {
+        (cur + step).min(tgt)
+    } else {
+        (cur - step).max(tgt)
+    }
+}
+
 /// High-level zone music bed managed by [`ZoneMusicController`] (**UNVERIFIED** host stand-in).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum ZoneMusicTrack {
@@ -4013,6 +4607,8 @@ pub struct PlayAudioBridge {
     combat_music_engaged: bool,
     combat_music_cooldown_remaining_sec: f32,
     pre_combat_zone_music: Option<ZoneMusicTrack>,
+    music_intensity: DynamicMusicStateMachine,
+    last_boss_active: bool,
     npc_voice: NpcVoiceDirector,
     npc_footsteps: NpcFootstepTracker,
     last_npc_footsteps: Vec<NpcFootstepEvent>,
@@ -4092,6 +4688,8 @@ impl PlayAudioBridge {
             combat_music_engaged: false,
             combat_music_cooldown_remaining_sec: 0.0,
             pre_combat_zone_music: None,
+            music_intensity: DynamicMusicStateMachine::new(),
+            last_boss_active: false,
             npc_voice: NpcVoiceDirector::new(),
             npc_footsteps: NpcFootstepTracker::new(),
             last_npc_footsteps: Vec::new(),
@@ -4679,10 +5277,11 @@ impl PlayAudioBridge {
     }
 
     fn should_auto_synth_fallback(&self, cue: PlayAudioCue) -> bool {
-        if PlayAudioCue::ALL_W14.contains(&cue) {
+        if PlayAudioCue::ALL_W14.contains(&cue) || PlayAudioCue::ALL_W20.contains(&cue) {
             true
         } else {
-            cue == PlayAudioCue::HitmarkerCrit && self.engine.store().is_some()
+            (cue == PlayAudioCue::HitmarkerCrit || cue == PlayAudioCue::PhaselockCast)
+                && self.engine.store().is_some()
         }
     }
 
@@ -5507,6 +6106,22 @@ impl PlayAudioBridge {
         self.combat_music_engaged
     }
 
+    /// Current dynamic music intensity state (`Explore`, `AmbientTension`, `Combat`, `BossFight`,
+    /// `VictoryStinger`; **UNVERIFIED** host state).
+    pub fn music_intensity_state(&self) -> MusicIntensityState {
+        self.music_intensity.state()
+    }
+
+    /// Shared access to the underlying [`DynamicMusicStateMachine`].
+    pub fn music_intensity_machine(&self) -> &DynamicMusicStateMachine {
+        &self.music_intensity
+    }
+
+    /// Mutable access to the underlying [`DynamicMusicStateMachine`].
+    pub fn music_intensity_machine_mut(&mut self) -> &mut DynamicMusicStateMachine {
+        &mut self.music_intensity
+    }
+
     /// Remaining post-combat cooldown hold (seconds) before [`PlayAudioCue::CombatMusic`] fades
     /// back to exploration ambience (`0.0` when idle; **UNVERIFIED** host state).
     pub fn combat_music_cooldown_remaining_sec(&self) -> f32 {
@@ -5525,6 +6140,8 @@ impl PlayAudioBridge {
             || self.zone_music_loop_track == ZoneMusicTrack::Combat;
         self.combat_music_engaged = false;
         self.combat_music_cooldown_remaining_sec = 0.0;
+        self.music_intensity.reset();
+        self.last_boss_active = false;
         let saved_pre = self.pre_combat_zone_music.take();
         self.set_combat_music_active(false);
         if was_combat_zone {
@@ -5597,6 +6214,10 @@ impl PlayAudioBridge {
             .any(|d| d.alpha.is_finite() && d.alpha > 0.0);
         let sim_combat_track = snap.zone_music_track == ZoneMusicTrack::Combat;
 
+        let tension_active = cur_phase == DownPhase::Alive
+            && !snap.enemy_health_bars.is_empty()
+            && !boss_active;
+
         let combat_active_now = cur_phase == DownPhase::Alive
             && (boss_active
                 || enemy_bar_engaged
@@ -5604,6 +6225,19 @@ impl PlayAudioBridge {
                 || damage_dealt
                 || damage_taken
                 || sim_combat_track);
+
+        let boss_defeated =
+            cur_phase == DownPhase::Alive && self.last_boss_active && !boss_active;
+        self.last_boss_active = cur_phase == DownPhase::Alive && boss_active;
+        let _ = self.music_intensity.update(
+            MusicIntensitySignals {
+                tension_active,
+                combat_active: combat_active_now && !boss_active,
+                boss_active: cur_phase == DownPhase::Alive && boss_active,
+                boss_defeated,
+            },
+            dt,
+        );
 
         if combat_active_now {
             self.combat_music_cooldown_remaining_sec = COMBAT_MUSIC_COOLDOWN_SEC;
