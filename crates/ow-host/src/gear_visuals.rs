@@ -479,8 +479,61 @@ impl GearVisualSpec {
                     )),
                 }
             }
-            GearSlotKind::ClassMod => Self::starter_siren_class_mod(),
-            GearSlotKind::Relic => Self::starter_proficiency_relic(),
+            GearSlotKind::ClassMod => {
+                // UNVERIFIED host mapping: preserve manufacturer/class/rarity tier on the visual
+                // descriptor; `fallback_material_path()` still provides `Startup.upk` fallback when
+                // a specific cooked material asset is absent.
+                let (brand_tag, class_mesh, class_mat_tag) = match maker.as_str() {
+                    "dahl" => ("Dahl", "Item_ClassMods.Meshes.SoldierClassmod01", "Soldier"),
+                    "hyperion" => ("Hyperion", "Item_ClassMods.Meshes.AssassinClassmod01", "Assassin"),
+                    "tediore" => ("Tediore", "Item_ClassMods.Meshes.MercenaryClassmod01", "Mercenary"),
+                    "torgue" => ("Torgue", "Item_ClassMods.Meshes.MercenaryClassmod01", "Mercenary"),
+                    "vladof" => ("Vladof", "Item_ClassMods.Meshes.SoldierClassmod01", "Soldier"),
+                    "bandit" => ("Bandit", "Item_ClassMods.Meshes.PsychoClassmod01", "Psycho"),
+                    "jakobs" => ("Jakobs", "Item_ClassMods.Meshes.AssassinClassmod01", "Assassin"),
+                    "anshin" => ("Anshin", SIREN_CLASSMOD_MESH, "Siren"),
+                    "pangolin" => ("Pangolin", "Item_ClassMods.Meshes.MechromancerClassmod01", "Mechromancer"),
+                    "maliwan" => ("Maliwan", SIREN_CLASSMOD_MESH, "Siren"),
+                    _ => ("Generic", SIREN_CLASSMOD_MESH, "Siren"),
+                };
+                Self {
+                    gestalt_def_path: None,
+                    gestalt_mesh_path: None,
+                    gestalt_fragments: Vec::new(),
+                    skeletal_mesh_path: Some(class_mesh.to_string()),
+                    material_path: Some(format!(
+                        "Item_ClassMods.Mat.Mati_ClassMod_{class_mat_tag}_{brand_tag}{rarity_suffix}"
+                    )),
+                }
+            }
+            GearSlotKind::Relic => {
+                // UNVERIFIED host mapping: preserve manufacturer/archetype/rarity tier on the visual
+                // descriptor; `fallback_material_path()` still provides `Startup.upk` fallback when
+                // a specific cooked material asset is absent.
+                let (brand_tag, type_frag, ring_frag) = match maker.as_str() {
+                    "eridian" => ("Eridian", "Type_ActionSkill", "Ring_Double"),
+                    "hyperion" => ("Hyperion", "Type_Aggression", "Ring_Single"),
+                    "dahl" => ("Dahl", "Type_Allegiance", "Ring_Double"),
+                    "maliwan" => ("Maliwan", "Type_Elemental", "Ring_Single"),
+                    "torgue" => ("Torgue", "Type_Aggression", "Ring_Double"),
+                    "vladof" => ("Vladof", "Type_Stockpile", "Ring_Single"),
+                    "tediore" => ("Tediore", "Type_Proficiency", "Ring_Double"),
+                    "pangolin" => ("Pangolin", "Type_Vitality", "Ring_Single"),
+                    "anshin" => ("Anshin", "Type_Resistance", "Ring_Double"),
+                    "bandit" => ("Bandit", "Type_Stockpile", "Ring_Double"),
+                    "jakobs" => ("Jakobs", "Type_Allegiance", "Ring_Single"),
+                    _ => ("Eridian", "Type_ActionSkill", "Ring_Double"),
+                };
+                Self {
+                    gestalt_def_path: Some(ARTIFACT_GESTALT_DEF.to_string()),
+                    gestalt_mesh_path: Some(ARTIFACT_GESTALT_MESH.to_string()),
+                    gestalt_fragments: vec![type_frag.to_string(), ring_frag.to_string()],
+                    skeletal_mesh_path: None,
+                    material_path: Some(format!(
+                        "Item_Artifacts.Materials.Mati_Artifact{brand_tag}{rarity_suffix}"
+                    )),
+                }
+            }
         }
     }
 }
@@ -497,7 +550,10 @@ fn normalize_gear_rarity_suffix(rarity_name: &str) -> &'static str {
         "epic" | "veryrare" | "very_rare" | "purple" | "e-tech" | "etech" | "e_tech" | "magenta" => {
             "VeryRare"
         }
-        "legendary" | "orange" | "legendaryplus" | "pearlescent" | "pearl" | "seraph" => "Rare",
+        "legendary" | "orange" | "legendaryplus" => "Legendary",
+        "pearlescent" | "pearl" | "cyan" => "Pearlescent",
+        "seraph" | "pink" => "Seraph",
+        "effervescent" | "rainbow" => "Effervescent",
         _ => "Uncommon",
     }
 }
@@ -6454,7 +6510,7 @@ mod tests {
         );
         assert_eq!(
             relic.visual.material_path.as_deref(),
-            Some(ARTIFACT_FALLBACK_MATERIAL)
+            Some("Item_Artifacts.Materials.Mati_ArtifactEridianUncommon")
         );
 
         // 3. Starter loadout rolls all 4 equipped + 2 backup with 0 fallback notes on synthetic packages,
