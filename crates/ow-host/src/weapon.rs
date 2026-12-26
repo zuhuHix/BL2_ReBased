@@ -74,7 +74,7 @@ use ow_combat::firing::{
 };
 use ow_combat::hit::shot::{BulletImpactOutcome, ImpactRecord, plan_shot, process_instant_hit_bullet};
 use ow_combat::hit::{CombatState, HitReport, ShotParts, hit_with};
-use ow_core::num::{atan_f64, cos_f64, sin_f64, sqrt_f64, tan_f64, trunc_i32_f64};
+use ow_core::num::{atan_f64, cos_f64, exp_f64, sin_f64, sqrt_f64, tan_f64, trunc_i32_f64};
 use ow_core::rand::{CrtStream, GameRng, frand_f32};
 use ow_core::units::Rotator;
 use ow_core::{DetMap, DetSet, NotYet, ParityMode};
@@ -96,7 +96,10 @@ use crate::loadout::WeaponFamily;
 use crate::movement::collide::{CollisionWorld, Shape};
 use crate::movement::geom::{V3, add, dot, is_finite, normalize, scale, sub};
 use crate::projectiles::sweep_segment_world_and_pawns;
-use crate::weapon_firing_data::{DamageElement, SpinUpSpec, StatusEffectSpec, TedioreThrowSpec, WeaponFiringProfile};
+use crate::weapon_firing_data::{
+    DamageElement, MALIWAN_ELEMENTAL_PROC_BONUS_SCALE, SplashSpec, SpinUpSpec, StatusEffectSpec, TedioreThrowSpec,
+    WeaponFireKind, WeaponFiringProfile,
+};
 
 /// The record a `NotYet` of H4-WEAPON names.
 pub const RECORD: &str = "docs/decisions/2026-11/2026-11-16-61-host-held-weapon-fire-in-the-play-mode-h4-weapon.md";
@@ -1514,6 +1517,18 @@ pub fn tediore_throw_damage(base_damage: f64, remaining_rounds: i32) -> f64 {
     if out.is_finite() && out >= 0.0 { out } else { 0.0 }
 }
 
+/// Computes linear remaining-ammo Tediore throw damage `remaining_ammo.max(0) * per_bullet_scale`
+/// (equals live-confirmed `card_damage * rounds_left` at `WEAPON_PROJECTILES.md:73` when
+/// `per_bullet_scale == card_damage`; returns `0.0` on non-finite or negative inputs).
+pub fn tediore_scaled_throw_damage(remaining_ammo: i32, per_bullet_scale: f64) -> f64 {
+    if !(per_bullet_scale.is_finite() && per_bullet_scale >= 0.0) {
+        return 0.0;
+    }
+    let rem = f64::from(remaining_ammo.max(0));
+    let out = rem * per_bullet_scale;
+    if out.is_finite() && out >= 0.0 { out } else { 0.0 }
+}
+
 /// Splits a flat Amp Shield bonus evenly across `listed_pellet_count` pellets following Borderlands 2's verified
 /// per-pellet flat-addition split rule (`WEAPON_PROJECTILES.md` section 3 row "Per-pellet damage";
 /// `ow_combat::firing::multi_projectile_damage`).
@@ -2141,6 +2156,161 @@ pub fn standard_accuracy_pool() -> AccuracyPool {
     pool
 }
 
+/// Host stand-in Dahl default inter-burst pause multiplier applied when `WeaponStats::burst_interval == 0.0`
+/// (`2.8x` fire interval, floor [`DAHL_MIN_INTER_BURST_PAUSE_S`]; `UNVERIFIED` host tuning).
+pub const DAHL_DEFAULT_INTER_BURST_PAUSE_MULT: f64 = 2.8;
+/// Minimum host stand-in Dahl inter-burst pause in seconds when `WeaponStats::burst_interval == 0.0` (`UNVERIFIED`).
+pub const DAHL_MIN_INTER_BURST_PAUSE_S: f64 = 0.22;
+/// Host stand-in Maliwan manufacturer elemental status proc chance bonus multiplier (`1.30x`; `UNVERIFIED`).
+pub const MALIWAN_STATUS_PROC_BONUS_SCALE: f64 = MALIWAN_ELEMENTAL_PROC_BONUS_SCALE;
+/// Maximum finite crosshair spread angle reported by [`ReticleFeedbackState`], degrees (`UNVERIFIED` host guard).
+pub const MAX_RETICLE_SPREAD_DEG: f64 = 45.0;
+/// Maximum finite recoil kick angle reported by [`ReticleFeedbackState`], degrees (`UNVERIFIED` host guard).
+pub const MAX_RETICLE_KICK_DEG: f64 = 45.0;
+/// Framerate-independent exponential smoothing rate (`1/s`) for [`ReticleFeedbackState::step_toward`] (`UNVERIFIED`).
+pub const RETICLE_SMOOTH_RATE_HZ: f64 = 18.0;
+
+/// Smooth, finite, bounds-clamped reticle spread, ADS blend, recoil kick, and dry-fire click edge snapshot
+/// emitted by [`Gun::reticle_feedback`] (`UNVERIFIED` host feedback model).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReticleFeedbackState {
+    /// Total crosshair spread angle in degrees, strictly finite and clamped to `0.0..=MAX_RETICLE_SPREAD_DEG`.
+    pub spread_degrees: f64,
+    /// Base weapon spread angle in degrees (`0.0..=MAX_RETICLE_SPREAD_DEG`).
+    pub base_spread_degrees: f64,
+    /// Dynamic bloom above floor in degrees (`0.0..=MAX_RETICLE_SPREAD_DEG`).
+    pub bloom_degrees: f64,
+    /// Smooth Aim Down Sights blend in `0.0..=1.0` (`0.0` = hipfire, `1.0` = full ADS).
+    pub ads_blend: f32,
+    /// Current vertical recoil pitch kick in degrees (`-MAX_RETICLE_KICK_DEG..=MAX_RETICLE_KICK_DEG`).
+    pub recoil_pitch_deg: f64,
+    /// Current horizontal recoil yaw kick in degrees (`-MAX_RETICLE_KICK_DEG..=MAX_RETICLE_KICK_DEG`).
+    pub recoil_yaw_deg: f64,
+    /// Rising-edge dry-fire click indicator: `true` only on the single frame the trigger transitions `false -> true`
+    /// while the magazine lacks ammo to fire and no reload is active (never spams while trigger stays held).
+    pub dry_fire_clicked: bool,
+    /// Active weapon manufacturer gun-feel identity.
+    pub manufacturer: WeaponManufacturerFeel,
+    /// Normalized Hyperion reverse-recoil stabilization progress in `0.0..=1.0` (`0.0` for non-Hyperion).
+    pub hyperion_stabilization: f64,
+    /// Normalized Vladof / spin-barrel spool progress in `0.0..=1.0`.
+    pub barrel_spin_percent: f64,
+    /// True while a multi-round burst (e.g. Dahl ADS burst) is in its inter-burst recovery pause.
+    pub in_burst_pause: bool,
+}
+
+impl Default for ReticleFeedbackState {
+    fn default() -> Self {
+        Self {
+            spread_degrees: 0.0,
+            base_spread_degrees: 0.0,
+            bloom_degrees: 0.0,
+            ads_blend: 0.0,
+            recoil_pitch_deg: 0.0,
+            recoil_yaw_deg: 0.0,
+            dry_fire_clicked: false,
+            manufacturer: WeaponManufacturerFeel::Standard,
+            hyperion_stabilization: 0.0,
+            barrel_spin_percent: 0.0,
+            in_burst_pause: false,
+        }
+    }
+}
+
+impl ReticleFeedbackState {
+    /// Returns a strictly finite, bounds-clamped copy of this reticle feedback snapshot (`UNVERIFIED` host guard).
+    pub fn sanitized(self) -> Self {
+        let clamp_spread = |v: f64| {
+            if v.is_finite() {
+                v.clamp(0.0, MAX_RETICLE_SPREAD_DEG)
+            } else {
+                0.0
+            }
+        };
+        let clamp_kick = |v: f64| {
+            if v.is_finite() {
+                v.clamp(-MAX_RETICLE_KICK_DEG, MAX_RETICLE_KICK_DEG)
+            } else {
+                0.0
+            }
+        };
+        let clamp_01_f64 = |v: f64| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        Self {
+            spread_degrees: clamp_spread(self.spread_degrees),
+            base_spread_degrees: clamp_spread(self.base_spread_degrees),
+            bloom_degrees: clamp_spread(self.bloom_degrees),
+            ads_blend: if self.ads_blend.is_finite() {
+                self.ads_blend.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            recoil_pitch_deg: clamp_kick(self.recoil_pitch_deg),
+            recoil_yaw_deg: clamp_kick(self.recoil_yaw_deg),
+            dry_fire_clicked: self.dry_fire_clicked,
+            manufacturer: self.manufacturer,
+            hyperion_stabilization: clamp_01_f64(self.hyperion_stabilization),
+            barrel_spin_percent: clamp_01_f64(self.barrel_spin_percent),
+            in_burst_pause: self.in_burst_pause,
+        }
+    }
+
+    /// True when every numeric component is finite and inside its documented bounds.
+    pub fn is_finite_and_clamped(&self) -> bool {
+        self.spread_degrees.is_finite()
+            && (0.0..=MAX_RETICLE_SPREAD_DEG).contains(&self.spread_degrees)
+            && self.base_spread_degrees.is_finite()
+            && (0.0..=MAX_RETICLE_SPREAD_DEG).contains(&self.base_spread_degrees)
+            && self.bloom_degrees.is_finite()
+            && (0.0..=MAX_RETICLE_SPREAD_DEG).contains(&self.bloom_degrees)
+            && self.ads_blend.is_finite()
+            && (0.0..=1.0).contains(&self.ads_blend)
+            && self.recoil_pitch_deg.is_finite()
+            && (-MAX_RETICLE_KICK_DEG..=MAX_RETICLE_KICK_DEG).contains(&self.recoil_pitch_deg)
+            && self.recoil_yaw_deg.is_finite()
+            && (-MAX_RETICLE_KICK_DEG..=MAX_RETICLE_KICK_DEG).contains(&self.recoil_yaw_deg)
+            && self.hyperion_stabilization.is_finite()
+            && (0.0..=1.0).contains(&self.hyperion_stabilization)
+            && self.barrel_spin_percent.is_finite()
+            && (0.0..=1.0).contains(&self.barrel_spin_percent)
+    }
+
+    /// Advances `self` smoothly toward `target` over `dt` seconds using an exact framerate-invariant exponential
+    /// blend (`1.0 - exp(-RETICLE_SMOOTH_RATE_HZ * dt)` via `ow_core::num::exp_f64`), preserving single-frame
+    /// `dry_fire_clicked` edge detection and safely ignoring NaN/Inf/negative `dt` (`UNVERIFIED` host smoothing).
+    pub fn step_toward(&mut self, target: ReticleFeedbackState, dt: f64) {
+        let cur = self.sanitized();
+        let tgt = target.sanitized();
+        if !(dt.is_finite() && dt > 0.0) {
+            *self = cur;
+            self.dry_fire_clicked = false;
+            return;
+        }
+        let clamped_dt = dt.min(10.0);
+        let decay = exp_f64(-RETICLE_SMOOTH_RATE_HZ * clamped_dt);
+        let alpha = if decay.is_finite() {
+            (1.0 - decay).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let lerp = |a: f64, b: f64| a + (b - a) * alpha;
+        *self = Self {
+            spread_degrees: lerp(cur.spread_degrees, tgt.spread_degrees),
+            base_spread_degrees: lerp(cur.base_spread_degrees, tgt.base_spread_degrees),
+            bloom_degrees: lerp(cur.bloom_degrees, tgt.bloom_degrees),
+            ads_blend: lerp(f64::from(cur.ads_blend), f64::from(tgt.ads_blend)) as f32,
+            recoil_pitch_deg: lerp(cur.recoil_pitch_deg, tgt.recoil_pitch_deg),
+            recoil_yaw_deg: lerp(cur.recoil_yaw_deg, tgt.recoil_yaw_deg),
+            dry_fire_clicked: tgt.dry_fire_clicked,
+            manufacturer: tgt.manufacturer,
+            hyperion_stabilization: lerp(cur.hyperion_stabilization, tgt.hyperion_stabilization),
+            barrel_spin_percent: lerp(cur.barrel_spin_percent, tgt.barrel_spin_percent),
+            in_burst_pause: tgt.in_burst_pause,
+        }
+        .sanitized();
+    }
+}
+
 /// Live Maya skill multipliers applied dynamically onto [`Gun`] firing, reload, magazine, projectile, and combat
 /// resolution (lane SM2-SKILLS-LIVE-AND-POLISH; **UNVERIFIED** host gameplay rule).
 ///
@@ -2272,6 +2442,12 @@ pub struct Gun {
     manufacturer_feel: WeaponManufacturerFeel,
     /// Tracks whether the most recent spin-up tick was actively spinning up (for [`Gun::barrel_spin_state`]).
     last_spinning_up: bool,
+    /// Rising-edge flag set `true` only on the step a fresh trigger press fails due to empty/insufficient magazine.
+    dry_fire_clicked: bool,
+    /// Cumulative count of rising-edge dry-fire clicks recorded on this weapon instance.
+    dry_fire_click_count: u64,
+    /// True while a multi-round burst (e.g. Dahl ADS burst) is waiting out its distinct inter-burst pause.
+    in_inter_burst_pause: bool,
 }
 
 /// Computes Borderlands 2's `AddWeaponKick` FOV scaling factor
@@ -2381,6 +2557,9 @@ impl Gun {
             manufacturer_mag_scale: 1.0,
             manufacturer_feel: WeaponManufacturerFeel::Standard,
             last_spinning_up: false,
+            dry_fire_clicked: false,
+            dry_fire_click_count: 0,
+            in_inter_burst_pause: false,
         }
     }
 
@@ -2437,8 +2616,18 @@ impl Gun {
             .map_err(Clone::clone)
     }
 
-    /// Effective elemental status proc chance in `[0.0, 1.0]` combining the weapon's [`StatusEffectSpec`]
-    /// with [`WeaponSkillModifiers::elemental_chance_mult`] (`UNVERIFIED` host rule).
+    /// Manufacturer elemental status proc chance bonus multiplier (`1.30` for Maliwan, `1.0` otherwise;
+    /// `UNVERIFIED` host tuning).
+    pub const fn manufacturer_status_chance_scale(&self) -> f64 {
+        match self.manufacturer_feel {
+            WeaponManufacturerFeel::Maliwan => MALIWAN_STATUS_PROC_BONUS_SCALE,
+            _ => 1.0,
+        }
+    }
+
+    /// Effective elemental status proc chance in `[0.0, 1.0]` combining the weapon's [`StatusEffectSpec`],
+    /// Maliwan manufacturer proc bonus ([`Self::manufacturer_status_chance_scale`]), and
+    /// [`WeaponSkillModifiers::elemental_chance_mult`] (`UNVERIFIED` host rule).
     pub fn effective_elemental_status_chance(&self, level_scale: f64, radius_scale: f64) -> f64 {
         let Ok(stats) = &self.stats else {
             return 0.0;
@@ -2448,7 +2637,7 @@ impl Gun {
         };
         let eff_radius = if status.element == DamageElement::Slag { 1.0 } else { radius_scale };
         let base = status.effective_chance(level_scale, eff_radius);
-        let mult = f64::from(self.skill_modifiers.elemental_chance_mult);
+        let mult = f64::from(self.skill_modifiers.elemental_chance_mult) * self.manufacturer_status_chance_scale();
         if base.is_finite() && base > 0.0 && mult.is_finite() && mult > 0.0 {
             (base * mult).clamp(0.0, 1.0)
         } else {
@@ -2566,26 +2755,113 @@ impl Gun {
         ))
     }
 
-    /// Effective [`WeaponFiringProfile`] with [`WeaponSkillModifiers::projectile_speed_mult`] applied onto projectile
-    /// launch speed (unchanged when `1.0`; **UNVERIFIED**).
+    /// Effective [`WeaponFiringProfile`] with manufacturer projectile defaults (Torgue gyrojet & Maliwan elemental
+    /// splash when a synthetic weapon lacks an explicit cooked projectile mode), [`WeaponSkillModifiers::projectile_speed_mult`],
+    /// and strict finite bounds sanitization (**UNVERIFIED**).
     pub fn effective_firing_profile(&self) -> WeaponFiringProfile {
         let mut profile = self
             .stats
             .as_ref()
             .map(|s| s.firing_profile.clone())
             .unwrap_or_else(|_| WeaponFiringProfile::default_hitscan());
+        if self.manufacturer_feel == WeaponManufacturerFeel::Torgue
+            && profile.fire_kind == WeaponFireKind::InstantHit
+        {
+            match self.weapon_family {
+                WeaponFamily::Launcher => {
+                    profile.fire_kind = WeaponFireKind::RocketProjectile;
+                    profile.speed_uu_s = crate::projectiles::COOKED_TORGUE_ROCKET_SPEED_UU_S;
+                    profile.element = DamageElement::Explosive;
+                    if profile.impact_splash.is_none() {
+                        profile.impact_splash = Some(SplashSpec {
+                            radius: 300.0,
+                            damage_scale: 1.0,
+                            full_damage: false,
+                            falloff: crate::projectiles::EXPLOSIVE_FALLOFF,
+                            momentum: crate::projectiles::COOKED_ROCKET_SPLASH_MOMENTUM,
+                            element: DamageElement::Explosive,
+                        });
+                    }
+                }
+                WeaponFamily::Pistol => {
+                    let gyro = WeaponFiringProfile::torgue_gyrojet(
+                        crate::projectiles::COOKED_TORGUE_PISTOL_GYROJET_SPEED_UU_S,
+                        crate::projectiles::COOKED_TORGUE_PISTOL_AIR_FRICTION,
+                        120.0,
+                        0.85,
+                    );
+                    profile.fire_kind = gyro.fire_kind;
+                    profile.speed_uu_s = gyro.speed_uu_s;
+                    profile.air_friction = gyro.air_friction;
+                    profile.element = gyro.element;
+                    if profile.impact_splash.is_none() {
+                        profile.impact_splash = gyro.impact_splash;
+                    }
+                }
+                WeaponFamily::Shotgun => {
+                    let gyro = WeaponFiringProfile::torgue_gyrojet(
+                        crate::projectiles::COOKED_TORGUE_SHOTGUN_GYROJET_SPEED_UU_S,
+                        crate::projectiles::COOKED_TORGUE_SHOTGUN_AIR_FRICTION,
+                        140.0,
+                        0.85,
+                    );
+                    profile.fire_kind = gyro.fire_kind;
+                    profile.speed_uu_s = gyro.speed_uu_s;
+                    profile.air_friction = gyro.air_friction;
+                    profile.element = gyro.element;
+                    if profile.impact_splash.is_none() {
+                        profile.impact_splash = gyro.impact_splash;
+                    }
+                }
+                WeaponFamily::AssaultRifle | WeaponFamily::Smg | WeaponFamily::SniperRifle => {
+                    let gyro = WeaponFiringProfile::torgue_gyrojet(
+                        crate::projectiles::COOKED_TORGUE_AR_GYROJET_SPEED_UU_S,
+                        crate::projectiles::COOKED_TORGUE_AR_AIR_FRICTION,
+                        100.0,
+                        1.0,
+                    );
+                    profile.fire_kind = gyro.fire_kind;
+                    profile.speed_uu_s = gyro.speed_uu_s;
+                    profile.air_friction = gyro.air_friction;
+                    profile.element = gyro.element;
+                    if profile.impact_splash.is_none() {
+                        profile.impact_splash = gyro.impact_splash;
+                    }
+                }
+            }
+        } else if self.manufacturer_feel == WeaponManufacturerFeel::Maliwan
+            && profile.element.has_status_effect()
+            && profile.impact_splash.is_none()
+        {
+            let (radius, scale) = match self.weapon_family {
+                WeaponFamily::Pistol => (MALIWAN_PISTOL_IMPACT_SPLASH_RADIUS_UU, MALIWAN_PISTOL_IMPACT_SPLASH_SCALE),
+                _ => (96.0, 0.50),
+            };
+            profile.impact_splash = Some(SplashSpec {
+                radius,
+                damage_scale: scale,
+                full_damage: true,
+                falloff: ow_combat::firing::Falloff::default(),
+                momentum: 0.0,
+                element: profile.element,
+            });
+            if profile.fire_kind == WeaponFireKind::InstantHit {
+                profile.fire_kind = WeaponFireKind::LightBullet;
+                profile.speed_uu_s = crate::weapon_firing_data::DEFAULT_LIGHT_BULLET_SPEED_UU_S;
+            }
+        }
         let speed_mult = f64::from(self.skill_modifiers.projectile_speed_mult);
         if (speed_mult - 1.0).abs() > 1e-6 {
             let base_speed = if profile.speed_uu_s.is_finite() && profile.speed_uu_s > 0.0 {
                 profile.speed_uu_s
-            } else if profile.fire_kind == crate::weapon_firing_data::WeaponFireKind::RocketProjectile {
+            } else if profile.fire_kind == WeaponFireKind::RocketProjectile {
                 crate::weapon_firing_data::DEFAULT_ROCKET_SPEED_UU_S
             } else {
                 crate::weapon_firing_data::DEFAULT_LIGHT_BULLET_SPEED_UU_S
             };
             profile.speed_uu_s = (base_speed * speed_mult).min(crate::projectiles::MAX_PROJECTILE_SPEED_UU_S);
         }
-        profile
+        profile.sanitized()
     }
 
     pub fn ammo(&self) -> Option<AmmoState> {
@@ -2660,6 +2936,7 @@ impl Gun {
             let hip_burst = self.effective_burst_count();
             if ads_burst > 1 && hip_burst != ads_burst {
                 self.current_burst_shot_count = 0;
+                self.in_inter_burst_pause = false;
                 if hip_burst == 0 {
                     // Hipfire is full-auto: drop any owed ADS burst rounds and clear `done` so full-auto hipfire
                     // is never wedged if the player un-ADSs mid-burst or right after a burst while holding fire.
@@ -2673,6 +2950,91 @@ impl Gun {
         }
         self.aiming_down_sights = ads;
         self.zoom_effect = if ads { 1.0 } else { 0.0 };
+    }
+
+    /// Synchronizes both discrete ADS stance and smooth continuous `blend_01` (`0.0..=1.0`, e.g. from
+    /// [`AdsState::zoom_effect`]) without snapping `zoom_effect` to binary `0.0` / `1.0` (`UNVERIFIED`).
+    pub fn sync_ads_blend(&mut self, aiming: bool, blend_01: f32) {
+        if self.aiming_down_sights != aiming {
+            self.set_aiming_down_sights(aiming);
+        }
+        if blend_01.is_finite() {
+            self.zoom_effect = f64::from(blend_01.clamp(0.0, 1.0));
+        }
+    }
+
+    /// True ONLY on the single simulation step where the trigger transitioned `false -> true` on an empty or
+    /// insufficient magazine while not reloading (zero held-trigger spam; `UNVERIFIED` host edge detector).
+    pub const fn dry_fire_clicked(&self) -> bool {
+        self.dry_fire_clicked
+    }
+
+    /// Cumulative count of rising-edge dry-fire clicks recorded on this weapon.
+    pub const fn dry_fire_click_count(&self) -> u64 {
+        self.dry_fire_click_count
+    }
+
+    /// True while a multi-round burst (e.g. Dahl ADS burst) is waiting out its distinct inter-burst pause.
+    pub const fn is_in_burst_pause(&self) -> bool {
+        self.in_inter_burst_pause
+    }
+
+    /// Builds a finite, bounds-clamped [`ReticleFeedbackState`] reflecting this weapon's live crosshair spread,
+    /// ADS blend, recoil pitch/yaw kick, dry-fire edge click, Hyperion stabilization, Vladof spin, and burst pause
+    /// (`UNVERIFIED` host feedback snapshot).
+    pub fn reticle_feedback(&self) -> ReticleFeedbackState {
+        let (pitch_deg, yaw_deg) = self.current_kick_degrees();
+        let ads_blend = if self.zoom_effect.is_finite() {
+            self.zoom_effect.clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        ReticleFeedbackState {
+            spread_degrees: self.effective_total_spread_degrees(),
+            base_spread_degrees: self.effective_spread_degrees(),
+            bloom_degrees: self.bloom_degrees(),
+            ads_blend,
+            recoil_pitch_deg: pitch_deg,
+            recoil_yaw_deg: yaw_deg,
+            dry_fire_clicked: self.dry_fire_clicked,
+            manufacturer: self.manufacturer_feel,
+            hyperion_stabilization: self.hyperion_stabilization(),
+            barrel_spin_percent: if self.spin_percent.is_finite() {
+                self.spin_percent.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            in_burst_pause: self.in_inter_burst_pause,
+        }
+        .sanitized()
+    }
+
+    /// Builds a finite, bounds-clamped [`ReticleFeedbackState`] combining live weapon spread/kick/dry-fire state
+    /// with an external smooth [`AdsState`] (`UNVERIFIED` host feedback snapshot).
+    pub fn reticle_feedback_with_ads(&self, ads: &AdsState) -> ReticleFeedbackState {
+        let ads_blend = ads.zoom_effect();
+        let zoom_keep = f64::from((1.0 - ads_blend).clamp(0.0, 1.0));
+        let base_spread = self.effective_spread_degrees();
+        let bloom = self.bloom_degrees();
+        let (pitch_deg, yaw_deg) = self.current_kick_degrees();
+        ReticleFeedbackState {
+            spread_degrees: base_spread + bloom * zoom_keep,
+            base_spread_degrees: base_spread,
+            bloom_degrees: bloom,
+            ads_blend,
+            recoil_pitch_deg: pitch_deg,
+            recoil_yaw_deg: yaw_deg,
+            dry_fire_clicked: self.dry_fire_clicked,
+            manufacturer: self.manufacturer_feel,
+            hyperion_stabilization: self.hyperion_stabilization(),
+            barrel_spin_percent: if self.spin_percent.is_finite() {
+                self.spin_percent.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            in_burst_pause: self.in_inter_burst_pause,
+        }
+        .sanitized()
     }
 
     /// Configures `AccuracyPool` bounds and recovery rate/delay (`AccuracyMinValue`, `AccuracyMaxValue`,
@@ -2897,12 +3259,27 @@ impl Gun {
         }
     }
 
+    /// Effective continuous Hyperion sustained-shot count in `0.0..=HYPERION_RAMP_SHOTS`: exact integer shot count
+    /// while firing (`decay_accum == 0.0`), and smoothly decaying at `1 / HYPERION_DECAY_STEP_S` shots/s on stop so
+    /// relaxation is smooth and framerate-consistent across 60/144/240 Hz (`UNVERIFIED` host curve).
+    fn hyperion_effective_shots(&self) -> f64 {
+        if !self.is_hyperion_reverse_recoil() || self.hyperion_sustained_shots == 0 {
+            return 0.0;
+        }
+        let frac = if self.hyperion_decay_accum.is_finite() && self.hyperion_decay_accum > 0.0 {
+            (self.hyperion_decay_accum / HYPERION_DECAY_STEP_S).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (f64::from(self.hyperion_sustained_shots) - frac).clamp(0.0, HYPERION_RAMP_SHOTS)
+    }
+
     /// Normalized Hyperion stabilization progress in `0.0..=1.0` (`0.0` initial wide bloom, `1.0` fully stabilized).
     pub fn hyperion_stabilization(&self) -> f64 {
         if !self.is_hyperion_reverse_recoil() {
             return 0.0;
         }
-        (f64::from(self.hyperion_sustained_shots) / HYPERION_RAMP_SHOTS).clamp(0.0, 1.0)
+        (self.hyperion_effective_shots() / HYPERION_RAMP_SHOTS).clamp(0.0, 1.0)
     }
 
     /// Laser-tight minimum spread floor (`base * HYPERION_MIN_SPREAD_SCALE`) for a Hyperion reverse-recoil weapon
@@ -3186,6 +3563,29 @@ impl Gun {
         }
     }
 
+    /// Effective inter-burst pause in seconds after completing a multi-round burst (`BurstCount > 1`):
+    /// uses cooked/configured `WeaponStats::burst_interval` scaled by live fire interval when `> 0.0`, or falls back
+    /// to Dahl's crisp default pause (`(cur_interval * 2.8).max(0.22 s)`, `UNVERIFIED` host tuning) when Dahl ADS
+    /// burst is active without an explicit `burst_interval`.
+    pub fn effective_burst_interval_seconds(&self) -> f64 {
+        let Ok(stats) = &self.stats else {
+            return 0.0;
+        };
+        let cur_interval = self.effective_fire_interval_seconds();
+        if stats.burst_interval.is_finite() && stats.burst_interval > 0.0 {
+            let bi = ow_combat::firing::burst_interval(stats.burst_interval, cur_interval, stats.fire_interval);
+            if bi.is_finite() && bi >= 0.0 {
+                return bi;
+            }
+        }
+        if self.effective_burst_count() > 1
+            && (self.manufacturer_feel == WeaponManufacturerFeel::Dahl || self.dahl_ads_burst_override.is_some())
+        {
+            return (cur_interval * DAHL_DEFAULT_INTER_BURST_PAUSE_MULT).max(DAHL_MIN_INTER_BURST_PAUSE_S);
+        }
+        cur_interval
+    }
+
     /// Effective spread in degrees after applying Hyperion reverse-recoil narrowing (`~20%` floor over sustained fire,
     /// UNVERIFIED host model) and cooked `ZoomWeaponAttributeEffects` `zoom_spread_scale` when aiming down sights
     /// (neutral `1.0` when unset).
@@ -3202,7 +3602,7 @@ impl Gun {
             return 0.0;
         }
         let mut spread = if self.is_hyperion_reverse_recoil() {
-            let progress = (f64::from(self.hyperion_sustained_shots) / HYPERION_RAMP_SHOTS).clamp(0.0, 1.0);
+            let progress = (self.hyperion_effective_shots() / HYPERION_RAMP_SHOTS).clamp(0.0, 1.0);
             let scale = 1.0 - (1.0 - HYPERION_MIN_SPREAD_SCALE) * progress;
             base * scale
         } else {
@@ -3257,6 +3657,7 @@ impl Gun {
         if self.reloading.take().is_some() {
             self.auto_reload_pending = false;
             self.current_burst_shot_count = 0;
+            self.in_inter_burst_pause = false;
             true
         } else {
             false
@@ -3306,6 +3707,8 @@ impl Gun {
                 self.auto_reload_pending = false;
                 self.held_before = false;
                 self.cooldown = 0.0;
+                self.dry_fire_clicked = false;
+                self.in_inter_burst_pause = false;
             }
             ReloadInterruptReason::Melee | ReloadInterruptReason::GrenadeThrow => {
                 out.reload_canceled = self.abort_reload();
@@ -3373,8 +3776,9 @@ impl Gun {
         if self.is_tediore_reload_throw_enabled() {
             let mut tediore = stats.firing_profile.quirks.tediore_reload_throw;
             if !tediore.enabled {
-                tediore = TedioreThrowSpec::default_enabled();
+                tediore = tediore_throw_spec_for_family(self.weapon_family);
             }
+            tediore = tediore.sanitized();
             let rounds_left = ammo.in_clip.max(0);
             let empty_mag = rounds_left == 0;
             if rounds_left > 0
@@ -3425,8 +3829,10 @@ impl Gun {
         let refill_at = if raw_refill <= 0.0 { duration } else { raw_refill };
         self.burst.interrupt();
         self.current_burst_shot_count = 0;
+        self.in_inter_burst_pause = false;
         self.auto_reload_pending = false;
         self.last_spinning_up = false;
+        self.dry_fire_clicked = false;
         self.reloading = Some(ReloadState { elapsed: 0.0, duration, refill_at, refilled: false, manual });
         true
     }
@@ -3434,6 +3840,7 @@ impl Gun {
     /// Advances reload timer, spin-up, Hyperion decay, cooldown, auto-reload, trigger/burst gating, and magazine
     /// deduction for one step. Returns `Some(ammo_spent)` if a shot fires on this step.
     fn advance_trigger(&mut self, held: bool, dt: f64) -> Option<i32> {
+        self.dry_fire_clicked = false;
         if !(dt.is_finite() && dt >= 0.0) {
             return None;
         }
@@ -3528,6 +3935,9 @@ impl Gun {
         if self.cooldown > 0.0 {
             self.cooldown -= dt;
         }
+        if self.cooldown <= READY {
+            self.in_inter_burst_pause = false;
+        }
 
         if dt > 0.0 && dt.is_finite() {
             // For Hyperion reverse recoil, recover bloom upward ONLY after firing stops so slow-firing
@@ -3546,23 +3956,31 @@ impl Gun {
             }
         }
 
+        let ammo_ok = self.ammo.is_none_or(|a| a.has_active_ammo() && a.has_ammo());
         let fires = match &self.stats {
-            Ok(_) => {
-                let ammo_ok = self.ammo.is_none_or(|a| a.has_active_ammo() && a.has_ammo());
-                ammo_ok && self.burst.wants_fire(held) && self.cooldown <= READY
-            }
+            Ok(_) => ammo_ok && self.burst.wants_fire(held) && self.cooldown <= READY,
             Err(_) => pressed,
         };
         if !fires {
-            // A trigger let go does not bank refire time (when not inside a burst).
-            if !held && !self.burst.active() && self.cooldown < 0.0 {
-                self.cooldown = 0.0;
+            if pressed && self.stats.is_ok() && !ammo_ok {
+                self.dry_fire_clicked = true;
+                self.dry_fire_click_count = self.dry_fire_click_count.saturating_add(1);
+            }
+            // Jakobs semi-auto zero trigger-delay: releasing the trigger between pulls clears remaining refire
+            // cooldown on non-bolt-action Jakobs weapons so the next fresh pull fires immediately (`UNVERIFIED`).
+            if !held && !self.burst.active() {
+                if self.is_jakobs_semi_auto() && self.weapon_family != WeaponFamily::SniperRifle {
+                    self.cooldown = 0.0;
+                } else if self.cooldown < 0.0 {
+                    // A trigger let go does not bank refire time (when not inside a burst).
+                    self.cooldown = 0.0;
+                }
             }
             return None;
         }
 
         let mut ammo_spent = 0i32;
-        if let Ok(stats) = &self.stats {
+        if self.stats.is_ok() {
             let cur_interval = self.effective_fire_interval_seconds();
             // Track `CurrentBurstShotCount` (`WillowWeapon.FireAmmunition`, script-read, UNVERIFIED live):
             // inside a multi-round burst, shots `1..N-1` scale `PerShotAccuracyImpulse` by
@@ -3582,12 +4000,12 @@ impl Gun {
             if ended_multi_burst || !self.burst.active() {
                 self.current_burst_shot_count = 0;
             }
-            let next_delay = if ended_multi_burst && stats.burst_interval.is_finite() && stats.burst_interval > 0.0 {
-                let bi = ow_combat::firing::burst_interval(stats.burst_interval, cur_interval, stats.fire_interval);
-                if bi.is_finite() && bi >= 0.0 { bi } else { cur_interval }
+            let next_delay = if ended_multi_burst {
+                self.effective_burst_interval_seconds()
             } else {
                 cur_interval
             };
+            self.in_inter_burst_pause = ended_multi_burst && next_delay > cur_interval + 1e-6;
             // On a fresh semi-auto trigger pull (e.g. Jakobs), do not bank stale negative wait time from a prior frame.
             if burst_count == 1 && pressed && self.cooldown < 0.0 {
                 self.cooldown = next_delay;
