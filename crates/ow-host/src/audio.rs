@@ -5046,6 +5046,25 @@ impl AudioEngine {
         self.clip_cache.len()
     }
 
+    /// Total decoded PCM sample memory (bytes) currently retained in memory.
+    pub fn cached_clip_bytes(&self) -> usize {
+        self.clip_cache_bytes
+    }
+
+    /// Returns `true` if `event_name` (under `switches`) resolves to at least one source in the open
+    /// Wwise store and its primary variation clip is already resident in `clip_cache`.
+    pub fn is_event_prewarmed(&self, event_name: &str, switches: &[u32]) -> bool {
+        let Some(store) = self.store.as_deref() else {
+            return false;
+        };
+        let layers = store.resolve_event_action_layers_with_switches(event_name, switches);
+        !layers.is_empty()
+            && layers
+                .iter()
+                .all(|layer| layer.first().is_none_or(|src| self.clip_cache.contains_key(src)))
+            && layers.iter().any(|layer| !layer.is_empty())
+    }
+
     /// Sets the mixer master gain (`0.0..=4.0`).
     pub fn set_master_gain(&mut self, gain: f32) {
         self.master_volume = sanitize_gain(gain, MAX_VOICE_GAIN);
@@ -8990,9 +9009,10 @@ pub fn action_skill_cue_for_class(class_key: &str) -> cues::PlayAudioCue {
 pub mod cues;
 
 pub use cues::{
-    DynamicMusicStateMachine, MUSIC_COMBAT_DECAY_COOLDOWN_SEC, MUSIC_CROSSFADE_FALL_SEC,
-    MUSIC_CROSSFADE_RISE_SEC, MUSIC_TENSION_DECAY_COOLDOWN_SEC, MUSIC_VICTORY_STINGER_DURATION_SEC,
-    MusicIntensitySignals, MusicIntensityState, MusicIntensityTransition,
+    DynamicMusicStateMachine, EchoMenuAudioEdgeTracker, FfylPrewarmState,
+    MUSIC_COMBAT_DECAY_COOLDOWN_SEC, MUSIC_CROSSFADE_FALL_SEC, MUSIC_CROSSFADE_RISE_SEC,
+    MUSIC_TENSION_DECAY_COOLDOWN_SEC, MUSIC_VICTORY_STINGER_DURATION_SEC, MusicIntensitySignals,
+    MusicIntensityState, MusicIntensityTransition,
 };
 
 #[cfg(test)]
