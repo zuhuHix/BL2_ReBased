@@ -122,7 +122,8 @@ pub fn read_mesh(
     r.u32()?;
     check(r.u32()? == 0, AssetError::SourceLod)?;
     let skipped = count(&mut r, 7)?;
-    r.skip(skipped * 7)?;
+    let skip_bytes = skipped.checked_mul(7).ok_or(AssetError::ArrayPastPayload)?;
+    r.skip(skip_bytes)?;
     r.u32()?;
     let lod_count = count(&mut r, 16)?;
     check(lod_count > 0 && lod_count <= 32, AssetError::LodCount)?;
@@ -195,7 +196,8 @@ fn read_lod(package: &Package, r: &mut Reader<'_>) -> Result<MeshLod, AssetError
         let min_vertex = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
         let max_vertex = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
         let skipped = count(r, 8)?;
-        r.skip(skipped * 8)?;
+        let skip_bytes = skipped.checked_mul(8).ok_or(AssetError::ArrayPastPayload)?;
+        r.skip(skip_bytes)?;
         check(r.take(1)?[0] == 0, AssetError::Ps3Section)?;
         sections.push(MeshSection {
             material,
@@ -217,7 +219,8 @@ fn read_lod(package: &Package, r: &mut Reader<'_>) -> Result<MeshLod, AssetError
     check(r.u32()? == 12, AssetError::PositionBulkStride)?;
     let vcount = vertex_count as usize;
     check(count(r, 12)? == vcount, AssetError::PositionCount)?;
-    let pos_bytes = r.take(vcount * 12)?;
+    let pos_byte_len = vcount.checked_mul(12).ok_or(AssetError::ArrayPastPayload)?;
+    let pos_bytes = r.take(pos_byte_len)?;
     let (pos_chunks, _) = pos_bytes.as_chunks::<12>();
     let mut vertices = Vec::with_capacity(vcount);
     for chunk in pos_chunks {
@@ -253,7 +256,10 @@ fn read_lod(package: &Package, r: &mut Reader<'_>) -> Result<MeshLod, AssetError
     let uv_stride_usize = uv_stride as usize;
     check(count(r, uv_stride_usize)? == vcount, AssetError::UvBulkCount)?;
     let uv_sets_usize = uv_sets as usize;
-    let uv_bytes = r.take(vcount * uv_stride_usize)?;
+    let uv_byte_len = vcount
+        .checked_mul(uv_stride_usize)
+        .ok_or(AssetError::ArrayPastPayload)?;
+    let uv_bytes = r.take(uv_byte_len)?;
     if full_precision == 0 {
         if uv_sets_usize == 1 {
             let (uv_chunks, _) = uv_bytes.as_chunks::<12>();
@@ -308,7 +314,8 @@ fn read_lod(package: &Package, r: &mut Reader<'_>) -> Result<MeshLod, AssetError
     check(
         colors == 0
             || (color_stride == 4
-                && (colors == vertex_count || colors == vertex_count.wrapping_mul(2))
+                && (colors == vertex_count
+                    || vertex_count.checked_mul(2).is_some_and(|d| colors == d))
                 && colors >= vertex_count),
         AssetError::ColorStream,
     )?;
@@ -318,8 +325,15 @@ fn read_lod(package: &Package, r: &mut Reader<'_>) -> Result<MeshLod, AssetError
             count(r, color_stride as usize)? == colors as usize,
             AssetError::ColorBulkCount,
         )?;
-        let color_bytes = r.take(colors as usize * 4)?;
-        let (color_chunks, _) = color_bytes[..vcount * 4].as_chunks::<4>();
+        let colors_byte_len = (colors as usize)
+            .checked_mul(4)
+            .ok_or(AssetError::ArrayPastPayload)?;
+        let vcount_color_bytes = vcount.checked_mul(4).ok_or(AssetError::ArrayPastPayload)?;
+        let color_bytes = r.take(colors_byte_len)?;
+        let color_slice = color_bytes
+            .get(..vcount_color_bytes)
+            .ok_or(AssetError::ArrayPastPayload)?;
+        let (color_chunks, _) = color_slice.as_chunks::<4>();
         for (vertex, &rgba) in vertices.iter_mut().zip(color_chunks) {
             vertex.color = rgba;
             vertex.has_color = true;
@@ -331,7 +345,10 @@ fn read_lod(package: &Package, r: &mut Reader<'_>) -> Result<MeshLod, AssetError
     check(index_width == 2 || index_width == 4, AssetError::IndexWidth)?;
     let index_count = count(r, index_width as usize)?;
     check(index_count % 3 == 0, AssetError::NonTriangle)?;
-    let idx_bytes = r.take(index_count * index_width as usize)?;
+    let idx_byte_len = index_count
+        .checked_mul(index_width as usize)
+        .ok_or(AssetError::ArrayPastPayload)?;
+    let idx_bytes = r.take(idx_byte_len)?;
     let mut indices = vec![0u32; index_count];
     if index_width == 2 {
         let (chunks, _) = idx_bytes.as_chunks::<2>();
