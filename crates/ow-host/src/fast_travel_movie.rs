@@ -3446,13 +3446,10 @@ impl Bl2FastTravelMovieDriver {
                     outpost_name: loc.outpost_name.clone(),
                 };
                 if self.confirm_prompt.as_ref() != Some(&next) {
-                    self.confirm_prompt = Some(next);
                     self.last_state_hash = None;
+                    return Ok(self.confirm_prompt.insert(next));
                 }
-                Ok(self
-                    .confirm_prompt
-                    .as_ref()
-                    .expect("confirm_prompt just populated"))
+                Ok(self.confirm_prompt.get_or_insert(next))
             }
         }
     }

@@ -728,7 +728,7 @@ impl HudVitalsAlertState {
             0.0
         };
         // Double-pulse heartbeat envelope (primary thump + secondary echo).
-        let cycle = (phase * (1.2 + f64::from(urgency) * 0.8)) % 1.0;
+        let cycle = (phase * (1.2 + f64::from(urgency) * 0.8)).rem_euclid(1.0);
         let beat = if cycle < 0.16 {
             let k = (cycle / 0.16) as f32;
             k * (2.0 - k)

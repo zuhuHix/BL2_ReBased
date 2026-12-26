@@ -943,8 +943,18 @@ pub fn format_phaselock_preview_html(skills: &MayaSkillTreeState) -> String {
     if summary.cloud_kill_active {
         augments.push("Cloud Kill");
     }
-    let dur_tenths = (summary.effective_duration_sec.clamp(0.0, 999.9) * 10.0 + 0.5) as u32;
-    let cd_tenths = (summary.effective_cooldown_sec.clamp(0.0, 999.9) * 10.0 + 0.5) as u32;
+    let safe_dur = if summary.effective_duration_sec.is_finite() {
+        summary.effective_duration_sec.clamp(0.0, 999.9)
+    } else {
+        0.0
+    };
+    let safe_cd = if summary.effective_cooldown_sec.is_finite() {
+        summary.effective_cooldown_sec.clamp(0.0, 999.9)
+    } else {
+        0.0
+    };
+    let dur_tenths = (safe_dur * 10.0 + 0.5) as u32;
+    let cd_tenths = (safe_cd * 10.0 + 0.5) as u32;
     let mut line = format!(
         "{}: <font color='{dur_color}'>{}.{}s</font> duration | <font color='{cd_color}'>{}.{}s</font> cooldown",
         summary.label,
@@ -2709,7 +2719,7 @@ impl Bl2SkillsDriver {
         let Some(b) = self.read_bounds_root(player, bkgd)? else {
             return Ok(());
         };
-        if b.width() <= 0.0 {
+        if !b.width().is_finite() || b.width() <= 0.0 {
             return Ok(());
         }
         self.has_real_layout = true;

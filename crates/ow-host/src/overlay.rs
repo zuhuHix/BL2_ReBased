@@ -10571,7 +10571,7 @@ fn push_skill_buff_strip_into(
         let bar_y1 = tile_y1 - 3.0 * vp_scale;
         let bar_y0 = bar_y1 - fill_h;
         out.push(Rect::new(bar_x0, bar_y0, bar_x1, bar_y1, BUFF_TILE_TRACK));
-        let rem = buff.remaining_frac_01.clamp(0.0, 1.0);
+        let rem = clamp_unit_or_zero(buff.remaining_frac_01);
         if rem > 0.0 {
             out.push(Rect::new(bar_x0, bar_y0, bar_x0 + bar_w * rem, bar_y1, accent));
         }
@@ -11096,8 +11096,15 @@ fn push_milestone_banner_into(
 
     let (w, h) = (width as f32, height as f32);
     let vp_scale = (h / 720.0).clamp(0.55, 1.5);
-    let banner_w = (w * 0.36).clamp(240.0 * vp_scale, 520.0 * vp_scale).min(w - 20.0);
-    let banner_h = (62.0 * vp_scale).clamp(40.0, 96.0).min(h - 12.0);
+    let banner_w = (w * 0.36)
+        .clamp(240.0 * vp_scale, 520.0 * vp_scale)
+        .min((w - 20.0).max(0.0));
+    let banner_h = (62.0 * vp_scale)
+        .clamp(40.0, 96.0)
+        .min((h - 12.0).max(0.0));
+    if banner_w <= 0.0 || banner_h <= 0.0 {
+        return;
+    }
     let x0 = ((w - banner_w) * 0.5).max(2.0);
     let y0 = (h * 0.14).min(h - banner_h - 4.0).max(2.0);
     let x1 = x0 + banner_w;
@@ -11117,7 +11124,7 @@ fn push_milestone_banner_into(
     push_frame_outline(out, x0, y0, x1, y1, 1.0, accent_col);
 
     // Remaining lifetime progress bar along the bottom edge of the banner.
-    let remain_frac = (1.0 - active.progress()).clamp(0.0, 1.0);
+    let remain_frac = clamp_unit_or_zero(1.0 - active.progress());
     if remain_frac > 0.0 {
         let prog_h = (2.5 * vp_scale).max(1.5);
         out.push(Rect::new(x0, y1 - prog_h, x0 + banner_w * remain_frac, y1, accent_col));
