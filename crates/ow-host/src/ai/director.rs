@@ -15,6 +15,65 @@ pub const MAX_PENDING_SHIELD_BLOCKS: usize = 32;
 /// Maximum buffered 3D combat SFX events retained before draining (`UNVERIFIED`).
 const MAX_PENDING_SFX_EVENTS: usize = 64;
 
+/// Maximum tracked multi-wave encounters retained by [`WorldEncounterDirector`] (`UNVERIFIED`).
+const MAX_MULTI_WAVE_ENCOUNTERS: usize = 64;
+
+/// Decays a finite countdown timer by `dt` seconds; resets non-finite timers (`NaN`/`Inf`) to `0.0`
+/// so a corrupted timer can never leave a boss or enemy permanently stuck/invincible (`UNVERIFIED`).
+#[inline]
+fn decay_timer(rem: f32, dt: f32) -> f32 {
+    if rem.is_finite() && rem > 0.0 {
+        (rem - dt).max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// Converts a world coordinate triple from `f64` to `f32`, rejecting non-finite or overflowed values.
+#[inline]
+fn finite_pos_f32(loc: [f64; 3]) -> Option<[f32; 3]> {
+    let p = [loc[0] as f32, loc[1] as f32, loc[2] as f32];
+    p.iter().all(|c| c.is_finite()).then_some(p)
+}
+
+/// Recovers an interrupted Bandit Technical out of `VolleyTelegraph`, `VulnerableCooldown`, or an
+/// empty `VolleyFiring` phase back into `OrbitStrafe` so Phaselock, stagger, or leash resets cannot
+/// softlock the vehicle raider (`UNVERIFIED`).
+#[inline]
+fn reset_technical_phase_to_orbit(enemy: &mut WorldEnemyInstance) {
+    if let Some(ref mut ts) = enemy.technical_state
+        && matches!(
+            ts.phase,
+            TechnicalRaiderPhase::VolleyTelegraph
+                | TechnicalRaiderPhase::VulnerableCooldown
+                | TechnicalRaiderPhase::VolleyFiring
+        )
+    {
+        ts.phase = TechnicalRaiderPhase::OrbitStrafe;
+        ts.rockets_remaining = 0;
+        ts.rocket_interval_sec = 0.0;
+        ts.vulnerable_remaining_sec = 0.0;
+    }
+}
+
+/// Recovers Captain Flynt cleanly out of an active or cooling Flame Cloak on leash reset so timers
+/// cannot stay stuck (`UNVERIFIED`).
+#[inline]
+fn reset_flynt_phase_on_leash(enemy: &mut WorldEnemyInstance) {
+    if let Some(ref mut fs) = enemy.flynt_state {
+        if matches!(
+            fs.phase,
+            FlyntPhase::FlameCloakActive | FlyntPhase::FlameCloakCooldownVulnerable
+        ) {
+            fs.phase = FlyntPhase::NormalCombat;
+        }
+        fs.cloak_remaining_sec = 0.0;
+        fs.cloak_cooldown_sec = 0.0;
+        fs.aura_tick_accum_sec = 0.0;
+        fs.charge_shockwave_cooldown_sec = 0.0;
+    }
+}
+
 /// Host feedback cue tag emitted when Bad Maw's frontal riot shield deflects a direct hit (`UNVERIFIED`).
 pub const BAD_MAW_SHIELD_RICOCHET_SFX: &str = "bad_maw_shield_ricochet";
 
@@ -222,21 +281,35 @@ impl WorldEncounterDirector {
             return false;
         }
         let m = modifier.sanitized();
-        let prev_hp_mult = enemy.badass_modifier.map(|p| p.sanitized().hp_mult).unwrap_or(1.0);
-        let prev_sh_mult = enemy.badass_modifier.map(|p| p.sanitized().shield_mult).unwrap_or(1.0);
-        let hp_frac = enemy.health_fraction();
-        let sh_frac = if enemy.max_shield > 0.0 {
-            enemy.shield_fraction()
+        let prev_hp_mult = enemy
+            .badass_modifier
+            .map(|p| p.sanitized().hp_mult)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0);
+        let prev_sh_mult = enemy
+            .badass_modifier
+            .map(|p| p.sanitized().shield_mult)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1.0);
+        let hp_frac = {
+            let f = enemy.health_fraction();
+            if f.is_finite() { f.clamp(0.0, 1.0) } else { 1.0 }
+        };
+        let sh_frac = if enemy.max_shield.is_finite() && enemy.max_shield > 0.0 {
+            let f = enemy.shield_fraction();
+            if f.is_finite() { f.clamp(0.0, 1.0) } else { 1.0 }
         } else {
             1.0
         };
-        let base_hp = (enemy.max_hp / prev_hp_mult).max(1.0);
-        let base_sh = (enemy.max_shield / prev_sh_mult).max(0.0);
+        let cur_max_hp = if enemy.max_hp.is_finite() { enemy.max_hp.max(1.0) } else { 1.0 };
+        let cur_max_sh = if enemy.max_shield.is_finite() { enemy.max_shield.max(0.0) } else { 0.0 };
+        let base_hp = (cur_max_hp / prev_hp_mult).max(1.0);
+        let base_sh = (cur_max_sh / prev_sh_mult).max(0.0);
         let new_max_hp = base_hp * m.hp_mult;
         let new_max_sh = base_sh * m.shield_mult;
-        enemy.max_hp = if new_max_hp.is_finite() { new_max_hp.max(1.0) } else { enemy.max_hp.max(1.0) };
+        enemy.max_hp = if new_max_hp.is_finite() { new_max_hp.max(1.0) } else { cur_max_hp };
         enemy.hp = (enemy.max_hp * hp_frac).clamp(1.0, enemy.max_hp);
-        enemy.max_shield = if new_max_sh.is_finite() { new_max_sh.max(0.0) } else { enemy.max_shield.max(0.0) };
+        enemy.max_shield = if new_max_sh.is_finite() { new_max_sh.max(0.0) } else { cur_max_sh };
         enemy.shield = (enemy.max_shield * sh_frac).clamp(0.0, enemy.max_shield);
         enemy.badass_modifier = Some(m);
         true
@@ -846,8 +919,21 @@ impl WorldEncounterDirector {
             sp.location
         };
 
+        // Prune stale dead entries owned by this den before checking the global live-enemy cap.
+        if let Some(ds) = self.den_states.get_mut(&sp.id) {
+            ds.active_entity_ids.retain(|old_id| {
+                let alive = self.enemies.get(old_id).is_some_and(WorldEnemyInstance::is_alive);
+                if !alive {
+                    self.enemies.remove(old_id);
+                }
+                alive
+            });
+        }
         let mut spawned = Vec::with_capacity(count);
         for slot in 0..count {
+            if self.enemies.len() >= MAX_LIVE_WORLD_ENEMIES {
+                break;
+            }
             let entity_id = self.next_entity_id;
             self.next_entity_id = self.next_entity_id.wrapping_add(1).max(1);
 
@@ -1102,6 +1188,18 @@ impl WorldEncounterDirector {
             }
         }
         let total_waves = 1 + spec.reinforcement_waves.len();
+        if self.multi_wave_encounters.len() >= MAX_MULTI_WAVE_ENCOUNTERS {
+            // Evict the oldest exhausted encounter before dropping a new registration.
+            if let Some(evict_idx) = self
+                .multi_wave_encounters
+                .iter()
+                .position(|s| s.next_stage_cursor >= s.stages.len())
+            {
+                self.multi_wave_encounters.remove(evict_idx);
+            } else {
+                return initial_ids;
+            }
+        }
         self.multi_wave_encounters.push(MultiWaveRuntimeState {
             encounter_tag: spec.encounter_tag,
             leash_range_uu: spec.leash_range_uu.filter(|l| l.is_finite() && *l > 0.0),
@@ -1122,15 +1220,26 @@ impl WorldEncounterDirector {
         collision: Option<&CollisionWorld>,
     ) -> Vec<WavePacingEvent> {
         let mut events = Vec::new();
-        let dt = if dt_sec.is_finite() && dt_sec > 0.0 { dt_sec } else { 0.0 };
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 {
+            dt_sec.min(5.0)
+        } else {
+            0.0
+        };
         let count = self.multi_wave_encounters.len();
         for idx in 0..count {
             let (tag, leash_override, stage_to_spawn, alive_before) = {
-                let state = &mut self.multi_wave_encounters[idx];
-                state.elapsed_since_last_wave_sec += dt;
-                if state.next_stage_cursor >= state.stages.len() {
+                let Some(state) = self.multi_wave_encounters.get_mut(idx) else {
                     continue;
-                }
+                };
+                let base_elapsed = if state.elapsed_since_last_wave_sec.is_finite() {
+                    state.elapsed_since_last_wave_sec.max(0.0)
+                } else {
+                    0.0
+                };
+                state.elapsed_since_last_wave_sec = (base_elapsed + dt).min(1.0e6);
+                let Some(next_stage) = state.stages.get(state.next_stage_cursor) else {
+                    continue;
+                };
                 let alive_count = self
                     .enemies
                     .values()
@@ -1141,9 +1250,13 @@ impl WorldEncounterDirector {
                                 .is_some_and(|t| t.eq_ignore_ascii_case(&state.encounter_tag))
                     })
                     .count();
-                let next_stage = &state.stages[state.next_stage_cursor];
+                let min_delay = if next_stage.min_delay_after_prev_sec.is_finite() {
+                    next_stage.min_delay_after_prev_sec.max(0.0)
+                } else {
+                    0.0
+                };
                 if alive_count <= next_stage.trigger_alive_threshold
-                    && state.elapsed_since_last_wave_sec >= next_stage.min_delay_after_prev_sec.max(0.0)
+                    && state.elapsed_since_last_wave_sec >= min_delay
                 {
                     let cloned_stage = next_stage.clone();
                     state.next_stage_cursor += 1;
@@ -1582,8 +1695,10 @@ impl WorldEncounterDirector {
                     .try_emit(enemy, EnemyCombatBarkKind::DeathCry, true);
             }
             self.bark_coordinator.clear_enemy(entity_id);
-            if enemy.is_bullymong_family() && self.pending_sfx_events.len() < MAX_PENDING_SFX_EVENTS {
-                let pos = [enemy.location[0] as f32, enemy.location[1] as f32, enemy.location[2] as f32];
+            if enemy.is_bullymong_family()
+                && self.pending_sfx_events.len() < MAX_PENDING_SFX_EVENTS
+                && let Some(pos) = finite_pos_f32(enemy.location)
+            {
                 self.pending_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
                     event_name: "Ak_Play_Mon_BMong_Vox_Death",
                     position_uu: pos,
@@ -1649,8 +1764,9 @@ impl WorldEncounterDirector {
                 enemy.injured_crawl = false;
                 enemy.boulder_cooldown_sec = enemy.boulder_cooldown_sec.min(0.60);
                 enemy.leap_cooldown_sec = enemy.leap_cooldown_sec.min(1.20);
-                if self.pending_sfx_events.len() < MAX_PENDING_SFX_EVENTS {
-                    let pos = [enemy.location[0] as f32, enemy.location[1] as f32, enemy.location[2] as f32];
+                if self.pending_sfx_events.len() < MAX_PENDING_SFX_EVENTS
+                    && let Some(pos) = finite_pos_f32(enemy.location)
+                {
                     self.pending_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
                         event_name: "Ak_Play_Mon_BMong_Vox_Roar",
                         position_uu: pos,
@@ -1981,17 +2097,22 @@ impl WorldEncounterDirector {
                 other.phaselock_remaining_sec = 0.0;
                 other.phaselock_elapsed_sec = 0.0;
                 other.phaselock_hover_lift_uu = 0.0;
-                other.grounded_z = other.phaselock_base_z;
-                if other.location[2] > other.phaselock_base_z + 1e-3 {
-                    other.airborne = true;
+                if other.phaselock_base_z.is_finite() {
+                    other.grounded_z = other.phaselock_base_z;
+                    if other.location[2].is_finite() && other.location[2] > other.phaselock_base_z + 1e-3 {
+                        other.airborne = true;
+                    }
                 }
+                reset_technical_phase_to_orbit(other);
                 if other.is_alive() {
                     other.combat_action = EnemyCombatAction::Approaching;
                 }
             }
         }
         if let Some(enemy) = self.enemies.get_mut(&target_id) {
-            if enemy.phaselock_remaining_sec <= 0.0 {
+            if (!enemy.phaselock_remaining_sec.is_finite() || enemy.phaselock_remaining_sec <= 0.0)
+                && enemy.location[2].is_finite()
+            {
                 enemy.phaselock_base_z = enemy.location[2];
                 enemy.grounded_z = enemy.location[2];
                 enemy.phaselock_elapsed_sec = 0.0;
@@ -2001,11 +2122,12 @@ impl WorldEncounterDirector {
             enemy.knockback_velocity_uu_s = [0.0; 3];
             enemy.vertical_velocity_uu_s = 0.0;
             enemy.airborne = false;
-            // Phaselock immediately interrupts melee windups, leaps, bursts, reloads, and stagger.
+            // Phaselock immediately interrupts melee windups, leaps, bursts, reloads, stagger, and technical phases.
             enemy.stagger_remaining_sec = 0.0;
             enemy.burst_shots_remaining = 0;
             enemy.burst_shot_timer_sec = 0.0;
             enemy.reload_remaining_sec = 0.0;
+            reset_technical_phase_to_orbit(enemy);
             enemy.combat_action = EnemyCombatAction::Phaselocked;
             enemy.provoked = true;
             return true;
@@ -2025,10 +2147,13 @@ impl WorldEncounterDirector {
         enemy.phaselock_remaining_sec = 0.0;
         enemy.phaselock_elapsed_sec = 0.0;
         enemy.phaselock_hover_lift_uu = 0.0;
-        enemy.grounded_z = enemy.phaselock_base_z;
-        if enemy.location[2] > enemy.phaselock_base_z + 1e-3 {
-            enemy.airborne = true;
+        if enemy.phaselock_base_z.is_finite() {
+            enemy.grounded_z = enemy.phaselock_base_z;
+            if enemy.location[2].is_finite() && enemy.location[2] > enemy.phaselock_base_z + 1e-3 {
+                enemy.airborne = true;
+            }
         }
+        reset_technical_phase_to_orbit(enemy);
         enemy.combat_action = EnemyCombatAction::Approaching;
         enemy.cover_peeking = true;
         enemy.cover_peek_timer_sec = BL2_BANDIT_COVER_FIRE_MIN_SEC;
@@ -2254,34 +2379,46 @@ impl WorldEncounterDirector {
         }
         let dt_sec = dt_sec.min(MAX_ENCOUNTER_STEP_DT_SEC);
         self.bark_coordinator.tick(dt_sec);
-        if self.shield_ricochet_cooldown_sec.is_finite() && self.shield_ricochet_cooldown_sec > 0.0 {
-            self.shield_ricochet_cooldown_sec = (self.shield_ricochet_cooldown_sec - dt_sec).max(0.0);
-        } else {
-            self.shield_ricochet_cooldown_sec = 0.0;
-        }
+        self.shield_ricochet_cooldown_sec = decay_timer(self.shield_ricochet_cooldown_sec, dt_sec);
         // Tick dropped live grenades from killed/headshotted armed Suicide Psychos (`UNVERIFIED`).
         let mut remaining_dropped = Vec::with_capacity(self.dropped_live_grenades.len());
         for mut gren in self.dropped_live_grenades.drain(..) {
-            gren.remaining_fuse_sec -= dt_sec;
+            gren.remaining_fuse_sec = if gren.remaining_fuse_sec.is_finite() {
+                gren.remaining_fuse_sec - dt_sec
+            } else {
+                0.0
+            };
             if gren.remaining_fuse_sec <= 0.0 {
-                let d_player = dist_3d(gren.origin_uu, player_location);
-                let player_hit = d_player.is_finite() && d_player <= f64::from(gren.blast_radius_uu);
+                let blast_r = if gren.blast_radius_uu.is_finite() && gren.blast_radius_uu > 0.0 {
+                    gren.blast_radius_uu
+                } else {
+                    0.0
+                };
+                let dmg = if gren.damage.is_finite() && gren.damage > 0.0 {
+                    gren.damage
+                } else {
+                    0.0
+                };
+                let d_player = if gren.origin_uu.iter().all(|c| c.is_finite()) {
+                    dist_3d(gren.origin_uu, player_location)
+                } else {
+                    f64::INFINITY
+                };
+                let player_hit = d_player.is_finite() && d_player <= f64::from(blast_r);
                 if player_hit {
-                    report.player_melee_damage += gren.damage;
+                    report.player_melee_damage += dmg;
                 }
-                report.suicide_detonations.push(SuicideDetonationEvent {
-                    source_entity_id: gren.source_entity_id,
-                    origin_uu: [
-                        gren.origin_uu[0] as f32,
-                        gren.origin_uu[1] as f32,
-                        gren.origin_uu[2] as f32,
-                    ],
-                    blast_radius_uu: gren.blast_radius_uu,
-                    damage: gren.damage,
-                    player_hit,
-                    from_dropped_grenade: true,
-                    element: gren.element,
-                });
+                if let Some(origin_uu) = finite_pos_f32(gren.origin_uu) {
+                    report.suicide_detonations.push(SuicideDetonationEvent {
+                        source_entity_id: gren.source_entity_id,
+                        origin_uu,
+                        blast_radius_uu: blast_r,
+                        damage: dmg,
+                        player_hit,
+                        from_dropped_grenade: true,
+                        element: gren.element,
+                    });
+                }
             } else {
                 remaining_dropped.push(gren);
             }
@@ -2295,7 +2432,12 @@ impl WorldEncounterDirector {
         // smoothly instead of freezing at `0.0` (Wave G2-1; **UNVERIFIED**).
         for enemy in self.enemies.values_mut() {
             if !enemy.is_alive() {
-                enemy.death_elapsed_sec = (enemy.death_elapsed_sec + dt_sec).min(30.0);
+                let base_d = if enemy.death_elapsed_sec.is_finite() {
+                    enemy.death_elapsed_sec.max(0.0)
+                } else {
+                    0.0
+                };
+                enemy.death_elapsed_sec = (base_d + dt_sec).min(30.0);
             }
         }
 
@@ -2367,7 +2509,7 @@ impl WorldEncounterDirector {
             dead.burst_shot_timer_sec = 0.0;
             dead.stagger_remaining_sec = 0.0;
             let rem_settle = match dead.combat_action {
-                EnemyCombatAction::CorpseSettling { remaining_sec } => (remaining_sec - dt_sec).max(0.0),
+                EnemyCombatAction::CorpseSettling { remaining_sec } => decay_timer(remaining_sec, dt_sec),
                 _ => 0.0,
             };
             let mut vz = dead.vertical_velocity_uu_s.min(0.0);
@@ -2458,7 +2600,7 @@ impl WorldEncounterDirector {
                 let ticks: Vec<(ElementalDotKind, f32)> = enemy
                     .active_dots
                     .iter()
-                    .filter(|d| d.remaining_sec > 0.0)
+                    .filter(|d| d.remaining_sec.is_finite() && d.remaining_sec > 0.0 && d.dps.is_finite() && d.dps > 0.0)
                     .map(|d| (d.kind, d.dps * dt_sec.min(d.remaining_sec)))
                     .collect();
                 (slagged, ticks)
@@ -2466,21 +2608,22 @@ impl WorldEncounterDirector {
 
             let mut took_dot_damage = false;
             for (kind, raw_tick) in dot_ticks {
-                if raw_tick > 0.0
+                if raw_tick.is_finite()
+                    && raw_tick > 0.0
                     && let Some(outcome) = self.apply_damage_with_slag(id, raw_tick, Some(kind), was_slagged)
                 {
                     took_dot_damage = true;
-                    report.dot_damage_dealt += outcome.total_damage;
-                    if outcome.total_damage > 0.0
+                    if outcome.total_damage.is_finite() {
+                        report.dot_damage_dealt += outcome.total_damage;
+                    }
+                    if outcome.total_damage.is_finite()
+                        && outcome.total_damage > 0.0
                         && let Some(e) = self.enemies.get(&id)
+                        && let Some(pos) = finite_pos_f32([e.location[0], e.location[1], e.location[2] + 44.0])
                     {
                         report.dot_ticks.push((
                             id,
-                            [
-                                e.location[0] as f32,
-                                e.location[1] as f32,
-                                (e.location[2] + 44.0) as f32,
-                            ],
+                            pos,
                             kind,
                             outcome.total_damage,
                         ));
@@ -2510,19 +2653,30 @@ impl WorldEncounterDirector {
                 && enemy.is_alive()
             {
                 for dot in &mut enemy.active_dots {
-                    dot.remaining_sec -= dt_sec;
+                    dot.remaining_sec = decay_timer(dot.remaining_sec, dt_sec);
                 }
-                enemy.active_dots.retain(|d| d.remaining_sec > 0.0);
+                enemy.active_dots.retain(|d| d.remaining_sec.is_finite() && d.remaining_sec > 0.0);
 
-                if !took_dot_damage && enemy.max_shield > 0.0 && enemy.shield < enemy.max_shield {
-                    let prev_delay = enemy.shield_recharge_delay_sec.max(0.0);
+                if !took_dot_damage
+                    && enemy.max_shield.is_finite()
+                    && enemy.max_shield > 0.0
+                    && enemy.shield.is_finite()
+                    && enemy.shield < enemy.max_shield
+                {
+                    let prev_delay = if enemy.shield_recharge_delay_sec.is_finite() {
+                        enemy.shield_recharge_delay_sec.max(0.0)
+                    } else {
+                        0.0
+                    };
                     if prev_delay > 0.0 {
                         enemy.shield_recharge_delay_sec = (prev_delay - dt_sec).max(0.0);
                     }
                     let recharge_dt = (dt_sec - prev_delay).max(0.0);
                     if recharge_dt > 0.0 {
                         let gain = enemy.max_shield * ENEMY_SHIELD_RECHARGE_RATE_FRAC * recharge_dt;
-                        enemy.shield = (enemy.shield + gain).min(enemy.max_shield);
+                        if gain.is_finite() && gain > 0.0 {
+                            enemy.shield = (enemy.shield.max(0.0) + gain).min(enemy.max_shield);
+                        }
                     }
                 }
             }
@@ -2622,7 +2776,33 @@ impl WorldEncounterDirector {
 
             let shape = snapshot.collision_shape();
             let profile = snapshot.archetype.combat_profile();
-            let mut next = snapshot;
+            let mut next = snapshot.clone();
+            if !next.location.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            if !next.yaw_deg.is_finite() {
+                next.yaw_deg = 0.0;
+            }
+            if !next.grounded_z.is_finite() {
+                next.grounded_z = next.location[2];
+            }
+            if !next.phaselock_base_z.is_finite() {
+                next.phaselock_base_z = next.grounded_z;
+            }
+            if !next.phaselock_hover_lift_uu.is_finite() || next.phaselock_hover_lift_uu < 0.0 {
+                next.phaselock_hover_lift_uu = 0.0;
+            }
+            for c in &mut next.knockback_velocity_uu_s {
+                if !c.is_finite() {
+                    *c = 0.0;
+                }
+            }
+            if !next.vertical_velocity_uu_s.is_finite() {
+                next.vertical_velocity_uu_s = 0.0;
+            }
+            if !next.shield_stagger_accum_frac.is_finite() || next.shield_stagger_accum_frac < 0.0 {
+                next.shield_stagger_accum_frac = 0.0;
+            }
             next.behavior_hooks.tick_cooldowns(dt_sec);
             next.anim_elapsed_sec = if next.anim_elapsed_sec.is_finite() {
                 (next.anim_elapsed_sec.max(0.0) + dt_sec) % 3600.0
@@ -2631,17 +2811,22 @@ impl WorldEncounterDirector {
             };
             let mut cd_rate = if next.enraged { 1.33 } else { 1.0 };
             if next.is_cryo_slowed() {
-                let slow = next.cryo_slow_factor.clamp(0.0, 0.75);
+                let slow_raw = if next.cryo_slow_factor.is_finite() {
+                    next.cryo_slow_factor
+                } else {
+                    0.0
+                };
+                let slow = slow_raw.clamp(0.0, 0.75);
                 cd_rate *= 1.0 - slow;
             }
-            next.attack_cooldown_sec = (next.attack_cooldown_sec - dt_sec * cd_rate).max(0.0);
-            next.boulder_cooldown_sec = (next.boulder_cooldown_sec - dt_sec * cd_rate).max(0.0);
-            next.leap_cooldown_sec = (next.leap_cooldown_sec - dt_sec * cd_rate).max(0.0);
-            next.boom_cannon_cooldown_sec = (next.boom_cannon_cooldown_sec - dt_sec * cd_rate).max(0.0);
-            next.grenade_cooldown_sec = (next.grenade_cooldown_sec - dt_sec * cd_rate).max(0.0);
-            next.stagger_immunity_sec = (next.stagger_immunity_sec - dt_sec).max(0.0);
-            next.shield_expose_remaining_sec = (next.shield_expose_remaining_sec - dt_sec).max(0.0);
-            next.leash_reaggro_grace_sec = (next.leash_reaggro_grace_sec - dt_sec).max(0.0);
+            next.attack_cooldown_sec = decay_timer(next.attack_cooldown_sec, dt_sec * cd_rate);
+            next.boulder_cooldown_sec = decay_timer(next.boulder_cooldown_sec, dt_sec * cd_rate);
+            next.leap_cooldown_sec = decay_timer(next.leap_cooldown_sec, dt_sec * cd_rate);
+            next.boom_cannon_cooldown_sec = decay_timer(next.boom_cannon_cooldown_sec, dt_sec * cd_rate);
+            next.grenade_cooldown_sec = decay_timer(next.grenade_cooldown_sec, dt_sec * cd_rate);
+            next.stagger_immunity_sec = decay_timer(next.stagger_immunity_sec, dt_sec);
+            next.shield_expose_remaining_sec = decay_timer(next.shield_expose_remaining_sec, dt_sec);
+            next.leash_reaggro_grace_sec = decay_timer(next.leash_reaggro_grace_sec, dt_sec);
             // Suicide Psycho live-grenade proximity fuse arming & detonation (`UNVERIFIED` host stand-in).
             if next.subtype == FirstHourEnemySubtype::SuicidePsycho && !next.is_phaselocked() {
                 let d_player = dist_3d(next.location, player_location);
@@ -2661,11 +2846,18 @@ impl WorldEncounterDirector {
                             0.0
                         };
                         if fuse.remaining_fuse_sec <= 0.0 {
-                            detonate_now = Some((
-                                fuse.blast_radius_uu,
-                                (next.attack_damage() * SUICIDE_PSYCHO_BLAST_DAMAGE_MULT).max(10.0),
-                                next.effective_attack_element(),
-                            ));
+                            let safe_r = if fuse.blast_radius_uu.is_finite() && fuse.blast_radius_uu > 0.0 {
+                                fuse.blast_radius_uu
+                            } else {
+                                SUICIDE_PSYCHO_BLAST_RADIUS_UU
+                            };
+                            let base_dmg = next.attack_damage();
+                            let safe_dmg = if base_dmg.is_finite() {
+                                (base_dmg * SUICIDE_PSYCHO_BLAST_DAMAGE_MULT).max(10.0)
+                            } else {
+                                10.0
+                            };
+                            detonate_now = Some((safe_r, safe_dmg, next.effective_attack_element()));
                         }
                     }
                 }
@@ -2704,8 +2896,17 @@ impl WorldEncounterDirector {
                 }
             }
             if let Some(ref mut ts) = next.technical_state {
-                ts.mg_burst_cooldown_sec = (ts.mg_burst_cooldown_sec - dt_sec * cd_rate).max(0.0);
-                ts.volley_cooldown_sec = (ts.volley_cooldown_sec - dt_sec * cd_rate).max(0.0);
+                ts.mg_burst_cooldown_sec = decay_timer(ts.mg_burst_cooldown_sec, dt_sec * cd_rate);
+                ts.volley_cooldown_sec = decay_timer(ts.volley_cooldown_sec, dt_sec * cd_rate);
+                if !ts.orbit_switch_timer_sec.is_finite() {
+                    ts.orbit_switch_timer_sec = 0.0;
+                }
+                if !ts.rocket_interval_sec.is_finite() {
+                    ts.rocket_interval_sec = 0.0;
+                }
+                if !ts.vulnerable_remaining_sec.is_finite() {
+                    ts.vulnerable_remaining_sec = 0.0;
+                }
             }
             // Boom Big Bertha dismount triggers: same-encounter Bewm defeated OR close turret pressure while damaged (`UNVERIFIED`).
             if next.boom_turret_mounted && next.subtype == FirstHourEnemySubtype::BoomTurret {
@@ -2746,36 +2947,41 @@ impl WorldEncounterDirector {
             let flynt_base_attack_dmg = next.attack_damage();
             let mut flynt_entered_cooldown = false;
             if let Some(ref mut fs) = next.flynt_state {
-                fs.charge_shockwave_cooldown_sec = (fs.charge_shockwave_cooldown_sec - dt_sec).max(0.0);
+                fs.charge_shockwave_cooldown_sec = decay_timer(fs.charge_shockwave_cooldown_sec, dt_sec);
+                if !fs.aura_tick_accum_sec.is_finite() || fs.aura_tick_accum_sec < 0.0 {
+                    fs.aura_tick_accum_sec = 0.0;
+                }
                 if next.state != WorldEnemyAiState::Idle && next.state != WorldEnemyAiState::LeashReturn {
                     fs.engaged_sec = if fs.engaged_sec.is_finite() {
-                        (fs.engaged_sec + dt_sec).min(1.0e6)
+                        (fs.engaged_sec.max(0.0) + dt_sec).min(1.0e6)
                     } else {
                         dt_sec
                     };
                 }
                 match fs.phase {
                     FlyntPhase::FlameCloakActive => {
-                        fs.cloak_remaining_sec = (fs.cloak_remaining_sec - dt_sec).max(0.0);
+                        fs.cloak_remaining_sec = decay_timer(fs.cloak_remaining_sec, dt_sec);
                         // Active incendiary DoT aura hurts players standing too close (`<= 260 uu`; `UNVERIFIED`).
                         let aura_dist = dist_3d(next.location, player_location);
                         if aura_dist <= FLYNT_FLAME_AURA_RADIUS_UU {
-                            fs.aura_tick_accum_sec += dt_sec;
+                            fs.aura_tick_accum_sec = (fs.aura_tick_accum_sec + dt_sec).min(FLYNT_FLAME_AURA_TICK_SEC * 2.0);
                             if fs.aura_tick_accum_sec >= FLYNT_FLAME_AURA_TICK_SEC {
                                 fs.aura_tick_accum_sec -= FLYNT_FLAME_AURA_TICK_SEC;
-                                let aura_dmg = (flynt_base_attack_dmg * 0.30).max(6.0);
+                                let aura_dmg = if flynt_base_attack_dmg.is_finite() {
+                                    (flynt_base_attack_dmg * 0.30).max(6.0)
+                                } else {
+                                    6.0
+                                };
                                 report.player_melee_damage += aura_dmg;
-                                report.melee_hits.push(EnemyMeleeHit {
-                                    attacker_id: next.entity_id,
-                                    archetype: next.archetype,
-                                    origin: [
-                                        next.location[0] as f32,
-                                        next.location[1] as f32,
-                                        next.location[2] as f32,
-                                    ],
-                                    damage: aura_dmg,
-                                    element: Some(ElementalDotKind::Fire),
-                                });
+                                if let Some(origin) = finite_pos_f32(next.location) {
+                                    report.melee_hits.push(EnemyMeleeHit {
+                                        attacker_id: next.entity_id,
+                                        archetype: next.archetype,
+                                        origin,
+                                        damage: aura_dmg,
+                                        element: Some(ElementalDotKind::Fire),
+                                    });
+                                }
                             }
                         } else {
                             fs.aura_tick_accum_sec = 0.0;
@@ -2792,7 +2998,7 @@ impl WorldEncounterDirector {
                         }
                     }
                     FlyntPhase::FlameCloakCooldownVulnerable => {
-                        fs.cloak_cooldown_sec = (fs.cloak_cooldown_sec - dt_sec).max(0.0);
+                        fs.cloak_cooldown_sec = decay_timer(fs.cloak_cooldown_sec, dt_sec);
                         if fs.cloak_cooldown_sec <= 0.0 {
                             fs.phase = FlyntPhase::NormalCombat;
                         }
@@ -2821,8 +3027,11 @@ impl WorldEncounterDirector {
                     .bark_coordinator
                     .try_emit(&next, EnemyCombatBarkKind::BossPhaseShift, false);
             }
-            if next.cryo_slow_remaining_sec > 0.0 {
-                next.cryo_slow_remaining_sec = (next.cryo_slow_remaining_sec - dt_sec).max(0.0);
+            if !next.cryo_slow_remaining_sec.is_finite() || next.cryo_slow_remaining_sec <= 0.0 {
+                next.cryo_slow_remaining_sec = 0.0;
+                next.cryo_slow_factor = 0.0;
+            } else {
+                next.cryo_slow_remaining_sec = decay_timer(next.cryo_slow_remaining_sec, dt_sec);
                 if next.cryo_slow_remaining_sec <= 0.0 {
                     next.cryo_slow_factor = 0.0;
                 }
@@ -2835,9 +3044,13 @@ impl WorldEncounterDirector {
             }
 
             // 3a. Active Phaselock: freeze attacks & horizontal locomotion, smoothly lift enemy, skip floor snap.
-            if next.phaselock_remaining_sec > 0.0 {
-                next.phaselock_remaining_sec -= dt_sec;
-                next.phaselock_elapsed_sec += dt_sec;
+            if next.phaselock_remaining_sec.is_finite() && next.phaselock_remaining_sec > 0.0 {
+                next.phaselock_remaining_sec = decay_timer(next.phaselock_remaining_sec, dt_sec);
+                next.phaselock_elapsed_sec = if next.phaselock_elapsed_sec.is_finite() {
+                    (next.phaselock_elapsed_sec.max(0.0) + dt_sec).min(3_600.0)
+                } else {
+                    dt_sec
+                };
                 if next.phaselock_remaining_sec > 0.0 {
                     let u = (f64::from(next.phaselock_elapsed_sec) / f64::from(PHASELOCK_LIFT_RISE_DURATION_SEC))
                         .clamp(0.0, 1.0);
@@ -2850,7 +3063,7 @@ impl WorldEncounterDirector {
                         if !up_hit.start_solid && up_hit.end[2].is_finite() {
                             next.location = up_hit.end;
                         }
-                    } else {
+                    } else if desired_z.is_finite() {
                         next.location[2] = desired_z;
                     }
                     next.knockback_velocity_uu_s = [0.0; 3];
@@ -2873,9 +3086,18 @@ impl WorldEncounterDirector {
                 if next.location[2] > next.phaselock_base_z + 1e-3 {
                     next.airborne = true;
                 }
+                reset_technical_phase_to_orbit(&mut next);
                 next.combat_action = EnemyCombatAction::Approaching;
                 next.cover_peeking = true;
                 next.cover_peek_timer_sec = BL2_BANDIT_COVER_FIRE_MIN_SEC;
+            } else if !next.phaselock_remaining_sec.is_finite() {
+                next.phaselock_remaining_sec = 0.0;
+                next.phaselock_elapsed_sec = 0.0;
+                next.phaselock_hover_lift_uu = 0.0;
+                reset_technical_phase_to_orbit(&mut next);
+                if matches!(next.combat_action, EnemyCombatAction::Phaselocked) {
+                    next.combat_action = EnemyCombatAction::Approaching;
+                }
             }
 
             // Ensure non-embedded start on floor brushes before horizontal traces when collision is supplied.
@@ -2997,6 +3219,8 @@ impl WorldEncounterDirector {
                         next.patrol_wait_sec = 0.0;
                         next.reload_remaining_sec = 0.0;
                         next.mag_rounds_remaining = next.mag_capacity;
+                        reset_technical_phase_to_orbit(&mut next);
+                        reset_flynt_phase_on_leash(&mut next);
                     } else if let Some(world) = collision {
                         let step_dist = (speed * dt_f64).min(horiz_home);
                         if let Some((ux, uy)) = unit_dir_2d(next.location, next.home_location) {
@@ -3020,14 +3244,19 @@ impl WorldEncounterDirector {
                         next.yaw_deg = yaw_deg_from_xy(ux, uy);
                         next.combat_action = EnemyCombatAction::Leashing;
                     }
+                } else if !next.stagger_remaining_sec.is_finite() {
+                    next.stagger_remaining_sec = 0.0;
+                    reset_technical_phase_to_orbit(&mut next);
+                    next.combat_action = EnemyCombatAction::Approaching;
                 } else if next.stagger_remaining_sec > 0.0 {
                     // Active stagger / flinch interrupt: hold voluntary movement & attacks until recovery ends.
-                    next.stagger_remaining_sec = (next.stagger_remaining_sec - dt_sec).max(0.0);
+                    next.stagger_remaining_sec = decay_timer(next.stagger_remaining_sec, dt_sec);
                     if next.stagger_remaining_sec > 0.0 {
                         next.combat_action = EnemyCombatAction::Staggered {
                             remaining_sec: next.stagger_remaining_sec,
                         };
                     } else {
+                        reset_technical_phase_to_orbit(&mut next);
                         next.combat_action = EnemyCombatAction::Approaching;
                         next.cover_peeking = true;
                         next.cover_peek_timer_sec = BL2_BANDIT_COVER_FIRE_MIN_SEC;
@@ -3043,7 +3272,7 @@ impl WorldEncounterDirector {
                         if let Some((ux, uy)) = unit_dir_2d(next.location, target) {
                             next.yaw_deg = yaw_deg_from_xy(ux, uy);
                         }
-                        remaining_sec -= dt_sec;
+                        remaining_sec = decay_timer(remaining_sec, dt_sec);
                         if remaining_sec > 0.0 {
                             next.combat_action = EnemyCombatAction::LeapWindup { remaining_sec, target };
                         } else if let Some(raw_arc) = solve_bl2_fixed_speed_arc(
@@ -3346,7 +3575,7 @@ impl WorldEncounterDirector {
                     if let Some((ux, uy)) = unit_dir_2d(next.location, target) {
                         next.yaw_deg = yaw_deg_from_xy(ux, uy);
                     }
-                    remaining_sec -= dt_sec;
+                    remaining_sec = decay_timer(remaining_sec, dt_sec);
                     if remaining_sec > 0.0 {
                         next.combat_action = EnemyCombatAction::CannonTelegraph {
                             remaining_sec,
@@ -3407,7 +3636,7 @@ impl WorldEncounterDirector {
                     if let Some((ux, uy)) = unit_dir_2d(next.location, target) {
                         next.yaw_deg = yaw_deg_from_xy(ux, uy);
                     }
-                    remaining_sec -= dt_sec;
+                    remaining_sec = decay_timer(remaining_sec, dt_sec);
                     if remaining_sec > 0.0 {
                         next.combat_action = EnemyCombatAction::GrenadeWindup {
                             remaining_sec,
@@ -3486,7 +3715,7 @@ impl WorldEncounterDirector {
                         }
                     }
                     let post_dist = dist_3d(next.location, player_location);
-                    remaining_sec -= dt_sec;
+                    remaining_sec = decay_timer(remaining_sec, dt_sec);
                     let shock_ready = next
                         .flynt_state
                         .is_some_and(|fs| fs.charge_shockwave_cooldown_sec <= 0.0);
@@ -3527,7 +3756,7 @@ impl WorldEncounterDirector {
                     if let Some((ux, uy)) = unit_dir_2d(next.location, target) {
                         next.yaw_deg = yaw_deg_from_xy(ux, uy);
                     }
-                    remaining_sec -= dt_sec;
+                    remaining_sec = decay_timer(remaining_sec, dt_sec);
                     if remaining_sec > 0.0 {
                         next.combat_action = EnemyCombatAction::TechnicalVolleyTelegraph {
                             remaining_sec,
@@ -3545,7 +3774,7 @@ impl WorldEncounterDirector {
                     }
                 } else if let EnemyCombatAction::TechnicalVulnerable { mut remaining_sec } = next.combat_action {
                     // Bandit Technical post-volley vulnerable overheat/reload window (`UNVERIFIED`).
-                    remaining_sec -= dt_sec;
+                    remaining_sec = decay_timer(remaining_sec, dt_sec);
                     if let Some(ref mut ts) = next.technical_state {
                         ts.vulnerable_remaining_sec = remaining_sec.max(0.0);
                     }
@@ -3583,7 +3812,7 @@ impl WorldEncounterDirector {
                             next.location[1] += delta_xy[1];
                         }
                     }
-                    remaining_sec -= dt_sec;
+                    remaining_sec = decay_timer(remaining_sec, dt_sec);
                     next.reload_remaining_sec = remaining_sec.max(0.0);
                     if remaining_sec > 0.0 {
                         next.combat_action = EnemyCombatAction::ReloadingInCover {
@@ -3607,7 +3836,7 @@ impl WorldEncounterDirector {
                     if let Some((ux, uy)) = unit_dir_2d(next.location, player_location) {
                         next.yaw_deg = yaw_deg_from_xy(ux, uy);
                     }
-                    remaining_sec -= dt_sec;
+                    remaining_sec = decay_timer(remaining_sec, dt_sec);
                     if remaining_sec > 0.0 {
                         next.combat_action = EnemyCombatAction::MeleeRecovery { remaining_sec };
                     } else {
@@ -3717,7 +3946,7 @@ impl WorldEncounterDirector {
                                     next.last_known_player_pos = Some(player_location);
                                 }
                                 let cur_dist = dist_3d(next.location, player_location);
-                                remaining_sec -= dt_sec;
+                                remaining_sec = decay_timer(remaining_sec, dt_sec);
                                 if remaining_sec <= 0.0 {
                                     if post_los && cur_dist <= attack_range * 1.15 {
                                         let dmg = next.attack_damage();
@@ -4250,8 +4479,16 @@ impl WorldEncounterDirector {
                                 match tech_phase {
                                     TechnicalRaiderPhase::VolleyFiring => {
                                         if let Some(ref mut ts_mut) = next.technical_state {
-                                            ts_mut.rocket_interval_sec -= dt_sec;
-                                            if ts_mut.rockets_remaining > 0 && ts_mut.rocket_interval_sec <= 0.0 {
+                                            ts_mut.rocket_interval_sec = decay_timer(ts_mut.rocket_interval_sec, dt_sec);
+                                            if ts_mut.rockets_remaining == 0 {
+                                                // Defensive anti-softlock recovery if VolleyFiring ever reaches 0 rockets.
+                                                ts_mut.phase = TechnicalRaiderPhase::VulnerableCooldown;
+                                                ts_mut.vulnerable_remaining_sec = TECHNICAL_VULNERABLE_WINDOW_SEC;
+                                                ts_mut.volley_cooldown_sec = TECHNICAL_VOLLEY_COOLDOWN_SEC;
+                                                next.combat_action = EnemyCombatAction::TechnicalVulnerable {
+                                                    remaining_sec: TECHNICAL_VULNERABLE_WINDOW_SEC,
+                                                };
+                                            } else if ts_mut.rocket_interval_sec <= 0.0 {
                                                 let idx = TECHNICAL_ROCKET_VOLLEY_COUNT
                                                     .saturating_sub(ts_mut.rockets_remaining);
                                                 let spread_yaw = (f64::from(idx) - 1.0) * 0.06;
@@ -4264,29 +4501,38 @@ impl WorldEncounterDirector {
                                                     ];
                                                     let r_speed = TECHNICAL_ROCKET_SPEED_UU_S;
                                                     let flight_t = (dist_3d(muzzle, aim_target) / f64::from(r_speed)) as f32;
-                                                    report.projectiles.push(EnemyProjectileShot {
-                                                        attacker_id: next.entity_id,
-                                                        origin: [muzzle[0] as f32, muzzle[1] as f32, muzzle[2] as f32],
-                                                        direction: [r_dir[0] as f32, r_dir[1] as f32, r_dir[2] as f32],
-                                                        speed_uu: r_speed,
-                                                        initial_velocity: [
-                                                            (r_dir[0] * f64::from(r_speed)) as f32,
-                                                            (r_dir[1] * f64::from(r_speed)) as f32,
-                                                            (r_dir[2] * f64::from(r_speed)) as f32,
-                                                        ],
-                                                        gravity_uu_s2: 0.0,
-                                                        flight_time_sec: flight_t,
-                                                        is_ballistic: false,
-                                                        damage: (tech_attack_dmg * 1.35).max(16.0),
-                                                        element: None,
-                                                        projectile_kind: EnemyProjectileKind::TechnicalRocket,
-                                                        blast_radius_uu: TECHNICAL_ROCKET_BLAST_RADIUS_UU,
-                                                        knockback_speed_uu_s: 380.0,
-                                                        fuse_time_sec: 0.0,
-                                                        mirv_child_count: 0,
-                                                    });
+                                                    if flight_t.is_finite()
+                                                        && r_dir.iter().all(|c| c.is_finite())
+                                                        && let Some(origin) = finite_pos_f32(muzzle)
+                                                    {
+                                                        report.projectiles.push(EnemyProjectileShot {
+                                                            attacker_id: next.entity_id,
+                                                            origin,
+                                                            direction: [r_dir[0] as f32, r_dir[1] as f32, r_dir[2] as f32],
+                                                            speed_uu: r_speed,
+                                                            initial_velocity: [
+                                                                (r_dir[0] * f64::from(r_speed)) as f32,
+                                                                (r_dir[1] * f64::from(r_speed)) as f32,
+                                                                (r_dir[2] * f64::from(r_speed)) as f32,
+                                                            ],
+                                                            gravity_uu_s2: 0.0,
+                                                            flight_time_sec: flight_t,
+                                                            is_ballistic: false,
+                                                            damage: if tech_attack_dmg.is_finite() {
+                                                                (tech_attack_dmg * 1.35).max(16.0)
+                                                            } else {
+                                                                16.0
+                                                            },
+                                                            element: None,
+                                                            projectile_kind: EnemyProjectileKind::TechnicalRocket,
+                                                            blast_radius_uu: TECHNICAL_ROCKET_BLAST_RADIUS_UU,
+                                                            knockback_speed_uu_s: 380.0,
+                                                            fuse_time_sec: 0.0,
+                                                            mirv_child_count: 0,
+                                                        });
+                                                    }
                                                 }
-                                                ts_mut.rockets_remaining -= 1;
+                                                ts_mut.rockets_remaining = ts_mut.rockets_remaining.saturating_sub(1);
                                                 ts_mut.rocket_interval_sec = 0.22;
                                                 if ts_mut.rockets_remaining == 0 {
                                                     ts_mut.phase = TechnicalRaiderPhase::VulnerableCooldown;
@@ -4380,7 +4626,13 @@ impl WorldEncounterDirector {
                                         }
                                     }
                                     TechnicalRaiderPhase::VolleyTelegraph
-                                    | TechnicalRaiderPhase::VulnerableCooldown => {}
+                                    | TechnicalRaiderPhase::VulnerableCooldown => {
+                                        // Anti-softlock recovery: reaching `StrafeCover` while `combat_action` is no
+                                        // longer `TechnicalVolleyTelegraph`/`TechnicalVulnerable` means the phase was
+                                        // orphaned by an interrupt (Phaselock, stagger, or external reset).
+                                        reset_technical_phase_to_orbit(&mut next);
+                                        next.combat_action = EnemyCombatAction::Approaching;
+                                    }
                                 }
                             } else {
                             next.strafe_timer_sec -= dt_sec;
@@ -4900,9 +5152,16 @@ impl WorldEncounterDirector {
                 next.knockback_velocity_uu_s[2] = vz;
             }
 
-            if next.location.iter().all(|c| c.is_finite()) && next.yaw_deg.is_finite() {
-                self.enemies.insert(id, next);
+            if !next.location.iter().all(|c| c.is_finite()) {
+                next.location = snapshot.location;
+                next.knockback_velocity_uu_s = [0.0; 3];
+                next.vertical_velocity_uu_s = 0.0;
+                next.airborne = false;
             }
+            if !next.yaw_deg.is_finite() {
+                next.yaw_deg = 0.0;
+            }
+            self.enemies.insert(id, next);
         }
 
         // 4. Den-shared awareness propagation (live-confirmed `AI_AWARENESS_LIVE.md` sec 2 `WillowAIDenComponent`):
@@ -4922,7 +5181,7 @@ impl WorldEncounterDirector {
                     && alerted_dens.contains(&enemy.spawn_id)
                     && dist_3d(enemy.location, player_location) <= self.leash_range_uu
                 {
-                    enemy.state = if enemy.archetype.is_ranged() {
+                    enemy.state = if enemy.archetype.is_ranged() || enemy.is_bandit_technical() {
                         WorldEnemyAiState::StrafeCover
                     } else {
                         WorldEnemyAiState::RushMelee

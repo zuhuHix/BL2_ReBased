@@ -575,6 +575,29 @@ impl CombatBarkCoordinator {
             }
         }
 
+        // Priority/speaker deduplication under normal throttled combat: avoid queuing duplicate
+        // `(speaker_id, kind)` barks while an identical intent from the same speaker is still pending
+        // drain (e.g. `BossPhaseShift` / `DeathCry` bursts that bypass per-enemy cooldowns). When a
+        // caller explicitly disables both cooldowns (`0.0, 0.0`), preserve raw fill-to-cap behavior
+        // expected by `wave9_ai_combat_juice_e2e` (`UNVERIFIED`).
+        let throttling_enabled =
+            self.global_cooldown_duration_sec > 0.0 || self.per_enemy_cooldown_duration_sec > 0.0;
+        if throttling_enabled
+            && let Some(existing) = self
+                .pending
+                .iter_mut()
+                .find(|p| p.speaker_id == enemy.entity_id && p.kind == kind)
+        {
+            existing.position_uu = position_uu;
+            existing.emitted_at_sim_sec = if self.sim_time_sec.is_finite() {
+                self.sim_time_sec
+            } else {
+                0.0
+            };
+            self.dropped_by_cooldown = self.dropped_by_cooldown.saturating_add(1);
+            return false;
+        }
+
         let voice_profile = EnemyBarkVoiceProfile::for_enemy(enemy);
         let ev = EnemyCombatBarkEvent {
             speaker_id: enemy.entity_id,
@@ -890,11 +913,15 @@ pub fn evaluate_stagger_trigger(
         return None;
     }
     let threshold = max_hp * threshold_frac * slag_scale;
-    if total_damage >= threshold {
-        Some(raw_dur.clamp(BL2_STAGGER_REST_TIME_MIN_SEC, BL2_STAGGER_REST_TIME_MAX_SEC))
-    } else {
-        None
+    if !threshold.is_finite() || total_damage < threshold {
+        return None;
     }
+    let safe_dur = if raw_dur.is_finite() && raw_dur > 0.0 {
+        raw_dur
+    } else {
+        BL2_STAGGER_REST_TIME_MIN_SEC
+    };
+    Some(safe_dur.clamp(BL2_STAGGER_REST_TIME_MIN_SEC, BL2_STAGGER_REST_TIME_MAX_SEC))
 }
 
 /// Single-call stagger eligibility helper combining alive/phaselock/immunity/mid-leap guards with
@@ -947,10 +974,19 @@ pub(super) fn interrupt_enemy_for_stagger(
         enemy.airborne = true;
         enemy.vertical_velocity_uu_s = enemy.vertical_velocity_uu_s.min(0.0);
     }
-    if matches!(enemy.combat_action, EnemyCombatAction::TechnicalVolleyTelegraph { .. })
-        && let Some(ref mut ts) = enemy.technical_state
+    if (matches!(
+        enemy.combat_action,
+        EnemyCombatAction::TechnicalVolleyTelegraph { .. } | EnemyCombatAction::TechnicalVulnerable { .. }
+    ) || enemy.technical_state.as_ref().is_some_and(|ts| {
+        matches!(
+            ts.phase,
+            TechnicalRaiderPhase::VolleyTelegraph | TechnicalRaiderPhase::VulnerableCooldown
+        )
+    })) && let Some(ref mut ts) = enemy.technical_state
     {
         ts.phase = TechnicalRaiderPhase::OrbitStrafe;
+        ts.rockets_remaining = 0;
+        ts.vulnerable_remaining_sec = 0.0;
     }
     enemy.stagger_remaining_sec = dur;
     enemy.stagger_immunity_sec = imm;
