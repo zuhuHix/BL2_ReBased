@@ -308,6 +308,61 @@ impl VfxElement {
     }
 }
 
+/// Distinct elemental death FX profile for killed enemies (**UNVERIFIED** clean-room host
+/// visual approximation; Borderlands 2's death particle archetypes and dissolve timings are not
+/// read here, AGENTS.md rule 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ElementalDeathKind {
+    /// Rising orange/charcoal embers, soot scorch puff, and warm ember ring.
+    IncendiaryAsh,
+    /// Jagged cyan electric arcs, blue-white ozone flash, and shock ring.
+    ShockElectrocute,
+    /// Bubbling neon-green acid vapor, low puddle mist, and sputtering acid droplets.
+    CorrosiveMelt,
+    /// Violet crystalline slag shatter shards, dark-purple smoke, and violet ring.
+    SlagShatter,
+    /// Warm blast flash, heavy debris smoke, and explosive shrapnel burst.
+    ExplosiveGib,
+}
+
+impl ElementalDeathKind {
+    /// Maps this death FX kind to its base [`VfxElement`].
+    pub const fn to_vfx_element(self) -> VfxElement {
+        match self {
+            ElementalDeathKind::IncendiaryAsh => VfxElement::Fire,
+            ElementalDeathKind::ShockElectrocute => VfxElement::Shock,
+            ElementalDeathKind::CorrosiveMelt => VfxElement::Corrosive,
+            ElementalDeathKind::SlagShatter => VfxElement::Slag,
+            ElementalDeathKind::ExplosiveGib => VfxElement::Explosive,
+        }
+    }
+
+    /// Host dissolve duration in seconds (`1.1..=1.6 s`, **UNVERIFIED** clean-room approximation).
+    pub const fn dissolve_duration_sec(self) -> f32 {
+        match self {
+            ElementalDeathKind::IncendiaryAsh => 1.45,
+            ElementalDeathKind::ShockElectrocute => 1.25,
+            ElementalDeathKind::CorrosiveMelt => 1.60,
+            ElementalDeathKind::SlagShatter => 1.35,
+            ElementalDeathKind::ExplosiveGib => 1.10,
+        }
+    }
+
+    /// Per-element emissive rim tint (linear RGB, **UNVERIFIED** clean-room host palette).
+    pub const fn rim_color_rgb(self) -> [f32; 3] {
+        match self {
+            ElementalDeathKind::IncendiaryAsh => [3.20, 0.95, 0.18],
+            ElementalDeathKind::ShockElectrocute => [0.35, 2.35, 3.80],
+            ElementalDeathKind::CorrosiveMelt => [0.85, 3.10, 0.22],
+            ElementalDeathKind::SlagShatter => [2.10, 0.35, 3.45],
+            ElementalDeathKind::ExplosiveGib => [3.50, 1.85, 0.32],
+        }
+    }
+}
+
+/// Alias naming [`VfxState`] as a bounded VFX pool for Wave 14+ callers.
+pub type VfxPool = VfxState;
+
 /// Returns the HDR linear RGB palette for `element` (**UNVERIFIED** host palette).
 pub const fn element_color_rgb(element: VfxElement) -> [f32; 3] {
     element.element_color_rgb()
@@ -3276,6 +3331,196 @@ impl VfxState {
                 age: 0.0,
                 duration: dur,
             });
+        }
+        true
+    }
+
+    /// Spawns a distinct, bounded elemental death FX burst for a killed enemy at `origin`
+    /// scaled by `scale` (**UNVERIFIED** clean-room host timings, palettes, and particle counts).
+    ///
+    /// Strictly enforces pool caps via internal `push_*` helpers and rejects non-finite `origin`,
+    /// non-finite `scale`, or `scale <= 0.0` (`false`).
+    pub fn spawn_elemental_death_fx(
+        &mut self,
+        origin: [f32; 3],
+        kind: ElementalDeathKind,
+        scale: f32,
+    ) -> bool {
+        if !is_finite_3(origin) || !scale.is_finite() || scale <= 0.0 {
+            return false;
+        }
+        let s = scale.clamp(0.25, 4.0);
+        let up = [0.0, 0.0, 1.0];
+        let (t1, t2) = orthonormal_basis(up);
+
+        match kind {
+            ElementalDeathKind::IncendiaryAsh => {
+                let ember = [3.40, 1.05, 0.18];
+                let hot = [3.85, 1.95, 0.42];
+                let charcoal = [0.16, 0.12, 0.10];
+                let soot = [0.34, 0.18, 0.11];
+                self.push_burst_ring_shaped(
+                    origin, 95.0 * s, ember, 0.42, false, SHAPE_NOVA_RING, Some([0.0, 0.0, 1.0]),
+                );
+                self.emit_spark_cone_spec(
+                    origin, up, t1, t2,
+                    SparkConeSpec {
+                        count: 14, colors: [ember, hot], elev_range: (0.25, 0.96),
+                        speed_range: (75.0 * f64::from(s), 195.0 * f64::from(s)),
+                        half_size_range: (3.2 * s, 6.2 * s), dur_range: (0.45, 0.92),
+                    },
+                );
+                self.emit_alpha_cone_spec(
+                    origin, up, t1, t2,
+                    AlphaConeSpec {
+                        count: 10, shape: SHAPE_SMOKE_WISP, colors: [charcoal, soot],
+                        elev_range: (0.45, 0.98),
+                        speed_range: (38.0 * f64::from(s), 92.0 * f64::from(s)),
+                        gravity_z: -55.0, drag: 1.6,
+                        start_sz_range: (12.0 * s, 20.0 * s), end_sz_range: (30.0 * s, 48.0 * s),
+                        base_alpha: 0.58, spin_range: 1.8, dur_range: (0.65, 1.25),
+                    },
+                );
+            }
+            ElementalDeathKind::ShockElectrocute => {
+                let cyan = [0.30, 2.35, 3.85];
+                let ozone = [0.85, 3.10, 4.00];
+                self.push_spark(SparkEffect {
+                    position: origin, velocity: [0.0, 0.0, 8.0], half_size: 26.0 * s,
+                    color: ozone, shape: SHAPE_BEACON_FLARE, age: 0.0, duration: 0.22,
+                });
+                self.push_burst_ring_shaped(
+                    origin, 110.0 * s, cyan, 0.30, false, SHAPE_SHIELD_RING, Some([0.0, 0.0, 1.0]),
+                );
+                let arc_reach = f64::from((92.0 * s).clamp(24.0, 320.0));
+                for i in 0..8usize {
+                    let az = (i as f64 / 8.0) * std::f64::consts::TAU
+                        + f64::from(self.next_unit()) * 0.45;
+                    let elev = -0.25 + f64::from(self.next_unit()) * 1.10;
+                    let (sa, ca) = (sin_f64(az), cos_f64(az));
+                    let (se, ce) = (sin_f64(elev), cos_f64(elev));
+                    let reach = arc_reach * (0.60 + f64::from(self.next_unit()) * 0.55);
+                    let end = [
+                        (f64::from(origin[0]) + ca * ce * reach) as f32,
+                        (f64::from(origin[1]) + sa * ce * reach) as f32,
+                        (f64::from(origin[2]) + se * reach) as f32,
+                    ];
+                    let color = if i % 2 == 0 { cyan } else { ozone };
+                    let phase_seed = self.next_unit() * std::f32::consts::TAU;
+                    self.push_tendril(TendrilArcEffect {
+                        mode: TendrilMode::StaticArc, start: origin, end,
+                        orbit_radius: 0.0, orbit_angle: 0.0, orbit_speed: 0.0, orbit_tilt: 0.0,
+                        half_width: 2.8 * s, color, shape: SHAPE_SHOCK_ARC,
+                        phase_seed, age: 0.0, duration: 0.28,
+                    });
+                }
+                self.emit_spark_cone_spec(
+                    origin, up, t1, t2,
+                    SparkConeSpec {
+                        count: 10, colors: [cyan, ozone], elev_range: (-0.15, 0.90),
+                        speed_range: (110.0 * f64::from(s), 260.0 * f64::from(s)),
+                        half_size_range: (2.0 * s, 3.8 * s), dur_range: (0.18, 0.36),
+                    },
+                );
+            }
+            ElementalDeathKind::CorrosiveMelt => {
+                let acid = [0.85, 3.20, 0.24];
+                let mist = [0.38, 1.35, 0.14];
+                self.push_burst_ring_shaped(
+                    origin, 105.0 * s, acid, 0.55, false, SHAPE_ACID_CLOUD, Some([0.0, 0.0, 1.0]),
+                );
+                self.emit_alpha_cone_spec(
+                    origin, up, t1, t2,
+                    AlphaConeSpec {
+                        count: 12, shape: SHAPE_SMOKE_WISP, colors: [acid, mist],
+                        elev_range: (0.12, 0.85),
+                        speed_range: (28.0 * f64::from(s), 86.0 * f64::from(s)),
+                        gravity_z: -24.0, drag: 1.9,
+                        start_sz_range: (14.0 * s, 22.0 * s), end_sz_range: (32.0 * s, 52.0 * s),
+                        base_alpha: 0.54, spin_range: 1.4, dur_range: (0.75, 1.45),
+                    },
+                );
+                self.emit_alpha_cone_spec(
+                    origin, up, t1, t2,
+                    AlphaConeSpec {
+                        count: 8, shape: SHAPE_DRIP, colors: [acid, [1.45, 3.45, 0.42]],
+                        elev_range: (0.20, 0.88),
+                        speed_range: (65.0 * f64::from(s), 155.0 * f64::from(s)),
+                        gravity_z: 220.0, drag: 0.6,
+                        start_sz_range: (2.6 * s, 4.4 * s), end_sz_range: (1.6 * s, 2.8 * s),
+                        base_alpha: 0.82, spin_range: 0.8, dur_range: (0.42, 0.78),
+                    },
+                );
+            }
+            ElementalDeathKind::SlagShatter => {
+                let violet = [2.15, 0.38, 3.55];
+                let crystal = [2.95, 0.72, 3.95];
+                let dark_smoke = [0.22, 0.08, 0.30];
+                self.push_burst_ring_shaped(
+                    origin, 108.0 * s, violet, 0.36, false, SHAPE_NOVA_RING, Some([0.0, 0.0, 1.0]),
+                );
+                self.emit_spark_cone_spec(
+                    origin, up, t1, t2,
+                    SparkConeSpec {
+                        count: 16, colors: [violet, crystal], elev_range: (0.05, 0.92),
+                        speed_range: (120.0 * f64::from(s), 290.0 * f64::from(s)),
+                        half_size_range: (3.2 * s, 6.4 * s), dur_range: (0.34, 0.68),
+                    },
+                );
+                // Crystalline shard accents riding outward.
+                for i in 0..6usize {
+                    let az = (i as f64 / 6.0) * std::f64::consts::TAU
+                        + f64::from(self.next_unit()) * 0.55;
+                    let (sa, ca) = (sin_f64(az), cos_f64(az));
+                    let spd = 95.0 * f64::from(s) + f64::from(self.next_unit()) * 110.0 * f64::from(s);
+                    let vz = (85.0 + self.next_unit() * 95.0) * s;
+                    let half_size = (4.6 + self.next_unit() * 2.8) * s;
+                    let duration = 0.45 + self.next_unit() * 0.25;
+                    self.push_spark(SparkEffect {
+                        position: origin, velocity: [(ca * spd) as f32, (sa * spd) as f32, vz],
+                        half_size,
+                        color: if i % 2 == 0 { crystal } else { violet },
+                        shape: SHAPE_SLAG_CRYSTAL, age: 0.0, duration,
+                    });
+                }
+                self.emit_alpha_cone_spec(
+                    origin, up, t1, t2,
+                    AlphaConeSpec {
+                        count: 8, shape: SHAPE_SMOKE_WISP, colors: [dark_smoke, [0.42, 0.14, 0.56]],
+                        elev_range: (0.18, 0.85),
+                        speed_range: (36.0 * f64::from(s), 94.0 * f64::from(s)),
+                        gravity_z: -28.0, drag: 1.7,
+                        start_sz_range: (12.0 * s, 20.0 * s), end_sz_range: (30.0 * s, 46.0 * s),
+                        base_alpha: 0.56, spin_range: 1.5, dur_range: (0.60, 1.18),
+                    },
+                );
+            }
+            ElementalDeathKind::ExplosiveGib => {
+                let blast = [3.65, 2.25, 0.36];
+                let hot = [3.95, 2.85, 0.72];
+                let debris_smoke = [0.28, 0.22, 0.18];
+                let _ = self.spawn_muzzle_flash(origin, 34.0 * s);
+                self.push_burst_ring(origin, 130.0 * s, blast, 0.36, false);
+                self.emit_spark_cone_spec(
+                    origin, up, t1, t2,
+                    SparkConeSpec {
+                        count: 14, colors: [blast, hot], elev_range: (-0.10, 0.90),
+                        speed_range: (140.0 * f64::from(s), 320.0 * f64::from(s)),
+                        half_size_range: (2.8 * s, 5.4 * s), dur_range: (0.26, 0.54),
+                    },
+                );
+                self.emit_alpha_cone_spec(
+                    origin, up, t1, t2,
+                    AlphaConeSpec {
+                        count: 10, shape: SHAPE_SMOKE_WISP, colors: [debris_smoke, [0.44, 0.30, 0.18]],
+                        elev_range: (0.15, 0.92),
+                        speed_range: (48.0 * f64::from(s), 130.0 * f64::from(s)),
+                        gravity_z: -42.0, drag: 1.6,
+                        start_sz_range: (14.0 * s, 24.0 * s), end_sz_range: (36.0 * s, 58.0 * s),
+                        base_alpha: 0.64, spin_range: 2.0, dur_range: (0.55, 1.15),
+                    },
+                );
+            }
         }
         true
     }

@@ -54,7 +54,7 @@ use crate::early_campaign::{
 };
 use crate::frame::{Affine, Mat4, Placement, ToEngine};
 use crate::render::Lighting;
-pub use crate::vfx::EyeSpotlightConeVisual;
+pub use crate::vfx::{ElementalDeathKind, EyeSpotlightConeVisual};
 
 /// Maximum active story actors prepared and drawn in a single frame (sized to carry Sanctuary's
 /// full named NPC cast + Firing Range Target Dummy + street citizens + Resistance patrols while
@@ -1189,6 +1189,277 @@ impl StatusEffectVisual {
             [0.0; 4]
         };
         (status_tint, fresnel_rim)
+    }
+}
+
+const DISSOLVE_MIN_SEC: f32 = 0.25;
+const DISSOLVE_MAX_SEC: f32 = 6.0;
+const DISSOLVE_RIM_PEAK_P: f32 = 0.35;
+const DISSOLVE_FADE_START_P: f32 = 0.45;
+const DISSOLVE_MAX_DT_SEC: f32 = 10.0;
+const DISSOLVE_MAX_RGB: f32 = 16.0;
+const HIT_REACTION_MAX_DECAY: f32 = 64.0;
+const HIT_REACTION_NORMAL_FLINCH: f32 = 0.60;
+
+#[inline]
+fn clamp_finite_01(v: f32) -> f32 {
+    if v.is_finite() { v.clamp(f32::from(0.0), f32::from(1.0)) } else { f32::from(0.0) }
+}
+
+#[inline]
+fn clamp_finite_rgb(c: f32) -> f32 {
+    if c.is_finite() { c.clamp(f32::from(0.0), DISSOLVE_MAX_RGB) } else { f32::from(0.0) }
+}
+
+/// Bounded, `Send` elemental death dissolve visual track ready for Wave 14C live-glue so killed
+/// enemies char, melt, crack, or shatter smoothly over `~1.1–1.6 s` instead of popping out
+/// instantly (**UNVERIFIED** clean-room host timings and rim palette).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ElementalDeathDissolveState {
+    /// Active elemental death style controlling default duration and emissive rim tint.
+    pub kind: ElementalDeathKind,
+    /// Normalized dissolve progress in `0.0..=1.0` (`0.0` = fresh death, `1.0` = fully dissolved).
+    pub progress: f32,
+    /// Total dissolve duration in seconds (defaults to `1.1..=1.6 s` per element).
+    pub duration_sec: f32,
+    /// Elapsed dissolve time in seconds (`0.0..=duration_sec`).
+    pub elapsed_sec: f32,
+    /// Per-element linear HDR emissive rim tint `[r, g, b]`.
+    pub emissive_rim_rgb: [f32; 3],
+    /// Current rim glow intensity in `0.0..=1.0` (flares early and tapers toward completion).
+    pub rim_intensity: f32,
+    /// Final fade-out alpha in `0.0..=1.0` (`1.0` initially, reaching `0.0` at `progress == 1.0`).
+    pub fade_alpha: f32,
+}
+
+impl ElementalDeathDissolveState {
+    /// Starts a new dissolve track for `kind` using its default `~1.1–1.6 s` duration and rim tint.
+    pub fn new(kind: ElementalDeathKind) -> Self {
+        Self::with_duration(kind, kind.dissolve_duration_sec())
+    }
+
+    /// Starts a new dissolve track for `kind` with an explicit finite duration (clamped to `0.25..=6.0 s`).
+    pub fn with_duration(kind: ElementalDeathKind, duration_sec: f32) -> Self {
+        let dur = if duration_sec.is_finite() {
+            duration_sec.clamp(DISSOLVE_MIN_SEC, DISSOLVE_MAX_SEC)
+        } else {
+            kind.dissolve_duration_sec()
+        };
+        let zero = f32::from(0.0);
+        let one = f32::from(1.0);
+        Self {
+            kind,
+            progress: zero,
+            duration_sec: dur,
+            elapsed_sec: zero,
+            emissive_rim_rgb: kind.rim_color_rgb(),
+            rim_intensity: zero,
+            fade_alpha: one,
+        }
+    }
+
+    /// Advances dissolve progress by `dt_sec` seconds (ignoring non-finite or non-positive dt;
+    /// clamping hitch steps to `10.0 s`). Returns `true` when dissolve has completed.
+    pub fn advance(&mut self, dt_sec: f32) -> bool {
+        let zero = f32::from(0.0);
+        let one = f32::from(1.0);
+        if !(dt_sec.is_finite() && dt_sec > zero) {
+            return self.is_complete();
+        }
+        let dur = if self.duration_sec.is_finite() && self.duration_sec >= DISSOLVE_MIN_SEC {
+            self.duration_sec.min(DISSOLVE_MAX_SEC)
+        } else {
+            self.kind.dissolve_duration_sec()
+        };
+        self.duration_sec = dur;
+        let prev = if self.elapsed_sec.is_finite() && self.elapsed_sec > zero { self.elapsed_sec } else { zero };
+        self.elapsed_sec = (prev + dt_sec.min(DISSOLVE_MAX_DT_SEC)).min(dur);
+        let p = (self.elapsed_sec / dur).clamp(zero, one);
+        self.progress = p;
+        // Rim flares quickly up to ~35% progress, then tapers smoothly as the mesh fades out.
+        self.rim_intensity = if p < DISSOLVE_RIM_PEAK_P {
+            (p / DISSOLVE_RIM_PEAK_P).clamp(zero, one)
+        } else {
+            (one - (p - DISSOLVE_RIM_PEAK_P) / (one - DISSOLVE_RIM_PEAK_P)).clamp(zero, one)
+        };
+        // Hold mostly solid during the first half of the elemental char/melt/crack, then fade smoothly.
+        self.fade_alpha = if p <= DISSOLVE_FADE_START_P {
+            one
+        } else {
+            let t = ((p - DISSOLVE_FADE_START_P) / (one - DISSOLVE_FADE_START_P)).clamp(zero, one);
+            one - t * t * (f32::from(3.0) - f32::from(2.0) * t)
+        };
+        self.is_complete()
+    }
+
+    /// Returns `true` once dissolve progress has reached `1.0`.
+    pub fn is_complete(&self) -> bool {
+        self.progress >= f32::from(1.0)
+    }
+
+    /// Sanitizes all fields into finite bounded ranges.
+    pub fn sanitized(self) -> Self {
+        let dur = if self.duration_sec.is_finite() {
+            self.duration_sec.clamp(DISSOLVE_MIN_SEC, DISSOLVE_MAX_SEC)
+        } else {
+            self.kind.dissolve_duration_sec()
+        };
+        let elapsed_sec = if self.elapsed_sec.is_finite() {
+            self.elapsed_sec.clamp(f32::from(0.0), dur)
+        } else {
+            f32::from(0.0)
+        };
+        Self {
+            kind: self.kind,
+            progress: clamp_finite_01(self.progress),
+            duration_sec: dur,
+            elapsed_sec,
+            emissive_rim_rgb: self.emissive_rim_rgb.map(clamp_finite_rgb),
+            rim_intensity: clamp_finite_01(self.rim_intensity),
+            fade_alpha: clamp_finite_01(self.fade_alpha),
+        }
+    }
+
+    /// Returns `(emissive_rim_rgba, fade_alpha)` suitable for GPU uniform upload.
+    pub fn to_dissolve_uniforms(&self) -> ([f32; 4], f32) {
+        let s = self.sanitized();
+        ([s.emissive_rim_rgb[0], s.emissive_rim_rgb[1], s.emissive_rim_rgb[2], s.rim_intensity], s.fade_alpha)
+    }
+}
+
+/// Default decay rate (per second) for normal enemy hit-reaction flash & flinch (`~0.20 s`; **UNVERIFIED**).
+pub const DEFAULT_HIT_REACTION_DECAY_PER_SEC: f32 = 5.0;
+/// Default decay rate (per second) for critical-hit stagger flash & flinch (`~0.30 s`; **UNVERIFIED**).
+pub const DEFAULT_CRIT_STAGGER_DECAY_PER_SEC: f32 = 3.35;
+/// Default warm-white linear HDR flash colour for non-critical hits (**UNVERIFIED** host palette).
+pub const HIT_REACTION_FLASH_RGB: [f32; 3] = [2.40, 2.25, 2.05];
+/// Default golden-white linear HDR flash colour for critical-hit staggers (**UNVERIFIED** host palette).
+pub const HIT_REACTION_CRIT_FLASH_RGB: [f32; 3] = [3.60, 2.65, 0.70];
+
+/// Bounded, `Send` per-enemy directional hit-flinch, crit-stagger impulse, and emissive flash
+/// descriptor ready for Wave 14C live-glue (**UNVERIFIED** clean-room host tuning).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EnemyHitReactionFlash {
+    /// Linear HDR RGB flash tint applied while `flash_intensity > 0.0`.
+    pub flash_rgb: [f32; 3],
+    /// Current emissive flash intensity in `0.0..=1.0`.
+    pub flash_intensity: f32,
+    /// Unit actor-local directional flinch impulse vector (`[0.0; 3]` when idle).
+    pub flinch_dir_local: [f32; 3],
+    /// Current directional flinch / stagger impulse magnitude in `0.0..=1.0`.
+    pub flinch_magnitude: f32,
+    /// True when triggered by a critical hit (stronger flinch, golden tint, slower decay).
+    pub crit_stagger: bool,
+    /// Automatic linear decay rate per second.
+    pub decay_per_sec: f32,
+}
+
+impl Default for EnemyHitReactionFlash {
+    fn default() -> Self {
+        Self::idle()
+    }
+}
+
+impl EnemyHitReactionFlash {
+    /// Strictly inactive idle state (zero flash, zero flinch).
+    pub const fn idle() -> Self {
+        Self {
+            flash_rgb: HIT_REACTION_FLASH_RGB,
+            flash_intensity: 0.0,
+            flinch_dir_local: [0.0; 3],
+            flinch_magnitude: 0.0,
+            crit_stagger: false,
+            decay_per_sec: DEFAULT_HIT_REACTION_DECAY_PER_SEC,
+        }
+    }
+
+    /// Triggers a hit-reaction flash and directional flinch impulse. Non-finite or zero
+    /// `hit_dir_local` safely falls back to `[0.0, 0.0, 0.0]`.
+    pub fn trigger(hit_dir_local: [f32; 3], is_crit: bool, element_tint: Option<[f32; 3]>) -> Self {
+        let len_sq = if hit_dir_local.iter().all(|c| c.is_finite()) {
+            hit_dir_local.iter().map(|&c| f64::from(c) * f64::from(c)).sum::<f64>()
+        } else {
+            f64::from(0.0)
+        };
+        let dir = if len_sq > 1e-8 && len_sq.is_finite() {
+            let inv = f64::from(1.0) / sqrt_f64(len_sq);
+            hit_dir_local.map(|c| (f64::from(c) * inv) as f32)
+        } else {
+            [f32::from(0.0); 3]
+        };
+        let flash_rgb = match element_tint {
+            Some(rgb) => rgb.map(clamp_finite_rgb),
+            None if is_crit => HIT_REACTION_CRIT_FLASH_RGB,
+            None => HIT_REACTION_FLASH_RGB,
+        };
+        Self {
+            flash_rgb,
+            flash_intensity: f32::from(1.0),
+            flinch_dir_local: dir,
+            flinch_magnitude: if is_crit { f32::from(1.0) } else { HIT_REACTION_NORMAL_FLINCH },
+            crit_stagger: is_crit,
+            decay_per_sec: if is_crit {
+                DEFAULT_CRIT_STAGGER_DECAY_PER_SEC
+            } else {
+                DEFAULT_HIT_REACTION_DECAY_PER_SEC
+            },
+        }
+    }
+
+    /// Advances linear decay by `dt_sec` seconds (ignoring non-finite or non-positive dt).
+    pub fn advance(&mut self, dt_sec: f32) {
+        let zero = f32::from(0.0);
+        if !(dt_sec.is_finite() && dt_sec > zero) {
+            return;
+        }
+        let rate = if self.decay_per_sec.is_finite() && self.decay_per_sec > zero {
+            self.decay_per_sec.min(HIT_REACTION_MAX_DECAY)
+        } else {
+            DEFAULT_HIT_REACTION_DECAY_PER_SEC
+        };
+        let step = rate * dt_sec.min(DISSOLVE_MAX_DT_SEC);
+        self.flash_intensity = (self.flash_intensity - step).max(zero);
+        self.flinch_magnitude = (self.flinch_magnitude - step).max(zero);
+        if self.flash_intensity <= zero && self.flinch_magnitude <= zero {
+            self.crit_stagger = false;
+            self.flinch_dir_local = [zero; 3];
+        }
+    }
+
+    /// Returns `true` while either emissive flash or flinch impulse remains active.
+    pub fn is_active(&self) -> bool {
+        let zero = f32::from(0.0);
+        self.flash_intensity > zero || self.flinch_magnitude > zero
+    }
+
+    /// Returns the current actor-local directional flinch offset vector.
+    pub fn flinch_offset(&self) -> [f32; 3] {
+        let s = self.sanitized();
+        s.flinch_dir_local.map(|d| d * s.flinch_magnitude)
+    }
+
+    /// Returns the current emissive RGB boost scaled by `flash_intensity`.
+    pub fn emissive_boost_rgb(&self) -> [f32; 3] {
+        let s = self.sanitized();
+        s.flash_rgb.map(|c| c * s.flash_intensity)
+    }
+
+    /// Sanitizes all fields into finite bounded ranges.
+    pub fn sanitized(self) -> Self {
+        let clamp_dir = |d: f32| if d.is_finite() { d.clamp(-f32::from(1.0), f32::from(1.0)) } else { f32::from(0.0) };
+        let decay_per_sec = if self.decay_per_sec.is_finite() && self.decay_per_sec > f32::from(0.0) {
+            self.decay_per_sec.min(HIT_REACTION_MAX_DECAY)
+        } else {
+            DEFAULT_HIT_REACTION_DECAY_PER_SEC
+        };
+        Self {
+            flash_rgb: self.flash_rgb.map(clamp_finite_rgb),
+            flash_intensity: clamp_finite_01(self.flash_intensity),
+            flinch_dir_local: self.flinch_dir_local.map(clamp_dir),
+            flinch_magnitude: clamp_finite_01(self.flinch_magnitude),
+            crit_stagger: self.crit_stagger,
+            decay_per_sec,
+        }
     }
 }
 
