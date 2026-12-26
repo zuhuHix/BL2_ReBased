@@ -145,12 +145,19 @@ fn cpu_first_hour_four_maps_have_canonical_story_archetypes() {
             "{map} must declare non-empty First-Hour story archetypes"
         );
     }
+    assert_eq!(story_archetypes_for_map("Glacial_P").len(), 4);
+    assert_eq!(story_archetypes_for_map("SouthernShelf_P").len(), 12);
+    assert_eq!(story_archetypes_for_map("Ice_P").len(), 8);
+    assert_eq!(story_archetypes_for_map("Sanctuary_P").len(), 14);
     assert!(story_archetypes_for_map("Glacial_P").contains(&StoryActorArchetype::Claptrap));
     assert!(
         story_archetypes_for_map("Glacial_P").contains(&StoryActorArchetype::BossKnuckleDragger)
     );
     assert!(
         story_archetypes_for_map("SouthernShelf_P").contains(&StoryActorArchetype::SirHammerlock)
+    );
+    assert!(
+        story_archetypes_for_map("SouthernShelf_P").contains(&StoryActorArchetype::BigBertha)
     );
     assert!(story_archetypes_for_map("SouthernShelf_P").contains(&StoryActorArchetype::BossBoom));
     assert!(story_archetypes_for_map("SouthernShelf_P").contains(&StoryActorArchetype::BossBewm));
@@ -406,6 +413,15 @@ fn real_install_four_map_story_cast_sm3_audit_and_wgpu_validation() {
         return;
     };
 
+    let mut total_requested = 0usize;
+    let mut total_loaded = 0usize;
+    let mut total_sm3_archetypes = 0usize;
+    let mut total_bound_sections = 0usize;
+    let mut total_all_sections = 0usize;
+    let mut total_gpu_skin_vf = 0usize;
+    let mut total_fallback_sections = 0usize;
+    let mut big_bertha_verified = false;
+
     for &map_name in FIRST_HOUR_MAPS {
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let archetypes = story_archetypes_for_map(map_name);
@@ -559,6 +575,13 @@ fn real_install_four_map_story_cast_sm3_audit_and_wgpu_validation() {
 
         let stats = layer.sm3_stats();
         let diags = layer.sm3_archetype_diagnostics();
+        total_requested += archetypes.len();
+        total_loaded += layer.loaded_archetype_count();
+        total_sm3_archetypes += stats.sm3_archetypes;
+        total_bound_sections += stats.bound_sections;
+        total_all_sections += stats.total_sections;
+        total_gpu_skin_vf += stats.gpu_skin_vf_sections;
+        total_fallback_sections += stats.fallback_sections;
         eprintln!(
             "[WAVE38 AUDIT {map_name}] requested={} loaded={} prepared={} sm3_archetypes={} bound_sections={}/{} gpu_skin_vf={} fallback_sections={} active_sm3={} active_fallback={}",
             archetypes.len(),
@@ -572,6 +595,13 @@ fn real_install_four_map_story_cast_sm3_audit_and_wgpu_validation() {
             stats.active_sm3_instances,
             stats.active_fallback_instances,
         );
+        assert_eq!(
+            layer.loaded_archetype_count(),
+            archetypes.len(),
+            "{map_name} must load all {}/{} story cast archetypes",
+            archetypes.len(),
+            archetypes.len()
+        );
         for d in &diags {
             eprintln!(
                 "  [{map_name}] {:?}: bound={}/{} gpu_skin_vf={} decoded_tex={}",
@@ -581,6 +611,29 @@ fn real_install_four_map_story_cast_sm3_audit_and_wgpu_validation() {
                 d.gpu_skin_vf_sections,
                 d.decoded_texture_count,
             );
+            if map_name == "SouthernShelf_P" && d.archetype == StoryActorArchetype::BigBertha {
+                big_bertha_verified = true;
+                assert!(
+                    d.has_material_bundle,
+                    "BigBertha must have a cooked SM3 material bundle"
+                );
+                assert!(
+                    d.total_sections > 0,
+                    "BigBertha must expose at least one cooked skeletal section"
+                );
+                assert_eq!(
+                    d.bound_sections, d.total_sections,
+                    "BigBertha cooked skeletal mesh must bind 100% of sections to SM3"
+                );
+                assert_eq!(
+                    d.gpu_skin_vf_sections, d.total_sections,
+                    "BigBertha sections must bind compiled BL2 FGPUSkinVertexFactory SM3"
+                );
+                assert!(
+                    d.decoded_texture_count > 0,
+                    "BigBertha must decode real cooked textures"
+                );
+            }
             for sec in &d.sections {
                 if !sec.is_sm3_bound {
                     eprintln!(
@@ -675,4 +728,15 @@ fn real_install_four_map_story_cast_sm3_audit_and_wgpu_validation() {
             "{map_name} must have 0 full-fallback instances"
         );
     }
+
+    assert!(
+        big_bertha_verified,
+        "SouthernShelf_P audit must verify BigBertha cooked SM3 binding"
+    );
+    assert_eq!(total_requested, 38, "4-map story cast total requested");
+    assert_eq!(total_loaded, 38, "4-map story cast total loaded");
+    assert_eq!(total_sm3_archetypes, 38, "4-map story cast total SM3 archetypes");
+    eprintln!(
+        "[WAVE42 4-MAP TOTAL] requested={total_requested} loaded={total_loaded} sm3_archetypes={total_sm3_archetypes} bound_sections={total_bound_sections}/{total_all_sections} gpu_skin_vf={total_gpu_skin_vf} fallback_sections={total_fallback_sections}"
+    );
 }
