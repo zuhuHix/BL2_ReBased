@@ -219,8 +219,10 @@ fn chain_named(vm: &Vm, o: ObjRef, names: &[&str]) -> Result<bool, VmError> {
     if ids.is_empty() {
         return Ok(false);
     }
+    let max_steps = vm.space.classes.len();
     let mut cursor = Some(vm.space.heap.get(o)?.class);
-    while let Some(c) = cursor {
+    for _ in 0..max_steps {
+        let Some(c) = cursor else { break };
         let Some(layout) = vm.space.classes.get_layout(c) else { break };
         let leaf = layout.path().as_str().rsplit('.').next().unwrap_or_default().to_string();
         if names.iter().any(|n| n.eq_ignore_ascii_case(&leaf)) {

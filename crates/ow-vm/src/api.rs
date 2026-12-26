@@ -1340,12 +1340,14 @@ impl Vm {
 
     /// The `QueryInterface` answer `class` uses: its own, else its nearest parent's, else `None` (the plain answer).
     pub fn interface_rule_for(&self, class: ClassId) -> Option<InterfaceRuleFn> {
+        let max_steps = self.space.classes.len();
         let mut cursor = Some(class);
-        while let Some(c) = cursor {
+        for _ in 0..max_steps {
+            let c = cursor?;
             if let Some(f) = self.interface_rules.get(&c) {
                 return Some(f.clone());
             }
-            cursor = self.space.classes.layout(c).super_class();
+            cursor = self.space.classes.get_layout(c)?.super_class();
         }
         None
     }

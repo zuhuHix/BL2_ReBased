@@ -90,7 +90,8 @@ impl Services {
 
     /// The service of type `T`, if one was added. The `Rc` is a clone: holding it borrows nothing.
     pub fn get<T: 'static>(&self) -> Option<Rc<RefCell<T>>> {
-        let entry = &self.entries[*self.index.get(&TypeId::of::<T>())?];
+        let idx = *self.index.get(&TypeId::of::<T>())?;
+        let entry = self.entries.get(idx)?;
         entry.any.clone().downcast::<RefCell<T>>().ok()
     }
 

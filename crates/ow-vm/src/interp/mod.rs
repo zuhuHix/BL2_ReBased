@@ -97,6 +97,10 @@ use ow_script::decode::Code;
 use ow_script::function::FunctionInfo;
 
 pub use convert::{describe, describe_for_string};
+pub use delegate::{
+    HARD_MAX_DELEGATE_RECORDS, UnboundDelegateNoOp, UnboundDelegateReason, UnboundDelegateRecord,
+    enable_unbound_delegate_noop,
+};
 pub use load::instantiate_from_defaults;
 
 pub(crate) use eval::{Alias, Place, alias_array_dim, alias_value, aliases_strictly_overlap, check_alias_write, check_entry, is_a_named, is_child, is_decoded, prepare, run_frame, write_alias};

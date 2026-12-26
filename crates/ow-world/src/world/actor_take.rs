@@ -296,6 +296,9 @@ fn is_template_owner(vm: &Vm, start: ObjRef) -> Result<bool, VmError> {
 fn set_owner_reattach_check(vm: &Vm, component: ObjRef, what: &str) -> Result<(), VmError> {
     let _ = decl_bool_scalar(vm, component, "bNeedsReattach", what)?;
     let Some(comp_owner) = object_scalar(vm, component, "Owner", what)? else {
+        if super::component_setters::deferred_reattach_enabled(vm)? {
+            return Ok(());
+        }
         return Err(NotYet::not_ported(DEFERRED_REATTACH_QUEUE, GAPS_RECORD).into());
     };
     resident(vm, comp_owner, REATTACH_OWNER_NOT_LOADED)?;
@@ -305,6 +308,9 @@ fn set_owner_reattach_check(vm: &Vm, component: ObjRef, what: &str) -> Result<()
     let is_pending_kill = vm.space.heap.get(comp_owner)?.destroyed;
     let is_template = is_template_owner(vm, comp_owner)?;
     if (b_static || b_tick_disabled) && !b_delete_me && !is_pending_kill && !is_template {
+        if super::component_setters::deferred_reattach_enabled(vm)? {
+            return Ok(());
+        }
         return Err(NotYet::not_ported(REATTACH_OWNER, GAPS_RECORD).into());
     }
     Ok(())
@@ -390,6 +396,7 @@ fn set_owner_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         let post_refresh = refresh_plan(c.vm, actor)?;
         for component in post_refresh {
             write_bool_scalar(c.vm, component, "bNeedsReattach", true, WHAT)?;
+            super::component_setters::maybe_record_reattach(c.vm, component, WHAT)?;
         }
         write_bool_scalar(c.vm, actor, "bNetDirty", true, WHAT)
     })();

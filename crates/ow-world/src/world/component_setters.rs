@@ -15,12 +15,226 @@
 //! pawn, `bNeedsReattach` and `bNeedsUpdateTransform` false) standing in for the template's own. The declarations are
 //! always the object's class's: a template's class is the made component's.
 
-use ow_core::NotYet;
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+use ow_core::{NotYet, ParityMode};
 use ow_object::ids::ObjRef;
 use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
+
+/// Hard upper bound on retained records in [`DeferredReattachQueue`].
+pub const HARD_MAX_REATTACH_RECORDS: usize = 4_096;
+/// Maximum recursion depth allowed while checking nested `Scene` pointer structs in [`is_zero`].
+pub const MAX_SCENE_STRUCT_DEPTH: usize = 16;
+const MAX_REATTACH_LABEL_BYTES: usize = 128;
+const DEFERRED_REATTACH_KEY: &str = "DeferredReattachQueue";
+
+/// Why a deferred reattach request was queued in [`DeferredReattachQueue`] (`ParityMode::Off` only; **UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeferredReattachReason {
+    /// Component had a resident owner with `bStatic || bTickIsDisabled` and `!bDeleteMe`.
+    StaticOrTickDisabledOwner,
+    /// Unowned component had a non-zero `Scene` pointer struct.
+    NonZeroScene,
+    /// `Actor.SetOwner` refreshed an unowned primitive component.
+    UnownedComponent,
+}
+
+/// One bounded commit-time record in [`DeferredReattachQueue`] (`ParityMode::Off` only; **UNVERIFIED**).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeferredReattachRecord {
+    pub seq: u64,
+    pub component: ObjRef,
+    pub owner: Option<ObjRef>,
+    pub reason: DeferredReattachReason,
+    pub label: String,
+}
+
+/// Opt-in, bounded `ParityMode::Off` queue accepting deferred component reattach notifications instead of refusing
+/// with [`REATTACH_OWNER`], [`REATTACH_SCENE`], or `SetOwner`'s unowned-component deferral (**UNVERIFIED** in game).
+///
+/// Never installed automatically: `ParityMode::Reference` refuses registration, and unconfigured `ParityMode::Off`
+/// keeps every refusal unchanged. Preflight checks stay strictly write-free and log-free; records append only at
+/// commit time.
+#[derive(Debug)]
+pub struct DeferredReattachQueue {
+    max_records: usize,
+    next_seq: u64,
+    dropped_records: u64,
+    records: VecDeque<DeferredReattachRecord>,
+}
+
+impl DeferredReattachQueue {
+    /// Creates an empty queue with capacity clamped to `0..=HARD_MAX_REATTACH_RECORDS`.
+    pub fn new(max_records: usize) -> Self {
+        Self {
+            max_records: max_records.min(HARD_MAX_REATTACH_RECORDS),
+            next_seq: 0,
+            dropped_records: 0,
+            records: VecDeque::new(),
+        }
+    }
+
+    pub fn max_records(&self) -> usize {
+        self.max_records
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    pub fn dropped_records(&self) -> u64 {
+        self.dropped_records
+    }
+
+    pub fn snapshot(&self) -> Vec<DeferredReattachRecord> {
+        self.records.iter().cloned().collect()
+    }
+
+    pub fn drain(&mut self) -> Vec<DeferredReattachRecord> {
+        self.records.drain(..).collect()
+    }
+
+    pub fn clear(&mut self) {
+        self.records.clear();
+    }
+
+    pub fn record(
+        &mut self,
+        component: ObjRef,
+        owner: Option<ObjRef>,
+        reason: DeferredReattachReason,
+        label: &str,
+    ) -> bool {
+        if self.records.len() >= self.max_records {
+            self.dropped_records = self.dropped_records.saturating_add(1);
+            return false;
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.records.push_back(DeferredReattachRecord {
+            seq,
+            component,
+            owner,
+            reason,
+            label: truncate_label(label),
+        });
+        true
+    }
+}
+
+/// Enables [`DeferredReattachQueue`] on `vm` (`ParityMode::Off` only; **UNVERIFIED** in game).
+/// Refuses `ParityMode::Reference` and duplicate registration with [`VmError::Registration`].
+pub fn enable_deferred_reattach_queue(
+    vm: &mut Vm,
+    max_records: usize,
+) -> Result<Rc<RefCell<DeferredReattachQueue>>, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: DEFERRED_REATTACH_KEY.to_string(),
+            reason: "DeferredReattachQueue is an Off-only opt-in; Reference keeps reattach refusals unchanged",
+        });
+    }
+    vm.add_service(DeferredReattachQueue::new(max_records))
+}
+
+fn truncate_label(text: &str) -> String {
+    if text.len() <= MAX_REATTACH_LABEL_BYTES {
+        return text.to_string();
+    }
+    let mut end = 0;
+    for (idx, ch) in text.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > MAX_REATTACH_LABEL_BYTES {
+            break;
+        }
+        end = next;
+    }
+    text[..end].to_string()
+}
+
+/// Read-only check whether opt-in [`DeferredReattachQueue`] is enabled on `vm` in `ParityMode::Off`.
+/// Never writes or logs; returns `Err(VmError::ServiceBorrowed)` if the queue is currently borrowed.
+pub(crate) fn deferred_reattach_enabled(vm: &Vm) -> Result<bool, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(false);
+    }
+    match vm.service::<DeferredReattachQueue>() {
+        Some(q) => {
+            let _ = q
+                .try_borrow()
+                .map_err(|_| VmError::ServiceBorrowed(DEFERRED_REATTACH_KEY))?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// Commit-time helper: when [`DeferredReattachQueue`] is enabled in `ParityMode::Off`, inspects `component`'s
+/// `Owner` / `Scene` and records a bounded entry if the component matches a deferred-reattach condition.
+pub(crate) fn maybe_record_reattach(vm: &mut Vm, component: ObjRef, label: &str) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    let Some(q) = vm.service::<DeferredReattachQueue>() else {
+        return Ok(());
+    };
+    let class = vm.space.heap.get(component)?.class;
+    let owner = if vm.space.prop(class, "Owner").is_some() {
+        object_of(&Slots::of(component).required(vm, "Owner", label)?, label)?
+    } else {
+        None
+    };
+    let reason = if let Some(owner_obj) = owner {
+        let oc = vm.space.heap.get(owner_obj)?.class;
+        if vm.space.prop(oc, "bStatic").is_some()
+            && vm.space.prop(oc, "bTickIsDisabled").is_some()
+            && vm.space.prop(oc, "bDeleteMe").is_some()
+        {
+            let b_static = bool_of(&Slots::of(owner_obj).required(vm, "bStatic", label)?, "bStatic", label)?;
+            let b_tick = bool_of(
+                &Slots::of(owner_obj).required(vm, "bTickIsDisabled", label)?,
+                "bTickIsDisabled",
+                label,
+            )?;
+            let b_del = bool_of(&Slots::of(owner_obj).required(vm, "bDeleteMe", label)?, "bDeleteMe", label)?;
+            if (b_static || b_tick) && !b_del {
+                Some(DeferredReattachReason::StaticOrTickDisabledOwner)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else if vm.space.prop(class, "Scene").is_some() {
+        let scene = Slots::of(component).required(vm, "Scene", label)?;
+        if !is_zero(&scene, label)? {
+            Some(DeferredReattachReason::NonZeroScene)
+        } else if label == "Actor.SetOwner" {
+            Some(DeferredReattachReason::UnownedComponent)
+        } else {
+            None
+        }
+    } else if label == "Actor.SetOwner" {
+        Some(DeferredReattachReason::UnownedComponent)
+    } else {
+        None
+    };
+    if let Some(r) = reason {
+        q.try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed(DEFERRED_REATTACH_KEY))?
+            .record(component, owner, r, label);
+    }
+    Ok(())
+}
 
 /// The record the setters follow.
 pub const RECORD: &str = "docs/verification/NATIVE_ATTACH_MESH_TO_PICKUP.md";
@@ -143,13 +357,23 @@ pub fn object_of(v: &Value, what: &str) -> Result<Option<ObjRef>, VmError> {
     }
 }
 
-/// Whether `v`, the `Scene` pointer struct, is zero: every field an int 0, at any depth.
+/// Whether `v`, the `Scene` pointer struct, is zero: every field an int 0, bounded to [`MAX_SCENE_STRUCT_DEPTH`].
 pub fn is_zero(v: &Value, what: &str) -> Result<bool, VmError> {
+    is_zero_depth(v, what, 0)
+}
+
+fn is_zero_depth(v: &Value, what: &str, depth: usize) -> Result<bool, VmError> {
+    if depth > MAX_SCENE_STRUCT_DEPTH {
+        return Err(bad(
+            what,
+            format!("Scene struct nesting exceeds max depth ({MAX_SCENE_STRUCT_DEPTH})"),
+        ));
+    }
     match v {
         Value::Int(i) => Ok(*i == 0),
         Value::Struct(s) => {
             for f in &s.fields {
-                if !is_zero(f, what)? {
+                if !is_zero_depth(f, what, depth + 1)? {
                     return Ok(false);
                 }
             }
@@ -180,6 +404,9 @@ pub fn owner_rule(vm: &Vm, owner: ObjRef, what: &str) -> Result<(), VmError> {
     schemas(vm, owner, &OWNER_FLAGS, what)?;
     let flag = |name: &str| -> Result<bool, VmError> { bool_of(&Slots::of(owner).required(vm, name, what)?, name, what) };
     if (flag("bStatic")? || flag("bTickIsDisabled")?) && !flag("bDeleteMe")? {
+        if deferred_reattach_enabled(vm)? {
+            return Ok(());
+        }
         return Err(NotYet::layer_absent(REATTACH_OWNER, SCENE_RENDER_LAYER, RECORD).into());
     }
     Ok(())
@@ -193,6 +420,9 @@ pub fn reattach_check(vm: &Vm, c: Slots<'_>, what: &str) -> Result<(), VmError> 
         return owner_rule(vm, owner, what);
     }
     if !is_zero(&c.required(vm, "Scene", what)?, what)? {
+        if deferred_reattach_enabled(vm)? {
+            return Ok(());
+        }
         return Err(NotYet::layer_absent(REATTACH_SCENE, SCENE_RENDER_LAYER, RECORD).into());
     }
     Ok(())
@@ -235,7 +465,8 @@ pub fn plan_flag(vm: &Vm, c: Slots<'_>, flag: &str, value: bool, what: &str) -> 
 /// `set_flag`'s writes, after its planner and the reattach's preflight passed: the flag, then `bNeedsReattach`.
 pub fn apply_flag(vm: &mut Vm, component: ObjRef, flag: &str, value: bool, what: &str) -> Result<(), VmError> {
     write(vm, component, flag, Value::Bool(value), what)?;
-    write(vm, component, "bNeedsReattach", Value::Bool(true), what).map_err(after_writes)
+    write(vm, component, "bNeedsReattach", Value::Bool(true), what).map_err(after_writes)?;
+    maybe_record_reattach(vm, component, what).map_err(after_writes)
 }
 
 /// `SetHidden` or `SetOwnerNoSee` on `component` in Off: `flag` set to `value` (NATIVE_ATTACH_MESH_TO_PICKUP.md
@@ -287,7 +518,7 @@ pub fn plan_light_environment(vm: &Vm, c: Slots<'_>, new: Option<ObjRef>) -> Res
         owner_rule(vm, owner, LIGHT)?;
     } else {
         schemas(vm, o, &[("Scene", Want::Struct)], LIGHT)?;
-        if !is_zero(&c.required(vm, "Scene", LIGHT)?, LIGHT)? {
+        if !is_zero(&c.required(vm, "Scene", LIGHT)?, LIGHT)? && !deferred_reattach_enabled(vm)? {
             return Err(NotYet::layer_absent(REATTACH_SCENE, SCENE_RENDER_LAYER, RECORD).into());
         }
     }
@@ -310,7 +541,8 @@ pub fn apply_light_environment(vm: &mut Vm, component: ObjRef, plan: &LightPlan)
             write(vm, component, "PreviousLightEnvironment", previous.clone(), LIGHT)?;
             let rest = (|| {
                 write(vm, component, "LightEnvironment", new.clone(), LIGHT)?;
-                write(vm, component, "bNeedsReattach", Value::Bool(true), LIGHT)
+                write(vm, component, "bNeedsReattach", Value::Bool(true), LIGHT)?;
+                maybe_record_reattach(vm, component, LIGHT)
             })();
             rest.map_err(after_writes)
         }

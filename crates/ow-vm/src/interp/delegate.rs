@@ -25,6 +25,8 @@
 //!
 //! Status: a port of the C++ reading; every rule here is UNVERIFIED in the running game.
 
+use std::collections::VecDeque;
+
 use ow_core::{NotYet, ParityMode};
 use ow_object::ids::{NameId, ObjRef, PropAddr};
 use ow_object::layout::PropKind;
@@ -149,7 +151,7 @@ pub(crate) fn call(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Val
     // Check pending-kill BEFORE mutating the slot or evaluating arguments: clearing a pending-kill slot produces an
     // unbound (`FunctionName == ""`) delegate whose source-delegate linkage metadata is not yet carried by
     // `ow-object`/`ow-vm`, so refuse write-free and before evaluating arguments rather than partially mutating or
-    // silently falling back to `declared`.
+    // silently falling back to `declared` (unless opt-in `UnboundDelegateNoOp` is enabled; UNVERIFIED in game).
     let code_loads = vm.class_code_loads();
     if let Value::Delegate(Some(DelegateValue {
         object: Some(object),
@@ -157,7 +159,7 @@ pub(crate) fn call(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Val
     })) = held
         && is_pending_kill(vm, object)?
     {
-        return Err(NotYet::not_ported(UNBOUND_LINKAGE_UNKNOWN, DELEGATE_GAPS_RECORD).into());
+        return handle_unbound_or_refuse(vm, UnboundDelegateReason::PendingKill, &property);
     }
 
     let mark_partial = |vm: &Vm, e: VmError| match e {
@@ -177,7 +179,7 @@ pub(crate) fn call(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Val
                 .ok_or_else(|| script_error(f.path(), format!("delegate holds unknown NameId {fn_name_id:?}")))?
                 .into_owned();
             if name.is_empty() {
-                return Err(NotYet::not_ported(UNBOUND_LINKAGE_UNKNOWN, DELEGATE_GAPS_RECORD).into());
+                return handle_unbound_or_refuse(vm, UnboundDelegateReason::Unbound, &property);
             }
             let (class, state) = {
                 let o = vm.space.heap.get(object)?;
@@ -206,7 +208,7 @@ pub(crate) fn call(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Val
                 .ok_or_else(|| script_error(f.path(), format!("delegate holds unknown NameId {fn_name_id:?}")))?
                 .into_owned();
             if name.is_empty() {
-                return Err(NotYet::not_ported(UNBOUND_LINKAGE_UNKNOWN, DELEGATE_GAPS_RECORD).into());
+                return handle_unbound_or_refuse(vm, UnboundDelegateReason::Unbound, &property);
             }
             if let Some(ctx_obj) = ctx {
                 let (class, state) = {
@@ -229,7 +231,7 @@ pub(crate) fn call(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Val
             }
         }
         _ => {
-            return Err(NotYet::not_ported(UNBOUND_LINKAGE_UNKNOWN, DELEGATE_GAPS_RECORD).into());
+            return handle_unbound_or_refuse(vm, UnboundDelegateReason::Unbound, &property);
         }
     };
     let Some(function) = function else {
@@ -242,6 +244,168 @@ pub(crate) fn call(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Val
 const DELEGATE_GAPS_RECORD: &str = "docs/verification/NATIVE_GAMEPLAY_BALANCE_SKILLS_AND_VM_GAPS.md (section 6.2)";
 pub(crate) const UNBOUND_LINKAGE_UNKNOWN: &str =
     "DelegateFunction: unbound delegate call without source-delegate linkage metadata";
+
+/// Hard upper bound on retained records in [`UnboundDelegateNoOp`].
+pub const HARD_MAX_DELEGATE_RECORDS: usize = 4_096;
+/// Maximum UTF-8 byte length of a stored delegate property label.
+const MAX_DELEGATE_LABEL_BYTES: usize = 128;
+const UNBOUND_DELEGATE_NOOP_KEY: &str = "UnboundDelegateNoOp";
+
+/// Why an opted-in [`UnboundDelegateNoOp`] call returned `Value::None` instead of refusing (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnboundDelegateReason {
+    /// Empty or `None` delegate value without source-delegate linkage metadata.
+    Unbound,
+    /// Bound delegate target object was destroyed or marked pending-kill.
+    PendingKill,
+}
+
+/// One bounded record emitted by [`UnboundDelegateNoOp`] (`ParityMode::Off` only; **UNVERIFIED**).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnboundDelegateRecord {
+    /// Monotonic 0-based sequence number.
+    pub seq: u64,
+    /// Why the call was skipped.
+    pub reason: UnboundDelegateReason,
+    /// Bounded UTF-8 delegate property name.
+    pub property: String,
+}
+
+/// Opt-in, bounded `ParityMode::Off` service allowing unbound and pending-kill delegate calls to log and return
+/// `Value::None` instead of halting on [`UNBOUND_LINKAGE_UNKNOWN`] (**UNVERIFIED** in the running game).
+///
+/// Never installed automatically: `ParityMode::Reference` refuses registration, and unconfigured `ParityMode::Off`
+/// keeps refusing with [`UNBOUND_LINKAGE_UNKNOWN`]. Residency, undefined-class, and skipped-property checks in
+/// `is_pending_kill` remain strictly enforced even when enabled.
+#[derive(Debug)]
+pub struct UnboundDelegateNoOp {
+    max_records: usize,
+    next_seq: u64,
+    dropped_records: u64,
+    unbound_calls: u64,
+    pending_kill_calls: u64,
+    records: VecDeque<UnboundDelegateRecord>,
+}
+
+impl UnboundDelegateNoOp {
+    /// Creates an empty tracker with capacity clamped to `0..=HARD_MAX_DELEGATE_RECORDS`.
+    pub fn new(max_records: usize) -> Self {
+        Self {
+            max_records: max_records.min(HARD_MAX_DELEGATE_RECORDS),
+            next_seq: 0,
+            dropped_records: 0,
+            unbound_calls: 0,
+            pending_kill_calls: 0,
+            records: VecDeque::new(),
+        }
+    }
+
+    pub fn max_records(&self) -> usize {
+        self.max_records
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    pub fn dropped_records(&self) -> u64 {
+        self.dropped_records
+    }
+
+    pub fn unbound_calls(&self) -> u64 {
+        self.unbound_calls
+    }
+
+    pub fn pending_kill_calls(&self) -> u64 {
+        self.pending_kill_calls
+    }
+
+    pub fn snapshot(&self) -> Vec<UnboundDelegateRecord> {
+        self.records.iter().cloned().collect()
+    }
+
+    pub fn drain(&mut self) -> Vec<UnboundDelegateRecord> {
+        self.records.drain(..).collect()
+    }
+
+    pub fn clear(&mut self) {
+        self.records.clear();
+    }
+
+    fn record(&mut self, reason: UnboundDelegateReason, property: &str) -> bool {
+        match reason {
+            UnboundDelegateReason::Unbound => {
+                self.unbound_calls = self.unbound_calls.saturating_add(1);
+            }
+            UnboundDelegateReason::PendingKill => {
+                self.pending_kill_calls = self.pending_kill_calls.saturating_add(1);
+            }
+        }
+        if self.records.len() >= self.max_records {
+            self.dropped_records = self.dropped_records.saturating_add(1);
+            return false;
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.records.push_back(UnboundDelegateRecord {
+            seq,
+            reason,
+            property: truncate_utf8(property, MAX_DELEGATE_LABEL_BYTES),
+        });
+        true
+    }
+}
+
+/// Enables [`UnboundDelegateNoOp`] on `vm` (`ParityMode::Off` only; **UNVERIFIED** in game).
+/// Refuses `ParityMode::Reference` and duplicate registration with [`VmError::Registration`].
+pub fn enable_unbound_delegate_noop(
+    vm: &mut Vm,
+    max_records: usize,
+) -> Result<std::rc::Rc<std::cell::RefCell<UnboundDelegateNoOp>>, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: UNBOUND_DELEGATE_NOOP_KEY.to_string(),
+            reason: "UnboundDelegateNoOp is an Off-only opt-in; Reference keeps delegate dispatch unchanged",
+        });
+    }
+    vm.add_service(UnboundDelegateNoOp::new(max_records))
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    let mut end = 0;
+    for (idx, ch) in text.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    text[..end].to_string()
+}
+
+fn handle_unbound_or_refuse(
+    vm: &mut Vm,
+    reason: UnboundDelegateReason,
+    property: &str,
+) -> Result<Value, VmError> {
+    if vm.parity == ParityMode::Off
+        && let Some(svc) = vm.service::<UnboundDelegateNoOp>()
+    {
+        svc.try_borrow_mut()
+            .map_err(|_| VmError::ServiceBorrowed(UNBOUND_DELEGATE_NOOP_KEY))?
+            .record(reason, property);
+        vm.log.push(format!("delegate {property} is not bound"));
+        return Ok(Value::None);
+    }
+    Err(NotYet::not_ported(UNBOUND_LINKAGE_UNKNOWN, DELEGATE_GAPS_RECORD).into())
+}
 
 fn is_pending_kill(vm: &Vm, object: ObjRef) -> Result<bool, VmError> {
     let Ok(entry) = vm.space.heap.get(object) else {
