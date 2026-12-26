@@ -4369,9 +4369,26 @@ pub fn compute_pickup_beam_anchor(
     [safe_x, safe_y, base_z]
 }
 
+/// Ordered rarity spectacle tier for Borderlands 2 world loot beams (**UNVERIFIED** host visual
+/// calibration).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LootBeamRarityTier {
+    Utility,
+    Common,
+    Uncommon,
+    Rare,
+    Eridium,
+    Mission,
+    Epic,
+    ETech,
+    Legendary,
+    Seraph,
+    Pearlescent,
+}
+
 /// Category-specific additive loot beam visual profile (base halo pool, outer aura / white-hot
-/// core spire, and optional top diamond sparkle) matching real Borderlands 2 pickup tiers
-/// (**UNVERIFIED** host visual calibration).
+/// core spire, upward shimmer/pulse rhythm, and optional top diamond / double-glint crown)
+/// matching real Borderlands 2 pickup tiers (**UNVERIFIED** host visual calibration).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LootBeamFxProfile {
     pub base_pool_radius_uu: f32,
@@ -4381,18 +4398,41 @@ pub struct LootBeamFxProfile {
     pub emit_top_sparkle: bool,
     pub sparkle_height_frac: f32,
     pub sparkle_radius_uu: f32,
+    /// Rarity-differentiated spire height multiplier applied to `LootBeamVisual::height`
+    /// (**UNVERIFIED** host visual calibration).
+    pub height_scale: f32,
+    /// Upward shimmer ripple amplitude (`0.0..=0.35`) driven in `LOOT_BEAM_FX_SHADER`
+    /// (**UNVERIFIED** host visual calibration).
+    pub shimmer_intensity: f32,
+    /// Smooth beacon pulse frequency in Hz (`0.0..=2.5`) driven in `LOOT_BEAM_FX_SHADER`
+    /// (**UNVERIFIED** host visual calibration).
+    pub pulse_freq_hz: f32,
+    /// When `true`, the top crown renders a double-glint 8-point shimmering beacon star and
+    /// radiant base halo ring (Legendary / Seraph / Pearlescent; **UNVERIFIED** host calibration).
+    pub crown_double_glint: bool,
+    /// Classified rarity/category spectacle tier (**UNVERIFIED** host calibration).
+    pub rarity_tier: LootBeamRarityTier,
 }
 
 /// Classifies the razor-thin additive beam halo/aura/sparkle style for a 3D world pickup
-/// (`Weapon`/`Gear`, `Eridium`, `Health`, `Cash`, `Ammo`/`Grenade`), calibrated against live
-/// Borderlands 2 captures so the beam reads as a crisp `~3 uu` vertical rarity laser shaft with a
-/// compact `~4–6 uu` base glow that keeps weapon textures underneath 100% readable (**UNVERIFIED**
-/// host calibration).
+/// (`Weapon`/`Gear`, `Eridium`, `Health`, `Cash`, `Ammo`/`Grenade`), differentiating every
+/// Borderlands 2 rarity tier (`Common/White` -> `Uncommon/Green` -> `Rare/Blue` -> `Epic/Purple`
+/// -> `E-Tech/Magenta` -> `Legendary/Orange` -> `Seraph/Pink` -> `Pearlescent/Cyan`) while keeping
+/// the beam shaft crisp and weapon textures underneath 100% readable (**UNVERIFIED** host
+/// calibration).
 pub fn classify_pickup_beam_fx_profile(
     kind: &LootPickup3dKind,
     beam: &LootBeamVisual,
 ) -> LootBeamFxProfile {
-    let label = beam.rarity_label.trim().to_ascii_lowercase();
+    let raw_label = beam.rarity_label.trim();
+    let label = if raw_label.is_empty() {
+        match kind {
+            LootPickup3dKind::Weapon { slot } => slot.rarity_name.trim().to_ascii_lowercase(),
+            _ => String::new(),
+        }
+    } else {
+        raw_label.to_ascii_lowercase()
+    };
     let safe_radius = if beam.radius.is_finite() && beam.radius > 0.0 {
         beam.radius
     } else {
@@ -4404,44 +4444,183 @@ pub fn classify_pickup_beam_fx_profile(
         0.0
     };
     if matches!(kind, LootPickup3dKind::Weapon { .. } | LootPickup3dKind::Gear { .. }) {
-        return LootBeamFxProfile {
-            base_pool_radius_uu: (safe_radius * 1.70).clamp(4.0, 6.0),
-            spire_half_width_uu: (safe_radius * 0.85).clamp(1.6, 3.0),
-            base_pool_alpha: 0.44,
-            spire_alpha: 0.78,
-            emit_top_sparkle: true,
-            sparkle_height_frac: 0.82,
-            sparkle_radius_uu: (safe_radius * 1.10).clamp(2.2, 3.8),
+        return match label.as_str() {
+            "pearlescent" | "pearl" | "cyan" | "rainbow" | "effervescent" => LootBeamFxProfile {
+                base_pool_radius_uu: (safe_radius * 1.84).clamp(5.30, 6.00),
+                spire_half_width_uu: (safe_radius * 0.96).clamp(2.50, 3.00),
+                base_pool_alpha: 0.50,
+                spire_alpha: 0.98,
+                emit_top_sparkle: true,
+                sparkle_height_frac: 0.86,
+                sparkle_radius_uu: (safe_radius * 1.15).clamp(3.10, 3.80),
+                height_scale: 1.60,
+                shimmer_intensity: 0.28,
+                pulse_freq_hz: 1.70,
+                crown_double_glint: true,
+                rarity_tier: LootBeamRarityTier::Pearlescent,
+            },
+            "seraph" | "pink" => LootBeamFxProfile {
+                base_pool_radius_uu: (safe_radius * 1.80).clamp(5.15, 5.92),
+                spire_half_width_uu: (safe_radius * 0.94).clamp(2.42, 2.95),
+                base_pool_alpha: 0.49,
+                spire_alpha: 0.95,
+                emit_top_sparkle: true,
+                sparkle_height_frac: 0.85,
+                sparkle_radius_uu: (safe_radius * 1.12).clamp(3.00, 3.72),
+                height_scale: 1.54,
+                shimmer_intensity: 0.25,
+                pulse_freq_hz: 1.55,
+                crown_double_glint: true,
+                rarity_tier: LootBeamRarityTier::Seraph,
+            },
+            "legendary" | "orange" | "legendaryplus" => LootBeamFxProfile {
+                base_pool_radius_uu: (safe_radius * 1.76).clamp(5.00, 5.85),
+                spire_half_width_uu: (safe_radius * 0.92).clamp(2.35, 2.90),
+                base_pool_alpha: 0.48,
+                spire_alpha: 0.92,
+                emit_top_sparkle: true,
+                sparkle_height_frac: 0.84,
+                sparkle_radius_uu: (safe_radius * 1.10).clamp(2.90, 3.65),
+                height_scale: 1.48,
+                shimmer_intensity: 0.22,
+                pulse_freq_hz: 1.40,
+                crown_double_glint: true,
+                rarity_tier: LootBeamRarityTier::Legendary,
+            },
+            "e-tech" | "etech" | "e_tech" | "magenta" => LootBeamFxProfile {
+                base_pool_radius_uu: (safe_radius * 1.68).clamp(4.70, 5.60),
+                spire_half_width_uu: (safe_radius * 0.88).clamp(2.20, 2.75),
+                base_pool_alpha: 0.44,
+                spire_alpha: 0.86,
+                emit_top_sparkle: true,
+                sparkle_height_frac: 0.83,
+                sparkle_radius_uu: (safe_radius * 1.04).clamp(2.60, 3.45),
+                height_scale: 1.34,
+                shimmer_intensity: 0.18,
+                pulse_freq_hz: 1.15,
+                crown_double_glint: false,
+                rarity_tier: LootBeamRarityTier::ETech,
+            },
+            "epic" | "veryrare" | "very_rare" | "purple" => LootBeamFxProfile {
+                base_pool_radius_uu: (safe_radius * 1.62).clamp(4.50, 5.40),
+                spire_half_width_uu: (safe_radius * 0.85).clamp(2.10, 2.65),
+                base_pool_alpha: 0.42,
+                spire_alpha: 0.82,
+                emit_top_sparkle: true,
+                sparkle_height_frac: 0.82,
+                sparkle_radius_uu: (safe_radius * 1.00).clamp(2.40, 3.30),
+                height_scale: 1.26,
+                shimmer_intensity: 0.15,
+                pulse_freq_hz: 0.95,
+                crown_double_glint: false,
+                rarity_tier: LootBeamRarityTier::Epic,
+            },
+            "mission" => LootBeamFxProfile {
+                base_pool_radius_uu: (safe_radius * 1.65).clamp(4.40, 5.50),
+                spire_half_width_uu: (safe_radius * 0.86).clamp(2.00, 2.70),
+                base_pool_alpha: 0.45,
+                spire_alpha: 0.84,
+                emit_top_sparkle: true,
+                sparkle_height_frac: 0.82,
+                sparkle_radius_uu: (safe_radius * 1.05).clamp(2.40, 3.40),
+                height_scale: 1.32,
+                shimmer_intensity: 0.16,
+                pulse_freq_hz: 1.20,
+                crown_double_glint: false,
+                rarity_tier: LootBeamRarityTier::Mission,
+            },
+            "rare" | "blue" => LootBeamFxProfile {
+                base_pool_radius_uu: (safe_radius * 1.52).clamp(4.20, 5.00),
+                spire_half_width_uu: (safe_radius * 0.80).clamp(1.90, 2.45),
+                base_pool_alpha: 0.38,
+                spire_alpha: 0.74,
+                emit_top_sparkle: true,
+                sparkle_height_frac: 0.80,
+                sparkle_radius_uu: (safe_radius * 0.88).clamp(2.00, 2.90),
+                height_scale: 1.10,
+                shimmer_intensity: 0.10,
+                pulse_freq_hz: 0.70,
+                crown_double_glint: false,
+                rarity_tier: LootBeamRarityTier::Rare,
+            },
+            "uncommon" | "green" => LootBeamFxProfile {
+                base_pool_radius_uu: (safe_radius * 1.42).clamp(3.90, 4.70),
+                spire_half_width_uu: (safe_radius * 0.74).clamp(1.75, 2.25),
+                base_pool_alpha: 0.34,
+                spire_alpha: 0.66,
+                emit_top_sparkle: false,
+                sparkle_height_frac: 0.0,
+                sparkle_radius_uu: 0.0,
+                height_scale: 0.94,
+                shimmer_intensity: 0.06,
+                pulse_freq_hz: 0.45,
+                crown_double_glint: false,
+                rarity_tier: LootBeamRarityTier::Uncommon,
+            },
+            // Common / White (and unrecognized weapon/gear labels): subtle, restrained short spire.
+            _ => LootBeamFxProfile {
+                base_pool_radius_uu: (safe_radius * 1.30).clamp(3.60, 4.40),
+                spire_half_width_uu: (safe_radius * 0.68).clamp(1.60, 2.05),
+                base_pool_alpha: 0.30,
+                spire_alpha: 0.58,
+                emit_top_sparkle: false,
+                sparkle_height_frac: 0.0,
+                sparkle_radius_uu: 0.0,
+                height_scale: 0.78,
+                shimmer_intensity: 0.03,
+                pulse_freq_hz: 0.0,
+                crown_double_glint: false,
+                rarity_tier: LootBeamRarityTier::Common,
+            },
         };
     }
     match label.as_str() {
+        // Eridium: purple-violet crystalline shimmer + top sparkle.
         "eridium" => LootBeamFxProfile {
             base_pool_radius_uu: (safe_radius * 1.65).clamp(3.8, 5.4),
             spire_half_width_uu: (safe_radius * 0.82).clamp(1.7, 2.7),
             base_pool_alpha: 0.44,
-            spire_alpha: 0.72,
+            spire_alpha: 0.74,
             emit_top_sparkle: true,
             sparkle_height_frac: 0.80,
             sparkle_radius_uu: (safe_radius * 1.05).clamp(2.0, 3.4),
+            height_scale: 1.08,
+            shimmer_intensity: 0.16,
+            pulse_freq_hz: 1.05,
+            crown_double_glint: false,
+            rarity_tier: LootBeamRarityTier::Eridium,
         },
+        // Health vial: crisp crimson heartbeat pulse.
         "health" => LootBeamFxProfile {
             base_pool_radius_uu: 4.2,
             spire_half_width_uu: 1.9,
             base_pool_alpha: 0.40,
-            spire_alpha: 0.50,
+            spire_alpha: 0.54,
             emit_top_sparkle: false,
             sparkle_height_frac: 0.0,
             sparkle_radius_uu: 0.0,
+            height_scale: 0.92,
+            shimmer_intensity: 0.08,
+            pulse_freq_hz: 1.35,
+            crown_double_glint: false,
+            rarity_tier: LootBeamRarityTier::Utility,
         },
-        "cash" => LootBeamFxProfile {
+        // Cash stack: clean green-gold glint.
+        "cash" | "money" | "credits" => LootBeamFxProfile {
             base_pool_radius_uu: 3.8,
             spire_half_width_uu: 1.7,
             base_pool_alpha: 0.36,
-            spire_alpha: 0.46,
+            spire_alpha: 0.48,
             emit_top_sparkle: false,
             sparkle_height_frac: 0.0,
             sparkle_radius_uu: 0.0,
+            height_scale: 0.86,
+            shimmer_intensity: 0.10,
+            pulse_freq_hz: 0.85,
+            crown_double_glint: false,
+            rarity_tier: LootBeamRarityTier::Utility,
         },
+        // Ammo / Grenade: restrained crisp utility shaft.
         "ammo" | "grenade" => LootBeamFxProfile {
             base_pool_radius_uu: 3.2,
             spire_half_width_uu: 1.45,
@@ -4450,6 +4629,25 @@ pub fn classify_pickup_beam_fx_profile(
             emit_top_sparkle: false,
             sparkle_height_frac: 0.0,
             sparkle_radius_uu: 0.0,
+            height_scale: 0.78,
+            shimmer_intensity: 0.03,
+            pulse_freq_hz: 0.0,
+            crown_double_glint: false,
+            rarity_tier: LootBeamRarityTier::Utility,
+        },
+        "mission" => LootBeamFxProfile {
+            base_pool_radius_uu: (safe_radius * 1.65).clamp(4.4, 5.5),
+            spire_half_width_uu: (safe_radius * 0.86).clamp(2.0, 2.7),
+            base_pool_alpha: 0.45,
+            spire_alpha: 0.84,
+            emit_top_sparkle: true,
+            sparkle_height_frac: 0.82,
+            sparkle_radius_uu: (safe_radius * 1.05).clamp(2.4, 3.4),
+            height_scale: 1.32,
+            shimmer_intensity: 0.16,
+            pulse_freq_hz: 1.20,
+            crown_double_glint: false,
+            rarity_tier: LootBeamRarityTier::Mission,
         },
         _ => LootBeamFxProfile {
             base_pool_radius_uu: (safe_radius * 1.60).clamp(3.5, 5.6),
@@ -4459,6 +4657,113 @@ pub fn classify_pickup_beam_fx_profile(
             emit_top_sparkle: safe_height >= 85.0,
             sparkle_height_frac: 0.82,
             sparkle_radius_uu: (safe_radius * 1.00).clamp(2.0, 3.4),
+            height_scale: 1.0,
+            shimmer_intensity: 0.05,
+            pulse_freq_hz: 0.50,
+            crown_double_glint: false,
+            rarity_tier: LootBeamRarityTier::Common,
+        },
+    }
+}
+
+/// CPU mirror of `LOOT_BEAM_FX_SHADER` Mode 2 (4-point diamond sparkle) and Mode 3 (Legendary /
+/// Seraph / Pearlescent double-glint 8-point crown) evaluated at billboard UV `(uv_x, uv_y)` in
+/// `[-1.0, 1.0]^2` (**UNVERIFIED** host calibration).
+pub fn eval_loot_beam_crown_mask(uv_x: f32, uv_y: f32, double_glint: bool) -> f32 {
+    if !uv_x.is_finite() || !uv_y.is_finite() {
+        return 0.0;
+    }
+    let x = f64::from(uv_x);
+    let y = f64::from(uv_y);
+    let r = sqrt_f64(x * x + y * y);
+    if !r.is_finite() || r >= 1.0 {
+        return 0.0;
+    }
+    let d_star = pow_f64(x.abs().max(1e-6), 0.72) + pow_f64(y.abs().max(1e-6), 0.72);
+    let star = exp_f64(-d_star * 6.4);
+    let center = exp_f64(-r * r * 28.0) * 0.65;
+    if !double_glint {
+        let cut_u = ((r - 0.45) / 0.55).clamp(0.0, 1.0);
+        let outer_cut = 1.0 - cut_u * cut_u * (3.0 - 2.0 * cut_u);
+        return ((star + center) * outer_cut).clamp(0.0, 1.0) as f32;
+    }
+    let inv_sqrt2 = 0.707_106_781_186_547_6_f64;
+    let rx = x * inv_sqrt2 - y * inv_sqrt2;
+    let ry = x * inv_sqrt2 + y * inv_sqrt2;
+    let d_star2 = pow_f64(rx.abs().max(1e-6), 0.78) + pow_f64(ry.abs().max(1e-6), 0.78);
+    let star2 = exp_f64(-d_star2 * 7.2) * 0.62;
+    let ring_d = r - 0.36;
+    let crown_ring = exp_f64(-ring_d * ring_d * 34.0) * 0.24;
+    let cut_u = ((r - 0.42) / 0.58).clamp(0.0, 1.0);
+    let outer_cut = 1.0 - cut_u * cut_u * (3.0 - 2.0 * cut_u);
+    ((star + star2 + center + crown_ring) * outer_cut).clamp(0.0, 1.0) as f32
+}
+
+/// Deterministic hover-bob Z lift (uu) and continuous yaw spin offset (degrees) for floating small
+/// world pickups (`Eridium`, `Health`, `Cash`, `Ammo`/`Grenade`; **UNVERIFIED** host polish).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PickupHoverSpinOffset {
+    /// Non-negative sinusoidal vertical hover lift offset in Unreal Units (`>= 0.0`, finite).
+    pub hover_z_uu: f32,
+    /// Continuous yaw spin offset in degrees (`[0.0, 360.0)`, finite).
+    pub spin_yaw_deg: f32,
+}
+
+/// Computes a deterministic, finite-guarded hover/spin offset for small world pickups (`Eridium`,
+/// `Health`, `Cash`, `Ammo`/`Grenade`), while keeping grounded `Weapon` and `Gear` pickups steady
+/// (`hover_z_uu = 0.0`, `spin_yaw_deg = 0.0`; **UNVERIFIED** host polish).
+pub fn pickup_hover_spin_offset(
+    kind: &LootPickup3dKind,
+    elapsed_s: f32,
+    phase_seed: u64,
+) -> PickupHoverSpinOffset {
+    if !elapsed_s.is_finite() {
+        return PickupHoverSpinOffset {
+            hover_z_uu: 0.0,
+            spin_yaw_deg: 0.0,
+        };
+    }
+    let LootPickup3dKind::StaticPickup { spec, .. } = kind else {
+        return PickupHoverSpinOffset {
+            hover_z_uu: 0.0,
+            spin_yaw_deg: 0.0,
+        };
+    };
+    let path_lower = spec
+        .skeletal_mesh_path
+        .as_deref()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let (amp_z_uu, bob_hz, spin_deg_per_s) = if path_lower.contains("eridium") {
+        (2.6_f64, 0.85_f64, 54.0_f64)
+    } else if path_lower.contains("health") {
+        (2.0_f64, 1.05_f64, 42.0_f64)
+    } else if path_lower.contains("cash") || path_lower.contains("money") {
+        (1.6_f64, 0.95_f64, 48.0_f64)
+    } else if path_lower.contains("ammo") || path_lower.contains("grenade") {
+        (1.0_f64, 0.70_f64, 24.0_f64)
+    } else {
+        (1.4_f64, 0.80_f64, 32.0_f64)
+    };
+
+    let tau = std::f64::consts::TAU;
+    let phase_rad = ((phase_seed % 1024) as f64) * (tau / 1024.0);
+    let t_wrapped = f64::from(elapsed_s).rem_euclid(10_000.0);
+    let bob_angle = (t_wrapped * bob_hz * tau + phase_rad).rem_euclid(tau);
+    let hover_raw = ((0.5 + 0.5 * sin_f64(bob_angle)) * amp_z_uu) as f32;
+    let spin_seed_deg = (phase_seed % 360) as f64;
+    let spin_raw = (t_wrapped * spin_deg_per_s + spin_seed_deg).rem_euclid(360.0) as f32;
+
+    PickupHoverSpinOffset {
+        hover_z_uu: if hover_raw.is_finite() {
+            hover_raw.clamp(0.0, amp_z_uu as f32)
+        } else {
+            0.0
+        },
+        spin_yaw_deg: if spin_raw.is_finite() {
+            spin_raw.rem_euclid(360.0)
+        } else {
+            0.0
         },
     }
 }
@@ -5176,16 +5481,18 @@ struct PickupPoolSlot {
     owner_pickup_id: Option<u64>,
 }
 
-const LOOT_BEAM_FX_VERTEX_BYTES: usize = 44;
+const LOOT_BEAM_FX_VERTEX_BYTES: usize = 52;
 const LOOT_BEAM_FX_UNIFORM_BYTES: usize = 64;
 /// Worst-case additive beam FX vertices per visible world pickup: base halo pool (6 verts) +
-/// tapered core/outer-aura spire (6 verts) + optional top diamond sparkle (6 verts) = 18 vertices.
+/// tapered core/outer-aura spire (6 verts) + optional top diamond / double-glint crown (6 verts)
+/// = 18 vertices.
 const MAX_BEAM_FX_VERTS_PER_PICKUP: usize = 18;
 /// Pre-allocated GPU vertex capacity across all [`MAX_VISIBLE_WORLD_PICKUPS`] pickups (allocated
 /// ONCE per target format so per-frame updates perform zero GPU allocations).
 const MAX_LOOT_BEAM_FX_VERTICES: usize = MAX_VISIBLE_WORLD_PICKUPS * MAX_BEAM_FX_VERTS_PER_PICKUP;
 
-const LOOT_BEAM_FX_SHADER: &str = r#"
+/// Additive Borderlands 2 rarity loot beam WGSL shader (**UNVERIFIED** host calibration).
+pub const LOOT_BEAM_FX_SHADER: &str = r#"
 struct BeamFxGlobals {
     view_proj: mat4x4<f32>,
 };
@@ -5196,9 +5503,13 @@ struct VsOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) color_alpha: vec4<f32>,
-    // x = mode (0 = base halo pool / lens flare, 1 = tapered core + outer aura spire, 2 = top diamond sparkle)
-    // y = deterministic phase offset
-    @location(2) style: vec2<f32>,
+    // x = mode (0.0 = standard base halo pool, 0.25 = radiant Legendary+ base pool halo,
+    //           1.0 = tapered core + outer aura spire,
+    //           2.0 = 4-point top diamond sparkle, 3.0 = double-glint 8-point crown)
+    // y = deterministic phase offset (+ optional elapsed_s)
+    // z = upward shimmer intensity (0.0..=0.35; UNVERIFIED)
+    // w = beacon pulse frequency in Hz (0.0..=2.5; UNVERIFIED)
+    @location(2) style: vec4<f32>,
 };
 
 @vertex
@@ -5206,7 +5517,7 @@ fn vs_main(
     @location(0) position: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) color_alpha: vec4<f32>,
-    @location(3) style: vec2<f32>,
+    @location(3) style: vec4<f32>,
 ) -> VsOut {
     var out: VsOut;
     out.clip = globals.view_proj * vec4<f32>(position, 1.0);
@@ -5220,6 +5531,9 @@ fn vs_main(
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let mode = in.style.x;
     let phase = in.style.y;
+    let shimmer_amp = clamp(in.style.z, 0.0, 0.35);
+    let pulse_hz = clamp(in.style.w, 0.0, 2.5);
+    let pulse = select(1.0, 0.92 + 0.08 * sin(phase * 6.2831853 * max(pulse_hz, 0.25)), pulse_hz > 0.01);
     let uv = in.uv;
     let r = length(uv);
     let base_rgb = max(in.color_alpha.rgb, vec3<f32>(0.0));
@@ -5229,6 +5543,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (mode < 0.5) {
         // Compact gentle base glow + pinpoint BL2 glint right at the beam foot so weapon textures
         // underneath stay 100% crisp and readable (mirrors `Mat_LensFlare`; UNVERIFIED).
+        // Mode >= 0.15 adds a subtle radiant halo ring for Legendary / Seraph / Pearlescent drops.
         if (r >= 1.0) {
             discard;
         }
@@ -5237,12 +5552,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let core = exp(-r * r * 38.0) * 0.66;
         let cross_h = exp(-abs(uv.y) * 22.0) * exp(-abs(uv.x) * 4.5) * 0.20;
         let cross_v = exp(-abs(uv.x) * 22.0) * exp(-abs(uv.y) * 5.0) * 0.14;
-        mask = clamp((pool + core + cross_h + cross_v) * outer_cut, 0.0, 1.0);
-        let tinted_core = mix(base_rgb, vec3<f32>(1.0, 0.99, 0.97), 0.42);
-        rgb = mix(base_rgb * 0.96, tinted_core * 1.16, clamp(core * 0.62, 0.0, 1.0));
+        let ring_d = r - 0.42;
+        let radiant_ring = select(0.0, exp(-ring_d * ring_d * 34.0) * 0.24, mode >= 0.15);
+        mask = clamp((pool + core + cross_h + cross_v + radiant_ring) * outer_cut * pulse, 0.0, 1.0);
+        let core_mix = select(0.42, 0.54, mode >= 0.15);
+        let tinted_core = mix(base_rgb, vec3<f32>(1.0, 0.99, 0.97), core_mix);
+        rgb = mix(base_rgb * 0.96, tinted_core * 1.18, clamp(core * 0.62, 0.0, 1.0));
     } else if (mode < 1.5) {
         // Razor-thin crisp BL2 vertical rarity laser shaft: tight Gaussian core + vivid rarity
-        // outer fringe with restrained HDR drive so bloom never blows out the weapon below
+        // outer fringe + rarity-scaled upward shimmer wave & beacon pulse rhythm with restrained
+        // HDR drive so bloom never blows out the weapon below
         // (mirrors cooked `Part_ItemLocatorStick` `ItemStick` `Mat_ItemStick`; UNVERIFIED).
         let t_h = clamp((uv.y + 1.0) * 0.5, 0.0, 1.0);
         let width_scale = mix(1.0, 0.32, t_h);
@@ -5254,11 +5573,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let bottom_fade = smoothstep(0.0, 0.04, t_h);
         let top_fade = pow(max(clamp(1.0 - t_h, 0.0, 1.0), 1e-6), 1.45);
         let side_fade = 1.0 - smoothstep(0.70, 1.0, abs(uv.x));
-        let shimmer = 0.95 + 0.05 * sin(t_h * 18.0 - phase * 3.5);
-        mask = clamp((core + fringe + aura) * base_pinch * bottom_fade * top_fade * side_fade * shimmer, 0.0, 1.0);
+        let shimmer = (1.0 - shimmer_amp * 0.45) + shimmer_amp * 0.45 * sin(t_h * 20.0 - phase * 4.2);
+        let dw = fract(t_h * 1.5 - phase * 0.35) - 0.5;
+        let travel_band = 1.0 + exp(-dw * dw * 48.0) * shimmer_amp * 0.45;
+        mask = clamp(
+            (core + fringe + aura) * base_pinch * bottom_fade * top_fade * side_fade * shimmer * travel_band * pulse,
+            0.0,
+            1.0
+        );
         let hot_core = mix(base_rgb, vec3<f32>(1.0, 0.99, 0.97), 0.56);
         rgb = mix(base_rgb * 1.32, hot_core * 1.68, clamp(core * 0.78, 0.0, 1.0));
-    } else {
+    } else if (mode < 2.5) {
         // Delicate tiny 4-point top diamond sparkle near tapering spire tip (`Material_StickFlareFade`; UNVERIFIED).
         if (r >= 1.0) {
             discard;
@@ -5267,9 +5592,31 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let star = exp(-d_star * 6.4);
         let center = exp(-r * r * 28.0) * 0.65;
         let outer_cut = 1.0 - smoothstep(0.45, 1.0, r);
-        mask = clamp((star + center) * outer_cut, 0.0, 1.0);
+        mask = clamp((star + center) * outer_cut * pulse, 0.0, 1.0);
         let sparkle_core = mix(base_rgb, vec3<f32>(1.0, 0.99, 0.97), 0.65);
         rgb = mix(base_rgb * 1.12, sparkle_core * 1.28, clamp(center * 0.75, 0.0, 1.0));
+    } else {
+        // Iconic double-glint 8-point shimmering crown for Legendary / Seraph / Pearlescent beacons
+        // (primary 4-point diamond + 45-deg rotated secondary glint + subtle halo ring; UNVERIFIED).
+        if (r >= 1.0) {
+            discard;
+        }
+        let d_star1 = pow(max(abs(uv.x), 1e-6), 0.72) + pow(max(abs(uv.y), 1e-6), 0.72);
+        let star1 = exp(-d_star1 * 6.4);
+        let uv_rot = vec2<f32>(
+            uv.x * 0.70710677 - uv.y * 0.70710677,
+            uv.x * 0.70710677 + uv.y * 0.70710677
+        );
+        let d_star2 = pow(max(abs(uv_rot.x), 1e-6), 0.78) + pow(max(abs(uv_rot.y), 1e-6), 0.78);
+        let glint_wave = 0.82 + 0.18 * sin(phase * 5.2 + 1.5707963);
+        let star2 = exp(-d_star2 * 7.2) * 0.62 * glint_wave;
+        let center = exp(-r * r * 28.0) * 0.72;
+        let ring_d = r - 0.36;
+        let crown_ring = exp(-ring_d * ring_d * 34.0) * 0.24;
+        let outer_cut = 1.0 - smoothstep(0.42, 1.0, r);
+        mask = clamp((star1 + star2 + center + crown_ring) * outer_cut * pulse, 0.0, 1.0);
+        let sparkle_core = mix(base_rgb, vec3<f32>(1.0, 0.99, 0.97), 0.72);
+        rgb = mix(base_rgb * 1.18, sparkle_core * 1.38, clamp(center * 0.80, 0.0, 1.0));
     }
 
     let alpha = clamp(mask * in.color_alpha.a, 0.0, 1.0);
@@ -5285,14 +5632,14 @@ struct LootBeamFxVertex {
     position: [f32; 3],
     uv: [f32; 2],
     color_alpha: [f32; 4],
-    style: [f32; 2],
+    style: [f32; 4],
 }
 
 fn push_beam_fx_quad(
     out: &mut Vec<LootBeamFxVertex>,
     corners: [([f32; 3], [f32; 2]); 4],
     color_alpha: [f32; 4],
-    style: [f32; 2],
+    style: [f32; 4],
 ) {
     if out.len() + 6 > MAX_LOOT_BEAM_FX_VERTICES {
         return;
@@ -5333,6 +5680,7 @@ fn camera_facing_billboard_basis(camera_eye_uu: [f32; 3], center: [f32; 3]) -> (
     (right, up)
 }
 
+#[cfg(test)]
 fn emit_pickup_beam_fx_vertices(
     out: &mut Vec<LootBeamFxVertex>,
     pickup_id: u64,
@@ -5341,6 +5689,29 @@ fn emit_pickup_beam_fx_vertices(
     beam: &LootBeamVisual,
     world_aabb: Option<&LootLocalAabb>,
     camera_eye_uu: [f32; 3],
+) {
+    emit_pickup_beam_fx_vertices_at(
+        out,
+        pickup_id,
+        pickup_pos,
+        kind,
+        beam,
+        world_aabb,
+        camera_eye_uu,
+        0.0,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_pickup_beam_fx_vertices_at(
+    out: &mut Vec<LootBeamFxVertex>,
+    pickup_id: u64,
+    pickup_pos: [f32; 3],
+    kind: &LootPickup3dKind,
+    beam: &LootBeamVisual,
+    world_aabb: Option<&LootLocalAabb>,
+    camera_eye_uu: [f32; 3],
+    elapsed_s: f32,
 ) {
     if !beam.is_valid() || !camera_eye_uu.iter().all(|c| c.is_finite()) {
         return;
@@ -5357,7 +5728,30 @@ fn emit_pickup_beam_fx_vertices(
     {
         return;
     }
-    let phase = ((pickup_id % 64) as f32) * 0.37;
+    let safe_elapsed = if elapsed_s.is_finite() {
+        elapsed_s.rem_euclid(3600.0)
+    } else {
+        0.0
+    };
+    let phase = ((pickup_id % 64) as f32) * 0.37 + safe_elapsed;
+    let shimmer = if profile.shimmer_intensity.is_finite() {
+        profile.shimmer_intensity.clamp(0.0, 0.35)
+    } else {
+        0.0
+    };
+    let pulse_hz = if profile.pulse_freq_hz.is_finite() {
+        profile.pulse_freq_hz.clamp(0.0, 2.5)
+    } else {
+        0.0
+    };
+    let effective_height = if profile.height_scale.is_finite() && profile.height_scale > 0.0 {
+        beam.height * profile.height_scale
+    } else {
+        beam.height
+    };
+    if !effective_height.is_finite() || effective_height <= 0.0 {
+        return;
+    }
     let rgb = [
         if beam.color_rgb[0].is_finite() { beam.color_rgb[0].max(0.0) } else { 0.0 },
         if beam.color_rgb[1].is_finite() { beam.color_rgb[1].max(0.0) } else { 0.0 },
@@ -5374,6 +5768,7 @@ fn emit_pickup_beam_fx_vertices(
             anchor[2] + pool_right[2] * (sx * pr) + pool_up[2] * (sy * pr),
         ]
     };
+    let pool_mode = if profile.crown_double_glint { 0.25 } else { 0.0 };
     push_beam_fx_quad(
         out,
         [
@@ -5383,7 +5778,7 @@ fn emit_pickup_beam_fx_vertices(
             (pool_corner(-1.0, 1.0), [-1.0, 1.0]),
         ],
         [rgb[0], rgb[1], rgb[2], profile.base_pool_alpha],
-        [0.0, phase],
+        [pool_mode, phase, shimmer, pulse_hz],
     );
 
     // 2. Vertical Z-locked tapered outer aura + crisp white-hot inner core (`EPAL_ROTATE_Z`).
@@ -5395,7 +5790,7 @@ fn emit_pickup_beam_fx_vertices(
     .unwrap_or([1.0, 0.0, 0.0]);
     let side = [-horiz_to_cam[1], horiz_to_cam[0], 0.0];
     let hw = profile.spire_half_width_uu;
-    let top = [anchor[0], anchor[1], anchor[2] + beam.height];
+    let top = [anchor[0], anchor[1], anchor[2] + effective_height];
     let b0 = [
         anchor[0] - side[0] * hw,
         anchor[1] - side[1] * hw,
@@ -5417,15 +5812,15 @@ fn emit_pickup_beam_fx_vertices(
             (t0, [-1.0, 1.0]),
         ],
         [rgb[0], rgb[1], rgb[2], profile.spire_alpha],
-        [1.0, phase],
+        [1.0, phase, shimmer, pulse_hz],
     );
 
-    // 3. Subtle 4-point top diamond sparkle for high-value Weapon / Gear / Eridium spires.
+    // 3. Top diamond sparkle (Mode 2) or Legendary/Seraph/Pearlescent double-glint crown (Mode 3).
     if profile.emit_top_sparkle && profile.sparkle_radius_uu > 0.0 {
         let sp_center = [
             anchor[0],
             anchor[1],
-            anchor[2] + beam.height * profile.sparkle_height_frac,
+            anchor[2] + effective_height * profile.sparkle_height_frac,
         ];
         let (sp_right, sp_up) = camera_facing_billboard_basis(camera_eye_uu, sp_center);
         let sr = profile.sparkle_radius_uu;
@@ -5436,6 +5831,8 @@ fn emit_pickup_beam_fx_vertices(
                 sp_center[2] + sp_right[2] * (sx * sr) + sp_up[2] * (sy * sr),
             ]
         };
+        let crown_mode = if profile.crown_double_glint { 3.0 } else { 2.0 };
+        let crown_alpha = if profile.crown_double_glint { 0.68 } else { 0.48 };
         push_beam_fx_quad(
             out,
             [
@@ -5444,8 +5841,8 @@ fn emit_pickup_beam_fx_vertices(
                 (sp_corner(1.0, 1.0), [1.0, 1.0]),
                 (sp_corner(-1.0, 1.0), [-1.0, 1.0]),
             ],
-            [rgb[0], rgb[1], rgb[2], 0.48],
-            [2.0, phase],
+            [rgb[0], rgb[1], rgb[2], crown_alpha],
+            [crown_mode, phase, shimmer, pulse_hz],
         );
     }
 }
@@ -5564,7 +5961,7 @@ impl LootBeamFxRenderer {
                         0 => Float32x3,
                         1 => Float32x2,
                         2 => Float32x4,
-                        3 => Float32x2
+                        3 => Float32x4
                     ],
                 })],
             },
@@ -5656,6 +6053,7 @@ pub struct WorldPickupMeshLayer {
     beam_fx_bytes: Vec<u8>,
     beam_fx_uniform_bytes: Vec<u8>,
     beam_fx_gpu_allocations: u64,
+    beam_fx_elapsed_s: f32,
     gear_base_cache: DetMap<String, NativeSkeletalMesh>,
     async_req_tx: Option<mpsc::Sender<PickupDecodeRequest>>,
     async_res_rx: Option<mpsc::Receiver<PickupDecodeResponse>>,
@@ -5678,6 +6076,7 @@ impl WorldPickupMeshLayer {
             beam_fx_bytes: Vec::with_capacity(MAX_LOOT_BEAM_FX_VERTICES * LOOT_BEAM_FX_VERTEX_BYTES),
             beam_fx_uniform_bytes: Vec::with_capacity(LOOT_BEAM_FX_UNIFORM_BYTES),
             beam_fx_gpu_allocations: 0,
+            beam_fx_elapsed_s: 0.0,
             gear_base_cache: DetMap::new(),
             async_req_tx: None,
             async_res_rx: None,
@@ -5715,6 +6114,21 @@ impl WorldPickupMeshLayer {
     /// Number of additive loot beam FX vertices uploaded during the most recent `prepare` call.
     pub fn last_beam_fx_vertex_count(&self) -> u32 {
         self.beam_fx.as_ref().map_or(0, |b| b.vertex_count)
+    }
+
+    /// Updates the continuous animation clock (seconds) used by additive loot beam shimmer and
+    /// beacon pulse curves, sanitizing non-finite values to `0.0` (**UNVERIFIED** host polish).
+    pub fn set_beam_fx_elapsed_s(&mut self, elapsed_s: f32) {
+        self.beam_fx_elapsed_s = if elapsed_s.is_finite() {
+            elapsed_s.rem_euclid(3600.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Returns the sanitized loot beam animation clock in seconds.
+    pub fn beam_fx_elapsed_s(&self) -> f32 {
+        self.beam_fx_elapsed_s
     }
 
     /// Compute skinning dispatches recorded during the most recent `prepare` / `prepare_nonblocking` call.
@@ -6203,7 +6617,7 @@ impl WorldPickupMeshLayer {
             };
             if let Some(beam) = p.beam.as_ref() {
                 let world_aabb = transformed_aabb_world(&tmpl.local_aabb, &world_mat);
-                emit_pickup_beam_fx_vertices(
+                emit_pickup_beam_fx_vertices_at(
                     &mut self.beam_fx_verts,
                     p.id,
                     render_pos,
@@ -6211,6 +6625,7 @@ impl WorldPickupMeshLayer {
                     beam,
                     world_aabb.as_ref(),
                     camera_eye_uu,
+                    self.beam_fx_elapsed_s,
                 );
             }
             by_key.entry(key).or_default().push((p_idx, world_mat));
