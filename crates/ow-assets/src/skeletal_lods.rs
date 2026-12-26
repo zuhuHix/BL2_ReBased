@@ -383,7 +383,9 @@ fn read_prefix_inner(
         if let Some(entry) = walked.entries.iter().find(|e| e.name.eq_ignore_ascii_case("Sockets") && e.index == 0) {
             match &entry.value {
                 PropValue::Array(elements) => {
-                    socket_refs.reserve(elements.len());
+                    socket_refs
+                        .try_reserve_exact(elements.len())
+                        .map_err(|_| LodCountError::Asset(AssetError::ArrayPastPayload))?;
                     for elem in elements {
                         match elem {
                             PropValue::Object(obj) => socket_refs.push(*obj),
@@ -405,9 +407,13 @@ fn read_prefix_inner(
             }
         }
     }
-    let base = package.object(index)?.offset as usize;
+    let base = usize::try_from(package.object(index)?.offset)
+        .map_err(|_| LodCountError::Asset(AssetError::ArrayPastPayload))?;
     let mut r = package.reader();
-    r.set_pos(base + walked.end);
+    let props_abs = base
+        .checked_add(walked.end)
+        .ok_or(LodCountError::Asset(AssetError::ArrayPastPayload))?;
+    r.set_pos(props_abs);
     r.set_limit(object_end);
     let mut bounds = [0f32; 7];
     for b in &mut bounds {
@@ -415,7 +421,10 @@ fn read_prefix_inner(
     }
     let (bounds_origin, bounds_extent) = ([bounds[0], bounds[1], bounds[2]], [bounds[3], bounds[4], bounds[5]]);
     let materials = count(&mut r, 4)?;
-    let mut material_refs = Vec::with_capacity(materials);
+    let mut material_refs = Vec::new();
+    material_refs
+        .try_reserve_exact(materials)
+        .map_err(|_| LodCountError::Asset(AssetError::ArrayPastPayload))?;
     for _ in 0..materials {
         let m = r.i32()?;
         if m != 0 {
@@ -427,8 +436,14 @@ fn read_prefix_inner(
     let bones = count(&mut r, BONE_BYTES)?;
     check(bones > 0, AssetError::NegativeCount)?;
     let names = i32::try_from(package.names.len()).unwrap_or(i32::MAX);
-    let mut level = Vec::with_capacity(bones);
-    let mut skeleton = Vec::with_capacity(bones);
+    let mut level: Vec<usize> = Vec::new();
+    level
+        .try_reserve_exact(bones)
+        .map_err(|_| LodCountError::Asset(AssetError::ArrayPastPayload))?;
+    let mut skeleton = Vec::new();
+    skeleton
+        .try_reserve_exact(bones)
+        .map_err(|_| LodCountError::Asset(AssetError::ArrayPastPayload))?;
     for bone in 0..bones {
         let name = r.name(names)?;
         let flags = r.u32()?;
@@ -444,7 +459,7 @@ fn read_prefix_inner(
         }
         let rotation = [numbers[0], numbers[1], numbers[2], numbers[3]];
         let square = rotation.iter().map(|q| q * q).sum::<f32>();
-        if !(UNIT_LOW..=UNIT_HIGH).contains(&square) {
+        if !square.is_finite() || !(UNIT_LOW..=UNIT_HIGH).contains(&square) {
             return Err(LodCountError::NotUnit { bone });
         }
         let children = r.i32()?;
@@ -452,18 +467,33 @@ fn read_prefix_inner(
             return Err(LodCountError::Children { bone, children });
         }
         let parent = r.i32()?;
-        let ok = if bone == 0 { parent == 0 } else { usize::try_from(parent).is_ok_and(|p| p < bone) };
+        let parent_usize = usize::try_from(parent).ok();
+        let ok = if bone == 0 {
+            parent == 0
+        } else {
+            parent_usize.is_some_and(|p| p < bone)
+        };
         if !ok {
             return Err(LodCountError::Parent { bone, parent });
         }
-        level.push(if bone == 0 { 1 } else { level[parent as usize] + 1 });
+        let next_level = if bone == 0 {
+            1usize
+        } else {
+            let p = parent_usize.ok_or(LodCountError::Parent { bone, parent })?;
+            level
+                .get(p)
+                .copied()
+                .and_then(|lv| lv.checked_add(1))
+                .ok_or(LodCountError::Parent { bone, parent })?
+        };
+        level.push(next_level);
         let colour = r.u32()?;
         skeleton.push(RefBone {
             name,
-            parent: (bone > 0).then_some(parent as usize),
+            parent: (bone > 0).then_some(parent_usize.unwrap_or(0)),
             rotation,
             position: [numbers[4], numbers[5], numbers[6]],
-            children: children as usize,
+            children: usize::try_from(children).unwrap_or(0),
             colour,
         });
     }
@@ -701,7 +731,9 @@ fn check_vertex(
     bounds_origin: [f32; 3],
     bounds_limit: [f32; 3],
 ) -> Result<(), LodCountError> {
-    let head = &v[..VERTEX_BASE_BYTES];
+    let head = v
+        .get(..VERTEX_BASE_BYTES)
+        .ok_or_else(|| misfit(lod, "vertex buffer count", v.len() as i64))?;
     // Bytes 0-7: two packed vectors (by fit, the tangent basis' X and Z), each unit length or a zero vector, at right
     // angles; byte 3 is 127 or 128, byte 7 (by fit, the basis' sign) 0 or 255.
     let (x, x_square) = packed_vector(head, 0);
@@ -750,9 +782,15 @@ fn check_vertex(
     // as fixed-width 16-bit pairs with no check: in three composite (gestalt) meshes of the census they hold values
     // that are not finite halves, so their meaning there is not settled.
     for set in 0..checked_uv_sets {
-        let off = VERTEX_BASE_BYTES + 4 * set;
-        let u_bits = u16::from_le_bytes([v[off], v[off + 1]]);
-        let v_bits = u16::from_le_bytes([v[off + 2], v[off + 3]]);
+        let off = set
+            .checked_mul(4)
+            .and_then(|o| VERTEX_BASE_BYTES.checked_add(o))
+            .ok_or_else(|| misfit(lod, "vertex UV", set as i64))?;
+        let uv_bytes = v
+            .get(off..off.checked_add(4).ok_or_else(|| misfit(lod, "vertex UV", set as i64))?)
+            .ok_or_else(|| misfit(lod, "vertex UV", set as i64))?;
+        let u_bits = u16::from_le_bytes([uv_bytes[0], uv_bytes[1]]);
+        let v_bits = u16::from_le_bytes([uv_bytes[2], uv_bytes[3]]);
         if !finite_half(u_bits) || !finite_half(v_bits) {
             return Err(misfit(lod, "vertex UV", set as i64));
         }
@@ -771,7 +809,9 @@ fn check_and_decode_lod0_vertex(
     bounds_origin: [f32; 3],
     bounds_limit: [f32; 3],
 ) -> Result<Lod0Vertex, LodCountError> {
-    let head = &v[..VERTEX_BASE_BYTES + 4];
+    let head = v
+        .get(..VERTEX_BASE_BYTES + 4)
+        .ok_or_else(|| misfit(lod, "vertex buffer count", v.len() as i64))?;
     let (x, x_square) = packed_vector(head, 0);
     let (z, z_square) = packed_vector(head, 4);
     if !(x_square < PACKED_ZERO_SQ || (PACKED_UNIT_LOW..=PACKED_UNIT_HIGH).contains(&x_square)) {
@@ -824,7 +864,9 @@ fn check_and_decode_lod0_vertex(
     }
     let uv0 = [decode_half_finite(u0_bits), decode_half_finite(v0_bits)];
     let uv1 = if uv_sets >= 2 {
-        let uv1_bytes = &v[VERTEX_BASE_BYTES + 4..VERTEX_BASE_BYTES + 8];
+        let uv1_bytes = v
+            .get(VERTEX_BASE_BYTES + 4..VERTEX_BASE_BYTES + 8)
+            .ok_or_else(|| misfit(lod, "vertex UV", 1))?;
         let u1_bits = u16::from_le_bytes([uv1_bytes[0], uv1_bytes[1]]);
         let v1_bits = u16::from_le_bytes([uv1_bytes[2], uv1_bytes[3]]);
         if !finite_half(u1_bits) || !finite_half(v1_bits) {
@@ -859,10 +901,21 @@ fn read_model(
     if sections == 0 {
         return Err(misfit(lod, "section count", 0));
     }
-    let section_bytes = r.take(sections * SECTION_BYTES)?;
+    let section_total = sections
+        .checked_mul(SECTION_BYTES)
+        .ok_or_else(|| misfit(lod, "section count", sections as i64))?;
+    let section_bytes = r.take(section_total)?;
     let mut triangles = 0usize;
-    let mut spans = Vec::with_capacity(sections);
-    let mut captured_sections = if capture { Vec::with_capacity(sections) } else { Vec::new() };
+    let mut spans = Vec::new();
+    spans
+        .try_reserve_exact(sections)
+        .map_err(|_| LodCountError::Asset(AssetError::ArrayPastPayload))?;
+    let mut captured_sections = Vec::new();
+    if capture {
+        captured_sections
+            .try_reserve_exact(sections)
+            .map_err(|_| LodCountError::Asset(AssetError::ArrayPastPayload))?;
+    }
     for s in section_bytes.chunks_exact(SECTION_BYTES) {
         // The material index is not checked: a placeholder cube in the census holds 255 against one material.
         let material_index = u16::from_le_bytes([s[0], s[1]]);
@@ -902,8 +955,16 @@ fn read_model(
     if Some(count_of_indices) != triangles.checked_mul(3) {
         return Err(misfit(lod, "index count", count_of_indices as i64));
     }
-    let index_bytes = r.take(count_of_indices * width_usize)?;
-    let mut captured_indices = if capture { Vec::with_capacity(count_of_indices) } else { Vec::new() };
+    let index_total = count_of_indices
+        .checked_mul(width_usize)
+        .ok_or_else(|| misfit(lod, "index count", count_of_indices as i64))?;
+    let index_bytes = r.take(index_total)?;
+    let mut captured_indices = Vec::new();
+    if capture {
+        captured_indices
+            .try_reserve_exact(count_of_indices)
+            .map_err(|_| LodCountError::Asset(AssetError::ArrayPastPayload))?;
+    }
     if capture {
         if width == 2 {
             for b in index_bytes.chunks_exact(2) {
@@ -917,7 +978,10 @@ fn read_model(
     }
     // 3. The active bones.
     let active = count(r, 2)?;
-    let active_bytes = r.take(active * 2)?;
+    let active_total = active
+        .checked_mul(2)
+        .ok_or_else(|| misfit(lod, "active bone count", active as i64))?;
+    let active_bytes = r.take(active_total)?;
     for b in active_bytes.chunks_exact(2) {
         bone(u16::from_le_bytes([b[0], b[1]]), lod, prefix, "active bone")?;
     }
@@ -938,8 +1002,16 @@ fn read_model(
             }
         }
         let map = count(r, 2)?;
-        let map_bytes = r.take(map * 2)?;
-        let mut bone_map = if capture { Vec::with_capacity(map) } else { Vec::new() };
+        let map_total = map
+            .checked_mul(2)
+            .ok_or_else(|| misfit(lod, "chunk bone map count", map as i64))?;
+        let map_bytes = r.take(map_total)?;
+        let mut bone_map = Vec::new();
+        if capture {
+            bone_map
+                .try_reserve_exact(map)
+                .map_err(|_| LodCountError::Asset(AssetError::ArrayPastPayload))?;
+        }
         for b in map_bytes.chunks_exact(2) {
             let entry = u16::from_le_bytes([b[0], b[1]]);
             bone(entry, lod, prefix, "chunk bone map entry")?;
@@ -980,22 +1052,36 @@ fn read_model(
             return Err(misfit(lod, "section index span", first as i64));
         };
         if capture {
-            for &raw in &captured_indices[first..end] {
-                let i = raw as usize;
+            let span = captured_indices
+                .get(first..end)
+                .ok_or_else(|| misfit(lod, "section index span", first as i64))?;
+            for &raw in span {
+                let i = usize::try_from(raw).map_err(|_| misfit(lod, "section index", i64::from(raw)))?;
                 if i < chunk_first || i - chunk_first >= chunk_vertices {
                     return Err(misfit(lod, "section index", i as i64));
                 }
             }
         } else if width == 2 {
-            for b in index_bytes[first * 2..end * 2].chunks_exact(2) {
+            let byte_start = first.checked_mul(2).ok_or_else(|| misfit(lod, "section index span", first as i64))?;
+            let byte_end = end.checked_mul(2).ok_or_else(|| misfit(lod, "section index span", first as i64))?;
+            let span = index_bytes
+                .get(byte_start..byte_end)
+                .ok_or_else(|| misfit(lod, "section index span", first as i64))?;
+            for b in span.chunks_exact(2) {
                 let i = usize::from(u16::from_le_bytes([b[0], b[1]]));
                 if i < chunk_first || i - chunk_first >= chunk_vertices {
                     return Err(misfit(lod, "section index", i as i64));
                 }
             }
         } else {
-            for b in index_bytes[first * 4..end * 4].chunks_exact(4) {
-                let i = u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+            let byte_start = first.checked_mul(4).ok_or_else(|| misfit(lod, "section index span", first as i64))?;
+            let byte_end = end.checked_mul(4).ok_or_else(|| misfit(lod, "section index span", first as i64))?;
+            let span = index_bytes
+                .get(byte_start..byte_end)
+                .ok_or_else(|| misfit(lod, "section index span", first as i64))?;
+            for b in span.chunks_exact(4) {
+                let raw = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                let i = usize::try_from(raw).map_err(|_| misfit(lod, "section index", i64::from(raw)))?;
                 if i < chunk_first || i - chunk_first >= chunk_vertices {
                     return Err(misfit(lod, "section index", i as i64));
                 }
@@ -1087,7 +1173,10 @@ fn read_model(
     }
     // Each vertex decoded field by field (fitted, UNVERIFIED meanings; reviews r1 and r2 of #673): module
     // documentation, item 8.
-    let vertex_bytes = r.take(vertices * stride)?;
+    let vertex_total = vertices
+        .checked_mul(stride)
+        .ok_or_else(|| misfit(lod, "vertex buffer count", vertices as i64))?;
+    let vertex_bytes = r.take(vertex_total)?;
     let bounds_origin = prefix.bounds_origin;
     let bounds_extent = prefix.bounds_extent;
     let bounds_slack = 1e-3 * 1.0f32.max(bounds_extent[0]).max(bounds_extent[1]).max(bounds_extent[2]);
@@ -1097,11 +1186,21 @@ fn read_model(
         bounds_extent[2] + bounds_slack,
     ];
     let checked_uv_sets = uv_sets.min(CHECKED_UV_SETS);
-    let mut captured_vertices = if capture { Vec::with_capacity(vertices) } else { Vec::new() };
+    let mut captured_vertices = Vec::new();
+    if capture {
+        captured_vertices
+            .try_reserve_exact(vertices)
+            .map_err(|_| LodCountError::Asset(AssetError::ArrayPastPayload))?;
+    }
     let mut remaining_vertices = vertex_bytes;
     if capture {
         for &(_, own, map) in &chunks {
-            let (chunk_slice, rest) = remaining_vertices.split_at(own * stride);
+            let chunk_bytes = own
+                .checked_mul(stride)
+                .ok_or_else(|| misfit(lod, "chunk vertex count", own as i64))?;
+            let (chunk_slice, rest) = remaining_vertices
+                .split_at_checked(chunk_bytes)
+                .ok_or_else(|| misfit(lod, "chunk vertex count", own as i64))?;
             remaining_vertices = rest;
             for vertex in chunk_slice.chunks_exact(stride) {
                 captured_vertices.push(check_and_decode_lod0_vertex(
@@ -1116,7 +1215,12 @@ fn read_model(
         }
     } else {
         for &(_, own, map) in &chunks {
-            let (chunk_slice, rest) = remaining_vertices.split_at(own * stride);
+            let chunk_bytes = own
+                .checked_mul(stride)
+                .ok_or_else(|| misfit(lod, "chunk vertex count", own as i64))?;
+            let (chunk_slice, rest) = remaining_vertices
+                .split_at_checked(chunk_bytes)
+                .ok_or_else(|| misfit(lod, "chunk vertex count", own as i64))?;
             remaining_vertices = rest;
             for vertex in chunk_slice.chunks_exact(stride) {
                 check_vertex(vertex, lod, map, checked_uv_sets, bounds_origin, bounds_limit)?;
@@ -1131,7 +1235,10 @@ fn read_model(
         if stride != 4 || colours != vertices {
             return Err(misfit(lod, "colour buffer count", colours as i64));
         }
-        r.skip(colours * 4)?;
+        let colour_bytes = colours
+            .checked_mul(4)
+            .ok_or_else(|| misfit(lod, "colour buffer count", colours as i64))?;
+        r.skip(colour_bytes)?;
     }
     // 10. The trailing count.
     let trailing = r.i32()?;
@@ -1455,7 +1562,10 @@ fn build_skeletal_mesh_geometry(
             .ok_or_else(|| misfit(0, "chunk vertex count", chunk.vertex_count as i64))?;
         let bone_map = chunk.bone_map.as_slice();
         let bone_map_all_valid = bone_map.iter().all(|&b| usize::from(b) < bones_len);
-        for (vi, v) in decoded_vertices[chunk.first_vertex..chunk_end]
+        let chunk_slice = decoded_vertices
+            .get(chunk.first_vertex..chunk_end)
+            .ok_or_else(|| misfit(0, "chunk vertex count", chunk.vertex_count as i64))?;
+        for (vi, v) in chunk_slice
             .iter()
             .enumerate()
             .map(|(offset, v)| (chunk.first_vertex + offset, v))
@@ -3105,7 +3215,10 @@ pub fn load_vault_hunter_podium_mesh(
                 continue;
             };
             loaded_anim_sets.push((set_path, decoded_set));
-            &loaded_anim_sets.last().expect("just pushed").1
+            let Some((_, pushed)) = loaded_anim_sets.last() else {
+                continue;
+            };
+            pushed
         };
         let Some(seq_idx) = anim_set
             .sequences

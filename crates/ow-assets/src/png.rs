@@ -49,41 +49,65 @@ pub fn adler32(bytes: &[u8]) -> u32 {
 }
 
 /// A chunk: length, type, data, CRC of type and data.
-fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
-    // Data is at most a few hundred MiB (the importer's limits), below 2^32.
-    png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+fn chunk(png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) -> Result<(), AssetError> {
+    let len = u32::try_from(data.len()).map_err(|_| AssetError::PngBufferSize)?;
+    png.extend_from_slice(&len.to_be_bytes());
     let start = png.len();
     png.extend_from_slice(kind);
     png.extend_from_slice(data);
-    let crc = crc32(&png[start..]);
+    let body = png.get(start..).ok_or(AssetError::PngBufferSize)?;
+    let crc = crc32(body);
     png.extend_from_slice(&crc.to_be_bytes());
+    Ok(())
 }
 
 /// The PNG file of a `width` x `height` image whose `pixels` are R, G, B, A bytes, rows top first.
 pub fn encode(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, AssetError> {
     check(width != 0 && height != 0, AssetError::PngDimensions)?;
-    let row = width as usize * 4;
+    let row = usize::try_from(width)
+        .ok()
+        .and_then(|w| w.checked_mul(4))
+        .ok_or(AssetError::PngBufferSize)?;
+    let h_usize = usize::try_from(height).map_err(|_| AssetError::PngBufferSize)?;
     check(
         (row as u64).checked_mul(u64::from(height)) == Some(pixels.len() as u64),
         AssetError::PngBufferSize,
     )?;
-    let mut rows = Vec::with_capacity(height as usize * (row + 1));
+    let filtered_row = row.checked_add(1).ok_or(AssetError::PngBufferSize)?;
+    let rows_len = h_usize
+        .checked_mul(filtered_row)
+        .ok_or(AssetError::PngBufferSize)?;
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(rows_len)
+        .map_err(|_| AssetError::PngBufferSize)?;
     for line in pixels.chunks_exact(row) {
         rows.push(0);
         rows.extend_from_slice(line);
     }
 
-    let mut zlib = Vec::with_capacity(rows.len() + rows.len() / 65535 * 5 + 16);
+    let block_overhead = (rows.len() / 65535)
+        .checked_mul(5)
+        .and_then(|v| v.checked_add(16))
+        .ok_or(AssetError::PngBufferSize)?;
+    let zlib_cap = rows
+        .len()
+        .checked_add(block_overhead)
+        .ok_or(AssetError::PngBufferSize)?;
+    let mut zlib = Vec::new();
+    zlib.try_reserve_exact(zlib_cap)
+        .map_err(|_| AssetError::PngBufferSize)?;
     zlib.extend_from_slice(&[0x78, 0x01]);
-    let mut at = 0;
+    let mut at = 0usize;
     while at < rows.len() {
         let size = (rows.len() - at).min(65535);
-        zlib.push(u8::from(at + size == rows.len()));
-        let size16 = size as u16;
+        let end = at.checked_add(size).ok_or(AssetError::PngBufferSize)?;
+        let slice = rows.get(at..end).ok_or(AssetError::PngBufferSize)?;
+        zlib.push(u8::from(end == rows.len()));
+        let size16 = u16::try_from(size).map_err(|_| AssetError::PngBufferSize)?;
         zlib.extend_from_slice(&size16.to_le_bytes());
         zlib.extend_from_slice(&(!size16).to_le_bytes());
-        zlib.extend_from_slice(&rows[at..at + size]);
-        at += size;
+        zlib.extend_from_slice(slice);
+        at = end;
     }
     zlib.extend_from_slice(&adler32(&rows).to_be_bytes());
 
@@ -92,9 +116,9 @@ pub fn encode(width: u32, height: u32, pixels: &[u8]) -> Result<Vec<u8>, AssetEr
     header.extend_from_slice(&width.to_be_bytes());
     header.extend_from_slice(&height.to_be_bytes());
     header.extend_from_slice(&[8, 6, 0, 0, 0]);
-    chunk(&mut png, b"IHDR", &header);
-    chunk(&mut png, b"IDAT", &zlib);
-    chunk(&mut png, b"IEND", &[]);
+    chunk(&mut png, b"IHDR", &header)?;
+    chunk(&mut png, b"IDAT", &zlib)?;
+    chunk(&mut png, b"IEND", &[])?;
     Ok(png)
 }
 

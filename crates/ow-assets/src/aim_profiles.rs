@@ -143,7 +143,7 @@ impl Cursor<'_> {
     fn count(&mut self, each: usize) -> Result<usize, ProfilesError> {
         let at = self.at;
         let count = self.i32()?;
-        let left = self.b.len() - self.at;
+        let left = self.b.len().saturating_sub(self.at);
         match usize::try_from(count) {
             Ok(n) if n.checked_mul(each).is_some_and(|need| need <= left) => Ok(n),
             _ => Err(ProfilesError::Count { at, count }),
@@ -154,7 +154,7 @@ impl Cursor<'_> {
         let at = self.at;
         let quaternion = self.floats::<4>()?;
         let square: f32 = quaternion.iter().map(|x| x * x).sum();
-        if (square - 1.0).abs() > QUAT_TOLERANCE {
+        if !square.is_finite() || (square - 1.0).abs() > QUAT_TOLERANCE {
             return Err(ProfilesError::NotUnit { at });
         }
         Ok(AimTransform { quaternion, translation: self.floats::<3>()? })
@@ -166,13 +166,19 @@ impl Cursor<'_> {
 pub fn read(value: &[u8], names: &[String]) -> Result<Vec<AimProfile>, ProfilesError> {
     let mut c = Cursor { b: value, at: 0, names };
     let count = c.count(PROFILE_FIXED_BYTES)?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::new();
+    out.try_reserve_exact(count)
+        .map_err(|_| ProfilesError::Count { at: 0, count: i32::try_from(count).unwrap_or(i32::MAX) })?;
     for _ in 0..count {
         let profile_name = c.name()?;
         let horizontal_range = c.floats::<2>()?;
         let vertical_range = c.floats::<2>()?;
+        let comp_at = c.at;
         let n = c.count(COMPONENT_BYTES)?;
-        let mut components = Vec::with_capacity(n);
+        let mut components = Vec::new();
+        components
+            .try_reserve_exact(n)
+            .map_err(|_| ProfilesError::Count { at: comp_at, count: i32::try_from(n).unwrap_or(i32::MAX) })?;
         for _ in 0..n {
             let bone_name = c.name()?;
             let mut transforms = [AimTransform { quaternion: [0.0; 4], translation: [0.0; 3] }; 9];
@@ -214,12 +220,19 @@ pub fn read_export(pkg: &Package, export: i32, property_offset: usize) -> Result
     if tag.ty != "ArrayProperty" {
         return Err(ProfilesError::Tags(format!("Profiles is a {} tag, not an ArrayProperty", tag.ty)));
     }
-    let base = pkg.object(export).map_err(|e| ProfilesError::Tags(e.to_string()))?.offset as usize;
+    let base = usize::try_from(pkg.object(export).map_err(|e| ProfilesError::Tags(e.to_string()))?.offset)
+        .map_err(|_| ProfilesError::Tags("export offset overflows usize".to_string()))?;
     let size = usize::try_from(tag.size).map_err(|_| ProfilesError::Tags(format!("Profiles' size {}", tag.size)))?;
-    let start = base + tag.offset + ARRAY_TAG_HEADER;
+    let start = base
+        .checked_add(tag.offset)
+        .and_then(|v| v.checked_add(ARRAY_TAG_HEADER))
+        .ok_or_else(|| ProfilesError::Tags("Profiles offset overflow".to_string()))?;
+    let end = start
+        .checked_add(size)
+        .ok_or(ProfilesError::Short { at: start, need: size, len: pkg.data.len() })?;
     let value = pkg
         .data
-        .get(start..start + size)
+        .get(start..end)
         .ok_or(ProfilesError::Short { at: start, need: size, len: pkg.data.len() })?;
     Ok(ExportProfiles { profiles: Some(read(value, &pkg.names)?), tags_end: walked.end })
 }

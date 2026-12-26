@@ -20,7 +20,7 @@ fn number(x: f32) -> String {
 /// The OBJ text of LOD `lod` of `mesh`.
 pub fn obj_text(mesh: &MeshAsset, lod: usize) -> Result<String, AssetError> {
     check(lod < mesh.lods.len(), AssetError::LodUnavailable)?;
-    let lod = &mesh.lods[lod];
+    let lod = mesh.lods.get(lod).ok_or(AssetError::LodUnavailable)?;
     let mut obj =
         String::from("# OpenWillow local extraction; UE coordinates X,Y,Z; centimeters\n");
     for vertex in &lod.vertices {
@@ -37,11 +37,18 @@ pub fn obj_text(mesh: &MeshAsset, lod: usize) -> Result<String, AssetError> {
     }
     for (i, section) in lod.sections.iter().enumerate() {
         let _ = write!(obj, "g section_{i}\n# material {}\n", section.material_path);
-        let first = section.first_index as usize;
+        let first = usize::try_from(section.first_index).map_err(|_| AssetError::SectionRange)?;
+        let index_count = usize::try_from(section.face_count)
+            .ok()
+            .and_then(|f| f.checked_mul(3))
+            .ok_or(AssetError::SectionRange)?;
+        let end = first
+            .checked_add(index_count)
+            .ok_or(AssetError::SectionRange)?;
         // read_mesh checked every section's range against the indices.
         let faces = lod
             .indices
-            .get(first..first + section.face_count as usize * 3)
+            .get(first..end)
             .ok_or(AssetError::SectionRange)?;
         for face in faces.chunks_exact(3) {
             obj.push('f');
