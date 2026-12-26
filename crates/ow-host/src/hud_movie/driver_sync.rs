@@ -2,6 +2,7 @@ use super::driver_core::{
     HUD_DENIED_TOAST_DEFAULT_DURATION_SEC, HUD_DENIED_TOAST_FADE_OUT_SEC,
     HUD_DENIED_TOAST_MAX_DURATION_SEC, HUD_DENIED_TOAST_MIN_DURATION_SEC,
     HUD_DENIED_TOAST_ROOT_CLIP, HUD_DENIED_TOAST_ROOT_DEPTH, HUD_DENIED_TOAST_STAGE_RECT,
+    HUD_TOAST_MAX_TEXT_CHARS, HUD_TOAST_ROOT_CLIP, HUD_TOAST_ROOT_DEPTH, HUD_TOAST_STAGE_RECT,
     parse_pickup_denied_status_toast, scrub_hud_stat_text,
 };
 use super::*;
@@ -3238,6 +3239,254 @@ impl Bl2HudDriver {
         Ok(())
     }
 
+    /// Creates (once) and updates persistent `_root.__ow_hud_toast` from the active
+    /// [`HudToastItem`] of [`HudToastQueue`] (Wave 13 #5; **UNVERIFIED** live layout/timings).
+    ///
+    /// Diff-skips identical `(id, quantized_alpha_pct, visible)` states so idle/unchanged frames
+    /// emit zero AVM1 bridge calls, and hides cleanly when `item` is `None` or `!allow_visible`.
+    pub(super) fn sync_hud_toast_item(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        item: Option<&HudToastItem>,
+        allow_visible: bool,
+    ) -> Result<(), MovieError> {
+        const ROOT: &str = HUD_TOAST_ROOT_CLIP;
+        const TOAST_W: f64 = HUD_TOAST_STAGE_RECT[2] - HUD_TOAST_STAGE_RECT[0];
+        const TOAST_H: f64 = HUD_TOAST_STAGE_RECT[3] - HUD_TOAST_STAGE_RECT[1];
+        const BG_RGB: u32 = 0x0C141C;
+        const BG_ALPHA: f64 = 92.0;
+
+        let visible_item = if allow_visible {
+            item.filter(|it| !it.is_expired())
+        } else {
+            None
+        };
+        let Some(active) = visible_item else {
+            if self.last_hud_toast_visible != Some(false) {
+                self.hide_hud_toast_clip(player)?;
+            }
+            return Ok(());
+        };
+
+        let alpha_pct_f64 = (f64::from(active.alpha()) * 100.0).clamp(0.0, 100.0);
+        let alpha_pct_q = alpha_pct_f64.round() as u32;
+        if self.last_hud_toast_visible == Some(true)
+            && self.last_hud_toast_id == Some(active.id)
+            && self.last_hud_toast_alpha_pct == Some(alpha_pct_q)
+        {
+            return Ok(());
+        }
+
+        let same_item =
+            self.last_hud_toast_visible == Some(true) && self.last_hud_toast_id == Some(active.id);
+        if same_item {
+            self.set_number(player, &format!("{ROOT}._alpha"), alpha_pct_f64)?;
+            self.set_number(
+                player,
+                &format!("{ROOT}.remainingSec"),
+                f64::from(active.remaining_sec()),
+            )?;
+            self.last_hud_toast_alpha_pct = Some(alpha_pct_q);
+            return Ok(());
+        }
+
+        let existing_name = player
+            .get_variable(self.movie, &format!("{ROOT}._name"))
+            .ok();
+        let clip_exists = matches!(existing_name, Some(AsValue::String(ref s)) if !s.is_empty());
+        if !clip_exists {
+            if self
+                .invoke_raw(
+                    player,
+                    "createEmptyMovieClip",
+                    &[
+                        AsValue::String(ROOT.to_string()),
+                        AsValue::Number(HUD_TOAST_ROOT_DEPTH),
+                    ],
+                )
+                .is_err()
+                || !matches!(
+                    player.get_variable(self.movie, &format!("{ROOT}._name")).ok(),
+                    Some(AsValue::String(ref s)) if !s.is_empty()
+                )
+            {
+                return Ok(());
+            }
+            let _ = self.set_number(player, &format!("{ROOT}._x"), HUD_TOAST_STAGE_RECT[0]);
+            let _ = self.set_number(player, &format!("{ROOT}._y"), HUD_TOAST_STAGE_RECT[1]);
+            let _ = self.set_number(player, &format!("{ROOT}.createdCount"), 1.0);
+            if self
+                .invoke_raw(
+                    player,
+                    &format!("{ROOT}.createEmptyMovieClip"),
+                    &[AsValue::String("bg".to_string()), AsValue::Number(1.0)],
+                )
+                .is_err()
+            {
+                return Ok(());
+            }
+            for (name, depth, y, h) in [
+                ("header_tf", 2.0, 6.0, 26.0),
+                ("detail_tf", 3.0, 32.0, 22.0),
+            ] {
+                if self
+                    .invoke_raw(
+                        player,
+                        &format!("{ROOT}.createTextField"),
+                        &[
+                            AsValue::String(name.to_string()),
+                            AsValue::Number(depth),
+                            AsValue::Number(14.0),
+                            AsValue::Number(y),
+                            AsValue::Number(TOAST_W - 28.0),
+                            AsValue::Number(h),
+                        ],
+                    )
+                    .is_err()
+                {
+                    return Ok(());
+                }
+                let tf = format!("{ROOT}.{name}");
+                let _ = self.set_bool(player, &format!("{tf}.embedFonts"), true);
+                let _ = self.set_bool(player, &format!("{tf}.html"), true);
+                let _ = self.set_string(player, &format!("{tf}.antiAliasType"), "advanced");
+                let _ = self.set_bool(player, &format!("{tf}.selectable"), false);
+                let _ = self.set_bool(player, &format!("{tf}.multiline"), false);
+                let _ = self.set_bool(player, &format!("{tf}.wordWrap"), false);
+                let _ = self.set_bool(player, &format!("{tf}.border"), false);
+                let _ = self.set_bool(player, &format!("{tf}.background"), false);
+            }
+        }
+
+        let accent_rgb = hud_toast_accent_rgb(active.kind);
+        let accent_hex = active.kind.accent_color_hex();
+        let kind_name = hud_toast_kind_name(active.kind);
+        let title_clean = sanitize_hud_toast_text(&active.title, HUD_TOAST_MAX_TEXT_CHARS);
+        let detail_clean = active
+            .detail
+            .as_deref()
+            .map(|d| sanitize_hud_toast_text(d, HUD_TOAST_MAX_TEXT_CHARS))
+            .unwrap_or_default();
+
+        let bg_clip = format!("{ROOT}.bg");
+        self.invoke_raw(player, &format!("{bg_clip}.clear"), &[])?;
+        let outer_pts = [
+            (0.0, 0.0),
+            (TOAST_W - 10.0, 0.0),
+            (TOAST_W, 10.0),
+            (TOAST_W, TOAST_H),
+            (10.0, TOAST_H),
+            (0.0, TOAST_H - 10.0),
+        ];
+        self.draw_boss_card_polygon(
+            player,
+            &bg_clip,
+            BG_RGB,
+            BG_ALPHA,
+            Some((1.5, accent_rgb, 96.0)),
+            &outer_pts,
+        )?;
+        let top_bar = [(0.0, 0.0), (TOAST_W - 10.0, 0.0), (TOAST_W - 10.0, 3.5), (0.0, 3.5)];
+        self.draw_boss_card_polygon(player, &bg_clip, accent_rgb, 100.0, None, &top_bar)?;
+        let left_bar = [(0.0, 0.0), (4.5, 0.0), (4.5, TOAST_H - 10.0), (0.0, TOAST_H - 10.0)];
+        self.draw_boss_card_polygon(player, &bg_clip, accent_rgb, 100.0, None, &left_bar)?;
+
+        let header_html = format!(
+            "<p align=\"center\"><font face=\"$WillowCompact\" size=\"19\" color=\"{accent_hex}\"><b>{}</b></font></p>",
+            escape_card_html(&title_clean)
+        );
+        let detail_html = format!(
+            "<p align=\"center\"><font face=\"$WillowBody\" size=\"14\" color=\"#EFFBFF\">{}</font></p>",
+            escape_card_html(&detail_clean)
+        );
+        self.set_string(player, &format!("{ROOT}.header_tf.htmlText"), &header_html)?;
+        self.set_string(player, &format!("{ROOT}.detail_tf.htmlText"), &detail_html)?;
+        self.set_bool(player, &format!("{ROOT}.detail_tf._visible"), !detail_clean.is_empty())?;
+        self.set_string(player, &format!("{ROOT}.kind"), kind_name)?;
+        self.set_string(player, &format!("{ROOT}.accentHex"), accent_hex)?;
+        self.set_string(player, &format!("{ROOT}.title"), &title_clean)?;
+        self.set_string(player, &format!("{ROOT}.detail"), &detail_clean)?;
+        self.set_number(
+            player,
+            &format!("{ROOT}.durationSec"),
+            f64::from(active.duration_sec),
+        )?;
+        self.set_number(
+            player,
+            &format!("{ROOT}.remainingSec"),
+            f64::from(active.remaining_sec()),
+        )?;
+        self.set_number(player, &format!("{ROOT}._alpha"), alpha_pct_f64)?;
+        self.set_bool(player, &format!("{ROOT}._visible"), true)?;
+        self.oneshot_anim_remaining_sec =
+            self.oneshot_anim_remaining_sec.max(active.remaining_sec());
+        self.last_hud_toast_id = Some(active.id);
+        self.last_hud_toast_alpha_pct = Some(alpha_pct_q);
+        self.last_hud_toast_visible = Some(true);
+        Ok(())
+    }
+
+    /// Reads `(kind_name, title, detail, alpha_01, remaining_sec)` from `_root.__ow_hud_toast`
+    /// when visible and unexpired.
+    pub(super) fn read_active_hud_toast(
+        &self,
+        player: &mut RuffleMoviePlayer,
+    ) -> Result<Option<(String, String, String, f32, f32)>, MovieError> {
+        const ROOT: &str = HUD_TOAST_ROOT_CLIP;
+        let visible = matches!(
+            player.get_variable(self.movie, &format!("{ROOT}._visible"))?,
+            AsValue::Bool(true)
+        );
+        if !visible {
+            return Ok(None);
+        }
+        let rem = match player.get_variable(self.movie, &format!("{ROOT}.remainingSec"))? {
+            AsValue::Number(n) if n.is_finite() && n > 0.0 => n as f32,
+            _ => return Ok(None),
+        };
+        let alpha_01 = match player.get_variable(self.movie, &format!("{ROOT}._alpha"))? {
+            AsValue::Number(n) if n.is_finite() => (n / 100.0).clamp(0.0, 1.0) as f32,
+            _ => 1.0,
+        };
+        let kind = match player.get_variable(self.movie, &format!("{ROOT}.kind"))? {
+            AsValue::String(s) => s,
+            _ => String::new(),
+        };
+        let title = match player.get_variable(self.movie, &format!("{ROOT}.title"))? {
+            AsValue::String(s) => s,
+            _ => String::new(),
+        };
+        let detail = match player.get_variable(self.movie, &format!("{ROOT}.detail"))? {
+            AsValue::String(s) => s,
+            _ => String::new(),
+        };
+        Ok(Some((kind, title, detail, alpha_01, rem)))
+    }
+
+    /// Hides and resets `_root.__ow_hud_toast` cleanly when empty, expired, or suppressed.
+    pub(super) fn hide_hud_toast_clip(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+    ) -> Result<(), MovieError> {
+        const ROOT: &str = HUD_TOAST_ROOT_CLIP;
+        let exists = matches!(
+            player.get_variable(self.movie, &format!("{ROOT}._name")).ok(),
+            Some(AsValue::String(ref s)) if !s.is_empty()
+        );
+        if exists {
+            self.set_bool(player, &format!("{ROOT}._visible"), false)?;
+            self.set_number(player, &format!("{ROOT}._alpha"), 0.0)?;
+            self.set_number(player, &format!("{ROOT}.remainingSec"), 0.0)?;
+            self.set_string(player, &format!("{ROOT}.kind"), "")?;
+            self.set_string(player, &format!("{ROOT}.title"), "")?;
+            self.set_string(player, &format!("{ROOT}.detail"), "")?;
+        }
+        self.last_hud_toast_id = None;
+        self.last_hud_toast_alpha_pct = None;
+        self.last_hud_toast_visible = Some(false);
+        Ok(())
+    }
+
     pub(super) fn sync_training_text(&mut self, player: &mut RuffleMoviePlayer) -> Result<(), MovieError> {
         if !self.p1_keys.contains("training") {
             if let Some(tr) = self.active_training.as_mut() {
@@ -3734,4 +3983,45 @@ impl Bl2HudDriver {
             _ => None,
         })
     }
+}
+
+fn hud_toast_accent_rgb(kind: HudToastKind) -> u32 {
+    match kind {
+        HudToastKind::LevelUp => 0xFFD84D,
+        HudToastKind::BadassRank => 0x66E3FF,
+        HudToastKind::AreaDiscovery => 0x8CE8FF,
+        HudToastKind::ChallengeCompleted => 0x78F08A,
+        HudToastKind::EridiumPickup => 0xC05CFF,
+    }
+}
+
+fn hud_toast_kind_name(kind: HudToastKind) -> &'static str {
+    match kind {
+        HudToastKind::LevelUp => "level_up",
+        HudToastKind::BadassRank => "badass_rank",
+        HudToastKind::AreaDiscovery => "area_discovery",
+        HudToastKind::ChallengeCompleted => "challenge_completed",
+        HudToastKind::EridiumPickup => "eridium_pickup",
+    }
+}
+
+fn sanitize_hud_toast_text(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut prev_ws = false;
+    for ch in raw.chars() {
+        let normalized = if ch.is_control() { ' ' } else { ch };
+        if normalized.is_whitespace() {
+            if !out.is_empty() && !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            if out.chars().count() >= max_chars {
+                break;
+            }
+            out.push(normalized);
+            prev_ws = false;
+        }
+    }
+    out.trim_end().to_string()
 }
