@@ -1389,3 +1389,125 @@ pub(in crate::play) fn title_view(mut view: ViewPose, actor: &StoryActorDrawInst
     view
 }
 
+/// Dispatches a bounded slice of Wave 13 live VFX events (`RiotShieldDeflect`, `TeslaArcPulse`,
+/// `MirvSplitBurst`, `BouncingBettyPulse`) into [`VfxState`], returning per-kind successful
+/// dispatch counts `(riot, tesla, mirv, betty)` (Wave 13C live wire; **UNVERIFIED**).
+pub(super) fn dispatch_wave13_vfx_events(
+    vfx: &mut VfxState,
+    events: &[super::super::world_impl_b::Wave13VfxEvent],
+) -> (usize, usize, usize, usize) {
+    let mut riot = 0usize;
+    let mut tesla = 0usize;
+    let mut mirv = 0usize;
+    let mut betty = 0usize;
+    for ev in events
+        .iter()
+        .take(super::super::world_impl_b::MAX_PENDING_WAVE13_VFX_EVENTS)
+    {
+        match *ev {
+            super::super::world_impl_b::Wave13VfxEvent::RiotShieldDeflect {
+                hit_pos,
+                shield_normal,
+            } => {
+                if vfx.spawn_riot_shield_deflect_fx(hit_pos, shield_normal) {
+                    riot += 1;
+                }
+            }
+            super::super::world_impl_b::Wave13VfxEvent::TeslaArcPulse { center, radius_uu } => {
+                if vfx.spawn_tesla_arc_pulse_fx(center, radius_uu) {
+                    tesla += 1;
+                }
+            }
+            super::super::world_impl_b::Wave13VfxEvent::MirvSplitBurst {
+                apex_pos,
+                child_count,
+            } => {
+                if vfx.spawn_mirv_split_burst_fx(apex_pos, child_count) {
+                    mirv += 1;
+                }
+            }
+            super::super::world_impl_b::Wave13VfxEvent::BouncingBettyPulse {
+                center,
+                yaw_rad,
+                element,
+            } => {
+                if vfx.spawn_bouncing_betty_pulse_fx(center, yaw_rad, element) {
+                    betty += 1;
+                }
+            }
+        }
+    }
+    (riot, tesla, mirv, betty)
+}
+
+/// Emits live vehicle damage smoke plumes (`smoke_intensity_01`), engine fire wisps
+/// (`fire_intensity_01`), and critical eject-warning pulse flares (`eject_warning_active` /
+/// `eject_warning_pulse_01`) into [`VfxState`] (Wave 13C live wire; **UNVERIFIED**).
+///
+/// Returns `(emitted_smoke, emitted_fire, emitted_eject_pulse)`.
+pub(super) fn emit_vehicle_damage_telemetry_vfx(
+    vfx: &mut VfxState,
+    sample: &super::super::world_impl_b::VehicleDamageVfxSample,
+) -> (bool, bool, bool) {
+    if !sample.hood_pos_uu.iter().all(|c| c.is_finite())
+        || !sample.velocity_uu_s.iter().all(|c| c.is_finite())
+    {
+        return (false, false, false);
+    }
+    let t = &sample.telemetry;
+    let smoke_01 = if t.smoke_intensity_01.is_finite() {
+        t.smoke_intensity_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let fire_01 = if t.fire_intensity_01.is_finite() {
+        t.fire_intensity_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let pulse_01 = if t.eject_warning_pulse_01.is_finite() {
+        t.eject_warning_pulse_01.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let mut emitted_smoke = false;
+    let mut emitted_fire = false;
+    let mut emitted_pulse = false;
+    if smoke_01 > 0.05 {
+        let shade = (0.34 - smoke_01 * 0.22).clamp(0.08, 0.36);
+        let smoke_rgb = [shade, shade * 0.96, shade * 0.92];
+        let smoke_vel = [
+            sample.velocity_uu_s[0] * 0.15,
+            sample.velocity_uu_s[1] * 0.15,
+            55.0 + smoke_01 * 65.0,
+        ];
+        emitted_smoke = vfx.spawn_rocket_smoke_puff(sample.hood_pos_uu, smoke_vel, smoke_rgb);
+        if smoke_01 >= 0.70 {
+            let raised = [
+                sample.hood_pos_uu[0],
+                sample.hood_pos_uu[1],
+                sample.hood_pos_uu[2] + 14.0,
+            ];
+            let _ = vfx.spawn_rocket_smoke_puff(raised, smoke_vel, smoke_rgb);
+        }
+    }
+    if fire_01 > 0.05 {
+        let fire_pos = [
+            sample.hood_pos_uu[0],
+            sample.hood_pos_uu[1],
+            sample.hood_pos_uu[2] + 6.0,
+        ];
+        emitted_fire = vfx.spawn_status_tick_fx(fire_pos, VfxElement::Fire);
+    }
+    if t.eject_warning_active && pulse_01 > 0.5 {
+        let flare_pos = [
+            sample.hood_pos_uu[0],
+            sample.hood_pos_uu[1],
+            sample.hood_pos_uu[2] + 18.0,
+        ];
+        let radius = 14.0 + pulse_01 * 12.0;
+        emitted_pulse = vfx.spawn_muzzle_flash(flare_pos, radius);
+    }
+    (emitted_smoke, emitted_fire, emitted_pulse)
+}
+

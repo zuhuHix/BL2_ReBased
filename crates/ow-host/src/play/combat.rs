@@ -1115,7 +1115,14 @@ impl PlayWorld {
                 }
                 let elem_rgb = (range_elem != RangeDamageElement::Kinetic)
                     .then(|| range_elem.color_rgb());
-                self.trigger_hitmarker(dmg_ev.is_critical, dmg_ev.killed, elem_rgb);
+                let hm_kind = if dmg_ev.is_critical {
+                    crate::overlay::HitmarkerKind::Crit
+                } else if surface == TargetSurface::Shield {
+                    crate::overlay::HitmarkerKind::Shield
+                } else {
+                    crate::overlay::HitmarkerKind::Normal
+                };
+                self.trigger_hitmarker_with_kind(hm_kind, dmg_ev.killed, elem_rgb);
                 if dmg_ev.killed {
                     self.notify_phaselock_target_killed(&name);
                 }
@@ -1157,7 +1164,14 @@ impl PlayWorld {
                 } else {
                     self.push_audio_cue(PlayAudioCue::EnemyHit);
                 }
-                self.trigger_hitmarker(hit.is_crit, predicted_killed, None);
+                let hm_kind = if hit.is_crit {
+                    crate::overlay::HitmarkerKind::Crit
+                } else if surface == TargetSurface::Shield {
+                    crate::overlay::HitmarkerKind::Shield
+                } else {
+                    crate::overlay::HitmarkerKind::Normal
+                };
+                self.trigger_hitmarker_with_kind(hm_kind, predicted_killed, None);
                 if predicted_killed {
                     self.push_audio_cue(PlayAudioCue::EnemyDeath);
                     self.notify_phaselock_target_killed(&name);
@@ -1204,7 +1218,14 @@ impl PlayWorld {
             } else {
                 self.push_audio_cue(PlayAudioCue::EnemyHit);
             }
-            self.trigger_hitmarker(hit.is_crit, killed, None);
+            let hm_kind = if hit.is_crit {
+                crate::overlay::HitmarkerKind::Crit
+            } else if surface == TargetSurface::Shield {
+                crate::overlay::HitmarkerKind::Shield
+            } else {
+                crate::overlay::HitmarkerKind::Normal
+            };
+            self.trigger_hitmarker_with_kind(hm_kind, killed, None);
             if killed {
                 self.push_audio_cue(PlayAudioCue::EnemyDeath);
                 self.award_player_xp(75u32.saturating_add(self.player_level.saturating_mul(15)));
@@ -1350,7 +1371,12 @@ impl PlayWorld {
                 self.push_audio_cue(PlayAudioCue::EnemyHit);
                 let elem_rgb = (range_elem != RangeDamageElement::Kinetic)
                     .then(|| range_elem.color_rgb());
-                self.trigger_hitmarker(false, dmg_ev.killed, elem_rgb);
+                let hm_kind = if surface == TargetSurface::Shield {
+                    crate::overlay::HitmarkerKind::Shield
+                } else {
+                    crate::overlay::HitmarkerKind::Normal
+                };
+                self.trigger_hitmarker_with_kind(hm_kind, dmg_ev.killed, elem_rgb);
                 for kill_ev in self.sanctuary_range.drain_kill_events() {
                     self.handle_range_kill_event(kill_ev);
                 }
@@ -2646,7 +2672,16 @@ impl PlayWorld {
             .is_some_and(|ec| ec.is_boss_fire_immune(crate::early_campaign::BOSS_ID_CAPTAIN_FLYNT));
         let host_phaselocked =
             self.is_locked_phaselock_target(&world_enemy_target_name(entity_id));
-        let (archetype, is_boss, enemy_loc, boss_sync, outcome, pending_sfx, was_shield_blocked) = {
+        let (
+            archetype,
+            is_boss,
+            enemy_loc,
+            boss_sync,
+            outcome,
+            pending_sfx,
+            was_shield_blocked,
+            was_flynt_fire_immune,
+        ) = {
             let director = self.world_encounters.as_mut()?;
             let (
                 archetype,
@@ -2692,146 +2727,243 @@ impl PlayWorld {
             {
                 // Captain Flynt's `FlameCloakActive` / `FlyntFlameCloakEnraged` phase is 100% FireImmune:
                 // resist fire damage and fire DoTs to 0 without reducing HP (`UNVERIFIED` host stand-in).
-                return Some(crate::ai::WorldEnemyDamageOutcome {
-                    shield_damage: 0.0,
-                    health_damage: 0.0,
-                    total_damage: 0.0,
-                    killed: false,
-                    loot: None,
-                });
-            }
-            let level_mult_raw = level_difference_damage_multiplier(player_level, enemy_level, true);
-            let level_mult = if level_mult_raw.is_finite() && level_mult_raw > 0.0 {
-                level_mult_raw
+                (
+                    archetype,
+                    is_boss,
+                    enemy_loc,
+                    None,
+                    crate::ai::WorldEnemyDamageOutcome {
+                        shield_damage: 0.0,
+                        health_damage: 0.0,
+                        total_damage: 0.0,
+                        killed: false,
+                        loot: None,
+                    },
+                    Vec::new(),
+                    false,
+                    true,
+                )
             } else {
-                1.0
-            };
-            let crit_flynt_mult = if is_flynt
-                && flynt_fire_immune
-                && is_crit
-                && element != Some(crate::ai::ElementalDotKind::Fire)
-            {
-                1.25
-            } else {
-                1.0
-            };
-            let scaled_damage = raw_damage * level_mult * crit_flynt_mult;
-            if !scaled_damage.is_finite() || scaled_damage <= 0.0 {
-                return None;
-            }
-            // When `apply_status_tick` has already applied `slag_mult * surf_mult` (`pre_multiplied_dot`),
-            // divide out `director.apply_damage`'s internal slag & active-layer surface multipliers so
-            // they are applied exactly once while preserving Flynt fire-resistance, Technical windows,
-            // and two-stage shield-to-health overflow.
-            let director_damage = if pre_multiplied_dot {
-                let dir_slag = if enemy_is_slagged
-                    && element != Some(crate::ai::ElementalDotKind::Slag)
-                {
-                    crate::ai::SLAG_DAMAGE_MULTIPLIER
+                let level_mult_raw =
+                    level_difference_damage_multiplier(player_level, enemy_level, true);
+                let level_mult = if level_mult_raw.is_finite() && level_mult_raw > 0.0 {
+                    level_mult_raw
                 } else {
                     1.0
                 };
-                let dir_layer_mult = if enemy_has_shield {
-                    element.map_or(1.0, crate::ai::ElementalDotKind::vs_shield_multiplier)
-                } else if archetype.is_armored() {
-                    element.map_or(1.0, crate::ai::ElementalDotKind::vs_armor_multiplier)
+                let crit_flynt_mult = if is_flynt
+                    && flynt_fire_immune
+                    && is_crit
+                    && element != Some(crate::ai::ElementalDotKind::Fire)
+                {
+                    1.25
                 } else {
-                    element.map_or(1.0, crate::ai::ElementalDotKind::vs_flesh_multiplier)
+                    1.0
                 };
-                let denom = dir_slag * dir_layer_mult;
-                if denom.is_finite() && denom > 1e-6 {
-                    scaled_damage / denom
+                let scaled_damage = raw_damage * level_mult * crit_flynt_mult;
+                if !scaled_damage.is_finite() || scaled_damage <= 0.0 {
+                    return None;
+                }
+                // When `apply_status_tick` has already applied `slag_mult * surf_mult` (`pre_multiplied_dot`),
+                // divide out `director.apply_damage`'s internal slag & active-layer surface multipliers so
+                // they are applied exactly once while preserving Flynt fire-resistance, Technical windows,
+                // and two-stage shield-to-health overflow.
+                let director_damage = if pre_multiplied_dot {
+                    let dir_slag = if enemy_is_slagged
+                        && element != Some(crate::ai::ElementalDotKind::Slag)
+                    {
+                        crate::ai::SLAG_DAMAGE_MULTIPLIER
+                    } else {
+                        1.0
+                    };
+                    let dir_layer_mult = if enemy_has_shield {
+                        element.map_or(1.0, crate::ai::ElementalDotKind::vs_shield_multiplier)
+                    } else if archetype.is_armored() {
+                        element.map_or(1.0, crate::ai::ElementalDotKind::vs_armor_multiplier)
+                    } else {
+                        element.map_or(1.0, crate::ai::ElementalDotKind::vs_flesh_multiplier)
+                    };
+                    let denom = dir_slag * dir_layer_mult;
+                    if denom.is_finite() && denom > 1e-6 {
+                        scaled_damage / denom
+                    } else {
+                        scaled_damage
+                    }
                 } else {
                     scaled_damage
-                }
-            } else {
-                scaled_damage
-            };
-            let (outcome, was_shield_blocked) =
-                if let Some((shooter_origin, is_splash)) = incoming_origin
-                    && !pre_multiplied_dot
-                {
-                    let blocks_before = director.pending_shield_blocks().len();
-                    let impact = if is_splash {
-                        crate::ai::EnemyHitImpactKind::ExplosiveHeavy
-                    } else if is_crit {
-                        crate::ai::EnemyHitImpactKind::CriticalHit
-                    } else {
-                        crate::ai::EnemyHitImpactKind::BodyHit
-                    };
-                    let out = director.apply_damage_from_origin(
-                        entity_id,
-                        director_damage,
-                        element,
-                        impact,
-                        shooter_origin,
-                        is_splash || host_phaselocked,
-                    )?;
-                    let blocked = director.pending_shield_blocks().len() > blocks_before
-                        || (!is_splash
-                            && !host_phaselocked
-                            && out.total_damage <= 0.0
-                            && out.shield_damage <= 0.0
-                            && out.health_damage <= 0.0
-                            && !out.killed);
-                    (out, blocked)
-                } else {
-                    (director.apply_damage(entity_id, director_damage, element)?, false)
                 };
-            if outcome.killed {
-                let _ = director.trigger_death_collapse(entity_id);
-            } else if !pre_multiplied_dot && !was_shield_blocked {
-                // Trigger hit-flinch / stagger and knockback impulse away from the player on crits or heavy hits.
-                let max_hp = director.enemy(entity_id).map_or(100.0, |e| e.max_hp.max(1.0));
-                if is_crit || outcome.total_damage >= max_hp * 0.12 {
-                    let dir_xy = [
-                        enemy_loc[0] - self.mover.location[0],
-                        enemy_loc[1] - self.mover.location[1],
-                    ];
-                    let impulse_spd = if is_crit { 220.0 } else { 145.0 };
-                    let flinch_sec = if is_crit { 0.45 } else { 0.25 };
-                    let _ = director.trigger_hit_flinch(entity_id, dir_xy, impulse_spd, flinch_sec);
+                let (outcome, was_shield_blocked) =
+                    if let Some((shooter_origin, is_splash)) = incoming_origin
+                        && !pre_multiplied_dot
+                    {
+                        let blocks_before = director.pending_shield_blocks().len();
+                        let impact = if is_splash {
+                            crate::ai::EnemyHitImpactKind::ExplosiveHeavy
+                        } else if is_crit {
+                            crate::ai::EnemyHitImpactKind::CriticalHit
+                        } else {
+                            crate::ai::EnemyHitImpactKind::BodyHit
+                        };
+                        let out = director.apply_damage_from_origin(
+                            entity_id,
+                            director_damage,
+                            element,
+                            impact,
+                            shooter_origin,
+                            is_splash || host_phaselocked,
+                        )?;
+                        let blocked = director.pending_shield_blocks().len() > blocks_before
+                            || (!is_splash
+                                && !host_phaselocked
+                                && out.total_damage <= 0.0
+                                && out.shield_damage <= 0.0
+                                && out.health_damage <= 0.0
+                                && !out.killed);
+                        (out, blocked)
+                    } else {
+                        (director.apply_damage(entity_id, director_damage, element)?, false)
+                    };
+                if outcome.killed {
+                    let _ = director.trigger_death_collapse(entity_id);
+                } else if !pre_multiplied_dot && !was_shield_blocked {
+                    // Trigger hit-flinch / stagger and knockback impulse away from the player on crits or heavy hits.
+                    let max_hp = director.enemy(entity_id).map_or(100.0, |e| e.max_hp.max(1.0));
+                    if is_crit || outcome.total_damage >= max_hp * 0.12 {
+                        let dir_xy = [
+                            enemy_loc[0] - self.mover.location[0],
+                            enemy_loc[1] - self.mover.location[1],
+                        ];
+                        let impulse_spd = if is_crit { 220.0 } else { 145.0 };
+                        let flinch_sec = if is_crit { 0.45 } else { 0.25 };
+                        let _ = director.trigger_hit_flinch(entity_id, dir_xy, impulse_spd, flinch_sec);
+                    }
                 }
+                let pending_sfx = director.drain_pending_sfx_events();
+                if !outcome.killed
+                    && !was_shield_blocked
+                    && let Some(dot_kind) = element
+                    && status_duration.is_finite()
+                    && status_duration > 0.0
+                    && status_dps.is_finite()
+                    && status_dps >= 0.0
+                {
+                    let _ = director.apply_elemental_dot(
+                        entity_id,
+                        crate::ai::ActiveElementalDot {
+                            kind: dot_kind,
+                            dps: status_dps,
+                            remaining_sec: status_duration,
+                        },
+                    );
+                }
+                let boss_sync = director
+                    .enemy(entity_id)
+                    .filter(|e| e.is_alive())
+                    .map(|e| (boss_id, member_id, e.hp, e.max_hp));
+                (
+                    archetype,
+                    is_boss,
+                    enemy_loc,
+                    boss_sync,
+                    outcome,
+                    pending_sfx,
+                    was_shield_blocked,
+                    false,
+                )
             }
-            let pending_sfx = director.drain_pending_sfx_events();
-            if !outcome.killed
-                && !was_shield_blocked
-                && let Some(dot_kind) = element
-                && status_duration.is_finite()
-                && status_duration > 0.0
-                && status_dps.is_finite()
-                && status_dps >= 0.0
-            {
-                let _ = director.apply_elemental_dot(
-                    entity_id,
-                    crate::ai::ActiveElementalDot {
-                        kind: dot_kind,
-                        dps: status_dps,
-                        remaining_sec: status_duration,
-                    },
-                );
-            }
-            let boss_sync = director
-                .enemy(entity_id)
-                .filter(|e| e.is_alive())
-                .map(|e| (boss_id, member_id, e.hp, e.max_hp));
-            (
-                archetype,
-                is_boss,
-                enemy_loc,
-                boss_sync,
-                outcome,
-                pending_sfx,
-                was_shield_blocked,
-            )
         };
         if !pending_sfx.is_empty() {
             self.pending_world_sfx_events.extend(pending_sfx);
         }
+        if was_flynt_fire_immune {
+            // Captain Flynt full Fire immunity: emit zero-damage `RESIST!` callout (suppressing
+            // fake "1") and `HitmarkerKind::Blocked` without HP damage or Fire DoT (`UNVERIFIED`).
+            let popup_pos = hit_pos
+                .filter(|p| p.iter().all(|c| c.is_finite()))
+                .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32 + 32.0])
+                .or_else(|| {
+                    enemy_loc.iter().all(|c| c.is_finite()).then_some([
+                        enemy_loc[0] as f32,
+                        enemy_loc[1] as f32,
+                        enemy_loc[2] as f32 + 48.0,
+                    ])
+                });
+            if let Some(popup_pos) = popup_pos {
+                let popup = FloatingDamageView::new_with_callout(
+                    popup_pos,
+                    0.0,
+                    [156, 190, 224, 255],
+                    crate::overlay::FloatingDamageCallout::Resist,
+                    pre_multiplied_dot,
+                    0.0,
+                );
+                if self.early_campaign_floating_damage.len() >= 24 {
+                    self.early_campaign_floating_damage.remove(0);
+                }
+                self.early_campaign_floating_damage.push(popup);
+            }
+            if !pre_multiplied_dot {
+                self.trigger_hitmarker_with_kind(
+                    crate::overlay::HitmarkerKind::Blocked,
+                    false,
+                    Some([1.0, 0.42, 0.12]),
+                );
+            }
+            return Some(outcome);
+        }
         if was_shield_blocked {
-            // Deflected by Bad Maw's frontal riot shield: emit metallic ricochet cue feedback
-            // without HP damage, hitmarker, or elemental DoT (`UNVERIFIED` host stand-in).
+            // Deflected by Bad Maw's frontal riot shield: emit metallic ricochet cue, zero-damage
+            // `BLOCKED!` callout (suppressing fake "1"), `HitmarkerKind::Blocked`, and riot-shield
+            // deflect spark VFX without HP damage or elemental DoT (`UNVERIFIED` host stand-in).
             self.push_audio_cue(PlayAudioCue::BulletImpactMetal);
+            let impact_f32 = hit_pos
+                .filter(|p| p.iter().all(|c| c.is_finite()))
+                .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+                .or_else(|| {
+                    enemy_loc.iter().all(|c| c.is_finite()).then_some([
+                        enemy_loc[0] as f32,
+                        enemy_loc[1] as f32,
+                        enemy_loc[2] as f32 + 48.0,
+                    ])
+                });
+            if let Some(impact_pos) = impact_f32 {
+                let popup = FloatingDamageView::new_with_callout(
+                    [impact_pos[0], impact_pos[1], impact_pos[2] + 32.0],
+                    0.0,
+                    [208, 216, 226, 255],
+                    crate::overlay::FloatingDamageCallout::Blocked,
+                    false,
+                    0.0,
+                );
+                if self.early_campaign_floating_damage.len() >= 24 {
+                    self.early_campaign_floating_damage.remove(0);
+                }
+                self.early_campaign_floating_damage.push(popup);
+                let src = incoming_origin
+                    .map(|(orig, _)| orig)
+                    .filter(|o| o.iter().all(|c| c.is_finite()))
+                    .unwrap_or_else(|| self.mover.eye());
+                let shield_normal = if enemy_loc.iter().all(|c| c.is_finite())
+                    && src.iter().all(|c| c.is_finite())
+                {
+                    [
+                        (src[0] - enemy_loc[0]) as f32,
+                        (src[1] - enemy_loc[1]) as f32,
+                        ((src[2] - enemy_loc[2]) * 0.25) as f32,
+                    ]
+                } else {
+                    [0.0, 0.0, 1.0]
+                };
+                self.push_wave13_vfx_event(super::world_impl_b::Wave13VfxEvent::RiotShieldDeflect {
+                    hit_pos: impact_pos,
+                    shield_normal,
+                });
+            }
+            self.trigger_hitmarker_with_kind(
+                crate::overlay::HitmarkerKind::Blocked,
+                false,
+                None,
+            );
             return Some(outcome);
         }
         if let Some((ref bid, ref mid, cur_hp, cur_max_hp)) = boss_sync
@@ -2893,11 +3025,15 @@ impl PlayWorld {
                         None => [255, 245, 224, 255],
                     }
                 };
-                let popup = FloatingDamageView::new(
+                let popup = FloatingDamageView::new_with_callout(
                     popup_pos,
                     outcome.total_damage.round().max(1.0),
                     popup_rgba,
-                    is_crit,
+                    if is_crit {
+                        crate::overlay::FloatingDamageCallout::Critical
+                    } else {
+                        crate::overlay::FloatingDamageCallout::None
+                    },
                     pre_multiplied_dot,
                     0.0,
                 );
@@ -2992,7 +3128,14 @@ impl PlayWorld {
                 crate::ai::ElementalDotKind::Corrosive => [0.44, 0.96, 0.24],
                 crate::ai::ElementalDotKind::Slag => [0.74, 0.26, 0.98],
             });
-            self.trigger_hitmarker(is_crit, outcome.killed, elem_rgb);
+            let hm_kind = if is_crit {
+                crate::overlay::HitmarkerKind::Crit
+            } else if outcome.shield_damage > 0.0 {
+                crate::overlay::HitmarkerKind::Shield
+            } else {
+                crate::overlay::HitmarkerKind::Normal
+            };
+            self.trigger_hitmarker_with_kind(hm_kind, outcome.killed, elem_rgb);
         }
 
         if outcome.killed {
@@ -3361,6 +3504,53 @@ impl PlayWorld {
             }
             return;
         }
+        // Absorb Shield live check (Wave 13 #2 / Wave 13C): on incoming enemy projectile hits while
+        // on foot with `host_shield > 0`, negate damage cleanly and add `+1` reserve ammo (`UNVERIFIED`).
+        if subsystem == "world_encounter_projectile"
+            && self.host_shield.is_finite()
+            && self.host_shield > 0.0
+        {
+            let active_family = self
+                .loadout
+                .as_ref()
+                .and_then(PlayLoadout::active_slot)
+                .map(|slot| slot.weapon_type)
+                .unwrap_or(WeaponFamily::Pistol);
+            let absorb_roll = self.next_maya_skill_roll_01();
+            let absorb = self.try_absorb_incoming_bullet(true, active_family, absorb_roll);
+            if absorb.absorbed {
+                self.push_audio_cue(PlayAudioCue::ShieldHit);
+                let player_pos = [
+                    self.mover.location[0] as f32,
+                    self.mover.location[1] as f32,
+                    self.mover.location[2] as f32,
+                ];
+                let norm = if attacker_pos.iter().all(|c| c.is_finite()) {
+                    [
+                        (attacker_pos[0] - self.mover.location[0]) as f32,
+                        (attacker_pos[1] - self.mover.location[1]) as f32,
+                        (attacker_pos[2] - self.mover.location[2]) as f32,
+                    ]
+                } else {
+                    [0.0, 0.0, 1.0]
+                };
+                self.pending_wave5_vfx
+                    .shield_hits
+                    .push((player_pos, norm, DamageElement::Shock));
+                return;
+            }
+        }
+        // Spike Shield live check (Wave 13 #2 / Wave 13C): capture non-recursive melee return damage
+        // while `host_shield > 0` prior to incoming damage depletion (`UNVERIFIED`).
+        let spike_melee_return = (subsystem == "world_encounter_melee"
+            && self.host_shield.is_finite()
+            && self.host_shield > 0.0)
+            .then(|| {
+                self.try_spike_melee_return()
+                    .filter(|s| s.non_recursive && s.damage.is_finite() && s.damage > 0.0)
+                    .map(|s| (s.damage, s.element_name.to_string()))
+            })
+            .flatten();
         let prev_shield = self.host_shield;
         let hp_before = self.host_health;
         let ev = self.host_down.apply_ai_incoming_damage(
@@ -3403,6 +3593,53 @@ impl PlayWorld {
                 self.pending_wave5_vfx
                     .shield_breaks
                     .push((player_pos, 96.0, Some(DamageElement::Shock)));
+            } else {
+                // Booster Shield live check (Wave 13 #2 / Wave 13C): cooldown-throttled shield
+                // booster drop on shield damage (`UNVERIFIED`).
+                let booster_roll = self.next_maya_skill_roll_01();
+                let _ = self.try_drop_booster_shield_live(booster_roll);
+            }
+        }
+        // Apply strictly non-recursive Spike Shield melee return damage to the attacking enemy.
+        if let Some((spike_dmg, spike_elem_name)) = spike_melee_return {
+            let target_eid = attacker_id
+                .strip_prefix("world_enemy_")
+                .and_then(|s| s.parse::<u64>().ok())
+                .or_else(|| {
+                    self.world_encounters.as_ref().and_then(|director| {
+                        director
+                            .enemies()
+                            .iter()
+                            .find(|(_, e)| {
+                                e.is_alive()
+                                    && (e.scripted_id.as_deref() == Some(attacker_id)
+                                        || e.boss_id.as_deref() == Some(attacker_id))
+                            })
+                            .map(|(&id, _)| id)
+                    })
+                });
+            if let Some(eid) = target_eid {
+                let lower = spike_elem_name.to_ascii_lowercase();
+                let spike_elem = if lower.contains("fire") || lower.contains("incendiary") {
+                    Some(crate::ai::ElementalDotKind::Fire)
+                } else if lower.contains("shock") || lower.contains("electric") {
+                    Some(crate::ai::ElementalDotKind::Shock)
+                } else if lower.contains("corros") || lower.contains("acid") {
+                    Some(crate::ai::ElementalDotKind::Corrosive)
+                } else if lower.contains("slag") {
+                    Some(crate::ai::ElementalDotKind::Slag)
+                } else {
+                    None
+                };
+                let _ = self.damage_world_enemy(
+                    eid,
+                    spike_dmg,
+                    spike_elem,
+                    false,
+                    0.0,
+                    0.0,
+                    attacker_pos.iter().all(|c| c.is_finite()).then_some(attacker_pos),
+                );
             }
         }
         self.on_player_shield_damaged(prev_shield);
@@ -3855,6 +4092,25 @@ impl PlayWorld {
                 radius: 4.0,
                 half_height: 4.0,
             };
+            let enemy_mirv_parents_before: Vec<(u64, [f32; 3], usize)> = self
+                .enemy_grenade_pool
+                .active()
+                .iter()
+                .filter(|g| {
+                    !g.is_child
+                        && (matches!(g.payload(), crate::projectiles::GrenadePayload::Mirv { .. })
+                            || g.spec.delivery == crate::projectiles::GrenadeDelivery::Mirv)
+                })
+                .map(|g| {
+                    let count = match g.payload() {
+                        crate::projectiles::GrenadePayload::Mirv { child_count } => {
+                            usize::from(child_count.max(1))
+                        }
+                        _ => usize::from(g.spec.child_count.clamp(2, 6)),
+                    };
+                    (g.id, g.pos, count)
+                })
+                .collect();
             let world = &self.world;
             let gre_rep = self.enemy_grenade_pool.step_with_signals(
                 dt_sec,
@@ -3873,6 +4129,42 @@ impl PlayWorld {
                     }
                 },
             );
+            if gre_rep.spawned_child_count > 0 {
+                let mut emitted = false;
+                for (pid, last_pos, expected_children) in &enemy_mirv_parents_before {
+                    if !self.enemy_grenade_pool.active().iter().any(|g| g.id == *pid) {
+                        let apex_pos = gre_rep
+                            .detonations
+                            .iter()
+                            .find(|d| !d.is_child && d.pos.iter().all(|c| c.is_finite()))
+                            .map(|d| d.pos)
+                            .unwrap_or(*last_pos);
+                        let children = (*expected_children)
+                            .min(gre_rep.spawned_child_count)
+                            .max(1);
+                        self.push_wave13_vfx_event(
+                            super::world_impl_b::Wave13VfxEvent::MirvSplitBurst {
+                                apex_pos,
+                                child_count: children,
+                            },
+                        );
+                        emitted = true;
+                    }
+                }
+                if !emitted
+                    && let Some(det) = gre_rep
+                        .detonations
+                        .iter()
+                        .find(|d| !d.is_child && d.pos.iter().all(|c| c.is_finite()))
+                {
+                    self.push_wave13_vfx_event(
+                        super::world_impl_b::Wave13VfxEvent::MirvSplitBurst {
+                            apex_pos: det.pos,
+                            child_count: gre_rep.spawned_child_count,
+                        },
+                    );
+                }
+            }
             for det in gre_rep.detonations {
                 self.push_audio_cue(PlayAudioCue::GrenadeExplosion);
                 let _ = self.trigger_explosion_camera_shake(

@@ -1702,6 +1702,14 @@ impl Drawer for PlayDrawer {
                     .interrupt_phaselock_timeline_for_kill(next_target);
             }
         }
+        if let Some(w13_frame) = self
+            .action_bridge
+            .as_ref()
+            .and_then(super::super::world_impl_b::take_wave13_bridge_frame)
+        {
+            self.ingest_wave13_bridge_frame(w13_frame);
+        }
+        self.tick_wave13_drawer_vfx(clamped_vfx_dt, snapshot.hitmarker.is_none());
         // Sync manufacturer-calibrated `FiringGlowImpulse::for_manufacturer` on weapon switch / shot / tick
         // (`UNVERIFIED` host gun-feel presentation).
         if snapshot.active_weapon_manufacturer != self.last_glow_manufacturer {
@@ -3184,7 +3192,10 @@ impl Drawer for PlayDrawer {
                         && !boss_card_active
                         && let Some(ref hm) = self.hitmarker
                     {
-                        wd3.push_hitmarker(size, hm);
+                        let hm_kind = self
+                            .active_hitmarker_kind()
+                            .unwrap_or_else(|| hm.default_kind());
+                        wd3.push_hitmarker_with_kind(size, hm, hm_kind);
                     }
                     if !bl2_hud_ready && !boss_card_active && !self.directional_damage.is_empty() {
                         wd3.push_directional_damage(size, &self.directional_damage);
