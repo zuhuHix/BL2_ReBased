@@ -4451,15 +4451,23 @@ impl InteractCandidateKind {
     pub const fn priority_bonus(self) -> f32 {
         match self {
             Self::ReviveAlly => 0.06,
+            Self::PowerCoreSocket => 0.035,
             Self::NpcTalk => 0.03,
             Self::BountyBoard => 0.028,
             Self::FastTravel | Self::QuickChange | Self::MapTravel => 0.025,
-            Self::CatchARide | Self::VehicleEnter | Self::PowerCoreSocket => 0.022,
+            Self::CatchARide => 0.023,
+            Self::VehicleEnter => 0.022,
             Self::Vendor | Self::VendingMachine | Self::BlackMarket => 0.02,
             Self::DoorSwitch | Self::SwitchOrLever | Self::ElevatorSwitch | Self::Door => 0.015,
             Self::LootContainer => 0.01,
             Self::LootPickup => 0.0,
         }
+    }
+
+    /// Returns `true` for critical mission/survival interactables that should not be shadowed on
+    /// overlaps by lower-priority clutter (**UNVERIFIED** host stand-in).
+    pub const fn is_critical_quest_or_revive(self) -> bool {
+        matches!(self, Self::ReviveAlly | Self::PowerCoreSocket | Self::NpcTalk)
     }
 
     /// Suggested `p1.tools` frame label hint for [`crate::hud_movie::UsePromptState`] (**UNVERIFIED**).
@@ -5259,7 +5267,8 @@ impl InteractPromptArbiter {
             }
             let min_dot = f64::from(raw_min_dot).clamp(-1.0, 1.0);
 
-            let is_prev = self.active_id == Some(cand.id);
+            let is_prev = self.active_id == Some(cand.id)
+                && self.active_kind.is_none_or(|k| k == cand.kind);
             let range_limit =
                 max_range + radius + if is_prev { f64::from(cfg.hysteresis_range_grace_uu) } else { 0.0 };
             let min_dot_eff = (min_dot
@@ -5343,7 +5352,11 @@ impl InteractPromptArbiter {
                                 || (scored.aim_dot == cur.aim_dot
                                     && (scored.distance < cur.distance
                                         || (scored.distance == cur.distance
-                                            && scored.cand.id < cur.cand.id)))))
+                                            && (scored.cand.kind.priority_bonus()
+                                                > cur.cand.kind.priority_bonus()
+                                                || (scored.cand.kind.priority_bonus()
+                                                    == cur.cand.kind.priority_bonus()
+                                                    && scored.cand.id < cur.cand.id)))))))
                 }
             };
             if better {

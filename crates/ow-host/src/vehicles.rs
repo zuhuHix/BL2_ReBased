@@ -501,33 +501,82 @@ impl VehicleWeaponState {
     /// Consumes one shot from the magazine, triggers automatic reload on empty clip, and adds
     /// barrel heat (locking out at `heat >= 1.0` until cooled below `0.25`; `UNVERIFIED`).
     pub fn consume_shot(&mut self) -> bool {
+        if self.clip_size == 0 {
+            self.clip_size = 1;
+        }
+        if self.ammo_in_clip > self.clip_size {
+            self.ammo_in_clip = self.clip_size;
+        }
+        if !self.heat.is_finite() {
+            self.heat = 0.0;
+            self.overheated = false;
+        }
+        if !self.reload_remaining_sec.is_finite() {
+            self.reload_remaining_sec = 0.0;
+        }
         if !self.can_fire() {
             return false;
         }
         self.ammo_in_clip = self.ammo_in_clip.saturating_sub(1);
         if self.heat_per_shot.is_finite() && self.heat_per_shot > 0.0 {
-            self.heat = (self.heat + self.heat_per_shot).min(1.0);
+            self.heat = (self.heat + self.heat_per_shot).clamp(0.0, 1.0);
             if self.heat >= 1.0 {
                 self.overheated = true;
             }
         }
-        if self.ammo_in_clip == 0 && self.ammo_regen_rate_per_sec <= 0.0 && self.reload_time_sec > 0.0 {
-            self.reload_remaining_sec = self.reload_time_sec;
+        let regen = if self.ammo_regen_rate_per_sec.is_finite() {
+            self.ammo_regen_rate_per_sec
+        } else {
+            0.0
+        };
+        let reload_time = if self.reload_time_sec.is_finite() {
+            self.reload_time_sec
+        } else {
+            0.0
+        };
+        if self.ammo_in_clip == 0 && regen <= 0.0 && reload_time > 0.0 {
+            self.reload_remaining_sec = reload_time;
         }
         true
     }
 
     /// Manually initiates a reload if the clip is below capacity and not already reloading.
     pub fn trigger_reload(&mut self) -> bool {
-        if self.is_reloading() || self.ammo_in_clip >= self.clip_size || self.reload_time_sec <= 0.0 {
+        if !self.reload_remaining_sec.is_finite() {
+            self.reload_remaining_sec = 0.0;
+        }
+        let reload_time = if self.reload_time_sec.is_finite() {
+            self.reload_time_sec
+        } else {
+            0.0
+        };
+        if self.is_reloading() || self.ammo_in_clip >= self.clip_size || reload_time <= 0.0 {
             return false;
         }
-        self.reload_remaining_sec = self.reload_time_sec;
+        self.reload_remaining_sec = reload_time;
         true
     }
 
     /// Advances reload timer, passive rocket-pod ammo regen, and barrel cooling by `dt_sec`.
     pub fn step(&mut self, dt_sec: f32) {
+        if self.clip_size == 0 {
+            self.clip_size = 1;
+        }
+        if self.ammo_in_clip > self.clip_size {
+            self.ammo_in_clip = self.clip_size;
+        }
+        if !self.reload_remaining_sec.is_finite() || self.reload_remaining_sec < 0.0 {
+            self.reload_remaining_sec = 0.0;
+        }
+        if !self.ammo_regen_accum.is_finite() || self.ammo_regen_accum < 0.0 {
+            self.ammo_regen_accum = 0.0;
+        }
+        if !self.heat.is_finite() || self.heat < 0.0 {
+            self.heat = 0.0;
+            self.overheated = false;
+        } else if self.heat > 1.0 {
+            self.heat = 1.0;
+        }
         let dt = sanitize_dt(dt_sec) as f32;
         if dt <= 0.0 {
             return;
@@ -537,11 +586,20 @@ impl VehicleWeaponState {
             if self.reload_remaining_sec <= 0.0 {
                 self.ammo_in_clip = self.clip_size;
             }
-        } else if self.ammo_regen_rate_per_sec > 0.0 && self.ammo_in_clip < self.clip_size {
-            self.ammo_regen_accum += self.ammo_regen_rate_per_sec * dt;
+        } else if self.ammo_regen_rate_per_sec.is_finite()
+            && self.ammo_regen_rate_per_sec > 0.0
+            && self.ammo_in_clip < self.clip_size
+        {
+            let next_accum = self.ammo_regen_accum + self.ammo_regen_rate_per_sec * dt;
+            self.ammo_regen_accum = if next_accum.is_finite() { next_accum } else { 0.0 };
             if self.ammo_regen_accum >= 1.0 {
-                let gained = self.ammo_regen_accum as u32;
-                self.ammo_regen_accum -= gained as f32;
+                let gained_f = self.ammo_regen_accum.floor();
+                let gained = if gained_f >= u32::MAX as f32 {
+                    self.clip_size
+                } else {
+                    gained_f as u32
+                };
+                self.ammo_regen_accum = (self.ammo_regen_accum - gained_f).max(0.0);
                 self.ammo_in_clip = (self.ammo_in_clip.saturating_add(gained)).min(self.clip_size);
             }
         }
@@ -549,7 +607,7 @@ impl VehicleWeaponState {
             let cool = if self.cool_rate_per_sec.is_finite() && self.cool_rate_per_sec > 0.0 {
                 self.cool_rate_per_sec
             } else { 0.26 };
-            self.heat = (self.heat - cool * dt).max(0.0);
+            self.heat = (self.heat - cool * dt).clamp(0.0, 1.0);
             if self.overheated && self.heat <= 0.25 {
                 self.overheated = false;
             }
@@ -566,6 +624,22 @@ pub enum VehicleExitSide {
     Rear,
     Front,
     RoofFallback,
+}
+
+/// Result of a vehicle destruction event resolved with collision-validated emergency eject and
+/// occupant FFYL safety hook data (`UNVERIFIED` in live game).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleEmergencyEjectOutcome {
+    /// Whether the vehicle transitioned to `destroyed` on this hit.
+    pub destroyed: bool,
+    /// Whether an occupant was seated when the vehicle detonated.
+    pub occupant_ejected: bool,
+    /// Collision-validated safe eject position and exit candidate diagnostics.
+    pub safe_exit: VehicleSafeExitResult,
+    /// Occupant health & shield penalty (`40%` HP / `100%` shield cooked defaults; `None` if empty).
+    pub occupant_penalty: Option<VehicleDeathOccupantPenalty>,
+    /// `true` when the ejected occupant should enter Fight For Your Life (HP depleted to `<= 0.0`).
+    pub triggers_ffyl: bool,
 }
 
 /// Collision-validated safe dismount result returned by [`VehicleInstance::exit_driver_with_collision`]
@@ -1551,6 +1625,43 @@ impl VehicleInstance {
         }
     }
 
+    /// Smoothly slews the turret aim `(turret_yaw_rad, turret_pitch_rad)` toward the seat-clamped
+    /// target angle at [`COOKED_TURRET_SLEW_RATE_DEG_PER_SEC`] (`1440 deg/s`; `UNVERIFIED` live).
+    pub fn slew_turret_aim_toward(
+        &mut self,
+        seat: VehicleSeatRole,
+        desired_yaw_rad: f64,
+        desired_pitch_rad: f64,
+        dt_sec: f32,
+    ) -> (f64, f64) {
+        let (target_yaw, target_pitch) =
+            self.clamp_turret_aim_for_seat(seat, desired_yaw_rad, desired_pitch_rad);
+        let dt = sanitize_dt(dt_sec);
+        let max_step = (COOKED_TURRET_SLEW_RATE_DEG_PER_SEC * PI / 180.0) * dt;
+        let cur_yaw = sanitize_angle_rad(self.turret_yaw_rad, self.yaw_rad);
+        let cur_pitch = if self.turret_pitch_rad.is_finite() {
+            self.turret_pitch_rad
+        } else {
+            0.0
+        };
+        let next_yaw = if max_step > 0.0 {
+            let dyaw = wrap_angle_rad(target_yaw - cur_yaw).clamp(-max_step, max_step);
+            wrap_angle_rad(cur_yaw + dyaw)
+        } else {
+            cur_yaw
+        };
+        let next_pitch = if max_step > 0.0 {
+            let dpitch = (target_pitch - cur_pitch).clamp(-max_step, max_step);
+            cur_pitch + dpitch
+        } else {
+            cur_pitch
+        };
+        let clamped = self.clamp_turret_aim_for_seat(seat, next_yaw, next_pitch);
+        self.turret_yaw_rad = clamped.0;
+        self.turret_pitch_rad = clamped.1;
+        clamped
+    }
+
     /// Configures an optional vehicle shield pool (stock Runner/Technical default to `0.0` shield;
     /// mirrors `WillowVehicle.GetShieldStrength` / `SetShieldStrength`; `UNVERIFIED` live).
     pub fn configure_shield(
@@ -1871,6 +1982,17 @@ impl VehicleInstance {
             safe_pos[1],
             safe_pos[2] + hz + PLAYER_EXIT_CAPSULE_HALF_HEIGHT_UU + 8.0,
         ];
+        // Check whether the vehicle itself rests over walkable floor geometry in `world`.
+        // When grounded, avoid dropping the player off a cliff edge onto missing void ground;
+        // when ungrounded (airborne or synthetic wall-only collision fixture), accept the first
+        // wall-free candidate if no grounded candidate exists.
+        let vehicle_has_ground = probe_ground_ray(world, safe_pos[0], safe_pos[1], safe_pos[2])
+            .is_some();
+        let foot_probe = Shape::Cylinder {
+            radius: 2.0,
+            half_height: 2.0,
+        };
+        let mut first_ungrounded_clear: Option<VehicleSafeExitResult> = None;
 
         for ring in 0u8..2u8 {
             let ring_scale = if ring == 0 { 1.0 } else { 2.0 };
@@ -1892,26 +2014,29 @@ impl VehicleInstance {
                         continue;
                     }
                     // 3. Snap gently onto sloped terrain underneath the exit spot when grounded
-                    //    surface exists so dismounting on hills never leaves the player floating
-                    //    or clipping slightly into rising ground (`UNVERIFIED`).
-                    let foot_probe = Shape::Cylinder {
-                        radius: 2.0,
-                        half_height: 2.0,
-                    };
+                    //    surface exists so dismounting on hills never leaves the player floating,
+                    //    clipping into rising ground, or stepping off a cliff drop (`UNVERIFIED`).
                     let probe_start = [cx, cy, feet_z + 40.0];
                     let probe_end = [cx, cy, feet_z - EXIT_GROUND_PROBE_DOWN_UU];
                     let ground_hit = world.trace(&foot_probe, probe_start, probe_end);
                     if ground_hit.start_solid {
                         continue;
                     }
-                    if ground_hit.blocked()
-                        && is_finite_vec3(ground_hit.end)
-                        && is_finite_vec3(ground_hit.normal)
-                        && ground_hit.normal[2] >= VEHICLE_WALKABLE_FLOOR_Z
-                    {
+                    if ground_hit.blocked() {
+                        if !is_finite_vec3(ground_hit.end)
+                            || !is_finite_vec3(ground_hit.normal)
+                            || ground_hit.normal[2] < VEHICLE_WALKABLE_FLOOR_Z
+                        {
+                            // Unwalkable steep slope or cliff face underneath candidate.
+                            continue;
+                        }
                         let surface_z = ground_hit.end[2] - 2.0;
                         let min_allowed_z = safe_pos[2] - EXIT_MAX_DROP_BELOW_VEHICLE_UU;
-                        if surface_z >= min_allowed_z && surface_z <= feet_z + 32.0 {
+                        if surface_z < min_allowed_z {
+                            // Cliff drop exceeding maximum safe dismount drop.
+                            continue;
+                        }
+                        if surface_z <= feet_z + 32.0 {
                             feet_z = (surface_z + 2.0).max(min_allowed_z);
                             let grounded_center = [cx, cy, feet_z + PLAYER_EXIT_CAPSULE_HALF_HEIGHT_UU];
                             let re_occ = world.trace(
@@ -1923,30 +2048,94 @@ impl VehicleInstance {
                                 continue;
                             }
                         }
+                        return VehicleSafeExitResult {
+                            position: [cx, cy, feet_z],
+                            side,
+                            radial_ring: ring,
+                            z_adjust_steps: z_step as u8,
+                            used_roof_fallback: false,
+                        };
                     }
-                    return VehicleSafeExitResult {
-                        position: [cx, cy, feet_z],
-                        side,
-                        radial_ring: ring,
-                        z_adjust_steps: z_step as u8,
-                        used_roof_fallback: false,
-                    };
+                    if !vehicle_has_ground && first_ungrounded_clear.is_none() {
+                        first_ungrounded_clear = Some(VehicleSafeExitResult {
+                            position: [cx, cy, feet_z],
+                            side,
+                            radial_ring: ring,
+                            z_adjust_steps: z_step as u8,
+                            used_roof_fallback: false,
+                        });
+                    }
                 }
             }
         }
 
-        // Mirrors `WillowVehicleBase.GetDefaultExitLocation`: roof-top placement above chassis.
+        if let Some(ungrounded) = first_ungrounded_clear {
+            return ungrounded;
+        }
+
+        // Mirrors `WillowVehicleBase.GetDefaultExitLocation`: roof-top placement above chassis,
+        // scanning upward slightly if a low overhang overlaps the default roof spot.
+        let mut roof_z = safe_pos[2] + hz * 2.0 + DISMOUNT_Z_LIFT_UU;
+        let mut roof_steps: u8 = 0;
+        for step in 0..COOKED_EXIT_MAX_Z_ATTEMPTS {
+            let cand_z = safe_pos[2] + hz * 2.0 + DISMOUNT_Z_LIFT_UU + (step as f64) * COOKED_EXIT_Z_STEP_UU;
+            let center = [safe_pos[0], safe_pos[1], cand_z + PLAYER_EXIT_CAPSULE_HALF_HEIGHT_UU];
+            let occ = world.trace(&player_shape, center, [center[0], center[1], center[2] + 0.5]);
+            if !occ.start_solid {
+                roof_z = cand_z;
+                roof_steps = step as u8;
+                break;
+            }
+        }
         VehicleSafeExitResult {
-            position: [
-                safe_pos[0],
-                safe_pos[1],
-                safe_pos[2] + hz * 2.0 + DISMOUNT_Z_LIFT_UU,
-            ],
+            position: [safe_pos[0], safe_pos[1], roof_z],
             side: VehicleExitSide::RoofFallback,
             radial_ring: 2,
-            z_adjust_steps: 0,
+            z_adjust_steps: roof_steps,
             used_roof_fallback: true,
         }
+    }
+
+    /// Applies positive finite damage and, when the hit destroys the vehicle, performs a
+    /// collision-validated safe emergency eject and returns the occupant penalty plus FFYL safety
+    /// hook flag (`UNVERIFIED` in live game; additive API leaving [`Self::apply_damage`] unchanged).
+    pub fn apply_damage_with_collision(
+        &mut self,
+        amount: f32,
+        occupant_health: f32,
+        occupant_shield: f32,
+        collision: Option<&CollisionWorld>,
+    ) -> Option<VehicleEmergencyEjectOutcome> {
+        let was_occupied = self.driver_seated && !self.destroyed;
+        let saved_seat = self.active_seat;
+        let destroyed_now = self.apply_damage(amount);
+        if !destroyed_now {
+            return None;
+        }
+        // Temporarily restore seat metadata so `exit_driver_with_collision` honors `PreferredExitSide`,
+        // then clear seating again once the safe eject position is resolved.
+        self.driver_seated = was_occupied;
+        self.active_seat = saved_seat;
+        let safe_exit = self.exit_driver_with_collision(collision);
+        if let Some(last_ev) = self.pending_detonation_events.last_mut()
+            && is_finite_vec3(safe_exit.position)
+        {
+            last_ev.safe_eject_pos = safe_exit.position;
+        }
+        let occupant_penalty = if was_occupied {
+            Some(self.death_occupant_penalty(occupant_health, occupant_shield))
+        } else {
+            None
+        };
+        let triggers_ffyl = occupant_penalty.is_some_and(|p| p.remaining_health <= 0.0)
+            || (was_occupied && !occupant_health.is_finite());
+        Some(VehicleEmergencyEjectOutcome {
+            destroyed: true,
+            occupant_ejected: was_occupied,
+            safe_exit,
+            occupant_penalty,
+            triggers_ffyl,
+        })
     }
 
     /// Applies positive finite damage to the vehicle (absorbing into any active vehicle shield
@@ -3036,6 +3225,11 @@ impl VehicleInstance {
             f64::from(RAM_KNOCKBACK_BASE_UU_S) * (0.45 + 0.85 * f64::from(speed_ratio)) * f64::from(mass_mult);
         let kb_up = f64::from(RAM_KNOCKBACK_UP_UU_S) * (0.50 + 0.50 * f64::from(speed_ratio).min(1.5));
 
+        let safe_damage = if base_damage.is_finite() { base_damage.max(0.0) } else { 0.0 };
+        let safe_kb_horiz = if kb_horiz.is_finite() { kb_horiz.max(0.0) } else { 0.0 };
+        let safe_kb_up = if kb_up.is_finite() { kb_up.max(0.0) } else { 0.0 };
+        let safe_eff_speed = if eff_speed.is_finite() { eff_speed.max(0.0) } else { 0.0 };
+
         let mut impacts = Vec::new();
         for target in targets {
             if !is_finite_vec3(target.position)
@@ -3092,12 +3286,16 @@ impl VehicleInstance {
                 self.ram_target_cooldowns
                     .insert(target.target_id, RAM_TARGET_COOLDOWN_SEC);
             }
+            let impulse = sanitize_vec3_f64(
+                [kb_dir[0] * safe_kb_horiz, kb_dir[1] * safe_kb_horiz, safe_kb_up],
+                [0.0, 0.0, 0.0],
+            );
             impacts.push(VehicleRamImpact {
                 target_id: target.target_id,
                 impact_point: target.position,
-                damage: base_damage,
-                knockback_impulse_uu: [kb_dir[0] * kb_horiz, kb_dir[1] * kb_horiz, kb_up],
-                impact_speed_uu: eff_speed,
+                damage: safe_damage,
+                knockback_impulse_uu: impulse,
+                impact_speed_uu: safe_eff_speed,
             });
         }
         impacts
@@ -4171,10 +4369,12 @@ impl VehicleWorldManager {
             return None;
         }
         while self.vehicles.len() >= MAX_DEPLOYED_VEHICLES {
-            self.vehicles.remove(0);
+            let mut evicted = self.vehicles.remove(0);
+            evicted.driver_seated = false;
+            evicted.active_seat = None;
             self.active_vehicle_idx = match self.active_vehicle_idx {
                 Some(0) | None => None,
-                Some(idx) => Some(idx - 1),
+                Some(idx) => idx.checked_sub(1),
             };
         }
         let mut vehicle = VehicleInstance::new(
@@ -4188,6 +4388,9 @@ impl VehicleWorldManager {
         vehicle.begin_digistruct();
         self.vehicles.push(vehicle);
         let new_idx = self.vehicles.len() - 1;
+        if self.active_vehicle_idx.is_some_and(|i| i >= self.vehicles.len()) {
+            self.active_vehicle_idx = None;
+        }
         self.menu.selected_vehicle_slot = new_idx;
         Some(new_idx)
     }
@@ -4530,11 +4733,96 @@ impl VehicleWorldManager {
         out
     }
 
+    /// Remaining wreck respawn cooldown (seconds) for `vehicle_idx` (`0.0` when intact or ready
+    /// to reclaim, `None` when out of bounds; `UNVERIFIED` host stand-in).
+    pub fn vehicle_respawn_cooldown_sec(&self, vehicle_idx: usize) -> Option<f32> {
+        let v = self.vehicles.get(vehicle_idx)?;
+        if !v.destroyed {
+            Some(0.0)
+        } else if v.respawn_timer_sec.is_finite() && v.respawn_timer_sec > 0.0 {
+            Some(v.respawn_timer_sec)
+        } else {
+            Some(0.0)
+        }
+    }
+
+    /// Removes destroyed wrecks whose linger/respawn timer has reached `0.0`, keeping
+    /// [`Self::active_vehicle_idx`] and [`CatchARideMenuState::selected_vehicle_slot`] consistent.
+    /// Returns the number of reclaimed slots (`UNVERIFIED` host stand-in).
+    pub fn reclaim_expired_wrecks(&mut self) -> usize {
+        let mut removed = 0usize;
+        let mut i = 0usize;
+        while i < self.vehicles.len() {
+            let expired = self.vehicles[i].destroyed
+                && (!self.vehicles[i].respawn_timer_sec.is_finite()
+                    || self.vehicles[i].respawn_timer_sec <= 0.0);
+            if expired {
+                let mut evicted = self.vehicles.remove(i);
+                evicted.driver_seated = false;
+                evicted.active_seat = None;
+                self.active_vehicle_idx = match self.active_vehicle_idx {
+                    None => None,
+                    Some(act) if act == i => None,
+                    Some(act) if act > i => Some(act - 1),
+                    Some(act) => Some(act),
+                };
+                removed += 1;
+            } else {
+                i += 1;
+            }
+        }
+        if self.vehicles.is_empty() {
+            self.menu.selected_vehicle_slot = 0;
+            self.active_vehicle_idx = None;
+        } else if self.menu.selected_vehicle_slot >= self.vehicles.len() {
+            self.menu.selected_vehicle_slot = self.vehicles.len() - 1;
+        }
+        removed
+    }
+
+    /// Safely teleports the player into deployed vehicle `vehicle_idx` (closing the kiosk menu),
+    /// rejecting out-of-bounds, destroyed, or non-finite-position vehicles (`UNVERIFIED`).
+    pub fn teleport_to_vehicle_checked(
+        &mut self,
+        vehicle_idx: usize,
+    ) -> Option<VehicleSeatTransition> {
+        let transition = self.enter_vehicle_index(vehicle_idx)?;
+        self.menu.close();
+        Some(transition)
+    }
+
+    /// Applies damage to the actively driven vehicle and, if destroyed, performs a
+    /// collision-validated safe emergency eject with occupant penalty and FFYL safety hook
+    /// (`UNVERIFIED` in live game).
+    pub fn damage_active_vehicle_with_collision(
+        &mut self,
+        amount: f32,
+        occupant_health: f32,
+        occupant_shield: f32,
+        collision: Option<&CollisionWorld>,
+    ) -> Option<VehicleEmergencyEjectOutcome> {
+        let idx = self.active_vehicle_idx?;
+        let vehicle = self.vehicles.get_mut(idx)?;
+        let outcome = vehicle.apply_damage_with_collision(
+            amount,
+            occupant_health,
+            occupant_shield,
+            collision,
+        )?;
+        if vehicle.destroyed || !vehicle.driver_seated {
+            self.active_vehicle_idx = None;
+        }
+        Some(outcome)
+    }
+
     fn enter_vehicle_index(&mut self, vehicle_idx: usize) -> Option<VehicleSeatTransition> {
         if vehicle_idx >= self.vehicles.len() {
             return None;
         }
         if self.vehicles[vehicle_idx].destroyed {
+            return None;
+        }
+        if !is_finite_vec3(self.vehicles[vehicle_idx].position) {
             return None;
         }
         if let Some(prev_idx) = self.active_vehicle_idx
@@ -4587,6 +4875,7 @@ const _: fn() = || {
     assert_send::<VehicleWeaponState>();
     assert_send::<VehicleExitSide>();
     assert_send::<VehicleSafeExitResult>();
+    assert_send::<VehicleEmergencyEjectOutcome>();
 };
 
 // =================================================================================================
@@ -5766,10 +6055,12 @@ impl VehicleWorldManager {
         };
 
         while self.vehicles.len() >= MAX_DEPLOYED_VEHICLES {
-            self.vehicles.remove(0);
+            let mut evicted = self.vehicles.remove(0);
+            evicted.driver_seated = false;
+            evicted.active_seat = None;
             self.active_vehicle_idx = match self.active_vehicle_idx {
                 Some(0) | None => None,
-                Some(idx) => Some(idx - 1),
+                Some(idx) => idx.checked_sub(1),
             };
         }
 
@@ -5784,6 +6075,9 @@ impl VehicleWorldManager {
         vehicle.begin_digistruct();
         self.vehicles.push(vehicle);
         let new_idx = self.vehicles.len() - 1;
+        if self.active_vehicle_idx.is_some_and(|i| i >= self.vehicles.len()) {
+            self.active_vehicle_idx = None;
+        }
         self.menu.selected_vehicle_slot = new_idx;
         Ok((new_idx, chosen))
     }
