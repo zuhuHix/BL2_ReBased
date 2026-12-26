@@ -174,6 +174,12 @@ impl ViewModelSway {
         look_delta_pitch_rad: f32,
         ads_blend: f32,
     ) {
+        if !self.yaw_lead_rad.is_finite() {
+            self.yaw_lead_rad = 0.0;
+        }
+        if !self.pitch_lead_rad.is_finite() {
+            self.pitch_lead_rad = 0.0;
+        }
         if !(dt.is_finite() && dt > 0.0) {
             return;
         }
@@ -3132,11 +3138,14 @@ pub fn apply_combat_pose_to_feel(
     feel_offset: ([f32; 3], [f32; 3]),
     pose: CombatViewmodelPose,
 ) -> ([f32; 3], [f32; 3]) {
+    let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
     let p = pose.sanitized();
     if p.is_neutral() {
-        return feel_offset;
+        return (
+            [clean(feel_offset.0[0]), clean(feel_offset.0[1]), clean(feel_offset.0[2])],
+            [clean(feel_offset.1[0]), clean(feel_offset.1[1]), clean(feel_offset.1[2])],
+        );
     }
-    let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
     let damp = (1.0 - 0.8 * p.ads_blend).clamp(0.2, 1.0);
     let (dpos, drot) = combat_pose_delta(family, p);
     (
@@ -3502,8 +3511,11 @@ impl CriticallyDampedSpring {
         self.velocity = 0.0;
     }
 
-    /// Adds a bounded velocity impulse (non-finite inputs ignored).
+    /// Adds a bounded velocity impulse (non-finite inputs ignored; self-heals non-finite velocity).
     pub fn add_impulse(&mut self, impulse_vel: f32) {
+        if !self.velocity.is_finite() {
+            self.velocity = 0.0;
+        }
         if impulse_vel.is_finite() {
             let next = f64::from(self.velocity) + f64::from(impulse_vel);
             if next.is_finite() {
@@ -3642,7 +3654,7 @@ impl MuzzleKickSpring {
     pub fn step(&mut self, dt: f32) -> ([f32; 3], [f32; 3]) {
         let mut x = self.kick_x.step(0.0, dt);
         let mut pitch = self.kick_pitch.step(0.0, dt);
-        let roll = self.kick_roll.step(0.0, dt);
+        let mut roll = self.kick_roll.step(0.0, dt);
         if !x.is_finite() || x > 0.0 {
             x = 0.0;
             self.kick_x.reset(0.0);
@@ -3650,6 +3662,10 @@ impl MuzzleKickSpring {
         if !pitch.is_finite() || pitch < 0.0 {
             pitch = 0.0;
             self.kick_pitch.reset(0.0);
+        }
+        if !roll.is_finite() {
+            roll = 0.0;
+            self.kick_roll.reset(0.0);
         }
         clamp_viewmodel_offset_near_plane_safe([x, 0.0, pitch * 1.4], [pitch, 0.0, roll])
     }
