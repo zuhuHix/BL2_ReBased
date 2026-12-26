@@ -2388,6 +2388,46 @@ impl AmbientVfxState {
         self.indoor_motes_enabled
     }
 
+    /// Evaluates a Sanctuary neon/hologram sign flicker sample at this state's current `elapsed`
+    /// time (**UNVERIFIED** host atmosphere calibration).
+    pub fn evaluate_sanctuary_sign_flicker(
+        &self,
+        kind: SanctuarySignKind,
+    ) -> SanctuarySignFlickerSample {
+        SanctuarySignFlickerProfile::for_sign(kind).evaluate(self.elapsed)
+    }
+
+    /// Evaluates all 5 canonical Sanctuary neon/hologram signs at this state's current `elapsed`
+    /// time (**UNVERIFIED** host atmosphere calibration).
+    pub fn evaluate_all_sanctuary_signs(&self) -> [SanctuarySignFlickerSample; 5] {
+        let profiles = SanctuarySignFlickerProfile::all_sanctuary_signs();
+        [
+            profiles[0].evaluate(self.elapsed),
+            profiles[1].evaluate(self.elapsed),
+            profiles[2].evaluate(self.elapsed),
+            profiles[3].evaluate(self.elapsed),
+            profiles[4].evaluate(self.elapsed),
+        ]
+    }
+
+    /// Evaluates a Southern Shelf burning-ship ember or Liar's Berg chimney-smoke plume at this
+    /// state's current `elapsed` time and `shelter_01` indoor attenuation (**UNVERIFIED**).
+    pub fn evaluate_coastal_plume(
+        &self,
+        profile: &CoastalEmberSmokeProfile,
+    ) -> CoastalEmberSmokeSample {
+        profile.evaluate(self.elapsed, self.shelter_01)
+    }
+
+    /// Evaluates a Three Horns (`Ice_P`) ground-level crosswind snow-drift sheet at this state's
+    /// current `elapsed` time and `shelter_01` indoor attenuation (**UNVERIFIED**).
+    pub fn evaluate_wind_drift_snow(
+        &self,
+        profile: &WindDriftSnowProfile,
+    ) -> WindDriftSnowSample {
+        profile.evaluate(self.elapsed, self.shelter_01)
+    }
+
     /// Sets Aim Down Sights blend in `[0.0, 1.0]` so view-filtered ambient collection widens and deepens
     /// the near-camera crosshair clear-zone during ADS (**UNVERIFIED** host comfort calibration).
     pub fn with_ads_blend(mut self, ads_blend: f32) -> Self {
@@ -6313,6 +6353,562 @@ fn emit_blowing_trash(
             0.0,
             cam,
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 21 #2 — Per-Map Atmospheric Signature Effects (UNVERIFIED host curves)
+// ---------------------------------------------------------------------------
+
+/// Canonical Sanctuary hub neon & hologram sign locations driven by
+/// [`SanctuarySignFlickerProfile`] (**UNVERIFIED** host atmosphere calibration).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SanctuarySignKind {
+    /// Moxxi's Bar warm neon-magenta sign & marquee hum.
+    Moxxis,
+    /// Dr. Zed's Clinic red-amber neon cross & flickering tube.
+    Zeds,
+    /// Marcus Munitions bright amber-gold gun-shop neon & holographic emblem.
+    MarcusMunitions,
+    /// Scooter's Catch-A-Ride cyan-orange garage neon & hologram projector shimmer.
+    ScootersCatchARide,
+    /// Crazy Earl's Black Market door slit moody violet-amber tube flicker.
+    CrazyEarlsSlit,
+}
+
+/// Deterministic Sanctuary neon hum/buzz & occasional warm tube flicker profile
+/// (**UNVERIFIED** host visual approximation; finite-guarded & bounded).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SanctuarySignFlickerProfile {
+    pub kind: SanctuarySignKind,
+    /// Base linear HDR RGB tint for the sign tube/hologram.
+    pub base_rgb: [f32; 3],
+    /// Nominal emissive intensity multiplier in `[0.20, 4.00]`.
+    pub base_intensity: f32,
+    /// Subtle electrical hum modulation frequency (Hz) in `[0.50, 12.0]`.
+    pub hum_hz: f32,
+    /// Subtle electrical hum modulation amplitude in `[0.0, 0.20]`.
+    pub hum_amplitude: f32,
+    /// Cycle period (seconds) between occasional warm neon tube flicker dips (`>= 1.5 s`).
+    pub flicker_period_sec: f32,
+    /// Fractional dip depth during a flicker event in `[0.0, 0.70]`.
+    pub flicker_dip_depth: f32,
+    /// Strict minimum intensity floor in `[0.15, 0.90]` so signs never extinguish pitch-black.
+    pub min_intensity_floor: f32,
+    /// Deterministic per-sign phase offset (seconds) so Sanctuary signs never flicker in lockstep.
+    pub phase_offset_sec: f32,
+    /// Optional hologram scanline shimmer frequency (Hz; `0.0` for pure neon tubes).
+    pub hologram_scanline_hz: f32,
+}
+
+/// Evaluated Sanctuary neon/hologram sign flicker sample for one frame (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SanctuarySignFlickerSample {
+    pub kind: SanctuarySignKind,
+    /// Bounded intensity scale in `[profile.min_intensity_floor, 1.0 + profile.hum_amplitude]`.
+    pub intensity_scale: f32,
+    /// Final finite, non-negative linear HDR RGB emissive color for the sign.
+    pub emissive_rgb: [f32; 3],
+    /// `true` while the sign is inside its brief occasional warm tube flicker dip window.
+    pub is_flickering: bool,
+    /// Normalized electrical hum phase in `[0.0, 1.0]`.
+    pub hum_phase_01: f32,
+}
+
+impl SanctuarySignFlickerProfile {
+    /// Returns the canonical clean-room flicker profile for a Sanctuary neon/hologram sign
+    /// (**UNVERIFIED** host calibration).
+    pub fn for_sign(kind: SanctuarySignKind) -> Self {
+        match kind {
+            SanctuarySignKind::Moxxis => Self {
+                kind,
+                base_rgb: [1.45, 0.24, 0.78],
+                base_intensity: 1.35,
+                hum_hz: 2.4,
+                hum_amplitude: 0.06,
+                flicker_period_sec: 7.5,
+                flicker_dip_depth: 0.28,
+                min_intensity_floor: 0.35,
+                phase_offset_sec: 0.35,
+                hologram_scanline_hz: 0.8,
+            },
+            SanctuarySignKind::Zeds => Self {
+                kind,
+                base_rgb: [1.50, 0.22, 0.16],
+                base_intensity: 1.25,
+                hum_hz: 3.1,
+                hum_amplitude: 0.08,
+                flicker_period_sec: 5.2,
+                flicker_dip_depth: 0.44,
+                min_intensity_floor: 0.25,
+                phase_offset_sec: 1.70,
+                hologram_scanline_hz: 0.0,
+            },
+            SanctuarySignKind::MarcusMunitions => Self {
+                kind,
+                base_rgb: [1.55, 0.96, 0.22],
+                base_intensity: 1.40,
+                hum_hz: 2.1,
+                hum_amplitude: 0.05,
+                flicker_period_sec: 8.6,
+                flicker_dip_depth: 0.24,
+                min_intensity_floor: 0.40,
+                phase_offset_sec: 3.15,
+                hologram_scanline_hz: 1.2,
+            },
+            SanctuarySignKind::ScootersCatchARide => Self {
+                kind,
+                base_rgb: [0.32, 1.18, 1.48],
+                base_intensity: 1.30,
+                hum_hz: 3.6,
+                hum_amplitude: 0.09,
+                flicker_period_sec: 6.1,
+                flicker_dip_depth: 0.36,
+                min_intensity_floor: 0.28,
+                phase_offset_sec: 4.40,
+                hologram_scanline_hz: 2.5,
+            },
+            SanctuarySignKind::CrazyEarlsSlit => Self {
+                kind,
+                base_rgb: [1.05, 0.42, 1.35],
+                base_intensity: 1.10,
+                hum_hz: 4.0,
+                hum_amplitude: 0.11,
+                flicker_period_sec: 4.6,
+                flicker_dip_depth: 0.52,
+                min_intensity_floor: 0.22,
+                phase_offset_sec: 2.55,
+                hologram_scanline_hz: 0.0,
+            },
+        }
+    }
+
+    /// Returns all 5 canonical Sanctuary sign flicker profiles in deterministic order.
+    pub fn all_sanctuary_signs() -> [Self; 5] {
+        [
+            Self::for_sign(SanctuarySignKind::Moxxis),
+            Self::for_sign(SanctuarySignKind::Zeds),
+            Self::for_sign(SanctuarySignKind::MarcusMunitions),
+            Self::for_sign(SanctuarySignKind::ScootersCatchARide),
+            Self::for_sign(SanctuarySignKind::CrazyEarlsSlit),
+        ]
+    }
+
+    /// Returns a strictly finite, bounded copy of this profile (replacing any NaN/Inf fields with
+    /// safe canonical defaults for `self.kind`).
+    pub fn sanitized(self) -> Self {
+        let def = Self::for_sign(self.kind);
+        let finite_or = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        let base_rgb = [
+            finite_or(self.base_rgb[0], def.base_rgb[0]).clamp(0.0, 4.0),
+            finite_or(self.base_rgb[1], def.base_rgb[1]).clamp(0.0, 4.0),
+            finite_or(self.base_rgb[2], def.base_rgb[2]).clamp(0.0, 4.0),
+        ];
+        Self {
+            kind: self.kind,
+            base_rgb,
+            base_intensity: finite_or(self.base_intensity, def.base_intensity).clamp(0.20, 4.0),
+            hum_hz: finite_or(self.hum_hz, def.hum_hz).clamp(0.50, 12.0),
+            hum_amplitude: finite_or(self.hum_amplitude, def.hum_amplitude).clamp(0.0, 0.20),
+            flicker_period_sec: finite_or(self.flicker_period_sec, def.flicker_period_sec)
+                .clamp(1.5, 30.0),
+            flicker_dip_depth: finite_or(self.flicker_dip_depth, def.flicker_dip_depth)
+                .clamp(0.0, 0.70),
+            min_intensity_floor: finite_or(self.min_intensity_floor, def.min_intensity_floor)
+                .clamp(0.15, 0.90),
+            phase_offset_sec: finite_or(self.phase_offset_sec, def.phase_offset_sec)
+                .clamp(-1000.0, 1000.0),
+            hologram_scanline_hz: finite_or(self.hologram_scanline_hz, def.hologram_scanline_hz)
+                .clamp(0.0, 16.0),
+        }
+    }
+
+    /// Deterministically evaluates neon hum/buzz & occasional warm tube flicker at `elapsed_sec`
+    /// (**UNVERIFIED** host curve; non-finite or negative `elapsed_sec` clamps cleanly to `0.0`).
+    pub fn evaluate(&self, elapsed_sec: f32) -> SanctuarySignFlickerSample {
+        let p = self.sanitized();
+        let t = if elapsed_sec.is_finite() && elapsed_sec > 0.0 { f64::from(elapsed_sec) } else { 0.0 };
+        let shifted_t = (t + f64::from(p.phase_offset_sec)).max(0.0);
+
+        // Subtle electrical hum + optional hologram scanline shimmer.
+        let hum_wave = sin_f64(shifted_t * std::f64::consts::TAU * f64::from(p.hum_hz));
+        let hum_phase_01 = ((0.5 + 0.5 * hum_wave) as f32).clamp(0.0, 1.0);
+        let holo_wave = if p.hologram_scanline_hz > 0.0 {
+            0.35 * sin_f64(shifted_t * std::f64::consts::TAU * f64::from(p.hologram_scanline_hz))
+        } else { 0.0 };
+        let hum_delta = (hum_wave * 0.75 + holo_wave * 0.25) * f64::from(p.hum_amplitude);
+
+        // Occasional brief warm neon tube double-dip within each `flicker_period_sec` cycle.
+        let period = f64::from(p.flicker_period_sec);
+        let cycle_u = (shifted_t / period).rem_euclid(1.0);
+        // Flicker window occupies [0.84..0.96] of each cycle (~12% duty cycle) with a double-dip pulse.
+        let (dip, is_flickering) = if (0.84..0.96).contains(&cycle_u) {
+            let local_u = (cycle_u - 0.84) / 0.12;
+            let pulse = sin_f64(local_u * std::f64::consts::PI * 2.0).abs();
+            let envelope = sin_f64(local_u * std::f64::consts::PI).max(0.0);
+            let dip_amt = f64::from(p.flicker_dip_depth) * pulse * envelope;
+            (dip_amt, dip_amt > 0.04)
+        } else { (0.0, false) };
+
+        let max_scale = 1.0 + p.hum_amplitude;
+        let raw_scale = (1.0 + hum_delta - dip) as f32;
+        let intensity_scale = if raw_scale.is_finite() { raw_scale.clamp(p.min_intensity_floor, max_scale) } else { 1.0 };
+        let gain = p.base_intensity * intensity_scale;
+        let emissive_rgb = [
+            (p.base_rgb[0] * gain).clamp(0.0, 16.0),
+            (p.base_rgb[1] * gain).clamp(0.0, 16.0),
+            (p.base_rgb[2] * gain).clamp(0.0, 16.0),
+        ];
+
+        SanctuarySignFlickerSample {
+            kind: p.kind,
+            intensity_scale,
+            emissive_rgb,
+            is_flickering,
+            hum_phase_01,
+        }
+    }
+}
+
+/// Coastal Southern Shelf / Liar's Berg plume category for [`CoastalEmberSmokeProfile`]
+/// (**UNVERIFIED** host atmosphere calibration).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CoastalPlumeKind {
+    /// Upward drifting glowing ash & sparks rising off Captain Flynt's burning ship.
+    FlyntsShipEmbers,
+    /// Gentle warm-grey chimney smoke wisps rising over Liar's Berg rooftops.
+    LiarsBergChimneySmoke,
+}
+
+/// Profile for Southern Shelf burning-ship embers & Liar's Berg chimney smoke wisps, respecting
+/// `shelter_01` indoor attenuation (**UNVERIFIED** host approximation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CoastalEmberSmokeProfile {
+    pub kind: CoastalPlumeKind,
+    /// Vertical rise speed (uu/s, strictly positive).
+    pub upward_speed_uu_per_sec: f32,
+    /// Crosswind horizontal drift velocity `[vx, vy]` (uu/s).
+    pub horizontal_drift_xy_uu_per_sec: [f32; 2],
+    /// Base linear RGB tint (non-black floor `>= 0.14` enforced for smoke wisps).
+    pub base_rgb: [f32; 3],
+    /// Base opacity in `[0.05, 0.85]`.
+    pub base_alpha: f32,
+    /// Hard upper cap on active particles for this plume (`<= 24`).
+    pub max_particle_count: usize,
+    /// Horizontal plume spread radius (uu).
+    pub plume_radius_uu: f32,
+    /// Vertical plume rise span (uu).
+    pub plume_height_uu: f32,
+    /// Weight in `[0.0, 1.0]` controlling how strongly `shelter_01` attenuates this plume indoors.
+    pub shelter_attenuation_weight: f32,
+}
+
+/// Evaluated Southern Shelf ember/chimney-smoke sample for one frame (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CoastalEmberSmokeSample {
+    pub kind: CoastalPlumeKind,
+    /// Effective outdoor exposure after `shelter_01` attenuation in `[0.0, 1.0]`.
+    pub effective_exposure_01: f32,
+    /// Active particle count scaled by `effective_exposure_01` (`<= max_particle_count`).
+    pub active_count: usize,
+    /// Modulated upward rise speed (uu/s).
+    pub rise_speed_uu_per_sec: f32,
+    /// Modulated horizontal wind drift velocity `[vx, vy]` (uu/s).
+    pub drift_xy_uu_per_sec: [f32; 2],
+    /// Finite linear RGB tint honoring non-black smoke floor.
+    pub tint_rgb: [f32; 3],
+    /// Attenuated opacity in `[0.0, 0.85]`.
+    pub alpha: f32,
+    /// Glowing spark flicker pulse in `[0.0, 1.0]` (`0.0` for chimney smoke).
+    pub ember_spark_pulse_01: f32,
+}
+
+impl CoastalEmberSmokeProfile {
+    /// Preset for upward drifting ash & glowing sparks near Captain Flynt's burning ship in
+    /// `SouthernShelf_P` (**UNVERIFIED** host calibration).
+    pub fn flynts_burning_ship() -> Self {
+        Self {
+            kind: CoastalPlumeKind::FlyntsShipEmbers,
+            upward_speed_uu_per_sec: 125.0,
+            horizontal_drift_xy_uu_per_sec: [88.0, -46.0],
+            base_rgb: [1.65, 0.58, 0.14],
+            base_alpha: 0.72,
+            max_particle_count: 20,
+            plume_radius_uu: 160.0,
+            plume_height_uu: 460.0,
+            shelter_attenuation_weight: 1.0,
+        }
+    }
+
+    /// Preset for gentle chimney smoke wisps over Liar's Berg in `SouthernShelf_P`
+    /// (**UNVERIFIED** host calibration).
+    pub fn liars_berg_chimney() -> Self {
+        Self {
+            kind: CoastalPlumeKind::LiarsBergChimneySmoke,
+            upward_speed_uu_per_sec: 48.0,
+            horizontal_drift_xy_uu_per_sec: [54.0, -28.0],
+            base_rgb: [0.46, 0.49, 0.54],
+            base_alpha: 0.34,
+            max_particle_count: 14,
+            plume_radius_uu: 92.0,
+            plume_height_uu: 320.0,
+            shelter_attenuation_weight: 1.0,
+        }
+    }
+
+    /// Returns a finite, bounded copy of this profile.
+    pub fn sanitized(self) -> Self {
+        let def = match self.kind {
+            CoastalPlumeKind::FlyntsShipEmbers => Self::flynts_burning_ship(),
+            CoastalPlumeKind::LiarsBergChimneySmoke => Self::liars_berg_chimney(),
+        };
+        let finite_or = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        let min_rgb = match self.kind {
+            CoastalPlumeKind::FlyntsShipEmbers => 0.0,
+            CoastalPlumeKind::LiarsBergChimneySmoke => 0.14,
+        };
+        Self {
+            kind: self.kind,
+            upward_speed_uu_per_sec: finite_or(
+                self.upward_speed_uu_per_sec,
+                def.upward_speed_uu_per_sec,
+            )
+            .clamp(5.0, 450.0),
+            horizontal_drift_xy_uu_per_sec: [
+                finite_or(
+                    self.horizontal_drift_xy_uu_per_sec[0],
+                    def.horizontal_drift_xy_uu_per_sec[0],
+                )
+                .clamp(-600.0, 600.0),
+                finite_or(
+                    self.horizontal_drift_xy_uu_per_sec[1],
+                    def.horizontal_drift_xy_uu_per_sec[1],
+                )
+                .clamp(-600.0, 600.0),
+            ],
+            base_rgb: [
+                finite_or(self.base_rgb[0], def.base_rgb[0]).clamp(min_rgb, 4.0),
+                finite_or(self.base_rgb[1], def.base_rgb[1]).clamp(min_rgb, 4.0),
+                finite_or(self.base_rgb[2], def.base_rgb[2]).clamp(min_rgb, 4.0),
+            ],
+            base_alpha: finite_or(self.base_alpha, def.base_alpha).clamp(0.05, 0.85),
+            max_particle_count: self.max_particle_count.clamp(1, 24),
+            plume_radius_uu: finite_or(self.plume_radius_uu, def.plume_radius_uu)
+                .clamp(12.0, 600.0),
+            plume_height_uu: finite_or(self.plume_height_uu, def.plume_height_uu)
+                .clamp(40.0, 1200.0),
+            shelter_attenuation_weight: finite_or(
+                self.shelter_attenuation_weight,
+                def.shelter_attenuation_weight,
+            )
+            .clamp(0.0, 1.0),
+        }
+    }
+
+    /// Deterministically evaluates coastal embers or chimney smoke at `elapsed_sec` and
+    /// `shelter_01` (`0.0` = outdoors, `1.0` = indoors; **UNVERIFIED** host curve).
+    pub fn evaluate(&self, elapsed_sec: f32, shelter_01: f32) -> CoastalEmberSmokeSample {
+        let p = self.sanitized();
+        let t = if elapsed_sec.is_finite() && elapsed_sec > 0.0 { f64::from(elapsed_sec) } else { 0.0 };
+        let shelter = if shelter_01.is_finite() { shelter_01.clamp(0.0, 1.0) } else { 0.0 };
+        let effective_exposure_01 = (1.0 - shelter * p.shelter_attenuation_weight).clamp(0.0, 1.0);
+
+        let gust = 0.5 + 0.5 * sin_f64(t * 0.72 + 0.45 * cos_f64(t * 0.29));
+        let wind_scale = (0.78 + 0.44 * gust) as f32;
+        let rise_mod = (0.90 + 0.20 * (0.5 + 0.5 * sin_f64(t * 1.15))) as f32;
+
+        let ember_spark_pulse_01 = match p.kind {
+            CoastalPlumeKind::FlyntsShipEmbers => {
+                let raw = 0.5 + 0.5 * sin_f64(t * 3.8 + 0.7 * sin_f64(t * 1.3));
+                (raw as f32).clamp(0.0, 1.0) * effective_exposure_01
+            }
+            CoastalPlumeKind::LiarsBergChimneySmoke => 0.0,
+        };
+
+        let active_count = if effective_exposure_01 <= 0.01 { 0 } else {
+            ((p.max_particle_count as f32) * effective_exposure_01)
+                .round()
+                .clamp(1.0, p.max_particle_count as f32) as usize
+        };
+        let alpha = (p.base_alpha * effective_exposure_01).clamp(0.0, 0.85);
+        let spark_boost = 1.0 + 0.25 * ember_spark_pulse_01;
+        let tint_rgb = [
+            (p.base_rgb[0] * spark_boost).clamp(0.0, 6.0),
+            (p.base_rgb[1] * spark_boost).clamp(0.0, 6.0),
+            (p.base_rgb[2] * spark_boost).clamp(0.0, 6.0),
+        ];
+
+        CoastalEmberSmokeSample {
+            kind: p.kind,
+            effective_exposure_01,
+            active_count,
+            rise_speed_uu_per_sec: p.upward_speed_uu_per_sec * rise_mod,
+            drift_xy_uu_per_sec: [
+                p.horizontal_drift_xy_uu_per_sec[0] * wind_scale * effective_exposure_01,
+                p.horizontal_drift_xy_uu_per_sec[1] * wind_scale * effective_exposure_01,
+            ],
+            tint_rgb,
+            alpha,
+            ember_spark_pulse_01,
+        }
+    }
+}
+
+/// Three Horns (`Ice_P`) ground-level crosswind snow-drift sheet profile with directional
+/// speed/angle modulation smoothly suppressed indoors via `shelter_01` (**UNVERIFIED** host curve).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindDriftSnowProfile {
+    /// Base horizontal ground-level snow drift speed (uu/s).
+    pub base_speed_uu_per_sec: f32,
+    /// Additional crosswind gust speed bonus (uu/s).
+    pub gust_speed_bonus_uu_per_sec: f32,
+    /// Crosswind gust modulation frequency (Hz).
+    pub gust_hz: f32,
+    /// Dominant crosswind bearing angle (radians, UE3 `+X` = 0, CCW around `+Z`).
+    pub base_angle_rad: f32,
+    /// Maximum smooth directional sway angle around `base_angle_rad` (radians).
+    pub angle_sway_rad: f32,
+    /// Directional crosswind sway frequency (Hz).
+    pub sway_hz: f32,
+    /// Base ground-sheet opacity capped `<= 0.32` so sheets never white-out visibility.
+    pub base_sheet_opacity: f32,
+    /// Ground-hugging sheet altitude band above snow floor (uu).
+    pub sheet_height_uu: f32,
+    /// Glacial ice-white linear RGB tint.
+    pub tint_rgb: [f32; 3],
+}
+
+/// Evaluated ground-level wind-drift snow sheet sample for one frame (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WindDriftSnowSample {
+    /// Effective outdoor exposure `(1.0 - shelter_01)` in `[0.0, 1.0]`.
+    pub effective_exposure_01: f32,
+    /// Modulated ground-level drift speed (uu/s; `0.0` when fully sheltered indoors).
+    pub drift_speed_uu_per_sec: f32,
+    /// Modulated crosswind bearing angle (radians).
+    pub drift_angle_rad: f32,
+    /// Resolved horizontal drift velocity vector `[vx, vy]` (uu/s).
+    pub drift_velocity_xy_uu_per_sec: [f32; 2],
+    /// Smoothly attenuated sheet opacity in `[0.0, 0.32]` (`0.0` indoors).
+    pub sheet_opacity: f32,
+    /// Current gust factor in `[0.0, 1.0]`.
+    pub gust_factor_01: f32,
+    /// Ground-level sheet altitude band (uu).
+    pub sheet_height_uu: f32,
+    /// Linear RGB snow-sheet tint.
+    pub tint_rgb: [f32; 3],
+}
+
+impl WindDriftSnowProfile {
+    /// Default Three Horns Divide / Valley (`Ice_P`) ground-level crosswind snow-drift sheet
+    /// profile (**UNVERIFIED** host calibration).
+    pub fn three_horns_divide() -> Self {
+        Self {
+            base_speed_uu_per_sec: 210.0,
+            gust_speed_bonus_uu_per_sec: 145.0,
+            gust_hz: 0.22,
+            base_angle_rad: -0.48,
+            angle_sway_rad: 0.24,
+            sway_hz: 0.11,
+            base_sheet_opacity: 0.22,
+            sheet_height_uu: 42.0,
+            tint_rgb: COOKED_GLACIAL_SNOW_FLAKE_RGB,
+        }
+    }
+
+    /// Selects a ground-level wind-drift snow sheet profile for arctic maps (`Ice_P`, `Glacial_P`,
+    /// `SouthernShelf_P`, `TundraExpress_P`), returning `None` for non-arctic maps such as
+    /// `Sanctuary_P` (**UNVERIFIED** host biome mapping).
+    pub fn for_map(map_name: &str) -> Option<Self> {
+        if AmbientWeatherPreset::for_map(map_name) != AmbientWeatherPreset::ArcticBlizzard {
+            return None;
+        }
+        let stem = map_name
+            .trim()
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(map_name)
+            .strip_suffix(".upk")
+            .unwrap_or(map_name)
+            .to_ascii_lowercase();
+        let mut p = Self::three_horns_divide();
+        if stem == "glacial_p" || stem.starts_with("glacial_") {
+            p.base_speed_uu_per_sec = 250.0;
+            p.gust_speed_bonus_uu_per_sec = 180.0;
+            p.base_sheet_opacity = 0.26;
+        } else if stem == "southernshelf_p" || stem.starts_with("southernshelf_") {
+            p.base_speed_uu_per_sec = 195.0;
+            p.gust_speed_bonus_uu_per_sec = 120.0;
+            p.base_sheet_opacity = 0.19;
+        }
+        Some(p)
+    }
+
+    /// Returns a strictly finite, bounded copy of this profile.
+    pub fn sanitized(self) -> Self {
+        let def = Self::three_horns_divide();
+        let finite_or = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        Self {
+            base_speed_uu_per_sec: finite_or(self.base_speed_uu_per_sec, def.base_speed_uu_per_sec)
+                .clamp(10.0, 800.0),
+            gust_speed_bonus_uu_per_sec: finite_or(
+                self.gust_speed_bonus_uu_per_sec,
+                def.gust_speed_bonus_uu_per_sec,
+            )
+            .clamp(0.0, 500.0),
+            gust_hz: finite_or(self.gust_hz, def.gust_hz).clamp(0.02, 2.0),
+            base_angle_rad: finite_or(self.base_angle_rad, def.base_angle_rad)
+                .clamp(-std::f32::consts::TAU, std::f32::consts::TAU),
+            angle_sway_rad: finite_or(self.angle_sway_rad, def.angle_sway_rad)
+                .clamp(0.0, std::f32::consts::FRAC_PI_2),
+            sway_hz: finite_or(self.sway_hz, def.sway_hz).clamp(0.01, 1.5),
+            base_sheet_opacity: finite_or(self.base_sheet_opacity, def.base_sheet_opacity)
+                .clamp(0.0, 0.32),
+            sheet_height_uu: finite_or(self.sheet_height_uu, def.sheet_height_uu)
+                .clamp(8.0, 160.0),
+            tint_rgb: [
+                finite_or(self.tint_rgb[0], def.tint_rgb[0]).clamp(0.15, 1.2),
+                finite_or(self.tint_rgb[1], def.tint_rgb[1]).clamp(0.15, 1.2),
+                finite_or(self.tint_rgb[2], def.tint_rgb[2]).clamp(0.15, 1.2),
+            ],
+        }
+    }
+
+    /// Deterministically evaluates ground-level crosswind snow-drift velocity, angle, and indoor
+    /// shelter suppression at `elapsed_sec` and `shelter_01` (**UNVERIFIED** host curve).
+    pub fn evaluate(&self, elapsed_sec: f32, shelter_01: f32) -> WindDriftSnowSample {
+        let p = self.sanitized();
+        let t = if elapsed_sec.is_finite() && elapsed_sec > 0.0 { f64::from(elapsed_sec) } else { 0.0 };
+        let shelter = if shelter_01.is_finite() { shelter_01.clamp(0.0, 1.0) } else { 0.0 };
+        let effective_exposure_01 = (1.0 - shelter).clamp(0.0, 1.0);
+        // Smooth quadratic fade-out indoors so doorway entry suppresses drift sheets cleanly.
+        let smooth_exposure = effective_exposure_01 * effective_exposure_01;
+
+        let gust_arg = t * std::f64::consts::TAU * f64::from(p.gust_hz) + 0.4 * sin_f64(t * 0.37);
+        let gust_factor_01 = ((0.5 + 0.5 * sin_f64(gust_arg)) as f32).clamp(0.0, 1.0);
+
+        let sway = sin_f64(t * std::f64::consts::TAU * f64::from(p.sway_hz));
+        let drift_angle_rad = (f64::from(p.base_angle_rad) + sway * f64::from(p.angle_sway_rad)) as f32;
+
+        let raw_speed = p.base_speed_uu_per_sec + p.gust_speed_bonus_uu_per_sec * gust_factor_01;
+        let drift_speed_uu_per_sec = if effective_exposure_01 <= 1e-4 { 0.0 } else { raw_speed * effective_exposure_01 };
+        let vx = (f64::from(drift_speed_uu_per_sec) * cos_f64(f64::from(drift_angle_rad))) as f32;
+        let vy = (f64::from(drift_speed_uu_per_sec) * sin_f64(f64::from(drift_angle_rad))) as f32;
+        let sheet_opacity = if effective_exposure_01 <= 1e-4 { 0.0 } else {
+            (p.base_sheet_opacity * (0.72 + 0.28 * gust_factor_01) * smooth_exposure)
+                .clamp(0.0, 0.32)
+        };
+
+        WindDriftSnowSample {
+            effective_exposure_01,
+            drift_speed_uu_per_sec,
+            drift_angle_rad,
+            drift_velocity_xy_uu_per_sec: [vx, vy],
+            sheet_opacity,
+            gust_factor_01,
+            sheet_height_uu: p.sheet_height_uu,
+            tint_rgb: p.tint_rgb,
+        }
     }
 }
 
