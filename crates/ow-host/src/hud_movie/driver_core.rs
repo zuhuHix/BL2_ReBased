@@ -31,6 +31,15 @@ pub(super) const HUD_TOAST_MAX_TEXT_CHARS: usize = 96;
 /// Reference `1280x720` stage bounds `[x_min, y_min, x_max, y_max]` for `_root.__ow_weapon_card`
 /// (**UNVERIFIED** host layout).
 pub(super) const HUD_WEAPON_CARD_STAGE_RECT: [f64; 4] = [716.0, 200.0, 1060.0, 520.0];
+/// Root MovieClip name for the bounded top-center dual boss health/shield/status bar
+/// (`_root.__ow_boss_bar`, Wave 20 #3; **UNVERIFIED** live in-game).
+pub(super) const HUD_BOSS_BAR_ROOT_CLIP: &str = "__ow_boss_bar";
+/// Depth on `_root` for `_root.__ow_boss_bar` (above `__ow_mission_markers` at `19_260`,
+/// below `__ow_boss_card` at `19_500`; **UNVERIFIED**).
+pub(super) const HUD_BOSS_BAR_ROOT_DEPTH: f64 = 19_280.0;
+/// Reference `1280x720` stage bounds `[x_min, y_min, x_max, y_max]` for `_root.__ow_boss_bar`
+/// (top-center, clear of reticle and minimap; **UNVERIFIED** host layout).
+pub(super) const HUD_BOSS_BAR_STAGE_RECT: [f64; 4] = [220.0, 12.0, 1060.0, 62.0];
 
 fn is_non_finite_numeric_token(token: &str) -> bool {
     let lower = token.to_ascii_lowercase();
@@ -1265,6 +1274,46 @@ impl Bl2HudDriver {
     /// (**UNVERIFIED** host layout).
     pub const fn weapon_card_stage_bounds() -> [f64; 4] {
         HUD_WEAPON_CARD_STAGE_RECT
+    }
+
+    /// Reference `1280x720` stage bounds `[x_min, y_min, x_max, y_max]` for `_root.__ow_boss_bar`
+    /// (Wave 20 #3; **UNVERIFIED** host layout).
+    pub const fn boss_bar_stage_bounds() -> [f64; 4] {
+        HUD_BOSS_BAR_STAGE_RECT
+    }
+
+    /// Projects `_root.__ow_boss_bar` into target viewport pixels with strict finite clamping and
+    /// zero panics on `0x0`, `1x1`, negative, `NaN`, or `Inf` viewports (Wave 20 #3; **UNVERIFIED**).
+    pub fn boss_bar_viewport_bounds(viewport_w: f64, viewport_h: f64) -> [f64; 4] {
+        let layout = compute_hud_viewport_layout(viewport_w, viewport_h);
+        layout.project_stage_rect_clamped(HUD_BOSS_BAR_STAGE_RECT)
+    }
+
+    /// Filters alive bosses, sanitizes all fractions/text, and caps at
+    /// [`crate::overlay::MAX_BOSS_HEALTH_BARS`] for Scaleform `_root.__ow_boss_bar` sync
+    /// (Wave 20 #3; **UNVERIFIED** host HUD stand-in).
+    pub fn sanitize_boss_bars_for_sync(
+        bosses: &[crate::overlay::BossHealthBarView],
+    ) -> Vec<crate::overlay::BossHealthBarView> {
+        bosses
+            .iter()
+            .filter(|b| b.is_alive())
+            .take(crate::overlay::MAX_BOSS_HEALTH_BARS)
+            .map(crate::overlay::BossHealthBarView::sanitized)
+            .collect()
+    }
+
+    /// Builds a deterministic, N6-clean `;`-delimited payload for `_root.__ow_boss_bar.serialized`
+    /// (Wave 20 #3; **UNVERIFIED** host HUD stand-in).
+    pub fn serialize_boss_bars_for_sync(
+        player_level: u32,
+        bosses: &[crate::overlay::BossHealthBarView],
+    ) -> String {
+        Self::sanitize_boss_bars_for_sync(bosses)
+            .into_iter()
+            .map(|b| b.to_serialized_token(player_level))
+            .collect::<Vec<_>>()
+            .join(";")
     }
 
     /// Projects `_root.__ow_denied_toast` into target viewport pixels for any resolution
