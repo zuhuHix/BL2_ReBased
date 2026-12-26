@@ -432,10 +432,11 @@ impl EarlyCampaignController {
                 "THE ROAD TO SANCTUARY",
                 Some("Activate Catch-A-Ride station"),
             );
+            // UNVERIFIED: Scooter informs the player Catch-A-Ride requires Corporal Reiss's Power Core.
             self.queue_dialog_with_event(
                 "Scooter",
                 "Echo-Scooter",
-                "[UNVERIFIED] Scooter confirms the Catch-A-Ride station is online in Three Horns Divide.",
+                "",
                 DialogDelivery {
                     is_echo: true,
                     priority: 84,
@@ -522,10 +523,12 @@ impl EarlyCampaignController {
             vehicles.lock_stations_for_power_core(
                 "Catch-A-Ride offline: recover Power Core from Corporal Reiss",
             );
+            // UNVERIFIED: Catch-A-Ride offline until Corporal Reiss's Power Core is recovered.
+            self.save.mark_story_flag("ep3_arrival_vo_played");
             self.queue_dialog_with_event(
                 "Scooter",
                 "Echo-Scooter",
-                "[UNVERIFIED] Scooter reports the Catch-A-Ride is missing a Power Core and points toward Corporal Reiss's distress signal.",
+                "",
                 DialogDelivery {
                     is_echo: true,
                     priority: 86,
@@ -578,7 +581,14 @@ impl EarlyCampaignController {
         if !self.save.mark_story_flag("ep3_bridge_collapse_triggered") {
             return false;
         }
-        let sfx_pos = self.last_player_pos_uu.unwrap_or(self.spawn_origin_uu);
+        let raw_sfx_pos = self.last_player_pos_uu.unwrap_or(self.spawn_origin_uu);
+        let sfx_pos = if is_finite_vec3(raw_sfx_pos) {
+            raw_sfx_pos
+        } else if is_finite_vec3(self.spawn_origin_uu) {
+            self.spawn_origin_uu
+        } else {
+            [0.0, 0.0, 0.0]
+        };
         self.pending_world_sfx.push(StoryWorldSfxEvent {
             event_name: METAL_GATE_OPEN_SFX,
             position_uu: sfx_pos,
@@ -586,10 +596,11 @@ impl EarlyCampaignController {
             max_distance_uu: 6_000.0,
         });
         if self.save.mark_story_flag("ep3_vo_bridge_collapse") {
+            // UNVERIFIED: Angel bridge-collapse Catch-A-Ride objective cue.
             self.queue_dialog_with_event(
                 "Angel",
                 "Echo-Angel",
-                "[UNVERIFIED] Angel instructs the Vault Hunter to use a Catch-A-Ride vehicle to clear the collapsed bridge.",
+                "",
                 DialogDelivery {
                     is_echo: true,
                     priority: 90,
@@ -630,7 +641,7 @@ impl EarlyCampaignController {
                 "ep3_vo_arrival_angel",
                 "Angel",
                 "Echo-Angel",
-                "[UNVERIFIED] Angel briefs the Vault Hunter on reaching Sanctuary via Three Horns Divide.",
+                "", // UNVERIFIED: Ch3 arrival briefing objective cue.
                 DialogDelivery {
                     is_echo: true,
                     priority: 86,
@@ -642,7 +653,7 @@ impl EarlyCampaignController {
                 "ep3_vo_bridge_collapse",
                 "Angel",
                 "Echo-Angel",
-                "[UNVERIFIED] Angel instructs the Vault Hunter to use a Catch-A-Ride vehicle to clear the collapsed bridge.",
+                "", // UNVERIFIED: Ch3 bridge-collapse vehicle objective cue.
                 DialogDelivery {
                     is_echo: true,
                     priority: 90,
@@ -654,7 +665,7 @@ impl EarlyCampaignController {
                 "ep3_vo_sanctuary_gate_davis",
                 "Lt. Davis",
                 "Echo-Generic",
-                "[UNVERIFIED] Lt. Davis hails from Sanctuary's outer gate requesting the replacement Power Core.",
+                "", // UNVERIFIED: Sanctuary outer gate Power Core request cue.
                 DialogDelivery {
                     is_echo: true,
                     priority: 88,
@@ -686,6 +697,7 @@ impl EarlyCampaignController {
         self.complete_single_objective(MISSION_ROAD_TO_SANCTUARY, "activate_catch_a_ride");
         self.complete_single_objective(MISSION_ROAD_TO_SANCTUARY, "install_power_core");
         self.save.mark_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED);
+        self.save.mark_story_flag(FLAG_REISS_BANDITS_DEFEATED);
         self.save.mark_story_flag(FLAG_POWER_CORE_COLLECTED);
         self.save.mark_story_flag(FLAG_POWER_CORE_RECOVERED);
         self.save.mark_story_flag(FLAG_SANCTUARY_GATE_POWERED);
@@ -740,10 +752,11 @@ impl EarlyCampaignController {
                 "THE ROAD TO SANCTUARY",
                 Some("Travel to Sanctuary"),
             );
+            // UNVERIFIED: Roland confirms Sanctuary outer gate is powered and unlocked.
             self.queue_dialog_with_event(
                 "Roland",
                 "Echo-Roland",
-                "[UNVERIFIED] Roland confirms Sanctuary's power core is online and opens the outer gate.",
+                "",
                 DialogDelivery {
                     is_echo: true,
                     priority: 94,

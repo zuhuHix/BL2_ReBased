@@ -4721,10 +4721,11 @@ impl EarlyCampaignController {
         }
         if emit_start_vo && !self.glacial_escort_vo_started {
             self.glacial_escort_vo_started = true;
+            // UNVERIFIED: Claptrap leads the player along the snow road toward Claptrap's Place.
             self.queue_dialog_with_event(
                 "Claptrap",
                 "Echo-Claptrap",
-                "[UNVERIFIED] Claptrap leads the Vault Hunter along the snow road toward Claptrap's Place.",
+                "",
                 // Accurate WEM-matched `14.7 s` fallback duration; Angel's ECHO (`VO_EP1_ANGEL_ECHO`)
                 // is intentionally NOT queued on this same tick (`step_glacial_angel_echo_trigger`
                 // triggers it cleanly as the player walks up the first ridge or after `FOLLOW_GO`
@@ -4774,10 +4775,11 @@ impl EarlyCampaignController {
         let follow_vo_finished = self.dialog_queue_tail_sec <= 0.0;
         if player_moved_forward || past_first_ridge || follow_vo_finished {
             self.opening_cue_flags |= OPENING_CUE_ANGEL_ECHO_BIT;
+            // UNVERIFIED: Angel opens initial ECHO guidance link on Windshear ridge.
             self.queue_dialog_with_event(
                 "Angel",
                 "Echo-Angel",
-                "[UNVERIFIED] Angel opens an ECHO link to guide the Vault Hunter across Pandora.",
+                "",
                 // Cooked WEM-matched `7.1 s` fallback duration; priority `95` outranks Claptrap's
                 // `92`/`93` cues so gameplay barks never preempt Angel (`UNVERIFIED`).
                 DialogDelivery {
@@ -5057,10 +5059,11 @@ impl EarlyCampaignController {
                 if at_wait_node(gate.claptrap_wait_node_uu) {
                     let player_in = player_pos_valid && gate.contains_player_feet(safe_player_pos);
                     if player_in {
+                        // UNVERIFIED: Claptrap welcome signpost cue outside Claptrap's Place.
                         self.queue_dialog_with_event(
                             "Claptrap",
                             "Echo-Claptrap",
-                            "[UNVERIFIED] Claptrap greets the Vault Hunter at the welcome signpost outside Claptrap's Place.",
+                            "",
                             DialogDelivery { is_echo: false, priority: 90, duration_sec: 4.0 },
                             Some(VO_EP1_YOU_MADE_IT),
                         );
@@ -5188,10 +5191,11 @@ impl EarlyCampaignController {
                 }
                 if (self.opening_cue_flags & (1 << 2)) == 0 && next_t >= 15.0 {
                     self.opening_cue_flags |= 1 << 2;
+                    // UNVERIFIED: Act 1 Claptrap notices player cue.
                     self.queue_dialog_with_event(
                         "Claptrap",
                         "Echo-Claptrap",
-                        "[UNVERIFIED] Claptrap realizes the Vault Hunter is still alive in the snow.",
+                        "",
                         DialogDelivery {
                             is_echo: false,
                             priority: 94,
@@ -5213,10 +5217,11 @@ impl EarlyCampaignController {
                     self.wake_elapsed_sec = None;
                     if (self.opening_cue_flags & (1 << 9)) == 0 {
                         self.opening_cue_flags |= 1 << 9;
+                        // UNVERIFIED: Act 2 Claptrap welcome / ECHO intro cue.
                         self.queue_dialog_with_event(
                             "Claptrap",
                             "Echo-Claptrap",
-                            "[UNVERIFIED] Claptrap welcomes the Vault Hunter and prepares the ECHO handover.",
+                            "",
                             DialogDelivery {
                                 is_echo: false,
                                 priority: 93,
@@ -5242,10 +5247,11 @@ impl EarlyCampaignController {
     pub(super) fn step_glacial_opening_act2(&mut self, next_t: f32, ct_pos: [f32; 3], doors: &DoorsState) {
         if (self.opening_cue_flags & (1 << 9)) == 0 {
             self.opening_cue_flags |= 1 << 9;
+            // UNVERIFIED: Act 2 Claptrap welcome / ECHO intro cue.
             self.queue_dialog_with_event(
                 "Claptrap",
                 "Echo-Claptrap",
-                "[UNVERIFIED] Claptrap welcomes the Vault Hunter and prepares the ECHO handover.",
+                "",
                 DialogDelivery {
                     is_echo: false,
                     priority: 93,
@@ -5259,10 +5265,11 @@ impl EarlyCampaignController {
             self.claptrap_greeted_player = true;
             // Live `oracle_v2/opening_vo_and_sfx_truth.json` (`t=44.68 s`): Claptrap hands over
             // the ECHO communicator with `VO_Ep2_Pt1_07b_Live_Claptrap` right as `p1.init` starts.
+            // UNVERIFIED: Act 2 ECHO communicator handover cue (triggers HUD bootup).
             self.queue_dialog_with_event(
                 "Claptrap",
                 "Echo-Claptrap",
-                "[UNVERIFIED] Claptrap hands the Vault Hunter an ECHO communicator to boot the HUD.",
+                "",
                 DialogDelivery {
                     is_echo: false,
                     priority: 95,
@@ -5349,10 +5356,11 @@ impl EarlyCampaignController {
                     gain: 0.84,
                     max_distance_uu: 2_000.0,
                 });
+                // UNVERIFIED: Front door security scan completion cue.
                 self.queue_dialog_with_event(
                     "Claptrap",
                     "Echo-Claptrap",
-                    "[UNVERIFIED] Claptrap remarks on his front door security scan.",
+                    "",
                     DialogDelivery {
                         is_echo: false,
                         priority: 88,
@@ -5576,10 +5584,11 @@ impl EarlyCampaignController {
                 && cs.elapsed_sec >= t_trigger
             {
                 self.eye_rip_cue_flags |= 1 << 1;
+                // UNVERIFIED: Eye-Rip shelter breach cue.
                 self.queue_dialog_with_event(
                     "Claptrap",
                     "Echo-Claptrap",
-                    "[UNVERIFIED] Claptrap panics as Knuckle Dragger bursts into his shelter.",
+                    "",
                     DialogDelivery {
                         is_echo: false,
                         priority: 96,
@@ -5607,10 +5616,11 @@ impl EarlyCampaignController {
                 && cs.elapsed_sec >= t_trigger
             {
                 self.eye_rip_cue_flags |= 1 << 3;
+                // UNVERIFIED: Post-Eye-Rip weapon cabinet objective cue.
                 self.queue_dialog_with_event(
                     "Claptrap",
                     "Echo-Claptrap",
-                    "[UNVERIFIED] Blinded Claptrap cries out after losing his eye and directs the Vault Hunter to the weapon cabinet.",
+                    "",
                     DialogDelivery {
                         is_echo: false,
                         priority: 96,
@@ -5865,7 +5875,12 @@ impl EarlyCampaignController {
         if self.mode != MapMode::Chapter1Glacial {
             return;
         }
-        let Some(ct_pos) = self.actor_position("claptrap") else {
+        let Some(ct_pos) = self
+            .actors
+            .iter()
+            .find(|a| a.id == "claptrap" && a.visible)
+            .map(|a| a.feet_pos_uu)
+        else {
             return;
         };
         let doggy_door_pos = doors
@@ -5880,13 +5895,20 @@ impl EarlyCampaignController {
             .door_by_tag(DOOR_TAG_GLACIAL_BACK_EXIT)
             .filter(|d| d.is_locked() || !d.phase.is_open_or_opening())
             .map(door_rest_center);
+        let crevasse_container_pos = doors
+            .door_by_tag(DOOR_TAG_GLACIAL_CREVASSE_CONTAINER)
+            .filter(|d| door_blocks_claptrap(d))
+            .map(door_rest_center);
         let crevasse_dir_target = back_exit_pos
+            .or(crevasse_container_pos)
             .or(self.cooked_ch1_anchors.knuckle_dragger)
             .or_else(|| self.actor_position("knuckle_dragger"))
             .unwrap_or_else(|| anchor_yaw(self.spawn_origin_uu, self.spawn_yaw_rad, [1_000.0, 0.0, 0.0]));
 
         // Separate DoggyDoor -> CourtyardGate -> BackExit -> CrevasseContainer stages so
-        // DoggyDoor & CourtyardGate never pop open simultaneously.
+        // DoggyDoor & CourtyardGate never pop open simultaneously. On mid-beat reload where
+        // DoggyDoor/CourtyardGate/BackExit are already clear, resume directly at the first still
+        // closed door (including `HyperionContainerDoor`) instead of skipping straight to `Done`.
         let (dest, stage) = if let Some(dp) = doggy_door_pos {
             let far = courtyard_door_pos.unwrap_or(crevasse_dir_target);
             (self.resolve_door_side_waypoint(dp, far, true, 60.0), BlindExitStage::ToDoggyDoor)
@@ -5899,7 +5921,24 @@ impl EarlyCampaignController {
                 .or_else(|| self.actor_position("knuckle_dragger"))
                 .unwrap_or(crevasse_dir_target);
             (self.resolve_door_side_waypoint(back_pos, far, true, 140.0), BlindExitStage::ToBackExit)
+        } else if let Some(container_pos) = crevasse_container_pos {
+            if !self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED) {
+                self.save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+                self.activate_encounter_actors("knuckle_dragger_wave");
+            }
+            let far = self
+                .portal_position_for_destination("SouthernShelf_P")
+                .or(self.cooked_ch1_anchors.knuckle_dragger)
+                .unwrap_or(crevasse_dir_target);
+            (
+                self.resolve_door_side_waypoint(container_pos, far, true, 160.0),
+                BlindExitStage::ToCrevasseContainer,
+            )
         } else {
+            if !self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED) {
+                self.save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+                self.activate_encounter_actors("knuckle_dragger_wave");
+            }
             (crevasse_dir_target, BlindExitStage::Done)
         };
 
@@ -5913,6 +5952,9 @@ impl EarlyCampaignController {
         }
         self.claptrap_exit_route_started = true;
         self.blind_exit_stage = stage;
+        if stage != BlindExitStage::ToCrevasseContainer {
+            self.crevasse_container_hack_elapsed_sec = None;
+        }
     }
 
     pub(super) fn unlock_and_open_blind_exit_door(&mut self, doors: &mut DoorsState, tag: &str) {
@@ -5969,7 +6011,10 @@ impl EarlyCampaignController {
 
         match self.blind_exit_stage {
             BlindExitStage::ToDoggyDoor => {
-                if near_tag(doors, DOOR_TAG_GLACIAL_DOGGY_DOOR) || wp_empty {
+                if door_clear(doors, DOOR_TAG_GLACIAL_DOGGY_DOOR) {
+                    self.actors[ct_idx].move_waypoints_uu.clear();
+                    self.blind_exit_stage = BlindExitStage::WaitingDoggyDoorOpen;
+                } else if near_tag(doors, DOOR_TAG_GLACIAL_DOGGY_DOOR) || wp_empty {
                     self.actors[ct_idx].move_waypoints_uu.clear();
                     self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_DOGGY_DOOR);
                     self.blind_exit_stage = BlindExitStage::WaitingDoggyDoorOpen;
@@ -6003,8 +6048,10 @@ impl EarlyCampaignController {
                 }
             }
             BlindExitStage::ToCourtyardGate => {
-                let near_gate = near_tag(doors, DOOR_TAG_GLACIAL_COURTYARD_GATE) || wp_empty;
-                if near_gate {
+                if door_clear(doors, DOOR_TAG_GLACIAL_COURTYARD_GATE) {
+                    self.actors[ct_idx].move_waypoints_uu.clear();
+                    self.blind_exit_stage = BlindExitStage::WaitingCourtyardGateOpen;
+                } else if near_tag(doors, DOOR_TAG_GLACIAL_COURTYARD_GATE) || wp_empty {
                     self.actors[ct_idx].move_waypoints_uu.clear();
                     self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_COURTYARD_GATE);
                     self.blind_exit_stage = BlindExitStage::WaitingCourtyardGateOpen;
@@ -6055,8 +6102,11 @@ impl EarlyCampaignController {
                 }
             }
             BlindExitStage::ToBackExit => {
-                let near_back = near_tag(doors, DOOR_TAG_GLACIAL_BACK_EXIT) || wp_empty;
-                if near_back {
+                if door_clear(doors, DOOR_TAG_GLACIAL_BACK_EXIT) {
+                    self.actors[ct_idx].move_waypoints_uu.clear();
+                    self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_CREVASSE_BOULDER);
+                    self.blind_exit_stage = BlindExitStage::WaitingBackExitOpen;
+                } else if near_tag(doors, DOOR_TAG_GLACIAL_BACK_EXIT) || wp_empty {
                     self.actors[ct_idx].move_waypoints_uu.clear();
                     self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_BACK_EXIT);
                     self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_CREVASSE_BOULDER);
@@ -6148,16 +6198,18 @@ impl EarlyCampaignController {
                                 gain: 0.78,
                                 max_distance_uu: 1_500.0,
                             });
+                            // UNVERIFIED: Hyperion container sliding gate release cue.
                             self.queue_dialog_with_event(
                                 "Claptrap",
                                 "Echo-Claptrap",
-                                "[UNVERIFIED] Claptrap stops at the Hyperion sliding gate and triggers the release.",
+                                "",
                                 DialogDelivery { is_echo: false, priority: 93, duration_sec: 3.5 },
                                 Some(VO_EP1_POWER_SWITCH),
                             );
                             0.0
                         }
-                        Some(prev) => prev + dt.max(0.0),
+                        Some(prev) if prev.is_finite() && prev >= 0.0 => prev + dt.max(0.0),
+                        Some(_) => dt.max(0.0),
                     };
                     if elapsed >= CREVASSE_CONTAINER_GATE_OPEN_SEC {
                         self.crevasse_container_hack_elapsed_sec = None;
@@ -6279,12 +6331,13 @@ impl EarlyCampaignController {
                         gain: 0.80,
                         max_distance_uu: 1_800.0,
                     });
-                    for (spk, por, txt, dur, vo) in [
-                        ("Claptrap", "Echo-Claptrap", "[UNVERIFIED] Claptrap approaches the Hyperion barge.", 2.2, VO_EP1_BARGE_APPROACH),
-                        ("Hyperion", "Echo-Hyperion", "[UNVERIFIED] Hyperion security locks the barge gate.", 1.8, VO_EP1_BARGE_LOCKED),
-                        ("Claptrap", "Echo-Claptrap", "[UNVERIFIED] Claptrap hacks the Hyperion barge console.", 2.2, VO_EP1_BARGE_HACKING),
+                    // UNVERIFIED: Hyperion barge gate lock/hack VO chain.
+                    for (spk, por, dur, vo) in [
+                        ("Claptrap", "Echo-Claptrap", 2.2, VO_EP1_BARGE_APPROACH),
+                        ("Hyperion", "Echo-Hyperion", 1.8, VO_EP1_BARGE_LOCKED),
+                        ("Claptrap", "Echo-Claptrap", 2.2, VO_EP1_BARGE_HACKING),
                     ] {
-                        self.queue_dialog_with_event(spk, por, txt, DialogDelivery { is_echo: false, priority: 95, duration_sec: dur }, Some(vo));
+                        self.queue_dialog_with_event(spk, por, "", DialogDelivery { is_echo: false, priority: 95, duration_sec: dur }, Some(vo));
                     }
                 }
             }
@@ -6294,17 +6347,23 @@ impl EarlyCampaignController {
                     self.actors[ct_idx].yaw_rad =
                         slew_yaw_rad(self.actors[ct_idx].yaw_rad, ty, CLAPTRAP_TURN_RATE_RAD_PER_SEC, dt);
                 }
-                let next_t = elapsed_sec + dt.max(0.0);
+                let next_t = if elapsed_sec.is_finite() && elapsed_sec >= 0.0 {
+                    elapsed_sec + dt.max(0.0)
+                } else {
+                    dt.max(0.0)
+                };
                 if (cue_flags & 2) == 0 && next_t >= 2.8 {
                     cue_flags |= 2;
+                    // UNVERIFIED: Angel phase-shifts the locked Hyperion barge gate.
                     self.queue_dialog_with_event(
-                        "Angel", "Echo-Angel", "[UNVERIFIED] Angel phase-shifts the locked Hyperion gate.",
+                        "Angel", "Echo-Angel", "",
                         DialogDelivery { is_echo: true, priority: 96, duration_sec: 2.5 }, Some(VO_EP1_BARGE_ANGEL_HELP),
                     );
                 }
                 if next_t >= BARGE_GATE_HACK_DURATION_SEC {
+                    // UNVERIFIED: Hyperion barge gate access granted confirmation.
                     self.queue_dialog_with_event(
-                        "Hyperion", "Echo-Hyperion", "[UNVERIFIED] Hyperion gate reports access granted.",
+                        "Hyperion", "Echo-Hyperion", "",
                         DialogDelivery { is_echo: false, priority: 96, duration_sec: 1.6 }, Some(VO_EP1_BARGE_GRANTED),
                     );
                     self.complete_barge_gate_unlock(doors);
@@ -6375,10 +6434,11 @@ impl EarlyCampaignController {
                 ct.talk_timer_sec = NPC_TALK_ANIM_SEC;
             }
         }
+        // UNVERIFIED: Claptrap barge gate opened departure cue.
         self.queue_dialog_with_event(
             "Claptrap",
             "Echo-Claptrap",
-            "[UNVERIFIED] Claptrap celebrates the barge gate opening and invites the Vault Hunter to Southern Shelf.",
+            "",
             DialogDelivery { is_echo: false, priority: 95, duration_sec: 3.5 },
             Some(VO_EP1_BARGE_OPENED),
         );
@@ -6804,6 +6864,26 @@ impl EarlyCampaignController {
             || self.save.has_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED);
         let gate_flipped = kd_defeated || self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
 
+        if self
+            .crevasse_container_hack_elapsed_sec
+            .is_some_and(|t| !t.is_finite() || t < 0.0)
+        {
+            self.crevasse_container_hack_elapsed_sec = None;
+            repairs += 1;
+        }
+        if let BargeGateHackState::Hacking {
+            elapsed_sec,
+            cue_flags,
+        } = self.barge_gate_hack_state
+            && (!elapsed_sec.is_finite() || elapsed_sec < 0.0)
+        {
+            self.barge_gate_hack_state = BargeGateHackState::Hacking {
+                elapsed_sec: 0.0,
+                cue_flags,
+            };
+            repairs += 1;
+        }
+
         if got_gun || gate_flipped || kd_defeated || eye_returned {
             if self.eye_rip_cutscene.is_some() {
                 self.eye_rip_cutscene = None;
@@ -6812,6 +6892,12 @@ impl EarlyCampaignController {
             if !matches!(self.opening_phase, OpeningCinematicPhase::Complete) {
                 self.opening_phase = OpeningCinematicPhase::Complete;
                 self.wake_elapsed_sec = None;
+                self.deferred_intro_dig_pending = false;
+                self.opening_intro_dig_grace_sec = 0.5;
+                repairs += 1;
+            } else if self.deferred_intro_dig_pending {
+                self.deferred_intro_dig_pending = false;
+                self.opening_intro_dig_grace_sec = 0.5;
                 repairs += 1;
             }
             if !self.pistol_cabinet_unlocked {
@@ -6876,10 +6962,44 @@ impl EarlyCampaignController {
             }
             doors.unlock_by_tag(DOOR_TAG_GLACIAL_GATE);
             let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_GATE, true);
+            for tag in [
+                DOOR_TAG_GLACIAL_DOGGY_DOOR,
+                DOOR_TAG_GLACIAL_COURTYARD_GATE,
+                DOOR_TAG_GLACIAL_BACK_EXIT,
+                DOOR_TAG_GLACIAL_CREVASSE_BOULDER,
+            ] {
+                doors.unlock_by_tag(tag);
+                let _ = doors.set_open_by_tag(tag, true);
+            }
+            if !eye_returned
+                && matches!(
+                    self.blind_exit_stage,
+                    BlindExitStage::ToDoggyDoor
+                        | BlindExitStage::WaitingDoggyDoorOpen
+                        | BlindExitStage::ToCourtyardGate
+                        | BlindExitStage::WaitingCourtyardGateOpen
+                        | BlindExitStage::ToBackExit
+                        | BlindExitStage::WaitingBackExitOpen
+                        | BlindExitStage::ThroughBackExit
+                )
+            {
+                let container_blocked = doors
+                    .door_by_tag(DOOR_TAG_GLACIAL_CREVASSE_CONTAINER)
+                    .is_some_and(door_blocks_claptrap);
+                if container_blocked {
+                    self.blind_exit_stage = BlindExitStage::ToCrevasseContainer;
+                } else {
+                    self.blind_exit_stage = BlindExitStage::Done;
+                    self.crevasse_container_hack_elapsed_sec = None;
+                }
+                self.claptrap_exit_route_started = true;
+                repairs += 1;
+            }
         }
 
         if kd_defeated {
             self.save.record_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER);
+            self.emitted_one_shot_vo_events.insert(VO_EP1_EYE_RECOVERED);
             if self.save.mark_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED) {
                 repairs += 1;
             }
@@ -6949,6 +7069,26 @@ impl EarlyCampaignController {
             if !matches!(self.barge_gate_hack_state, BargeGateHackState::Opened) {
                 self.barge_gate_hack_state = BargeGateHackState::Opened;
                 repairs += 1;
+            }
+            if self.blind_exit_stage != BlindExitStage::Done
+                || self.crevasse_container_hack_elapsed_sec.is_some()
+                || !self.claptrap_exit_route_started
+            {
+                self.blind_exit_stage = BlindExitStage::Done;
+                self.crevasse_container_hack_elapsed_sec = None;
+                self.claptrap_exit_route_started = true;
+                repairs += 1;
+            }
+            for ev in [
+                VO_EP1_EYE_RETURNED,
+                VO_EP1_BARGE_APPROACH,
+                VO_EP1_BARGE_LOCKED,
+                VO_EP1_BARGE_HACKING,
+                VO_EP1_BARGE_ANGEL_HELP,
+                VO_EP1_BARGE_GRANTED,
+                VO_EP1_BARGE_OPENED,
+            ] {
+                self.emitted_one_shot_vo_events.insert(ev);
             }
             doors.unlock_by_tag("windshear_exit_gate");
             let _ = doors.set_open_by_tag("windshear_exit_gate", true);
