@@ -5310,6 +5310,193 @@ pub struct StoryActorSm3Stats {
     pub active_fallback_instances: usize,
 }
 
+/// Exact reason a [`StoryActorLayer`] skeletal draw section remained on fallback [`SkinnedMesh`]
+/// instead of binding a compiled BL2 `FGPUSkinVertexFactory` [`Sm3SkinnedRuntime`] pipeline
+/// (`UNVERIFIED` host diagnostic).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StoryActorSm3SectionFallbackReason {
+    /// Host-appended synthetic `Claptrap_AntennaBeacon_Emissive` octahedron (no cooked BL2
+    /// `RefShaderCache` material or shader exists for this synthetic section).
+    SyntheticAntennaBeacon,
+    /// No [`StoryActorSm3MaterialBundle`] was ingested for this archetype.
+    MissingMaterialBundle,
+    /// The ingested [`StoryActorSm3MaterialBundle`] had no resolved `Sm3MaterialData` for this
+    /// section's material slot.
+    MissingSlotMaterialData,
+    /// `Sm3MaterialData` was present, but [`Sm3SkinnedRuntime::build`] did not bind the section
+    /// (e.g. absent from `RefShaderCache`, incompatible vertex factory, or shader compile/limit
+    /// rejection).
+    UnboundInShaderCache,
+    /// Template mesh failed strict SM3 GPU-skinning pre-checks (empty mesh, `bone_count == 0`,
+    /// `bone_count > MAX_BONES`, out-of-range vertex/bone index, >4 influences, or non-finite
+    /// vertex/normal/UV/weight data).
+    InvalidMeshOrBoneLimit,
+    /// SM3 binding has not been attempted yet (e.g. `sm3_enabled == false`, no
+    /// `Sm3ShaderLibrary` available, or no renderer-backed prepare/bind pass has run).
+    BuildNotAttempted,
+}
+
+/// Per-section SM3 binding outcome and fallback reason for one [`StoryActorArchetype`]
+/// (`UNVERIFIED` host diagnostic).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoryActorSm3SectionDiagnostic {
+    pub section_index: usize,
+    pub material_slot: usize,
+    pub material_name: String,
+    pub is_sm3_bound: bool,
+    pub fallback_reason: Option<StoryActorSm3SectionFallbackReason>,
+}
+
+/// Per-archetype SM3 binding summary, decoded texture count, and per-section diagnostics
+/// (`UNVERIFIED` host diagnostic).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoryActorSm3ArchetypeDiagnostic {
+    pub archetype: StoryActorArchetype,
+    pub has_material_bundle: bool,
+    pub has_sm3_template: bool,
+    pub decoded_texture_count: usize,
+    pub bound_sections: usize,
+    pub total_sections: usize,
+    pub gpu_skin_vf_sections: usize,
+    pub fallback_sections: usize,
+    pub sections: Vec<StoryActorSm3SectionDiagnostic>,
+}
+
+fn validate_story_actor_sm3_mesh(mesh: &SkeletalMesh, normals: &[[f32; 3]]) -> Option<(u32, u32)> {
+    let bone_count = mesh.bones.len();
+    if bone_count == 0
+        || bone_count > MAX_BONES
+        || mesh.vertices.is_empty()
+        || mesh.indices.is_empty()
+        || normals.len() != mesh.vertices.len()
+    {
+        return None;
+    }
+    let vertex_count = u32::try_from(mesh.vertices.len()).ok()?;
+    let index_count = u32::try_from(mesh.indices.len()).ok()?;
+    if mesh.indices.iter().any(|&i| i >= vertex_count) {
+        return None;
+    }
+    for (v, n) in mesh.vertices.iter().zip(normals) {
+        if !v.position.iter().all(|c| c.is_finite())
+            || !n.iter().all(|c| c.is_finite())
+            || !v.uv.iter().all(|c| c.is_finite())
+            || !v.uv1.iter().all(|c| c.is_finite())
+            || v.influences.len() > 4
+            || v.influences
+                .iter()
+                .any(|inf| inf.bone >= bone_count || !inf.weight.is_finite())
+        {
+            return None;
+        }
+    }
+    Some((vertex_count, index_count))
+}
+
+fn collect_story_actor_sm3_raw_sections(
+    mesh: &SkeletalMesh,
+    index_count: u32,
+) -> Vec<(usize, usize, std::ops::Range<u32>)> {
+    if mesh.sections.is_empty() {
+        return vec![(0, 0, 0..index_count)];
+    }
+    mesh.sections
+        .iter()
+        .enumerate()
+        .filter_map(|(si, sec)| {
+            let start = u32::try_from(sec.first_index).ok()?;
+            let tris = u32::try_from(sec.triangle_count).ok()?;
+            let end = start.checked_add(tris.checked_mul(3)?)?;
+            (end <= index_count && start < end).then_some((si, sec.material, start..end))
+        })
+        .collect()
+}
+
+/// Validates a bone palette and placement matrix before uploading to [`StoryActorLayer`]'s SM3
+/// compute-skinning buffers (`UNVERIFIED` host guard).
+pub fn story_sm3_palette_and_place_valid(
+    bone_count: usize,
+    vertex_count: u32,
+    palette: &[Mat4],
+    place: &Mat4,
+) -> bool {
+    bone_count > 0
+        && bone_count <= MAX_BONES
+        && palette.len() == bone_count
+        && vertex_count > 0
+        && place.is_finite()
+        && palette.iter().all(Mat4::is_finite)
+}
+
+/// Pure-CPU diagnostic evaluating whether a [`SkeletalMesh`] and optional
+/// [`StoryActorSm3MaterialBundle`] pass strict SM3 GPU-skinning pre-checks and classifying every
+/// section's pre-bind status (`UNVERIFIED` host diagnostic).
+pub fn diagnose_story_actor_sm3_mesh_and_bundle(
+    archetype: StoryActorArchetype,
+    mesh: &SkeletalMesh,
+    normals: &[[f32; 3]],
+    bundle: Option<&StoryActorSm3MaterialBundle>,
+) -> StoryActorSm3ArchetypeDiagnostic {
+    let has_material_bundle = bundle.is_some();
+    let decoded_texture_count = bundle.map_or(0, |b| b.texture_cache.len());
+    let mesh_valid = validate_story_actor_sm3_mesh(mesh, normals);
+    let raw_sections: Vec<(usize, usize)> = if let Some((_, index_count)) = mesh_valid {
+        collect_story_actor_sm3_raw_sections(mesh, index_count)
+            .into_iter()
+            .map(|(si, mat_slot, _)| (si, mat_slot))
+            .collect()
+    } else if mesh.sections.is_empty() {
+        vec![(0, 0)]
+    } else {
+        mesh.sections
+            .iter()
+            .enumerate()
+            .map(|(si, sec)| (si, sec.material))
+            .collect()
+    };
+
+    let mut sections = Vec::with_capacity(raw_sections.len());
+    for (si, mat_slot) in raw_sections {
+        let material_name = mesh
+            .materials
+            .get(mat_slot)
+            .cloned()
+            .unwrap_or_default();
+        let reason = if material_name == CLAPTRAP_ANTENNA_BEACON_MAT {
+            StoryActorSm3SectionFallbackReason::SyntheticAntennaBeacon
+        } else if mesh_valid.is_none() {
+            StoryActorSm3SectionFallbackReason::InvalidMeshOrBoneLimit
+        } else if let Some(b) = bundle {
+            if b.slot_sm3.get(mat_slot).and_then(Option::as_ref).is_some() {
+                StoryActorSm3SectionFallbackReason::BuildNotAttempted
+            } else {
+                StoryActorSm3SectionFallbackReason::MissingSlotMaterialData
+            }
+        } else {
+            StoryActorSm3SectionFallbackReason::MissingMaterialBundle
+        };
+        sections.push(StoryActorSm3SectionDiagnostic {
+            section_index: si,
+            material_slot: mat_slot,
+            material_name,
+            is_sm3_bound: false,
+            fallback_reason: Some(reason),
+        });
+    }
+    let total_sections = sections.len();
+    StoryActorSm3ArchetypeDiagnostic {
+        archetype,
+        has_material_bundle,
+        has_sm3_template: false,
+        decoded_texture_count,
+        bound_sections: 0,
+        total_sections,
+        gpu_skin_vf_sections: 0,
+        fallback_sections: total_sections,
+        sections,
+    }
+}
+
 fn sm3_mat_path_is_head_or_face(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     lower.contains("head") || lower.contains("face")
@@ -5868,8 +6055,11 @@ impl StorySm3SkinCompute {
 
 struct StorySm3SectionDraw {
     section_index: usize,
+    material_slot: usize,
+    material_name: String,
     index_range: std::ops::Range<u32>,
     is_sm3_bound: bool,
+    fallback_reason: Option<StoryActorSm3SectionFallbackReason>,
 }
 
 struct StoryActorSm3TemplateGpu {
@@ -5964,11 +6154,7 @@ impl StorySm3InstanceSlot {
         palette: &[Mat4],
         place: &Mat4,
     ) -> bool {
-        if palette.len() != bone_count
-            || vertex_count == 0
-            || !place.is_finite()
-            || !palette.iter().all(Mat4::is_finite)
-        {
+        if !story_sm3_palette_and_place_valid(bone_count, vertex_count, palette, place) {
             return false;
         }
         let mut pal_bytes = Vec::with_capacity(bone_count * 64);
@@ -6230,47 +6416,8 @@ where
     use wgpu::util::DeviceExt as _;
     let mesh = &template.mesh;
     let bone_count = mesh.bones.len();
-    if bone_count == 0
-        || bone_count > MAX_BONES
-        || mesh.vertices.is_empty()
-        || mesh.indices.is_empty()
-        || template.normals.len() != mesh.vertices.len()
-    {
-        return None;
-    }
-    let vertex_count = u32::try_from(mesh.vertices.len()).ok()?;
-    let index_count = u32::try_from(mesh.indices.len()).ok()?;
-    if mesh.indices.iter().any(|&i| i >= vertex_count) {
-        return None;
-    }
-    for (v, n) in mesh.vertices.iter().zip(&template.normals) {
-        if !v.position.iter().all(|c| c.is_finite())
-            || !n.iter().all(|c| c.is_finite())
-            || !v.uv.iter().all(|c| c.is_finite())
-            || !v.uv1.iter().all(|c| c.is_finite())
-            || v.influences.len() > 4
-            || v.influences
-                .iter()
-                .any(|inf| inf.bone >= bone_count || !inf.weight.is_finite())
-        {
-            return None;
-        }
-    }
-
-    let raw_sections: Vec<(usize, usize, std::ops::Range<u32>)> = if mesh.sections.is_empty() {
-        vec![(0, 0, 0..index_count)]
-    } else {
-        mesh.sections
-            .iter()
-            .enumerate()
-            .filter_map(|(si, sec)| {
-                let start = u32::try_from(sec.first_index).ok()?;
-                let tris = u32::try_from(sec.triangle_count).ok()?;
-                let end = start.checked_add(tris.checked_mul(3)?)?;
-                (end <= index_count && start < end).then_some((si, sec.material, start..end))
-            })
-            .collect()
-    };
+    let (vertex_count, index_count) = validate_story_actor_sm3_mesh(mesh, &template.normals)?;
+    let raw_sections = collect_story_actor_sm3_raw_sections(mesh, index_count);
     if raw_sections.is_empty() {
         return None;
     }
@@ -6307,10 +6454,23 @@ where
     for &(si, mat_slot, ref range) in &raw_sections {
         let is_sm3_bound = runtime.has_section(si);
         any_section_bound |= is_sm3_bound;
+        let material_name = mesh.materials.get(mat_slot).cloned().unwrap_or_default();
+        let fallback_reason = if is_sm3_bound {
+            None
+        } else if material_name == CLAPTRAP_ANTENNA_BEACON_MAT {
+            Some(StoryActorSm3SectionFallbackReason::SyntheticAntennaBeacon)
+        } else if bundle.slot_sm3.get(mat_slot).and_then(Option::as_ref).is_none() {
+            Some(StoryActorSm3SectionFallbackReason::MissingSlotMaterialData)
+        } else {
+            Some(StoryActorSm3SectionFallbackReason::UnboundInShaderCache)
+        };
         sections.push(StorySm3SectionDraw {
             section_index: si,
+            material_slot: mat_slot,
+            material_name,
             index_range: range.clone(),
             is_sm3_bound,
+            fallback_reason,
         });
         if !is_sm3_bound {
             let tri_count = (range.end.saturating_sub(range.start) / 3) as usize;
@@ -6585,6 +6745,69 @@ impl StoryActorLayer {
             stats.fallback_sections += tpl.runtime.stats.fallback_sections;
         }
         stats
+    }
+
+    /// Returns detailed per-section SM3 binding and fallback-reason diagnostics for one loaded
+    /// `archetype`, or `None` if `archetype` has not been loaded into this layer (`UNVERIFIED`).
+    pub fn sm3_archetype_diagnostic(
+        &self,
+        archetype: StoryActorArchetype,
+    ) -> Option<StoryActorSm3ArchetypeDiagnostic> {
+        let template = self.templates.get(&archetype)?;
+        let bundle = self.sm3_material_bundles.get(&archetype);
+        let decoded_texture_count = bundle.map_or(0, |b| b.texture_cache.len());
+        if let Some(sm3_tpl) = self.sm3_templates.get(&archetype) {
+            let sections: Vec<StoryActorSm3SectionDiagnostic> = sm3_tpl
+                .sections
+                .iter()
+                .map(|sec| StoryActorSm3SectionDiagnostic {
+                    section_index: sec.section_index,
+                    material_slot: sec.material_slot,
+                    material_name: sec.material_name.clone(),
+                    is_sm3_bound: sec.is_sm3_bound,
+                    fallback_reason: sec.fallback_reason,
+                })
+                .collect();
+            return Some(StoryActorSm3ArchetypeDiagnostic {
+                archetype,
+                has_material_bundle: bundle.is_some(),
+                has_sm3_template: true,
+                decoded_texture_count,
+                bound_sections: sm3_tpl.runtime.stats.bound_sections,
+                total_sections: sm3_tpl.runtime.stats.total_sections,
+                gpu_skin_vf_sections: sm3_tpl.runtime.stats.gpu_skin_vf_sections,
+                fallback_sections: sm3_tpl.runtime.stats.fallback_sections,
+                sections,
+            });
+        }
+
+        let mut diag = diagnose_story_actor_sm3_mesh_and_bundle(
+            archetype,
+            &template.mesh,
+            &template.normals,
+            bundle,
+        );
+        if self.sm3_build_attempted.contains(&archetype) {
+            for sec in &mut diag.sections {
+                if sec.fallback_reason
+                    == Some(StoryActorSm3SectionFallbackReason::BuildNotAttempted)
+                {
+                    sec.fallback_reason =
+                        Some(StoryActorSm3SectionFallbackReason::UnboundInShaderCache);
+                }
+            }
+        }
+        Some(diag)
+    }
+
+    /// Returns detailed per-section SM3 binding and fallback-reason diagnostics for every loaded
+    /// archetype in deterministic order (`UNVERIFIED`).
+    pub fn sm3_archetype_diagnostics(&self) -> Vec<StoryActorSm3ArchetypeDiagnostic> {
+        self.templates
+            .keys()
+            .copied()
+            .filter_map(|arch| self.sm3_archetype_diagnostic(arch))
+            .collect()
     }
 
     /// Number of active instances drawn via [`Sm3SkinnedRuntime`] on the current frame.
