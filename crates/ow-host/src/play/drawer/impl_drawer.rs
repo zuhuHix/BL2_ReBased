@@ -142,6 +142,12 @@ impl Drawer for PlayDrawer {
         renderer
             .post_process_mut()
             .set_world_dof_and_bloom_from_settings(&pp);
+        // Wave 9C (#1338): forward cooked `SceneLights::light_shafts` into `PostProcessPass`
+        // (clearing cleanly to disabled defaults on maps without light shafts).
+        let initial_light_shafts = self.active_scene_light_shafts().unwrap_or_default();
+        renderer
+            .post_process_mut()
+            .set_light_shafts(initial_light_shafts);
         // Load & upload cooked `Common_Textures.Gray.Vignette_Gray` from installed `Startup.upk`
         // (gracefully falling back to the analytic 256x128 vignette on synthetic/missing installs).
         if let Some(cooked_dir) = self.cooked.as_deref()
@@ -210,6 +216,13 @@ impl Drawer for PlayDrawer {
             if !self.dynamic_lights.is_empty() {
                 let _ = bsp.set_dynamic_lights_capped(queue, &self.dynamic_lights, initial_light_cap);
             }
+            // Wave 9C (#1334): bind SceneRenderer's real-time directional sun shadow map onto
+            // `BspRenderer` so indoor/outdoor BSP walls & floors receive live sun shadows.
+            bsp.set_directional_shadow_map(
+                device,
+                renderer.directional_shadow_view(),
+                renderer.directional_shadow_sampler(),
+            );
             let count = bsp.batch_count();
             let tris = bsp.triangle_count();
             self.bsp_renderer = Some(bsp);
@@ -1126,6 +1139,14 @@ impl Drawer for PlayDrawer {
                 }
                 if cue.is_npc_voice() {
                     let _ = audio.try_play_npc_voice(cue, now_s, listener_pos);
+                } else if cue == PlayAudioCue::WeaponDryFire {
+                    let family = snapshot
+                        .loadout_hud
+                        .as_ref()
+                        .map(|h| h.weapon_family)
+                        .or_else(|| self.weapons.as_ref().map(LoadoutVisuals::active_family))
+                        .unwrap_or(WeaponFamily::Pistol);
+                    let _ = audio.trigger_weapon_dry_fire(family);
                 } else {
                     let _ = audio.trigger_cue(cue);
                 }
@@ -1323,6 +1344,10 @@ impl Drawer for PlayDrawer {
                 |w| w.active_muzzle_world(&view),
             )
         });
+        // Wave 9C (#1340): alternating L/R snow footprints on live Snow footsteps + weapon
+        // shell casing ejection & sustained-burst barrel heat smoke (`UNVERIFIED` host pacing).
+        let _ = self.step_live_player_snow_footprints(snapshot, clamped_vfx_dt);
+        let _ = self.step_live_weapon_casing_and_heat_vfx(snapshot, active_muzzle, clamped_vfx_dt);
         if clamped_vfx_dt > 0.0 {
             self.transient_lights.step(clamped_vfx_dt);
         }
@@ -3135,6 +3160,11 @@ impl Drawer for PlayDrawer {
                     .as_ref()
                     .is_some_and(WindowedUiLayer::is_bl2_minimap_ready);
                 let has_wd3_scope = !bl2_scope_ready && effective_scope_overlay.is_some();
+                let elemental_fx_state = if !boss_card_active && self.down_phase == DownPhase::Alive {
+                    self.build_elemental_screen_fx_state()
+                } else {
+                    crate::down::ElementalScreenFxState::inactive()
+                };
                 if has_wd3_scope
                     || (!bl2_minimap_ready && self.minimap.is_some())
                     || self.hitmarker.is_some()
@@ -3142,8 +3172,12 @@ impl Drawer for PlayDrawer {
                     || !self.xp_popups.is_empty()
                     || self.level_up_banner.is_some()
                     || self.boss_intro_card.is_some()
+                    || elemental_fx_state.is_active()
                 {
                     let mut wd3 = OverlayRenderer::new();
+                    if elemental_fx_state.is_active() {
+                        wd3.push_elemental_screen_fx(size, &elemental_fx_state);
+                    }
                     if !bl2_scope_ready
                         && let Some(ref scope) = effective_scope_overlay
                     {

@@ -1,5 +1,43 @@
 use super::*;
 
+use std::sync::{Mutex, OnceLock};
+
+/// Maximum spatial enemy combat bark SFX events forwarded per fixed simulation tick (`UNVERIFIED`).
+const MAX_COMBAT_BARKS_PER_TICK: usize = 4;
+/// Maximum tracked entries in the Wave 9C per-world / per-bridge side channels (`UNVERIFIED`).
+const MAX_WAVE9C_WORLD_SIDE_ENTRIES: usize = 64;
+
+static BRIDGED_ELEMENTAL_SCREEN_FX: OnceLock<
+    Mutex<BTreeMap<usize, crate::down::ElementalScreenFxState>>,
+> = OnceLock::new();
+
+static LAST_DRY_FIRE_CLICK_COUNTS: OnceLock<Mutex<BTreeMap<usize, u64>>> = OnceLock::new();
+
+pub(in crate::play) fn publish_bridged_elemental_screen_fx(
+    bridge: &ActionBridge,
+    fx: crate::down::ElementalScreenFxState,
+) {
+    let key = wave5_bridge_key(bridge);
+    let map = BRIDGED_ELEMENTAL_SCREEN_FX.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        if !guard.contains_key(&key) && guard.len() >= MAX_WAVE9C_WORLD_SIDE_ENTRIES
+            && let Some(&oldest) = guard.keys().next()
+        {
+            guard.remove(&oldest);
+        }
+        guard.insert(key, fx.sanitized());
+    }
+}
+
+pub(in crate::play) fn read_bridged_elemental_screen_fx(
+    bridge: &ActionBridge,
+) -> Option<crate::down::ElementalScreenFxState> {
+    let key = wave5_bridge_key(bridge);
+    let map = BRIDGED_ELEMENTAL_SCREEN_FX.get()?;
+    let guard = map.lock().ok()?;
+    guard.get(&key).copied()
+}
+
 impl PlayWorld {
     /// The pawn `mover` in `world`; driven by `script` when given, else by [`HostCommand::Play`] messages.
     pub fn new(world: CollisionWorld, mover: Mover, script: Option<Vec<Segment>>, stats: Rc<RefCell<PlayStats>>) -> PlayWorld {
@@ -900,7 +938,11 @@ impl PlayWorld {
             }
             self.last_travel_station = clean.clone();
             let zone_profile = map_zone_profile_for(&clean);
-            self.vehicles = VehicleWorldManager::for_map(&clean, zone_profile.supports_vehicles);
+            self.vehicles = VehicleWorldManager::for_map_with_cooked_dir(
+                &clean,
+                zone_profile.supports_vehicles,
+                self.cooked_dir.as_deref(),
+            );
             let arrival_toasts = self.campaign_missions.record_map_arrival(&clean);
             if let Some(toast) = arrival_toasts.last() {
                 self.set_status_toast(toast.clone());
@@ -2056,6 +2098,13 @@ impl PlayWorld {
                 }
                 StoryAttackKind::IncendiaryFlame => {
                     self.push_audio_cue(PlayAudioCue::EnemyHit);
+                    self.host_down
+                        .combat_feedback_mut()
+                        .notify_elemental_affliction(
+                            crate::down::ScreenFeedbackElement::Fire,
+                            0.85,
+                            None,
+                        );
                     let shake_origin = if attacker_pos.iter().all(|c| c.is_finite()) {
                         attacker_pos
                     } else {
@@ -3197,6 +3246,220 @@ impl PlayWorld {
             }
         }
         self.angel_vog.tick(dt_sec);
+        // Wave 9C (#1333, #1335, #1336): drain & forward spatialized enemy combat barks,
+        // emit rising-edge WeaponDryFire cues from ReticleFeedbackState, and publish live
+        // ElementalScreenFxState + Maya Phaselock edge pulse across ActionBridge.
+        let _ = self.drain_and_forward_director_combat_barks();
+        let _ = self.sync_reticle_dry_fire_audio();
+        let _ = self.sync_and_publish_elemental_screen_fx();
+    }
+
+    /// Maps a throttled [`crate::ai::EnemyCombatBarkEvent`] onto a bounded spatialized Wwise
+    /// [`crate::early_campaign::StoryWorldSfxEvent`] (rejecting non-finite coordinates cleanly;
+    /// Wave 9C `#1333`, **UNVERIFIED** host audio routing).
+    pub fn combat_bark_to_world_sfx(
+        bark: &crate::ai::EnemyCombatBarkEvent,
+    ) -> Option<crate::early_campaign::StoryWorldSfxEvent> {
+        use crate::ai::{EnemyBarkPriority, EnemyBarkVoiceProfile, EnemyCombatBarkKind};
+        if !bark.position_uu.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        let event_name: &'static str = match (bark.voice_profile, bark.kind) {
+            (
+                EnemyBarkVoiceProfile::BullymongMonglet
+                | EnemyBarkVoiceProfile::BullymongAdult
+                | EnemyBarkVoiceProfile::BossKnuckleDragger
+                | EnemyBarkVoiceProfile::Skag,
+                EnemyCombatBarkKind::DeathCry,
+            ) => "Ak_Play_Mon_BMong_Vox_Death",
+            (
+                EnemyBarkVoiceProfile::BullymongMonglet
+                | EnemyBarkVoiceProfile::BullymongAdult
+                | EnemyBarkVoiceProfile::BossKnuckleDragger
+                | EnemyBarkVoiceProfile::Skag,
+                _,
+            ) => crate::audio::cues::BULLYMONG_ROAR_SFX,
+            (
+                EnemyBarkVoiceProfile::LoaderBot | EnemyBarkVoiceProfile::BanditTechnical,
+                EnemyCombatBarkKind::DeathCry,
+            ) => "Ak_Play_Mon_Loader_Death_Impact",
+            (_, EnemyCombatBarkKind::ThrowingGrenade) => "Ak_Play_Mon_Loader_Grenade_Throw",
+            (
+                EnemyBarkVoiceProfile::LoaderBot | EnemyBarkVoiceProfile::BanditTechnical,
+                _,
+            ) => "Ak_Play_Mon_Loader_Damage_Critical",
+            (_, EnemyCombatBarkKind::DeathCry) => {
+                "Ak_Play_FX_Death_and_Dying_Materialization_3D"
+            }
+            (_, EnemyCombatBarkKind::BossPhaseShift) => crate::audio::cues::BULLYMONG_ROAR_SFX,
+            (_, EnemyCombatBarkKind::AggroSpotted | EnemyCombatBarkKind::MeleeCharge) => {
+                crate::audio::cues::BULLYMONG_ROAR_SFX
+            }
+            (_, EnemyCombatBarkKind::TakingFire | EnemyCombatBarkKind::Reloading) => {
+                "Ak_Play_Mon_Loader_Damage_Critical"
+            }
+        };
+        let gain = match bark.priority {
+            EnemyBarkPriority::Boss => 0.92,
+            EnemyBarkPriority::Urgent => 0.84,
+            EnemyBarkPriority::Tactical => 0.72,
+            EnemyBarkPriority::Ambient => 0.58,
+        };
+        let max_distance_uu = if bark.max_audible_distance_uu.is_finite()
+            && bark.max_audible_distance_uu > 0.0
+        {
+            bark.max_audible_distance_uu.clamp(400.0, 5_000.0)
+        } else {
+            crate::ai::STANDARD_BARK_MAX_DISTANCE_UU
+        };
+        Some(crate::early_campaign::StoryWorldSfxEvent {
+            event_name,
+            position_uu: bark.position_uu,
+            gain,
+            max_distance_uu,
+        })
+    }
+
+    /// Forwards a batch of [`crate::ai::EnemyCombatBarkEvent`]s into spatialized world vocal SFX
+    /// triggers, prioritizing highest-tier callouts, strictly bounding per-tick volume to
+    /// `MAX_COMBAT_BARKS_PER_TICK`, and deduplicating same-tick co-located events (Wave 9C `#1333`;
+    /// **UNVERIFIED**).
+    pub fn forward_combat_bark_events(
+        &mut self,
+        barks: &[crate::ai::EnemyCombatBarkEvent],
+    ) -> usize {
+        if barks.is_empty() {
+            return 0;
+        }
+        let mut ordered: Vec<&crate::ai::EnemyCombatBarkEvent> = barks.iter().collect();
+        ordered.sort_by(|a, b| b.priority.cmp(&a.priority));
+        let mut emitted = 0usize;
+        for bark in ordered {
+            if emitted >= MAX_COMBAT_BARKS_PER_TICK {
+                break;
+            }
+            let Some(sfx) = Self::combat_bark_to_world_sfx(bark) else {
+                continue;
+            };
+            let duplicate = self.pending_world_sfx_events.iter().any(|existing| {
+                if !existing.event_name.eq_ignore_ascii_case(sfx.event_name) {
+                    return false;
+                }
+                let dx = existing.position_uu[0] - sfx.position_uu[0];
+                let dy = existing.position_uu[1] - sfx.position_uu[1];
+                let dz = existing.position_uu[2] - sfx.position_uu[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                d2.is_finite() && d2 <= 32.0 * 32.0
+            });
+            if duplicate {
+                continue;
+            }
+            self.pending_world_sfx_events.push(sfx);
+            emitted += 1;
+        }
+        emitted
+    }
+
+    /// Drains any queued enemy combat vocal barks from `self.world_encounters` and forwards them
+    /// into spatialized vocal SFX triggers on `self.pending_world_sfx_events` (Wave 9C `#1333`;
+    /// **UNVERIFIED**).
+    pub fn drain_and_forward_director_combat_barks(&mut self) -> usize {
+        let Some(barks) = self
+            .world_encounters
+            .as_mut()
+            .map(WorldEncounterDirector::drain_pending_combat_barks)
+        else {
+            return 0;
+        };
+        self.forward_combat_bark_events(&barks)
+    }
+
+    /// Checks `ReticleFeedbackState::dry_fire_clicked` rising edges on `self.gun` and forwards
+    /// each fresh empty-magazine trigger pull once into `PlayAudioCue::WeaponDryFire` without
+    /// spamming while the trigger stays held (Wave 9C `#1335`; **UNVERIFIED**).
+    pub fn sync_reticle_dry_fire_audio(&mut self) -> bool {
+        let reticle = self.gun.reticle_feedback_with_ads(&self.ads_state);
+        let click_count = self.gun.dry_fire_click_count();
+        let key = Rc::as_ptr(&self.stats) as usize;
+        let map = LAST_DRY_FIRE_CLICK_COUNTS.get_or_init(|| Mutex::new(BTreeMap::new()));
+        let mut rising_edge = false;
+        if let Ok(mut guard) = map.lock() {
+            if !guard.contains_key(&key) && guard.len() >= MAX_WAVE9C_WORLD_SIDE_ENTRIES
+                && let Some(&oldest) = guard.keys().next()
+            {
+                guard.remove(&oldest);
+            }
+            let prev = guard.get(&key).copied().unwrap_or(0);
+            if click_count < prev {
+                // Weapon swap or fresh gun reset its click counter.
+                guard.insert(key, click_count);
+                rising_edge = reticle.dry_fire_clicked && click_count > 0;
+            } else if click_count > prev {
+                guard.insert(key, click_count);
+                rising_edge = true;
+            }
+        } else {
+            rising_edge = reticle.dry_fire_clicked;
+        }
+        if rising_edge {
+            if !self
+                .pending_extra_audio_cues
+                .contains(&PlayAudioCue::WeaponDryFire)
+            {
+                self.pending_extra_audio_cues
+                    .push(PlayAudioCue::WeaponDryFire);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Synchronizes Maya's live Phaselock active state into [`HostPlayDownRuntime`] and publishes
+    /// the resulting [`crate::down::ElementalScreenFxState`] across [`ActionBridge`] for
+    /// [`PlayDrawer`] overlay composition (Wave 9C `#1336`; **UNVERIFIED**).
+    pub fn sync_and_publish_elemental_screen_fx(&mut self) -> crate::down::ElementalScreenFxState {
+        let (pl_active, pl_rem_frac) = if self.phaselock_play.is_active() {
+            let dur = if self.phaselock_play.duration.is_finite()
+                && self.phaselock_play.duration > 1e-4
+            {
+                self.phaselock_play.duration
+            } else {
+                5.0
+            };
+            (
+                true,
+                Some((self.phaselock_play.active_remaining / dur).clamp(0.0, 1.0)),
+            )
+        } else if self.front_end_menu.selected_class == VaultHunterClass::Siren
+            && self.skill_runtime.phase() == crate::skill_effects::ActionSkillPhase::Active
+        {
+            let rem = self.skill_runtime.active_remaining_sec();
+            (true, Some((rem / 5.0).clamp(0.0, 1.0)))
+        } else if self
+            .last_hud
+            .as_ref()
+            .and_then(|h| h.phaselock.as_ref())
+            .is_some_and(|p| p.active_target.is_some())
+        {
+            (true, Some(1.0))
+        } else {
+            (false, None)
+        };
+        if self.host_down.phase() == DownPhase::Alive {
+            self.host_down
+                .combat_feedback_mut()
+                .set_phaselock_active(pl_active, pl_rem_frac);
+        }
+        let fx = self
+            .host_down
+            .elemental_screen_fx_state()
+            .with_time_sec(self.sim_time_sec)
+            .sanitized();
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            publish_bridged_elemental_screen_fx(bridge, fx);
+        }
+        fx
     }
 
     /// Applies sanitized [`HostUserOptions`] live onto horizontal FOV, respawn speed mode,
@@ -3825,6 +4088,13 @@ impl PlayWorld {
             }
         }
         self.cooked_dir = cooked_dir;
+        if let Some(dir) = self.cooked_dir.as_deref() {
+            let zone_profile = map_zone_profile_for(&self.map_label);
+            if zone_profile.supports_vehicles {
+                self.vehicles =
+                    VehicleWorldManager::for_map_with_cooked_dir(&self.map_label, true, Some(dir));
+            }
+        }
         self
     }
 
@@ -3932,6 +4202,11 @@ impl PlayWorld {
     /// Read-only view of the standalone interactive FFYL / Second Wind / New-U runtime.
     pub fn host_down(&self) -> &HostPlayDownRuntime {
         &self.host_down
+    }
+
+    /// Mutable access to the standalone interactive FFYL / Second Wind / New-U runtime (Wave 9C).
+    pub fn host_down_mut(&mut self) -> &mut HostPlayDownRuntime {
+        &mut self.host_down
     }
 
     /// Configures the horizontal world field of view in degrees at 16:9 (`MIN_FOV_DEG..=MAX_FOV_DEG`, default
