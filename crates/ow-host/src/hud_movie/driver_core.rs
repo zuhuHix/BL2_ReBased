@@ -554,6 +554,57 @@ impl HudViewportLayout {
     }
 }
 
+/// Computed native Scaleform `"objective clip"` sub-clip state (`above`, `below`, `edgeArrow`,
+/// `edgeArrow._rotation`, `objective.optional`) derived from player-relative minimap coordinates
+/// and optional elevation / optionality metadata (`±180 uu` threshold, **UNVERIFIED** live).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MinimapObjectiveClipState {
+    pub above: bool,
+    pub below: bool,
+    pub edge_arrow: bool,
+    pub edge_arrow_rotation_deg: f64,
+    pub optional: bool,
+    pub clamped_x: f64,
+    pub clamped_y: f64,
+}
+
+/// Evaluates native minimap `"objective clip"` sub-clip visibility and edge-arrow rotation from
+/// unclamped yaw-rotated minimap coordinates `(raw_x, raw_y)`, optional vertical delta
+/// `dz_uu = target_z - player_z` (`±MINIMAP_ELEVATION_THRESHOLD_UU` = `±180.0 uu`), and `optional`
+/// flag (**UNVERIFIED** live).
+pub fn compute_minimap_objective_clip_state(
+    raw_x: f64,
+    raw_y: f64,
+    dz_uu: Option<f64>,
+    optional: bool,
+) -> MinimapObjectiveClipState {
+    let finite = raw_x.is_finite() && raw_y.is_finite();
+    let (clamped_x, clamped_y, edge_arrow, edge_arrow_rotation_deg) = if finite {
+        let f = minimap_edge_factor(raw_x, raw_y);
+        let off_radar = (f - 1.0).abs() > 1e-9;
+        if off_radar {
+            let rot = minimap_wrap180(atan2_f64(raw_y, raw_x).to_degrees());
+            (minimap_twip(raw_x * f), minimap_twip(raw_y * f), true, rot)
+        } else {
+            (minimap_twip(raw_x), minimap_twip(raw_y), false, 0.0)
+        }
+    } else {
+        (0.0, 0.0, false, 0.0)
+    };
+    let elev = dz_uu
+        .map(classify_minimap_elevation)
+        .unwrap_or(MinimapElevation::Level);
+    MinimapObjectiveClipState {
+        above: elev == MinimapElevation::Above,
+        below: elev == MinimapElevation::Below,
+        edge_arrow,
+        edge_arrow_rotation_deg,
+        optional,
+        clamped_x,
+        clamped_y,
+    }
+}
+
 impl Bl2HudDriver {
     /// Creates a new driver bound to a loaded `UI_HUD/HUD.swf` [`MovieHandle`].
     pub fn new(movie: MovieHandle) -> Self {
@@ -2223,6 +2274,7 @@ impl Bl2HudDriver {
             state.hud_booted && state.show_minimap,
             state.minimap.as_ref(),
             state.uncovered_fog_blobs.as_ref(),
+            state.world_waypoint.as_ref().is_some_and(|w| w.is_optional),
         )?;
         self.sync_minimap_extra_overlay(
             player,
@@ -2558,6 +2610,7 @@ impl Bl2HudDriver {
         show_minimap: bool,
         minimap: Option<&HudMinimapState>,
         uncovered_fog_blobs: Option<&BTreeSet<String>>,
+        world_waypoint_optional: bool,
     ) -> Result<(), MovieError> {
         if !show_minimap || !self.p1_keys.contains("minimapEcho") {
             return Ok(());
@@ -2659,12 +2712,58 @@ impl Bl2HudDriver {
         }
         self.last_minimap_pose = Some(pose);
 
+        // Precompute unclamped yaw-rotated coordinates for each Objective icon in exact layout order
+        // so `"objective clip"` drives `above`, `below`, `edgeArrow`, `edgeArrow._rotation`, and
+        // `objective.optional` dynamically (`±180 uu` threshold, **UNVERIFIED** live).
+        let px = if mm.player_x.is_finite() { mm.player_x } else { 0.0 };
+        let py = if mm.player_y.is_finite() { mm.player_y } else { 0.0 };
+        let yaw = if mm.yaw_deg.is_finite() { mm.yaw_deg } else { 0.0 };
+        let objective_sources: Vec<(f64, f64, Option<f64>)> = meta
+            .static_icons
+            .iter()
+            .chain(mm.icons.iter())
+            .filter(|icon| icon.kind == HudMinimapIconKind::Objective && icon.x.is_finite() && icon.y.is_finite())
+            .map(|icon| {
+                let ox = (icon.y - py) / MINIMAP_UU_PER_UNIT;
+                let oy = -(icon.x - px) / MINIMAP_UU_PER_UNIT;
+                let (rx, ry) = minimap_turn(ox, oy, yaw);
+                let dz_uu = self.minimap_extra_markers.as_ref().and_then(|extra| {
+                    if !extra.player_z.is_finite() {
+                        return None;
+                    }
+                    extra
+                        .markers
+                        .iter()
+                        .filter(|m| {
+                            m.kind == MinimapExtraMarkerKind::Objective
+                                && m.x.is_finite()
+                                && m.y.is_finite()
+                                && m.z.is_finite()
+                        })
+                        .min_by(|a, b| {
+                            let da = (a.x - icon.x) * (a.x - icon.x) + (a.y - icon.y) * (a.y - icon.y);
+                            let db = (b.x - icon.x) * (b.x - icon.x) + (b.y - icon.y) * (b.y - icon.y);
+                            da.total_cmp(&db)
+                        })
+                        .and_then(|m| {
+                            let dx = m.x - icon.x;
+                            let dy = m.y - icon.y;
+                            (dx * dx + dy * dy <= 250_000.0).then_some(m.z - extra.player_z)
+                        })
+                });
+                (rx, ry, dz_uu)
+            })
+            .collect();
+        let active_wp_optional = world_waypoint_optional;
+        let mut objective_cursor: usize = 0;
+
         let mut seen: BTreeSet<String> = BTreeSet::new();
         let mut added = false;
         for (name, symbol, layer, ix, iy, visible, scale) in layout.icons {
             seen.insert(name.clone());
             let clip = format!("{MM}.{name}");
-            if !self.minimap_attached_icons.contains(&name) {
+            let is_new = !self.minimap_attached_icons.contains(&name);
+            if is_new {
                 let depth = MINIMAP_BASE_DEPTH
                     + layer * MINIMAP_LAYER_DEPTHS
                     + (self.minimap_attached_icons.len() as u32);
@@ -2677,13 +2776,32 @@ impl Bl2HudDriver {
                         AsValue::Number(f64::from(depth)),
                     ],
                 );
-                if symbol == "objective clip" {
-                    for sub in ["above", "below", "edgeArrow", "objective.optional"] {
-                        let _ = self.set_bool(player, &format!("{clip}.{sub}._visible"), false);
-                    }
-                }
                 self.minimap_attached_icons.insert(name.clone());
                 added = true;
+            }
+            if symbol == "objective clip" {
+                let (raw_x, raw_y, dz_uu) = objective_sources
+                    .get(objective_cursor)
+                    .copied()
+                    .unwrap_or((ix, iy, None));
+                let is_optional = active_wp_optional && objective_sources.len() == 1;
+                objective_cursor = objective_cursor.saturating_add(1);
+                let obj_state = compute_minimap_objective_clip_state(raw_x, raw_y, dz_uu, is_optional);
+                let _ = self.set_bool(player, &format!("{clip}.above._visible"), obj_state.above);
+                let _ = self.set_bool(player, &format!("{clip}.below._visible"), obj_state.below);
+                let _ = self.set_bool(player, &format!("{clip}.edgeArrow._visible"), obj_state.edge_arrow);
+                if obj_state.edge_arrow {
+                    let _ = self.set_number(
+                        player,
+                        &format!("{clip}.edgeArrow._rotation"),
+                        obj_state.edge_arrow_rotation_deg,
+                    );
+                }
+                let _ = self.set_bool(
+                    player,
+                    &format!("{clip}.objective.optional._visible"),
+                    obj_state.optional,
+                );
             }
             let prev = self.last_minimap_icons.get(&name).copied();
             if prev.is_none_or(|p| p.0 != visible) {

@@ -1403,6 +1403,88 @@ impl MissionLogController {
         }
     }
 
+    /// Projects this controller's visible missions into a [`MissionRichTabView`] preserving full
+    /// status badges (`TurnIn [?]`, `Available [!]`, `RequiredDone`, `Active`, `Completed`,
+    /// `Failed`), resolved BL2 region divider names, `reward_item` previews, and deduplicated
+    /// `elemental_tags` (`UNVERIFIED`).
+    pub fn to_rich_tab_view(&self) -> MissionRichTabView {
+        let base = self.to_tab_view();
+        let entries = self
+            .visible_missions()
+            .into_iter()
+            .map(|m| {
+                let status_badge = MissionStatusBadge::from_status(m.status);
+                let reward_item = self
+                    .reward_items
+                    .get(&m.id)
+                    .or_else(|| self.reward_items.get(&m.name))
+                    .cloned();
+                let mut elemental_tags = Vec::new();
+                for obj in &m.objectives {
+                    let tag = MissionElementalTag::infer_from_text(&obj.text);
+                    if tag != MissionElementalTag::None && !elemental_tags.contains(&tag) {
+                        elemental_tags.push(tag);
+                    }
+                }
+                if elemental_tags.is_empty() {
+                    let from_summary = MissionElementalTag::infer_from_text(&m.summary);
+                    if from_summary != MissionElementalTag::None {
+                        elemental_tags.push(from_summary);
+                    }
+                }
+                MissionRichEntryView {
+                    base: MissionEntryView {
+                        title: m.name.clone(),
+                        level: m.level.max(1),
+                        completed: m.status == MissionStatus::Complete,
+                        tracked: m.tracked,
+                    },
+                    id: m.id.clone(),
+                    region: lookup_mission_region(m, None).to_string(),
+                    status: m.status,
+                    status_badge,
+                    status_glyph: status_badge.glyph(),
+                    plot: m.plot,
+                    reward_item,
+                    elemental_tags,
+                }
+            })
+            .collect();
+        MissionRichTabView { base, entries }
+    }
+
+    /// Pushes this controller's rich per-mission metadata (`region`, `plot`, `status_override`,
+    /// `turn_in`, `teaser`, and `reward_item`) directly into [`Bl2MissionsDriver`] so the
+    /// Scaleform Mission Log list retains full status badges, true region dividers, and reward
+    /// previews without losing fidelity through [`MissionLogTabView`] (`UNVERIFIED`).
+    pub fn sync_to_driver(&self, driver: &mut Bl2MissionsDriver) {
+        for m in &self.missions {
+            let key = if m.id.is_empty() {
+                m.name.clone()
+            } else {
+                m.id.clone()
+            };
+            let reward_item = self
+                .reward_items
+                .get(&m.id)
+                .or_else(|| self.reward_items.get(&m.name))
+                .cloned();
+            let region = infer_mission_region_for_record(m).map(str::to_string);
+            let turn_in = (!m.turn_in.trim().is_empty()).then(|| m.turn_in.clone());
+            let _ = driver.set_mission_meta(
+                key,
+                Some(MissionExtraMeta {
+                    region,
+                    plot: Some(m.plot),
+                    status_override: Some(m.status),
+                    turn_in,
+                    teaser: m.teaser.clone(),
+                    reward_item,
+                }),
+            );
+        }
+    }
+
     /// Synchronizes this controller's Mission Log view and selected index into `tabs` with zero
     /// revision churn when unchanged (`UNVERIFIED`).
     pub fn sync_to_tab_state(&self, tabs: &mut StatusMenuTabState) -> bool {
@@ -1412,6 +1494,97 @@ impl MissionLogController {
         }
         changed
     }
+}
+
+/// Explicit UI status badge preserved for Mission Log entries without collapsing into
+/// `completed: bool` (`TurnIn [?]`, `Available [!]`, `RequiredDone`, `Active`, `Completed`,
+/// `Failed`; `UNVERIFIED` host projection).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MissionStatusBadge {
+    Available,
+    Active,
+    RequiredDone,
+    TurnIn,
+    Completed,
+    Failed,
+}
+
+impl MissionStatusBadge {
+    /// Maps a [`MissionStatus`] to its explicit [`MissionStatusBadge`].
+    pub const fn from_status(status: MissionStatus) -> Self {
+        match status {
+            MissionStatus::NotStarted => Self::Available,
+            MissionStatus::Active => Self::Active,
+            MissionStatus::RequiredDone => Self::RequiredDone,
+            MissionStatus::TurnIn => Self::TurnIn,
+            MissionStatus::Complete => Self::Completed,
+            MissionStatus::Failed => Self::Failed,
+        }
+    }
+
+    /// Compact glyph matching BL2's Mission Log indicator conventions (`!`, `?`, `*`, etc.;
+    /// `UNVERIFIED` host formatting).
+    pub const fn glyph(self) -> &'static str {
+        match self {
+            Self::Available => "!",
+            Self::TurnIn => "?",
+            Self::RequiredDone => "?",
+            Self::Active => "*",
+            Self::Completed => "✓",
+            Self::Failed => "×",
+        }
+    }
+
+    /// Human-readable status label (`UNVERIFIED`).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Available => "Available",
+            Self::Active => "Active",
+            Self::RequiredDone => "Required Done",
+            Self::TurnIn => "Ready to Turn In",
+            Self::Completed => "Completed",
+            Self::Failed => "Failed",
+        }
+    }
+
+    /// Scaleform icon frame label aligned with [`presentation_for_status`] (`UNVERIFIED`).
+    pub const fn icon_frame(self, plot: bool) -> &'static str {
+        match (self, plot) {
+            (Self::Available, true) => "newMission",
+            (Self::Available, false) => "new",
+            (Self::TurnIn, true) => "turninMission",
+            (Self::TurnIn, false) => "turnin",
+            (Self::Active | Self::RequiredDone, true) => "inprogressMission",
+            (Self::Active | Self::RequiredDone, false) => "inprogress",
+            (Self::Completed, _) => "complete",
+            (Self::Failed, _) => "failed",
+        }
+    }
+}
+
+/// Rich Mission Log entry view extending [`MissionEntryView`] with explicit status badge,
+/// inferred/assigned region, reward item preview, and deduplicated elemental tags without
+/// breaking existing [`MissionLogTabView`] callers (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissionRichEntryView {
+    pub base: MissionEntryView,
+    pub id: String,
+    pub region: String,
+    pub status: MissionStatus,
+    pub status_badge: MissionStatusBadge,
+    pub status_glyph: &'static str,
+    pub plot: bool,
+    pub reward_item: Option<MissionRewardItemPreview>,
+    pub elemental_tags: Vec<MissionElementalTag>,
+}
+
+/// Rich projection of [`MissionLogController`] preserving full mission status badges, regions,
+/// reward item previews, and elemental tags alongside the backwards-compatible
+/// [`MissionLogTabView`] (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissionRichTabView {
+    pub base: MissionLogTabView,
+    pub entries: Vec<MissionRichEntryView>,
 }
 
 /// Mission Log list grouping/sort mode cycled by `[Q] Sort` (`06_real_status_missions.png`
@@ -1563,19 +1736,77 @@ fn mission_row_from_record(m: &MissionRecord, bundle: &MissionLogBundle) -> Miss
     }
 }
 
+/// Infers a canonical BL2 Mission Log region divider name from a map package or mission key
+/// (`Glacial_P` -> `"Windshear Waste"`, `SouthernShelf_P` -> `"Southern Shelf"`,
+/// `Ice_P` -> `"Three Horns - Divide"`, `Sanctuary_P` -> `"Sanctuary"`).
+/// Returns `None` when no known First-Hour map/region token is present (`UNVERIFIED` fallback).
+pub fn infer_mission_region_from_key(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("windshear waste")
+        || lower.contains("windshear_waste")
+        || lower.contains("windshearwaste")
+        || lower.contains("glacial_p")
+    {
+        return Some("Windshear Waste");
+    }
+    if lower.contains("southern shelf")
+        || lower.contains("southern_shelf")
+        || lower.contains("southernshelf_p")
+        || lower.contains("southernshelf")
+    {
+        return Some("Southern Shelf");
+    }
+    if lower.contains("three horns - divide")
+        || lower.contains("three horns divide")
+        || lower.contains("three_horns_divide")
+        || lower.contains("threehorns_divide")
+        || lower.contains("threehornsdivide")
+        || lower.contains("ice_p")
+        || lower.contains("three horns")
+        || lower.contains("three_horns")
+        || lower.contains("threehorns")
+    {
+        return Some("Three Horns - Divide");
+    }
+    if lower.contains("sanctuary_p") {
+        return Some("Sanctuary");
+    }
+    for token in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        match token {
+            "glacial" | "windshear" => return Some("Windshear Waste"),
+            "sanctuary" => return Some("Sanctuary"),
+            "ice" => return Some("Three Horns - Divide"),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Infers the BL2 region divider label for `mission` from its identifier (`id`) and display name
+/// (`name`), returning `None` when genuinely unknown (`UNVERIFIED`).
+pub fn infer_mission_region_for_record(mission: &MissionRecord) -> Option<&'static str> {
+    infer_mission_region_from_key(&mission.id)
+        .or_else(|| infer_mission_region_from_key(&mission.name))
+}
+
 fn lookup_mission_region<'a>(
     mission: &MissionRecord,
     regions: Option<&'a BTreeMap<String, String>>,
 ) -> &'a str {
-    regions
-        .and_then(|map| {
-            map.get(&mission.id)
-                .or_else(|| map.get(&mission.name))
-                .map(String::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or(DEFAULT_MISSION_REGION_LABEL)
+    if let Some(explicit) = regions.and_then(|map| {
+        map.get(&mission.id)
+            .or_else(|| map.get(&mission.name))
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }) {
+        return explicit;
+    }
+    infer_mission_region_for_record(mission).unwrap_or(DEFAULT_MISSION_REGION_LABEL)
 }
 
 /// Groups missions by Region (`Sanctuary` for active/turn-in missions, with turn-in rows first,

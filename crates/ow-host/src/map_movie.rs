@@ -167,6 +167,13 @@ pub fn normalize_zone_title(raw: &str) -> String {
     if trimmed.is_empty() {
         return String::new();
     }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "glacial_p" | "glacial" => return "Windshear Waste".to_string(),
+        "southernshelf_p" | "southernshelf" => return "Southern Shelf".to_string(),
+        "ice_p" => return "Three Horns - Divide".to_string(),
+        "sanctuary_p" | "sanctuary" => return "Sanctuary".to_string(),
+        _ => {}
+    }
     let stripped = if trimmed.len() > 2
         && (trimmed.ends_with("_P") || trimmed.ends_with("_p"))
     {
@@ -503,17 +510,25 @@ pub fn clamp_pan(
 /// (`docs/verification/MAP_SCREEN.md` & `tools/hud_overlay/map.js::LANDMARK_FRAMES`; `UNVERIFIED`).
 pub fn landmark_frame_for_kind(kind: &str) -> Option<&'static str> {
     match kind.trim().to_ascii_lowercase().as_str() {
-        "shop" | "vendor" | "gunvendor" | "gun_vendor" | "guns" | "ammovendor" | "ammo_vendor"
-        | "ammo" | "blackmarket" | "black_market" => Some("shop"),
-        "health" | "medvendor" | "med_vendor" => Some("health"),
-        "fasttravel" | "fast_travel" | "rstation" => Some("rstation"),
-        "customize" | "customization" | "quickchange" | "quick_change" => Some("customization"),
-        "leveltravel" | "level_travel" | "leveltransition" | "level_transition" | "transition" => {
-            Some("transition")
-        }
-        "vss" | "catcharide" | "catch_a_ride" | "vehicle_station" | "vehiclestation" => Some("vss"),
+        "shop" | "vendor" | "gunvendor" | "gun_vendor" | "gun_shop" | "weaponvendor"
+        | "weapon_vendor" | "weapons" | "guns" | "vending" | "vendingmachine"
+        | "vending_machine" | "ammovendor" | "ammo_vendor" | "ammo_shop" | "ammo"
+        | "munitions" | "ammunition" | "blackmarket" | "black_market" => Some("shop"),
+        "health" | "medvendor" | "med_vendor" | "healthvendor" | "health_vendor" | "healing"
+        | "meds" | "medkit" => Some("health"),
+        "fasttravel" | "fast_travel" | "fasttravelstation" | "fast_travel_station"
+        | "ftstation" | "ft_station" | "rstation" => Some("rstation"),
+        "customize" | "customization" | "quickchange" | "quick_change"
+        | "quickchangestation" | "quick_change_station" => Some("customization"),
+        "leveltravel" | "level_travel" | "leveltransition" | "level_transition"
+        | "areatransition" | "area_transition" | "zonetransition" | "zone_transition"
+        | "transition" | "portal" | "exit" => Some("transition"),
+        "vss" | "catcharide" | "catch_a_ride" | "catcharidestation" | "catch_a_ride_station"
+        | "car" | "vehicle_station" | "vehiclestation" => Some("vss"),
         "vehicle" => Some("Vehicle"),
-        "bb" | "bountyboard" | "bounty_board" => Some("bb"),
+        "bb" | "bountyboard" | "bounty_board" | "bounty" | "missionboard" | "mission_board" => {
+            Some("bb")
+        }
         "newu" | "new_u" => Some("newu"),
         "customwaypoint" | "custom_waypoint" | "customobjective" | "waypoint" => {
             Some(CUSTOM_WAYPOINT_LANDMARK_FRAME)
@@ -521,11 +536,10 @@ pub fn landmark_frame_for_kind(kind: &str) -> Option<&'static str> {
         "areawaypoint" | "area_waypoint" => Some("areaWaypoint"),
         "poi" => Some("poi"),
         "questionmark" => Some("questionmark"),
-        "eligible" | "missionnew" | "mission_new" | "missionavailable" | "mission_available" => {
-            Some("missionNew")
-        }
-        "turnin" | "missionturnin" | "mission_turn_in" | "missioncomplete"
-        | "mission_complete" => Some("missionComplete"),
+        "eligible" | "missionnew" | "mission_new" | "new_mission" | "missionavailable"
+        | "mission_available" | "available" | "undiscovered" => Some("missionNew"),
+        "turnin" | "turn_in" | "missionturnin" | "mission_turn_in" | "mission_turnin"
+        | "missioncomplete" | "mission_complete" | "ready_to_turn_in" => Some("missionComplete"),
         "objective" | "missionwaypoint" | "mission_waypoint" | "bossarena" | "boss_arena" => {
             Some("objective")
         }
@@ -699,27 +713,37 @@ impl MapPoiKind {
     /// Parses a runtime landmark kind string into a [`MapPoiKind`] (`UNVERIFIED`).
     pub fn from_kind_str(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "fasttravel" | "fast_travel" | "rstation" => Some(MapPoiKind::FastTravel),
-            "quickchange" | "quick_change" | "customize" | "customization" => {
-                Some(MapPoiKind::QuickChange)
-            }
+            "fasttravel" | "fast_travel" | "fasttravelstation" | "fast_travel_station"
+            | "ftstation" | "ft_station" | "rstation" => Some(MapPoiKind::FastTravel),
+            "quickchange" | "quick_change" | "quickchangestation" | "quick_change_station"
+            | "customize" | "customization" => Some(MapPoiKind::QuickChange),
             "newu" | "new_u" => Some(MapPoiKind::NewU),
-            "catcharide" | "catch_a_ride" | "vss" | "vehicle_station" | "vehiclestation" => {
-                Some(MapPoiKind::CatchARide)
+            "catcharide" | "catch_a_ride" | "catcharidestation" | "catch_a_ride_station"
+            | "car" | "vss" | "vehicle_station" | "vehiclestation" => Some(MapPoiKind::CatchARide),
+            "gunvendor" | "gun_vendor" | "gun_shop" | "weaponvendor" | "weapon_vendor"
+            | "weapons" | "guns" | "vending" | "vendingmachine" | "vending_machine" | "shop"
+            | "vendor" => Some(MapPoiKind::GunVendor),
+            "medvendor" | "med_vendor" | "healthvendor" | "health_vendor" | "healing" | "meds"
+            | "medkit" | "health" => Some(MapPoiKind::MedVendor),
+            "ammovendor" | "ammo_vendor" | "ammo_shop" | "ammo" | "munitions" | "ammunition" => {
+                Some(MapPoiKind::AmmoVendor)
             }
-            "gunvendor" | "gun_vendor" | "guns" | "shop" | "vendor" => Some(MapPoiKind::GunVendor),
-            "medvendor" | "med_vendor" | "health" => Some(MapPoiKind::MedVendor),
-            "ammovendor" | "ammo_vendor" | "ammo" => Some(MapPoiKind::AmmoVendor),
             "blackmarket" | "black_market" => Some(MapPoiKind::BlackMarket),
-            "bountyboard" | "bounty_board" | "bb" => Some(MapPoiKind::BountyBoard),
+            "bountyboard" | "bounty_board" | "bounty" | "missionboard" | "mission_board"
+            | "bb" => Some(MapPoiKind::BountyBoard),
             "leveltransition" | "level_transition" | "leveltravel" | "level_travel"
-            | "transition" => Some(MapPoiKind::LevelTransition),
+            | "areatransition" | "area_transition" | "zonetransition" | "zone_transition"
+            | "transition" | "portal" | "exit" => Some(MapPoiKind::LevelTransition),
             "missionavailable" | "mission_available" | "missionnew" | "mission_new"
-            | "eligible" => Some(MapPoiKind::MissionAvailable),
+            | "new_mission" | "available" | "undiscovered" | "eligible" => {
+                Some(MapPoiKind::MissionAvailable)
+            }
             "missionwaypoint" | "mission_waypoint" | "objective" | "areawaypoint"
             | "area_waypoint" => Some(MapPoiKind::MissionWaypoint),
-            "missionturnin" | "mission_turn_in" | "turnin" | "missioncomplete"
-            | "mission_complete" => Some(MapPoiKind::MissionTurnIn),
+            "missionturnin" | "mission_turn_in" | "mission_turnin" | "turnin" | "turn_in"
+            | "missioncomplete" | "mission_complete" | "ready_to_turn_in" => {
+                Some(MapPoiKind::MissionTurnIn)
+            }
             "customwaypoint" | "custom_waypoint" | "customobjective" | "waypoint" => {
                 Some(MapPoiKind::CustomWaypoint)
             }
