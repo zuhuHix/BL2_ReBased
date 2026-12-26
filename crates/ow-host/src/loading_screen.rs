@@ -416,7 +416,20 @@ impl VectorFontFace {
         let Some(glyph) = self.lookup(ch) else {
             return;
         };
-        if canvas_w == 0 || canvas_h == 0 || glyph.segments.is_empty() {
+        if canvas_w == 0
+            || canvas_h == 0
+            || glyph.segments.is_empty()
+            || !origin_x.is_finite()
+            || !baseline_y.is_finite()
+            || !size_px.is_finite()
+            || size_px <= 0.0
+        {
+            return;
+        }
+        let Some(needed_len) = (canvas_w as usize).checked_mul(canvas_h as usize) else {
+            return;
+        };
+        if alpha_mask.len() < needed_len {
             return;
         }
 
@@ -432,7 +445,12 @@ impl VectorFontFace {
             let y0 = baseline_y + seg[1] * size_px;
             let x1 = origin_x + seg[2] * size_px;
             let y1 = baseline_y + seg[3] * size_px;
-            if (y1 - y0).abs() < 1e-5 {
+            if !x0.is_finite()
+                || !y0.is_finite()
+                || !x1.is_finite()
+                || !y1.is_finite()
+                || (y1 - y0).abs() < 1e-5
+            {
                 continue;
             }
             min_x = min_x.min(x0).min(x1);
@@ -441,7 +459,12 @@ impl VectorFontFace {
             max_y = max_y.max(y0).max(y1);
             edges.push([x0, y0, x1, y1]);
         }
-        if edges.is_empty() || !min_x.is_finite() || !min_y.is_finite() {
+        if edges.is_empty()
+            || !min_x.is_finite()
+            || !max_x.is_finite()
+            || !min_y.is_finite()
+            || !max_y.is_finite()
+        {
             return;
         }
 
@@ -758,7 +781,20 @@ impl OverlayCanvas {
         text: &str,
         color: [u8; 4],
     ) {
-        if text.is_empty() {
+        if text.is_empty()
+            || self.width == 0
+            || self.height == 0
+            || !x0.is_finite()
+            || !baseline_y.is_finite()
+            || !size_px.is_finite()
+            || size_px <= 0.0
+        {
+            return;
+        }
+        let Some(scratch_needed) = (self.width as usize).checked_mul(self.height as usize) else {
+            return;
+        };
+        if self.alpha_scratch.len() < scratch_needed {
             return;
         }
         let Some(face) = face else {
@@ -768,6 +804,9 @@ impl OverlayCanvas {
 
         // Determine bounding box for this text run so we only clear/composite the touched region.
         let line_w = face.measure_width(text, size_px);
+        if !line_w.is_finite() {
+            return;
+        }
         let pad = 4i32;
         let bx0 = (x0.floor() as i32 - pad).clamp(0, self.width as i32 - 1);
         let bx1 = ((x0 + line_w).ceil() as i32 + pad).clamp(0, self.width as i32 - 1);
@@ -1946,14 +1985,15 @@ pub fn parse_loading_movie_txt(text: &str) -> LoadingMovieScript {
         {
             let key = p2.trim();
             if !key.is_empty() {
+                let key_bytes = key.as_bytes();
                 let is_tip_key = (start_sec == 0.0 && end_sec == 0.0)
-                    || key.len() >= 4 && key[..4].eq_ignore_ascii_case("tip_");
+                    || (key_bytes.len() >= 4 && key_bytes[..4].eq_ignore_ascii_case(b"tip_"));
                 if is_tip_key {
                     let key_lower = key.to_ascii_lowercase();
                     if seen_keys.insert(key_lower) && script.tip_keys.len() < MAX_LOCALIZED_TIPS {
                         script.tip_keys.push(key.to_string());
                     }
-                } else {
+                } else if script.timed_cues.len() < MAX_LOCALIZED_TIPS.saturating_mul(8) {
                     script.timed_cues.push(MovieCueEntry {
                         start_sec,
                         end_sec: end_sec.max(start_sec),
@@ -2193,7 +2233,10 @@ pub fn find_map_loading_txt(root_or_movies: &Path, map_name: &str) -> Option<Pat
                 let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
                     continue;
                 };
-                if fname.len() <= 4 || !fname[fname.len() - 4..].eq_ignore_ascii_case(".txt") {
+                let fname_bytes = fname.as_bytes();
+                if fname_bytes.len() <= 4
+                    || !fname_bytes[fname_bytes.len() - 4..].eq_ignore_ascii_case(b".txt")
+                {
                     continue;
                 }
                 let stem_no_ext = &fname[..fname.len() - 4];
@@ -5500,6 +5543,9 @@ impl FrontendLegalStage {
         while rem > 1e-4 {
             let dt = rem.min(step);
             let _ = self.player.advance(self.movie, dt);
+            if !self.elapsed_sec.is_finite() {
+                self.elapsed_sec = 0.0;
+            }
             self.elapsed_sec += dt;
             rem -= dt;
         }
@@ -5571,6 +5617,9 @@ impl FrontendLegalStage {
             self.render_size = size;
         }
         let dt_sec = dt.as_secs_f32().clamp(0.0, MAX_ANIM_DT_SEC);
+        if !self.elapsed_sec.is_finite() {
+            self.elapsed_sec = 0.0;
+        }
         self.elapsed_sec += dt_sec;
         if dt_sec > 0.0 {
             let _ = self.player.advance(self.movie, dt_sec);

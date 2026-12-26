@@ -3824,6 +3824,9 @@ impl CharacterSelectStage {
         while rem > 1e-4 {
             let dt = rem.min(step);
             let _ = self.player.advance(self.movie, dt);
+            if !self.elapsed_sec.is_finite() {
+                self.elapsed_sec = 0.0;
+            }
             self.elapsed_sec += f64::from(dt);
             rem -= dt;
         }
@@ -4134,6 +4137,9 @@ impl CharacterSelectStage {
             self.render_size = size;
         }
         let dt_sec = dt.as_secs_f32().clamp(0.0, MAX_DT_SEC);
+        if !self.elapsed_sec.is_finite() {
+            self.elapsed_sec = 0.0;
+        }
         self.elapsed_sec += f64::from(dt_sec);
         if dt_sec > 0.0 {
             let _ = self.player.advance(self.movie, dt_sec);

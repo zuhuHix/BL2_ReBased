@@ -926,6 +926,9 @@ fn bake_master_player_skin(
         .map(|i| linear_to_srgb_u8(i as f32 / LUT_STEPS as f32))
         .collect();
     let to_srgb = |v: f32| -> u8 {
+        if !v.is_finite() {
+            return 0;
+        }
         let idx = (v.clamp(0.0, 1.0) * LUT_STEPS as f32 + 0.5) as usize;
         linear_to_srgb_lut[idx.min(LUT_STEPS)]
     };

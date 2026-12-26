@@ -464,6 +464,9 @@ impl BinkSkipPromptState {
             return;
         }
         let step = dt_sec.min(60.0);
+        if !self.movie_elapsed_sec.is_finite() || self.movie_elapsed_sec < 0.0 {
+            self.movie_elapsed_sec = 0.0;
+        }
         self.movie_elapsed_sec += step;
         if self.prompt_remaining_sec > 0.0 {
             self.prompt_remaining_sec = (self.prompt_remaining_sec - step).max(0.0);
@@ -1254,6 +1257,12 @@ impl StartupIntroState {
         } else {
             0.0
         };
+        if !self.stage_elapsed_sec.is_finite() || self.stage_elapsed_sec < 0.0 {
+            self.stage_elapsed_sec = 0.0;
+        }
+        if !self.total_elapsed_sec.is_finite() || self.total_elapsed_sec < 0.0 {
+            self.total_elapsed_sec = 0.0;
+        }
         self.stage_elapsed_sec += step;
         self.total_elapsed_sec += step;
         self.skip_prompt.tick(step);
