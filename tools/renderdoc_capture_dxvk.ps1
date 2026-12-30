@@ -24,7 +24,7 @@ param(
     [int]$CaptureWaitSeconds = 30,
     [int]$LockWaitSeconds = 600,
     [bool]$IsolateVulkanLayers = $true,
-    [string]$DxvkConfig = 'dxvk.enableDescriptorBuffer = False; dxvk.enableGraphicsPipelineLibrary = False; d3d9.deferSurfaceCreation = True; dxgi.maxFrameLatency = 1; dxvk.hideIntegratedGraphics = True',
+    [string]$DxvkConfig = 'dxvk.enableDescriptorBuffer = False; dxvk.enableGraphicsPipelineLibrary = False',
     [switch]$ManualCapture,
     [switch]$DryRun
 )
@@ -229,14 +229,12 @@ try {
         # Disable Vulkan extensions that commonly trigger VK_ERROR_DEVICE_LOST under RenderDoc capture layers.
         $env:DXVK_CONFIG = $DxvkConfig
         if ($IsolateVulkanLayers) {
-            # Isolate RenderDoc from competing 32-bit implicit overlay layers (Steam/Fossilize/EOS)
-            # without touching the Windows registry.
-            $env:VK_LOADER_LAYERS_DISABLE = '~implicit~'
-            $env:VK_INSTANCE_LAYERS = 'VK_LAYER_RENDERDOC_Capture'
+            # Disable competing 32-bit implicit overlay layers (Steam/Fossilize/EOS) without
+            # stripping RenderDoc's own implicit capture layer or touching the Windows registry.
             $env:DISABLE_VK_LAYER_VALVE_steam_overlay_1 = '1'
             $env:DISABLE_VK_LAYER_VALVE_steam_fossilize_1 = '1'
             $env:DISABLE_EOS_OVERLAY = '1'
-            Write-Host "Isolated Vulkan layers to VK_LAYER_RENDERDOC_Capture (disabled competing implicit overlays)."
+            Write-Host "Disabled competing Vulkan implicit overlays (Steam/Fossilize/EOS) while preserving RenderDoc."
         }
 
         $rdocArgs = @(
@@ -373,7 +371,7 @@ try {
             }
         }
 
-        # Move any DXVK runtime log/cache artifacts created in Binaries\Win32 (only if absent before run) to $dxvkLogDir.
+        # Move any DXVK runtime log/cache artifacts or crash dumps created in Binaries\Win32 (only if absent before run) to $dxvkLogDir.
         foreach ($dxvkArtifact in @('Borderlands2_d3d9.log', 'Borderlands2.dxvk-cache', 'Borderlands2.dxvk-cache-lock')) {
             if (!$win32Before.ContainsKey($dxvkArtifact)) {
                 $artPath = Join-Path $win32Dir $dxvkArtifact
@@ -384,6 +382,16 @@ try {
                     } catch {
                         $runNotes.Add("FAILED to move DXVK artifact ${dxvkArtifact}: $_")
                     }
+                }
+            }
+        }
+        foreach ($mdmp in @(Get-ChildItem -LiteralPath $win32Dir -Filter 'borderlands2_*_crash_*.mdmp' -File -ErrorAction SilentlyContinue)) {
+            if (!$win32Before.ContainsKey($mdmp.Name)) {
+                try {
+                    Move-Item -LiteralPath $mdmp.FullName -Destination (Join-Path $dxvkLogDir $mdmp.Name) -Force -ErrorAction Stop
+                    Write-Host "Moved run-created crash dump $($mdmp.Name) out of Binaries\Win32 into $dxvkLogDir."
+                } catch {
+                    $runNotes.Add("FAILED to move crash dump $($mdmp.Name): $_")
                 }
             }
         }
