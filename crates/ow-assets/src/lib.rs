@@ -19,6 +19,7 @@ pub mod mission_log;
 pub mod movement;
 pub mod navmesh;
 pub mod obj;
+pub mod particle;
 pub mod placement;
 pub mod png;
 pub mod scene;

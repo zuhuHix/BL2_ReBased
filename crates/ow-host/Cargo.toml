@@ -55,6 +55,8 @@ ow-mission = { path = "../ow-mission" }
 ow-save = { path = "../ow-save" }
 ow-ui = { path = "../ow-ui" }
 ow-assets = { path = "../ow-assets" }
+ow-sm3 = { path = "../ow-sm3" }
+ow-live-tune = { path = "../ow-live-tune" }
 
 [dev-dependencies]
 ow-package = { path = "../ow-package", features = ["test-support"] }

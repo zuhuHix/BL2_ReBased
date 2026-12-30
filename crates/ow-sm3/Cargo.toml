@@ -1,0 +1,16 @@
+[package]
+name = "ow-sm3"
+description = "Clean-room D3D9 Shader Model 3.0 -> WGSL compiler, RefShaderCache/GlobalShaderCache parser, and OWSM3W01 disk cache"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ow-core = { path = "../ow-core" }
+ow-container = { path = "../ow-container" }
+ow-package = { path = "../ow-package" }

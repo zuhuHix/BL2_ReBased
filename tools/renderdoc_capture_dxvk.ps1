@@ -23,6 +23,8 @@ param(
     [int]$CaptureDelaySeconds = 20,
     [int]$CaptureWaitSeconds = 30,
     [int]$LockWaitSeconds = 600,
+    [bool]$IsolateVulkanLayers = $true,
+    [string]$DxvkConfig = 'dxvk.enableDescriptorBuffer = False; dxvk.enableGraphicsPipelineLibrary = False; d3d9.deferSurfaceCreation = True; dxgi.maxFrameLatency = 1; dxvk.hideIntegratedGraphics = True',
     [switch]$ManualCapture,
     [switch]$DryRun
 )
@@ -205,6 +207,11 @@ try {
     $prevCachePath = $env:DXVK_STATE_CACHE_PATH
     $prevHud = $env:DXVK_HUD
     $prevDxvkConfig = $env:DXVK_CONFIG
+    $prevVkDisable = $env:VK_LOADER_LAYERS_DISABLE
+    $prevVkEnable = $env:VK_INSTANCE_LAYERS
+    $prevSteamOverlay = $env:DISABLE_VK_LAYER_VALVE_steam_overlay_1
+    $prevSteamFossilize = $env:DISABLE_VK_LAYER_VALVE_steam_fossilize_1
+    $prevEosOverlay = $env:DISABLE_EOS_OVERLAY
 
     try {
         # Place x32\d3d9.dll strictly inside try/finally so it is ALWAYS removed.
@@ -220,7 +227,17 @@ try {
         $env:DXVK_STATE_CACHE_PATH = $dxvkLogDir
         $env:DXVK_HUD = 'api,fps'
         # Disable Vulkan extensions that commonly trigger VK_ERROR_DEVICE_LOST under RenderDoc capture layers.
-        $env:DXVK_CONFIG = 'dxvk.enableDescriptorBuffer = False; dxvk.enableGraphicsPipelineLibrary = False'
+        $env:DXVK_CONFIG = $DxvkConfig
+        if ($IsolateVulkanLayers) {
+            # Isolate RenderDoc from competing 32-bit implicit overlay layers (Steam/Fossilize/EOS)
+            # without touching the Windows registry.
+            $env:VK_LOADER_LAYERS_DISABLE = '~implicit~'
+            $env:VK_INSTANCE_LAYERS = 'VK_LAYER_RENDERDOC_Capture'
+            $env:DISABLE_VK_LAYER_VALVE_steam_overlay_1 = '1'
+            $env:DISABLE_VK_LAYER_VALVE_steam_fossilize_1 = '1'
+            $env:DISABLE_EOS_OVERLAY = '1'
+            Write-Host "Isolated Vulkan layers to VK_LAYER_RENDERDOC_Capture (disabled competing implicit overlays)."
+        }
 
         $rdocArgs = @(
             'capture',
@@ -318,6 +335,11 @@ try {
         $env:DXVK_STATE_CACHE_PATH = $prevCachePath
         $env:DXVK_HUD = $prevHud
         $env:DXVK_CONFIG = $prevDxvkConfig
+        $env:VK_LOADER_LAYERS_DISABLE = $prevVkDisable
+        $env:VK_INSTANCE_LAYERS = $prevVkEnable
+        $env:DISABLE_VK_LAYER_VALVE_steam_overlay_1 = $prevSteamOverlay
+        $env:DISABLE_VK_LAYER_VALVE_steam_fossilize_1 = $prevSteamFossilize
+        $env:DISABLE_EOS_OVERLAY = $prevEosOverlay
 
         # Stop ONLY our own Borderlands2.exe PID and renderdoccmd PID.
         if ($ownGame) {

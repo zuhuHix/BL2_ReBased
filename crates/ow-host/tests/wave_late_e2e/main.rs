@@ -1,0 +1,47 @@
+//! Consolidated integration test binary wave_late_e2e (44 wave/E2E modules).
+//! AI-assisted (Antigravity / Gemini 4 Neon).
+
+mod wave27_host_infra_hardening_e2e;
+mod wave28_daynight_camera_movement_e2e;
+mod wave28_glacial_audio_panic_free_e2e;
+mod wave28_shell_gear_thumbs_hardening_e2e;
+mod wave28_terrain_bsp_material_e2e;
+mod wave29_hud_echo_overlay_hardening_e2e;
+mod wave29_veh_ai_nav_doors_hardening_e2e;
+mod wave29_vfx_anim_pp_lighting_e2e;
+mod wave30_aurora_sky_render_e2e;
+mod wave30_core_off_services_live_e2e;
+mod wave30_first_hour_campaign_beats_e2e;
+mod wave30_first_hour_combat_rpg_e2e;
+mod wave30_first_hour_save_campaign_e2e;
+mod wave30_sm3_draw_hardening_e2e;
+mod wave31_4map_atmosphere_daynight_e2e;
+mod wave31_4map_audio_completeness_e2e;
+mod wave31_4map_loc_ui_assets_e2e;
+mod wave31_first_hour_ui_polish_e2e;
+mod wave31_hdr_headroom_tonemap_scale_e2e;
+mod wave31_pp_lut_tonemap_parity_e2e;
+mod wave32_4map_loot_vendors_hub_e2e;
+mod wave32_4map_nav_doors_actors_e2e;
+mod wave32_aurora_camera_live_e2e;
+mod wave32_ch1_4_campaign_polish_e2e;
+mod wave32_maya_ballistics_live_glue_e2e;
+mod wave32_quick_change_live_e2e;
+mod wave32_sanctuary_living_world_live_e2e;
+mod wave32_vehicles_catcharide_e2e;
+mod wave32_viewmodel_arms_feel_e2e;
+mod wave33_ai_barks_badmaw_riotshield_e2e;
+mod wave33_echo_map_missions_skills_ui_e2e;
+mod wave33_hdr_fog_sky_parity_e2e;
+mod wave33_instanced_foliage_extraction_e2e;
+mod wave33_shield_grenade_boulder_live_e2e;
+mod wave33_sm3_indoor_skylight_e2e;
+mod wave33_vm_services_indoor_reverb_e2e;
+mod wave34_bsp_shadow_casters_e2e;
+mod wave34_phaselock_3d_vfx_ink_e2e;
+mod wave34_profile_save_charload_e2e;
+mod wave34_skinned_character_lighting_anim_e2e;
+mod wave34_vehicles_quickchange_arms_live_e2e;
+mod wave35_live_hud_vendor_badass_ui_e2e;
+mod wave35_story_actors_sm3_skinned_e2e;
+mod wave35_weapons_loadout_ballistics_e2e;

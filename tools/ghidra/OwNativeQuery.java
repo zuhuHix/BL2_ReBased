@@ -249,12 +249,33 @@ public class OwNativeQuery extends GhidraScript {
     // The function in a script class's vtable at a byte offset (a virtual native such as ApplyBehaviorToContext:
     // its exec thunk is shared by every class and calls through that slot). UE3 registers each class with its
     // name as a UTF-16 string and an in-place constructor; the constructor's last store of a data address
-    // through its `this` register is the class's vtable. Returns null (and prints why) when the pattern fails.
+    // through its `this` register is the class's vtable. For Actor/Object classes whose registration passes
+    // a pointer two bytes into the prefixed C++ name (e.g. A<Class>/U<Class>) or calls a helper constructor
+    // chain, falls back to prefixed UTF-16+2 lookup and bounded constructor callee traversal (depth <= 3).
+    // Returns null (and prints why) when the pattern fails.
     Function virtualFunction(String scriptClass, long offset, String name) throws Exception {
         Listing listing = currentProgram.getListing();
         Set<Long> nameAddresses = new HashSet<>();
-        for (Address a : stringAddresses(scriptClass, true)) nameAddresses.add(a.getOffset());
-        for (Function registrar : stringUsers(scriptClass, true)) {
+        Set<Function> registrars = new LinkedHashSet<>();
+        for (Address a : stringAddresses(scriptClass, true)) {
+            nameAddresses.add(a.getOffset());
+            for (Reference r : getReferencesTo(a)) {
+                Function f = getFunctionContaining(r.getFromAddress());
+                if (f != null) registrars.add(f);
+            }
+        }
+        // Fallback: registration routine may reference 2 bytes into UTF-16 prefixed C++ class name ("A<Class>", "U<Class>").
+        for (String prefix : List.of("A", "U", "F")) {
+            for (Address a : stringAddresses(prefix + scriptClass, true)) {
+                Address plus2 = a.add(2);
+                nameAddresses.add(plus2.getOffset());
+                for (Reference r : getReferencesTo(plus2)) {
+                    Function f = getFunctionContaining(r.getFromAddress());
+                    if (f != null) registrars.add(f);
+                }
+            }
+        }
+        for (Function registrar : registrars) {
             // Arguments are pushed right to left, so the constructor pointers are pushed after the previous call
             // and before the class name.
             List<Function> pushed = new ArrayList<>();
@@ -268,17 +289,7 @@ public class OwNativeQuery extends GhidraScript {
                 if (pushedFunction != null) pushed.add(pushedFunction);
             }
             for (Function ctor : candidates) {
-                if (ctor.getBody().getNumAddresses() > 64) continue;
-                Long vtable = null;
-                for (Instruction c : listing.getInstructions(ctor.getBody(), true)) {
-                    if (!c.getMnemonicString().equals("MOV") || c.getNumOperands() != 2 || c.getScalar(1) == null) continue;
-                    Object[] dst = c.getOpObjects(0);
-                    if (dst.length != 1 || !(dst[0] instanceof ghidra.program.model.lang.Register)) continue;
-                    if ((c.getOperandType(0) & ghidra.program.model.lang.OperandType.DYNAMIC) == 0) continue;
-                    long value = c.getScalar(1).getUnsignedValue();
-                    MemoryBlock b = currentProgram.getMemory().getBlock(toAddr(value));
-                    if (b != null && b.isInitialized() && !b.isExecute()) vtable = value;
-                }
+                Long vtable = findVtableInCtorChain(ctor, 0, new HashSet<>());
                 if (vtable == null) continue;
                 // A vtable is a run of code pointers: check its first slots and the requested one. Script-only classes
                 // (no C++ class) fail here instead of yielding a wrong function.
@@ -311,6 +322,41 @@ public class OwNativeQuery extends GhidraScript {
             }
         }
         println("virtual: no registration/constructor pattern for " + scriptClass);
+        return null;
+    }
+
+    // Walks a constructor (and direct helper callees up to depth 3) to recover the final vtable store
+    // written through the instance pointer register.
+    Long findVtableInCtorChain(Function fn, int depth, Set<Address> seen) {
+        if (fn == null || depth > 3 || !seen.add(fn.getEntryPoint())) return null;
+        if (fn.getBody().getNumAddresses() > (depth == 0 ? 256 : 512)) return null;
+        Listing listing = currentProgram.getListing();
+        Long vtable = null;
+        List<Function> callees = new ArrayList<>();
+        for (Instruction c : listing.getInstructions(fn.getBody(), true)) {
+            if (c.getMnemonicString().equals("CALL")) {
+                Address[] flows = c.getFlows();
+                if (flows != null) {
+                    for (Address t : flows) {
+                        Function sub = getFunctionAt(t);
+                        if (sub != null && !sub.isThunk() && !sub.isExternal()) callees.add(sub);
+                    }
+                }
+                continue;
+            }
+            if (!c.getMnemonicString().equals("MOV") || c.getNumOperands() != 2 || c.getScalar(1) == null) continue;
+            Object[] dst = c.getOpObjects(0);
+            if (dst.length != 1 || !(dst[0] instanceof ghidra.program.model.lang.Register)) continue;
+            if ((c.getOperandType(0) & ghidra.program.model.lang.OperandType.DYNAMIC) == 0) continue;
+            long value = c.getScalar(1).getUnsignedValue();
+            MemoryBlock b = currentProgram.getMemory().getBlock(toAddr(value));
+            if (b != null && b.isInitialized() && !b.isExecute()) vtable = value;
+        }
+        if (vtable != null) return vtable;
+        for (Function sub : callees) {
+            Long subVt = findVtableInCtorChain(sub, depth + 1, seen);
+            if (subVt != null) return subVt;
+        }
         return null;
     }
 

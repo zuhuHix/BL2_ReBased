@@ -2596,12 +2596,14 @@ dependencies = [
  "ow-defs",
  "ow-inventory",
  "ow-items",
+ "ow-live-tune",
  "ow-mission",
  "ow-object",
  "ow-package",
  "ow-save",
  "ow-script",
  "ow-skills",
+ "ow-sm3",
  "ow-ui",
  "ow-vm",
  "ow-world",
@@ -2641,6 +2643,13 @@ dependencies = [
  "ow-defs",
  "ow-object",
  "ow-package",
+]
+
+[[package]]
+name = "ow-live-tune"
+version = "0.0.0"
+dependencies = [
+ "ow-core",
 ]
 
 [[package]]
@@ -2732,6 +2741,15 @@ dependencies = [
  "ow-script",
  "ow-vm",
  "ow-world",
+]
+
+[[package]]
+name = "ow-sm3"
+version = "0.0.0"
+dependencies = [
+ "ow-container",
+ "ow-core",
+ "ow-package",
 ]
 
 [[package]]

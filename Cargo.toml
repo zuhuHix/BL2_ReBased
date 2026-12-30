@@ -31,6 +31,8 @@ members = [
     "crates/ow-save",
     "crates/ow-ui",
     "crates/ow-assets",
+    "crates/ow-sm3",
+    "crates/ow-live-tune",
     "crates/ow-cli",
     "crates/ow-host",
 ]

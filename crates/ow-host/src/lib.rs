@@ -14,11 +14,14 @@ pub mod app;
 pub mod args;
 pub mod audio;
 pub mod bink_video;
+pub mod cooked_particles;
 pub mod early_campaign;
 pub mod executor;
 pub mod gear_visuals;
+pub mod gfx_vm_bridge;
+pub mod global_sm3;
 pub mod gpu;
-pub mod live_tune;
+pub use ow_live_tune as live_tune;
 pub mod loading_screen;
 pub mod mod_sdk;
 pub mod sim;
@@ -66,7 +69,7 @@ pub mod loadout;
 pub mod sanctuary_pillar;
 pub mod sanctuary_slice;
 pub mod sm3_runtime;
-pub mod sm3_wgsl;
+pub use ow_sm3 as sm3_wgsl;
 pub mod viewmodel;
 
 /// The code packages every Borderlands 2 install holds in its cooked folder. Only their presence is checked; nothing

@@ -1,0 +1,42 @@
+//! Consolidated integration test binary wave_polish_e2e (39 wave/E2E modules).
+//! AI-assisted (Antigravity / Gemini 4 Neon).
+
+mod wave36_combat_barks_badmaw_live_e2e;
+mod wave36_kismet_matinee_world_hardening_e2e;
+mod wave36_quickchange_input_phaselock_vfx_e2e;
+mod wave36_sanctuary_pillar_trials_e2e;
+mod wave36_sidequests_hub_tour_live_e2e;
+mod wave37_audio_ffyl_echo_e2e;
+mod wave37_daynight_lighting_4map_e2e;
+mod wave37_doors_nav_4map_e2e;
+mod wave37_echo_map_live_wireup_e2e;
+mod wave37_hud_elem_proc_icons_e2e;
+mod wave37_indoor_reverb_live_drawer_e2e;
+mod wave38_ink_720p_grazing_fog_e2e;
+mod wave38_loot_gear_thumbs_4map_e2e;
+mod wave38_map_ft_scaleform_boot_e2e;
+mod wave38_skinned_fog_parity_e2e;
+mod wave38_story_sm3_4map_e2e;
+mod wave38_terrain_fog_parity_e2e;
+mod wave38_vfx_fog_decal_lighting_e2e;
+mod wave38_viewmodel_arms_parity_e2e;
+mod wave39_bloom_shadow_floor_e2e;
+mod wave39_interact_vehicles_4map_e2e;
+mod wave39_opposite_fog_color_e2e;
+mod wave39_overlay_down_ffyl_fx_e2e;
+mod wave39_sidequests_play_live_e2e;
+mod wave39_skills_challenges_effects_e2e;
+mod wave39_vendor_inv_missions_movies_e2e;
+mod wave40_angel_vog_live_assets_e2e;
+mod wave40_bsp_skylight_parity_e2e;
+mod wave40_sky_vs_sun_occlusion_e2e;
+mod wave40_sm3_noskylight_decal_vf_e2e;
+mod wave40_vfx_fog_decal_live_drawer_e2e;
+mod wave41_pass_order_translucents_e2e;
+mod wave43_no_double_fog_world_opaque_e2e;
+mod wave44_claptrap_shovel_eye_e2e;
+mod wave44_opening_kismet_hud_e2e;
+mod wave44_opening_snow_ink_e2e;
+mod wave44_opening_subtitles_hud_e2e;
+mod wave_a2_live_wireup_e2e;
+mod wave_a3_world_sync_bridge_e2e;

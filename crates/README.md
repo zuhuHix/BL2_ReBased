@@ -37,7 +37,9 @@ Each module file names its owner lane in its first line; a lane fills its own fi
 | `ow-mission` | L11 | mission tracker, script bridge, Kismet, dialog, movers, interactive objects, vendors, the Fire slice | `mission*.cpp`, `kismet.*`, `dialog.*`, `mover.*`, `slice.*` |
 | `ow-save` | L12 | `PlayerSaveGame` model, load order, save triggers | nothing in `src/` |
 | `ow-ui` | L13 | GFx bridge natives, the `MoviePlayer` trait | `tools/hud_overlay` rules (later) |
-| `ow-assets` | host data | textures, TFC, PNG, static meshes, OBJ | `src/assets.*` |
+| `ow-assets` | host data | textures, TFC, PNG, static meshes, OBJ, cooked `ParticleSystem` templates | `src/assets.*`, `research/particle_system.py` |
+| `ow-sm3` | host shaders | pure-Rust D3D9 SM3 -> WGSL compiler, `RefShaderCache`/`GlobalShaderCache` parsers, `OWSM3W01` disk cache | extracted from `ow-host` |
+| `ow-live-tune` | host dev | `--live-tune` hot-reload config watcher, WGSL override loader, camera telemetry JSON | extracted from `ow-host` |
 | `ow-cli` | tools | the Rust `ow-package` binary: every C++ flag, one `cmd/` file per command family | `src/cli.cpp` |
 | `ow-host` | host | the install check; later the engine route, the only unit/axis conversion, `HostRng`, the `MoviePlayer` implementation | none |
 
@@ -68,6 +70,8 @@ ow-mission         ow-ai, ow-skills, ow-combat, ow-inventory, ow-behavior
 ow-save            ow-mission
 ow-ui              ow-mission
 ow-assets          ow-defs
+ow-sm3             ow-package
+ow-live-tune       ow-core
 ow-cli             everything except ow-host
 ow-host            everything except ow-cli; engine crates (after the pick) only here
 ```

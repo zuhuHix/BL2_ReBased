@@ -631,7 +631,7 @@ fn static_audit_owned_production_sources_zero_panic_and_clean_room() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let owned = [
         manifest_dir.join("src/sm3_runtime.rs"),
-        manifest_dir.join("src/sm3_wgsl.rs"),
+        manifest_dir.join("../ow-sm3/src/lib.rs"),
         manifest_dir.join("src/draw.rs"),
     ];
     let forbidden_prod = [

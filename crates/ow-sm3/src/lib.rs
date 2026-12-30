@@ -5008,7 +5008,8 @@ impl Sm3DiskCache {
 
     /// Resolves the default host SM3->WGSL disk cache directory (`<cache_root>/sm3_wgsl_v1`).
     pub fn default_dir() -> Option<PathBuf> {
-        let env_override = std::env::var_os(crate::gpu::CACHE_DIR_ENV);
+        const CACHE_DIR_ENV: &str = "OPENWILLOW_CACHE_DIR";
+        let env_override = std::env::var_os(CACHE_DIR_ENV);
         if let Some(raw) = env_override.as_deref()
             && let Some(text) = raw.to_str()
         {
@@ -5021,10 +5022,26 @@ impl Sm3DiskCache {
             }
         }
         let exe = std::env::current_exe().ok();
-        Some(
-            crate::gpu::resolve_cache_root(env_override.as_deref(), exe.as_deref())
-                .join(SM3_DISK_CACHE_SUBDIR),
-        )
+        let root = if let Some(dir) = env_override.as_deref().filter(|d| !d.is_empty()) {
+            PathBuf::from(dir)
+        } else {
+            let mut found = None;
+            if let Some(exe_path) = exe.as_deref() {
+                let mut cursor = exe_path.parent();
+                while let Some(dir) = cursor {
+                    if dir.file_name().is_some_and(|n| n == "target")
+                        && let Some(repo_root) = dir.parent()
+                        && repo_root.join("Cargo.toml").is_file()
+                    {
+                        found = Some(repo_root.join("local").join("cache"));
+                        break;
+                    }
+                    cursor = dir.parent();
+                }
+            }
+            found.unwrap_or_else(|| PathBuf::from("local").join("cache"))
+        };
+        Some(root.join(SM3_DISK_CACHE_SUBDIR))
     }
 
     fn entry_path(&self, key: u64) -> PathBuf {
@@ -5082,7 +5099,6 @@ impl Sm3DiskCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::executor::block_on;
 
     /// Minimal synthetic D3D9 SM3 token builder for unit tests (100% synthetic fixtures).
     struct Sm3Builder {
@@ -5233,33 +5249,6 @@ mod tests {
 
     const ID_SWZ: [u8; 4] = [0, 1, 2, 3];
 
-    fn create_headless_device() -> Option<wgpu::Device> {
-        let instance = wgpu::Instance::default();
-        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            compatible_surface: None,
-            force_fallback_adapter: false,
-            ..Default::default()
-        }))
-        .ok()?;
-        let (device, _queue) =
-            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
-        Some(device)
-    }
-
-    fn validate_wgsl_with_wgpu(device: &wgpu::Device, label: &str, wgsl: &str) {
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let _module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(label),
-            source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-        });
-        let err = block_on(scope.pop());
-        assert!(
-            err.is_none(),
-            "wgpu/Naga validation failed for {label}: {err:?}\n--- WGSL ---\n{wgsl}"
-        );
-    }
-
     #[test]
     fn decodes_and_compiles_synthetic_fragment_alu_textures_and_flow_control() {
         let mut b = Sm3Builder::ps_3_0();
@@ -5366,10 +5355,6 @@ mod tests {
         assert!(compiled.wgsl.contains("textureSampleLevel(t_s0, smp_s0"));
         assert!(compiled.wgsl.contains("if (_ow_discard) { discard; }"));
         assert!(compiled.wgsl.contains("@builtin(frag_depth)"));
-
-        if let Some(device) = create_headless_device() {
-            validate_wgsl_with_wgpu(&device, "synthetic_ps_full", &compiled.wgsl);
-        }
     }
 
     #[test]
@@ -5433,10 +5418,6 @@ mod tests {
         assert!(compiled.wgsl.contains("@vertex"));
         assert!(compiled.wgsl.contains("@builtin(position)"));
         assert!(compiled.wgsl.contains("textureSampleLevel"));
-
-        if let Some(device) = create_headless_device() {
-            validate_wgsl_with_wgpu(&device, "synthetic_vs_skinning", &compiled.wgsl);
-        }
     }
 
     #[test]

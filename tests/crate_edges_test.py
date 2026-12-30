@@ -55,9 +55,11 @@ EDGES = {
     'ow-save': ['ow-mission'],
     'ow-ui': ['ow-mission'],
     'ow-assets': ['ow-defs'],
+    'ow-sm3': ['ow-package'],
+    'ow-live-tune': ['ow-core'],
 }
 _LIBRARIES = list(EDGES)
-EDGES['ow-cli'] = list(_LIBRARIES)   # everything except ow-host
+EDGES['ow-cli'] = [c for c in _LIBRARIES if c not in ('ow-sm3', 'ow-live-tune')]   # everything except host crates
 EDGES['ow-host'] = list(_LIBRARIES)  # everything except ow-cli
 CRATES = set(EDGES)
 
@@ -165,8 +167,18 @@ def check_edges(root):
     members = workspace.get('workspace', {}).get('members', [])
     names = {pathlib.PurePosixPath(m).name for m in members}
     if names != CRATES:
-        problems.append(f'workspace members differ from the 22 crates: missing {sorted(CRATES - names)}, '
+        problems.append(f'workspace members differ from the {len(CRATES)} crates: missing {sorted(CRATES - names)}, '
                         f'extra {sorted(names - CRATES)}')
+    # Anti-bloat guardrail: wave*_e2e.rs and first_hour_*_e2e.rs tests must live in grouped suites
+    # under crates/ow-host/tests/<group>/ rather than proliferating top-level Cargo link binaries.
+    host_tests = root / 'crates' / 'ow-host' / 'tests'
+    if host_tests.is_dir():
+        for p in sorted(host_tests.glob('*.rs')):
+            if p.name.startswith('wave') or (p.name.startswith('first_hour_') and p.name.endswith('_e2e.rs')):
+                problems.append(
+                    f'crates/ow-host/tests/{p.name}: place wave/first_hour E2E modules inside a grouped '
+                    'subdirectory (wave_early_e2e, wave_mid_e2e, wave_late_e2e, wave_polish_e2e, first_hour_e2e)'
+                )
     for member in members:
         crate = pathlib.PurePosixPath(member).name
         manifest_path = root / member / 'Cargo.toml'
@@ -366,7 +378,7 @@ class WorkspaceShape(unittest.TestCase):
         )
 
     def test_the_table_itself(self):
-        self.assertEqual(len(CRATES), 22)
+        self.assertEqual(len(CRATES), 24)
         for forbidden_user in ('ow-attr', 'ow-balance', 'ow-items'):
             self.assertNotIn('ow-vm', closure(forbidden_user))
         self.assertNotIn('ow-object', closure('ow-package'))
@@ -553,6 +565,13 @@ class FailsOnBadInput(unittest.TestCase):
         top = self.tmp / 'Cargo.toml'
         top.write_text(top.read_text(encoding='utf-8').replace('    "crates/ow-ui",\n', ''), encoding='utf-8')
         self.assertTrue(any('missing' in p and 'ow-ui' in p for p in check_edges(self.tmp)))
+
+    def test_standalone_wave_e2e_test_binary_fails(self):
+        host_tests = self.tmp / 'crates' / 'ow-host' / 'tests'
+        host_tests.mkdir(parents=True, exist_ok=True)
+        (host_tests / 'wave99_stray_e2e.rs').write_text('#[test] fn t() {}\n', encoding='utf-8')
+        problems = check_edges(self.tmp)
+        self.assertTrue(any('wave99_stray_e2e.rs' in p and 'grouped' in p for p in problems), problems)
 
     def test_banned_patterns_fail_outside_their_place(self):
         src = self.tmp / 'crates' / 'ow-attr' / 'src'
