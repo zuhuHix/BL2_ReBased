@@ -2111,7 +2111,12 @@ impl SceneRenderer {
             })
         });
 
-        let postprocess = PostProcessPass::new(device, queue, format)?;
+        let mut postprocess = PostProcessPass::new(device, queue, format)?;
+        if sm3_shaders_enabled
+            && let Some(global_lib) = crate::global_sm3::GlobalSm3Library::discover_default()
+        {
+            let _ = postprocess.attach_global_sm3(device, &global_lib);
+        }
 
         // Precompute pass-partitioned, state-sorted draw-order index lists ONCE at upload time so
         // every pass minimizes GPU pipeline/bind-group/vertex-buffer switches with zero per-frame
@@ -5655,11 +5660,11 @@ impl SceneRenderer {
             && world_ink_strength > 0.0
             && let Some(cached) = self.cached_encode_bgs.as_ref()
         {
-            let edge_fog_dissolve = if use_fullscreen_fog && eff_lighting.fog.has_scene_fog {
-                compute_edge_fog_dissolve(eye[2], &eff_lighting)
-            } else {
-                [0.0, 0.0, 0.0]
-            };
+            // Real BL2 `EdgeDetectionPostProcessEffect_0` runs post-fog without fog-dissolving
+            // distant silhouettes (confirmed in `ORACLE-LIVE-3` `ref_01..05_final.png`, where
+            // distant cliffs keep crisp comic ink). `EDGE_APPLY_SHADER` still honors explicit
+            // `fog_params` when a caller requests fog-dissolved ink.
+            let edge_fog_dissolve = [0.0, 0.0, 0.0];
             let edge_bytes = edge_apply_uniform_bytes_ex(
                 scene_size.0,
                 scene_size.1,

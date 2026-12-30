@@ -3610,9 +3610,16 @@ impl EarlyCampaignController {
                             | BlindExitStage::ThroughBackExit
                             | BlindExitStage::ToCrevasseContainer
                     );
+                let player_is_ahead_of_claptrap = player_pos_valid
+                    && actor.move_waypoints_uu.back().is_some_and(|&goal| {
+                        let ct_to_goal = dist_sq_f64(actor.feet_pos_uu, goal);
+                        let pl_to_goal = dist_sq_f64(player_pos_uu, goal);
+                        matches!((ct_to_goal, pl_to_goal), (Some(c), Some(p)) if p < c)
+                    });
                 let player_too_far = is_claptrap
                     && !is_ambient_patrol
                     && !actor.move_waypoints_uu.is_empty()
+                    && !player_is_ahead_of_claptrap
                     && player_dist_uu.is_some_and(|d| d > open_leash)
                     && (blind_exit_escort_active || !claptrap_is_blind);
                 let waiting_at_rendezvous = is_claptrap

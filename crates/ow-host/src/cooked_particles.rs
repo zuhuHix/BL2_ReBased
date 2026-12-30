@@ -88,14 +88,26 @@ impl CookedParticleRuntime {
 
     /// Spawns all emitters of `template` at `origin_uu`. Returns number of emitters added.
     pub fn spawn_system(&mut self, template: &ParticleSystemTemplate, origin_uu: [f32; 3]) -> usize {
+        self.spawn_system_returning_slots(template, origin_uu).len()
+    }
+
+    /// Spawns all emitters of `template` at `origin_uu`, returning the allocated emitter slot
+    /// indices so attached/moving emitters (e.g. actor antenna beacons) can update their origin
+    /// each frame via [`Self::set_emitter_origin`].
+    pub fn spawn_system_returning_slots(
+        &mut self,
+        template: &ParticleSystemTemplate,
+        origin_uu: [f32; 3],
+    ) -> Vec<usize> {
         if !origin_uu.iter().all(|v| v.is_finite()) {
-            return 0;
+            return Vec::new();
         }
-        let mut added = 0usize;
+        let mut slots = Vec::with_capacity(template.emitters.len());
         for em in &template.emitters {
             if self.emitters.len() >= MAX_COOKED_SYSTEMS {
                 break;
             }
+            let slot = self.emitters.len();
             self.emitters.push(ActiveEmitter {
                 template: em.clone(),
                 origin_uu,
@@ -105,9 +117,31 @@ impl CookedParticleRuntime {
                 loops_done: 0,
                 finished: false,
             });
-            added += 1;
+            slots.push(slot);
         }
-        added
+        slots
+    }
+
+    /// Updates the world origin (uu) of a previously spawned emitter slot (no-op if out of bounds
+    /// or non-finite).
+    pub fn set_emitter_origin(&mut self, slot: usize, origin_uu: [f32; 3]) {
+        if !origin_uu.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        if let Some(em) = self.emitters.get_mut(slot) {
+            em.origin_uu = origin_uu;
+        }
+    }
+
+    /// Clears all active emitters and live particles (preserving RNG state).
+    pub fn clear(&mut self) {
+        self.emitters.clear();
+        self.particles.clear();
+    }
+
+    /// True when neither active emitters nor live cooked particles exist.
+    pub fn is_empty(&self) -> bool {
+        self.emitters.is_empty() && self.particles.is_empty()
     }
 
     /// Advances all cooked emitters and live particles by `dt_sec`.
@@ -270,6 +304,81 @@ impl CookedParticleRuntime {
     }
 }
 
+/// Hard cap on world-placed cooked Cascade systems attached from one map load, reserving headroom
+/// in [`MAX_COOKED_SYSTEMS`] for dynamic combat/actor emitters.
+pub const MAX_WORLD_COOKED_SYSTEMS: usize = MAX_COOKED_SYSTEMS / 2;
+
+/// Decodes real cooked `Engine.ParticleSystem` templates across `scene.levels` via
+/// [`ow_assets::particle::extract_particle_systems`] and matches them to non-weather placed
+/// world emitters discovered by [`crate::ambient_vfx::AmbientVfxState`].
+///
+/// Snow / blowing-snow weather emitters remain driven camera-locally by `AmbientVfxState` to
+/// avoid double-rendering map-wide blizzard sheets (`UNVERIFIED`).
+pub fn collect_placed_cooked_systems(
+    defs: &ow_defs::DefStore,
+    scene: &ow_assets::scene::Scene,
+    ambient: &crate::ambient_vfx::AmbientVfxState,
+) -> Vec<(ParticleSystemTemplate, [f32; 3])> {
+    use crate::ambient_vfx::AmbientEmitterKind;
+
+    if ambient.emitters().is_empty() || scene.levels.is_empty() {
+        return Vec::new();
+    }
+
+    let mut by_full: ow_core::DetMap<String, ParticleSystemTemplate> = ow_core::DetMap::new();
+    let mut by_leaf: ow_core::DetMap<String, ParticleSystemTemplate> = ow_core::DetMap::new();
+    for lvl in &scene.levels {
+        let pkg = defs.packages().get(lvl.package);
+        for tpl in ow_assets::particle::extract_particle_systems(pkg) {
+            if tpl.emitters.is_empty() {
+                continue;
+            }
+            let full_key = tpl.path.to_ascii_lowercase();
+            let leaf_key = tpl
+                .path
+                .rsplit(['.', ':'])
+                .next()
+                .unwrap_or(&tpl.path)
+                .to_ascii_lowercase();
+            by_full.entry(full_key).or_insert_with(|| tpl.clone());
+            by_leaf.entry(leaf_key).or_insert(tpl);
+        }
+    }
+    if by_full.is_empty() {
+        return Vec::new();
+    }
+
+    let mut placed = Vec::new();
+    let mut used_emitters = 0usize;
+    for em in ambient.emitters() {
+        if matches!(
+            em.kind,
+            AmbientEmitterKind::Snowfall | AmbientEmitterKind::BlowingSnow
+        ) {
+            continue;
+        }
+        if !em.location.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let full_key = em.template.to_ascii_lowercase();
+        let leaf_key = em
+            .template
+            .rsplit(['.', ':'])
+            .next()
+            .unwrap_or(&em.template)
+            .to_ascii_lowercase();
+        let Some(tpl) = by_full.get(&full_key).or_else(|| by_leaf.get(&leaf_key)) else {
+            continue;
+        };
+        if used_emitters.saturating_add(tpl.emitters.len()) > MAX_WORLD_COOKED_SYSTEMS {
+            break;
+        }
+        used_emitters += tpl.emitters.len();
+        placed.push((tpl.clone(), em.location));
+    }
+    placed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,7 +411,9 @@ mod tests {
         };
 
         let mut rt = CookedParticleRuntime::default();
-        assert_eq!(rt.spawn_system(&sys, [10.0, 20.0, 30.0]), 1);
+        let slots = rt.spawn_system_returning_slots(&sys, [10.0, 20.0, 30.0]);
+        assert_eq!(slots, vec![0]);
+        assert!(!rt.is_empty());
         rt.step(0.25);
         assert_eq!(rt.live_particle_count(), 4);
 
@@ -312,11 +423,74 @@ mod tests {
         assert!((quads[0].world_pos_uu[2] - 55.0).abs() < 1e-3);
         assert!((quads[0].color_rgba[3] - 0.75).abs() < 1e-3);
 
+        // Moving origin updates emitter position safely and ignores NaN.
+        rt.set_emitter_origin(0, [100.0, 200.0, 300.0]);
+        rt.set_emitter_origin(0, [f32::NAN, 0.0, 0.0]);
+
         // Advance past lifetime -> particles expire cleanly
         rt.step(0.25);
         rt.step(0.25);
         rt.step(0.25);
         rt.step(0.10);
         assert_eq!(rt.live_particle_count(), 0);
+        rt.clear();
+        assert!(rt.is_empty());
+    }
+
+    #[test]
+    #[ignore = "reads installed Borderlands 2 Glacial_P packages to verify live cooked ParticleSystem extraction & VfxState quad emission"]
+    fn real_install_glacial_cooked_particles_decode_and_emit_vfx_quads() {
+        let root = std::env::var_os("OPENWILLOW_GAME")
+            .or_else(|| std::env::var_os("OW_GAME_DIR"))
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let cooked = root.join("WillowGame").join("CookedPCConsole");
+        let glacial_upk = cooked.join("Glacial_P.upk");
+        if !glacial_upk.is_file() {
+            eprintln!("Skipping real_install_glacial_cooked_particles_decode_and_emit_vfx_quads: {glacial_upk:?} missing");
+            return;
+        }
+        let raw = std::fs::read(&glacial_upk).expect("read Glacial_P.upk");
+        let pkg = ow_package::package::Package::from_bytes(
+            glacial_upk.clone(),
+            "Glacial_P".to_string(),
+            &raw,
+        )
+        .expect("parse Glacial_P.upk");
+        let systems = ow_assets::particle::extract_particle_systems(&pkg);
+        assert!(
+            !systems.is_empty(),
+            "Glacial_P.upk must decode at least one cooked ParticleSystem template"
+        );
+        let mut vfx = crate::vfx::VfxState::new();
+        let mut spawned = 0usize;
+        for sys in systems.iter().take(8) {
+            spawned += vfx.spawn_cooked_particle_system(sys, [0.0, 0.0, 100.0]);
+        }
+        assert!(spawned > 0, "must spawn at least one cooked emitter into VfxState");
+        for _ in 0..8 {
+            vfx.step(0.125);
+        }
+        let (bytes, quads) = crate::vfx::build_vfx_vertices(
+            [0.0, -300.0, 100.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            &vfx,
+        )
+        .expect("build_vfx_vertices");
+        eprintln!(
+            "Glacial_P cooked ParticleSystems decoded={}, spawned_emitters={}, live_particles={}, gpu_quads={}, bytes={}",
+            systems.len(),
+            spawned,
+            vfx.cooked_particle_count(),
+            quads,
+            bytes.len(),
+        );
+        assert!(
+            vfx.cooked_particle_count() > 0 && quads > 0 && !bytes.is_empty(),
+            "cooked Glacial_P ParticleSystems must simulate and emit non-empty GPU VFX quads"
+        );
     }
 }

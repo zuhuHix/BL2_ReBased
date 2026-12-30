@@ -1271,7 +1271,12 @@ fn sanitize_resolve_hdr(c: vec3<f32>) -> vec3<f32> {
 //   and for in-focus/near pixels (`z <= focus_distance + focus_inner_radius`), keeping Maya's
 //   first-person gun/hands, near silhouettes, and sky 100% sharp and artifact-free.
 fn eval_world_dof_coc(d_c: f32, is_vm: bool) -> f32 {
-    if (pp.world_dof_params_0.x <= 0.5 || is_vm || !(d_c > 1e-6)) {
+    if (pp.world_dof_params_0.x <= 0.5
+        || is_vm
+        || !(d_c > 1e-6)
+        || pp.world_dof_params_0.z <= 1e-3
+        || pp.world_dof_params_0.w <= 1e-4)
+    {
         return 0.0;
     }
     let max_far = clamp(pp.world_dof_params_1.x, 0.0, 1.0);
@@ -1574,14 +1579,20 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
 
         // Stage 3: Exact BL2 dynamic `Tonemapper_Customizable` -> gamma-encoded [0, 1].
         var c0 = tonemap_customizable(hdr);
-        if (pp.flags.y > 0.5) {
-            c0 = sample_lut_256x16_gamma(c0);
+        var c4: vec3<f32>;
+        if (pp.flags.y > 1.5) {
+            // Stage 4 (live GPU-baked `FLUTBlenderPixelShader<1>` from GlobalShaderCache):
+            // the 256x16 LUT already encodes Shadows/HighLights/MidTones/Desaturation/Colorize.
+            c4 = apply_filmic_contrast_s_curve(sample_lut_256x16_gamma(c0));
+        } else {
+            if (pp.flags.y > 0.5) {
+                c0 = sample_lut_256x16_gamma(c0);
+            }
+            // Stage 4: Exact BL2 `FLUTBlender` grading (always applied after optional 256x16 LUT);
+            // `apply_filmic_contrast_s_curve` is a bit-for-bit identity unless `--live-tune` overrides
+            // contrast or saturation.
+            c4 = apply_filmic_contrast_s_curve(apply_flut_blender_grade(c0));
         }
-
-        // Stage 4: Exact BL2 `FLUTBlender` grading (always applied after optional 256x16 LUT);
-        // `apply_filmic_contrast_s_curve` is a bit-for-bit identity unless `--live-tune` overrides
-        // contrast or saturation.
-        let c4 = apply_filmic_contrast_s_curve(apply_flut_blender_grade(c0));
 
         // Convert gamma-encoded C_4 to linear ONLY for sRGB swapchains (Rgba8UnormSrgb / Bgra8UnormSrgb)
         // so display output equals C_4 directly with zero double-gamma.
@@ -2281,14 +2292,19 @@ impl PostProcessConfig {
     }
 
     /// Returns `true` when distance-based World Depth-of-Field should execute this frame (requires
-    /// HDR enabled, perf-profile `world_dof_enabled`, `settings.enable_dof`, and
-    /// `settings.dof_max_far_blur_amount > 1e-4`; **UNVERIFIED**).
+    /// HDR enabled, perf-profile `world_dof_enabled`, `settings.enable_dof`,
+    /// `settings.dof_max_far_blur_amount > 1e-4`, `settings.dof_focus_inner_radius > 1e-3`, and
+    /// `settings.dof_falloff_exponent > 1e-4`; matches BL2 `FDOFAndBloomBlendPixelShader` and live
+    /// `ORACLE-LIVE-3` `ref_01..04` where `DOF_FocusInnerRadius = 0` keeps distant cliffs sharp).
     pub fn effective_world_dof_active(&self) -> bool {
         if !self.hdr_enabled || !self.world_dof_enabled {
             return false;
         }
         let s = self.settings.sanitized();
-        s.enable_dof && s.dof_max_far_blur_amount > 1e-4
+        s.enable_dof
+            && s.dof_max_far_blur_amount > 1e-4
+            && s.dof_focus_inner_radius > 1e-3
+            && s.dof_falloff_exponent > 1e-4
     }
 
     /// Returns `true` when volumetric sun light shafts are enabled by both HDR/perf profile and
@@ -2742,7 +2758,13 @@ pub fn world_dof_far_transition_span_uu(focus_distance_uu: f32, focus_inner_radi
 /// or `<= focus_distance + focus_inner_radius`.
 pub fn eval_world_dof_coc(z_uu: f32, settings: &PostProcessSettings) -> f32 {
     let s = settings.sanitized();
-    if !s.enable_dof || s.dof_max_far_blur_amount <= 1e-4 || !z_uu.is_finite() || z_uu <= 0.0 {
+    if !s.enable_dof
+        || s.dof_max_far_blur_amount <= 1e-4
+        || s.dof_focus_inner_radius <= 1e-3
+        || s.dof_falloff_exponent <= 1e-4
+        || !z_uu.is_finite()
+        || z_uu <= 0.0
+    {
         return 0.0;
     }
     let z = z_uu.min(WORLD_DOF_MAX_DEPTH_UU);
@@ -3808,6 +3830,9 @@ pub struct PostProcessPass {
     targets: Option<Targets>,
     cached_vm_resolve: Option<CachedVmResolveGroup>,
     vm_resolve_bind_group_creations: u64,
+    global_sm3: Option<crate::global_sm3::GlobalSm3PostRuntime>,
+    global_sm3_lut_view: Option<wgpu::TextureView>,
+    last_baked_lut_key: Option<[u32; 13]>,
 }
 
 impl PostProcessPass {
@@ -4283,7 +4308,70 @@ impl PostProcessPass {
             targets: None,
             cached_vm_resolve: None,
             vm_resolve_bind_group_creations: 0,
+            global_sm3: None,
+            global_sm3_lut_view: None,
+            last_baked_lut_key: None,
         })
+    }
+
+    /// Attaches compiled BL2 `GlobalShaderCache-PC-D3D-SM3.bin` post-process pipelines
+    /// (`GlobalSm3PostRuntime`) to this `PostProcessPass`, creating a GPU-rendered `256x16`
+    /// `Rgba8Unorm` ColorGrading LUT target when `FLUTBlenderPixelShader<1>` is present.
+    /// Returns the number of live GPU global SM3 passes compiled.
+    pub fn attach_global_sm3(
+        &mut self,
+        device: &wgpu::Device,
+        lib: &crate::global_sm3::GlobalSm3Library,
+    ) -> usize {
+        let rt = crate::global_sm3::GlobalSm3PostRuntime::build_on_device(
+            device,
+            lib,
+            SCENE_HDR_FORMAT,
+        );
+        let count = rt.gpu_passes.len();
+        if rt.has_lut_blender() {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("postprocess global_sm3 FLUTBlender 256x16"),
+                size: wgpu::Extent3d {
+                    width: LUT_WIDTH,
+                    height: LUT_HEIGHT,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            self.global_sm3_lut_view = Some(tex.create_view(&wgpu::TextureViewDescriptor::default()));
+            self.last_baked_lut_key = None;
+            // Rebuild resolve bind group so binding(3) samples the GPU-baked FLUTBlender LUT.
+            self.targets = None;
+            self.cached_vm_resolve = None;
+        }
+        self.global_sm3 = Some(rt);
+        count
+    }
+
+    /// Returns `true` when BL2's compiled `GlobalShaderCache` post-process runtime is attached.
+    pub fn has_global_sm3(&self) -> bool {
+        self.global_sm3
+            .as_ref()
+            .is_some_and(|rt| !rt.gpu_passes.is_empty())
+    }
+
+    /// Returns `true` when live GPU-baked `FLUTBlenderPixelShader<1>` LUT shading is active
+    /// (requires HDR enabled, attached `GlobalSm3PostRuntime` with `LutBlender`, and no authored
+    /// 256x16 LUT texture overriding it).
+    pub fn is_global_sm3_lut_active(&self) -> bool {
+        self.config.hdr_enabled
+            && !self.has_lut
+            && self.global_sm3_lut_view.is_some()
+            && self
+                .global_sm3
+                .as_ref()
+                .is_some_and(|rt| rt.has_lut_blender())
     }
 
     /// Output swapchain/capture format this resolve pipeline targets.
@@ -5482,9 +5570,45 @@ impl PostProcessPass {
             self.last_dof_pass_count = 3;
         }
 
+        // Pass 3.5: When BL2's compiled `FLUTBlenderPixelShader<1>` is attached (and no authored
+        // 256x16 LUT overrides it), bake the live `256x16` `Rgba8Unorm` ColorGrading LUT on the GPU
+        // whenever PostProcessSettings grading vectors change.
+        let use_global_sm3_lut = self.is_global_sm3_lut_active();
+        if use_global_sm3_lut
+            && let (Some(rt), Some(lut_v)) =
+                (self.global_sm3.as_ref(), self.global_sm3_lut_view.as_ref())
+        {
+            let s = self.config.settings.sanitized();
+            let key = [
+                s.shadows[0].to_bits(),
+                s.shadows[1].to_bits(),
+                s.shadows[2].to_bits(),
+                s.high_lights[0].to_bits(),
+                s.high_lights[1].to_bits(),
+                s.high_lights[2].to_bits(),
+                s.mid_tones[0].to_bits(),
+                s.mid_tones[1].to_bits(),
+                s.mid_tones[2].to_bits(),
+                s.desaturation.to_bits(),
+                s.colorize[0].to_bits(),
+                s.colorize[1].to_bits(),
+                s.colorize[2].to_bits(),
+            ];
+            if self.last_baked_lut_key != Some(key)
+                && rt.encode_lut_blender_1(queue, encoder, lut_v, &self.config.settings)
+            {
+                self.last_baked_lut_key = Some(key);
+            }
+        }
+
         // Pass 4: Final fullscreen resolve (Bilateral SSAO upsample + Bloom + Light Shafts + DOF + Filmic Tonemap + Grading/LUT + BL2 Ink -> target)
-        let resolve_bytes =
+        let mut resolve_bytes =
             pack_resolve_params_with_ink_and_overrides(ink_params, &self.config, self.has_lut, ov);
+        if use_global_sm3_lut {
+            // `flags.y = 2.0` selects the GPU-baked `FLUTBlenderPixelShader<1>` 256x16 LUT directly.
+            // `flags` is vec4 #1 -> byte offset 16, `.y` is offset 20..24.
+            resolve_bytes[20..24].copy_from_slice(&2.0f32.to_le_bytes());
+        }
         let light_shaft_bytes = pack_light_shaft_params(&self.config, view_proj);
         queue.write_buffer(&self.resolve_params, 0, &resolve_bytes);
         queue.write_buffer(&self.light_shaft_params, 0, &light_shaft_bytes);
@@ -5559,6 +5683,13 @@ impl PostProcessPass {
         dof_a: &wgpu::TextureView,
         vm_depth: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
+        let active_lut_view = if !self.has_lut
+            && let Some(ref sm3_lut) = self.global_sm3_lut_view
+        {
+            sm3_lut
+        } else {
+            &self.lut_view
+        };
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("postprocess resolve group"),
             layout: &self.resolve_layout,
@@ -5577,7 +5708,7 @@ impl PostProcessPass {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: wgpu::BindingResource::TextureView(&self.lut_view),
+                    resource: wgpu::BindingResource::TextureView(active_lut_view),
                 },
                 wgpu::BindGroupEntry {
                     binding: 4,

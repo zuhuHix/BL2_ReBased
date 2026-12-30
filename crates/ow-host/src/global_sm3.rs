@@ -16,6 +16,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 use crate::sm3_runtime::sm3_constants_layout;
 use crate::sm3_wgsl::{
@@ -56,7 +57,7 @@ impl GlobalSm3PassKind {
             Self::EdgeDetection => "FEdgeDetectionPostProcessBlendPixelShader",
             Self::ForegroundEdgeDetection => "FForegroundEdgeDetectionPostProcessBlendPixelShader",
             Self::UberPostProcess => "FUberPostProcessBlendPixelShader0000",
-            Self::LutBlender => "FLUTBlenderPixelShader",
+            Self::LutBlender => "FLUTBlenderPixelShader<1>",
         }
     }
 }
@@ -238,6 +239,21 @@ impl GlobalSm3Library {
         Ok(Self::from_cache(&cache, disk_cache))
     }
 
+    /// Discovers and caches the local Borderlands 2 installation's `GlobalShaderCache-PC-D3D-SM3.bin`
+    /// once per process (returns `None` when no BL2 install is present or `OPENWILLOW_SM3_SHADERS=0`).
+    pub fn discover_default() -> Option<Arc<Self>> {
+        static CACHE: OnceLock<Option<Arc<GlobalSm3Library>>> = OnceLock::new();
+        CACHE
+            .get_or_init(|| {
+                let cooked = crate::sm3_runtime::discover_bl2_cooked_dir()?;
+                Self::load_from_cooked(&cooked, None)
+                    .ok()
+                    .filter(|lib| !lib.passes.is_empty())
+                    .map(Arc::new)
+            })
+            .clone()
+    }
+
     pub fn get(&self, kind: GlobalSm3PassKind) -> Option<&CompiledGlobalSm3Pass> {
         self.passes.get(&kind)
     }
@@ -247,22 +263,74 @@ impl GlobalSm3Library {
 pub struct GlobalSm3GpuPass {
     pub kind: GlobalSm3PassKind,
     pub shader_type: String,
+    pub target_format: wgpu::TextureFormat,
     pub pipeline: wgpu::RenderPipeline,
     pub const_bgl: Option<wgpu::BindGroupLayout>,
     pub sampler_bgl: Option<wgpu::BindGroupLayout>,
     pub const_buffer_bytes: usize,
+    pub const_buffer_len: u32,
+    pub inline_defs: Vec<(u16, [f32; 4])>,
     pub float4_params: BTreeMap<String, (u16, u16)>,
     pub sampler_params: BTreeMap<String, u16>,
+}
+
+impl GlobalSm3GpuPass {
+    /// Allocates a `[f32; 4]` constant register array seeded with the shader's inline `def cN`
+    /// literals and sized to `const_buffer_len`.
+    pub fn new_const_buffer(&self) -> Vec<[f32; 4]> {
+        let len = (self.const_buffer_len as usize).max(16);
+        let mut buf = vec![[0.0f32; 4]; len];
+        for &(slot, val) in &self.inline_defs {
+            let idx = usize::from(slot);
+            if idx < buf.len() {
+                buf[idx] = val;
+            }
+        }
+        buf
+    }
+
+    /// Sets a named `float4` CTAB uniform register inside `consts`.
+    pub fn set_float4(&self, consts: &mut [[f32; 4]], name: &str, value: [f32; 4]) -> bool {
+        let Some(&(base, _count)) = self.float4_params.get(name) else {
+            return false;
+        };
+        let idx = usize::from(base);
+        if idx < consts.len() {
+            consts[idx] = value;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Serializes `consts` into a byte buffer sized to `const_buffer_bytes` for `queue.write_buffer`.
+    pub fn pack_const_bytes(&self, consts: &[[f32; 4]]) -> Vec<u8> {
+        let mut out = vec![0u8; self.const_buffer_bytes];
+        let max_slots = (self.const_buffer_bytes / 16).min(consts.len());
+        for (i, slot) in consts.iter().take(max_slots).enumerate() {
+            let base = i * 16;
+            for (lane, &v) in slot.iter().enumerate() {
+                let finite = if v.is_finite() { v } else { 0.0 };
+                out[base + lane * 4..base + (lane + 1) * 4]
+                    .copy_from_slice(&finite.to_le_bytes());
+            }
+        }
+        out
+    }
 }
 
 /// Collection of GPU-ready global SM3 post-process pipelines built on a `wgpu::Device`.
 pub struct GlobalSm3PostRuntime {
     pub gpu_passes: BTreeMap<GlobalSm3PassKind, GlobalSm3GpuPass>,
     pub build_errors: Vec<(GlobalSm3PassKind, String)>,
+    lut_const_buf: Option<wgpu::Buffer>,
+    lut_const_bg: Option<wgpu::BindGroup>,
 }
 
 impl GlobalSm3PostRuntime {
-    /// Compiles every pass in `lib` into a validated `wgpu::RenderPipeline` targeting `target_format`.
+    /// Compiles every pass in `lib` into a validated `wgpu::RenderPipeline`.
+    /// `GlobalSm3PassKind::LutBlender` targets `wgpu::TextureFormat::Rgba8Unorm` (matching BL2's
+    /// `256x16` `ColorGradingLUT`); all other HDR passes target `target_format`.
     pub fn build_on_device(
         device: &wgpu::Device,
         lib: &GlobalSm3Library,
@@ -271,6 +339,8 @@ impl GlobalSm3PostRuntime {
         let mut runtime = Self {
             gpu_passes: BTreeMap::new(),
             build_errors: Vec::new(),
+            lut_const_buf: None,
+            lut_const_bg: None,
         };
 
         for (&kind, pass) in &lib.passes {
@@ -361,8 +431,12 @@ impl GlobalSm3PostRuntime {
                 source: wgpu::ShaderSource::Wgsl(pass.compiled_ps.wgsl.as_str().into()),
             });
 
+            let pass_format = match kind {
+                GlobalSm3PassKind::LutBlender => wgpu::TextureFormat::Rgba8Unorm,
+                _ => target_format,
+            };
             let targets = [Some(wgpu::ColorTargetState {
-                format: target_format,
+                format: pass_format,
                 blend: None,
                 write_mask: wgpu::ColorWrites::ALL,
             })];
@@ -388,15 +462,40 @@ impl GlobalSm3PostRuntime {
                 cache: None,
             });
 
+            if kind == GlobalSm3PassKind::LutBlender
+                && let Some(ref c_bgl) = const_bgl
+                && const_bytes > 0
+            {
+                let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("global_sm3_lut_blender_consts"),
+                    size: const_bytes as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("global_sm3_lut_blender_const_bg"),
+                    layout: c_bgl,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: buf.as_entire_binding(),
+                    }],
+                });
+                runtime.lut_const_buf = Some(buf);
+                runtime.lut_const_bg = Some(bg);
+            }
+
             runtime.gpu_passes.insert(
                 kind,
                 GlobalSm3GpuPass {
                     kind,
                     shader_type: pass.shader_type.clone(),
+                    target_format: pass_format,
                     pipeline,
                     const_bgl,
                     sampler_bgl,
                     const_buffer_bytes: const_bytes,
+                    const_buffer_len: pass.compiled_ps.const_buffer_len,
+                    inline_defs: pass.compiled_ps.inline_defs.clone(),
                     float4_params: pass.float4_params.clone(),
                     sampler_params: pass.sampler_params.clone(),
                 },
@@ -404,6 +503,104 @@ impl GlobalSm3PostRuntime {
         }
 
         runtime
+    }
+
+    /// Returns `true` when BL2's compiled `FLUTBlenderPixelShader<1>` pipeline and uniform buffer
+    /// are ready to bake a `256x16` `Rgba8Unorm` ColorGrading LUT on the GPU.
+    pub fn has_lut_blender(&self) -> bool {
+        self.gpu_passes.contains_key(&GlobalSm3PassKind::LutBlender)
+            && self.lut_const_buf.is_some()
+            && self.lut_const_bg.is_some()
+    }
+
+    /// Encodes BL2's compiled `FLUTBlenderPixelShader<1>` pass to bake a `256x16` `Rgba8Unorm`
+    /// ColorGrading LUT from `PostProcessSettings` (`Scene_Shadows`, `Scene_HighLights`,
+    /// `Scene_MidTones`, `Scene_Desaturation`, `Scene_Colorize`; exact BL2 `FLUTBlender` CTAB
+    /// uniform packing). Returns `true` if the pass was encoded.
+    pub fn encode_lut_blender_1(
+        &self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_lut_view: &wgpu::TextureView,
+        settings: &crate::lighting::PostProcessSettings,
+    ) -> bool {
+        let (Some(pass), Some(buf), Some(bg)) = (
+            self.gpu_passes.get(&GlobalSm3PassKind::LutBlender),
+            self.lut_const_buf.as_ref(),
+            self.lut_const_bg.as_ref(),
+        ) else {
+            return false;
+        };
+        let s = settings.sanitized();
+        let desat = s.desaturation.clamp(0.0, 1.0);
+        let inv_hi = [
+            1.0 / s.high_lights[0].max(1e-4),
+            1.0 / s.high_lights[1].max(1e-4),
+            1.0 / s.high_lights[2].max(1e-4),
+            0.0,
+        ];
+        let mut consts = pass.new_const_buffer();
+        pass.set_float4(&mut consts, "LUTWeights", [1.0, 0.0, 0.0, 0.0]);
+        pass.set_float4(
+            &mut consts,
+            "SceneShadowsAndDesaturation",
+            [s.shadows[0], s.shadows[1], s.shadows[2], 1.0 - desat],
+        );
+        pass.set_float4(&mut consts, "SceneInverseHighLights", inv_hi);
+        pass.set_float4(
+            &mut consts,
+            "SceneMidTones",
+            [
+                s.mid_tones[0].clamp(0.25, 4.0),
+                s.mid_tones[1].clamp(0.25, 4.0),
+                s.mid_tones[2].clamp(0.25, 4.0),
+                0.0,
+            ],
+        );
+        pass.set_float4(
+            &mut consts,
+            "SceneScaledLuminanceWeights",
+            [desat * 0.30, desat * 0.59, desat * 0.11, 0.0],
+        );
+        pass.set_float4(
+            &mut consts,
+            "SceneColorize",
+            [
+                s.colorize[0].clamp(0.5, 1.5),
+                s.colorize[1].clamp(0.5, 1.5),
+                s.colorize[2].clamp(0.5, 1.5),
+                1.0,
+            ],
+        );
+        // DisplayGamma = 2.2 -> GammaInverse = 1 / 2.2 so 2.2 * GammaInverse == 1.0.
+        pass.set_float4(
+            &mut consts,
+            "GammaColorScaleAndInverse",
+            [1.0, 1.0, 1.0, 1.0 / 2.2],
+        );
+        pass.set_float4(&mut consts, "GammaOverlayColor", [0.0, 0.0, 0.0, 0.0]);
+
+        let bytes = pass.pack_const_bytes(&consts);
+        queue.write_buffer(buf, 0, &bytes);
+
+        let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("global_sm3_flut_blender_1"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_lut_view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        rpass.set_pipeline(&pass.pipeline);
+        rpass.set_bind_group(0, bg, &[]);
+        rpass.draw(0..3, 0..1);
+        true
     }
 }
 

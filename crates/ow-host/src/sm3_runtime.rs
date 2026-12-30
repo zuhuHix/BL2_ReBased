@@ -2119,6 +2119,11 @@ pub struct Sm3BatchUniforms {
     pub use_raw_sky: bool,
     pub is_sky: bool,
     pub is_borealis: bool,
+    /// Whether `DayNightCycle` `Auroura` (`InterpTrackFloatMaterialParam`) drives `p_EnableAurara`
+    /// on this batch (`true` for `MaterialInstanceConstant`s like `Master_ArauraBorealis_INST`,
+    /// `false` for base `Engine.Material` `Master_ArauraBorealis` whose cooked `p_EnableAurara`
+    /// default stays untouched by Matinee material-param tracks in UE3/BL2).
+    pub aurora_matinee_target: bool,
     pub two_sided_sign: f32,
     /// When `true`, zeroes `AmbientColorAndSkyFactor.w` so indoor unlightmapped dynamic movers
     /// enclosed by `ShadowMode::Occluded` geometry do not receive outdoor `SkyLight` wash
@@ -2145,6 +2150,7 @@ impl Default for Sm3BatchUniforms {
             use_raw_sky: false,
             is_sky: false,
             is_borealis: false,
+            aurora_matinee_target: true,
             two_sided_sign: 1.0,
             sky_occluded: false,
             shadow_factor: false,
@@ -2158,6 +2164,7 @@ struct MaterialParamLookup<'a> {
     frame: &'a Sm3FrameUniforms,
     is_sky: bool,
     is_borealis: bool,
+    aurora_matinee_target: bool,
 }
 
 impl Sm3UniformParamLookup for MaterialParamLookup<'_> {
@@ -2188,6 +2195,7 @@ impl Sm3UniformParamLookup for MaterialParamLookup<'_> {
             }
             if (name.eq_ignore_ascii_case("p_EnableAurara")
                 || name.eq_ignore_ascii_case("p_EnableAurora"))
+                && self.aurora_matinee_target
                 && let Some(v) = self.frame.enable_aurora_override
             {
                 return Some(if v.is_finite() { v } else { 0.0 });
@@ -2327,6 +2335,7 @@ pub fn pack_sm3_constants(
         frame,
         is_sky: batch.is_sky,
         is_borealis: batch.is_borealis,
+        aurora_matinee_target: batch.aurora_matinee_target,
     };
     let c_len = if has_c {
         compiled.const_buffer_len as usize
@@ -3260,7 +3269,8 @@ fn build_sm3_pipeline_safe(
     } else {
         front_face_normal
     };
-    let cull_mode = (!key.two_sided && key.pass != Sm3PassKind::Sky).then_some(wgpu::Face::Back);
+    let cull_mode = (!key.two_sided && key.pass != Sm3PassKind::Sky && !key.is_borealis)
+        .then_some(wgpu::Face::Back);
     let blend = match key.pass {
         Sm3PassKind::Sky | Sm3PassKind::Opaque | Sm3PassKind::Masked => wgpu::BlendState::REPLACE,
         Sm3PassKind::Translucent => wgpu::BlendState::ALPHA_BLENDING,
@@ -4094,10 +4104,15 @@ impl Sm3RuntimeScene {
             let uses_scene_copy = viewport_rebind
                 .as_ref()
                 .is_some_and(|p| p.uses_scene_color || p.uses_scene_depth);
-            let use_raw_sky = matches!(
+            let has_lm_policy = matches!(
                 eff_policy,
                 Sm3LightPolicy::DirectionalTextureLm | Sm3LightPolicy::DirectionalVertexLm
             );
+            let aurora_matinee_target = !input.is_borealis
+                || !slot
+                    .path
+                    .to_ascii_lowercase()
+                    .ends_with(".master_arauraborealis");
             let fallback_indoor_enclosure = if lm_indoor_candidate
                 && compiled_ps.uses_relative_const
                 && !is_zero_origin_dynamic
@@ -4117,9 +4132,10 @@ impl Sm3RuntimeScene {
                 lightmap_scale_0: input.lightmap_scale_0,
                 lightmap_scale_1: input.lightmap_scale_1,
                 object_center_radius: input.object_center_radius,
-                use_raw_sky,
+                use_raw_sky: has_lm_policy,
                 is_sky: input.pass == Sm3PassKind::Sky,
                 is_borealis: input.is_borealis,
+                aurora_matinee_target,
                 two_sided_sign: 1.0,
                 sky_occluded: indoor_unlit_mover,
                 shadow_factor: !unlit_plus_sun
@@ -4141,7 +4157,7 @@ impl Sm3RuntimeScene {
             };
 
             let mut sun_draw: Option<(PendingDraw, usize)> = None;
-            if (use_raw_sky || unlit_plus_sun)
+            if (has_lm_policy || unlit_plus_sun)
                 && matches!(input.pass, Sm3PassKind::Opaque | Sm3PassKind::Masked)
                 && let Some(sun_ref) = select_additive_sun_ps_ref_for_vf(
                     shader_map,
@@ -5886,7 +5902,7 @@ impl Sm3TerrainRuntime {
                     all_ok = false;
                     break;
                 };
-                let use_raw_sky = matches!(eff_policy, Sm3LightPolicy::DirectionalTextureLm);
+                let has_lightmap = matches!(eff_policy, Sm3LightPolicy::DirectionalTextureLm);
                 let Ok((compiled_ps, _)) = library.get_or_compile_shader(&ps_ref.shader_id) else {
                     all_ok = false;
                     break;
@@ -6132,7 +6148,7 @@ impl Sm3TerrainRuntime {
                 let batch_uniforms = Sm3BatchUniforms {
                     lightmap_scale_0: layer.lightmap_scale_0,
                     lightmap_scale_1: layer.lightmap_scale_1,
-                    use_raw_sky,
+                    use_raw_sky: has_lightmap,
                     shadow_factor: has_shadow && layer.shadow_factor,
                     ..Default::default()
                 };
@@ -6144,7 +6160,7 @@ impl Sm3TerrainRuntime {
                     lm_uv_scale_bias: layer.lm_uv_scale_bias,
                     sh_uv_scale_bias: layer.sh_uv_scale_bias,
                     batch_uniforms,
-                    has_lightmap: use_raw_sky,
+                    has_lightmap,
                     basepass: base_stage,
                     additive_sun: sun_stage.map(|(s, _)| s),
                 });
@@ -8049,6 +8065,7 @@ mod tests {
             frame: &base_frame,
             is_sky: true,
             is_borealis: false,
+            aurora_matinee_target: true,
         };
         assert_eq!(lookup_none.scalar_param("Time_of_Day"), Some(42.5));
 
@@ -8060,6 +8077,7 @@ mod tests {
             frame: &frame_override,
             is_sky: true,
             is_borealis: false,
+            aurora_matinee_target: true,
         };
         assert_eq!(lookup_override.scalar_param("Time_of_Day"), Some(50.0));
 
@@ -8071,6 +8089,7 @@ mod tests {
             frame: &frame_nan,
             is_sky: true,
             is_borealis: false,
+            aurora_matinee_target: true,
         };
         assert_eq!(lookup_nan.scalar_param("Time_of_Day"), Some(0.0));
 
@@ -8083,6 +8102,7 @@ mod tests {
             frame: &base_frame,
             is_sky: true,
             is_borealis: false,
+            aurora_matinee_target: true,
         };
         assert_eq!(lookup_mat_inf.scalar_param("Time_of_Day"), Some(0.0));
 
@@ -9389,12 +9409,29 @@ mod tests {
             frame: &frame,
             is_sky: false,
             is_borealis: true,
+            aurora_matinee_target: true,
         };
         assert_eq!(lookup_borealis.scalar_param("p_EnableAurara"), Some(0.85));
         assert_eq!(
             lookup_borealis.vector_param("Horizion_track_color_multiplier"),
             Some([0.4, 0.5, 0.6, 1.0])
         );
+        // Base `Master_ArauraBorealis` (`aurora_matinee_target = false`) preserves its cooked
+        // `p_EnableAurara` default instead of being zeroed by `Master_ArauraBorealis_INST` tracks.
+        let mat_base_aurora = Sm3MaterialData {
+            scalars: vec![("p_EnableAurara".into(), 1.0)],
+            ..Default::default()
+        };
+        let mut frame_zero_aurora = frame;
+        frame_zero_aurora.enable_aurora_override = Some(0.0);
+        let lookup_base_aurora = MaterialParamLookup {
+            data: &mat_base_aurora,
+            frame: &frame_zero_aurora,
+            is_sky: false,
+            is_borealis: true,
+            aurora_matinee_target: false,
+        };
+        assert_eq!(lookup_base_aurora.scalar_param("p_EnableAurara"), Some(1.0));
 
         // 3. P0-D6: RimShaderColor and WorldIncidentLighting (incident sun color, not unit sun_dir).
         let mut c_ps = compile_sm3_to_wgsl(&build_synthetic_ps_bytecode()).unwrap();

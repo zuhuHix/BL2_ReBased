@@ -340,14 +340,13 @@ fn fs_edge_apply(in: EdgeVertOut) -> @location(0) vec4<f32> {
     let fog_k = max(edge_u.extra.z, 0.0);
     let fog_max = clamp(edge_u.extra.w, 0.0, 1.0);
     let has_scene_fog = !is_fg && fog_k > 1e-8 && fog_max > 1e-4;
-    // Early-out beyond 3200 uu on fogged worlds before sampling neighbor depth texels (UNVERIFIED).
-    if (has_scene_fog && d_c <= near_plane * (1.0 / 3200.0)) {
-        discard;
-    }
 
-    // Real BL2 `FEdgeDetectionPostProcessBlendPixelShader` preserves crisp 2px Sobel comic ink
-    // silhouettes at <=1080p (matching `ref_01_final.png` / `ref_03_final.png` at 1280x720) and
-    // scales proportionally above 1080p (1440p -> 3px, 4K -> 4px) with exact `edge_lo = 0.10`.
+    // Exact BL2 `FEdgeDetectionPostProcessBlendPixelShader` / `FForegroundEdgeDetectionPostProcessBlendPixelShader`:
+    // 2px tap stride at <=1080p scaling proportionally above 1080p, one-sided relative depth
+    // `max(z_i / z_c - 1, 0)` for world DPG (two-sided for foreground viewmodel), anisotropic
+    // Sobel weights `H=(5, 2)` / `V=(1.2, 1.2)`, `smoothstep(0.10, 1.00, g)` for world (linear
+    // `clamp(g, 0, 1)` for foreground), and alpha-test discard when `factor > 244/255`.
+    // No invented `3200 uu` cutoff or grazing-angle gate (matches real BL2 `ref_01..05_final.png`).
     let sx = max(i32(round(2.0 * max(w / 1920.0, 1.0))), 1);
     let sy = max(i32(round(2.0 * max(h / 1080.0, 1.0))), 1);
     let edge_lo = 0.10;
@@ -360,8 +359,6 @@ fn fs_edge_apply(in: EdgeVertOut) -> @location(0) vec4<f32> {
 
     var gx = 0.0;
     var gy = 0.0;
-    var grazing_gate = 1.0;
-    var borders_sky = false;
     if (fast_4tap) {
         var r_t = 0.0;
         var r_l = 0.0;
@@ -375,15 +372,6 @@ fn fs_edge_apply(in: EdgeVertOut) -> @location(0) vec4<f32> {
         } else {
             let d_min4 = min(min(d_t, d_l), min(d_r, d_b));
             if (d_min4 > 1e-6 && d_min4 >= d_c * 0.993) {
-                discard;
-            }
-            borders_sky = d_min4 <= d_sky_cutoff;
-            let curv = max(
-                edge_pair_convexity(d_c, d_l, d_r, d_sky),
-                edge_pair_convexity(d_c, d_t, d_b, d_sky),
-            );
-            grazing_gate = edge_grazing_gate(curv);
-            if (grazing_gate <= 1e-4) {
                 discard;
             }
             r_t = select(0.0, max(d_c / select(d_sky, max(d_t, d_sky), d_t > 1e-6) - 1.0, 0.0), d_t < d_c);
@@ -421,19 +409,6 @@ fn fs_edge_apply(in: EdgeVertOut) -> @location(0) vec4<f32> {
             if (d_min > 1e-6 && d_min >= d_c * 0.993) {
                 discard;
             }
-            borders_sky = d_min <= d_sky_cutoff;
-            let curv_hv = max(
-                edge_pair_convexity(d_c, d_l, d_r, d_sky),
-                edge_pair_convexity(d_c, d_t, d_b, d_sky),
-            );
-            let curv_diag = max(
-                edge_pair_convexity(d_c, d_tl, d_br, d_sky),
-                edge_pair_convexity(d_c, d_tr, d_bl, d_sky),
-            );
-            grazing_gate = edge_grazing_gate(max(curv_hv, curv_diag));
-            if (grazing_gate <= 1e-4) {
-                discard;
-            }
             r_tl = select(0.0, max(d_c / select(d_sky, max(d_tl, d_sky), d_tl > 1e-6) - 1.0, 0.0), d_tl < d_c);
             r_t  = select(0.0, max(d_c / select(d_sky, max(d_t,  d_sky), d_t  > 1e-6) - 1.0, 0.0), d_t  < d_c);
             r_tr = select(0.0, max(d_c / select(d_sky, max(d_tr, d_sky), d_tr > 1e-6) - 1.0, 0.0), d_tr < d_c);
@@ -448,25 +423,16 @@ fn fs_edge_apply(in: EdgeVertOut) -> @location(0) vec4<f32> {
     }
 
     let g = sqrt(gx * gx + gy * gy);
-    let z_c = min(near_plane / d_c, 65000.0);
-    // Dissolve distant world ink smoothly with scene HeightFog transmittance + 850..3200 uu
-    // far-horizon / 0.88 sky-edge fade on fogged worlds so close foreground silhouettes (<= 850 uu)
-    // keep 100% crisp BL2 comic ink while midground snow ridges and distant train wreckage dissolve
-    // smoothly into arctic fog (UNVERIFIED live visual calibration).
     var fog_keep = 1.0;
-    if (has_scene_fog && z_c > fog_start) {
-        let fog_dist = z_c - fog_start;
-        let raw_t = exp(-min(fog_dist * fog_k, 40.0));
-        fog_keep = clamp(max(raw_t, 1.0 - fog_max), 0.0, 1.0);
+    if (has_scene_fog) {
+        let z_c = min(near_plane / d_c, 65000.0);
+        if (z_c > fog_start) {
+            let fog_dist = z_c - fog_start;
+            let raw_t = exp(-min(fog_dist * fog_k, 40.0));
+            fog_keep = clamp(max(raw_t, 1.0 - fog_max), 0.0, 1.0);
+        }
     }
-    let far_atten = select(
-        clamp(1.0 - max(z_c - 12000.0, 0.0) * (1.0 / 53000.0), 0.0, 1.0),
-        edge_far_distance_atten(z_c, borders_sky) * fog_keep,
-        has_scene_fog,
-    );
-    let dist_fade = select(far_atten, 1.0, is_fg);
-    let edge = select(smoothstep(edge_lo, 1.00, g) * grazing_gate, clamp(g, 0.0, 1.0), is_fg)
-        * strength * dist_fade;
+    let edge = select(smoothstep(edge_lo, 1.00, g) * fog_keep, clamp(g, 0.0, 1.0), is_fg) * strength;
     let factor = clamp(1.0 - edge, 0.0, 1.0);
     if (factor > (244.0 / 255.0)) {
         discard;

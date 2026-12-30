@@ -763,10 +763,12 @@ fn fs_vm_depth(in: VsOut) -> @builtin(frag_depth) f32 {
     );
 
     // Case 3: `bEnableDOF = true` -> far region blurs strongly; in-focus, is_vm, & sky stay exact!
+    // Use a positive `dof_focus_inner_radius` because BL2 treats `0.0` as disabled (e.g. `Glacial_P`
+    // / `SouthernShelf_P` stock cooked `PostProcessVolume`s set `FocusInnerRadius = 0`).
     let mut dof_settings = PostProcessSettings::default();
     dof_settings.enable_dof = true;
     dof_settings.dof_focus_distance = 2_000.0;
-    dof_settings.dof_focus_inner_radius = 0.0;
+    dof_settings.dof_focus_inner_radius = 100.0;
     dof_settings.dof_falloff_exponent = 1.0;
     dof_settings.dof_max_far_blur_amount = 0.85;
     dof_settings.dof_blur_kernel_size = 200.0;

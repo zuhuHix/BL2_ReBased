@@ -3425,6 +3425,7 @@ pub struct VfxState {
     phaselock: Option<PhaselockOrb>,
     phaselock_timeline: Option<PhaselockTimelineState>,
     loot_beams: Vec<LootBeamVisual>,
+    cooked_particles: crate::cooked_particles::CookedParticleRuntime,
 }
 
 impl VfxState {
@@ -3452,6 +3453,7 @@ impl VfxState {
             phaselock: None,
             phaselock_timeline: None,
             loot_beams: Vec::with_capacity(MAX_VFX_QUADS / 4),
+            cooked_particles: crate::cooked_particles::CookedParticleRuntime::default(),
         }
     }
 
@@ -3471,6 +3473,7 @@ impl VfxState {
         self.phaselock = None;
         self.phaselock_timeline = None;
         self.loot_beams.clear();
+        self.cooked_particles.clear();
         self.elapsed = 0.0;
     }
 
@@ -3495,6 +3498,48 @@ impl VfxState {
             && self.phaselock.is_none()
             && self.phaselock_timeline.is_none()
             && self.loot_beams.is_empty()
+            && self.cooked_particles.is_empty()
+    }
+
+    /// Spawns a cooked UE3 Cascade [`ow_assets::particle::ParticleSystemTemplate`] at `origin_uu`
+    /// inside this [`VfxState`], returning the number of active emitters added.
+    pub fn spawn_cooked_particle_system(
+        &mut self,
+        template: &ow_assets::particle::ParticleSystemTemplate,
+        origin_uu: [f32; 3],
+    ) -> usize {
+        self.cooked_particles.spawn_system(template, origin_uu)
+    }
+
+    /// Spawns a cooked UE3 Cascade template at `origin_uu` and returns its allocated emitter slot
+    /// indices so moving attachments can update emitter origins via [`Self::set_cooked_emitter_origin`].
+    pub fn spawn_cooked_particle_system_slots(
+        &mut self,
+        template: &ow_assets::particle::ParticleSystemTemplate,
+        origin_uu: [f32; 3],
+    ) -> Vec<usize> {
+        self.cooked_particles
+            .spawn_system_returning_slots(template, origin_uu)
+    }
+
+    /// Updates the world origin (uu) of a previously spawned cooked emitter slot.
+    pub fn set_cooked_emitter_origin(&mut self, slot: usize, origin_uu: [f32; 3]) {
+        self.cooked_particles.set_emitter_origin(slot, origin_uu);
+    }
+
+    /// Number of currently live particles simulated by cooked Cascade emitters.
+    pub fn cooked_particle_count(&self) -> usize {
+        self.cooked_particles.live_particle_count()
+    }
+
+    /// Number of active cooked Cascade emitters attached to this [`VfxState`].
+    pub fn cooked_emitter_count(&self) -> usize {
+        self.cooked_particles.active_emitter_count()
+    }
+
+    /// Mutable access to the embedded cooked Cascade particle runtime.
+    pub fn cooked_particles_mut(&mut self) -> &mut crate::cooked_particles::CookedParticleRuntime {
+        &mut self.cooked_particles
     }
 
     /// Returns a snapshot of current per-category active counts and the hard quad cap.
@@ -3739,6 +3784,7 @@ impl VfxState {
             }
         }
         self.step_phaselock_timeline(dt);
+        self.cooked_particles.step(dt);
     }
 
     fn step_phaselock_timeline(&mut self, dt: f32) {
@@ -8828,7 +8874,8 @@ pub fn build_vfx_vertices_into(
         .saturating_add(state.casings.len())
         .saturating_add(state.status_particles.len())
         .saturating_add(state.sparks.len())
-        .saturating_add(state.loot_beams.len());
+        .saturating_add(state.loot_beams.len())
+        .saturating_add(state.cooked_particles.live_particle_count());
     if quad_effects_total == 0 {
         return Ok(0);
     }
@@ -9176,6 +9223,46 @@ pub fn build_vfx_vertices_into(
             [beam.color_rgb[0], beam.color_rgb[1], beam.color_rgb[2], 0.78],
             [SHAPE_LOOT_BEAM, phase],
         );
+    }
+
+    // 8. Live cooked UE3 Cascade `ParticleSystemTemplate` billboard particles (`ow_assets::particle`
+    //    + `cooked_particles::CookedParticleRuntime`; UNVERIFIED host rendering).
+    if state.cooked_particles.live_particle_count() > 0 && quads < MAX_VFX_QUADS {
+        let mut cooked_quads = Vec::with_capacity(state.cooked_particles.live_particle_count());
+        state.cooked_particles.collect_quads(&mut cooked_quads);
+        for q in &cooked_quads {
+            if quads >= MAX_VFX_QUADS {
+                break;
+            }
+            if !is_finite_3(q.world_pos_uu)
+                || !q.size_uu.iter().all(|v| v.is_finite())
+                || !q.color_rgba.iter().all(|v| v.is_finite())
+            {
+                continue;
+            }
+            let alpha = q.color_rgba[3].clamp(0.0, 1.0);
+            if alpha <= 1e-4 {
+                continue;
+            }
+            let half_size = (0.5 * q.size_uu[0].abs().max(q.size_uu[1].abs())).clamp(0.5, 256.0);
+            let color = [
+                q.color_rgba[0].clamp(0.0, 8.0),
+                q.color_rgba[1].clamp(0.0, 8.0),
+                q.color_rgba[2].clamp(0.0, 8.0),
+                alpha,
+            ];
+            push_billboard(
+                out,
+                &mut quads,
+                q.world_pos_uu,
+                half_size,
+                right,
+                up,
+                0.0,
+                color,
+                [SHAPE_SPARK, q.age_frac.clamp(0.0, 1.0)],
+            );
+        }
     }
 
     Ok(quads)

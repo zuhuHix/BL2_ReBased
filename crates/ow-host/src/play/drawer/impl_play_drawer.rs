@@ -2624,6 +2624,29 @@ impl PlayDrawer {
         self
     }
 
+    /// Spawns cooked UE3 Cascade [`ow_assets::particle::ParticleSystemTemplate`] placements into
+    /// this drawer's live [`VfxState`] so real cooked emitters simulate and render in the HDR VFX
+    /// pass (`UNVERIFIED`).
+    pub fn with_cooked_particles(
+        mut self,
+        systems: &[(ow_assets::particle::ParticleSystemTemplate, [f32; 3])],
+    ) -> PlayDrawer {
+        for (tpl, origin) in systems {
+            let _ = self.vfx_state.spawn_cooked_particle_system(tpl, *origin);
+        }
+        self
+    }
+
+    /// Spawns one cooked Cascade [`ow_assets::particle::ParticleSystemTemplate`] at `origin_uu`
+    /// inside this drawer's live [`VfxState`].
+    pub fn spawn_cooked_particle_system(
+        &mut self,
+        template: &ow_assets::particle::ParticleSystemTemplate,
+        origin_uu: [f32; 3],
+    ) -> usize {
+        self.vfx_state.spawn_cooked_particle_system(template, origin_uu)
+    }
+
     /// Attached ambient VFX state, if any (lane VP5).
     pub fn ambient_vfx(&self) -> Option<&AmbientVfxState> {
         self.ambient_vfx.as_ref()

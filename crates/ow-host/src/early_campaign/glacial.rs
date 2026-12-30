@@ -5057,7 +5057,13 @@ impl EarlyCampaignController {
                 // `SeqAct_Toggle_17`: Signpost triggers start `bEnabled = False` and enable only
                 // once Claptrap arrives at `WillowAIMoveNode_71`.
                 if at_wait_node(gate.claptrap_wait_node_uu) {
-                    let player_in = player_pos_valid && gate.contains_player_feet(safe_player_pos);
+                    let player_at_front_door = player_pos_valid
+                        && self
+                            .cooked_ch1_anchors
+                            .rendezvous_gate(Chapter1RendezvousRole::FrontDoor)
+                            .is_some_and(|fg| fg.contains_player_feet(safe_player_pos));
+                    let player_in = (player_pos_valid && gate.contains_player_feet(safe_player_pos))
+                        || player_at_front_door;
                     if player_in {
                         // UNVERIFIED: Claptrap welcome signpost cue outside Claptrap's Place.
                         self.queue_dialog_with_event(

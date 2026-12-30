@@ -3102,6 +3102,7 @@ struct PreparedWindowedPlayMap {
     pawns: Option<ow_host::anim::pawns::PawnLayer>,
     doors: ow_host::doors::DoorsState,
     ambient_vfx: ow_host::ambient_vfx::AmbientVfxState,
+    cooked_particle_systems: Vec<(ow_assets::particle::ParticleSystemTemplate, [f32; 3])>,
     loot_state: ow_host::loot::LootWorldState,
     vendors_state: ow_host::vendors::VendorsState,
     plan: DrawPlan,
@@ -5286,6 +5287,22 @@ fn prepare_windowed_play_map(
             let snow = ambient_vfx.snowfall_intensity().max(biome_snow);
             let ambient_vfx = ambient_vfx.with_snowfall_intensity(snow);
             println!("{}", ambient_vfx.summary());
+            let cooked_particle_systems = if fast_menu_mode {
+                Vec::new()
+            } else {
+                let placed = ow_host::cooked_particles::collect_placed_cooked_systems(
+                    &aux_defs,
+                    scene_ref,
+                    &ambient_vfx,
+                );
+                if !placed.is_empty() {
+                    println!(
+                        "cooked particles: {} world ParticleSystem placement(s) bound to VfxState",
+                        placed.len(),
+                    );
+                }
+                placed
+            };
 
             let story_portals = if !is_menu_map {
                 ow_host::fast_travel_station::LevelTravelPortalSet::from_scene_or_builtin(
@@ -5393,6 +5410,7 @@ fn prepare_windowed_play_map(
             (
                 doors,
                 ambient_vfx,
+                cooked_particle_systems,
                 story_portals,
                 cooked_ch1_anchors,
                 cooked_eye_rip_matinee,
@@ -5528,6 +5546,7 @@ fn prepare_windowed_play_map(
                 (
                     ow_host::doors::DoorsState::empty(),
                     ow_host::ambient_vfx::AmbientVfxState::empty(),
+                    Vec::new(),
                     ow_host::fast_travel_station::LevelTravelPortalSet::empty(),
                     None,
                     None,
@@ -5570,6 +5589,7 @@ fn prepare_windowed_play_map(
     let (
         doors,
         ambient_vfx,
+        cooked_particle_systems,
         story_portals,
         cooked_ch1_anchors,
         cooked_eye_rip_matinee,
@@ -6310,6 +6330,7 @@ fn prepare_windowed_play_map(
         pawns,
         doors,
         ambient_vfx,
+        cooked_particle_systems,
         loot_state,
         vendors_state,
         plan,
@@ -6407,6 +6428,7 @@ fn assemble_windowed_play_session(
         pawns,
         doors,
         ambient_vfx,
+        cooked_particle_systems,
         loot_state,
         vendors_state,
         plan,
@@ -6549,6 +6571,7 @@ fn assemble_windowed_play_session(
     .with_weapons(weapon_visuals)
     .with_pawns(pawns)
     .with_ambient_vfx(ambient_vfx)
+    .with_cooked_particles(&cooked_particle_systems)
     .with_fov_deg(window.fov_deg)
     .with_map_name(map.clone())
     .with_cooked(Some(install.cooked.clone()))

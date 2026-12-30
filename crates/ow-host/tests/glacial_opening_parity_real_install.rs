@@ -608,16 +608,34 @@ fn glacial_opening_move_nodes_doors_and_clips_real_install_parity() {
     );
     assert!(!ctrl.is_pistol_cabinet_unlocked());
 
-    // Helper: advance Claptrap to a rendezvous wait node while player lingers behind, verify
-    // `follow_claptrap` stays incomplete even when standing right on Claptrap + pressing [E],
+    // Helper: advance Claptrap to a rendezvous wait node while the player trails ~500 uu behind
+    // (staying within the 1,100 uu escort leash without entering the rendezvous trigger volume),
+    // verify `follow_claptrap` stays incomplete even when standing right on Claptrap + pressing [E],
     // then enter the cooked trigger volume.
     let advance_to_gate = |ctrl: &mut EarlyCampaignController,
                            doors: &mut DoorsState,
                            wait_pos: [f32; 3],
-                           hold_player_pos: [f32; 3]| {
+                           start_player_pos: [f32; 3]| {
+        let mut trail_pos = start_player_pos;
         for _ in 0..800 {
-            let _ = ctrl.step(0.1, hold_player_pos, 0.0, doors);
-            step_doors_dt(doors, 0.1, hold_player_pos);
+            let ct_now = ctrl.actor_position("claptrap").unwrap();
+            let d_to_ct = xy_dist(trail_pos, ct_now);
+            let d_ct_wait = xy_dist(ct_now, wait_pos);
+            // Keep trailing player within the gentle 1,100 uu escort leash while staying at least
+            // 700 uu outside the cooked wait node so the rendezvous trigger doesn't fire early.
+            if d_to_ct > 500.0 && d_ct_wait > 700.0 {
+                let step_frac = ((d_to_ct - 450.0) / d_to_ct).clamp(0.0, 1.0) as f32;
+                let cand = [
+                    trail_pos[0] + (ct_now[0] - trail_pos[0]) * step_frac,
+                    trail_pos[1] + (ct_now[1] - trail_pos[1]) * step_frac,
+                    ct_now[2],
+                ];
+                if xy_dist(cand, wait_pos) > 700.0 {
+                    trail_pos = cand;
+                }
+            }
+            let _ = ctrl.step(0.1, trail_pos, 0.0, doors);
+            step_doors_dt(doors, 0.1, trail_pos);
             let ct = ctrl.actor_position("claptrap").unwrap();
             if xy_dist(ct, wait_pos) <= 40.0 {
                 break;

@@ -306,7 +306,10 @@ fn wave44_ink_wgsl_constants_and_non_finite_guards_stay_coherent() {
     assert!(EDGE_APPLY_SHADER.contains("if (z_c <= 850.0)"));
     assert!(EDGE_APPLY_SHADER.contains("if (z_c >= 3200.0)"));
     assert!(EDGE_APPLY_SHADER.contains("let sky_mul = 1.0 - 0.88 * t;"));
-    assert!(EDGE_APPLY_SHADER.contains("edge_far_distance_atten(z_c, borders_sky) * fog_keep"));
+    // Verified against `ORACLE-LIVE-3` (`ref_01..05_final.png`): real BL2's
+    // `FEdgeDetectionPostProcessBlendPixelShader` applies `smoothstep(0.10, 1.00, g)` without a
+    // `3200 uu` hard cutoff or grazing gate; optional `fog_keep` remains available for callers.
+    assert!(EDGE_APPLY_SHADER.contains("smoothstep(edge_lo, 1.00, g) * fog_keep"));
     assert!(!EDGE_APPLY_SHADER.contains("pow("), "EDGE_APPLY_SHADER must avoid unguarded pow()");
     assert!(!EDGE_APPLY_SHADER.contains("normalize("), "EDGE_APPLY_SHADER must avoid bare normalize()");
 
