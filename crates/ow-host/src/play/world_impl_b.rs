@@ -8411,7 +8411,7 @@ pub(super) struct Wave14BridgeFrame {
     pub boss_titlecard_trigger: Option<String>,
 }
 
-struct Wave14WorldEntry {
+pub(super) struct Wave14WorldEntry {
     owner: std::rc::Weak<RefCell<crate::missions_movie::MissionTurnInState>>,
     map_label_hash: u64,
     prev_sim_time_sec: f32,
@@ -8420,13 +8420,13 @@ struct Wave14WorldEntry {
     moxxi_tip_jar: crate::sanctuary_slice::MoxxiTipJarState,
     slot_machine: crate::sanctuary_slice::SlotMachineState,
     golden_chest: crate::sanctuary_slice::GoldenChestState,
-    golden_keys: u32,
+    pub(super) golden_keys: u32,
     michael_mamaril: crate::sanctuary_slice::MichaelMamarilSpawn,
     npc_chatter: crate::sanctuary_slice::NpcChatterCoordinator,
     sanctuary_chatter_anchors: Vec<crate::sanctuary_slice::SanctuaryHubNpcAnchor>,
-    moxxi_tip_jar_pos: [f32; 3],
-    slot_machine_pos: [f32; 3],
-    golden_chest_pos: [f32; 3],
+    pub(super) moxxi_tip_jar_pos: [f32; 3],
+    pub(super) slot_machine_pos: [f32; 3],
+    pub(super) golden_chest_pos: [f32; 3],
     sanctuary_hub_origin_uu: [f64; 3],
     last_chatter_event: Option<crate::sanctuary_slice::NpcChatterEvent>,
     // 2. 3D World-Space Mission Markers (#1376)
@@ -8702,7 +8702,10 @@ impl PlayWorld {
     }
 
     /// Executes `f` with mutable access to this world's ABA-safe `Weak`-pruned Wave 14/15 state.
-    fn with_wave14_state_mut<R>(&mut self, f: impl FnOnce(&mut Wave14WorldEntry) -> R) -> R {
+    pub(super) fn with_wave14_state_mut<R>(
+        &mut self,
+        f: impl FnOnce(&mut Wave14WorldEntry) -> R,
+    ) -> R {
         let key = self.wave14_state_key();
         let map_hash = fnv1a_wave14(&self.map_label);
         let sim_time = if self.sim_time_sec.is_finite() {
@@ -8829,7 +8832,12 @@ impl PlayWorld {
                 location_uu: [220.0, 480.0, 64.0],
             });
         }
-        if let Some(ft) = self.fast_travel_stations.stations().first()
+        if let Some(cooked_golden) = self.loot_containers.containers().iter().find(|c| {
+            c.kind == crate::interact::LootContainerKind::GoldenChest
+                && c.pos.iter().all(|v| v.is_finite())
+        }) {
+            chest_pos = cooked_golden.pos;
+        } else if let Some(ft) = self.fast_travel_stations.stations().first()
             && ft.location.iter().all(|c| c.is_finite())
         {
             chest_pos = [ft.location[0] + 160.0, ft.location[1] + 60.0, ft.location[2]];
@@ -9243,15 +9251,35 @@ impl PlayWorld {
         Some(gift)
     }
 
-    /// Computes a live Sanctuary station interact prompt if the player is standing near Moxxi's
-    /// Tip Jar, Slot Machine, Golden Chest, or Michael Mamaril (`UNVERIFIED` host stand-in).
+    /// Computes a live Sanctuary station interact prompt if the player is standing near and
+    /// looking toward Moxxi's Tip Jar, Slot Machine, Golden Chest, or Michael Mamaril
+    /// (`UNVERIFIED` host stand-in).
     pub(super) fn sanctuary_living_world_interact_prompt(&self) -> Option<String> {
         if !self.is_sanctuary_hub_map() || !self.mover.location.iter().all(|c| c.is_finite()) {
             return None;
         }
         let loc = self.mover.location;
+        let eye = self.mover.eye();
+        let [fwd, _, _] = rotator_axes(self.mover.view);
         let max_r2 = SANCTUARY_STATION_INTERACT_RADIUS_UU * SANCTUARY_STATION_INTERACT_RADIUS_UU;
         let level = self.player_level.clamp(1, 80);
+        // Require the camera to roughly face a station once beyond point-blank (48 uu) so
+        // spawning with your back to the Golden Chest never leaks an off-screen `[E]` prompt.
+        let is_facing_station = |target: [f64; 3]| -> bool {
+            let hx = target[0] - loc[0];
+            let hy = target[1] - loc[1];
+            let hdist = sqrt_f64(hx * hx + hy * hy);
+            if !hdist.is_finite() || hdist <= 48.0 {
+                return true;
+            }
+            let fxy = sqrt_f64(fwd[0] * fwd[0] + fwd[1] * fwd[1]);
+            let facing = if fxy > 1e-6 {
+                ((hx * fwd[0] + hy * fwd[1]) / (hdist * fxy)) >= 0.45
+            } else {
+                true
+            };
+            facing && self.has_clear_los_to_point(eye, [target[0], target[1], target[2] + 36.0])
+        };
         self.with_wave14_state_ref(|entry_opt| {
             let entry = entry_opt?;
             if !entry.sanctuary_initialized {
@@ -9265,11 +9293,24 @@ impl PlayWorld {
             };
             let mut best: Option<(f64, String)> = None;
             let d_jar = dist_sq_f32(entry.moxxi_tip_jar_pos);
-            if d_jar <= max_r2 {
+            if d_jar <= max_r2
+                && is_facing_station([
+                    f64::from(entry.moxxi_tip_jar_pos[0]),
+                    f64::from(entry.moxxi_tip_jar_pos[1]),
+                    f64::from(entry.moxxi_tip_jar_pos[2]),
+                ])
+            {
                 best = Some((d_jar, "[E] TIP MOXXI ($100)".to_string()));
             }
             let d_slot = dist_sq_f32(entry.slot_machine_pos);
-            if d_slot <= max_r2 && best.as_ref().is_none_or(|(bd, _)| d_slot < *bd) {
+            if d_slot <= max_r2
+                && best.as_ref().is_none_or(|(bd, _)| d_slot < *bd)
+                && is_facing_station([
+                    f64::from(entry.slot_machine_pos[0]),
+                    f64::from(entry.slot_machine_pos[1]),
+                    f64::from(entry.slot_machine_pos[2]),
+                ])
+            {
                 let cost = crate::sanctuary_slice::SlotMachineState::cost_for_level(level);
                 let label = if entry.slot_machine.is_locked() {
                     "SLOT MACHINE SPINNING...".to_string()
@@ -9279,10 +9320,18 @@ impl PlayWorld {
                 best = Some((d_slot, label));
             }
             let d_chest = dist_sq_f32(entry.golden_chest_pos);
-            if d_chest <= max_r2 && best.as_ref().is_none_or(|(bd, _)| d_chest < *bd) {
+            if d_chest <= max_r2
+                && best.as_ref().is_none_or(|(bd, _)| d_chest < *bd)
+                && is_facing_station([
+                    f64::from(entry.golden_chest_pos[0]),
+                    f64::from(entry.golden_chest_pos[1]),
+                    f64::from(entry.golden_chest_pos[2]),
+                ])
+            {
+                let key_word = if entry.golden_keys == 1 { "KEY" } else { "KEYS" };
                 best = Some((
                     d_chest,
-                    format!("[E] OPEN GOLDEN CHEST ({} KEYS)", entry.golden_keys),
+                    format!("[E] OPEN GOLDEN CHEST ({} {key_word})", entry.golden_keys),
                 ));
             }
             if let Some(mike_pos) = Self::michael_mamaril_world_pos_from_entry(entry)
@@ -9292,7 +9341,10 @@ impl PlayWorld {
                 let dy = loc[1] - mike_pos[1];
                 let dz = loc[2] - mike_pos[2];
                 let d_mike = dx * dx + dy * dy + dz * dz;
-                if d_mike <= max_r2 && best.as_ref().is_none_or(|(bd, _)| d_mike < *bd) {
+                if d_mike <= max_r2
+                    && best.as_ref().is_none_or(|(bd, _)| d_mike < *bd)
+                    && is_facing_station(mike_pos)
+                {
                     best = Some((d_mike, "[E] TALK TO MICHAEL MAMARIL".to_string()));
                 }
             }

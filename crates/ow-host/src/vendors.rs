@@ -4368,19 +4368,28 @@ impl VendorsState {
                 });
 
                 let face_id = u32::try_from(plan.slots.len()).ok();
+                let face_tex_cands = vendor_texture_candidate(face_tex_key.as_deref());
+                let face_emissive_color = if face_tex_key.is_some() {
+                    VENDING_FACEPLATE_EMISSIVE
+                } else {
+                    [0.0, 0.0, 0.0]
+                };
                 plan.slots.push(MaterialSlot {
                     path: face_mat.to_string(),
-                    diffuse: vendor_texture_candidate(face_tex_key.as_deref()),
+                    diffuse: face_tex_cands.clone(),
                     constant: face_tex_key.is_none().then_some(fallback_body_rgb),
                     blend: Blend::Opaque,
                     unlit: false,
                     clip: DEFAULT_CLIP,
                     sky: None,
                     normal_candidates: Vec::new(),
-                    emissive_candidates: Vec::new(),
+                    // Modulate faceplate self-illumination by the faceplate texture itself rather
+                    // than leaving `emissive_candidates` empty (which would fall back to
+                    // `TexRef::White` and wash out dark faceplate pixels into flat grey haze).
+                    emissive_candidates: face_tex_cands,
                     specular_candidates: Vec::new(),
                     diffuse_tint: [1.0, 1.0, 1.0],
-                    emissive_color: VENDING_FACEPLATE_EMISSIVE,
+                    emissive_color: face_emissive_color,
                     specular_color: crate::material::DEFAULT_DIELECTRIC_SPECULAR_COLOR,
                     specular_power: crate::material::DEFAULT_SPECULAR_POWER,
                     snow_overlay: [0.0; 4],
@@ -8492,6 +8501,30 @@ mod vending_visuals_tests {
             zed_face_slot.diffuse[0].path,
             VendorsState::faceplate_texture_key(ShopKind::Health).unwrap()
         );
+        assert_eq!(
+            zed_face_slot.emissive_candidates.len(),
+            1,
+            "faceplate self-illumination must bind faceplate texture instead of flat white haze"
+        );
+        assert_eq!(
+            zed_face_slot.emissive_candidates[0].path,
+            VendorsState::faceplate_texture_key(ShopKind::Health).unwrap()
+        );
+        assert_eq!(zed_face_slot.emissive_color, VENDING_FACEPLATE_EMISSIVE);
+
+        // When no faceplate texture is loaded, emissive_color stays zero so dark screens never wash out.
+        let untextured = VendorsState::from_machines(
+            vec![synthetic_vendor_machine("V_Untex", ShopKind::Weapons, [100.0, 0.0, 0.0], 0)],
+            20.0,
+            8,
+            Vec::new(),
+        )
+        .with_mesh_and_textures(synthetic_vendor_mesh(), vec![0, 1, 2], DetMap::new());
+        let mut untex_plan = empty_plan();
+        untextured.append_to_draw_plan(&mut untex_plan);
+        let untex_face_slot = &untex_plan.slots[untex_plan.batches[1].key.material.unwrap() as usize];
+        assert!(untex_face_slot.emissive_candidates.is_empty());
+        assert_eq!(untex_face_slot.emissive_color, [0.0, 0.0, 0.0]);
     }
 
     #[test]

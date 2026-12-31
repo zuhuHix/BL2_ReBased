@@ -54,9 +54,9 @@ mod projectile_play_tests {
     use crate::weapon_firing_data::{SplashSpec, SpinUpSpec, TedioreThrowSpec};
     use ow_package::testkit::{Export, PackageBuilder};
 
-    const FRAME_60: Duration = Duration::from_micros(16_667);
+    pub(super) const FRAME_60: Duration = Duration::from_micros(16_667);
 
-    fn cuboid(lo: V3, hi: V3, source: u32) -> Brush {
+    pub(super) fn cuboid(lo: V3, hi: V3, source: u32) -> Brush {
         let mut pts = Vec::new();
         for i in 0..8 {
             pts.push([
@@ -3991,5 +3991,154 @@ mod tests_wave5_p5_19 {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn wave4_respawn_cost_notice_body_matches_floored_fee_exactly() {
+        let floor = super::projectile_play_tests::cuboid(
+            [-2000.0, -2000.0, -50.0],
+            [2000.0, 2000.0, 0.0],
+            1,
+        );
+        let world = CollisionWorld::new(vec![floor]);
+        let mover = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 78.0], Rotator::new(0, 0, 0));
+        let stats = Rc::new(RefCell::new(PlayStats::default()));
+        let parsed = super::script::parse_play_script("force_respawn_notice 0.1").expect("parse script");
+        let mut sim = PlayWorld::new(world, mover, Some(parsed.segments), stats);
+        sim.script_actions = parsed.actions;
+        sim.player_money = 1250;
+        sim.host_down.set_respawn_cash_before_fee(1250);
+
+        for _ in 0..4 {
+            let _ = sim
+                .step(&[], super::projectile_play_tests::FRAME_60)
+                .expect("step force_respawn_notice");
+        }
+
+        let notice = sim
+            .last_respawn_cost_notice
+            .as_ref()
+            .expect("respawn cost notice emitted");
+        assert_eq!(notice.fee, 87, "7% floored fee on $1250 must be $87");
+        assert_eq!(notice.remaining_cash, 1163);
+        assert!(
+            notice.body.contains("$87"),
+            "Reconstruction dialog body must display the exact charged $87 fee, got: {:?}",
+            notice.body
+        );
+        assert!(
+            !notice.body.contains("$88"),
+            "Reconstruction dialog body must not show stale half-up $88 fee, got: {:?}",
+            notice.body
+        );
+    }
+
+    #[test]
+    fn wave4_early_campaign_enemy_hud_bar_blocks_wallhack_through_solid_rock() {
+        let floor = super::projectile_play_tests::cuboid(
+            [-2000.0, -2000.0, -50.0],
+            [2000.0, 2000.0, 0.0],
+            1,
+        );
+        let mountain_wall = super::projectile_play_tests::cuboid(
+            [300.0, -400.0, 0.0],
+            [420.0, 400.0, 500.0],
+            2,
+        );
+        let view = ViewPose {
+            eye: [0.0, 0.0, 148.0],
+            rotation: Rotator::new(0, 0, 0),
+            fly: false,
+        };
+        let bandit = crate::early_campaign::EarlyCampaignActorPose {
+            id: "shelf_bandit_1".to_string(),
+            display_name: "Bandit Bruiser".to_string(),
+            archetype: ow_assets::story_cast::StoryActorArchetype::BanditPsycho,
+            feet_pos_uu: [800.0, 0.0, 0.0],
+            yaw_rad: std::f32::consts::PI,
+            anim_role: ow_assets::story_cast::StoryAnimRole::Idle,
+            anim_time_sec: 0.0,
+            hostile: true,
+            is_boss: false,
+            suppress_boss_bar: false,
+            alive: true,
+            level: 4,
+            health: 120.0,
+            max_health: 120.0,
+            shield: 0.0,
+            max_shield: 0.0,
+            mission_giver_marker: None,
+            matinee_driven: false,
+        };
+
+        // 1. Solid mountain wall between eye and bandit blocks the target HUD bar.
+        let mut sim_occluded = PlayWorld::new(
+            CollisionWorld::new(vec![floor.clone(), mountain_wall]),
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 78.0], Rotator::new(0, 0, 0)),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        );
+        sim_occluded.last_early_campaign_actors = vec![bandit.clone()];
+        let (target_occ, _) = sim_occluded.select_early_campaign_enemy_hud_bars(view);
+        assert!(
+            target_occ.is_none(),
+            "occluded early_campaign enemy behind solid wall must not leak target HUD nameplate"
+        );
+
+        // 2. Without the wall, aiming directly at the bandit displays its target HUD bar.
+        let mut sim_clear = PlayWorld::new(
+            CollisionWorld::new(vec![floor]),
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 78.0], Rotator::new(0, 0, 0)),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        );
+        sim_clear.last_early_campaign_actors = vec![bandit];
+        let (target_clear, _) = sim_clear.select_early_campaign_enemy_hud_bars(view);
+        let hud = target_clear.expect("clear-LOS early_campaign enemy must show target HUD bar");
+        assert_eq!(hud.display_name, "Bandit Bruiser");
+        assert_eq!(hud.level, 4);
+    }
+
+    #[test]
+    fn wave4_sanctuary_golden_chest_prompt_grammar_and_facing_cone() {
+        let floor = super::projectile_play_tests::cuboid(
+            [-2000.0, -2000.0, -50.0],
+            [2000.0, 2000.0, 0.0],
+            1,
+        );
+        let world = CollisionWorld::new(vec![floor]);
+        let mover = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 78.0], Rotator::new(0, 32768, 0));
+        let stats = Rc::new(RefCell::new(PlayStats::default()));
+        let mut sim = PlayWorld::new(world, mover, None, stats).with_map_name("Sanctuary_P");
+        sim.ensure_sanctuary_living_world_initialized();
+
+        // Place Golden Chest 160 uu in front of +X while player initially faces -X (yaw = 32768).
+        sim.with_wave14_state_mut(|entry| {
+            entry.golden_chest_pos = [160.0, 0.0, 64.0];
+            entry.moxxi_tip_jar_pos = [9000.0, 0.0, 64.0];
+            entry.slot_machine_pos = [9200.0, 0.0, 64.0];
+            entry.golden_keys = 1;
+        });
+        assert_eq!(
+            sim.sanctuary_living_world_interact_prompt(),
+            None,
+            "facing away from the Golden Chest at 160 uu must not pop up its [E] prompt"
+        );
+
+        // Turn to face +X (yaw = 0) with 1 key -> singular "1 KEY".
+        sim.mover.view = Rotator::new(0, 0, 0);
+        assert_eq!(
+            sim.sanctuary_living_world_interact_prompt().as_deref(),
+            Some("[E] OPEN GOLDEN CHEST (1 KEY)")
+        );
+
+        // With 2 keys -> plural "2 KEYS".
+        sim.with_wave14_state_mut(|entry| {
+            entry.golden_keys = 2;
+        });
+        assert_eq!(
+            sim.sanctuary_living_world_interact_prompt().as_deref(),
+            Some("[E] OPEN GOLDEN CHEST (2 KEYS)")
+        );
     }
 }

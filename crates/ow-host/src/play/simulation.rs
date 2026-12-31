@@ -3731,6 +3731,9 @@ impl Simulation for PlayWorld {
                     self.player_money = self.player_money.saturating_sub(floored_fee);
                     notice.fee = floored_fee;
                     notice.remaining_cash = self.player_money;
+                    // Keep the left Reconstruction dialog `Fee: $X` text synchronized with the
+                    // exact floored deduction shown in the right `-$X` cash popup.
+                    notice.body = self.host_down.respawn_dialog_strings().format_body(floored_fee);
                     self.last_respawn_cost_notice = Some(notice.clone());
                     if let Some(bridge) = self.action_bridge.as_ref() {
                         bridge.push_respawn_cost_notice(notice);

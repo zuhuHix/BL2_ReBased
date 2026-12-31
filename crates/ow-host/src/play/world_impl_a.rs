@@ -3036,32 +3036,33 @@ impl PlayWorld {
                 continue;
             }
             let snapped_z = self.snap_story_actor_feet_z(actor.feet_pos_uu);
-            let chest_z = snapped_z + if actor.is_boss { 75.0 } else { 52.0 };
-            let dx = f64::from(actor.feet_pos_uu[0]) - eye[0];
-            let dy = f64::from(actor.feet_pos_uu[1]) - eye[1];
-            let dz = f64::from(chest_z) - eye[2];
-            let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
-            if !dist.is_finite() || dist > 3200.0 {
-                continue;
-            }
-            let dot = if dist <= 1e-4 {
-                1.0
-            } else {
-                (dx * fwd[0] + dy * fwd[1] + dz * fwd[2]) / dist
-            };
-            if dot >= min_cos
-                && best_aim
-                    .as_ref()
-                    .is_none_or(|(_, bd, bdist)| dot > *bd + 1e-6 || ((dot - *bd).abs() <= 1e-6 && dist < *bdist))
+            let feet_loc = [
+                f64::from(actor.feet_pos_uu[0]),
+                f64::from(actor.feet_pos_uu[1]),
+                f64::from(snapped_z),
+            ];
+            let spine_top = if actor.is_boss { 140.0 } else { 100.0 };
+            if let Some((dot, dist)) =
+                self.enemy_aim_dot_and_los(eye, fwd, feet_loc, spine_top, 3200.0, min_cos)
+                && best_aim.as_ref().is_none_or(|(_, bd, bdist)| {
+                    dot > *bd + 1e-6 || ((dot - *bd).abs() <= 1e-6 && dist < *bdist)
+                })
             {
                 best_aim = Some((actor, dot, dist));
             }
-            if actor.is_boss
-                && !actor.suppress_boss_bar
-                && dist <= 2800.0
-                && best_boss.as_ref().is_none_or(|(_, bdist)| dist < *bdist)
-            {
-                best_boss = Some((actor, dist));
+            if actor.is_boss && !actor.suppress_boss_bar {
+                let chest_pt = [feet_loc[0], feet_loc[1], feet_loc[2] + 75.0];
+                let dx = chest_pt[0] - eye[0];
+                let dy = chest_pt[1] - eye[1];
+                let dz = chest_pt[2] - eye[2];
+                let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+                if dist.is_finite()
+                    && dist <= 2800.0
+                    && self.has_clear_los_to_point(eye, chest_pt)
+                    && best_boss.as_ref().is_none_or(|(_, bdist)| dist < *bdist)
+                {
+                    best_boss = Some((actor, dist));
+                }
             }
         }
 

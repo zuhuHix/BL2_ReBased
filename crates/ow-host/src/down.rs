@@ -2870,6 +2870,13 @@ impl HostPlayDownRuntime {
         self.respawn_strings = strings;
     }
 
+    /// Returns the active localized `Reconstruction` dialog string bundle so callers overriding
+    /// the charged reconstruction fee can keep `RespawnCostNotice::body` synchronized with
+    /// `RespawnCostNotice::fee`.
+    pub fn respawn_dialog_strings(&self) -> &RespawnDialogStrings {
+        &self.respawn_strings
+    }
+
     /// Records the player's cash balance prior to charging the 7% New-U reconstruction fee so the
     /// one-shot [`RespawnCostNotice`] emitted on `ShowRespawnDialog` carries exact `fee` and
     /// `remaining_cash` values.
