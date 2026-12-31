@@ -211,8 +211,20 @@ pub(super) struct DrawerWave17Entry {
     pub(super) total_skinned_fx_applied: usize,
     pub(super) graphics_toggles: (bool, bool, bool, crate::pause_movie::ShadowQualityPreset),
     pub(super) graphics_options_overridden: bool,
-    pub(super) last_raw_graphics_options:
-        Option<(bool, bool, bool, crate::pause_movie::ShadowQualityPreset)>,
+    pub(super) last_raw_graphics_options: Option<(
+        bool,
+        bool,
+        bool,
+        crate::pause_movie::ShadowQualityPreset,
+        u32,
+        bool,
+        bool,
+        crate::pause_movie::DynamicLightsPreset,
+        crate::pause_movie::GpuFastModePreset,
+    )>,
+    pub(super) last_menu_hover_px: Option<(f32, f32)>,
+    pub(super) last_menu_hover_target: Option<(u8, usize)>,
+    pub(super) smoothed_frame_ms: f64,
 }
 
 impl DrawerWave17Entry {
@@ -241,6 +253,9 @@ impl DrawerWave17Entry {
             ),
             graphics_options_overridden: false,
             last_raw_graphics_options: None,
+            last_menu_hover_px: None,
+            last_menu_hover_target: None,
+            smoothed_frame_ms: 16.667,
         }
     }
 
@@ -4669,40 +4684,75 @@ impl PlayDrawer {
         (mesh.death_dissolve(), mesh.hit_flash())
     }
 
-    /// Applies Pause Graphics Toggles (`ssao_enabled`, `bloom_enabled`, `ink_outlines_enabled`,
-    /// `shadow_quality`) from `self.user_options` directly onto `self.renderer`'s
-    /// [`crate::postprocess::PostProcessPass`] (`#1399`; `UNVERIFIED`), preserving integrated GPU
-    /// fast-mode defaults until the user explicitly overrides graphics options.
+    /// Applies Pause Graphics & Port/Engine Toggles (`ssao_enabled`, `bloom_enabled`,
+    /// `dof_enabled`, `light_shafts_enabled`, `ink_outlines_enabled`, `shadow_quality`,
+    /// `render_scale_pct`, `dynamic_lights_budget`, `gpu_fast_mode`, `hud_3d_wrap`) from
+    /// `self.user_options` directly onto `self.renderer` and `self.ui` (`#1399`; `UNVERIFIED`),
+    /// preserving integrated GPU fast-mode defaults until the user explicitly overrides graphics
+    /// options.
     pub(super) fn sync_wave17_graphics_toggles_to_renderer(&mut self) {
         let mut opts = self.user_options.sanitized();
         let is_igpu = self.is_integrated_gpu_profile_active();
         let overridden = self.with_wave17_drawer_ref(|e| {
             e.is_some_and(|st| st.graphics_options_overridden)
         });
-        if is_igpu && !overridden {
+        if is_igpu
+            && !overridden
+            && opts.gpu_fast_mode == crate::pause_movie::GpuFastModePreset::Auto
+        {
             let default_opts = crate::pause_movie::HostUserOptions::default();
             if opts.ssao_enabled == default_opts.ssao_enabled
                 && opts.bloom_enabled == default_opts.bloom_enabled
+                && opts.dof_enabled == default_opts.dof_enabled
+                && opts.light_shafts_enabled == default_opts.light_shafts_enabled
                 && opts.ink_outlines_enabled == default_opts.ink_outlines_enabled
                 && opts.shadow_quality == default_opts.shadow_quality
+                && opts.render_scale_pct == default_opts.render_scale_pct
+                && opts.dynamic_lights_budget == default_opts.dynamic_lights_budget
             {
                 let igpu_opts = crate::pause_movie::HostUserOptions::for_device_type(
                     wgpu::DeviceType::IntegratedGpu,
                 );
+                opts.render_scale_pct = igpu_opts.render_scale_pct;
                 opts.ssao_enabled = igpu_opts.ssao_enabled;
                 opts.bloom_enabled = igpu_opts.bloom_enabled;
+                opts.dof_enabled = igpu_opts.dof_enabled;
+                opts.light_shafts_enabled = igpu_opts.light_shafts_enabled;
                 opts.shadow_quality = igpu_opts.shadow_quality;
+                opts.dynamic_lights_budget = igpu_opts.dynamic_lights_budget;
+                self.user_options.render_scale_pct = opts.render_scale_pct;
                 self.user_options.ssao_enabled = opts.ssao_enabled;
                 self.user_options.bloom_enabled = opts.bloom_enabled;
+                self.user_options.dof_enabled = opts.dof_enabled;
+                self.user_options.light_shafts_enabled = opts.light_shafts_enabled;
                 self.user_options.shadow_quality = opts.shadow_quality;
+                self.user_options.dynamic_lights_budget = opts.dynamic_lights_budget;
             }
         }
-        let fast_menu = is_igpu && is_front_end_menu_map(&self.map_name);
+        let effective_fast_mode = match opts.gpu_fast_mode {
+            crate::pause_movie::GpuFastModePreset::Auto => is_igpu,
+            crate::pause_movie::GpuFastModePreset::Off => false,
+            crate::pause_movie::GpuFastModePreset::On => true,
+        };
+        let fast_menu = effective_fast_mode && is_front_end_menu_map(&self.map_name);
+        if let Some(ui) = self.ui.as_mut() {
+            ui.set_hud_3d_wrap(opts.hud_3d_wrap);
+            if opts.gpu_fast_mode != crate::pause_movie::GpuFastModePreset::Auto {
+                ui.set_integrated_gpu(effective_fast_mode);
+            }
+        }
         if let Some(renderer) = self.renderer.as_mut() {
+            if renderer.post_process().is_integrated_gpu_profile() != effective_fast_mode {
+                renderer.set_integrated_gpu_profile(effective_fast_mode);
+            }
+            renderer.set_max_dynamic_lights(opts.dynamic_lights_budget.max_lights());
             let pp = renderer.post_process_mut();
+            pp.set_render_scale(opts.render_scale_pct as f32 / 100.0);
             pp.set_ssao_enabled(opts.ssao_enabled);
             pp.set_bloom_enabled(opts.bloom_enabled);
-            pp.set_fast_menu_mode(fast_menu);
+            pp.set_world_dof_enabled(opts.dof_enabled);
+            pp.set_world_dof_suppressed(!opts.dof_enabled || fast_menu);
+            pp.set_light_shafts_enabled(opts.light_shafts_enabled);
             let mut overrides = crate::postprocess::PostProcessLiveOverrides::default();
             if !opts.ink_outlines_enabled {
                 overrides.ink_overrides = Some(crate::postprocess::InkLiveOverrides {
@@ -5475,12 +5525,22 @@ impl PlayDrawer {
             sanitized.bloom_enabled,
             sanitized.ink_outlines_enabled,
             sanitized.shadow_quality,
+            sanitized.render_scale_pct,
+            sanitized.dof_enabled,
+            sanitized.light_shafts_enabled,
+            sanitized.dynamic_lights_budget,
+            sanitized.gpu_fast_mode,
         );
         let default_gfx = (
             default_opts.ssao_enabled,
             default_opts.bloom_enabled,
             default_opts.ink_outlines_enabled,
             default_opts.shadow_quality,
+            default_opts.render_scale_pct,
+            default_opts.dof_enabled,
+            default_opts.light_shafts_enabled,
+            default_opts.dynamic_lights_budget,
+            default_opts.gpu_fast_mode,
         );
         let is_igpu = self.is_integrated_gpu_profile_active();
         let overridden = self.with_wave17_drawer_mut(|entry| {
@@ -5498,9 +5558,13 @@ impl PlayDrawer {
             let igpu_opts = crate::pause_movie::HostUserOptions::for_device_type(
                 wgpu::DeviceType::IntegratedGpu,
             );
+            sanitized.render_scale_pct = igpu_opts.render_scale_pct;
             sanitized.ssao_enabled = igpu_opts.ssao_enabled;
             sanitized.bloom_enabled = igpu_opts.bloom_enabled;
+            sanitized.dof_enabled = igpu_opts.dof_enabled;
+            sanitized.light_shafts_enabled = igpu_opts.light_shafts_enabled;
             sanitized.shadow_quality = igpu_opts.shadow_quality;
+            sanitized.dynamic_lights_budget = igpu_opts.dynamic_lights_budget;
         }
         self.user_options = sanitized;
         self.fov_deg = f64::from(sanitized.fov_deg).clamp(MIN_FOV_DEG, MAX_FOV_DEG);
@@ -5510,9 +5574,32 @@ impl PlayDrawer {
         if let Some(bridge) = self.action_bridge.as_ref() {
             bridge.set_user_options(&sanitized);
         }
+        if let Some(ui) = self.ui.as_mut() {
+            ui.set_hud_3d_wrap(sanitized.hud_3d_wrap);
+        }
         self.sync_wave17_graphics_toggles_to_renderer();
         if self.last_applied_options_rev == 0 {
             self.last_applied_options_rev = 1;
+        }
+    }
+
+    /// Returns the live requested Borderless Fullscreen display mode once user options have been
+    /// applied (`None` before first apply so startup window mode stays untouched).
+    pub fn desired_borderless_fullscreen(&self) -> Option<bool> {
+        (self.last_applied_options_rev > 0).then_some(self.user_options.borderless_fullscreen)
+    }
+
+    /// Applies [`HostUserOptions::borderless_fullscreen`] live onto a `winit::window::Window`
+    /// whenever the current fullscreen state differs from the requested setting (**UNVERIFIED**).
+    pub fn apply_borderless_fullscreen_to_window(&self, window: &winit::window::Window) {
+        let Some(want_borderless) = self.desired_borderless_fullscreen() else {
+            return;
+        };
+        let is_fs = window.fullscreen().is_some();
+        if want_borderless && !is_fs {
+            window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+        } else if !want_borderless && is_fs {
+            window.set_fullscreen(None);
         }
     }
 
@@ -6746,7 +6833,7 @@ impl PlayDrawer {
                     &self.enemy_health_bars,
                 ));
             }
-            if !self.floating_damage.is_empty() {
+            if self.user_options.damage_numbers_enabled && !self.floating_damage.is_empty() {
                 r.extend(crate::overlay::rects_floating_damage_numbers(
                     size.0,
                     size.1,
@@ -7055,6 +7142,55 @@ mod igpu_user_options_tests {
             assert!(pp.ssao_enabled());
             assert!(pp.bloom_enabled());
         }
+
+        // Full Port/Engine + Video live wiring: render scale, DOF, light shafts, dynamic lights,
+        // GPU fast mode override (Off -> full 8-tap ink; On -> 4-tap fast ink), borderless, FPS overlay.
+        explicit.render_scale_pct = 85;
+        explicit.dof_enabled = true;
+        explicit.light_shafts_enabled = true;
+        explicit.dynamic_lights_budget = crate::pause_movie::DynamicLightsPreset::Ultra;
+        explicit.gpu_fast_mode = crate::pause_movie::GpuFastModePreset::Off;
+        explicit.borderless_fullscreen = true;
+        explicit.fps_overlay = crate::pause_movie::FpsOverlayPreset::Detailed;
+        drawer.apply_user_options(&explicit);
+        assert_eq!(drawer.desired_borderless_fullscreen(), Some(true));
+        {
+            let renderer = drawer.renderer.as_ref().expect("renderer");
+            assert_eq!(renderer.max_dynamic_lights(), 64);
+            let pp = renderer.post_process();
+            assert!(!pp.is_integrated_gpu_profile());
+            assert!(!pp.fast_ink_4tap());
+            assert!((pp.render_scale() - 0.85).abs() < 1e-4);
+            assert!(pp.world_dof_enabled());
+            assert!(!pp.world_dof_suppressed());
+            assert!(pp.light_shafts_enabled());
+        }
+
+        // Disable DOF & Light Shafts and force GPU Fast Mode On live.
+        explicit.dof_enabled = false;
+        explicit.light_shafts_enabled = false;
+        explicit.render_scale_pct = 60;
+        explicit.dynamic_lights_budget = crate::pause_movie::DynamicLightsPreset::Low;
+        explicit.gpu_fast_mode = crate::pause_movie::GpuFastModePreset::On;
+        drawer.apply_user_options(&explicit);
+        {
+            let renderer = drawer.renderer.as_ref().expect("renderer");
+            assert_eq!(renderer.max_dynamic_lights(), 8);
+            let pp = renderer.post_process();
+            assert!(pp.is_integrated_gpu_profile());
+            assert!(pp.fast_ink_4tap());
+            assert!((pp.render_scale() - 0.60).abs() < 1e-4);
+            assert!(!pp.world_dof_enabled());
+            assert!(pp.world_dof_suppressed());
+            assert!(!pp.light_shafts_enabled());
+        }
+
+        // Lightweight top-left FPS & Detailed overlay rect generator works cleanly.
+        let fps_rects = crate::overlay::rects_fps_perf_overlay(1280, 720, 60, 167, None);
+        let det_rects =
+            crate::overlay::rects_fps_perf_overlay(1280, 720, 60, 167, Some((142, 12, 85)));
+        assert!(!fps_rects.is_empty());
+        assert!(det_rects.len() > fps_rects.len());
     }
 }
 

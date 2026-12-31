@@ -1518,6 +1518,72 @@ pub fn rects_status_toast(width: u32, height: u32, text: &str) -> Vec<OverlayRec
     out
 }
 
+/// Builds a lightweight top-left FPS / performance overlay (`HostUserOptions::fps_overlay`;
+/// integer-only formatting to comply with N6; **UNVERIFIED** host telemetry pill).
+///
+/// - When `detailed` is `None` (`FpsOverlayPreset::Fps`): draws `"<fps> FPS  <ms>.<tenths> MS"`.
+/// - When `detailed` is `Some((draws, lights, scale_pct))` (`FpsOverlayPreset::Detailed`): adds a
+///   second compact line `"DRAWS <draws>  LIGHTS <lights>  SCALE <scale_pct>%"`.
+pub fn rects_fps_perf_overlay(
+    width: u32,
+    height: u32,
+    fps: u32,
+    frame_ms_tenths: u32,
+    detailed: Option<(usize, usize, u32)>,
+) -> Vec<OverlayRect> {
+    if width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let scale: f32 = if width >= 1280 { 2.0 } else { 1.0 };
+    let char_adv = 6.0 * scale;
+    let glyph_h = 7.0 * scale;
+    let pad_x = 8.0 * (scale * 0.5).max(1.0);
+    let pad_y = 6.0 * (scale * 0.5).max(1.0);
+    let line_gap = 4.0 * (scale * 0.5).max(1.0);
+
+    let ms_whole = frame_ms_tenths / 10;
+    let ms_frac = frame_ms_tenths % 10;
+    let line1 = format!("{fps} FPS  {ms_whole}.{ms_frac} MS");
+    let line2 = detailed.map(|(draws, lights, scale_pct)| {
+        format!("DRAWS {draws}  LIGHTS {lights}  SCALE {scale_pct}%")
+    });
+
+    let max_chars = line1
+        .chars()
+        .count()
+        .max(line2.as_ref().map_or(0, |s| s.chars().count()));
+    let text_w = ((max_chars as f32) * char_adv - scale).max(0.0);
+    let box_w = (text_w + pad_x * 2.0).min(width as f32);
+    let lines_h = if line2.is_some() {
+        glyph_h * 2.0 + line_gap
+    } else {
+        glyph_h
+    };
+    let box_h = (lines_h + pad_y * 2.0).min(height as f32);
+
+    let x0 = 10.0_f32.min((width as f32 - box_w).max(0.0));
+    let y0 = 10.0_f32.min((height as f32 - box_h).max(0.0));
+    let x1 = (x0 + box_w).min(width as f32);
+    let y1 = (y0 + box_h).min(height as f32);
+
+    let mut out = Vec::with_capacity(96);
+    out.push(Rect::new(x0, y0, x1, y1, [10, 15, 24, 200]));
+    out.push(Rect::new(x0, y0, x0 + 3.0, y1, [56, 224, 158, 242]));
+    push_bitmap_text(&mut out, x0 + pad_x, y0 + pad_y, scale, &line1, [192, 250, 220, 255]);
+    if let Some(ref l2) = line2 {
+        push_bitmap_text(
+            &mut out,
+            x0 + pad_x,
+            y0 + pad_y + glyph_h + line_gap,
+            scale,
+            l2,
+            [184, 224, 245, 242],
+        );
+    }
+    clamp_rects_to_viewport(&mut out, width, height);
+    out
+}
+
 /// Overlay snapshot for a live Badass Challenge tier progress banner with a next-token threshold
 /// bar (`UNVERIFIED` host UI stand-in).
 #[derive(Debug, Clone, PartialEq)]

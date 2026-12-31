@@ -1174,7 +1174,7 @@ impl PauseOptionsSettings {
 /// Minimum live-adjustable FOV option in degrees (**UNVERIFIED** host range).
 pub const HOST_OPTION_FOV_MIN_DEG: f32 = 70.0;
 /// Maximum live-adjustable FOV option in degrees (**UNVERIFIED** host range).
-pub const HOST_OPTION_FOV_MAX_DEG: f32 = 110.0;
+pub const HOST_OPTION_FOV_MAX_DEG: f32 = 120.0;
 /// Step increment for FOV slider adjustments in degrees (**UNVERIFIED** host step).
 pub const HOST_OPTION_FOV_STEP_DEG: f32 = 2.0;
 /// Default FOV option in degrees (**UNVERIFIED** host default).
@@ -1420,6 +1420,201 @@ impl ShadowQualityPreset {
     /// Cycles cleanly through [`Self::ALL`] with wraparound.
     pub fn cycle(self, delta: i32) -> Self {
         let cur = Self::ALL.iter().position(|p| *p == self).unwrap_or(3);
+        let next = wrap_menu_index(cur, Self::ALL.len(), delta);
+        Self::ALL[next]
+    }
+}
+
+/// Supported internal 3D render-scale percentage presets (`50%`, `60%`, `75%`, `85%`, `100%`;
+/// **UNVERIFIED** custom Rust-port setting).
+pub const HOST_OPTION_RENDER_SCALE_PRESETS: [u32; 5] = [50, 60, 75, 85, 100];
+/// Minimum internal 3D render-scale percentage (`50%`; **UNVERIFIED**).
+pub const HOST_OPTION_RENDER_SCALE_MIN_PCT: u32 = 50;
+/// Maximum internal 3D render-scale percentage (`100%`; **UNVERIFIED**).
+pub const HOST_OPTION_RENDER_SCALE_MAX_PCT: u32 = 100;
+/// Default internal 3D render-scale percentage on discrete GPUs (`100%`; **UNVERIFIED**).
+pub const HOST_OPTION_RENDER_SCALE_DEFAULT_PCT: u32 = 100;
+/// Default internal 3D render-scale percentage on integrated GPUs (`75%`; **UNVERIFIED**).
+pub const HOST_OPTION_RENDER_SCALE_IGPU_PCT: u32 = 75;
+
+fn sanitize_render_scale_pct(pct: u32) -> u32 {
+    if pct == 0 {
+        return HOST_OPTION_RENDER_SCALE_DEFAULT_PCT;
+    }
+    pct.clamp(
+        HOST_OPTION_RENDER_SCALE_MIN_PCT,
+        HOST_OPTION_RENDER_SCALE_MAX_PCT,
+    )
+}
+
+fn cycle_render_scale_pct(current: u32, delta: i32) -> u32 {
+    let clamped = sanitize_render_scale_pct(current);
+    let nearest_idx = HOST_OPTION_RENDER_SCALE_PRESETS
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &p)| p.abs_diff(clamped))
+        .map(|(i, _)| i)
+        .unwrap_or(HOST_OPTION_RENDER_SCALE_PRESETS.len() - 1);
+    let next_idx = wrap_menu_index(nearest_idx, HOST_OPTION_RENDER_SCALE_PRESETS.len(), delta);
+    HOST_OPTION_RENDER_SCALE_PRESETS[next_idx]
+}
+
+/// Dynamic point/spot light budget preset configurable live in `Options -> Video` and persisted
+/// in `local/config/options.cfg` (**UNVERIFIED** host performance setting).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum DynamicLightsPreset {
+    Low,
+    Medium,
+    #[default]
+    High,
+    Ultra,
+}
+
+impl DynamicLightsPreset {
+    pub const ALL: [Self; 4] = [Self::Low, Self::Medium, Self::High, Self::Ultra];
+
+    /// Maximum dynamic lights uploaded per frame (`8` / `16` / `32` / `64`).
+    pub const fn max_lights(self) -> usize {
+        match self {
+            Self::Low => 8,
+            Self::Medium => 16,
+            Self::High => 32,
+            Self::Ultra => 64,
+        }
+    }
+
+    /// Uppercase UI label for the Video options row.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Low => "LOW (8)",
+            Self::Medium => "MEDIUM (16)",
+            Self::High => "HIGH (32)",
+            Self::Ultra => "ULTRA (64)",
+        }
+    }
+
+    /// Lowercase token serialized into `options.cfg`.
+    pub const fn config_token(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Ultra => "ultra",
+        }
+    }
+
+    /// Parses a config token (`low`/`8`, `medium`/`med`/`16`, `high`/`32`, `ultra`/`64`).
+    pub fn parse_config_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "low" | "8" => Some(Self::Low),
+            "medium" | "med" | "16" => Some(Self::Medium),
+            "high" | "32" => Some(Self::High),
+            "ultra" | "max" | "64" => Some(Self::Ultra),
+            _ => None,
+        }
+    }
+
+    /// Cycles cleanly through [`Self::ALL`] with wraparound.
+    pub fn cycle(self, delta: i32) -> Self {
+        let cur = Self::ALL.iter().position(|p| *p == self).unwrap_or(2);
+        let next = wrap_menu_index(cur, Self::ALL.len(), delta);
+        Self::ALL[next]
+    }
+}
+
+/// Custom Rust-port GPU Fast Mode override (`Auto` follows hardware adapter detection; `Off`
+/// forces full discrete-tier quality; `On` forces integrated fast-mode shaders/culling live;
+/// **UNVERIFIED**).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum GpuFastModePreset {
+    #[default]
+    Auto,
+    Off,
+    On,
+}
+
+impl GpuFastModePreset {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Off, Self::On];
+
+    /// Uppercase UI label for the `Port / Engine` options row.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "AUTO",
+            Self::Off => "OFF",
+            Self::On => "ON",
+        }
+    }
+
+    /// Lowercase token serialized into `options.cfg`.
+    pub const fn config_token(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Off => "off",
+            Self::On => "on",
+        }
+    }
+
+    /// Parses a config token (`auto`, `off`/`false`/`0`, `on`/`true`/`1`).
+    pub fn parse_config_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" => Some(Self::Auto),
+            "off" | "false" | "0" | "quality" | "full" => Some(Self::Off),
+            "on" | "true" | "1" | "fast" => Some(Self::On),
+            _ => None,
+        }
+    }
+
+    /// Cycles cleanly through [`Self::ALL`] with wraparound.
+    pub fn cycle(self, delta: i32) -> Self {
+        let cur = Self::ALL.iter().position(|p| *p == self).unwrap_or(0);
+        let next = wrap_menu_index(cur, Self::ALL.len(), delta);
+        Self::ALL[next]
+    }
+}
+
+/// Custom Rust-port corner performance overlay mode (`Off`, `Fps`, `Detailed`; **UNVERIFIED**).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum FpsOverlayPreset {
+    #[default]
+    Off,
+    Fps,
+    Detailed,
+}
+
+impl FpsOverlayPreset {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Fps, Self::Detailed];
+
+    /// Uppercase UI label for the `Port / Engine` options row.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "OFF",
+            Self::Fps => "FPS",
+            Self::Detailed => "DETAILED",
+        }
+    }
+
+    /// Lowercase token serialized into `options.cfg`.
+    pub const fn config_token(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Fps => "fps",
+            Self::Detailed => "detailed",
+        }
+    }
+
+    /// Parses a config token (`off`/`0`, `fps`/`1`, `detailed`/`full`/`2`).
+    pub fn parse_config_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "false" | "0" => Some(Self::Off),
+            "fps" | "simple" | "1" | "true" => Some(Self::Fps),
+            "detailed" | "full" | "perf" | "2" => Some(Self::Detailed),
+            _ => None,
+        }
+    }
+
+    /// Cycles cleanly through [`Self::ALL`] with wraparound.
+    pub fn cycle(self, delta: i32) -> Self {
+        let cur = Self::ALL.iter().position(|p| *p == self).unwrap_or(0);
         let next = wrap_menu_index(cur, Self::ALL.len(), delta);
         Self::ALL[next]
     }
@@ -1820,7 +2015,7 @@ impl KeybindMap {
 /// AI-assisted (Antigravity / Gemini 4 Neon), Lanes WD-2 & P5-04).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HostUserOptions {
-    /// Horizontal field of view in degrees (`70.0..=110.0`, step `2.0`, default `90.0`, `UNVERIFIED`).
+    /// Horizontal field of view in degrees (`70.0..=120.0`, step `2.0`, default `90.0`, `UNVERIFIED`).
     pub fov_deg: f32,
     /// Mouse look sensitivity multiplier (`0.2..=3.0`, step `0.1`, default `1.0`, `UNVERIFIED`).
     pub mouse_sensitivity: f32,
@@ -1830,10 +2025,15 @@ pub struct HostUserOptions {
     pub toggle_crouch: bool,
     /// Aim Down Sights / Zoom behaviour (`false` = hold RMB; `true` = toggle RMB; `UNVERIFIED`).
     pub toggle_ads: bool,
+    /// Display mode (`false` = Windowed; `true` = Borderless Fullscreen; default `false`, `UNVERIFIED`).
+    pub borderless_fullscreen: bool,
     /// Vertical sync presentation mode (default `true`, `UNVERIFIED`).
     pub vsync: bool,
     /// Live frame-rate cap preset (`Uncapped` / `60` / `120` / `144` / `240` / `360`; `UNVERIFIED`).
     pub fps_cap: FpsCapPreset,
+    /// Internal 3D render scale percentage (`50` / `60` / `75` / `85` / `100`; default `100` dGPU,
+    /// `75` iGPU; custom Rust-port setting, `UNVERIFIED`).
+    pub render_scale_pct: u32,
     /// Master audio mixer gain (`0.0..=1.0`, step `0.05`, default `0.85`, `UNVERIFIED`).
     pub master_volume: f32,
     /// Sound effects mixer gain (`0.0..=1.0`, step `0.05`, default `0.85`, `UNVERIFIED`).
@@ -1844,17 +2044,35 @@ pub struct HostUserOptions {
     pub voice_volume: f32,
     /// Display bottom-center NPC dialogue subtitles (default `true`, `UNVERIFIED`).
     pub subtitles_enabled: bool,
+    /// Display floating combat damage numbers (default `true`, `UNVERIFIED`).
+    pub damage_numbers_enabled: bool,
+    /// Auto-pickup ammo, cash, Eridium, and health on walk-over (default `true`, `UNVERIFIED`).
+    pub auto_pickup_enabled: bool,
     /// OpenWillow custom QOL Fast Warp respawn / Fast Travel timing mode (`false` = authentic
     /// Classic BL2 timings; `true` = Fast Warp; `UNVERIFIED`).
     pub fast_warp_respawn: bool,
+    /// Skip startup 2K/Gearbox logo and New Game intro movies automatically (default `false`, `UNVERIFIED`).
+    pub skip_intro_movies: bool,
     /// Screen-space ambient occlusion toggle (default `true` matching current renderer default; `UNVERIFIED`).
     pub ssao_enabled: bool,
     /// Post-process bloom toggle (default `true` matching current renderer default; `UNVERIFIED`).
     pub bloom_enabled: bool,
+    /// Distance-based World Depth of Field toggle (default `true` dGPU, `false` iGPU; `UNVERIFIED`).
+    pub dof_enabled: bool,
+    /// Volumetric / sun light shafts toggle (default `true` dGPU, `false` iGPU; `UNVERIFIED`).
+    pub light_shafts_enabled: bool,
     /// Cel/ink outline edge-pass toggle (default `true` matching current renderer default; `UNVERIFIED`).
     pub ink_outlines_enabled: bool,
     /// Shadow map quality preset (default `High` matching current renderer default; `UNVERIFIED`).
     pub shadow_quality: ShadowQualityPreset,
+    /// Dynamic point/spot light budget preset (default `High` (32) dGPU, `Low` (8) iGPU; `UNVERIFIED`).
+    pub dynamic_lights_budget: DynamicLightsPreset,
+    /// Custom Rust-port GPU Fast Mode override (`Auto` / `Off` / `On`, default `Auto`; `UNVERIFIED`).
+    pub gpu_fast_mode: GpuFastModePreset,
+    /// Custom Rust-port 3D curved HUD visor perspective wrap toggle (default `true`; `UNVERIFIED`).
+    pub hud_3d_wrap: bool,
+    /// Custom Rust-port top-left FPS / performance overlay mode (`Off` / `Fps` / `Detailed`; `UNVERIFIED`).
+    pub fps_overlay: FpsOverlayPreset,
     /// Interactive PC keybind mapping with conflict-swap rebinding (`UNVERIFIED`).
     pub keybinds: KeybindMap,
 }
@@ -1867,18 +2085,29 @@ impl Default for HostUserOptions {
             invert_y: false,
             toggle_crouch: false,
             toggle_ads: false,
+            borderless_fullscreen: false,
             vsync: true,
             fps_cap: FpsCapPreset::Uncapped,
+            render_scale_pct: HOST_OPTION_RENDER_SCALE_DEFAULT_PCT,
             master_volume: HOST_OPTION_MASTER_VOLUME_DEFAULT,
             sfx_volume: HOST_OPTION_SFX_VOLUME_DEFAULT,
             music_volume: HOST_OPTION_MUSIC_VOLUME_DEFAULT,
             voice_volume: HOST_OPTION_VOICE_VOLUME_DEFAULT,
             subtitles_enabled: true,
+            damage_numbers_enabled: true,
+            auto_pickup_enabled: true,
             fast_warp_respawn: false,
+            skip_intro_movies: false,
             ssao_enabled: true,
             bloom_enabled: true,
+            dof_enabled: true,
+            light_shafts_enabled: true,
             ink_outlines_enabled: true,
             shadow_quality: ShadowQualityPreset::High,
+            dynamic_lights_budget: DynamicLightsPreset::High,
+            gpu_fast_mode: GpuFastModePreset::Auto,
+            hud_3d_wrap: true,
+            fps_overlay: FpsOverlayPreset::Off,
             keybinds: KeybindMap::default(),
         }
     }
@@ -1887,8 +2116,10 @@ impl Default for HostUserOptions {
 impl HostUserOptions {
     /// Returns [`HostUserOptions`] adapted for `device_type` (**UNVERIFIED** host performance
     /// defaults). On integrated/software/virtual GPUs (`IntegratedGpu`, `Cpu`, `VirtualGpu`),
-    /// starts with `ssao_enabled = false`, `bloom_enabled = false`, and
-    /// `shadow_quality = ShadowQualityPreset::Medium` so integrated GPU fast mode is preserved
+    /// starts with `ssao_enabled = false`, `bloom_enabled = false`, `dof_enabled = false`,
+    /// `light_shafts_enabled = false`, `render_scale_pct = 75`,
+    /// `shadow_quality = ShadowQualityPreset::Medium`, and
+    /// `dynamic_lights_budget = DynamicLightsPreset::Low` so integrated GPU fast mode is preserved
     /// until the user explicitly toggles graphics options. On discrete or unknown GPUs, returns
     /// [`Self::default`] bit-identically.
     pub fn for_device_type(device_type: wgpu::DeviceType) -> Self {
@@ -1899,9 +2130,13 @@ impl HostUserOptions {
                 | wgpu::DeviceType::Cpu
                 | wgpu::DeviceType::VirtualGpu
         ) {
+            opts.render_scale_pct = HOST_OPTION_RENDER_SCALE_IGPU_PCT;
             opts.ssao_enabled = false;
             opts.bloom_enabled = false;
+            opts.dof_enabled = false;
+            opts.light_shafts_enabled = false;
             opts.shadow_quality = ShadowQualityPreset::Medium;
+            opts.dynamic_lights_budget = DynamicLightsPreset::Low;
         }
         opts
     }
@@ -1932,8 +2167,10 @@ impl HostUserOptions {
             invert_y: self.invert_y,
             toggle_crouch: self.toggle_crouch,
             toggle_ads: self.toggle_ads,
+            borderless_fullscreen: self.borderless_fullscreen,
             vsync: self.vsync,
             fps_cap: self.fps_cap,
+            render_scale_pct: sanitize_render_scale_pct(self.render_scale_pct),
             master_volume: sanitize_host_option_f32(
                 self.master_volume,
                 HOST_OPTION_VOLUME_MIN,
@@ -1959,11 +2196,20 @@ impl HostUserOptions {
                 HOST_OPTION_VOICE_VOLUME_DEFAULT,
             ),
             subtitles_enabled: self.subtitles_enabled,
+            damage_numbers_enabled: self.damage_numbers_enabled,
+            auto_pickup_enabled: self.auto_pickup_enabled,
             fast_warp_respawn: self.fast_warp_respawn,
+            skip_intro_movies: self.skip_intro_movies,
             ssao_enabled: self.ssao_enabled,
             bloom_enabled: self.bloom_enabled,
+            dof_enabled: self.dof_enabled,
+            light_shafts_enabled: self.light_shafts_enabled,
             ink_outlines_enabled: self.ink_outlines_enabled,
             shadow_quality: self.shadow_quality,
+            dynamic_lights_budget: self.dynamic_lights_budget,
+            gpu_fast_mode: self.gpu_fast_mode,
+            hud_3d_wrap: self.hud_3d_wrap,
+            fps_overlay: self.fps_overlay,
             keybinds: self.keybinds,
         }
     }
@@ -1985,29 +2231,51 @@ impl HostUserOptions {
              invert_y={}\n\
              toggle_crouch={}\n\
              toggle_ads={}\n\
+             borderless_fullscreen={}\n\
              vsync={}\n\
              fps_cap={}\n\
+             render_scale_pct={}\n\
              master_volume={master:?}\n\
              sfx_volume={sfx:?}\n\
              music_volume={music:?}\n\
              voice_volume={voice:?}\n\
              subtitles_enabled={}\n\
+             damage_numbers_enabled={}\n\
+             auto_pickup_enabled={}\n\
              fast_warp_respawn={}\n\
+             skip_intro_movies={}\n\
              ssao_enabled={}\n\
              bloom_enabled={}\n\
+             dof_enabled={}\n\
+             light_shafts_enabled={}\n\
              ink_outlines_enabled={}\n\
-             shadow_quality={}\n",
+             shadow_quality={}\n\
+             dynamic_lights_budget={}\n\
+             gpu_fast_mode={}\n\
+             hud_3d_wrap={}\n\
+             fps_overlay={}\n",
             s.invert_y,
             s.toggle_crouch,
             s.toggle_ads,
+            s.borderless_fullscreen,
             s.vsync,
             s.fps_cap.config_value(),
+            s.render_scale_pct,
             s.subtitles_enabled,
+            s.damage_numbers_enabled,
+            s.auto_pickup_enabled,
             s.fast_warp_respawn,
+            s.skip_intro_movies,
             s.ssao_enabled,
             s.bloom_enabled,
+            s.dof_enabled,
+            s.light_shafts_enabled,
             s.ink_outlines_enabled,
             s.shadow_quality.config_token(),
+            s.dynamic_lights_budget.config_token(),
+            s.gpu_fast_mode.config_token(),
+            s.hud_3d_wrap,
+            s.fps_overlay.config_token(),
         );
         for action in KeybindAction::ALL {
             out.push_str(action.config_key());
@@ -2156,6 +2424,62 @@ impl HostUserOptions {
                 "shadow_quality" | "shadows" => {
                     if let Some(preset) = ShadowQualityPreset::parse_config_str(val_no_comment) {
                         out.shadow_quality = preset;
+                    }
+                }
+                "borderless_fullscreen" | "borderless" | "fullscreen" => {
+                    if let Some(b) = parse_ini_bool(val_no_comment) {
+                        out.borderless_fullscreen = b;
+                    }
+                }
+                "render_scale_pct" | "render_scale" => {
+                    let cleaned = val_no_comment.trim().trim_end_matches('%').trim();
+                    if let Ok(pct) = cleaned.parse::<u32>() {
+                        out.render_scale_pct = sanitize_render_scale_pct(pct);
+                    }
+                }
+                "dof_enabled" | "dof" | "depth_of_field" => {
+                    if let Some(b) = parse_ini_bool(val_no_comment) {
+                        out.dof_enabled = b;
+                    }
+                }
+                "light_shafts_enabled" | "light_shafts" => {
+                    if let Some(b) = parse_ini_bool(val_no_comment) {
+                        out.light_shafts_enabled = b;
+                    }
+                }
+                "dynamic_lights_budget" | "dynamic_lights" => {
+                    if let Some(preset) = DynamicLightsPreset::parse_config_str(val_no_comment) {
+                        out.dynamic_lights_budget = preset;
+                    }
+                }
+                "gpu_fast_mode" | "fast_mode" => {
+                    if let Some(preset) = GpuFastModePreset::parse_config_str(val_no_comment) {
+                        out.gpu_fast_mode = preset;
+                    }
+                }
+                "hud_3d_wrap" | "hud_3d_warp" => {
+                    if let Some(b) = parse_ini_bool(val_no_comment) {
+                        out.hud_3d_wrap = b;
+                    }
+                }
+                "fps_overlay" | "fps_counter" | "perf_overlay" => {
+                    if let Some(preset) = FpsOverlayPreset::parse_config_str(val_no_comment) {
+                        out.fps_overlay = preset;
+                    }
+                }
+                "damage_numbers_enabled" | "damage_numbers" => {
+                    if let Some(b) = parse_ini_bool(val_no_comment) {
+                        out.damage_numbers_enabled = b;
+                    }
+                }
+                "auto_pickup_enabled" | "auto_pickup" => {
+                    if let Some(b) = parse_ini_bool(val_no_comment) {
+                        out.auto_pickup_enabled = b;
+                    }
+                }
+                "skip_intro_movies" | "skip_intro" => {
+                    if let Some(b) = parse_ini_bool(val_no_comment) {
+                        out.skip_intro_movies = b;
                     }
                 }
                 other => {
@@ -2524,6 +2848,77 @@ impl HostUserOptions {
         self.shadow_quality != before
     }
 
+    /// Toggles [`Self::borderless_fullscreen`] (`Windowed` / `Borderless Fullscreen`) and returns `true`.
+    pub fn toggle_borderless_fullscreen(&mut self) -> bool {
+        self.borderless_fullscreen = !self.borderless_fullscreen;
+        true
+    }
+
+    /// Cycles [`Self::render_scale_pct`] across `[50, 60, 75, 85, 100]` and returns `true` when changed.
+    pub fn cycle_render_scale(&mut self, delta: i32) -> bool {
+        let before = sanitize_render_scale_pct(self.render_scale_pct);
+        let after = cycle_render_scale_pct(before, delta);
+        self.render_scale_pct = after;
+        after != before
+    }
+
+    /// Toggles [`Self::dof_enabled`] (World Depth of Field) and returns `true`.
+    pub fn toggle_dof(&mut self) -> bool {
+        self.dof_enabled = !self.dof_enabled;
+        true
+    }
+
+    /// Toggles [`Self::light_shafts_enabled`] (Volumetric / Sun Light Shafts) and returns `true`.
+    pub fn toggle_light_shafts(&mut self) -> bool {
+        self.light_shafts_enabled = !self.light_shafts_enabled;
+        true
+    }
+
+    /// Cycles [`Self::dynamic_lights_budget`] (`Low (8)` .. `Ultra (64)`) and returns `true` when changed.
+    pub fn cycle_dynamic_lights(&mut self, delta: i32) -> bool {
+        let before = self.dynamic_lights_budget;
+        self.dynamic_lights_budget = self.dynamic_lights_budget.cycle(delta);
+        self.dynamic_lights_budget != before
+    }
+
+    /// Cycles [`Self::gpu_fast_mode`] (`Auto` / `Off` / `On`) and returns `true` when changed.
+    pub fn cycle_gpu_fast_mode(&mut self, delta: i32) -> bool {
+        let before = self.gpu_fast_mode;
+        self.gpu_fast_mode = self.gpu_fast_mode.cycle(delta);
+        self.gpu_fast_mode != before
+    }
+
+    /// Toggles [`Self::hud_3d_wrap`] (3D curved HUD visor perspective wrap) and returns `true`.
+    pub fn toggle_hud_3d_wrap(&mut self) -> bool {
+        self.hud_3d_wrap = !self.hud_3d_wrap;
+        true
+    }
+
+    /// Cycles [`Self::fps_overlay`] (`Off` / `Fps` / `Detailed`) and returns `true` when changed.
+    pub fn cycle_fps_overlay(&mut self, delta: i32) -> bool {
+        let before = self.fps_overlay;
+        self.fps_overlay = self.fps_overlay.cycle(delta);
+        self.fps_overlay != before
+    }
+
+    /// Toggles [`Self::damage_numbers_enabled`] (floating combat damage numbers) and returns `true`.
+    pub fn toggle_damage_numbers(&mut self) -> bool {
+        self.damage_numbers_enabled = !self.damage_numbers_enabled;
+        true
+    }
+
+    /// Toggles [`Self::auto_pickup_enabled`] (walk-over ammo & cash auto-pickup) and returns `true`.
+    pub fn toggle_auto_pickup(&mut self) -> bool {
+        self.auto_pickup_enabled = !self.auto_pickup_enabled;
+        true
+    }
+
+    /// Toggles [`Self::skip_intro_movies`] (skip startup logo / New Game intro movies) and returns `true`.
+    pub fn toggle_skip_intro_movies(&mut self) -> bool {
+        self.skip_intro_movies = !self.skip_intro_movies;
+        true
+    }
+
     /// Rebinds `action` to `new_key` with conflict-swap semantics (no action is left unbound).
     pub fn rebind_key(
         &mut self,
@@ -2623,16 +3018,18 @@ pub enum OptionsCategory {
     Video,
     Audio,
     KeyboardMouse,
+    PortEngine,
 }
 
 impl OptionsCategory {
-    /// Ordered Options tabs matching real PC BL2 (`Gameplay`, `Video`, `Audio`, `Keyboard / Mouse`;
+    /// Ordered Options tabs (`Gameplay`, `Video`, `Audio`, `Keyboard / Mouse`, `Port / Engine`;
     /// **UNVERIFIED**).
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Gameplay,
         Self::Video,
         Self::Audio,
         Self::KeyboardMouse,
+        Self::PortEngine,
     ];
 
     /// Short uppercase tab label (**UNVERIFIED**).
@@ -2642,6 +3039,7 @@ impl OptionsCategory {
             Self::Video => "VIDEO",
             Self::Audio => "AUDIO",
             Self::KeyboardMouse => "KEYBOARD / MOUSE",
+            Self::PortEngine => "PORT / ENGINE",
         }
     }
 
@@ -2652,6 +3050,7 @@ impl OptionsCategory {
             Self::Video => "OPTIONS - VIDEO",
             Self::Audio => "OPTIONS - AUDIO",
             Self::KeyboardMouse => "OPTIONS - KEYBOARD / MOUSE",
+            Self::PortEngine => "OPTIONS - PORT / ENGINE",
         }
     }
 
@@ -2746,13 +3145,24 @@ pub enum OptionsRow {
     InvertY,
     ToggleCrouch,
     ToggleAds,
+    BorderlessFullscreen,
     Vsync,
     FpsCap,
+    RenderScale,
     SsaoEnabled,
     BloomEnabled,
+    DofEnabled,
+    LightShaftsEnabled,
     InkOutlinesEnabled,
     ShadowQuality,
+    DynamicLightsBudget,
+    GpuFastMode,
+    Hud3dWrap,
+    FpsOverlay,
+    DamageNumbersEnabled,
+    AutoPickupEnabled,
     FastWarpRespawn,
+    SkipIntroMovies,
     ResetDefaults,
     MasterVolume,
     SfxVolume,
@@ -2785,20 +3195,31 @@ impl OptionsRow {
     /// Own-words contextual subtitle describing this option row (**UNVERIFIED**).
     pub const fn subtitle(self) -> &'static str {
         match self {
-            Self::CategoryTab => "Switch between Gameplay, Video, Audio, and Keyboard / Mouse",
-            Self::Fov => "Horizontal world Field of View (70 to 110 degrees)",
+            Self::CategoryTab => "Switch between Gameplay, Video, Audio, Keyboard / Mouse, and Port / Engine",
+            Self::Fov => "Horizontal world Field of View (70 to 120 degrees)",
             Self::MouseSensitivity => "Mouse look turn sensitivity multiplier (0.2x to 3.0x)",
             Self::InvertY => "Invert vertical mouse look pitch axis",
             Self::ToggleCrouch => "Toggle crouch on press instead of holding Ctrl",
             Self::ToggleAds => "Toggle Aim Down Sights on click instead of holding RMB",
+            Self::BorderlessFullscreen => "Switch between Windowed and Borderless Fullscreen display",
             Self::Vsync => "Synchronize presentation with monitor refresh rate",
             Self::FpsCap => "Limit maximum frame rate (Uncapped, 60, 120, 144, 240, or 360 FPS)",
+            Self::RenderScale => "Internal 3D resolution scale (50%, 60%, 75%, 85%, or 100%)",
             Self::SsaoEnabled => "Toggle screen-space ambient occlusion shading",
             Self::BloomEnabled => "Toggle post-process highlight bloom glow",
+            Self::DofEnabled => "Toggle distance-based world Depth of Field blur",
+            Self::LightShaftsEnabled => "Toggle volumetric sun light shafts",
             Self::InkOutlinesEnabled => "Toggle cel-shaded ink outline edge pass",
             Self::ShadowQuality => "Select shadow map quality (Off, Low, Medium, or High)",
+            Self::DynamicLightsBudget => "Maximum active dynamic lights per frame (Low 8 to Ultra 64)",
+            Self::GpuFastMode => "Override integrated GPU fast mode (Auto, Off for full quality, or On)",
+            Self::Hud3dWrap => "Toggle curved 3D visor perspective wrap on gameplay HUD",
+            Self::FpsOverlay => "Show lightweight top-left FPS and render telemetry (Off, FPS, Detailed)",
+            Self::DamageNumbersEnabled => "Display floating combat damage numbers on hits",
+            Self::AutoPickupEnabled => "Automatically pick up nearby ammo, cash, and health on walk-over",
             Self::FastWarpRespawn => "Shorten respawn and Fast Travel tunnel timing (host QOL)",
-            Self::ResetDefaults => "Restore all Gameplay, Video, Audio, and Input defaults",
+            Self::SkipIntroMovies => "Skip startup logo and New Game intro movies automatically",
+            Self::ResetDefaults => "Restore all Gameplay, Video, Audio, Input, and Port defaults",
             Self::MasterVolume => "Overall master audio volume (0% to 100%)",
             Self::SfxVolume => "Weapons, combat, UI, and world sound effects volume",
             Self::MusicVolume => "Zone exploration and combat music volume",
@@ -2950,21 +3371,27 @@ impl OptionsMenuState {
             OptionsCategory::Gameplay => vec![
                 OptionsRow::CategoryTab,
                 OptionsRow::SubtitlesEnabled,
+                OptionsRow::DamageNumbersEnabled,
+                OptionsRow::AutoPickupEnabled,
                 OptionsRow::ToggleCrouch,
                 OptionsRow::ToggleAds,
-                OptionsRow::FastWarpRespawn,
                 OptionsRow::ResetDefaults,
                 OptionsRow::Back,
             ],
             OptionsCategory::Video => vec![
                 OptionsRow::CategoryTab,
                 OptionsRow::Fov,
+                OptionsRow::BorderlessFullscreen,
                 OptionsRow::Vsync,
                 OptionsRow::FpsCap,
+                OptionsRow::RenderScale,
                 OptionsRow::SsaoEnabled,
                 OptionsRow::BloomEnabled,
-                OptionsRow::InkOutlinesEnabled,
+                OptionsRow::DofEnabled,
+                OptionsRow::LightShaftsEnabled,
                 OptionsRow::ShadowQuality,
+                OptionsRow::DynamicLightsBudget,
+                OptionsRow::InkOutlinesEnabled,
                 OptionsRow::ResetDefaults,
                 OptionsRow::Back,
             ],
@@ -2990,16 +3417,28 @@ impl OptionsMenuState {
                 rows.push(OptionsRow::Back);
                 rows
             }
+            OptionsCategory::PortEngine => vec![
+                OptionsRow::CategoryTab,
+                OptionsRow::GpuFastMode,
+                OptionsRow::RenderScale,
+                OptionsRow::FpsOverlay,
+                OptionsRow::Hud3dWrap,
+                OptionsRow::FastWarpRespawn,
+                OptionsRow::SkipIntroMovies,
+                OptionsRow::ResetDefaults,
+                OptionsRow::Back,
+            ],
         }
     }
 
     /// Number of rows displayed for any [`OptionsCategory`].
     pub const fn row_count_for_category(category: OptionsCategory) -> usize {
         match category {
-            OptionsCategory::Gameplay => 7,
-            OptionsCategory::Video => 10,
+            OptionsCategory::Gameplay => 8,
+            OptionsCategory::Video => 15,
             OptionsCategory::Audio => 7,
             OptionsCategory::KeyboardMouse => DEFAULT_KEYBIND_TABLE.len() + 6,
+            OptionsCategory::PortEngine => 9,
         }
     }
 
@@ -3057,18 +3496,50 @@ impl OptionsMenuState {
             OptionsRow::InvertY => format!("INVERT Y: {}", on_off(o.invert_y)),
             OptionsRow::ToggleCrouch => format!("TOGGLE CROUCH: {}", on_off(o.toggle_crouch)),
             OptionsRow::ToggleAds => format!("TOGGLE ADS: {}", on_off(o.toggle_ads)),
+            OptionsRow::BorderlessFullscreen => format!(
+                "DISPLAY MODE: {}",
+                if o.borderless_fullscreen {
+                    "BORDERLESS"
+                } else {
+                    "WINDOWED"
+                }
+            ),
             OptionsRow::Vsync => format!("VSYNC: {}", on_off(o.vsync)),
             OptionsRow::FpsCap => format!("FPS CAP: < {} >", o.fps_cap.label()),
+            OptionsRow::RenderScale => format!("RENDER SCALE: < {}% >", o.render_scale_pct),
             OptionsRow::SsaoEnabled => format!("SSAO: {}", on_off(o.ssao_enabled)),
             OptionsRow::BloomEnabled => format!("BLOOM: {}", on_off(o.bloom_enabled)),
+            OptionsRow::DofEnabled => format!("DEPTH OF FIELD: {}", on_off(o.dof_enabled)),
+            OptionsRow::LightShaftsEnabled => {
+                format!("LIGHT SHAFTS: {}", on_off(o.light_shafts_enabled))
+            }
             OptionsRow::InkOutlinesEnabled => {
                 format!("INK OUTLINES: {}", on_off(o.ink_outlines_enabled))
             }
             OptionsRow::ShadowQuality => {
                 format!("SHADOW QUALITY: < {} >", o.shadow_quality.label())
             }
+            OptionsRow::DynamicLightsBudget => {
+                format!("DYNAMIC LIGHTS: < {} >", o.dynamic_lights_budget.label())
+            }
+            OptionsRow::GpuFastMode => {
+                format!("GPU FAST MODE: < {} >", o.gpu_fast_mode.label())
+            }
+            OptionsRow::Hud3dWrap => format!("HUD 3D WRAP: {}", on_off(o.hud_3d_wrap)),
+            OptionsRow::FpsOverlay => {
+                format!("FPS & PERF OVERLAY: < {} >", o.fps_overlay.label())
+            }
+            OptionsRow::DamageNumbersEnabled => {
+                format!("DAMAGE NUMBERS: {}", on_off(o.damage_numbers_enabled))
+            }
+            OptionsRow::AutoPickupEnabled => {
+                format!("AUTO-PICKUP: {}", on_off(o.auto_pickup_enabled))
+            }
             OptionsRow::FastWarpRespawn => {
                 format!("FAST WARP RESPAWN: {}", on_off(o.fast_warp_respawn))
+            }
+            OptionsRow::SkipIntroMovies => {
+                format!("SKIP INTRO MOVIES: {}", on_off(o.skip_intro_movies))
             }
             OptionsRow::ResetDefaults => "RESET TO DEFAULTS".to_string(),
             OptionsRow::MasterVolume => format!(
@@ -3163,10 +3634,16 @@ impl OptionsMenuState {
                 if o.toggle_ads { "TOGGLE" } else { "HOLD" },
             ),
             OptionsCategory::Gameplay | OptionsCategory::Video => format!(
-                "FOV {}  |  VSYNC {}  |  FPS {}",
+                "FOV {}  |  SCALE {}%  |  FPS {}",
                 format_fov_value(o.fov_deg),
-                if o.vsync { "ON" } else { "OFF" },
+                o.render_scale_pct,
                 o.fps_cap.label(),
+            ),
+            OptionsCategory::PortEngine => format!(
+                "FAST {}  |  SCALE {}%  |  HUD 3D {}",
+                o.gpu_fast_mode.label(),
+                o.render_scale_pct,
+                if o.hud_3d_wrap { "ON" } else { "OFF" },
             ),
         };
         let line2 = self.selected_subtitle().to_string();
@@ -3269,12 +3746,20 @@ impl OptionsMenuState {
                 let changed = self.options.toggle_ads_mode();
                 self.record_option_mutation(changed)
             }
+            OptionsRow::BorderlessFullscreen => {
+                let changed = self.options.toggle_borderless_fullscreen();
+                self.record_option_mutation(changed)
+            }
             OptionsRow::Vsync => {
                 let changed = self.options.toggle_vsync();
                 self.record_option_mutation(changed)
             }
             OptionsRow::FpsCap => {
                 let changed = self.options.cycle_fps_cap(delta);
+                self.record_option_mutation(changed)
+            }
+            OptionsRow::RenderScale => {
+                let changed = self.options.cycle_render_scale(delta);
                 self.record_option_mutation(changed)
             }
             OptionsRow::SsaoEnabled => {
@@ -3285,6 +3770,14 @@ impl OptionsMenuState {
                 let changed = self.options.toggle_bloom();
                 self.record_option_mutation(changed)
             }
+            OptionsRow::DofEnabled => {
+                let changed = self.options.toggle_dof();
+                self.record_option_mutation(changed)
+            }
+            OptionsRow::LightShaftsEnabled => {
+                let changed = self.options.toggle_light_shafts();
+                self.record_option_mutation(changed)
+            }
             OptionsRow::InkOutlinesEnabled => {
                 let changed = self.options.toggle_ink_outlines();
                 self.record_option_mutation(changed)
@@ -3293,8 +3786,36 @@ impl OptionsMenuState {
                 let changed = self.options.cycle_shadow_quality(delta);
                 self.record_option_mutation(changed)
             }
+            OptionsRow::DynamicLightsBudget => {
+                let changed = self.options.cycle_dynamic_lights(delta);
+                self.record_option_mutation(changed)
+            }
+            OptionsRow::GpuFastMode => {
+                let changed = self.options.cycle_gpu_fast_mode(delta);
+                self.record_option_mutation(changed)
+            }
+            OptionsRow::Hud3dWrap => {
+                let changed = self.options.toggle_hud_3d_wrap();
+                self.record_option_mutation(changed)
+            }
+            OptionsRow::FpsOverlay => {
+                let changed = self.options.cycle_fps_overlay(delta);
+                self.record_option_mutation(changed)
+            }
+            OptionsRow::DamageNumbersEnabled => {
+                let changed = self.options.toggle_damage_numbers();
+                self.record_option_mutation(changed)
+            }
+            OptionsRow::AutoPickupEnabled => {
+                let changed = self.options.toggle_auto_pickup();
+                self.record_option_mutation(changed)
+            }
             OptionsRow::FastWarpRespawn => {
                 let changed = self.options.toggle_fast_warp_respawn();
+                self.record_option_mutation(changed)
+            }
+            OptionsRow::SkipIntroMovies => {
+                let changed = self.options.toggle_skip_intro_movies();
                 self.record_option_mutation(changed)
             }
             OptionsRow::MasterVolume => {
@@ -3332,13 +3853,24 @@ impl OptionsMenuState {
             | OptionsRow::InvertY
             | OptionsRow::ToggleCrouch
             | OptionsRow::ToggleAds
+            | OptionsRow::BorderlessFullscreen
             | OptionsRow::Vsync
             | OptionsRow::FpsCap
+            | OptionsRow::RenderScale
             | OptionsRow::SsaoEnabled
             | OptionsRow::BloomEnabled
+            | OptionsRow::DofEnabled
+            | OptionsRow::LightShaftsEnabled
             | OptionsRow::InkOutlinesEnabled
             | OptionsRow::ShadowQuality
+            | OptionsRow::DynamicLightsBudget
+            | OptionsRow::GpuFastMode
+            | OptionsRow::Hud3dWrap
+            | OptionsRow::FpsOverlay
+            | OptionsRow::DamageNumbersEnabled
+            | OptionsRow::AutoPickupEnabled
             | OptionsRow::FastWarpRespawn
+            | OptionsRow::SkipIntroMovies
             | OptionsRow::MasterVolume
             | OptionsRow::SfxVolume
             | OptionsRow::MusicVolume
@@ -3439,7 +3971,13 @@ impl OptionsMenuState {
         };
         if matches!(
             target,
-            OptionsRow::CategoryTab | OptionsRow::FpsCap | OptionsRow::ShadowQuality
+            OptionsRow::CategoryTab
+                | OptionsRow::FpsCap
+                | OptionsRow::RenderScale
+                | OptionsRow::ShadowQuality
+                | OptionsRow::DynamicLightsBudget
+                | OptionsRow::GpuFastMode
+                | OptionsRow::FpsOverlay
         ) || target.is_slider()
         {
             let delta = if x_ratio < 0.35 { -1 } else { 1 };
@@ -5920,9 +6458,19 @@ fn hash_host_user_options(h: &mut u64, opts: &HostUserOptions) {
             u8::from(s.invert_y),
             u8::from(s.toggle_crouch),
             u8::from(s.toggle_ads),
+            u8::from(s.borderless_fullscreen),
             u8::from(s.vsync),
             u8::from(s.subtitles_enabled),
+            u8::from(s.damage_numbers_enabled),
+            u8::from(s.auto_pickup_enabled),
             u8::from(s.fast_warp_respawn),
+            u8::from(s.skip_intro_movies),
+            u8::from(s.ssao_enabled),
+            u8::from(s.bloom_enabled),
+            u8::from(s.dof_enabled),
+            u8::from(s.light_shafts_enabled),
+            u8::from(s.ink_outlines_enabled),
+            u8::from(s.hud_3d_wrap),
         ],
     );
     fnv_mix(h, &s.master_volume.to_bits().to_le_bytes());
@@ -5930,6 +6478,11 @@ fn hash_host_user_options(h: &mut u64, opts: &HostUserOptions) {
     fnv_mix(h, &s.music_volume.to_bits().to_le_bytes());
     fnv_mix(h, &s.voice_volume.to_bits().to_le_bytes());
     fnv_mix(h, &s.fps_cap.config_value().to_le_bytes());
+    fnv_mix(h, &s.render_scale_pct.to_le_bytes());
+    fnv_mix(h, s.shadow_quality.config_token().as_bytes());
+    fnv_mix(h, s.dynamic_lights_budget.config_token().as_bytes());
+    fnv_mix(h, s.gpu_fast_mode.config_token().as_bytes());
+    fnv_mix(h, s.fps_overlay.config_token().as_bytes());
 }
 
 fn hash_options_menu_state(h: &mut u64, menu: &OptionsMenuState) {
@@ -5940,10 +6493,19 @@ fn hash_options_menu_state(h: &mut u64, menu: &OptionsMenuState) {
             OptionsCategory::Video => 2,
             OptionsCategory::Audio => 3,
             OptionsCategory::KeyboardMouse => 4,
+            OptionsCategory::PortEngine => 5,
         }],
     );
     fnv_mix(h, &(menu.selected as u64).to_le_bytes());
     hash_host_user_options(h, &menu.options);
+}
+
+/// Computes a stable FNV-1a hash of an [`OptionsMenuState`] (category, selection, and all live
+/// [`HostUserOptions`] fields) for UI diff-invalidation (**UNVERIFIED**).
+pub fn options_menu_state_hash(menu: &OptionsMenuState) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    hash_options_menu_state(&mut h, menu);
+    h
 }
 
 fn hash_quit_confirm(h: &mut u64, confirm: &PauseSaveQuitConfirm) {
@@ -6083,6 +6645,7 @@ pub struct Bl2PauseMovieDriver {
     last_front_end_items: Vec<(String, bool)>,
     last_interactive_items: Vec<(String, bool)>,
     entry_hit_rects: Vec<[f32; 4]>,
+    raw_entry_hit_rects: Vec<[f32; 4]>,
     last_state_hash: Option<u64>,
     last_front_end_hash: Option<u64>,
     last_interactive_hash: Option<u64>,
@@ -6125,6 +6688,7 @@ impl Bl2PauseMovieDriver {
             last_front_end_items: Vec::new(),
             last_interactive_items: Vec::new(),
             entry_hit_rects: Vec::new(),
+            raw_entry_hit_rects: Vec::new(),
             last_state_hash: None,
             last_front_end_hash: None,
             last_interactive_hash: None,
@@ -6666,6 +7230,24 @@ impl Bl2PauseMovieDriver {
         state.click_row(idx, local_x_ratio)
     }
 
+    /// Read-only hover hit-test inside a standalone [`OptionsMenuState`] (e.g. Front-End Options)
+    /// without mutating `options_menu.selected`, preventing drawer-vs-world snap-back flicker
+    /// (**UNVERIFIED**).
+    pub fn front_end_options_hover_index_at(
+        &self,
+        norm_x: f32,
+        norm_y: f32,
+        options_menu: &OptionsMenuState,
+    ) -> Option<usize> {
+        let (idx, _) = self.hit_test_list_row_with_ratio(
+            true,
+            options_menu.row_count(),
+            norm_x,
+            norm_y,
+        )?;
+        (idx < options_menu.row_count()).then_some(idx)
+    }
+
     /// Updates hover selection inside a standalone [`OptionsMenuState`] (e.g. Front-End Options)
     /// for normalized viewport coordinates `(norm_x, norm_y)` in `[0.0, 1.0]` (**UNVERIFIED**).
     pub fn front_end_options_hover_at(
@@ -6674,12 +7256,7 @@ impl Bl2PauseMovieDriver {
         norm_y: f32,
         options_menu: &mut OptionsMenuState,
     ) -> Option<usize> {
-        let (idx, _) = self.hit_test_list_row_with_ratio(
-            true,
-            options_menu.row_count(),
-            norm_x,
-            norm_y,
-        )?;
+        let idx = self.front_end_options_hover_index_at(norm_x, norm_y, options_menu)?;
         options_menu.hover_row(idx)
     }
 
@@ -6724,6 +7301,22 @@ impl Bl2PauseMovieDriver {
         confirm.click_row(idx)
     }
 
+    /// Read-only Front-End hover hit-test for normalized viewport coordinates `(norm_x, norm_y)`
+    /// without mutating `state.selected_index`, preventing drawer-vs-world snap-back flicker
+    /// (**UNVERIFIED**).
+    pub fn front_end_hover_index_at(
+        &self,
+        norm_x: f32,
+        norm_y: f32,
+        state: &FrontEndMenuState,
+    ) -> Option<usize> {
+        let idx = self.hit_test_list_row(state.open, state.entry_count(), norm_x, norm_y)?;
+        if state.is_entry_disabled(idx) {
+            return None;
+        }
+        Some(idx)
+    }
+
     /// Updates Front-End hover selection for normalized viewport coordinates `(norm_x, norm_y)` in
     /// `[0.0, 1.0]`, reusing the driver's projected list bounds (`UNVERIFIED` host stand-in).
     ///
@@ -6734,10 +7327,7 @@ impl Bl2PauseMovieDriver {
         norm_y: f32,
         state: &mut FrontEndMenuState,
     ) -> Option<usize> {
-        let idx = self.hit_test_list_row(state.open, state.entry_count(), norm_x, norm_y)?;
-        if state.is_entry_disabled(idx) {
-            return None;
-        }
+        let idx = self.front_end_hover_index_at(norm_x, norm_y, state)?;
         state.selected_index = idx;
         Some(idx)
     }
@@ -6789,6 +7379,22 @@ impl Bl2PauseMovieDriver {
         }
         let stage_x = norm_x * (PAUSE_STAGE_WIDTH as f32);
         let stage_y = norm_y * (PAUSE_STAGE_HEIGHT as f32);
+
+        // Exact inverse-perspective hit-testing: unproject tilted stage coordinates back into
+        // flat movie space so adjacent 15°-tilted rows have ZERO AABB overlap.
+        if self.raw_entry_hit_rects.len() == count && self.tilt.is_active() {
+            let (mx_f64, my_f64) = self
+                .tilt
+                .to_movie(f64::from(stage_x), f64::from(stage_y));
+            let (mx, my) = (mx_f64 as f32, my_f64 as f32);
+            for (idx, rect) in self.raw_entry_hit_rects.iter().enumerate() {
+                if point_in_rect(mx, my, *rect) {
+                    let ratio = ((mx - rect[0]) / (rect[2] - rect[0]).max(1.0)).clamp(0.0, 1.0);
+                    return Some((idx, ratio));
+                }
+            }
+            return None;
+        }
 
         if self.entry_hit_rects.len() == count {
             for (idx, rect) in self.entry_hit_rects.iter().enumerate() {
@@ -7899,23 +8505,27 @@ impl Bl2PauseMovieDriver {
         count: usize,
     ) -> Result<(), MovieError> {
         self.entry_hit_rects.clear();
+        self.raw_entry_hit_rects.clear();
         if !open || count == 0 {
             return Ok(());
         }
 
-        // Prefer exact unfocused `WillowScrollingList` item-renderer slot geometry when present
-        // (focused renderers expand vertically for glow halos, so derive the uniform slot height
-        // and origin from the shortest valid renderer in `0..count`, then project each slot
-        // through `self.tilt` to match the left-tilted compositor pass).
+        // Measure EVERY `WillowScrollingList` item renderer (`menu.inner.list.renderers.{idx}`)
+        // individually and compute actual per-row stride from consecutive renderers or
+        // `menu.inner.list.rowHeight` rather than compounding a single renderer's height.
+        // Store unturned movie-space rects in `raw_entry_hit_rects` for exact inverse-perspective
+        // hit-testing (`self.tilt.to_movie`) AND projected AABBs in `entry_hit_rects`.
         if self.boot_report.has_list {
+            let mut measured: Vec<Option<ClipBounds>> = vec![None; count];
             let mut best_slot: Option<(usize, ClipBounds)> = None;
-            for idx in 0..count {
+            for (idx, slot) in measured.iter_mut().enumerate() {
                 let path = format!("menu.inner.list.renderers.{idx}");
                 if let Some(b) = self.read_bounds_root(player, &path)?
                     && b.width() > 20.0
                     && b.height() > 10.0
                     && b.height() < 80.0
                 {
+                    *slot = Some(b);
                     let replace = match best_slot {
                         None => true,
                         Some((_, prev)) => b.height() < prev.height(),
@@ -7926,16 +8536,59 @@ impl Bl2PauseMovieDriver {
                 }
             }
             if let Some((ref_idx, ref_b)) = best_slot {
-                let row_h = ref_b.height();
-                let y_start = ref_b.y_min - (ref_idx as f64) * row_h;
-                for idx in 0..count {
-                    let y0 = y_start + (idx as f64) * row_h;
-                    let slot = ClipBounds {
-                        x_min: ref_b.x_min,
-                        y_min: y0,
-                        x_max: ref_b.x_max,
-                        y_max: y0 + row_h * 0.94,
+                let mut strides: Vec<f64> = Vec::new();
+                let mut prev_valid: Option<(usize, ClipBounds)> = None;
+                for (idx, opt_b) in measured.iter().enumerate() {
+                    if let Some(b) = *opt_b {
+                        if let Some((pi, pb)) = prev_valid {
+                            let step = (b.y_min - pb.y_min) / ((idx - pi) as f64);
+                            if step.is_finite() && step > 10.0 && step < 100.0 {
+                                strides.push(step);
+                            }
+                        }
+                        prev_valid = Some((idx, b));
+                    }
+                }
+                let row_height_prop = self.get_number(player, "menu.inner.list.rowHeight")?;
+                let y_stride = if !strides.is_empty() {
+                    strides.sort_by(|a, b| a.total_cmp(b));
+                    strides[strides.len() / 2]
+                } else if row_height_prop.is_finite()
+                    && row_height_prop > 10.0
+                    && row_height_prop < 100.0
+                {
+                    row_height_prop
+                } else {
+                    ref_b.height()
+                };
+                let slot_h = ref_b.height().min(y_stride * 0.96).max(8.0);
+                let y_start = ref_b.y_min - (ref_idx as f64) * y_stride;
+                for (idx, opt_b) in measured.iter().enumerate() {
+                    let slot = match *opt_b {
+                        // Use exact measured unfocused bounds directly; when focused glow expands
+                        // height beyond `1.08 * ref_b.height()`, anchor on the uniform stride.
+                        Some(b) if b.height() <= ref_b.height() * 1.08 => ClipBounds {
+                            x_min: b.x_min,
+                            y_min: b.y_min,
+                            x_max: b.x_max,
+                            y_max: b.y_min + slot_h,
+                        },
+                        _ => {
+                            let y0 = y_start + (idx as f64) * y_stride;
+                            ClipBounds {
+                                x_min: ref_b.x_min,
+                                y_min: y0,
+                                x_max: ref_b.x_max,
+                                y_max: y0 + slot_h,
+                            }
+                        }
                     };
+                    self.raw_entry_hit_rects.push([
+                        slot.x_min as f32,
+                        slot.y_min as f32,
+                        slot.x_max as f32,
+                        slot.y_max as f32,
+                    ]);
                     self.entry_hit_rects.push(self.tilt.project_rect_f32(slot));
                 }
                 return Ok(());
@@ -8162,9 +8815,12 @@ pub struct Bl2OptionsMovieDriver {
     has_hints: bool,
     has_pause_deco: bool,
     last_state_hash: Option<u64>,
+    last_category: Option<OptionsCategory>,
     last_row_labels: Vec<String>,
     last_selected: Option<usize>,
-    entry_hit_rects: Vec<[f32; 4]>,
+    /// `(logical_row_index, stage_rect_f32)` hit targets for the currently visible rows (accounting
+    /// for `menu.list.scrollPosition` on real `UI_Options.Options` SWFs, or fallback rects in tests).
+    visible_hit_rects: Vec<(usize, [f32; 4])>,
     settle_frames_remaining: u8,
     last_frames_stepped: u64,
     avm_calls_total: u64,
@@ -8182,9 +8838,10 @@ impl Bl2OptionsMovieDriver {
             has_hints: false,
             has_pause_deco: false,
             last_state_hash: None,
+            last_category: None,
             last_row_labels: Vec::new(),
             last_selected: None,
-            entry_hit_rects: Vec::new(),
+            visible_hit_rects: Vec::new(),
             settle_frames_remaining: 0,
             last_frames_stepped: 0,
             avm_calls_total: 0,
@@ -8276,7 +8933,13 @@ impl Bl2OptionsMovieDriver {
                     let _ = self.set_number(player, "menu.list.focused", 1.0);
                     let _ = self.set_bool(player, "menu.list.displayFocus", true);
                     let _ = self.set_number(player, "menu.list.selectedIndex", selected as f64);
+                    let _ = self.invoke_raw(
+                        player,
+                        "menu.list.scrollToIndex",
+                        &[AsValue::Number(selected as f64)],
+                    );
                 }
+                let _ = self.refresh_hit_targets(player, rows.len());
             }
             return Ok(false);
         }
@@ -8300,6 +8963,20 @@ impl Bl2OptionsMovieDriver {
 
         if self.has_list {
             let rebuilt = self.last_row_labels != labels;
+            let same_tab_value_edit = rebuilt
+                && self.last_category == Some(options_menu.category)
+                && self.last_row_labels.len() == labels.len()
+                && !labels.is_empty();
+            let saved_scroll = if same_tab_value_edit {
+                let s = self.get_number(player, "menu.list.scrollPosition")?;
+                if s.is_finite() && s >= 0.0 {
+                    Some(s)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             if rebuilt {
                 let _ = self.invoke_raw(player, "menu.list.ClearListItems", &[]);
                 for label in &labels {
@@ -8315,14 +8992,28 @@ impl Bl2OptionsMovieDriver {
                 }
                 let _ = self.invoke_raw(player, "menu.list.CommitListItems", &[]);
                 let _ = self.invoke_raw(player, "menu.list.validateNow", &[]);
-                let _ = self.invoke_raw(player, "menu.list.FocusFirstAvailableListItem", &[]);
+                if same_tab_value_edit {
+                    // Never jump/flash to row 0 when adjusting a slider or toggle in-place:
+                    // restore scrollPosition and immediately re-select `selected` below.
+                    if let Some(scroll) = saved_scroll {
+                        let _ = self.set_number(player, "menu.list.scrollPosition", scroll);
+                    }
+                } else {
+                    let _ = self.invoke_raw(player, "menu.list.FocusFirstAvailableListItem", &[]);
+                }
                 self.last_row_labels = labels;
+                self.last_category = Some(options_menu.category);
                 self.last_selected = None;
             }
             if !rows.is_empty() && (rebuilt || self.last_selected != Some(selected)) {
                 let _ = self.set_number(player, "menu.list.focused", 1.0);
                 let _ = self.set_bool(player, "menu.list.displayFocus", true);
                 let _ = self.set_number(player, "menu.list.selectedIndex", selected as f64);
+                let _ = self.invoke_raw(
+                    player,
+                    "menu.list.scrollToIndex",
+                    &[AsValue::Number(selected as f64)],
+                );
                 let _ = self.invoke_raw(player, "menu.list.changeFocus", &[]);
                 self.last_selected = Some(selected);
             }
@@ -8344,21 +9035,127 @@ impl Bl2OptionsMovieDriver {
             let _ = self.set_html_text(player, "menu.tooltips", &tip_html);
         }
 
-        self.entry_hit_rects.clear();
-        for idx in 0..rows.len() {
-            self.entry_hit_rects.push(fallback_row_rect(idx, rows.len()));
-        }
+        let _ = self.refresh_hit_targets(player, rows.len());
 
         self.last_state_hash = Some(h);
         self.settle_frames_remaining = PAUSE_SETTLE_FRAMES;
         Ok(true)
     }
 
-    pub fn hover_at(
+    fn refresh_hit_targets(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        row_count: usize,
+    ) -> Result<(), MovieError> {
+        self.visible_hit_rects.clear();
+        if row_count == 0 {
+            return Ok(());
+        }
+        if self.has_list {
+            let scroll_raw = self.get_number(player, "menu.list.scrollPosition")?;
+            let scroll_pos = if scroll_raw.is_finite() && scroll_raw >= 0.0 {
+                (scroll_raw.round() as usize).min(row_count.saturating_sub(1))
+            } else {
+                0
+            };
+            let max_probe = row_count.min(24);
+            let mut measured: Vec<(usize, ClipBounds)> = Vec::new();
+            let mut min_h = f64::INFINITY;
+            for vis_idx in 0..max_probe {
+                let logical_idx = scroll_pos + vis_idx;
+                if logical_idx >= row_count {
+                    break;
+                }
+                let path = format!("menu.list.renderers.{vis_idx}");
+                if let Some(b) = self.read_bounds_root(player, &path)?
+                    && b.width() > 20.0
+                    && b.height() > 8.0
+                    && b.height() < 100.0
+                {
+                    if b.height() < min_h {
+                        min_h = b.height();
+                    }
+                    measured.push((vis_idx, b));
+                } else if !measured.is_empty() {
+                    break;
+                }
+            }
+            if !measured.is_empty() {
+                let mut strides: Vec<f64> = Vec::new();
+                for pair in measured.windows(2) {
+                    let (i0, b0) = pair[0];
+                    let (i1, b1) = pair[1];
+                    let step = (b1.y_min - b0.y_min) / ((i1 - i0) as f64);
+                    if step.is_finite() && step > 8.0 && step < 100.0 {
+                        strides.push(step);
+                    }
+                }
+                let row_h_prop = self.get_number(player, "menu.list.rowHeight")?;
+                let y_stride = if !strides.is_empty() {
+                    strides.sort_by(|a, b| a.total_cmp(b));
+                    strides[strides.len() / 2]
+                } else if row_h_prop.is_finite() && row_h_prop > 8.0 && row_h_prop < 100.0 {
+                    row_h_prop
+                } else {
+                    min_h
+                };
+                let slot_h = min_h.min(y_stride * 0.96).max(8.0);
+                let (ref_vis, ref_b) = measured
+                    .iter()
+                    .copied()
+                    .min_by(|a, b| a.1.height().total_cmp(&b.1.height()))
+                    .unwrap_or(measured[0]);
+                let y_start = ref_b.y_min - (ref_vis as f64) * y_stride;
+                for (vis_idx, b) in measured {
+                    let logical_idx = scroll_pos + vis_idx;
+                    if logical_idx >= row_count {
+                        break;
+                    }
+                    let rect = if b.height() <= min_h * 1.08 {
+                        [
+                            b.x_min as f32,
+                            b.y_min as f32,
+                            b.x_max as f32,
+                            (b.y_min + slot_h) as f32,
+                        ]
+                    } else {
+                        let y0 = y_start + (vis_idx as f64) * y_stride;
+                        [
+                            ref_b.x_min as f32,
+                            y0 as f32,
+                            ref_b.x_max as f32,
+                            (y0 + slot_h) as f32,
+                        ]
+                    };
+                    self.visible_hit_rects.push((logical_idx, rect));
+                }
+                return Ok(());
+            }
+        }
+        for idx in 0..row_count {
+            self.visible_hit_rects
+                .push((idx, fallback_row_rect(idx, row_count)));
+        }
+        Ok(())
+    }
+
+    fn read_bounds_root(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        clip_path: &str,
+    ) -> Result<Option<ClipBounds>, MovieError> {
+        let b = player.get_bounds_in(self.movie, clip_path, "_root")?;
+        self.avm_calls_total += 1;
+        Ok(b)
+    }
+
+    /// Read-only hover hit-test returning the logical row index without mutating
+    /// `options_menu.selected`, preventing drawer-vs-world snap-back flicker (**UNVERIFIED**).
+    pub fn hover_index_at(
         &self,
         norm_x: f32,
         norm_y: f32,
-        options_menu: &mut OptionsMenuState,
+        options_menu: &OptionsMenuState,
     ) -> Option<usize> {
         if !norm_x.is_finite()
             || !norm_y.is_finite()
@@ -8370,10 +9167,10 @@ impl Bl2OptionsMovieDriver {
         let sx = norm_x * (PAUSE_STAGE_WIDTH as f32);
         let sy = norm_y * (PAUSE_STAGE_HEIGHT as f32);
         let row_count = options_menu.row_count();
-        if self.entry_hit_rects.len() == row_count {
-            for (idx, rect) in self.entry_hit_rects.iter().enumerate() {
-                if point_in_rect(sx, sy, *rect) {
-                    return options_menu.hover_row(idx);
+        if !self.visible_hit_rects.is_empty() {
+            for &(logical_idx, rect) in &self.visible_hit_rects {
+                if logical_idx < row_count && point_in_rect(sx, sy, rect) {
+                    return Some(logical_idx);
                 }
             }
             return None;
@@ -8381,10 +9178,20 @@ impl Bl2OptionsMovieDriver {
         for idx in 0..row_count {
             let rect = fallback_row_rect(idx, row_count);
             if point_in_rect(sx, sy, rect) {
-                return options_menu.hover_row(idx);
+                return Some(idx);
             }
         }
         None
+    }
+
+    pub fn hover_at(
+        &self,
+        norm_x: f32,
+        norm_y: f32,
+        options_menu: &mut OptionsMenuState,
+    ) -> Option<usize> {
+        let idx = self.hover_index_at(norm_x, norm_y, options_menu)?;
+        options_menu.hover_row(idx)
     }
 
     pub fn click_at(
@@ -8403,12 +9210,12 @@ impl Bl2OptionsMovieDriver {
         let sx = norm_x * (PAUSE_STAGE_WIDTH as f32);
         let sy = norm_y * (PAUSE_STAGE_HEIGHT as f32);
         let row_count = options_menu.row_count();
-        if self.entry_hit_rects.len() == row_count {
-            for (idx, rect) in self.entry_hit_rects.iter().enumerate() {
-                if point_in_rect(sx, sy, *rect) {
+        if !self.visible_hit_rects.is_empty() {
+            for &(logical_idx, rect) in &self.visible_hit_rects {
+                if logical_idx < row_count && point_in_rect(sx, sy, rect) {
                     let w = (rect[2] - rect[0]).max(1.0);
                     let ratio = ((sx - rect[0]) / w).clamp(0.0, 1.0);
-                    return options_menu.click_row(idx, ratio);
+                    return options_menu.click_row(logical_idx, ratio);
                 }
             }
             return None;
@@ -12399,7 +13206,7 @@ mod tests {
         assert!(def.subtitles_enabled);
         assert!(!def.fast_warp_respawn);
 
-        // Gameplay tab: Subtitles, Toggle Crouch, Toggle ADS, Fast Warp Respawn.
+        // Gameplay tab: Subtitles, Damage Numbers, Auto-Pickup, Toggle Crouch, Toggle ADS.
         assert_eq!(pm.handle_key_input(PauseMenuKey::Down), None);
         assert_eq!(pm.selected_options_row(), Some(OptionsRow::SubtitlesEnabled));
         assert!(matches!(
@@ -12407,6 +13214,22 @@ mod tests {
             Some(PauseMovieAction::OptionsChanged(o)) if !o.subtitles_enabled
         ));
         assert!(!pm.options().subtitles_enabled);
+
+        assert_eq!(pm.handle_key_input(PauseMenuKey::Down), None);
+        assert_eq!(pm.selected_options_row(), Some(OptionsRow::DamageNumbersEnabled));
+        assert!(matches!(
+            pm.handle_key_input(PauseMenuKey::Enter),
+            Some(PauseMovieAction::OptionsChanged(o)) if !o.damage_numbers_enabled
+        ));
+        assert!(!pm.options().damage_numbers_enabled);
+
+        assert_eq!(pm.handle_key_input(PauseMenuKey::Down), None);
+        assert_eq!(pm.selected_options_row(), Some(OptionsRow::AutoPickupEnabled));
+        assert!(matches!(
+            pm.handle_key_input(PauseMenuKey::Enter),
+            Some(PauseMovieAction::OptionsChanged(o)) if !o.auto_pickup_enabled
+        ));
+        assert!(!pm.options().auto_pickup_enabled);
 
         assert_eq!(pm.handle_key_input(PauseMenuKey::Down), None);
         assert_eq!(pm.selected_options_row(), Some(OptionsRow::ToggleCrouch));
@@ -12424,15 +13247,7 @@ mod tests {
         ));
         assert!(pm.options().toggle_ads);
 
-        assert_eq!(pm.handle_key_input(PauseMenuKey::Down), None);
-        assert_eq!(pm.selected_options_row(), Some(OptionsRow::FastWarpRespawn));
-        assert!(matches!(
-            pm.handle_key_input(PauseMenuKey::Enter),
-            Some(PauseMovieAction::OptionsChanged(o)) if o.fast_warp_respawn
-        ));
-        assert!(pm.pause.fast_warp_respawn);
-
-        // Switch to Video tab via PageDown -> FOV (70..=110) and VSync.
+        // Switch to Video tab via PageDown -> FOV (70..=120), Display Mode, and VSync.
         assert_eq!(
             pm.handle_key_input(PauseMenuKey::PageDown),
             Some(PauseMovieAction::SwitchedOptionsCategory(OptionsCategory::Video))
@@ -12456,6 +13271,14 @@ mod tests {
         }
         assert_eq!(pm.options().fov_deg, HOST_OPTION_FOV_MIN_DEG);
         assert_eq!(pm.handle_key_input(PauseMenuKey::Left), None);
+
+        assert_eq!(pm.handle_key_input(PauseMenuKey::Down), None);
+        assert_eq!(pm.selected_options_row(), Some(OptionsRow::BorderlessFullscreen));
+        assert!(matches!(
+            pm.handle_key_input(PauseMenuKey::Enter),
+            Some(PauseMovieAction::OptionsChanged(o)) if o.borderless_fullscreen
+        ));
+        assert!(pm.options().borderless_fullscreen);
 
         assert_eq!(pm.handle_key_input(PauseMenuKey::Down), None);
         assert_eq!(pm.selected_options_row(), Some(OptionsRow::Vsync));
@@ -13291,10 +14114,154 @@ mod tests {
             let adapted = HostUserOptions::for_device_type(device_type);
             assert!(!adapted.ssao_enabled, "{device_type:?} must disable SSAO by default");
             assert!(!adapted.bloom_enabled, "{device_type:?} must disable Bloom by default");
+            assert!(!adapted.dof_enabled, "{device_type:?} must disable DOF by default");
+            assert!(!adapted.light_shafts_enabled, "{device_type:?} must disable light shafts by default");
+            assert_eq!(adapted.render_scale_pct, HOST_OPTION_RENDER_SCALE_IGPU_PCT);
+            assert_eq!(adapted.dynamic_lights_budget, DynamicLightsPreset::Low);
             assert!(adapted.ink_outlines_enabled, "{device_type:?} must keep comic ink enabled");
             assert_eq!(adapted.shadow_quality, ShadowQualityPreset::Medium);
             assert_eq!(adapted.fov_deg, def.fov_deg);
             assert_eq!(adapted.vsync, def.vsync);
+        }
+    }
+
+    #[test]
+    fn host_user_options_full_bl2_and_port_engine_ini_roundtrip_and_sanitization() {
+        let mut opts = HostUserOptions::default();
+        assert_eq!(opts.render_scale_pct, 100);
+        assert!(!opts.borderless_fullscreen);
+        assert!(opts.dof_enabled);
+        assert!(opts.light_shafts_enabled);
+        assert_eq!(opts.dynamic_lights_budget, DynamicLightsPreset::High);
+        assert_eq!(opts.gpu_fast_mode, GpuFastModePreset::Auto);
+        assert!(opts.hud_3d_wrap);
+        assert_eq!(opts.fps_overlay, FpsOverlayPreset::Off);
+        assert!(opts.damage_numbers_enabled);
+        assert!(opts.auto_pickup_enabled);
+        assert!(!opts.skip_intro_movies);
+
+        opts.fov_deg = 120.0;
+        assert!(opts.toggle_borderless_fullscreen());
+        assert!(opts.cycle_render_scale(-2)); // 100 -> 75
+        assert_eq!(opts.render_scale_pct, 75);
+        assert!(opts.toggle_dof());
+        assert!(opts.toggle_light_shafts());
+        assert!(opts.cycle_dynamic_lights(1)); // High -> Ultra
+        assert_eq!(opts.dynamic_lights_budget, DynamicLightsPreset::Ultra);
+        assert_eq!(opts.dynamic_lights_budget.max_lights(), 64);
+        assert!(opts.cycle_gpu_fast_mode(1)); // Auto -> Off
+        assert_eq!(opts.gpu_fast_mode, GpuFastModePreset::Off);
+        assert!(opts.toggle_hud_3d_wrap());
+        assert!(opts.cycle_fps_overlay(2)); // Off -> Detailed
+        assert_eq!(opts.fps_overlay, FpsOverlayPreset::Detailed);
+        assert!(opts.toggle_damage_numbers());
+        assert!(opts.toggle_auto_pickup());
+        assert!(opts.toggle_skip_intro_movies());
+
+        let ini = opts.to_ini_string();
+        let parsed = HostUserOptions::parse_ini_str(&ini);
+        assert_eq!(parsed, opts.sanitized());
+        assert_eq!(parsed.fov_deg, 120.0);
+        assert!(parsed.borderless_fullscreen);
+        assert_eq!(parsed.render_scale_pct, 75);
+        assert!(!parsed.dof_enabled);
+        assert!(!parsed.light_shafts_enabled);
+        assert_eq!(parsed.dynamic_lights_budget, DynamicLightsPreset::Ultra);
+        assert_eq!(parsed.gpu_fast_mode, GpuFastModePreset::Off);
+        assert!(!parsed.hud_3d_wrap);
+        assert_eq!(parsed.fps_overlay, FpsOverlayPreset::Detailed);
+        assert!(!parsed.damage_numbers_enabled);
+        assert!(!parsed.auto_pickup_enabled);
+        assert!(parsed.skip_intro_movies);
+
+        // Out-of-range render_scale_pct sanitizes cleanly to [50, 100].
+        let clamped = HostUserOptions::parse_ini_str("render_scale_pct=12\nfov_deg=180\n");
+        assert_eq!(clamped.render_scale_pct, 50);
+        assert_eq!(clamped.fov_deg, 120.0);
+
+        // 5th tab OptionsCategory::PortEngine cycles cleanly and exposes all custom port rows.
+        let mut menu = OptionsMenuState::default();
+        assert_eq!(OptionsCategory::ALL.len(), 5);
+        menu.set_category(OptionsCategory::PortEngine);
+        assert_eq!(menu.header_title(), "OPTIONS - PORT / ENGINE");
+        assert_eq!(menu.row_count(), 9);
+        assert!(menu.select_row(OptionsRow::GpuFastMode));
+        assert!(matches!(
+            menu.handle_key_input(PauseMenuKey::Right),
+            Some(OptionsMenuAction::OptionsChanged(o)) if o.gpu_fast_mode == GpuFastModePreset::Off
+        ));
+        assert!(menu.select_row(OptionsRow::FpsOverlay));
+        assert!(matches!(
+            menu.handle_key_input(PauseMenuKey::Right),
+            Some(OptionsMenuAction::OptionsChanged(o)) if o.fps_overlay == FpsOverlayPreset::Fps
+        ));
+        assert!(menu.select_row(OptionsRow::Hud3dWrap));
+        assert!(matches!(
+            menu.handle_key_input(PauseMenuKey::Enter),
+            Some(OptionsMenuAction::OptionsChanged(o)) if !o.hud_3d_wrap
+        ));
+        assert!(menu.select_row(OptionsRow::SkipIntroMovies));
+        assert!(matches!(
+            menu.handle_key_input(PauseMenuKey::Enter),
+            Some(OptionsMenuAction::OptionsChanged(o)) if o.skip_intro_movies
+        ));
+        assert_eq!(
+            menu.cycle_category(1),
+            OptionsCategory::Gameplay,
+            "PortEngine must wrap cleanly back to Gameplay"
+        );
+    }
+
+    #[test]
+    fn pause_driver_inverse_perspective_hit_testing_has_zero_aabb_overlap() {
+        let swf = build_synthetic_pause_swf(true);
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf",
+                swf,
+            ))
+            .expect("load synthetic pause SWF");
+        let mut driver = Bl2PauseMovieDriver::new(handle);
+        // Two vertically adjacent flat movie-space rows near bottom-left where 15° Y-tilt
+        // skews the screen-space AABBs so they would overlap under naive AABB testing.
+        let row0 = ClipBounds {
+            x_min: 100.0,
+            y_min: 580.0,
+            x_max: 520.0,
+            y_max: 602.0,
+        };
+        let row1 = ClipBounds {
+            x_min: 100.0,
+            y_min: 606.0,
+            x_max: 520.0,
+            y_max: 628.0,
+        };
+        driver.raw_entry_hit_rects = vec![
+            [row0.x_min as f32, row0.y_min as f32, row0.x_max as f32, row0.y_max as f32],
+            [row1.x_min as f32, row1.y_min as f32, row1.x_max as f32, row1.y_max as f32],
+        ];
+        driver.entry_hit_rects = vec![
+            driver.tilt.project_rect_f32(row0),
+            driver.tilt.project_rect_f32(row1),
+        ];
+
+        // Project points near left and right edges of row 0 and row 1 through `tilt.to_screen`
+        // and verify exact inverse `to_movie` maps EVERY corner back to the exact row!
+        for &(row_idx, mx, my) in &[
+            (0usize, 120.0, 591.0),
+            (0, 500.0, 591.0),
+            (1, 120.0, 617.0),
+            (1, 500.0, 617.0),
+        ] {
+            let (sx, sy) = driver.tilt.to_screen(mx, my);
+            let nx = (sx as f32) / (PAUSE_STAGE_WIDTH as f32);
+            let ny = (sy as f32) / (PAUSE_STAGE_HEIGHT as f32);
+            assert_eq!(
+                driver.hit_test_list_row(true, 2, nx, ny),
+                Some(row_idx),
+                "tilted point ({sx:?}, {sy:?}) from movie ({mx:?}, {my:?}) must hit row {row_idx}"
+            );
         }
     }
 }

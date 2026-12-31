@@ -878,6 +878,13 @@ impl PlayWorld {
         self.front_end_menu
             .intro_transition
             .begin_playing(movie_stem, &target_map, max_duration_sec);
+        if self.user_options.skip_intro_movies {
+            let _ = self
+                .front_end_menu
+                .intro_transition
+                .handle_skip_key(IntroVideoSkipKey::Escape);
+            self.complete_intro_video_handoff();
+        }
     }
 
     /// Non-blockingly probes `movie_path` (header + `ffmpeg` / `bink2_bridge` availability, zero
@@ -906,6 +913,23 @@ impl PlayWorld {
         bink2_bridge_override: Option<&std::ffi::OsStr>,
     ) -> bool {
         let target_map = self.resolve_new_game_intro_target_map();
+        if self.user_options.skip_intro_movies {
+            let stem = movie_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Intro");
+            self.front_end_menu.intro_transition.begin_playing(
+                stem,
+                &target_map,
+                max_duration_sec.unwrap_or(1.0),
+            );
+            let _ = self
+                .front_end_menu
+                .intro_transition
+                .handle_skip_key(IntroVideoSkipKey::Escape);
+            self.complete_intro_video_handoff();
+            return false;
+        }
         let playable = self
             .front_end_menu
             .intro_transition
@@ -931,6 +955,19 @@ impl PlayWorld {
         max_duration_sec: Option<f32>,
     ) -> bool {
         let target_map = self.resolve_new_game_intro_target_map();
+        if self.user_options.skip_intro_movies {
+            self.front_end_menu.intro_transition.begin_playing(
+                movie_stem,
+                &target_map,
+                max_duration_sec.unwrap_or(1.0),
+            );
+            let _ = self
+                .front_end_menu
+                .intro_transition
+                .handle_skip_key(IntroVideoSkipKey::Escape);
+            self.complete_intro_video_handoff();
+            return false;
+        }
         let playable = self.front_end_menu.intro_transition.begin_from_install(
             install_root,
             movie_stem,
@@ -1011,6 +1048,7 @@ impl Simulation for PlayWorld {
             let mouse_cmds = bridge.take_inventory_mouse();
             let vendor_clicks = bridge.take_vendor_clicks();
             let pause_clicks = bridge.take_pause_clicks();
+            let pause_hover = bridge.take_pause_hover();
             let fe_actions = bridge.take_front_end_actions();
             let fe_hover = bridge.take_front_end_hover();
             let ft_actions = bridge.take_fast_travel_actions();
@@ -1065,19 +1103,31 @@ impl Simulation for PlayWorld {
             if !fe_actions.is_empty() && self.fly.is_none() {
                 self.pending_front_end_actions.extend(fe_actions);
             }
-            if let Some(hover_idx) = fe_hover
-                && self.front_end_menu.open
-                && self.fly.is_none()
-            {
-                if self.front_end_menu.page == FrontEndPage::Options {
-                    if hover_idx < self.pause_options_menu.row_count() {
-                        self.pause_options_menu.selected = hover_idx;
+            if let Some(hover_idx) = fe_hover && self.fly.is_none() {
+                if self.front_end_menu.open {
+                    if self.front_end_menu.page == FrontEndPage::Options {
+                        if hover_idx < self.pause_options_menu.row_count() {
+                            self.pause_options_menu.selected = hover_idx;
+                        }
+                    } else if hover_idx < self.front_end_menu.entry_count()
+                        && !self.front_end_menu.is_entry_disabled(hover_idx)
+                    {
+                        self.front_end_menu.selected_index = hover_idx;
                     }
-                } else if hover_idx < self.front_end_menu.entry_count()
-                    && !self.front_end_menu.is_entry_disabled(hover_idx)
+                } else if self.pause_menu.open
+                    && self.pause_options_open
+                    && hover_idx < self.pause_options_menu.row_count()
                 {
-                    self.front_end_menu.selected_index = hover_idx;
+                    self.pause_options_menu.selected = hover_idx;
                 }
+            }
+            if let Some(hover_idx) = pause_hover
+                && self.pause_menu.open
+                && !self.pause_options_open
+                && self.fly.is_none()
+                && hover_idx < self.pause_menu.entries.len()
+            {
+                self.pause_menu.selected = hover_idx;
             }
             if !ft_actions.is_empty() && self.fly.is_none() {
                 self.pending_fast_travel_actions.extend(ft_actions);
@@ -1305,19 +1355,29 @@ impl Simulation for PlayWorld {
                                 self.execute_front_end_action(act);
                             }
                         } else {
-                            if ui_tab_toggle || ui_sort != 0 {
+                            if (ui_tab_toggle && ui_nav_x == 0) || ui_sort != 0 {
                                 let delta = if ui_sort != 0 { ui_sort } else { 1 };
                                 let _ = self.pause_options_menu.cycle_category(delta);
                             }
-                            if ui_nav < 0 {
-                                let _ = self.pause_options_menu.handle_key_input(PauseMenuKey::Up);
-                            } else if ui_nav > 0 {
-                                let _ = self.pause_options_menu.handle_key_input(PauseMenuKey::Down);
+                            if ui_nav != 0 {
+                                let key = if ui_nav < 0 {
+                                    PauseMenuKey::Up
+                                } else {
+                                    PauseMenuKey::Down
+                                };
+                                for _ in 0..ui_nav.unsigned_abs().min(4) {
+                                    let _ = self.pause_options_menu.handle_key_input(key);
+                                }
                             }
-                            if ui_nav_x < 0 {
-                                let _ = self.pause_options_menu.handle_key_input(PauseMenuKey::Left);
-                            } else if ui_nav_x > 0 {
-                                let _ = self.pause_options_menu.handle_key_input(PauseMenuKey::Right);
+                            if ui_nav_x != 0 {
+                                let key = if ui_nav_x < 0 {
+                                    PauseMenuKey::Left
+                                } else {
+                                    PauseMenuKey::Right
+                                };
+                                for _ in 0..ui_nav_x.unsigned_abs().min(4) {
+                                    let _ = self.pause_options_menu.handle_key_input(key);
+                                }
                             }
                             if (ui_confirm || ui_skill_confirm)
                                 && matches!(
@@ -1422,12 +1482,6 @@ impl Simulation for PlayWorld {
                 self.interact_held = false;
                 self.reset_hold_interact();
                 if self.pause_options_open {
-                    if let Some(hover_idx) =
-                        self.action_bridge.as_ref().and_then(ActionBridge::take_front_end_hover)
-                        && hover_idx < self.pause_options_menu.row_count()
-                    {
-                        self.pause_options_menu.selected = hover_idx;
-                    }
                     let mouse_opts_actions = self
                         .action_bridge
                         .as_ref()
@@ -1460,19 +1514,29 @@ impl Simulation for PlayWorld {
                         let _ = self.flush_options_best_effort();
                         self.close_pause_options();
                     } else {
-                        if ui_tab_toggle || ui_sort != 0 {
+                        if (ui_tab_toggle && ui_nav_x == 0) || ui_sort != 0 {
                             let delta = if ui_sort != 0 { ui_sort } else { 1 };
                             let _ = self.pause_options_menu.cycle_category(delta);
                         }
-                        if ui_nav < 0 {
-                            let _ = self.pause_options_menu.handle_key_input(PauseMenuKey::Up);
-                        } else if ui_nav > 0 {
-                            let _ = self.pause_options_menu.handle_key_input(PauseMenuKey::Down);
+                        if ui_nav != 0 {
+                            let key = if ui_nav < 0 {
+                                PauseMenuKey::Up
+                            } else {
+                                PauseMenuKey::Down
+                            };
+                            for _ in 0..ui_nav.unsigned_abs().min(4) {
+                                let _ = self.pause_options_menu.handle_key_input(key);
+                            }
                         }
-                        if ui_nav_x < 0 {
-                            let _ = self.pause_options_menu.handle_key_input(PauseMenuKey::Left);
-                        } else if ui_nav_x > 0 {
-                            let _ = self.pause_options_menu.handle_key_input(PauseMenuKey::Right);
+                        if ui_nav_x != 0 {
+                            let key = if ui_nav_x < 0 {
+                                PauseMenuKey::Left
+                            } else {
+                                PauseMenuKey::Right
+                            };
+                            for _ in 0..ui_nav_x.unsigned_abs().min(4) {
+                                let _ = self.pause_options_menu.handle_key_input(key);
+                            }
                         }
                         if (ui_confirm || ui_skill_confirm)
                             && matches!(
@@ -4484,24 +4548,28 @@ impl Simulation for PlayWorld {
                 let grenade_max = self.grenade_max;
                 let ammo_reserves = self.ammo_reserves;
                 let ammo_caps = self.ammo_caps;
-                let auto_collected = self.loot.collect_auto_pickups(
-                    player_feet,
-                    crate::loot::AUTO_PICKUP_RADIUS_UU,
-                    |pickup| match &pickup.kind {
-                        LootPickupKind::Cash { .. } | LootPickupKind::Eridium { .. } => true,
-                        LootPickupKind::Health { .. } => player_hp + 0.5 < player_max_hp,
-                        LootPickupKind::Grenade { .. } => grenade_count < grenade_max,
-                        LootPickupKind::Ammo { family, .. } => {
-                            if pickup.flavor == Some(StaticPickupFlavor::GrenadePickup) {
-                                grenade_count < grenade_max
-                            } else {
-                                let fi = family_index(*family);
-                                ammo_reserves[fi] < ammo_caps[fi]
+                let auto_collected = if self.user_options.auto_pickup_enabled {
+                    self.loot.collect_auto_pickups(
+                        player_feet,
+                        crate::loot::AUTO_PICKUP_RADIUS_UU,
+                        |pickup| match &pickup.kind {
+                            LootPickupKind::Cash { .. } | LootPickupKind::Eridium { .. } => true,
+                            LootPickupKind::Health { .. } => player_hp + 0.5 < player_max_hp,
+                            LootPickupKind::Grenade { .. } => grenade_count < grenade_max,
+                            LootPickupKind::Ammo { family, .. } => {
+                                if pickup.flavor == Some(StaticPickupFlavor::GrenadePickup) {
+                                    grenade_count < grenade_max
+                                } else {
+                                    let fi = family_index(*family);
+                                    ammo_reserves[fi] < ammo_caps[fi]
+                                }
                             }
-                        }
-                        LootPickupKind::Weapon { .. } | LootPickupKind::Gear { .. } => false,
-                    },
-                );
+                            LootPickupKind::Weapon { .. } | LootPickupKind::Gear { .. } => false,
+                        },
+                    )
+                } else {
+                    Vec::new()
+                };
                 for collected in auto_collected {
                     frame_world_audio_cues.push(collected.audio_cue);
                     self.apply_collected_pickup(collected, &mut frame_arms_action);

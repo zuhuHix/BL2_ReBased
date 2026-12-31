@@ -643,10 +643,17 @@ pub(crate) fn set_field(
 }
 
 /// The name of `o`'s `Physics` value in its enum (`PHYS_None`, `PHYS_Rotating`, ...), read from the property's
-/// enum so no enum value is assumed.
-pub(crate) fn physics(space: &ObjectSpace, o: ObjRef) -> Result<String, VmError> {
+/// enum so no enum value is assumed. Borrows directly from the name table without heap allocation for unnumbered
+/// enum names.
+pub(crate) fn physics_name<'a>(
+    space: &'a ObjectSpace,
+    o: ObjRef,
+) -> Result<std::borrow::Cow<'a, str>, VmError> {
     let p = prop_of(space, o, "Physics")?;
-    let b = byte(space, o, "Physics")?;
+    let b = match space.read(o, PropAddr::scalar(p))? {
+        Value::Byte(b) => *b,
+        other => return Err(wrong_kind(space, o, "Physics", "a byte", other)),
+    };
     let e = match space.classes.decl(p).map(|d| &d.kind) {
         Some(PropKind::Byte { enum_: Some(e) }) => *e,
         _ => {
@@ -665,7 +672,7 @@ pub(crate) fn physics(space: &ObjectSpace, o: ObjRef) -> Result<String, VmError>
         .map(|l| l.values())
         .unwrap_or(&[]);
     match values.get(usize::from(b)) {
-        Some(n) => Ok(space.names.text(*n).into_owned()),
+        Some(n) => Ok(space.names.text(*n)),
         None => Err(rule_error(
             "Physics",
             format!(
@@ -674,6 +681,17 @@ pub(crate) fn physics(space: &ObjectSpace, o: ObjRef) -> Result<String, VmError>
             ),
         )),
     }
+}
+
+/// Zero-allocation check for whether `o`'s `Physics` enum value is `PHYS_None`.
+pub(crate) fn is_phys_none(space: &ObjectSpace, o: ObjRef) -> Result<bool, VmError> {
+    Ok(physics_name(space, o)?.as_ref() == "PHYS_None")
+}
+
+/// The name of `o`'s `Physics` value in its enum (`PHYS_None`, `PHYS_Rotating`, ...), read from the property's
+/// enum so no enum value is assumed.
+pub(crate) fn physics(space: &ObjectSpace, o: ObjRef) -> Result<String, VmError> {
+    physics_name(space, o).map(std::borrow::Cow::into_owned)
 }
 
 /// Whether `o` is destroyed: freed, marked destroyed in the heap (pending kill), or `bDeleteMe` set on a class that
@@ -1011,6 +1029,8 @@ pub const HARD_MAX_WALK_ITERATIONS: usize = 1_048_576;
 pub struct Actors {
     actor_class: ClassId,
     list: Vec<ObjRef>,
+    /// Monotonic counter incremented on every push or removal in `list`, enabling O(1) downstream cache validation.
+    list_generation: u64,
     first_dynamic: usize,
     begun_play: bool,
     world_info: Option<ObjRef>,
@@ -1027,6 +1047,7 @@ impl Actors {
         Actors {
             actor_class,
             list: Vec::new(),
+            list_generation: 0,
             first_dynamic: 0,
             begun_play: false,
             world_info: None,
@@ -1068,6 +1089,11 @@ impl Actors {
         &self.list
     }
 
+    /// Monotonic generation counter incremented whenever `list` has an actor added or removed.
+    pub fn list_generation(&self) -> u64 {
+        self.list_generation
+    }
+
     pub fn first_dynamic(&self) -> usize {
         self.first_dynamic
     }
@@ -1100,6 +1126,7 @@ impl Actors {
             ));
         }
         self.list.push(world_info);
+        self.list_generation = self.list_generation.wrapping_add(1);
         self.world_info = Some(world_info);
         Ok(())
     }
@@ -1113,6 +1140,7 @@ impl Actors {
             return Err(Self::refuse("map actors are placed before play begins"));
         }
         self.list.push(actor);
+        self.list_generation = self.list_generation.wrapping_add(1);
         Ok(())
     }
 
@@ -1586,6 +1614,7 @@ impl Actors {
     fn remove(&mut self, actor: ObjRef) {
         if let Some(i) = self.list.iter().position(|&o| o == actor) {
             self.list.remove(i);
+            self.list_generation = self.list_generation.wrapping_add(1);
             if i < self.first_dynamic {
                 self.first_dynamic -= 1;
             }
@@ -2101,6 +2130,7 @@ fn spawn_from(
         }
     };
     level.list.push(actor);
+    level.list_generation = level.list_generation.wrapping_add(1);
     drop(level);
     *inserted = Some(actor);
     // The actor is registered: in Off, every error from here on goes through the partial-write rule (review r1 of

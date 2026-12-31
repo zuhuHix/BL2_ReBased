@@ -268,6 +268,7 @@ pub struct ActionBridge {
     pub(super) pending_skill_modifiers: Arc<Mutex<Option<LiveMayaSkillModifiers>>>,
     pub(super) pending_vendor_clicks: Arc<Mutex<Vec<VendorClickAction>>>,
     pub(super) pending_pause_clicks: Arc<Mutex<Vec<usize>>>,
+    pub(super) pending_pause_hover: Arc<Mutex<Option<usize>>>,
     pub(super) pending_front_end_actions: Arc<Mutex<Vec<FrontEndMenuAction>>>,
     pub(super) pending_front_end_hover: Arc<Mutex<Option<usize>>>,
     pub(super) pending_fast_travel_actions: Arc<Mutex<Vec<FastTravelAction>>>,
@@ -294,6 +295,7 @@ pub struct ActionBridge {
     pub(super) crouch_toggled: Arc<AtomicBool>,
     pub(super) crouch_toggle_clear_requested: Arc<AtomicBool>,
     pub(super) restore_grab_requested: Arc<AtomicBool>,
+    pub(super) desired_borderless_fullscreen: Arc<AtomicBool>,
     pub(super) pending_user_options: Arc<Mutex<Option<InputUserSettings>>>,
     pub(super) buffered_actions: Arc<Mutex<InputBuffer>>,
     pub(super) projectile_visuals: Arc<Mutex<ProjectileVisualFrame>>,
@@ -409,9 +411,16 @@ impl ActionBridge {
     /// `toggle_ads`) so [`InputCollector::take_with_dt`] applies them cleanly on the host thread
     /// (**UNVERIFIED**).
     pub fn set_user_options(&self, opts: &HostUserOptions) {
+        self.desired_borderless_fullscreen
+            .store(opts.borderless_fullscreen, Ordering::Relaxed);
         if let Ok(mut slot) = self.pending_user_options.lock() {
             *slot = Some(InputUserSettings::from_host_options(opts));
         }
+    }
+
+    /// True when the latest [`HostUserOptions`] requested Borderless Fullscreen display mode.
+    pub fn desired_borderless_fullscreen(&self) -> bool {
+        self.desired_borderless_fullscreen.load(Ordering::Relaxed)
     }
 
     pub(super) fn take_user_options(&self) -> Option<InputUserSettings> {
@@ -573,6 +582,18 @@ impl ActionBridge {
             Ok(mut queue) => std::mem::take(&mut *queue),
             Err(_) => Vec::new(),
         }
+    }
+
+    /// Updates hovered row index inside the open Pause Menu from pointer motion.
+    pub fn set_pause_hover(&self, selected: usize) {
+        if let Ok(mut slot) = self.pending_pause_hover.lock() {
+            *slot = Some(selected);
+        }
+    }
+
+    /// Consumes the latest hovered row index for the Pause Menu, if any.
+    pub fn take_pause_hover(&self) -> Option<usize> {
+        self.pending_pause_hover.lock().ok()?.take()
     }
 
     /// Queues a Quick-Change Station modal action for [`PlayWorld::step`] (Wave 36; **UNVERIFIED**).
@@ -2867,6 +2888,21 @@ mod p5_04_input_parity_tests {
         assert!(!after_focus.toggle_fly, "focus_lost must clear pending toggle_fly");
         assert!(!after_focus.jump, "focus_lost must clear pending jump");
         assert!(!input.has_buffered_jump() && !input.has_buffered_fire());
+    }
+
+    #[test]
+    fn action_bridge_pause_hover_and_borderless_fullscreen_roundtrip() {
+        let bridge = ActionBridge::default();
+        assert_eq!(bridge.take_pause_hover(), None);
+        bridge.set_pause_hover(2);
+        assert_eq!(bridge.take_pause_hover(), Some(2));
+        assert_eq!(bridge.take_pause_hover(), None);
+
+        assert!(!bridge.desired_borderless_fullscreen());
+        let mut opts = HostUserOptions::default();
+        opts.borderless_fullscreen = true;
+        bridge.set_user_options(&opts);
+        assert!(bridge.desired_borderless_fullscreen());
     }
 }
 

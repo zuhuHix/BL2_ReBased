@@ -166,6 +166,11 @@ pub trait AdapterDrawer: Drawer {
     fn desired_presentation_settings(&self) -> Option<(bool, Option<u32>)> {
         None
     }
+    /// Optional live borderless fullscreen mode requested by the drawer (`Options -> Video ->
+    /// Display Mode`), applied dynamically to the `winit` window without restarting.
+    fn desired_borderless_fullscreen(&self) -> Option<bool> {
+        None
+    }
 }
 
 struct PlainDrawer(Box<dyn Drawer>);
@@ -1524,7 +1529,7 @@ impl<S: Simulation> App<S> {
         if let Some(drawer) = self.drawer.as_mut() {
             drawer.snapshot(&snapshot);
         }
-        // Apply live VSync and FPS cap updates requested by `Options -> Video` without restarting.
+        // Apply live VSync, FPS cap, and borderless fullscreen updates requested by `Options -> Video` without restarting.
         if let Some((want_vsync, want_fps_cap)) = self
             .drawer
             .as_ref()
@@ -1537,6 +1542,21 @@ impl<S: Simulation> App<S> {
                     && gpu.set_vsync(want_vsync)
                 {
                     self.report.present_mode = Some(format!("{:?}", gpu.present_mode()));
+                }
+            }
+        }
+        if let Some(want_borderless) = self
+            .drawer
+            .as_ref()
+            .and_then(|d| d.desired_borderless_fullscreen())
+            && let Some(window) = self.window.as_ref()
+        {
+            let is_fs = window.fullscreen().is_some();
+            if want_borderless != is_fs {
+                if want_borderless {
+                    window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+                } else {
+                    window.set_fullscreen(None);
                 }
             }
         }

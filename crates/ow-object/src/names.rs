@@ -74,11 +74,24 @@ impl NameTable {
         table
     }
 
+    fn lookup_folded(&self, base: &str) -> Option<u32> {
+        if base.len() <= 64 {
+            let mut buf = [0u8; 64];
+            for (dst, &src) in buf.iter_mut().zip(base.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            if let Ok(folded) = std::str::from_utf8(&buf[..base.len()]) {
+                return self.by_folded.get(folded).copied();
+            }
+        }
+        self.by_folded.get(&fold(base)).copied()
+    }
+
     fn entry(&mut self, base: &str) -> u32 {
-        let key = fold(base);
-        if let Some(&index) = self.by_folded.get(&key) {
+        if let Some(index) = self.lookup_folded(base) {
             return index;
         }
+        let key = fold(base);
         let index = u32::try_from(self.spellings.len()).expect("more than 2^32 names");
         self.spellings.push(base.into());
         self.by_folded.insert(key, index);
@@ -116,9 +129,8 @@ impl NameTable {
     /// The id of `s` (any case) if its base is interned, without adding it.
     pub fn find(&self, s: &str) -> Option<NameId> {
         let (base, number) = split(s);
-        self.by_folded
-            .get(&fold(base))
-            .map(|&index| NameId::new(index, number))
+        self.lookup_folded(base)
+            .map(|index| NameId::new(index, number))
     }
 
     /// The first spelling of the base of `n`, without the instance number.
@@ -304,5 +316,26 @@ mod tests {
         assert_eq!(t.intern_number("Foo", u32::MAX), t.intern("Foo_4294967294"));
         assert_eq!(t.intern_number("None", 0), NameId::NONE);
         assert_eq!(t.intern_number("None", 1), NameId::new(0, 1));
+    }
+
+    #[test]
+    fn stack_folded_lookup_matches_heap_fallback_across_64_byte_boundary() {
+        let mut t = NameTable::new();
+        let exact_64 = "AbCdEfGh".repeat(8);
+        assert_eq!(exact_64.len(), 64);
+        let over_64 = format!("{exact_64}Z");
+        assert_eq!(over_64.len(), 65);
+        let id_64 = t.intern(&exact_64);
+        let id_65 = t.intern(&over_64);
+        assert_eq!(t.find(&exact_64.to_ascii_uppercase()), Some(id_64));
+        assert_eq!(t.find(&exact_64.to_ascii_lowercase()), Some(id_64));
+        assert_eq!(t.find(&over_64.to_ascii_uppercase()), Some(id_65));
+        assert_eq!(t.find(&over_64.to_ascii_lowercase()), Some(id_65));
+        assert_eq!(t.intern(&exact_64.to_ascii_lowercase()), id_64);
+        assert_eq!(t.intern(&over_64.to_ascii_lowercase()), id_65);
+        let utf8 = "\u{C4}rger_Prop";
+        let id_u = t.intern(utf8);
+        assert_eq!(t.find("\u{C4}RGER_PROP"), Some(id_u));
+        assert_eq!(t.find("\u{E4}rger_prop"), None);
     }
 }

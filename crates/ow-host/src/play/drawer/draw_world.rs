@@ -635,8 +635,19 @@ fn encode_viewmodel_pass<'a>(
             arms.sync_unarmed_intro_time(elapsed);
         }
         arms.set_viewmodel_fov_deg(Some(locked_vm_vfov));
-        let locked_arms_feel = if pose.is_neutral() {
-            feel_offset
+        // When native `Hands_Siren` clips drive the arms, zero procedural `melee_t` so the
+        // procedural melee swing (`dx=+11, dy=-12, pitch=-0.24, roll=-0.38`) never double-stacks
+        // on top of the cooked `Siren_1st.Melee` clip and levers shoulders into the viewport.
+        let arms_pose = if arms.has_native_clips() {
+            CombatViewmodelPose {
+                melee_t: 0.0,
+                ..pose
+            }
+        } else {
+            pose
+        };
+        let locked_arms_feel = if arms_pose.is_neutral() {
+            crate::viewmodel::clamp_viewmodel_offset_near_plane_safe(feel_offset.0, feel_offset.1)
         } else {
             let eye_socket_cam = arms
                 .ads_reference_weapon_in_camera_space()
@@ -648,12 +659,12 @@ fn encode_viewmodel_pass<'a>(
                 });
             let (dpos, drot) = crate::viewmodel::ads_rig_camera_offset_for_arms(
                 weapon_family,
-                pose,
+                arms_pose,
                 arms.native_sight_idle_weapon_delta(),
                 eye_socket_cam,
             );
             let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
-            (
+            crate::viewmodel::clamp_viewmodel_offset_near_plane_safe(
                 [
                     clean(feel_offset.0[0]) + dpos[0],
                     clean(feel_offset.0[1]) + dpos[1],

@@ -599,26 +599,51 @@ fn pause_menu_modal_resets_slider_validation_and_keyboard_mouse_nav() {
     );
     assert_eq!(pm.options_category(), OptionsCategory::Video);
 
-    // Mouse click on FOV row (row 1): right side steps +2 deg, left third steps -2 deg.
+    let video_rows = pm.options_menu.rows();
+    let fov_idx = video_rows
+        .iter()
+        .position(|&r| r == OptionsRow::Fov)
+        .expect("Video category must expose Fov");
+    let borderless_idx = video_rows
+        .iter()
+        .position(|&r| r == OptionsRow::BorderlessFullscreen)
+        .expect("Video category must expose BorderlessFullscreen");
+    let vsync_idx = video_rows
+        .iter()
+        .position(|&r| r == OptionsRow::Vsync)
+        .expect("Video category must expose Vsync");
+    let fps_cap_idx = video_rows
+        .iter()
+        .position(|&r| r == OptionsRow::FpsCap)
+        .expect("Video category must expose FpsCap");
+
+    // Mouse click on FOV row: right side steps +2 deg, left third steps -2 deg.
     let base_fov = pm.options().fov_deg;
-    let fov_up = pm.options_menu.click_row(1, 0.80);
+    let fov_up = pm.options_menu.click_row(fov_idx, 0.80);
     assert!(matches!(fov_up, Some(OptionsMenuAction::OptionsChanged(_))));
     assert!((pm.options().fov_deg - (base_fov + 2.0)).abs() < 1e-4);
-    let fov_down = pm.options_menu.click_row(1, 0.15);
+    let fov_down = pm.options_menu.click_row(fov_idx, 0.15);
     assert!(matches!(fov_down, Some(OptionsMenuAction::OptionsChanged(_))));
     assert!((pm.options().fov_deg - base_fov).abs() < 1e-4);
 
-    // VSync toggle (row 2).
+    // Borderless Fullscreen toggle.
+    let prev_borderless = pm.options().borderless_fullscreen;
+    let _ = pm.options_menu.click_row(borderless_idx, 0.50);
+    assert_ne!(pm.options().borderless_fullscreen, prev_borderless);
+    let _ = pm.options_menu.click_row(borderless_idx, 0.50);
+    assert_eq!(pm.options().borderless_fullscreen, prev_borderless);
+
+    // VSync toggle.
     let prev_vsync = pm.options().vsync;
-    let _ = pm.options_menu.click_row(2, 0.50);
+    let _ = pm.options_menu.click_row(vsync_idx, 0.50);
     assert_ne!(pm.options().vsync, prev_vsync);
 
-    // FPS Cap preset cycler (row 3): right side cycles forward, left third cycles backward.
+    // FPS Cap preset cycler: right side cycles forward, left third cycles backward.
     let cap0 = pm.options().fps_cap;
-    let _ = pm.options_menu.click_row(3, 0.85);
+    let _ = pm.options_menu.click_row(fps_cap_idx, 0.85);
     let cap_fwd = pm.options().fps_cap;
     assert_ne!(cap_fwd, cap0, "FPS cap must advance on right-side click");
-    let _ = pm.options_menu.click_row(3, 0.10);
+    let _ = pm.options_menu.click_row(fps_cap_idx, 0.10);
     assert_eq!(
         pm.options().fps_cap,
         cap0,

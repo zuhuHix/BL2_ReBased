@@ -56,7 +56,7 @@ fn graphics_toggle_defaults_and_video_tab_cycling() {
     let mut pm = PauseMovieState::bl2_default();
     pm.open_options();
     pm.set_options_category(OptionsCategory::Video);
-    assert_eq!(pm.options_menu.row_count(), 10);
+    assert_eq!(pm.options_menu.row_count(), 15);
 
     // SSAO toggle.
     assert!(pm.select_options_row(OptionsRow::SsaoEnabled));

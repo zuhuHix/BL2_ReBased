@@ -131,6 +131,12 @@ pub const MAX_CONTINUOUS_FRAME_DT_SECS: f64 = 0.1;
 /// (`ArmsLayer` and `LoadoutVisuals`) so thin indoor walls/roofs do not self-acne while still
 /// cleanly shadowing Maya's hands and gun indoors (**UNVERIFIED** host calibration).
 pub const VIEWMODEL_EYE_SHADOW_BIAS_MIN: f32 = 0.0015;
+/// Minimum (most-negative) camera-space weapon feel pitch (radians) permitted when native
+/// `Hands_Siren` clips are active outside ADS. Because [`ArmsLayer::compute_placement_for_pose`]
+/// pivots rotational feel around `R_Weapon_Bone` (`~33 uu` ahead of `L_Upperarm`/`R_Upperarm`),
+/// large downward weapon pitches (`< -0.10 rad` without ADS) lever both shoulder caps upward into
+/// the camera frustum (**UNVERIFIED** host framing guard).
+pub const NATIVE_ARMS_MIN_NON_ADS_FEEL_PITCH_RAD: f32 = -0.10;
 
 /// Computes an eye-anchored directional shadow `(shadow_view_proj, shadow_params)` pair for
 /// first-person viewmodels (`ArmsLayer` and `LoadoutVisuals`) so viewmodel projection-depth
@@ -3679,18 +3685,36 @@ impl ArmsLayer {
         };
         let reload_lift = self.active_reload_framing_lift();
         let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let feel_rot = self.guarded_feel_rot(self.feel_offset.1);
         (
             [
                 origin_offset[0] + reload_lift[0] + clean(self.feel_offset.0[0]),
                 origin_offset[1] + reload_lift[1] + clean(self.feel_offset.0[1]),
                 origin_offset[2] + reload_lift[2] + clean(self.feel_offset.0[2]),
             ],
-            [
-                clean(self.feel_offset.1[0]),
-                clean(self.feel_offset.1[1]),
-                clean(self.feel_offset.1[2]),
-            ],
+            feel_rot,
         )
+    }
+
+    /// Returns `true` when these arms are currently ADS-driven (`ads_blend > 1e-4` while idle or
+    /// firing) and therefore allowed to apply coaxial sight-alignment pitch below
+    /// [`NATIVE_ARMS_MIN_NON_ADS_FEEL_PITCH_RAD`].
+    fn is_ads_driven_for_feel(&self) -> bool {
+        self.arms.ads_blend() > 1e-4
+            && matches!(self.arms.action(), ArmsAction::Idle | ArmsAction::Fire)
+    }
+
+    /// Sanitizes rotational feel `[pitch, yaw, roll]_rad`, clamping extreme downward weapon pitch
+    /// to [`NATIVE_ARMS_MIN_NON_ADS_FEEL_PITCH_RAD`] (`-0.10 rad`) whenever native `Hands_Siren`
+    /// clips are active outside ADS so `R_Weapon_Bone`-pivoted rotation cannot lever
+    /// `L_Upperarm`/`R_Upperarm` upward into the viewport (**UNVERIFIED** host framing guard).
+    fn guarded_feel_rot(&self, rot: [f32; 3]) -> [f32; 3] {
+        let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let mut pitch = clean(rot[0]);
+        if self.arms.has_native_clips() && !self.is_ads_driven_for_feel() {
+            pitch = pitch.max(NATIVE_ARMS_MIN_NON_ADS_FEEL_PITCH_RAD);
+        }
+        [pitch, clean(rot[1]), clean(rot[2])]
     }
 
     /// Retained viewmodel look-lead sway accessor for API compatibility (`PlayWorld` owns the single active
@@ -3705,12 +3729,13 @@ impl ArmsLayer {
     }
 
     /// Sets the active camera-space feel offset `(pos_uu, [pitch, yaw, roll]_rad)` applied to both the arms and the
-    /// attached weapon bone (non-finite components are sanitized to `0.0`; **UNVERIFIED** host approximation).
+    /// attached weapon bone (non-finite components are sanitized to `0.0`, and extreme downward pitch `< -0.10 rad`
+    /// is guarded when native `Hands_Siren` clips are active outside ADS; **UNVERIFIED** host approximation).
     pub fn set_feel_offset(&mut self, offset: ([f32; 3], [f32; 3])) {
         let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
         self.feel_offset = (
             [clean(offset.0[0]), clean(offset.0[1]), clean(offset.0[2])],
-            [clean(offset.1[0]), clean(offset.1[1]), clean(offset.1[2])],
+            self.guarded_feel_rot(offset.1),
         );
     }
 
@@ -4363,8 +4388,9 @@ impl ArmsLayer {
         ];
 
         let align_aff = self.arms.weapon_alignment_camera_affine(origin_offset);
+        let feel_rot = self.guarded_feel_rot(self.feel_offset.1);
         let has_origin = origin_offset != [0.0; 3];
-        let has_feel = self.feel_offset.0 != [0.0; 3] || self.feel_offset.1 != [0.0; 3];
+        let has_feel = self.feel_offset.0 != [0.0; 3] || feel_rot != [0.0; 3];
 
         if !has_origin && align_aff.is_none() && !has_feel {
             return Some(base_placement);
@@ -4383,9 +4409,9 @@ impl ArmsLayer {
         }
         if has_feel
             && self.feel_offset.0.iter().all(|c| c.is_finite())
-            && self.feel_offset.1.iter().all(|c| c.is_finite())
+            && feel_rot.iter().all(|c| c.is_finite())
         {
-            let has_feel_rot = self.feel_offset.1.iter().any(|&a| a.abs() > 1e-6);
+            let has_feel_rot = feel_rot.iter().any(|&a| a.abs() > 1e-6);
             let feel_aff = if has_feel_rot {
                 // Pivot rotational feel around the weapon's bone/socket in camera space (or fallback grip origin)
                 // so walk/sprint/recoil yaw & roll rotate in place without swinging diagonally across the screen
@@ -4408,7 +4434,7 @@ impl ArmsLayer {
                     })
                     .filter(|t| t.iter().all(|c| c.is_finite()))
                     .unwrap_or(FALLBACK_FEEL_PIVOT_CAM_UU);
-                let rot_only = feel_local_affine([0.0; 3], self.feel_offset.1);
+                let rot_only = feel_local_affine([0.0; 3], feel_rot);
                 let to_pivot = Affine {
                     rows: Affine::IDENTITY.rows,
                     translation: [-pivot[0], -pivot[1], -pivot[2]],
@@ -6750,6 +6776,72 @@ mod phaselock_arms_tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn native_arms_guard_extreme_downward_feel_pitch_outside_ads() {
+        let mut layer = synthetic_siren_native_arms();
+        assert!(layer.has_native_clips());
+
+        // Non-ADS hipfire: extreme downward weapon pitch (-0.34 rad equip / -0.22 rad sprint)
+        // is clamped to NATIVE_ARMS_MIN_NON_ADS_FEEL_PITCH_RAD (-0.10 rad) while yaw/roll & positive
+        // pitch remain intact.
+        layer.set_ads_blend(0.0);
+        layer.set_feel_offset(([0.0; 3], [-0.34, 0.05, -0.04]));
+        let (_, rot_hip) = layer.combined_camera_offset();
+        assert_eq!(rot_hip[0], NATIVE_ARMS_MIN_NON_ADS_FEEL_PITCH_RAD);
+        assert_eq!(rot_hip[1], 0.05);
+        assert_eq!(rot_hip[2], -0.04);
+
+        // Positive recoil pitch passes through untouched.
+        layer.set_feel_offset(([0.0; 3], [0.15, 0.0, 0.0]));
+        assert_eq!(layer.combined_camera_offset().1[0], 0.15);
+
+        // ADS-driven idle state allows coaxial sight-alignment pitch below -0.10 rad.
+        layer.set_ads_blend(1.0);
+        layer.set_feel_offset(([0.0; 3], [-0.18, 0.02, 0.0]));
+        assert_eq!(layer.combined_camera_offset().1[0], -0.18);
+
+        // Non-ADS action (e.g. Reload) re-engages the downward pitch guard even if residual
+        // ads_blend > 0.
+        layer.trigger_reload_with_duration(1.0).expect("reload");
+        assert_eq!(
+            layer.combined_camera_offset().1[0],
+            NATIVE_ARMS_MIN_NON_ADS_FEEL_PITCH_RAD
+        );
+
+        // Leaving ADS while idle also guards downward pitch immediately.
+        let mut idle_layer = synthetic_siren_native_arms();
+        idle_layer.set_ads_blend(1.0);
+        idle_layer.set_feel_offset(([0.0; 3], [-0.18, 0.0, 0.0]));
+        assert_eq!(idle_layer.combined_camera_offset().1[0], -0.18);
+        idle_layer.set_ads_blend(0.0);
+        assert_eq!(
+            idle_layer.combined_camera_offset().1[0],
+            NATIVE_ARMS_MIN_NON_ADS_FEEL_PITCH_RAD
+        );
+
+        // Verify compute_placement_for_pose applies the guarded pitch (-0.10) identically to
+        // passing -0.10 directly.
+        let view = ViewPose {
+            eye: [0.0; 3],
+            rotation: Rotator::default(),
+            fly: false,
+        };
+        let pose = idle_layer.arms_mut().advance_steps(1, 1.0 / 60.0).unwrap();
+        idle_layer.set_feel_offset(([0.0; 3], [-0.34, 0.0, 0.0]));
+        let clamped_place = idle_layer.compute_placement_for_pose(&pose, &view).unwrap();
+        idle_layer.set_feel_offset((
+            [0.0; 3],
+            [NATIVE_ARMS_MIN_NON_ADS_FEEL_PITCH_RAD, 0.0, 0.0],
+        ));
+        let ref_place = idle_layer.compute_placement_for_pose(&pose, &view).unwrap();
+        for axis in 0..3 {
+            assert!(
+                (clamped_place.translation[axis] - ref_place.translation[axis]).abs() < 1e-6,
+                "guarded downward pitch must match -0.10 rad placement on axis {axis}"
+            );
         }
     }
 }

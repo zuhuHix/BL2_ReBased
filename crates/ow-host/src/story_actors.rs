@@ -8227,13 +8227,37 @@ impl StoryActorLayer {
 
     /// Tests whether a [`StoryActorDrawInstance`]'s conservative world-space bounding sphere
     /// intersects the active camera `frustum`, skipping pose evaluation, GPU skinning, and draw
-    /// submission for behind-camera / off-screen actors (`UNVERIFIED` host culling optimization).
+    /// submission for behind-camera / off-screen ambient actors (`UNVERIFIED` host culling
+    /// optimization).
+    ///
+    /// Named story leads (`Claptrap`, bosses) and root-motion / cinematic animation roles
+    /// (`EyeRip`, `TitleCard`, `IntroDig`, `IntroWave`, `BlindIdle`) are NEVER frustum-culled
+    /// because their root-motion clips translate the mesh far from `feet_pos_uu` during Matinee
+    /// cutscenes (preventing Claptrap from vanishing during Knuckle Dragger's `EyeRip` ambush).
     fn story_actor_intersects_frustum(
         inst: &StoryActorDrawInstance,
         shadow_bounds: &ShadowBounds,
         frustum: &crate::render::Frustum,
     ) -> bool {
         if !inst.feet_pos_uu.iter().all(|c| c.is_finite()) {
+            return true;
+        }
+        if matches!(
+            inst.anim_role,
+            StoryAnimRole::EyeRip
+                | StoryAnimRole::TitleCard
+                | StoryAnimRole::IntroDig
+                | StoryAnimRole::IntroSpeech
+                | StoryAnimRole::DoorEnter
+                | StoryAnimRole::BlindIdle
+        ) || matches!(
+            inst.archetype,
+            StoryActorArchetype::Claptrap
+                | StoryActorArchetype::BossKnuckleDragger
+                | StoryActorArchetype::BossBoom
+                | StoryActorArchetype::BossBewm
+                | StoryActorArchetype::BossCaptainFlynt
+        ) {
             return true;
         }
         let scale = if inst.scale_mul.is_finite() { inst.scale_mul.clamp(0.1, 10.0) } else { 1.0 };
@@ -10997,9 +11021,9 @@ mod tests {
         queue.submit([encoder2.finish()]);
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
 
-        // Frustum-culling test: behind-camera and far-off-axis actors skip pose/skinning/draw.
+        // Frustum-culling test: behind-camera and far-off-axis ambient actors skip pose/skinning/draw.
         let culled_instances = [
-            StoryActorDrawInstance::new("behind_cam", StoryActorArchetype::Claptrap, [-350.0, 0.0, 0.0], 0.0),
+            StoryActorDrawInstance::new("behind_cam", StoryActorArchetype::BanditMarauder, [-350.0, 0.0, 0.0], 0.0),
             StoryActorDrawInstance::new("far_left", StoryActorArchetype::BanditPsycho, [250.0, 2000.0, 0.0], 0.0),
         ];
         let mut encoder3 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {

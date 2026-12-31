@@ -663,6 +663,35 @@ pub(crate) fn loaded_for_read(vm: &mut Vm, object: ObjRef, context: &str) -> Res
     Ok(!stand_in)
 }
 
+/// Stack-buffered ASCII lowercase key for zero-allocation method/state lookups of names `<= 64` bytes,
+/// falling back to a heap `String` for longer names.
+enum FoldedKey {
+    Inline { buf: [u8; 64], len: usize },
+    Heap(String),
+}
+
+impl FoldedKey {
+    fn new(s: &str) -> Self {
+        if s.len() <= 64 {
+            let mut buf = [0u8; 64];
+            for (dst, &src) in buf.iter_mut().zip(s.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            if std::str::from_utf8(&buf[..s.len()]).is_ok() {
+                return FoldedKey::Inline { buf, len: s.len() };
+            }
+        }
+        FoldedKey::Heap(s.to_ascii_lowercase())
+    }
+
+    fn as_str(&self) -> &str {
+        match self {
+            FoldedKey::Inline { buf, len } => std::str::from_utf8(&buf[..*len]).unwrap_or(""),
+            FoldedKey::Heap(s) => s.as_str(),
+        }
+    }
+}
+
 impl Vm {
     /// The function `name` (any case) as an object of `class` in `state` sees it (C++ `Runtime::findMethod`): from
     /// `class` up, the state's own function first, then the class's. `state` `None` is the default state. The code
@@ -675,20 +704,33 @@ impl Vm {
         state: Option<NameId>,
     ) -> Result<Option<FuncId>, VmError> {
         ensure_class_code(self, class)?;
-        let key = name.to_ascii_lowercase();
-        let state_key = state.map(|s| self.space.names.text(s).to_ascii_lowercase());
-        for c in self.class_chain(class) {
-            let Some(code) = self.code.classes.get(&c) else {
-                continue;
-            };
-            if let Some(sk) = &state_key
-                && let Some(f) = code.states.get(sk).and_then(|s| s.get(&key))
-            {
-                return Ok(Some(*f));
+        let key = FoldedKey::new(name);
+        let key_str = key.as_str();
+        let state_key = state.map(|s| FoldedKey::new(self.space.names.text(s).as_ref()));
+        let state_str = state_key.as_ref().map(FoldedKey::as_str);
+        let max_steps = self.space.classes.len().max(1);
+        let mut cursor = Some(class);
+        let mut steps = 0usize;
+        while let Some(c) = cursor {
+            if steps >= max_steps {
+                break;
             }
-            if let Some(f) = code.functions.get(&key) {
-                return Ok(Some(*f));
+            steps += 1;
+            if let Some(code) = self.code.classes.get(&c) {
+                if let Some(sk) = state_str
+                    && let Some(f) = code.states.get(sk).and_then(|s| s.get(key_str))
+                {
+                    return Ok(Some(*f));
+                }
+                if let Some(f) = code.functions.get(key_str) {
+                    return Ok(Some(*f));
+                }
             }
+            cursor = self
+                .space
+                .classes
+                .get_layout(c)
+                .and_then(|l| l.super_class());
         }
         Ok(None)
     }
@@ -722,23 +764,40 @@ impl Vm {
     /// state first, or `None` when a class of the chain has package code that is not loaded yet (the answer would need
     /// a load). A class with no package code (one the VM declared) adds nothing, as `find_method` finds nothing there.
     pub fn find_loaded_method(&self, class: ClassId, name: &str, state: Option<NameId>) -> Option<Option<FuncId>> {
-        let key = name.to_ascii_lowercase();
-        let state_key = state.map(|s| self.space.names.text(s).to_ascii_lowercase());
-        for c in self.class_chain(class) {
-            let Some(code) = self.code.classes.get(&c) else {
-                if self.defs.code().key_of(c).is_some() {
-                    return None;
+        let key = FoldedKey::new(name);
+        let key_str = key.as_str();
+        let state_key = state.map(|s| FoldedKey::new(self.space.names.text(s).as_ref()));
+        let state_str = state_key.as_ref().map(FoldedKey::as_str);
+        let max_steps = self.space.classes.len().max(1);
+        let mut cursor = Some(class);
+        let mut steps = 0usize;
+        while let Some(c) = cursor {
+            if steps >= max_steps {
+                break;
+            }
+            steps += 1;
+            match self.code.classes.get(&c) {
+                Some(code) => {
+                    if let Some(sk) = state_str
+                        && let Some(f) = code.states.get(sk).and_then(|s| s.get(key_str))
+                    {
+                        return Some(Some(*f));
+                    }
+                    if let Some(f) = code.functions.get(key_str) {
+                        return Some(Some(*f));
+                    }
                 }
-                continue;
-            };
-            if let Some(sk) = &state_key
-                && let Some(f) = code.states.get(sk).and_then(|s| s.get(&key))
-            {
-                return Some(Some(*f));
+                None => {
+                    if self.defs.code().key_of(c).is_some() {
+                        return None;
+                    }
+                }
             }
-            if let Some(f) = code.functions.get(&key) {
-                return Some(Some(*f));
-            }
+            cursor = self
+                .space
+                .classes
+                .get_layout(c)
+                .and_then(|l| l.super_class());
         }
         Some(None)
     }

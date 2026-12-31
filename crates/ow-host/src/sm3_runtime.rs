@@ -7416,8 +7416,9 @@ impl Sm3TerrainRuntime {
     }
 
     /// Like [`Self::draw_mesh`], accepting `(index_range, active_layer_mask)` per visible terrain
-    /// chunk so layers whose blend weight is `0` across a chunk are skipped cleanly (avoiding
-    /// wasted BasePass + AdditiveSun draws on zero-weight terrain layers; `UNVERIFIED` host
+    /// chunk so additive layers (`layer_idx > 0`, plus `additive_sun` on every layer) whose blend
+    /// weight is `0` across a chunk are skipped cleanly while `layer_idx == 0`'s `BlendState::REPLACE`
+    /// BasePass always clears the sky dome behind every visible terrain chunk (`UNVERIFIED` host
     /// hot-path optimization).
     pub fn draw_mesh_masked<'pass>(
         &'pass self,
@@ -7432,21 +7433,28 @@ impl Sm3TerrainRuntime {
         if layers.is_empty() || chunks.is_empty() {
             return true;
         }
-        for layer in layers {
+        for (layer_idx, layer) in layers.iter().enumerate() {
             let layer_bit = 1u8 << (layer.slot.min(7));
-            if !chunks.iter().any(|&(_, mask)| (mask & layer_bit) != 0) {
-                continue;
-            }
-            pass.set_pipeline(&layer.basepass.pipeline.pipeline);
-            pass.set_bind_group(0, &layer.basepass.uniform_group, &[]);
-            pass.set_bind_group(1, &layer.basepass.sampler_group, &[]);
-            pass.set_bind_group(2, &layer.globals_group, &[]);
-            for (range, mask) in chunks {
-                if (*mask & layer_bit) != 0 {
-                    pass.draw_indexed(range.clone(), 0, 0..1);
+            let any_active = chunks.iter().any(|&(_, mask)| (mask & layer_bit) != 0);
+            // Layer 0 (`idx_in_mesh == 0`) uses `BlendState::REPLACE` (`additive_blend: false`)
+            // to overwrite the pre-drawn sky dome in HDR SceneColor with `layer0 * w0` (or `0`
+            // where `w0 == 0`). Skipping layer 0 on chunks where only layers 1..3 have non-zero
+            // weight leaves the bright sky dome intact so subsequent additive layers add on top
+            // of the sky (blowing out snow ripples and washing out cast shadows).
+            let must_clear_scene = layer_idx == 0;
+            if must_clear_scene || any_active {
+                pass.set_pipeline(&layer.basepass.pipeline.pipeline);
+                pass.set_bind_group(0, &layer.basepass.uniform_group, &[]);
+                pass.set_bind_group(1, &layer.basepass.sampler_group, &[]);
+                pass.set_bind_group(2, &layer.globals_group, &[]);
+                for (range, mask) in chunks {
+                    if terrain_layer_draws_chunk_basepass(layer_idx, *mask, layer_bit) {
+                        pass.draw_indexed(range.clone(), 0, 0..1);
+                    }
                 }
             }
             if sun_active
+                && any_active
                 && let Some(ref sun) = layer.additive_sun
             {
                 pass.set_pipeline(&sun.pipeline.pipeline);
@@ -7462,6 +7470,15 @@ impl Sm3TerrainRuntime {
         }
         true
     }
+}
+
+/// Returns `true` when SM3 terrain layer `layer_idx` must execute its BasePass for a visible chunk
+/// with `chunk_mask`. Layer `0` (`BlendState::REPLACE`) always runs so the HDR target overwrites
+/// the pre-drawn sky dome even when `w0 == 0` across the chunk; additive layers (`layer_idx > 0`)
+/// only run when their layer bit is active in `chunk_mask`.
+#[inline]
+fn terrain_layer_draws_chunk_basepass(layer_idx: usize, chunk_mask: u8, layer_bit: u8) -> bool {
+    layer_idx == 0 || (chunk_mask & layer_bit) != 0
 }
 
 // ============================================================================
@@ -10937,5 +10954,22 @@ fn fs_main(inp: FsIn) -> FsOut {\n\
             plan_buf, ref_buf,
             "CompiledSm3ParamPlan must match pack_sm3_constants byte-for-byte"
         );
+    }
+
+    #[test]
+    fn terrain_draw_mesh_masked_always_runs_layer0_replace_basepass() {
+        // Layer 0 uses BlendState::REPLACE to overwrite the pre-drawn sky dome in SceneColor;
+        // even when a chunk has zero weight on slot 0 (e.g. pure layer-1 snow: mask = 0b0010),
+        // layer 0 BasePass MUST still run so additive layers 1..3 do not add on top of sky.
+        assert!(terrain_layer_draws_chunk_basepass(0, 0b0010, 0b0001));
+        assert!(terrain_layer_draws_chunk_basepass(0, 0b0100, 0b0001));
+        assert!(terrain_layer_draws_chunk_basepass(0, 0b0000, 0b0001));
+        assert!(terrain_layer_draws_chunk_basepass(0, 0b0001, 0b0001));
+
+        // Additive layers (layer_idx > 0) skip chunks where their layer bit is absent.
+        assert!(!terrain_layer_draws_chunk_basepass(1, 0b0001, 0b0010));
+        assert!(terrain_layer_draws_chunk_basepass(1, 0b0010, 0b0010));
+        assert!(!terrain_layer_draws_chunk_basepass(2, 0b0011, 0b0100));
+        assert!(terrain_layer_draws_chunk_basepass(2, 0b0100, 0b0100));
     }
 }

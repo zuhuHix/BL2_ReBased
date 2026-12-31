@@ -921,6 +921,23 @@ pub struct InitialGameplayState {
     pub active_missions: Vec<ActiveMissionSnapshot>,
 }
 
+/// Generation-tracked cache of actors partitioned by gameplay role so 60 Hz ticks avoid rescanning all map
+/// actors repeatedly or allocating `class_path()` strings on every trigger check.
+#[derive(Default)]
+struct ActorListCache {
+    valid: bool,
+    generation: u64,
+    list_len: usize,
+    list_tail: Option<ObjRef>,
+    pawn_class: Option<ow_object::ids::ClassId>,
+    pickup_class: Option<ow_object::ids::ClassId>,
+    cached_triggers: Vec<ObjRef>,
+    cached_pawns: Vec<ObjRef>,
+    cached_pickups: Vec<ObjRef>,
+    /// Live pawns (`false`) and pickups (`true`) in exact `Actors::list` order for fused snapshot readback.
+    cached_snapshot_actors: Vec<(ObjRef, bool)>,
+}
+
 /// Unified `!Send` gameplay world driving `ow_world::World` plus all Wave-1 host gameplay subsystems in
 /// `ParityMode::Off` (module documentation).
 pub struct GameplayWorld {
@@ -955,6 +972,7 @@ pub struct GameplayWorld {
     last_arms_action: Option<ArmsAction>,
     startup_diagnostics: Vec<GameplayStop>,
     touched_trigger_actors: DetSet<ObjRef>,
+    actor_cache: RefCell<ActorListCache>,
 }
 
 impl GameplayWorld {
@@ -1071,6 +1089,7 @@ impl GameplayWorld {
             last_arms_action: None,
             startup_diagnostics,
             touched_trigger_actors: DetSet::new(),
+            actor_cache: RefCell::new(ActorListCache::default()),
         };
         gw.refresh_initial_handles();
         Ok(gw)
@@ -1226,6 +1245,7 @@ impl GameplayWorld {
         self.phaselock_fizzle_pool_remaining = 0.0;
         self.last_arms_action = None;
         self.startup_diagnostics.clear();
+        self.actor_cache.borrow_mut().valid = false;
     }
 
     /// Sets explicit player controller and pawn handles (useful for synthetic tests without full map bring-up).
@@ -1374,58 +1394,113 @@ impl GameplayWorld {
         None
     }
 
-    /// Detects player capsule overlap with live VM `Trigger` / `TriggerVolume` actors and fires
-    /// `Engine.SeqEvent_Touch` / `SeqEvent_UnTouch` edges on `KismetRuntime` (Wave G2-1; **UNVERIFIED**).
-    fn sync_kismet_trigger_touches(&mut self, player_loc: V3, instigator: Option<ObjRef>) {
-        let Ok(actors) = ow_world::actors::actors_of(&self.world.vm) else {
-            return;
-        };
-        let Ok(guard) = actors.try_borrow() else {
-            return;
-        };
-        let list = guard.list().to_vec();
-        drop(guard);
-
-        let mut currently_touching = DetSet::new();
-        for o in list {
-            if Some(o) == instigator {
-                continue;
+    /// Refreshes the cached trigger/pawn/pickup actor slices in a single pass whenever `Actors::list`
+    /// generation, length, tail handle, or class ids change.
+    fn refresh_actor_cache(&self) -> Result<(), VmError> {
+        let vm = &self.world.vm;
+        let actors = ow_world::actors::actors_of(vm)?;
+        let guard = actors
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("Actors"))?;
+        let list = guard.list();
+        let generation = guard.list_generation();
+        let list_len = list.len();
+        let list_tail = list.last().copied();
+        let pawn_class = vm.space.classes.by_path(PAWN_CLASS);
+        let pickup_class = vm.space.classes.by_path(WILLOW_PICKUP_CLASS);
+        {
+            let cache = self.actor_cache.borrow();
+            if cache.valid
+                && cache.generation == generation
+                && cache.list_len == list_len
+                && cache.list_tail == list_tail
+                && cache.pawn_class == pawn_class
+                && cache.pickup_class == pickup_class
+            {
+                return Ok(());
             }
-            let Ok(obj) = self.world.vm.space.heap.get(o) else {
+        }
+        let mut cache = self.actor_cache.borrow_mut();
+        cache.cached_triggers.clear();
+        cache.cached_pawns.clear();
+        cache.cached_pickups.clear();
+        cache.cached_snapshot_actors.clear();
+        for &o in list {
+            let Ok(obj) = vm.space.heap.get(o) else {
                 continue;
             };
             if obj.destroyed {
                 continue;
             }
-            let class_name = ow_attr::eval::class_path(&self.world.vm.space, o);
-            if !class_name.contains("Trigger") {
-                continue;
+            if let Some(layout) = vm.space.classes.get_layout(obj.class)
+                && layout.path().as_str().contains("Trigger")
+            {
+                cache.cached_triggers.push(o);
             }
-            let Some((_, loc_val)) = read_scalar_prop(&self.world.vm.space, o, "Location") else {
-                continue;
-            };
-            let Some(loc_f32) = vector_of(&self.world.vm.space, &loc_val) else {
-                continue;
-            };
-            let (mut rad, mut hh) = (128.0f64, 128.0f64);
-            if let Some(cyl) = read_scalar_object(&self.world.vm.space, o, "CylinderComponent") {
-                if let Some(r) = read_finite_float(&self.world.vm.space, cyl, "CollisionRadius")
-                    && r > 0.0
-                {
-                    rad = f64::from(r);
-                }
-                if let Some(h) = read_finite_float(&self.world.vm.space, cyl, "CollisionHeight")
-                    && h > 0.0
-                {
-                    hh = f64::from(h);
-                }
+            let is_pawn = pawn_class.is_some_and(|c| vm.space.classes.is_child_of(obj.class, c));
+            if is_pawn {
+                cache.cached_pawns.push(o);
+                cache.cached_snapshot_actors.push((o, false));
+            } else if pickup_class.is_some_and(|c| vm.space.classes.is_child_of(obj.class, c)) {
+                cache.cached_pickups.push(o);
+                cache.cached_snapshot_actors.push((o, true));
             }
-            let dx = player_loc[0] - f64::from(loc_f32[0]);
-            let dy = player_loc[1] - f64::from(loc_f32[1]);
-            let dz = (player_loc[2] - f64::from(loc_f32[2])).abs();
-            let eff_r = rad + 34.0;
-            if dx * dx + dy * dy <= eff_r * eff_r && dz <= hh + 78.0 {
-                currently_touching.insert(o);
+        }
+        cache.valid = true;
+        cache.generation = generation;
+        cache.list_len = list_len;
+        cache.list_tail = list_tail;
+        cache.pawn_class = pawn_class;
+        cache.pickup_class = pickup_class;
+        Ok(())
+    }
+
+    /// Detects player capsule overlap with live VM `Trigger` / `TriggerVolume` actors and fires
+    /// `Engine.SeqEvent_Touch` / `SeqEvent_UnTouch` edges on `KismetRuntime` (Wave G2-1; **UNVERIFIED**).
+    fn sync_kismet_trigger_touches(&mut self, player_loc: V3, instigator: Option<ObjRef>) {
+        if self.refresh_actor_cache().is_err() {
+            return;
+        }
+        let mut currently_touching = DetSet::new();
+        {
+            let cache = self.actor_cache.borrow();
+            let space = &self.world.vm.space;
+            for &o in &cache.cached_triggers {
+                if Some(o) == instigator {
+                    continue;
+                }
+                let Ok(obj) = space.heap.get(o) else {
+                    continue;
+                };
+                if obj.destroyed {
+                    continue;
+                }
+                let Some((_, loc_val)) = read_scalar_prop(space, o, "Location") else {
+                    continue;
+                };
+                let Some(loc_f32) = vector_of(space, &loc_val) else {
+                    continue;
+                };
+                let (mut rad, mut hh) = (128.0f64, 128.0f64);
+                if let Some(cyl) = read_scalar_object(space, o, "CylinderComponent") {
+                    if let Some(r) = read_finite_float(space, cyl, "CollisionRadius")
+                        && r > 0.0
+                    {
+                        rad = f64::from(r);
+                    }
+                    if let Some(h) = read_finite_float(space, cyl, "CollisionHeight")
+                        && h > 0.0
+                    {
+                        hh = f64::from(h);
+                    }
+                }
+                let dx = player_loc[0] - f64::from(loc_f32[0]);
+                let dy = player_loc[1] - f64::from(loc_f32[1]);
+                let dz = (player_loc[2] - f64::from(loc_f32[2])).abs();
+                let eff_r = rad + 34.0;
+                if dx * dx + dy * dy <= eff_r * eff_r && dz <= hh + 78.0 {
+                    currently_touching.insert(o);
+                }
             }
         }
         let entered: Vec<ObjRef> = currently_touching
@@ -1471,9 +1546,11 @@ impl GameplayWorld {
     }
 
     pub fn initial_state(&mut self) -> InitialGameplayState {
-        let _ = self.read_back_world_frame();
         let (_, pawn) = self.resolve_player_handles();
-        let pawn_snapshots = self.collect_pawn_snapshots(pawn);
+        let (pawn_snapshots, _) = match self.read_back_world_frame_and_snapshots(pawn) {
+            Ok(res) => res,
+            Err(_) => self.collect_pawn_snapshots_and_health(pawn),
+        };
         let hud = self.build_hud_snapshot(None);
         let ui = (self.ui.player().movie_count() > 0).then(|| self.ui.snapshot());
         let kismet_active = self.is_kismet_runtime_active();
@@ -1780,7 +1857,24 @@ impl GameplayWorld {
             ),
             None => (None, None),
         };
-        let (pawns, unplaced) = read_world_pawns(&self.world.vm)?;
+        self.refresh_actor_cache()?;
+        let (pawns, unplaced) = {
+            let cache = self.actor_cache.borrow();
+            let vm = &self.world.vm;
+            let mut out = Vec::with_capacity(cache.cached_pawns.len());
+            let mut unplaced = Vec::new();
+            for &o in &cache.cached_pawns {
+                let object = vm.space.heap.get(o)?;
+                if object.destroyed {
+                    continue;
+                }
+                match pawn_actor_of(vm, o)? {
+                    Ok(p) => out.push(p),
+                    Err(why) => unplaced.push(why),
+                }
+            }
+            (out, unplaced)
+        };
         let player = read_player(&self.world.vm)?;
         self.world_frame.time_seconds = t;
         self.world_frame.delta_seconds = d;
@@ -1790,6 +1884,117 @@ impl GameplayWorld {
         Ok(())
     }
 
+    /// Fused world-frame + pawn-snapshot + health readback: computes `pawn_actor_of` ONCE per cached pawn
+    /// (plus cached pickups) instead of scanning all map actors twice per tick.
+    fn read_back_world_frame_and_snapshots(
+        &mut self,
+        player_pawn: Option<ObjRef>,
+    ) -> Result<(Vec<WorldPawnSnapshot>, Vec<(String, f32, f32)>), VmError> {
+        let wi = self
+            .world
+            .actors()
+            .try_borrow()
+            .map_err(|_| VmError::ServiceBorrowed("Actors"))?
+            .world_info();
+        let (t, d) = match wi {
+            Some(wi) => (
+                read_finite_float(&self.world.vm.space, wi, "TimeSeconds"),
+                read_finite_float(&self.world.vm.space, wi, "DeltaSeconds"),
+            ),
+            None => (None, None),
+        };
+        self.refresh_actor_cache()?;
+        let (pawns, unplaced, snapshots, health_out) = {
+            let cache = self.actor_cache.borrow();
+            let vm = &self.world.vm;
+            let mut pawns = Vec::with_capacity(cache.cached_pawns.len());
+            let mut unplaced = Vec::new();
+            let mut out = Vec::with_capacity(cache.cached_snapshot_actors.len());
+            let mut health_out = Vec::new();
+
+            for &(o, is_pickup) in &cache.cached_snapshot_actors {
+                let Ok(obj) = vm.space.heap.get(o) else {
+                    continue;
+                };
+                if obj.destroyed {
+                    continue;
+                }
+                if is_pickup {
+                    let Ok(Ok(actor)) = pawn_actor_of(vm, o) else {
+                        continue;
+                    };
+                    if read_scalar_bool(&vm.space, o, "bDeleteMe").unwrap_or(false)
+                        || read_scalar_bool(&vm.space, o, "bPickupable") == Some(false)
+                    {
+                        continue;
+                    }
+                    let snap = WorldPawnSnapshot::from_actor(actor)
+                        .with_role(PawnRole::LootMarker)
+                        .with_pose_state(PawnPoseState::Alive);
+                    out.push(snap);
+                    continue;
+                }
+
+                let actor = match pawn_actor_of(vm, o)? {
+                    Ok(a) => a,
+                    Err(why) => {
+                        unplaced.push(why);
+                        continue;
+                    }
+                };
+                pawns.push(actor.clone());
+
+                let pool_hp = read_pawn_health_pool(&vm.space, o);
+                let is_dead = read_scalar_bool(&vm.space, o, "bDeleteMe").unwrap_or(false)
+                    || read_scalar_bool(&vm.space, o, "bIsDead").unwrap_or(false)
+                    || pool_hp.is_some_and(|(hp, _)| hp <= 0.0);
+                let is_injured = read_scalar_bool(&vm.space, o, "bIsInjured").unwrap_or(false);
+                let pose_state = if is_dead {
+                    PawnPoseState::Dead
+                } else if is_injured {
+                    PawnPoseState::Downed
+                } else {
+                    PawnPoseState::Alive
+                };
+                let role = if pose_state == PawnPoseState::Downed {
+                    PawnRole::Downed
+                } else if Some(o) == player_pawn {
+                    PawnRole::Pawn
+                } else {
+                    let classified = PawnRole::classify(&actor.class, actor.archetype.as_deref());
+                    if classified == PawnRole::Enemy
+                        && !is_hostile_pawn_to_player(vm, player_pawn, o, &actor)
+                    {
+                        PawnRole::Pawn
+                    } else {
+                        classified
+                    }
+                };
+                if Some(o) != player_pawn
+                    && let Some((cur, max)) = pool_hp
+                {
+                    let reported_cur = if is_dead { 0.0 } else { cur.max(0.0) };
+                    health_out.push((actor.path.clone(), reported_cur, max));
+                }
+                let mut snap = WorldPawnSnapshot::from_actor(actor)
+                    .with_role(role)
+                    .with_pose_state(pose_state);
+                if Some(o) == player_pawn {
+                    snap = snap.with_visible(false);
+                }
+                out.push(snap);
+            }
+            (pawns, unplaced, out, health_out)
+        };
+        let player = read_player(&self.world.vm)?;
+        self.world_frame.time_seconds = t;
+        self.world_frame.delta_seconds = d;
+        self.world_frame.pawns = pawns;
+        self.world_frame.unplaced = unplaced;
+        self.world_frame.player = player;
+        Ok((snapshots, health_out))
+    }
+
     /// Collects rich [`WorldPawnSnapshot`]s (pawns with Alive/Downed/Dead pose state + live `WillowPickup`
     /// loot markers) together with `(actor.path, current_health, max_health)` read from VM pawn `HealthPool`s
     /// for `PawnLayer::sync_snapshots` and `PlayWorld`'s `HostTargetRegistry`.
@@ -1797,32 +2002,19 @@ impl GameplayWorld {
         &self,
         player_pawn: Option<ObjRef>,
     ) -> (Vec<WorldPawnSnapshot>, Vec<(String, f32, f32)>) {
+        if self.refresh_actor_cache().is_err() {
+            return (Vec::new(), Vec::new());
+        }
         let vm = &self.world.vm;
-        let Ok(actors) = ow_world::actors::actors_of(vm) else {
-            return (Vec::new(), Vec::new());
-        };
-        let Ok(guard) = actors.try_borrow() else {
-            return (Vec::new(), Vec::new());
-        };
-        let list = guard.list().to_vec();
-        drop(guard);
-
-        let pawn_class = vm.space.classes.by_path(PAWN_CLASS);
-        let pickup_class = vm.space.classes.by_path(WILLOW_PICKUP_CLASS);
-        let mut out = Vec::new();
+        let cache = self.actor_cache.borrow();
+        let mut out = Vec::with_capacity(cache.cached_snapshot_actors.len());
         let mut health_out = Vec::new();
 
-        for o in list {
+        for &(o, is_pickup) in &cache.cached_snapshot_actors {
             let Ok(obj) = vm.space.heap.get(o) else {
                 continue;
             };
             if obj.destroyed {
-                continue;
-            }
-            let is_pawn = pawn_class.is_some_and(|c| vm.space.classes.is_child_of(obj.class, c));
-            let is_pickup = !is_pawn
-                && pickup_class.is_some_and(|c| vm.space.classes.is_child_of(obj.class, c));
-            if !is_pawn && !is_pickup {
                 continue;
             }
             let Ok(Ok(actor)) = pawn_actor_of(vm, o) else {
@@ -1893,18 +2085,17 @@ impl GameplayWorld {
     /// Looks up a live non-player VM pawn by its `WorldPawnSnapshot.actor.path`, skipping destroyed, deleting,
     /// or dead pawns so corpses never absorb bridged projectile/splash/DOT damage (lane A1/A3).
     fn find_live_pawn_by_path(&self, target_path: &str, exclude: Option<ObjRef>) -> Option<(ObjRef, V3)> {
+        self.refresh_actor_cache().ok()?;
         let vm = &self.world.vm;
-        let pawn_class = vm.space.classes.by_path(PAWN_CLASS)?;
-        let actors = ow_world::actors::actors_of(vm).ok()?;
-        let guard = actors.try_borrow().ok()?;
-        for &o in guard.list() {
+        let cache = self.actor_cache.borrow();
+        for &o in &cache.cached_pawns {
             if Some(o) == exclude {
                 continue;
             }
             let Ok(obj) = vm.space.heap.get(o) else {
                 continue;
             };
-            if obj.destroyed || !vm.space.classes.is_child_of(obj.class, pawn_class) {
+            if obj.destroyed {
                 continue;
             }
             if read_scalar_bool(&vm.space, o, "bDeleteMe").unwrap_or(false)
@@ -1933,22 +2124,17 @@ impl GameplayWorld {
     }
 
     fn collect_live_pickups(&self) -> Vec<ObjRef> {
+        if self.refresh_actor_cache().is_err() {
+            return Vec::new();
+        }
         let vm = &self.world.vm;
-        let Some(pickup_class) = vm.space.classes.by_path(WILLOW_PICKUP_CLASS) else {
-            return Vec::new();
-        };
-        let Ok(actors) = ow_world::actors::actors_of(vm) else {
-            return Vec::new();
-        };
-        let Ok(guard) = actors.try_borrow() else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for &o in guard.list() {
+        let cache = self.actor_cache.borrow();
+        let mut out = Vec::with_capacity(cache.cached_pickups.len());
+        for &o in &cache.cached_pickups {
             let Ok(obj) = vm.space.heap.get(o) else {
                 continue;
             };
-            if obj.destroyed || !vm.space.classes.is_child_of(obj.class, pickup_class) {
+            if obj.destroyed {
                 continue;
             }
             if read_scalar_bool(&vm.space, o, "bDeleteMe").unwrap_or(false) {
@@ -1969,35 +2155,26 @@ impl GameplayWorld {
     ) -> Vec<PawnTarget> {
         const WHAT: &str = "collect_live_combat_targets";
         let vm = &self.world.vm;
-        let actors = match ow_world::actors::actors_of(vm) {
-            Ok(a) => a,
-            Err(e) => {
+        if let Err(e) = self.refresh_actor_cache() {
+            if !matches!(e, VmError::ServiceBorrowed(_)) {
                 diagnostics.push(vm_stop(step, "weapon_targets", &e));
-                return Vec::new();
             }
-        };
-        let Ok(guard) = actors.try_borrow() else {
             return Vec::new();
-        };
-        let list = guard.list().to_vec();
-        drop(guard);
-
-        let Some(pawn_class) = vm.space.classes.by_path(PAWN_CLASS) else {
-            return Vec::new();
-        };
+        }
         let Shape::Cylinder { radius: fallback_r, half_height: fallback_h } = FALLBACK_ENEMY_SHAPE else {
             return Vec::new();
         };
 
-        let mut out = Vec::new();
-        for o in list {
+        let cache = self.actor_cache.borrow();
+        let mut out = Vec::with_capacity(cache.cached_pawns.len());
+        for &o in &cache.cached_pawns {
             if Some(o) == exclude {
                 continue;
             }
             let Ok(obj) = vm.space.heap.get(o) else {
                 continue;
             };
-            if obj.destroyed || !vm.space.classes.is_child_of(obj.class, pawn_class) {
+            if obj.destroyed {
                 continue;
             }
             if let Err(e) = check_resident_read_only(vm, o, WHAT) {
@@ -2051,25 +2228,20 @@ impl GameplayWorld {
     }
 
     fn collect_phaselock_candidates(&self, exclude: Option<ObjRef>) -> Vec<PhaselockCandidate> {
+        if self.refresh_actor_cache().is_err() {
+            return Vec::new();
+        }
         let vm = &self.world.vm;
-        let Some(pawn_class) = vm.space.classes.by_path(PAWN_CLASS) else {
-            return Vec::new();
-        };
-        let Ok(actors) = ow_world::actors::actors_of(vm) else {
-            return Vec::new();
-        };
-        let Ok(guard) = actors.try_borrow() else {
-            return Vec::new();
-        };
-        let mut out = Vec::new();
-        for &o in guard.list() {
+        let cache = self.actor_cache.borrow();
+        let mut out = Vec::with_capacity(cache.cached_pawns.len());
+        for &o in &cache.cached_pawns {
             if Some(o) == exclude {
                 continue;
             }
             let Ok(obj) = vm.space.heap.get(o) else {
                 continue;
             };
-            if obj.destroyed || !vm.space.classes.is_child_of(obj.class, pawn_class) {
+            if obj.destroyed {
                 continue;
             }
             if read_scalar_bool(&vm.space, o, "bDeleteMe").unwrap_or(false)
@@ -2366,7 +2538,13 @@ impl GameplayWorld {
             arms_trigger = Some(ArmsAction::Reload);
         }
 
-        let targets = self.collect_live_combat_targets(req.step, player_pawn, &mut diagnostics);
+        let fire_held = !req.fly_active && req.fire_held;
+        let might_fire = !self.gun.is_reloading() && (fire_held || self.gun.burst().active());
+        let targets = if might_fire {
+            self.collect_live_combat_targets(req.step, player_pawn, &mut diagnostics)
+        } else {
+            Vec::new()
+        };
 
         let was_reloading = self.gun.is_reloading();
         let mut shot_out: Option<Shot> = None;
@@ -2375,7 +2553,6 @@ impl GameplayWorld {
         let mut combat_hits = 0u64;
         let mut combat_kills = 0u64;
 
-        let fire_held = !req.fly_active && req.fire_held;
         if let Some(combat_shot) = self.gun.step_combat(
             &self.collision,
             &targets,
@@ -2879,11 +3056,15 @@ impl GameplayWorld {
             }
         }
 
-        // 8. Read back WorldFrame, rich WorldPawnSnapshots, WorldMissionBridge outputs, HudSnapshot, and UI.
-        if let Err(e) = self.read_back_world_frame() {
-            diagnostics.push(vm_stop(req.step, "world_readback", &e));
-        }
-        let (pawn_snapshots, pawn_health) = self.collect_pawn_snapshots_and_health(player_pawn);
+        // 8. Fused readback of WorldFrame, rich WorldPawnSnapshots, and pawn health over cached pawns/pickups,
+        // plus WorldMissionBridge outputs, HudSnapshot, and UI.
+        let (pawn_snapshots, pawn_health) = match self.read_back_world_frame_and_snapshots(player_pawn) {
+            Ok(res) => res,
+            Err(e) => {
+                diagnostics.push(vm_stop(req.step, "world_readback", &e));
+                self.collect_pawn_snapshots_and_health(player_pawn)
+            }
+        };
         if arms_trigger.is_some() {
             self.last_arms_action = arms_trigger;
         }
@@ -3175,6 +3356,35 @@ impl GameplayWorldLink {
     }
 }
 
+/// Updates only the lightweight scalar/halt fallback fields retained on [`GameplayWorldLink::last`] so 60 Hz
+/// happy-path replies never deep-clone `pawn_snapshots`, `world_frame.pawns`, or transient Kismet/mission queues.
+fn update_link_fallback(last: &mut GameplayStepReply, reply: &GameplayStepReply) {
+    last.world_frame.ticks = reply.world_frame.ticks;
+    last.world_frame.time_seconds = reply.world_frame.time_seconds;
+    last.world_frame.delta_seconds = reply.world_frame.delta_seconds;
+    if last.world_frame.halted.is_none() && reply.world_frame.halted.is_some() {
+        last.world_frame.halted = reply.world_frame.halted.clone();
+    }
+    last.down_constraints = reply.down_constraints;
+    last.down_state = reply.down_state.clone();
+    last.hud.health = reply.hud.health;
+    last.hud.max_health = reply.hud.max_health;
+    last.hud.shield = reply.hud.shield;
+    last.hud.max_shield = reply.hud.max_shield;
+    last.hud.exp_level = reply.hud.exp_level;
+    last.hud.ammo_in_clip = reply.hud.ammo_in_clip;
+    last.hud.ammo_clip_size = reply.hud.ammo_clip_size;
+    last.hud.ammo_total = reply.hud.ammo_total;
+    last.hud.reloading = reply.hud.reloading;
+    last.hud.down_phase = reply.hud.down_phase;
+    last.hud.bleedout_remaining = reply.hud.bleedout_remaining;
+    last.hud.active_arms_action = reply.hud.active_arms_action;
+    last.hud.world_ticks = reply.hud.world_ticks;
+    if last.hud.world_halted.is_none() && reply.hud.world_halted.is_some() {
+        last.hud.world_halted = reply.hud.world_halted.clone();
+    }
+}
+
 impl GameplayStep for GameplayWorldLink {
     fn step_gameplay(&mut self, req: &GameplayStepRequest) -> GameplayStepReply {
         let sent = self
@@ -3183,7 +3393,7 @@ impl GameplayStep for GameplayWorldLink {
             .is_some_and(|tx| tx.send(LinkRequest::Step(req.clone())).is_ok());
         match sent.then(|| self.replies.recv().ok()).flatten() {
             Some(reply) => {
-                self.last = reply.clone();
+                update_link_fallback(&mut self.last, &reply);
                 reply
             }
             None => {
@@ -3981,33 +4191,6 @@ fn pawn_actor_of(vm: &Vm, o: ObjRef) -> Result<Result<PawnActor, String>, VmErro
         location,
         rotation,
     }))
-}
-
-fn read_world_pawns(vm: &Vm) -> Result<(Vec<PawnActor>, Vec<String>), VmError> {
-    let Some(pawn_class) = vm.space.classes.by_path(PAWN_CLASS) else {
-        return Ok((Vec::new(), Vec::new()));
-    };
-    let list = {
-        let actors = ow_world::actors::actors_of(vm)?;
-        actors
-            .try_borrow()
-            .map_err(|_| VmError::ServiceBorrowed("Actors"))?
-            .list()
-            .to_vec()
-    };
-    let mut out = Vec::new();
-    let mut unplaced = Vec::new();
-    for o in list {
-        let object = vm.space.heap.get(o)?;
-        if object.destroyed || !vm.space.classes.is_child_of(object.class, pawn_class) {
-            continue;
-        }
-        match pawn_actor_of(vm, o)? {
-            Ok(p) => out.push(p),
-            Err(why) => unplaced.push(why),
-        }
-    }
-    Ok((out, unplaced))
 }
 
 #[cfg(test)]

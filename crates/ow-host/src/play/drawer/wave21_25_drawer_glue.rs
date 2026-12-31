@@ -217,6 +217,44 @@ pub fn compose_viewmodel_feel_with_tactile(
     clamp_viewmodel_offset_near_plane_safe(raw_pos, raw_rot)
 }
 
+/// Arms-mode-aware viewmodel feel composition around [`compose_viewmodel_feel_with_tactile`]:
+/// - When `native_arms` is `true` (Maya's cooked `.upk` `Hands_Siren` clips are active), returns
+///   `base_feel` sanitized and clamped via [`clamp_viewmodel_offset_near_plane_safe`], suppressing
+///   Wave 21C's procedural [`ViewmodelTactileState`] sprint tuck (`-0.22 rad`), equip tilt
+///   (`-0.34 rad`), roll (`+0.21 rad`), duplicate look-lag sway, and duplicate recoil additive so
+///   they never double-stack on top of native `Sprint`/`Draw`/`ADD_Fire_Recoil` clips +
+///   `PlayWorld`'s `ViewModelSway` + `native_arms_sprint_feel_delta` and lever
+///   `L_Upperarm`/`R_Upperarm` into the camera frustum.
+/// - When `native_arms` is `false` (procedural arms fallback), delegates directly to
+///   [`compose_viewmodel_feel_with_tactile`].
+///
+/// **UNVERIFIED** host feel composition (`AGENTS.md` rule 7).
+#[allow(dead_code)] // Wired at `impl_drawer.rs` by sibling lane.
+pub(super) fn compose_viewmodel_feel_for_arms_mode(
+    base_feel: ([f32; 3], [f32; 3]),
+    tactile: ViewmodelTactileOffset,
+    recoil: RecoilAdditiveSample,
+    native_arms: bool,
+) -> ([f32; 3], [f32; 3]) {
+    if native_arms {
+        let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
+        clamp_viewmodel_offset_near_plane_safe(
+            [
+                clean(base_feel.0[0]),
+                clean(base_feel.0[1]),
+                clean(base_feel.0[2]),
+            ],
+            [
+                clean(base_feel.1[0]),
+                clean(base_feel.1[1]),
+                clean(base_feel.1[2]),
+            ],
+        )
+    } else {
+        compose_viewmodel_feel_with_tactile(base_feel, tactile, recoil)
+    }
+}
+
 /// Cohesive per-[`PlayDrawer`] Wave 21C–25C live runtime state (`Send + Sync`, zero `unsafe`,
 /// strictly bounded collections; **UNVERIFIED** host tunings).
 #[derive(Debug, Clone)]
@@ -1118,4 +1156,86 @@ pub(super) fn live_wave21_25_drawer_state_entries() -> usize {
         guard.retain(|_, entry| entry.owner.strong_count() > 0);
         guard.len()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compose_viewmodel_feel_for_arms_mode_suppresses_tactile_for_native_arms() {
+        let base_feel = ([-1.2, 0.35, -0.6], [0.02, -0.015, 0.008]);
+        let sprint_tactile = ViewmodelTactileOffset {
+            pos_uu: [-1.5, -2.0, -3.2],
+            rot_rad: [-0.22, 0.08, 0.21],
+            sprint_tuck_01: 1.0,
+            ..ViewmodelTactileOffset::default()
+        };
+        let equip_tactile = ViewmodelTactileOffset {
+            pos_uu: [-2.0, 0.5, -5.0],
+            rot_rad: [-0.34, -0.05, 0.21],
+            equip_tilt_01: 1.0,
+            ..ViewmodelTactileOffset::default()
+        };
+        let recoil = RecoilAdditiveSample {
+            kickback_uu: 5.5,
+            pitch_rad: 0.14,
+            yaw_rad: 0.025,
+            roll_rad: 0.045,
+        };
+
+        // Native arms mode (`true`) suppresses tactile sprint/equip pitch, roll, duplicate sway,
+        // and duplicate recoil kick while preserving `base_feel`.
+        let native_sprint =
+            compose_viewmodel_feel_for_arms_mode(base_feel, sprint_tactile, recoil, true);
+        let native_equip =
+            compose_viewmodel_feel_for_arms_mode(base_feel, equip_tactile, recoil, true);
+        let expected_base = clamp_viewmodel_offset_near_plane_safe(base_feel.0, base_feel.1);
+        assert_eq!(
+            native_sprint, expected_base,
+            "native arms must suppress -0.22 rad sprint tactile & duplicate recoil"
+        );
+        assert_eq!(
+            native_equip, expected_base,
+            "native arms must suppress -0.34 rad equip tactile & duplicate recoil"
+        );
+
+        // Non-finite and extreme `base_feel` in native mode still sanitize and clamp cleanly.
+        let extreme_native = compose_viewmodel_feel_for_arms_mode(
+            ([-999.0, f32::NAN, 999.0], [f32::INFINITY, -99.0, f32::NAN]),
+            sprint_tactile,
+            recoil,
+            true,
+        );
+        assert!(extreme_native.0.iter().all(|v| v.is_finite()));
+        assert!(extreme_native.1.iter().all(|v| v.is_finite()));
+        assert_eq!(
+            extreme_native.0[0],
+            crate::viewmodel::VIEWMODEL_MIN_FORWARD_OFFSET_UU
+        );
+        assert_eq!(extreme_native.1[0], 0.0);
+
+        // Procedural arms mode (`false`) delegates to `compose_viewmodel_feel_with_tactile`,
+        // preserving tactile sprint/equip pitch, roll, and recoil feel.
+        let proc_sprint =
+            compose_viewmodel_feel_for_arms_mode(base_feel, sprint_tactile, recoil, false);
+        let direct_sprint =
+            compose_viewmodel_feel_with_tactile(base_feel, sprint_tactile, recoil);
+        assert_eq!(proc_sprint, direct_sprint);
+        assert!(
+            proc_sprint.1[0] < -0.10,
+            "procedural arms mode must preserve tactile sprint pitch, got {:?}",
+            proc_sprint.1[0]
+        );
+
+        let proc_equip =
+            compose_viewmodel_feel_for_arms_mode(base_feel, equip_tactile, recoil, false);
+        let direct_equip = compose_viewmodel_feel_with_tactile(base_feel, equip_tactile, recoil);
+        assert_eq!(proc_equip, direct_equip);
+        assert!(
+            proc_equip.1[0] < -0.20,
+            "procedural arms mode must preserve tactile equip pitch, got {:?}",
+            proc_equip.1[0]
+        );
+    }
 }

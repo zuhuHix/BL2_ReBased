@@ -1684,6 +1684,13 @@ impl Vm {
         Ok(())
     }
 
+    /// Whether script function `f` has a host override (`override_script`) or wrapper (`wrap_script`).
+    pub fn has_script_hook(&self, f: FuncId) -> bool {
+        self.functions
+            .get(f.index())
+            .is_some_and(|func| func.binding.is_some() || func.wrap.is_some())
+    }
+
     /// One call (C++ `Interp::invoke`): a step, the trace and census entries, then the native, the stub policy or the
     /// script branch.
     fn invoke(
@@ -1697,7 +1704,8 @@ impl Vm {
             function: format!("{f:?}"),
             message: "no such function in this VM".to_string(),
         })?;
-        let path = function.decl.path.as_str().to_string();
+        let path = (self.trace.is_some() || self.census.is_some())
+            .then(|| function.decl.path.as_str().to_string());
         let native = function
             .decl
             .native_key
@@ -1705,16 +1713,30 @@ impl Vm {
             .map(|key| (key.clone(), self.native_of(f)));
         let binding = function.binding.clone();
         let wrap = function.wrap.clone();
-        if let Some(trace) = &mut self.trace {
-            trace.push(path.clone());
-        }
-        if let Some(census) = &mut self.census {
-            let counter = match &native {
-                None => &mut census.script_calls,
-                Some((_, Some(_))) => &mut census.native_calls,
-                Some((_, None)) => &mut census.stub_calls,
-            };
-            *counter.entry(path.clone()).or_insert(0) += 1;
+        if let Some(path) = path {
+            match (&mut self.trace, &mut self.census) {
+                (Some(trace), Some(census)) => {
+                    trace.push(path.clone());
+                    let counter = match &native {
+                        None => &mut census.script_calls,
+                        Some((_, Some(_))) => &mut census.native_calls,
+                        Some((_, None)) => &mut census.stub_calls,
+                    };
+                    *counter.entry(path).or_insert(0) += 1;
+                }
+                (Some(trace), None) => {
+                    trace.push(path);
+                }
+                (None, Some(census)) => {
+                    let counter = match &native {
+                        None => &mut census.script_calls,
+                        Some((_, Some(_))) => &mut census.native_calls,
+                        Some((_, None)) => &mut census.stub_calls,
+                    };
+                    *counter.entry(path).or_insert(0) += 1;
+                }
+                (None, None) => {}
+            }
         }
         match native {
             Some((_, Some(imp))) => self.run_native(&imp, f, this, args),

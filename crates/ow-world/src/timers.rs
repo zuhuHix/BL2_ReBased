@@ -238,6 +238,9 @@ fn clamp_non_neg_finite(v: f32) -> f32 {
 /// The engine's timer update pass for `actor` with this tick's `delta` (module documentation).
 pub fn update_pass(vm: &mut Vm, actor: ObjRef, delta: f32) -> Result<(), VmError> {
     let timers = timers_of(vm)?;
+    if borrow(&timers)?.of(actor).is_empty() {
+        return Ok(());
+    }
     crate::world::check_callback_stop(vm)?;
     let is_off = vm.parity == ParityMode::Off;
     // UNVERIFIED guard: in Off, clamp non-finite or negative tick deltas to 0.0 so direct `update_pass` callers

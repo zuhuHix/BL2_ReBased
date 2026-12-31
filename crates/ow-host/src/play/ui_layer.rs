@@ -2609,6 +2609,7 @@ pub struct WindowedUiLayer {
         Option<mpsc::Receiver<Result<crate::pause_movie::OptionsMenuSwfBundle, String>>>,
     prewarmed_options_bundle: Option<crate::pause_movie::OptionsMenuSwfBundle>,
     front_end_options_menu: Option<OptionsMenuState>,
+    last_front_end_options_hash: Option<u64>,
     load_character_stage: Option<crate::load_character_movie::LoadCharacterMovieStage>,
     load_character_bundle: Option<crate::load_character_movie::LoadCharacterSwfBundle>,
     load_character_boot_failed: bool,
@@ -2647,6 +2648,7 @@ pub struct WindowedUiLayer {
     watched_vars: Vec<(MovieHandle, String)>,
     last_size: (u32, u32),
     is_integrated_gpu: bool,
+    hud_3d_wrap: bool,
     hud_warp: Hud3dWarp,
     total_callbacks: u64,
     last_step_callbacks: u64,
@@ -2775,6 +2777,7 @@ impl WindowedUiLayer {
             options_swf_rx: None,
             prewarmed_options_bundle: None,
             front_end_options_menu: None,
+            last_front_end_options_hash: None,
             load_character_stage: None,
             load_character_bundle: None,
             load_character_boot_failed: false,
@@ -2805,6 +2808,7 @@ impl WindowedUiLayer {
             watched_vars: Vec::new(),
             last_size: DEFAULT_VIEWPORT_SIZE,
             is_integrated_gpu: false,
+            hud_3d_wrap: true,
             hud_warp: Self::gameplay_hud_warp(),
             total_callbacks: 0,
             last_step_callbacks: 0,
@@ -2909,12 +2913,29 @@ impl WindowedUiLayer {
     /// `+25 deg` and `p1.slotmachine`/`p1.moneyRemoval` at `-22 deg`) while those clips are active
     /// (**UNVERIFIED** host calibration).
     pub fn effective_hud_warp_for_state(&self, bl2_state: Option<&Bl2HudState>) -> Hud3dWarp {
+        if !self.hud_3d_wrap {
+            return Hud3dWarp::identity();
+        }
         resolve_effective_hud_warp(
             self.boss_intro_active,
             bl2_state,
             self.bl2_hud.as_ref(),
             &self.hud_warp,
         )
+    }
+
+    /// Enables or disables the curved 3D visor perspective wrap on gameplay HUD (`HostUserOptions::hud_3d_wrap`;
+    /// when `false`, `effective_hud_warp_for_state` returns `Hud3dWarp::identity()`).
+    pub fn set_hud_3d_wrap(&mut self, enabled: bool) {
+        if self.hud_3d_wrap != enabled {
+            self.hud_3d_wrap = enabled;
+            self.hud_cache.invalidate();
+        }
+    }
+
+    /// True when the curved 3D visor perspective wrap is enabled on gameplay HUD.
+    pub const fn hud_3d_wrap(&self) -> bool {
+        self.hud_3d_wrap
     }
 
     /// Tracks whether a Boss Intro Title Card (`Snapshot::boss_intro_card.is_some()`) is active.
@@ -3228,6 +3249,23 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
         self.bl2_options
             .as_ref()
             .is_some_and(Bl2OptionsMovieDriver::is_booted)
+    }
+
+    /// Read-only hover hit-test for the active Options screen without mutating
+    /// `options_menu.selected`, preventing drawer-vs-world snap-back flicker (**UNVERIFIED**).
+    pub fn hit_test_options_hover(
+        &self,
+        norm_x: f32,
+        norm_y: f32,
+        options_menu: &OptionsMenuState,
+    ) -> Option<usize> {
+        if let Some(opt) = self.bl2_options.as_ref().filter(|d| d.is_booted()) {
+            return opt.hover_index_at(norm_x, norm_y, options_menu);
+        }
+        self.bl2_pause
+            .as_ref()
+            .filter(|d| d.is_booted())
+            .and_then(|d| d.front_end_options_hover_index_at(norm_x, norm_y, options_menu))
     }
 
     /// Hover hit-test for the active Options screen (prefers real `UI_Options.Options`, falls back
@@ -4295,6 +4333,20 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
     }
 
     /// Hit-tests normalized viewport coordinates `(norm_x, norm_y)` in `[0.0, 1.0]` against the
+    /// booted native Scaleform Pause Menu entry list for pointer hover (`UNVERIFIED` host layout).
+    pub fn handle_pause_hover(
+        &self,
+        norm_x: f32,
+        norm_y: f32,
+        state: &PauseMenuState,
+    ) -> Option<usize> {
+        self.bl2_pause
+            .as_ref()
+            .filter(|d| d.is_booted())
+            .and_then(|d| d.hit_test_click(norm_x, norm_y, state))
+    }
+
+    /// Hit-tests normalized viewport coordinates `(norm_x, norm_y)` in `[0.0, 1.0]` against the
     /// booted native Scaleform Pause Menu entry list (`UNVERIFIED` host layout).
     pub fn handle_pause_click(
         &self,
@@ -4306,6 +4358,20 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
             .as_ref()
             .filter(|d| d.is_booted())
             .and_then(|d| d.hit_test_click(norm_x, norm_y, state))
+    }
+
+    /// Read-only hit-test for Front-End Title Menu hover without mutating `state.selected_index`,
+    /// preventing drawer-vs-world snap-back flicker (**UNVERIFIED**).
+    pub fn hit_test_front_end_hover(
+        &self,
+        norm_x: f32,
+        norm_y: f32,
+        state: &FrontEndMenuState,
+    ) -> Option<usize> {
+        self.bl2_pause
+            .as_ref()
+            .filter(|d| d.is_booted())
+            .and_then(|d| d.front_end_hover_index_at(norm_x, norm_y, state))
     }
 
     /// Routes normalized viewport pointer hover `(norm_x, norm_y)` in `[0.0, 1.0]` into the booted
@@ -7443,6 +7509,7 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
         }
         let render_size = self.ui_render_size(size);
         if self.last_front_end_state.take().is_some() {
+            self.last_front_end_options_hash = None;
             self.cached_pause_layer = None;
         }
         self.front_end_open = false;
@@ -7944,7 +8011,18 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
             self.cached_pause_layer = None;
         }
 
-        let state_changed = self.last_front_end_state.as_ref() != Some(state);
+        let fe_opts_hash = if matches!(state.page, FrontEndPage::Options) {
+            let opts = self.front_end_options_menu.as_ref();
+            Some(opts.map_or_else(
+                || crate::pause_movie::options_menu_state_hash(&OptionsMenuState::default()),
+                crate::pause_movie::options_menu_state_hash,
+            ))
+        } else {
+            None
+        };
+        let state_changed = self.last_front_end_state.as_ref() != Some(state)
+            || (matches!(state.page, FrontEndPage::Options)
+                && self.last_front_end_options_hash != fe_opts_hash);
         if matches!(state.page, FrontEndPage::Options) {
             let opts = self.front_end_options_menu.clone().unwrap_or_default();
             if let Err(e) = driver.sync_front_end_with_options(player, state, &opts, None) {
@@ -7958,6 +8036,7 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
             return Ok(self.cached_pause_layer.is_some());
         }
         self.last_front_end_state = Some(state.clone());
+        self.last_front_end_options_hash = fe_opts_hash;
 
         let needs_render =
             state_changed || driver.needs_settle_frames() || self.cached_pause_layer.is_none();
@@ -13465,5 +13544,20 @@ mod tests {
         assert_eq!(snap.stat_rows[1].compare_delta, -1);
         assert_eq!(snap.element_label.as_deref(), Some("Incendiary"));
         assert_eq!(snap.primary_prompt, "[E] Pick Up");
+    }
+
+    #[test]
+    fn hud_3d_wrap_toggle_switches_effective_hud_warp_between_curved_and_identity() {
+        let mut layer = WindowedUiLayer::new();
+        assert!(layer.hud_3d_wrap());
+        assert_eq!(layer.effective_hud_warp(), WindowedUiLayer::gameplay_hud_warp());
+
+        layer.set_hud_3d_wrap(false);
+        assert!(!layer.hud_3d_wrap());
+        assert_eq!(layer.effective_hud_warp(), Hud3dWarp::identity());
+
+        layer.set_hud_3d_wrap(true);
+        assert!(layer.hud_3d_wrap());
+        assert_eq!(layer.effective_hud_warp(), WindowedUiLayer::gameplay_hud_warp());
     }
 }

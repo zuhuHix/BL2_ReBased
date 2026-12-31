@@ -45,15 +45,15 @@ use ow_balance::stage::RegionStages;
 use ow_balance::types::BalanceSnapshot;
 use ow_core::{NotYet, ParityMode};
 use ow_core::sim::{ClockError, Step, TickGroup};
-use ow_object::ids::ObjRef;
+use ow_object::ids::{ClassId, FuncId, ObjRef};
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, NativePack, Vm};
 use ow_vm::error::VmError;
 use ow_vm::natives_core::{ActorSource, ActorWalkFn};
 
 use crate::actors::{
-    self, Actors, actors_of, arg_object, byte, float, is_destroyed, object, physics, send_event,
-    set_field,
+    self, Actors, actors_of, arg_object, byte, float, is_destroyed, is_phys_none, object,
+    physics_name, set_field,
 };
 use crate::query::{self, QueryKind, WorldQuery};
 use crate::timers::{self, Timers};
@@ -296,17 +296,6 @@ pub fn notify_level_sequence_bringup(vm: &mut Vm, event: SequenceBringupEvent) -
 pub const MAX_LIVE_PLAY_DIAG_KEYS: usize = 256;
 pub const LIVE_PLAY_DIAG_OVERFLOW_KEY: &str = "<overflow>";
 
-fn record_capped_diag(map: &mut ow_core::DetMap<String, usize>, key: String) {
-    if let Some(count) = map.get_mut(&key) {
-        *count = count.saturating_add(1);
-    } else if map.len() + 1 < MAX_LIVE_PLAY_DIAG_KEYS {
-        map.insert(key, 1);
-    } else {
-        let slot = map.entry(LIVE_PLAY_DIAG_OVERFLOW_KEY.to_string()).or_insert(0);
-        *slot = slot.saturating_add(1);
-    }
-}
-
 /// Opt-in Off-only live-play tick policy installed by `ow-host` (`ParityMode::Off` only; UNVERIFIED).
 /// - In standalone single-player (`WorldInfo.NetMode == 0`), treats actors whose class defaults carry `RemoteRole == 2`
 ///   as authoritative instead of halting on the unread multiplayer `RemoteRole == 2` tick variant, recording exact
@@ -316,6 +305,41 @@ fn record_capped_diag(map: &mut ow_core::DetMap<String, usize>, key: String) {
 pub struct LivePlayTickPolicy {
     /// Per-class / per-reason diagnostic counters recorded during live-play ticks (`"<class>:<reason>" -> count`).
     pub deferred_actor_ticks: ow_core::DetMap<String, usize>,
+    /// Cached formatted diagnostic key per `ClassId` for standalone `RemoteRole == 2` ticks, eliminating per-actor
+    /// per-tick `String` formatting allocations on repeated ticks.
+    standalone_remote_role_keys: ow_core::FixedHashMap<ClassId, String>,
+}
+
+fn record_standalone_remote_role_diag(
+    policy: &mut LivePlayTickPolicy,
+    space: &ow_object::heap::ObjectSpace,
+    actor: ObjRef,
+    class_id: ClassId,
+) {
+    if let Some(key) = policy.standalone_remote_role_keys.get(&class_id)
+        && let Some(count) = policy.deferred_actor_ticks.get_mut(key.as_str())
+    {
+        *count = count.saturating_add(1);
+        return;
+    }
+    let class = ow_attr::eval::class_path(space, actor);
+    let key = format!("{class}:RemoteRole==2(standalone-authoritative)");
+    let stored_key = if let Some(count) = policy.deferred_actor_ticks.get_mut(&key) {
+        *count = count.saturating_add(1);
+        key
+    } else if policy.deferred_actor_ticks.len() + 1 < MAX_LIVE_PLAY_DIAG_KEYS {
+        policy.deferred_actor_ticks.insert(key.clone(), 1);
+        key
+    } else {
+        let overflow = LIVE_PLAY_DIAG_OVERFLOW_KEY.to_string();
+        let slot = policy
+            .deferred_actor_ticks
+            .entry(overflow.clone())
+            .or_insert(0);
+        *slot = slot.saturating_add(1);
+        overflow
+    };
+    policy.standalone_remote_role_keys.insert(class_id, stored_key);
 }
 
 /// Enables [`LivePlayTickPolicy`] on `vm` in `ParityMode::Off`. Refuses under `ParityMode::Reference`.
@@ -421,6 +445,9 @@ pub struct World {
     game_sequences_service: Rc<RefCell<GameSequences>>,
     state_step: Option<ActorStep>,
     physics_step: Option<ActorStep>,
+    /// Cached check of whether a script `Tick` `FuncId` is a pure bare-return no-op with `>= 1` non-out parameters,
+    /// avoiding repeated bytecode decoding and no-op frame allocation in `ParityMode::Off`.
+    bare_return_tick_cache: ow_core::FixedHashMap<FuncId, bool>,
 }
 
 impl fmt::Debug for World {
@@ -489,6 +516,7 @@ impl World {
             game_sequences_service,
             state_step: None,
             physics_step: None,
+            bare_return_tick_cache: ow_core::FixedHashMap::default(),
         })
     }
 
@@ -566,7 +594,12 @@ impl World {
         // first ticked in the next one. The record sets a spawned actor's bTicked from the level's tick state (spawn
         // step 5); reading that as "waits for the next tick" is UNVERIFIED, as is the order across actors. The unread
         // alternative is spawn step 11's newly-spawned list, which in public UE3 ticks such actors in the same frame.
-        let plan = self.tick_plan()?;
+        let live_play_policy = (self.vm.parity == ParityMode::Off)
+            .then(|| self.vm.service::<LivePlayTickPolicy>())
+            .flatten();
+        let live_play = live_play_policy.is_some();
+        let standalone_live_play = live_play && self.is_standalone_net_mode();
+        let buckets = self.tick_plan(live_play)?;
         let step = self.vm.clock.advance(real_dt);
         if let Some(wi) = world_info {
             let (t, r) = (
@@ -588,47 +621,69 @@ impl World {
             }
         }
         let mut ticked = ow_core::FixedHashSet::default();
-        let mut index = 0u8;
-        while let Some(group) = TickGroup::from_index(index) {
-            for &(actor, g) in &plan {
-                if g == group.index() && !ticked.contains(&actor) && !is_destroyed(&self.vm.space, actor)? {
+        for (group_idx, group_actors) in buckets.iter().enumerate() {
+            let g = group_idx as u8;
+            for &actor in group_actors {
+                if !ticked.contains(&actor) && !is_destroyed(&self.vm.space, actor)? {
                     if self.vm.parity == ParityMode::Off {
-                        self.pre_tick_base_if_needed(actor, g, step.dt, &mut ticked)?;
+                        self.pre_tick_base_if_needed(
+                            actor,
+                            g,
+                            step.dt,
+                            standalone_live_play,
+                            live_play_policy.as_ref(),
+                            &mut ticked,
+                        )?;
                     }
                     if !ticked.contains(&actor) && !is_destroyed(&self.vm.space, actor)? {
                         ticked.insert(actor);
-                        self.tick_actor(actor, step.dt)?;
+                        self.tick_actor(actor, step.dt, standalone_live_play, live_play_policy.as_ref())?;
                     }
                 }
             }
-            index += 1;
         }
         run_tick_hooks(&mut self.vm, step.dt)?;
         Ok(step)
     }
 
-    /// Every listed actor that is not destroyed, with its tick group, in list order.
-    fn tick_plan(&self) -> Result<Vec<(ObjRef, u8)>, WorldError> {
-        let list = self.borrow_actors()?.list().to_vec();
-        let mut plan = Vec::with_capacity(list.len());
-        for actor in list {
-            if is_destroyed(&self.vm.space, actor)? {
+    /// Every listed actor that is not destroyed, grouped directly into the 5 `TickGroup` buckets in a single pass
+    /// in list order. Under `LivePlayTickPolicy` (`ParityMode::Off`), skips static (`bStatic == true`) and
+    /// tick-disabled (`bTickIsDisabled == true`) actors matching UE3 `UWorld::Tick`.
+    fn tick_plan(&self, skip_static_disabled: bool) -> Result<[Vec<ObjRef>; 5], WorldError> {
+        let actors = self.borrow_actors()?;
+        let space = &self.vm.space;
+        let mut buckets: [Vec<ObjRef>; 5] = Default::default();
+        for &actor in actors.list() {
+            if is_destroyed(space, actor)? {
                 continue;
             }
-            let g = byte(&self.vm.space, actor, "TickGroup")?;
+            if skip_static_disabled {
+                let class = space.heap.get(actor).map_err(VmError::from)?.class;
+                if let Some(p) = space.prop(class, "bStatic")
+                    && matches!(space.read(actor, ow_object::ids::PropAddr::scalar(p)), Ok(Value::Bool(true)))
+                {
+                    continue;
+                }
+                if let Some(p) = space.prop(class, "bTickIsDisabled")
+                    && matches!(space.read(actor, ow_object::ids::PropAddr::scalar(p)), Ok(Value::Bool(true)))
+                {
+                    continue;
+                }
+            }
+            let g = byte(space, actor, "TickGroup")?;
             if TickGroup::from_index(g).is_none() {
                 return Err(VmError::Script {
                     function: "World::tick".to_string(),
                     message: format!(
                         "{}.TickGroup is {g}, not a tick group",
-                        ow_attr::eval::class_path(&self.vm.space, actor)
+                        ow_attr::eval::class_path(space, actor)
                     ),
                 }
                 .into());
             }
-            plan.push((actor, g));
+            buckets[usize::from(g)].push(actor);
         }
-        Ok(plan)
+        Ok(buckets)
     }
 
     fn borrow_actors(&self) -> Result<std::cell::Ref<'_, Actors>, WorldError> {
@@ -657,6 +712,8 @@ impl World {
         actor: ObjRef,
         group: u8,
         dt: f32,
+        standalone_live_play: bool,
+        live_play_policy: Option<&Rc<RefCell<LivePlayTickPolicy>>>,
         ticked: &mut ow_core::FixedHashSet<ObjRef>,
     ) -> Result<(), WorldError> {
         let mut chain = Vec::new();
@@ -687,7 +744,7 @@ impl World {
         for b in chain.into_iter().rev() {
             if !ticked.contains(&b) && !is_destroyed(&self.vm.space, b)? {
                 ticked.insert(b);
-                self.tick_actor(b, dt)?;
+                self.tick_actor(b, dt, standalone_live_play, live_play_policy)?;
             }
         }
         Ok(())
@@ -828,21 +885,21 @@ impl World {
     }
 
     /// One actor's tick (module documentation, step 3).
-    fn tick_actor(&mut self, actor: ObjRef, dt: f32) -> Result<(), WorldError> {
+    fn tick_actor(
+        &mut self,
+        actor: ObjRef,
+        dt: f32,
+        standalone_live_play: bool,
+        live_play_policy: Option<&Rc<RefCell<LivePlayTickPolicy>>>,
+    ) -> Result<(), WorldError> {
         let space = &self.vm.space;
         if byte(space, actor, "RemoteRole")? == REMOTE_ROLE_VARIANT {
-            let allow_standalone = self.vm.parity == ParityMode::Off
-                && self.vm.service::<LivePlayTickPolicy>().is_some()
-                && self.is_standalone_net_mode();
-            if allow_standalone {
-                let class = ow_attr::eval::class_path(&self.vm.space, actor);
-                if let Some(svc) = self.vm.service::<LivePlayTickPolicy>()
+            if standalone_live_play {
+                if let Some(svc) = live_play_policy
                     && let Ok(mut guard) = svc.try_borrow_mut()
                 {
-                    record_capped_diag(
-                        &mut guard.deferred_actor_ticks,
-                        format!("{class}:RemoteRole==2(standalone-authoritative)"),
-                    );
+                    let class_id = self.vm.space.heap.get(actor).map_err(VmError::from)?.class;
+                    record_standalone_remote_role_diag(&mut guard, &self.vm.space, actor, class_id);
                 }
             } else {
                 return Err(NotYet::not_read(
@@ -852,17 +909,38 @@ impl World {
                 .into());
             }
         }
+        let space = &self.vm.space;
         if byte(space, actor, "Role")? == 0 {
-            let mode = physics(space, actor)?;
+            let mode = physics_name(space, actor)?;
             if matches!(
-                mode.as_str(),
+                mode.as_ref(),
                 "PHYS_Falling" | "PHYS_Rotating" | "PHYS_Projectile" | "PHYS_Interpolating"
             ) {
                 self.physics_or_not_yet(actor, dt)?;
             }
             return Ok(());
         }
-        send_event(&mut self.vm, actor, "Tick", vec![Value::Float(dt)])?;
+        let (class, state) = {
+            let x = self.vm.space.heap.get(actor).map_err(VmError::from)?;
+            (x.class, x.state)
+        };
+        if let Some(f) = self.vm.find_method(class, "Tick", state)? {
+            let skip_bare = self.vm.parity == ParityMode::Off
+                && self.vm.trace.is_none()
+                && self.vm.census.is_none()
+                && self.vm.limits.step_limit >= 3
+                && self.vm.limits.max_call_depth >= 1
+                && !self.vm.has_script_hook(f)
+                && *self.bare_return_tick_cache.entry(f).or_insert_with(|| {
+                    self.vm.script_is_bare_return(f) == Some(true)
+                        && self.vm.function(f).is_some_and(|d| {
+                            !d.params.is_empty() && d.params.iter().all(|p| !p.is_out())
+                        })
+                });
+            if !skip_bare {
+                actors::call_with_zeros(&mut self.vm, f, Some(actor), vec![Value::Float(dt)])?;
+            }
+        }
         if is_destroyed(&self.vm.space, actor)? {
             return Ok(());
         }
@@ -904,7 +982,7 @@ impl World {
             }
         }
         let space = &self.vm.space;
-        if physics(space, actor)? != "PHYS_None"
+        if !is_phys_none(space, actor)?
             && byte(space, actor, "Role")? != ROLE_SIMULATED_PROXY
         {
             if self.vm.parity != ParityMode::Off {

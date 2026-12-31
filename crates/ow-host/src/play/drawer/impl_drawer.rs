@@ -542,57 +542,147 @@ impl Drawer for PlayDrawer {
                             && py >= 0.0
                             && px <= viewport.0 as f32
                             && py <= viewport.1 as f32;
-                        if in_bounds && let Some(bridge) = self.action_bridge.as_ref() {
-                            let norm_x = px / viewport.0 as f32;
-                            let norm_y = py / viewport.1 as f32;
-                            if let Some(ref mut fe_state) = self.front_end_menu {
-                                if fe_state.page == crate::pause_movie::FrontEndPage::Options
-                                    && let Some(ref mut opts_state) = self.front_end_options_menu
+                        if in_bounds && self.action_bridge.is_some() {
+                            // Suppress touchpad 1px micro-jitter (< 1.5 px squared distance from
+                            // last hover anchor) so keyboard navigation never gets hijacked.
+                            let moved_enough = self.with_wave17_drawer_mut(|st| {
+                                match st.last_menu_hover_px {
+                                    None => {
+                                        st.last_menu_hover_px = Some((px, py));
+                                        true
+                                    }
+                                    Some((lx, ly)) => {
+                                        let dx = px - lx;
+                                        let dy = py - ly;
+                                        if dx * dx + dy * dy >= 2.25 {
+                                            st.last_menu_hover_px = Some((px, py));
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                }
+                            });
+                            if moved_enough {
+                                let norm_x = px / viewport.0 as f32;
+                                let norm_y = py / viewport.1 as f32;
+                                let last_target = self.with_wave17_drawer_ref(|e| {
+                                    e.and_then(|st| st.last_menu_hover_target)
+                                });
+                                let mut next_target: Option<(u8, usize)> = None;
+                                // Read-only hit-testing: never mutate drawer-side selection on
+                                // hover so snapshots never snap back for 1 frame; only publish
+                                // when the hovered row differs from current selection or last sent.
+                                if let Some(ref fe_state) = self.front_end_menu {
+                                    if fe_state.page == crate::pause_movie::FrontEndPage::Options
+                                        && let Some(ref opts_state) = self.front_end_options_menu
+                                    {
+                                        if let Some(idx) = self
+                                            .ui
+                                            .as_ref()
+                                            .filter(|u| {
+                                                u.is_bl2_options_ready() || u.is_bl2_pause_ready()
+                                            })
+                                            .and_then(|u| {
+                                                u.hit_test_options_hover(norm_x, norm_y, opts_state)
+                                            })
+                                        {
+                                            next_target = Some((1, idx));
+                                            if (idx != opts_state.selected
+                                                || last_target != Some((1, idx)))
+                                                && let Some(bridge) = self.action_bridge.as_ref()
+                                            {
+                                                bridge.set_front_end_hover(idx);
+                                            }
+                                        }
+                                    } else if let Some(idx) = self
+                                        .ui
+                                        .as_ref()
+                                        .filter(|u| u.is_bl2_pause_ready())
+                                        .and_then(|u| {
+                                            u.hit_test_front_end_hover(norm_x, norm_y, fe_state)
+                                        })
+                                    {
+                                        next_target = Some((2, idx));
+                                        if (idx != fe_state.selected_index
+                                            || last_target != Some((2, idx)))
+                                            && let Some(bridge) = self.action_bridge.as_ref()
+                                        {
+                                            bridge.set_front_end_hover(idx);
+                                        }
+                                    }
+                                } else if self.pause_menu.is_some()
+                                    && self.pause_options_open
+                                    && let Some(ref opts_state) = self.pause_options_menu
                                 {
                                     if let Some(idx) = self
                                         .ui
                                         .as_ref()
-                                        .filter(|u| u.is_bl2_options_ready() || u.is_bl2_pause_ready())
+                                        .filter(|u| {
+                                            u.is_bl2_options_ready() || u.is_bl2_pause_ready()
+                                        })
                                         .and_then(|u| {
-                                            u.handle_options_hover(norm_x, norm_y, opts_state)
+                                            u.hit_test_options_hover(norm_x, norm_y, opts_state)
                                         })
                                     {
-                                        bridge.set_front_end_hover(idx);
+                                        next_target = Some((3, idx));
+                                        if (idx != opts_state.selected
+                                            || last_target != Some((3, idx)))
+                                            && let Some(bridge) = self.action_bridge.as_ref()
+                                        {
+                                            bridge.set_front_end_hover(idx);
+                                        }
                                     }
-                                } else if let Some(idx) = self
-                                    .ui
-                                    .as_ref()
-                                    .filter(|u| u.is_bl2_pause_ready())
-                                    .and_then(|u| u.handle_front_end_hover(norm_x, norm_y, fe_state))
+                                } else if let Some(ref pause_state) = self.pause_menu
+                                    && !self.pause_options_open
                                 {
-                                    bridge.set_front_end_hover(idx);
-                                }
-                            } else if self.pause_menu.is_some()
-                                && self.pause_options_open
-                                && let Some(ref mut opts_state) = self.pause_options_menu
-                            {
-                                if let Some(idx) = self
-                                    .ui
-                                    .as_ref()
-                                    .filter(|u| u.is_bl2_options_ready() || u.is_bl2_pause_ready())
-                                    .and_then(|u| u.handle_options_hover(norm_x, norm_y, opts_state))
+                                    let bl2_pause_ready = self
+                                        .ui
+                                        .as_ref()
+                                        .is_some_and(WindowedUiLayer::is_bl2_pause_ready);
+                                    let hit = if bl2_pause_ready {
+                                        self.ui.as_ref().and_then(|u| {
+                                            u.handle_pause_hover(norm_x, norm_y, pause_state)
+                                        })
+                                    } else {
+                                        crate::overlay::hit_test_pause_menu_overlay(
+                                            viewport.0,
+                                            viewport.1,
+                                            px,
+                                            py,
+                                            pause_state,
+                                        )
+                                    };
+                                    if let Some(idx) = hit {
+                                        next_target = Some((4, idx));
+                                        if (idx != pause_state.selected
+                                            || last_target != Some((4, idx)))
+                                            && let Some(bridge) = self.action_bridge.as_ref()
+                                        {
+                                            bridge.set_pause_hover(idx);
+                                        }
+                                    }
+                                } else if self.pause_menu.is_none()
+                                    && let Some(ref mut ft_state) = self.fast_travel_menu
+                                    && let Some(
+                                        FastTravelClickTarget::LocationRow(idx)
+                                        | FastTravelClickTarget::MapPin(idx),
+                                    ) = self
+                                        .ui
+                                        .as_mut()
+                                        .filter(|u| u.is_bl2_fast_travel_ready())
+                                        .and_then(|u| {
+                                            u.handle_fast_travel_hover(norm_x, norm_y, ft_state)
+                                        })
                                 {
-                                    bridge.set_front_end_hover(idx);
+                                    next_target = Some((5, idx));
+                                    if let Some(bridge) = self.action_bridge.as_ref() {
+                                        bridge.set_fast_travel_hover(idx);
+                                    }
                                 }
-                            } else if self.pause_menu.is_none()
-                                && let Some(ref mut ft_state) = self.fast_travel_menu
-                                && let Some(
-                                    FastTravelClickTarget::LocationRow(idx)
-                                    | FastTravelClickTarget::MapPin(idx),
-                                ) = self
-                                    .ui
-                                    .as_mut()
-                                    .filter(|u| u.is_bl2_fast_travel_ready())
-                                    .and_then(|u| {
-                                        u.handle_fast_travel_hover(norm_x, norm_y, ft_state)
-                                    })
-                            {
-                                bridge.set_fast_travel_hover(idx);
+                                self.with_wave17_drawer_mut(|st| {
+                                    st.last_menu_hover_target = next_target;
+                                });
                             }
                         }
                     }
@@ -601,6 +691,10 @@ impl Drawer for PlayDrawer {
                     self.last_cursor_physical_pos = None;
                     self.menumap_orbit_dragging = false;
                     self.menumap_drag_last_pos = None;
+                    self.with_wave17_drawer_mut(|st| {
+                        st.last_menu_hover_px = None;
+                        st.last_menu_hover_target = None;
+                    });
                 }
                 WindowEvent::MouseInput {
                     state: ElementState::Released,
@@ -2667,14 +2761,19 @@ impl Drawer for PlayDrawer {
         }
         self.poll_and_sync_loadout_visuals(device, queue, scene_fmt);
         let lighting = apply_biome_atmosphere_to_lighting(self.lighting, self.biome_atmosphere);
+        let arms_has_native_clips = self
+            .arms
+            .as_ref()
+            .is_some_and(crate::anim::arms::ArmsLayer::has_native_clips);
         let feel_offset = super::wave21_25_drawer_glue::with_wave21_25_drawer_ref(
             &self.report,
             |w| {
                 w.map_or(interp_feel_offset, |st| {
-                    super::wave21_25_drawer_glue::compose_viewmodel_feel_with_tactile(
+                    super::wave21_25_drawer_glue::compose_viewmodel_feel_for_arms_mode(
                         interp_feel_offset,
                         st.last_tactile_offset,
                         st.last_recoil_sample,
+                        arms_has_native_clips,
                     )
                 })
             },
@@ -3128,6 +3227,7 @@ impl Drawer for PlayDrawer {
             effective_scope_overlay.as_ref().is_some_and(|s| s.alpha > 0.01);
         let active_bg_menu = self.active_background_menu_kind(scope_active_for_bg);
         if let Some(ui) = self.ui.as_mut() {
+            ui.set_hud_3d_wrap(self.user_options.hud_3d_wrap);
             let _ = ui.poll_background_menu_loads();
             if let Some(kind) = active_bg_menu {
                 let _ = ui.prepare_menu_for_open(kind);
@@ -3517,7 +3617,7 @@ impl Drawer for PlayDrawer {
                         &self.enemy_health_bars,
                     ));
                 }
-                if !self.floating_damage.is_empty() {
+                if self.user_options.damage_numbers_enabled && !self.floating_damage.is_empty() {
                     r.extend(crate::overlay::rects_floating_damage_numbers(
                         size.0,
                         size.1,
@@ -3735,6 +3835,35 @@ impl Drawer for PlayDrawer {
                     .and_then(|c| c.fade_alpha)
                     .or(self.live_matinee_fade_alpha),
             );
+            if self.user_options.fps_overlay != crate::pause_movie::FpsOverlayPreset::Off {
+                let sample_ms = dt.as_secs_f64() * 1000.0;
+                let smooth_ms = self.with_wave17_drawer_mut(|st| {
+                    if sample_ms.is_finite() && sample_ms > 0.1 && sample_ms < 500.0 {
+                        st.smoothed_frame_ms = st.smoothed_frame_ms * 0.9 + sample_ms * 0.1;
+                    }
+                    st.smoothed_frame_ms.clamp(0.1, 999.9)
+                });
+                let fps = (1000.0 / smooth_ms).round().clamp(1.0, 9999.0) as u32;
+                let frame_ms_tenths = (smooth_ms * 10.0).round().clamp(1.0, 9999.0) as u32;
+                let detailed = if self.user_options.fps_overlay
+                    == crate::pause_movie::FpsOverlayPreset::Detailed
+                {
+                    Some((
+                        vis_draws,
+                        self.last_light_upload_count,
+                        self.user_options.render_scale_pct,
+                    ))
+                } else {
+                    None
+                };
+                rects.extend(crate::overlay::rects_fps_perf_overlay(
+                    size.0,
+                    size.1,
+                    fps,
+                    frame_ms_tenths,
+                    detailed,
+                ));
+            }
             if !rects.is_empty() {
                 overlay.encode(queue, encoder, target, size, &rects);
             }

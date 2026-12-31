@@ -3177,6 +3177,10 @@ impl crate::app::AdapterDrawer for PlayDrawer {
         }
         Some((self.user_options.vsync, self.user_options.fps_cap.as_fps()))
     }
+
+    fn desired_borderless_fullscreen(&self) -> Option<bool> {
+        PlayDrawer::desired_borderless_fullscreen(self)
+    }
 }
 
 /// Collects deterministic sorted `(path, len, mtime)` source stamps for all `.tfc` and `.upk`
