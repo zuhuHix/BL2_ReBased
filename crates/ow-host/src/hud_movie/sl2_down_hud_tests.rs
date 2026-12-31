@@ -101,7 +101,7 @@
         a.op(OP_POP);
 
         if include_down_clips {
-            for clip in ["dying1", "secondwind"] {
+            for clip in ["health", "shield", "character", "dying1", "secondwind"] {
                 a.init_child_obj(&["p1"], clip);
                 a.attach_recorder(&["p1", clip], "gotoAndStop", "frame");
                 a.attach_recorder(&["p1", clip], "gotoAndPlay", "playFrame");
@@ -157,7 +157,18 @@
         driver.set_apply_3d_turn(false);
 
         let mut st = Bl2HudState::default();
+        st.level = 8;
+        st.shield = Some(100.0);
+        st.max_shield = Some(100.0);
         assert!(driver.tick(&mut player, &st, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "p1.health._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.shield._visible").unwrap(),
+            AsValue::Bool(true)
+        );
 
         st.down_phase = DownPhase::Downed;
         st.bleedout_remaining = 1.0;
@@ -171,6 +182,18 @@
         assert_eq!(
             player.get_variable(handle, "p1.dying1.bleedout.frame").unwrap(),
             AsValue::Number(f64::from(bar_frame_down(0.5)))
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.health._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.shield._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.character._visible").unwrap(),
+            AsValue::Bool(false)
         );
 
         // NaN ffyl_remaining_ratio clamps cleanly without panicking.
@@ -194,6 +217,14 @@
         assert_eq!(
             player.get_variable(handle, "p1.secondwind.playFrame").unwrap(),
             AsValue::String("go".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.health._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.shield._visible").unwrap(),
+            AsValue::Bool(true)
         );
         let calls_after_sw = driver.avm_calls_total();
         driver.sync_state(&mut player, &st).unwrap();

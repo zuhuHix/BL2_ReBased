@@ -636,8 +636,8 @@ fn hud_warning_pulses_and_viewport_layout_are_safe_across_resolutions_and_edge_i
         );
         assert_eq!(
             rects_native.len(),
-            4,
-            "native HUD suppresses fallback shield bar while keeping peripheral low-HP strips"
+            0,
+            "native BL2 HUD suppresses both fallback shield bar and non-BL2 4-edge red strips (ref_angel_live.png)"
         );
     }
 

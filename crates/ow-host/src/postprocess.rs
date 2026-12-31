@@ -47,10 +47,11 @@ pub const SCENE_HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Flo
 pub const LUT_WIDTH: u32 = 256;
 pub const LUT_HEIGHT: u32 = 16;
 
-/// Default reverse-Z SSAO strength in `[0.0, 1.0]` (**UNVERIFIED** host approximation; calibrated
-/// gently so concave crevices stay grounded without double-crushing deep shadows on top of
-/// `Vignette_Gray` + `FLUTBlender` `Scene_Shadows`).
-pub const DEFAULT_SSAO_STRENGTH: f32 = 0.22;
+/// Default reverse-Z SSAO strength in `[0.0, 1.0]` (**UNVERIFIED** host approximation of BL2
+/// `Startup.upk` `AmbientOcclusionEffect_0` `AO_High` / `OcclusionRadius = 40` / `OcclusionBias = 0.2`,
+/// grounding rock crevices and snow/structure contacts without double-crushing `<= 0.005` linear
+/// recessed interiors).
+pub const DEFAULT_SSAO_STRENGTH: f32 = 0.42;
 
 /// Default base pre-tonemap HDR exposure multiplier for world geometry (`1.0` — exact BL2
 /// `SceneExposure = 1.0`, with dynamic `Scene_TonemapperScale` evaluated inside
@@ -355,9 +356,10 @@ pub const LIGHT_SHAFT_MAX_MARCH_SPAN: f32 = 0.90;
 /// Exponential radial falloff rate around the projected sun UV (**UNVERIFIED** host-fitted).
 pub const LIGHT_SHAFT_RADIAL_FALLOFF: f32 = 2.1;
 
-/// Subtle occlusion-mask darkening weight multiplied by cooked `OcclusionMaskDarkness`
-/// (**UNVERIFIED** host-fitted factor).
-pub const LIGHT_SHAFT_OCCLUSION_DARKEN_WEIGHT: f32 = 0.35;
+/// Occlusion-mask darkening weight multiplied by cooked `OcclusionMaskDarkness`
+/// (**UNVERIFIED** host-fitted factor calibrated against `ORACLE-LIVE-3` `SouthernShelf_P` `ref_04`
+/// `OcclusionMaskDarkness = 1.0` cliff occlusion delta).
+pub const LIGHT_SHAFT_OCCLUSION_DARKEN_WEIGHT: f32 = 0.55;
 
 /// Default post-tonemap world brightness gain while the Inventory / Compare overlay is open (`UNVERIFIED`).
 pub const DEFAULT_INVENTORY_WORLD_GAIN: f32 = 0.60;
@@ -1331,6 +1333,7 @@ fn apply_crepuscular_light_shafts(
     frag_xy: vec2<f32>,
     scene_dim: vec2<f32>,
     max_c: vec2<i32>,
+    ink_alpha: f32,
 ) -> vec3<f32> {
     let sun_uv = light_shafts.sun_uv_dot_enabled.xy;
     let view_dot = clamp(light_shafts.sun_uv_dot_enabled.z, 0.0, 1.0);
@@ -1384,10 +1387,18 @@ fn apply_crepuscular_light_shafts(
     }
 
     let avg_vis = clamp(shaft_accum / max(weight_sum, 1e-4), 0.0, 1.0);
+    let center_vis = light_shaft_tap_visibility(uv, scene_dim, max_c, occ_range);
     let envelope = radial_env * base_fade;
-    let occ_mul = 1.0 - clamp(occ_darkness * (1.0 - avg_vis) * envelope * 0.35, 0.0, 0.65);
+    // Broaden occlusion-mask reach across off-axis foreground silhouettes (e.g. `SouthernShelf_P`
+    // `ref_04` `OcclusionMaskDarkness = 1.0` cliff darkening) while keeping additive bloom rays
+    // tightly focused around the unoccluded sky/sun disc and never washing out foreground comic
+    // ink outlines (UNVERIFIED host calibration).
+    let occ_env = exp(-radial_dist * 0.95) * (1.0 - smoothstep(1.05, 1.95, radial_dist)) * base_fade;
+    let occ_mul = 1.0 - clamp(occ_darkness * (1.0 - avg_vis) * occ_env * 0.55, 0.0, 0.65);
     let bloom_tint = max(light_shafts.tint_bloom_scale.rgb, vec3<f32>(0.0));
-    let scatter = bloom_tint * (avg_vis * envelope * bloom_scale * 0.42);
+    let scatter_vis = mix(avg_vis * 0.08, avg_vis, center_vis);
+    let ink_protect = 1.0 - clamp(ink_alpha, 0.0, 1.0);
+    let scatter = bloom_tint * (scatter_vis * envelope * bloom_scale * 0.42) * ink_protect;
     return max(hdr * occ_mul + scatter, vec3<f32>(0.0));
 }
 "#;
@@ -1531,10 +1542,10 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
                 if (z_c < 4400.0) {
                     let ao_raw = sample_ssao_bilateral(in.uv, z_c);
                     let hdr_luma = dot(scene_hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
-                    // Taper host SSAO smoothly to 0.0 in deep shadows (`< 0.010` linear) so
-                    // already-dark crevices are not double-crushed before Vignette_Gray and
-                    // FLUTBlender Scene_Shadows (UNVERIFIED host calibration).
-                    let ao_luma_scale = smoothstep(0.010, 0.070, hdr_luma);
+                    // Taper host SSAO smoothly to 0.0 only in pitch-dark interior recesses
+                    // (`<= 0.005` linear) so outdoor shadowed rock/snow crevices (`0.015..0.070`)
+                    // receive full `AO_High` contact darkening (UNVERIFIED host calibration).
+                    let ao_luma_scale = smoothstep(0.005, 0.025, hdr_luma);
                     ao = 1.0 - (1.0 - ao_raw) * ao_luma_scale;
                 }
             }
@@ -1568,7 +1579,14 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
         // (UNVERIFIED host-fitted radial kernel; exact 0.0 delta when disabled, iGPU-gated,
         // bloom_scale <= 0, or facing away from the sun).
         if (light_shafts.sun_uv_dot_enabled.w > 0.5 && !is_vm) {
-            hdr = apply_crepuscular_light_shafts(hdr, in.uv, in.pos.xy, scene_dim, max_c);
+            hdr = apply_crepuscular_light_shafts(
+                hdr,
+                in.uv,
+                in.pos.xy,
+                scene_dim,
+                max_c,
+                ink_alpha,
+            );
         }
 
         // Stage 2: Exact BL2 pre-tonemap linear-HDR `Vignette_Gray` quadratic darkening

@@ -2144,6 +2144,9 @@ impl Bl2HudDriver {
                     state.hud_booted
                 };
                 self.set_bool(player, &format!("p1.{clip}._visible"), vis)?;
+                if clip == "health" {
+                    self.last.health_visible = Some(vis);
+                }
                 if clip == "MissionNotifications" {
                     self.last.mission_notifications_visible = Some(vis);
                 }
@@ -3264,7 +3267,11 @@ impl Bl2HudDriver {
         const BG_ALPHA: f64 = 92.0;
 
         let visible_item = if allow_visible {
-            item.filter(|it| !it.is_expired())
+            item.filter(|it| {
+                !it.is_expired()
+                    && !(it.kind == HudToastKind::AreaDiscovery
+                        && self.p1_keys.contains("WorldDiscovery"))
+            })
         } else {
             None
         };

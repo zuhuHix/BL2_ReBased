@@ -1988,6 +1988,9 @@ fn render_map_bookmarks_headless(
         &mut gpu_source,
     )?;
     renderer.configure_for_device_type(gpu.device_type);
+    if let Some(shafts) = lights.light_shafts.clone() {
+        renderer.post_process_mut().set_light_shafts(shafts);
+    }
     if !lights.dynamic_lights.is_empty() {
         renderer.set_dynamic_lights(&gpu.queue, &lights.dynamic_lights);
     }
@@ -4202,31 +4205,46 @@ fn apply_oracle_pass_mode(
             renderer.set_debug_pass_mode(ow_host::render::DebugPassMode::Final);
             renderer.set_decals_enabled(true);
             renderer.set_ink_outlines(true);
+            renderer.post_process_mut().set_light_shafts_enabled(true);
+            renderer
+                .post_process_mut()
+                .set_light_shaft_sun_direction(Some(base_lighting.sun_direction));
         }
         OraclePassKind::NoDecals => {
             renderer.set_debug_pass_mode(ow_host::render::DebugPassMode::Final);
             renderer.set_decals_enabled(false);
             renderer.set_ink_outlines(true);
+            renderer.post_process_mut().set_light_shafts_enabled(true);
+            renderer
+                .post_process_mut()
+                .set_light_shaft_sun_direction(Some(base_lighting.sun_direction));
         }
         OraclePassKind::NoOutline => {
             renderer.set_debug_pass_mode(ow_host::render::DebugPassMode::NoOutline);
             renderer.set_decals_enabled(true);
             renderer.set_ink_outlines(false);
+            renderer.post_process_mut().set_light_shafts_enabled(true);
+            renderer
+                .post_process_mut()
+                .set_light_shaft_sun_direction(Some(base_lighting.sun_direction));
         }
         OraclePassKind::NoPost => {
             renderer.set_debug_pass_mode(ow_host::render::DebugPassMode::NoPost);
             renderer.set_decals_enabled(true);
             renderer.set_ink_outlines(false);
+            renderer.post_process_mut().set_light_shafts_enabled(false);
         }
         OraclePassKind::NoFogNoPost => {
             renderer.set_debug_pass_mode(ow_host::render::DebugPassMode::NoFogNoPost);
             renderer.set_decals_enabled(true);
             renderer.set_ink_outlines(false);
+            renderer.post_process_mut().set_light_shafts_enabled(false);
         }
         OraclePassKind::NoDShadowNoFogNoPost => {
             renderer.set_debug_pass_mode(ow_host::render::DebugPassMode::NoDShadowNoFogNoPost);
             renderer.set_decals_enabled(true);
             renderer.set_ink_outlines(false);
+            renderer.post_process_mut().set_light_shafts_enabled(false);
         }
     }
 }
@@ -4407,6 +4425,9 @@ fn render_oracle_v3_map_passes_headless(
         &mut gpu_source,
     )?;
     renderer.configure_for_device_type(gpu.device_type);
+    if let Some(shafts) = lights.light_shafts.clone() {
+        renderer.post_process_mut().set_light_shafts(shafts);
+    }
     if !lights.dynamic_lights.is_empty() {
         renderer.set_dynamic_lights(&gpu.queue, &lights.dynamic_lights);
     }

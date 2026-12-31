@@ -1568,6 +1568,42 @@ fn eval_angel_vog(uv: vec2<f32>) -> vec4<f32> {
     // skin-tone bleed; `sqrt(max(..., 0.0))` converts linear sRGB fetch to perceptual brightness
     // with zero WGSL `pow(0.0, y)` hazard).
     let vid = sample_portrait_video(base_uv, flipbook_frames, flipbook_pos);
+
+    // 2b. Fast-path for real Borderlands 2 live-action Bink 2 (`KB2j`) RGBA holograms such as
+    // `VO_Ep2_Pt1_01_echo_Angel.bik` (`960x540`, `A in 0..213`): Gearbox pre-baked both the
+    // electric-blue/white LED dot-matrix portrait into `RGB` and the exact soft hair/head
+    // silhouette matte into `A`. Preserve those directly without a second mismatched LED grid
+    // or luma-thresholding that would punch holes through dark eyes/eyebrows/hair over bright
+    // daytime skies (verified visually against `ref_angel_live.png`; subtle shimmer UNVERIFIED).
+    if (video_mode > 2.5) {
+        let raw_a = clamp(vid.a, 0.0, 1.0);
+        if (raw_a <= 0.004) {
+            return vec4<f32>(0.0);
+        }
+        let max_h = max(max(u.hue.r, u.hue.g), max(u.hue.b, 0.001));
+        let h1 = clamp(u.hue.rgb / max_h, vec3<f32>(0.0), vec3<f32>(1.0));
+        let is_cyan = smoothstep(0.25, 0.45, h1.b - h1.r);
+        let vid_luma = clamp(dot(vid.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+        let tinted_alt = mix(h1 * h1 * 0.45, mix(h1, vec3<f32>(1.0), 0.72), sqrt(max(vid_luma, 0.0)));
+        // Maintain a deep cobalt floor inside Angel's opaque silhouette (`raw_a`) so her dark
+        // eyes, eyebrows, and hair remain crisp dark cobalt even over bright daytime skies.
+        let cobalt_floor = vec3<f32>(0.008, 0.048, 0.230) * raw_a;
+        let angel_rgb = max(vid.rgb * 1.18, cobalt_floor);
+        let scan_phase = uv.y * 220.0 + t * 12.0;
+        let scan_wave = 0.5 + 0.5 * sin(scan_phase);
+        let scan_mod = 1.0 - scan_amt * 0.24 * (1.0 - scan_wave);
+        let electric_shimmer = (s1.b * 0.55 + s2.b * 0.45 - 0.5) * 0.07 * static_amt;
+        let rgb = clamp(
+            mix(tinted_alt, angel_rgb, is_cyan) * clamp(scan_mod + electric_shimmer, 0.84, 1.18) * brightness,
+            vec3<f32>(0.0),
+            vec3<f32>(1.0),
+        );
+        // Scale Bink 2 alpha (`0..0.835`) gently so solid facial features reach ~0.95 opacity
+        // while keeping feathered hair wisps soft and translucent.
+        let alpha = clamp(raw_a * 1.15 * u.view_time.z * u.hue.w * alpha_scale, 0.0, 0.96);
+        return vec4<f32>(rgb, alpha);
+    }
+
     let lin_luma = clamp(dot(vid.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
     let luma = sqrt(max(lin_luma, 0.0));
 
@@ -2857,6 +2893,7 @@ pub struct AngelVogPass {
     fallback_video_view: wgpu::TextureView,
     live_video_tex: Option<(wgpu::Texture, wgpu::TextureView, u32, u32)>,
     bound_live_generation: Option<u64>,
+    live_video_has_prekeyed_alpha: bool,
     _mask_tex: wgpu::Texture,
     mask_view: wgpu::TextureView,
     _static_tex: wgpu::Texture,
@@ -3172,6 +3209,7 @@ impl AngelVogPass {
             fallback_video_view,
             live_video_tex: None,
             bound_live_generation: None,
+            live_video_has_prekeyed_alpha: false,
             _mask_tex: mask_tex,
             mask_view,
             _static_tex: static_tex,
@@ -3361,6 +3399,7 @@ impl AngelVogPass {
                         .update_video_source(true, state.active_movie());
                     return;
                 }
+                self.live_video_has_prekeyed_alpha = has_prekeyed_rgba_alpha(&frame.rgba);
                 let same_dims = self
                     .live_video_tex
                     .as_ref()
@@ -3428,6 +3467,7 @@ impl AngelVogPass {
                     .update_video_source(true, state.active_movie());
             }
             None => {
+                self.live_video_has_prekeyed_alpha = false;
                 if self.bound_live_generation.is_some() {
                     self.bound_live_generation = None;
                     self.bind_group = build_bind_group(
@@ -3475,7 +3515,11 @@ impl AngelVogPass {
         let hue = state.caller_hue();
         let mat = state.material();
         let video_mode = if state.has_live_video_frame() {
-            1.0
+            if self.live_video_has_prekeyed_alpha {
+                3.0
+            } else {
+                1.0
+            }
         } else if self.fallback_has_prekeyed_alpha {
             0.0
         } else {
@@ -3531,6 +3575,33 @@ impl AngelVogPass {
         pass.draw(0..6, 0..1);
         true
     }
+}
+
+fn has_prekeyed_rgba_alpha(rgba: &[u8]) -> bool {
+    let pixel_count = rgba.len() / 4;
+    if pixel_count == 0 {
+        return false;
+    }
+    // Strided scan (~O(4000) samples on 960x540) to detect real Bink 2 pre-keyed alpha planes
+    // (`min_a < 250 && max_a > 16`) vs opaque RGB-only frames (`all alpha == 255`).
+    let step = (pixel_count / 4096).max(1);
+    let mut min_a = 255u8;
+    let mut max_a = 0u8;
+    let mut idx = 0usize;
+    while idx < pixel_count {
+        let a = rgba[idx * 4 + 3];
+        if a < min_a {
+            min_a = a;
+        }
+        if a > max_a {
+            max_a = a;
+        }
+        if min_a < 250 && max_a > 16 {
+            return true;
+        }
+        idx += step;
+    }
+    min_a < 250 && max_a > 16
 }
 
 fn upload_decoded_tex(
@@ -4679,5 +4750,22 @@ mod tests {
 
         let errs = gpu_errors.lock().unwrap();
         assert!(errs.is_empty(), "unexpected wgpu errors: {:?}", *errs);
+    }
+
+    #[test]
+    fn has_prekeyed_rgba_alpha_distinguishes_bink2_alpha_from_opaque_rgb() {
+        assert!(!has_prekeyed_rgba_alpha(&[]));
+        // Opaque RGB-only frame (all alpha == 255) uses luma-keyed video_mode 1.0.
+        let opaque = vec![255u8; 32 * 32 * 4];
+        assert!(!has_prekeyed_rgba_alpha(&opaque));
+        // Transparent empty frame (all alpha == 0) is not pre-keyed foreground.
+        let zero = vec![0u8; 32 * 32 * 4];
+        assert!(!has_prekeyed_rgba_alpha(&zero));
+        // Bink 2 RGBA frame (0 exterior, 213 interior) uses pre-baked video_mode 3.0.
+        let mut bink2 = vec![0u8; 32 * 32 * 4];
+        for px in bink2.chunks_exact_mut(4).skip(256).take(256) {
+            px.copy_from_slice(&[30, 140, 255, 213]);
+        }
+        assert!(has_prekeyed_rgba_alpha(&bink2));
     }
 }

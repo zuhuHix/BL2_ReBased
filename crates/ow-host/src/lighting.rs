@@ -114,8 +114,10 @@ pub const DEFAULT_LIGHT_SHAFT_RADIAL_BLUR_PERCENT: f32 = 100.0;
 pub const DEFAULT_LIGHT_SHAFT_OCCLUSION_MASK_DARKNESS: f32 = 0.3;
 /// Upper safety clamp for `LightShaftSettings::occlusion_depth_range` (uu; **UNVERIFIED** host clamp).
 pub const MAX_LIGHT_SHAFT_OCCLUSION_DEPTH_RANGE: f32 = 1_000_000.0;
-/// Upper safety clamp for `LightShaftSettings::bloom_scale` (**UNVERIFIED** host clamp).
-pub const MAX_LIGHT_SHAFT_BLOOM_SCALE: f32 = 4.0;
+/// Upper safety clamp for `LightShaftSettings::bloom_scale` (`>= 5.0` so cooked
+/// `SouthernShelf_Light.upk` `DominantDirectionalLightComponent_0.BloomScale = 5.0` is preserved
+/// unclipped; **UNVERIFIED** host clamp).
+pub const MAX_LIGHT_SHAFT_BLOOM_SCALE: f32 = 8.0;
 /// Default `Bloom_ScreenBlendThreshold` multiplier (`10.0`, matching live `ORACLE-LIVE-3`
 /// `Glacial_P` / `Sanctuary_P` recorded in `docs/verification/RENDERDOC_GLACIAL_GROUND_TRUTH.md`
 /// §4.1; overridden per cooked `PostProcessVolume` when serialized).

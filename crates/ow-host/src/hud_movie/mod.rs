@@ -4755,6 +4755,7 @@ struct AppliedHudCache {
     character_visible: Option<bool>,
     skill_icon_path: Option<String>,
     health_frame: Option<u32>,
+    health_visible: Option<bool>,
     health_text: Option<String>,
     critical_health_warning: Option<bool>,
     shield_bar: Option<BarTarget>,

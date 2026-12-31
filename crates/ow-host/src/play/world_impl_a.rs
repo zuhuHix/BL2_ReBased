@@ -1942,11 +1942,14 @@ impl PlayWorld {
                 let spawned = self
                     .loot
                     .spawn_perched_weapon_pickup(pos, yaw_deg, pitch_deg, display_slot);
-                // Preserve full cooked `"Item1"` socket orientation (including roll!).
+                // Preserve full cooked `"Item1"` socket orientation (including roll!) while
+                // applying BL2's weapon-local `+90 deg` yaw alignment (`-Y` barrel -> socket `+X`,
+                // `+X` right -> socket `+Y`, matching `viewmodel.rs`) so the Basic Repeater lies
+                // cleanly inside the left compartment instead of clipping the `Y = 0` divider.
                 let [fwd, right, up] = rotator_axes(rot);
                 let basis = [
-                    [fwd[0] as f32, fwd[1] as f32, fwd[2] as f32],
                     [right[0] as f32, right[1] as f32, right[2] as f32],
+                    [-fwd[0] as f32, -fwd[1] as f32, -fwd[2] as f32],
                     [up[0] as f32, up[1] as f32, up[2] as f32],
                 ];
                 if basis.iter().flatten().all(|c| c.is_finite()) {

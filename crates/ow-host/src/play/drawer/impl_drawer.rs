@@ -775,7 +775,8 @@ impl Drawer for PlayDrawer {
             arms.set_walk_blend(snapshot.active_walk_blend);
             arms.set_reload_duration_secs(snapshot.active_reload_duration_secs);
             if let Some(slot_idx) = snapshot.active_weapon_slot {
-                arms.set_unarmed(false);
+                let has_uploaded_weapon = self.weapons.as_ref().is_some_and(|w| w.slot_count() > 0);
+                arms.set_unarmed(!has_uploaded_weapon);
                 if let Some(sync_slot) = snapshot
                     .loadout_slots_sync
                     .as_ref()
@@ -2978,8 +2979,13 @@ impl Drawer for PlayDrawer {
         )?;
         // Real BL2 `Part_VoG_Echo` screen-space Angel/Lilith hologram pass right after
         // postprocess/3D scene and right before HUD/UI overlays so Angel floats top-center cleanly
-        // behind subtitles and menus (`ref_angel_live.png`; Wave 5 P5-01 / P5-19).
+        // behind subtitles, suppressed cleanly while Pause/Status/Vendor/FastTravel menus are open
+        // (`ref_angel_live.png`, `03_real_pause_menu.png`; Wave 5 P5-01 / P5-19).
         if self.front_end_menu.is_none()
+            && self.pause_menu.is_none()
+            && self.inventory_ui.is_none()
+            && self.vendor_ui.is_none()
+            && self.fast_travel_menu.is_none()
             && !in_respawn_cinematic
             && self.boss_intro_card.is_none()
             && let Some(vog_pass) = self.angel_vog_pass.as_mut()
@@ -3592,11 +3598,11 @@ impl Drawer for PlayDrawer {
                     || self.level_up_banner.is_some()
                     || self.boss_intro_card.is_some()
                     || elemental_fx_state.is_active()
-                    || (!boss_card_active && self.hud_booted && !w14_markers.is_empty())
+                    || (!bl2_hud_ready && !boss_card_active && self.hud_booted && !w14_markers.is_empty())
                     || has_w17_hud
                 {
                     let mut wd3 = OverlayRenderer::new();
-                    if !boss_card_active && self.hud_booted && !w14_markers.is_empty() {
+                    if !bl2_hud_ready && !boss_card_active && self.hud_booted && !w14_markers.is_empty() {
                         wd3.push_world_mission_markers(size, &vp, &w14_markers);
                     }
                     if !boss_card_active && self.hud_booted {

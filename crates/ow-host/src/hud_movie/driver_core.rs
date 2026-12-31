@@ -1685,9 +1685,13 @@ impl Bl2HudDriver {
         // 1. Character frame MUST come first so `p1.character.cooldown` exists on frames 2..=6.
         //    Gate BL2's Action Skill icon until Level 5: below Level 5, hide `p1.character` and
         //    hold frame `1` (`"none"`) so the green Siren icon does not glow READY at Level 1.
+        //    Also hide the bottom-left health/shield/action-skill cluster during FFYL (`Downed` /
+        //    `BleedingOut`, verified in `local/realgame/full_parity_ref/11_real_ffyl.png`).
+        let is_injured_down = matches!(state.down_phase, DownPhase::Downed | DownPhase::BleedingOut);
         let skill_unlocked = state.level >= HUD_ACTION_SKILL_UNLOCK_LEVEL;
         let effective_char_frame = if skill_unlocked { char_frame } else { 1 };
-        let char_visible = state.hud_booted && skill_unlocked && !health_bootup_in_flight;
+        let char_visible =
+            state.hud_booted && skill_unlocked && !health_bootup_in_flight && !is_injured_down;
         if self.p1_keys.contains("character") && self.last.character_visible != Some(char_visible) {
             self.set_bool(player, "p1.character._visible", char_visible)?;
             self.last.character_visible = Some(char_visible);
@@ -1722,6 +1726,11 @@ impl Bl2HudDriver {
         //    frames `1..=99` and pulsing `p1.health.flash` + keeping transient animation stepping
         //    active while `health_frac <= 0.25` lights up the red warning triangle cleanly
         //    (matching `ref_01.png` / `ref_angel_live.png`; threshold **UNVERIFIED** native).
+        let health_visible = state.hud_booted && !health_bootup_in_flight && !is_injured_down;
+        if self.p1_keys.contains("health") && self.last.health_visible != Some(health_visible) {
+            self.set_bool(player, "p1.health._visible", health_visible)?;
+            self.last.health_visible = Some(health_visible);
+        }
         let hp_fill = if state.max_health.is_finite() && state.max_health > 0.0 {
             state.health / state.max_health
         } else {
@@ -1766,7 +1775,8 @@ impl Bl2HudDriver {
             ),
             _ => (BarTarget::Label("none"), None, false),
         };
-        let sh_visible = state.hud_booted && sh_equipped && !health_bootup_in_flight;
+        let sh_visible =
+            state.hud_booted && sh_equipped && !health_bootup_in_flight && !is_injured_down;
         if self.p1_keys.contains("shield") && self.last.shield_visible != Some(sh_visible) {
             self.set_bool(player, "p1.shield._visible", sh_visible)?;
             self.last.shield_visible = Some(sh_visible);

@@ -2268,7 +2268,7 @@ impl PlayDrawer {
         if !vw.is_finite() || !vh.is_finite() || vw <= 0.0 || vh <= 0.0 {
             return;
         }
-        if low_health_pulse.is_finite() && low_health_pulse > 0.0 {
+        if !bl2_hud_ready && low_health_pulse.is_finite() && low_health_pulse > 0.0 {
             let p = low_health_pulse.clamp(0.0, 1.0);
             let alpha = (p * 56.0).round().clamp(1.0, 64.0) as u8;
             let strip_px = (6.0 * layout.scale).clamp(2.0, 18.0) as f32;
@@ -6311,8 +6311,13 @@ impl PlayDrawer {
                         cooked.as_deref(),
                     )?;
                     // Real BL2 `Part_VoG_Echo` screen-space Angel/Lilith hologram pass right after
-                    // postprocess/3D scene and right before HUD/UI overlays (Wave 5 P5-01 / P5-19).
+                    // postprocess/3D scene and right before HUD/UI overlays, suppressed cleanly
+                    // while Pause/Status/Vendor/FastTravel menus are open (Wave 5 P5-01 / P5-19).
                     if front_end_menu.is_none()
+                        && self.pause_menu.is_none()
+                        && inventory_ui.is_none()
+                        && self.vendor_ui.is_none()
+                        && self.fast_travel_menu.is_none()
                         && !in_respawn_cinematic
                         && !boss_intro_active_for_shot
                         && let Some(vog_pass) = angel_vog_pass.as_mut()
@@ -6672,7 +6677,7 @@ impl PlayDrawer {
                 wd3.push_hitmarker_with_kind(size, hm, hm_kind);
             }
             let w14_markers = self.active_world_mission_markers();
-            if !boss_card_active && self.hud_booted && !w14_markers.is_empty() {
+            if !bl2_hud_ready && !boss_card_active && self.hud_booted && !w14_markers.is_empty() {
                 wd3.push_world_mission_markers(size, &vp, &w14_markers);
             }
             if !bl2_hud_ready && !boss_card_active && !self.directional_damage.is_empty() {
