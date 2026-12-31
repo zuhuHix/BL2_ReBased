@@ -5039,6 +5039,32 @@ impl MaterialLibrary {
             }
         }
 
+        // Ensure broadened diffuse parameters (such as `"Diffuse and Specular"` on `Mat_HealthVial`,
+        // where diffuse RGB and specular mask in A share one texture) populate `diffuse` when
+        // `CHANNEL_NAMES` didn't already capture them.
+        if diffuse.is_empty() {
+            let mut extra_diff: Vec<(i32, String)> = named_textures
+                .iter()
+                .filter_map(|(key, path)| {
+                    if is_stub_texture(path) || is_non_diffuse_texture(path) {
+                        return None;
+                    }
+                    let prio = diffuse_parameter_priority(key)?;
+                    Some((prio, path.clone()))
+                })
+                .collect();
+            extra_diff.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            for (prio, path) in extra_diff {
+                if !diffuse.iter().any(|c| c.path == path) {
+                    diffuse.push(DiffuseCandidate {
+                        path,
+                        priority: prio,
+                        stub: false,
+                    });
+                }
+            }
+        }
+
         // Ensure standard normal parameter names (`p_Normal`, `Normal`, `NormalMap`, `Normal_Map`, etc.) appear in
         // `normal` candidates even if a cooked instance didn't match earlier alias passes.
         for key in SKINNED_NORMAL_PARAMS {
@@ -6230,9 +6256,12 @@ impl Reader<'_> {
             .is_some()
         {
             // `Mat_VolumetricEnvironment` is cooked `BLEND_Translucent` with opaque DXT1 `Round_Sphere_Dif`
-            // (border_max_rgb == 0, white center); approximating it as `Blend::Additive` renders a soft tinted
-            // glow halo driven by cooked `Color` / `Opacity` / `Brightness` with zero hard quad edges (UNVERIFIED).
-            info.blend = Blend::Additive;
+            // (border_max_rgb == 0, white center). When a real compiled SM3 shader is attached, keep its
+            // cooked `Blend::Translucent` (`ALPHA_BLENDING`) so `sm3_runtime` honors `oC0.a` fade opacity
+            // instead of running the translucent SM3 shader under `One + One` additive (which blew out
+            // Glacial_P's Dropship spotlight cones into a solid cream-white arch). Only approximate as
+            // `Blend::Additive` on the pre-SM3 fallback path when no SM3 shader GUID is present (UNVERIFIED).
+            info.blend = volumetric_env_effective_blend(&info);
             info.diffuse = diffuse_source_for_with_chain(
                 path,
                 material,
@@ -7693,6 +7722,18 @@ fn is_no_draw_material(info: &MaterialInfo) -> bool {
         && info.cooked_textures.is_empty()
 }
 
+/// Effective blend mode for [`VOLUMETRIC_ENV_MASTER`] (`Mat_VolumetricEnvironment`): preserves the
+/// cooked `Blend::Translucent` when a live SM3 shader GUID is attached (so `sm3_runtime` runs with
+/// `ALPHA_BLENDING` honoring `oC0.a`), and falls back to `Blend::Additive` only on the pre-SM3 path
+/// where opaque DXT1 `Round_Sphere_Dif` has no alpha channel (`UNVERIFIED`).
+pub fn volumetric_env_effective_blend(info: &MaterialInfo) -> Blend {
+    if info.sm3_material_id.is_some() || info.sm3_base_material_id.is_some() {
+        info.blend
+    } else {
+        Blend::Additive
+    }
+}
+
 /// Whether `info`'s base material is [`VOLUMETRIC_ENV_MASTER`].
 fn is_volumetric_env_material(info: &MaterialInfo) -> bool {
     info.base
@@ -8983,6 +9024,15 @@ pub fn is_non_diffuse_parameter(name: &str) -> bool {
         return true;
     }
     let lower = name.to_ascii_lowercase();
+    // Combined diffuse+specular parameters (e.g. `"Diffuse and Specular"` on `Mat_HealthVial`,
+    // packing diffuse RGB + specular mask in A) are diffuse albedo textures, not pure specular maps.
+    if (lower.contains("diffuse") || lower.contains("albedo"))
+        && !["normal", "bump", "mask", "emissive", "glow", "lightmap", "shadowmap", "cubemap"]
+            .iter()
+            .any(|sub| lower.contains(sub))
+    {
+        return false;
+    }
     if [
         "normal",
         "bump",
@@ -11975,5 +12025,29 @@ mod w8_4_exact_master_material_tests {
         assert!(scene::is_texture_class("Engine.Texture2D"));
         assert!(!scene::is_texture_class("Engine.Material"));
         assert!(!scene::is_texture_class("Engine.TextureCube"));
+    }
+
+    #[test]
+    fn wave7_volumetric_env_preserves_translucent_blend_when_sm3_present() {
+        let mut no_sm3 = MaterialInfo::empty();
+        no_sm3.base = Some(VOLUMETRIC_ENV_MASTER.into());
+        no_sm3.blend = Blend::Translucent;
+        assert_eq!(volumetric_env_effective_blend(&no_sm3), Blend::Additive);
+
+        let mut with_sm3 = no_sm3.clone();
+        with_sm3.sm3_base_material_id = Some([0xAB; 16]);
+        assert_eq!(volumetric_env_effective_blend(&with_sm3), Blend::Translucent);
+    }
+
+    #[test]
+    fn wave7_diffuse_and_specular_parameter_resolves_as_diffuse_albedo() {
+        assert!(!is_non_diffuse_parameter("Diffuse and Specular"));
+        assert_eq!(diffuse_parameter_priority("Diffuse and Specular"), Some(60));
+        // Pure specular / normal / mask parameters remain strictly rejected.
+        assert!(is_non_diffuse_parameter("Specular"));
+        assert!(is_non_diffuse_parameter("p_Specular"));
+        assert!(is_non_diffuse_parameter("Normal"));
+        assert!(is_non_diffuse_parameter("Masks"));
+        assert_eq!(diffuse_parameter_priority("Specular"), None);
     }
 }
