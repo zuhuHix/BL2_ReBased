@@ -1589,6 +1589,7 @@ fn bug5_dialog_queue_rejects_duplicate_in_flight_queued_and_recent_replay_events
             is_echo: false,
             priority: prio,
             fallback_duration_sec: 2.0,
+            ..Default::default()
         }
     };
 

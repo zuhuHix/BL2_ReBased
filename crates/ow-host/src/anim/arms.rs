@@ -132,11 +132,14 @@ pub const MAX_CONTINUOUS_FRAME_DT_SECS: f64 = 0.1;
 /// cleanly shadowing Maya's hands and gun indoors (**UNVERIFIED** host calibration).
 pub const VIEWMODEL_EYE_SHADOW_BIAS_MIN: f32 = 0.0015;
 /// Minimum (most-negative) camera-space weapon feel pitch (radians) permitted when native
-/// `Hands_Siren` clips are active outside ADS. Because [`ArmsLayer::compute_placement_for_pose`]
-/// pivots rotational feel around `R_Weapon_Bone` (`~33 uu` ahead of `L_Upperarm`/`R_Upperarm`),
-/// large downward weapon pitches (`< -0.10 rad` without ADS) lever both shoulder caps upward into
-/// the camera frustum (**UNVERIFIED** host framing guard).
+/// `Hands_Siren` clips are active outside ADS (**UNVERIFIED** host framing guard).
 pub const NATIVE_ARMS_MIN_NON_ADS_FEEL_PITCH_RAD: f32 = -0.10;
+/// Maximum absolute camera-space weapon feel yaw (radians) permitted when native `Hands_Siren`
+/// clips are active outside ADS (**UNVERIFIED** host framing guard).
+pub const NATIVE_ARMS_MAX_NON_ADS_FEEL_YAW_RAD: f32 = 0.08;
+/// Maximum absolute camera-space weapon feel roll (radians) permitted when native `Hands_Siren`
+/// clips are active outside ADS (**UNVERIFIED** host framing guard).
+pub const NATIVE_ARMS_MAX_NON_ADS_FEEL_ROLL_RAD: f32 = 0.08;
 
 /// Computes an eye-anchored directional shadow `(shadow_view_proj, shadow_params)` pair for
 /// first-person viewmodels (`ArmsLayer` and `LoadoutVisuals`) so viewmodel projection-depth
@@ -369,19 +372,23 @@ pub fn viewmodel_projection_matrix(size: (u32, u32), vfov_deg: f32) -> Option<Ma
 }
 
 /// Builds the foreground viewmodel reverse-Z infinite-far projection [`Mat4`] from a **horizontal**
-/// `FirstPersonMeshFOV` (`hfov_deg`, e.g. `45.0°` HFOV -> `26.2313°` VFOV at 16:9 via
-/// `crate::play::vertical_fov_deg_for_render`, matching Wave 5 and live BL2 `ref_pistol_hip_baseline.png` /
-/// `ref_pistol_sprint.png` framing with zero visible forearm/shoulder; direct projection matrix **UNVERIFIED**)
-/// with the [`ARMS_NEAR`] (`1.0 uu`) near plane.
+/// `FirstPersonMeshFOV` (`hfov_deg`, e.g. `45.0°` HFOV -> `26.2313°` VFOV at 16:9, `28.9403°` VFOV
+/// at 16:10 via true `1.0 / aspect` conversion so non-16:9 displays such as 1920x1200 do not zoom
+/// the weapon larger horizontally; direct projection matrix **UNVERIFIED**) with the [`ARMS_NEAR`]
+/// (`1.0 uu`) near plane.
 ///
 /// Returns `None` for zero viewport dimensions or non-finite `hfov_deg`.
 pub fn viewmodel_projection_matrix_hfov(size: (u32, u32), hfov_deg: f32) -> Option<Mat4> {
     if size.0 == 0 || size.1 == 0 || !hfov_deg.is_finite() {
         return None;
     }
-    let aspect = size.0 as f32 / size.1 as f32;
+    let aspect_f64 = f64::from(size.0) / f64::from(size.1);
+    let aspect = aspect_f64 as f32;
     let clamped_hfov = f64::from(hfov_deg.clamp(10.0, 120.0));
-    let vfov_deg = crate::play::vertical_fov_deg_for_render(clamped_hfov) as f32;
+    let half = clamped_hfov.to_radians() * 0.5;
+    let vfov_deg = (2.0 * ow_core::num::atan_f64(ow_core::num::tan_f64(half) / aspect_f64))
+        .to_degrees()
+        .clamp(10.0, 120.0) as f32;
     crate::frame::perspective_reverse_z_infinite(vfov_deg, aspect, ARMS_NEAR)
 }
 
@@ -496,19 +503,18 @@ pub fn arms_origin_offset_for_weapon(
     ]
 }
 
-/// Camera-space forward (`+X`) pull in uu at mid-reload (`reload_frac == 0.5`) so Maya's left mag-swap hand
-/// and tilted weapon stay framed inside the viewport during [`ArmsAction::Reload`]
-/// (**UNVERIFIED** host framing calibration).
-pub const RELOAD_FRAMING_LIFT_FORWARD_UU: f32 = 2.0;
+/// Camera-space forward (`+X`) pull in uu at mid-reload (`0.0` — real BL2 applies zero camera lift
+/// during reload because native `Reload_*` clips already frame the tilted weapon and magazine swap
+/// at `PlayerViewOffset`; **UNVERIFIED** live reload camera check).
+pub const RELOAD_FRAMING_LIFT_FORWARD_UU: f32 = 0.0;
 
-/// Camera-space upward (`+Z`) lift in uu at mid-reload (`reload_frac == 0.5`) so Maya's left mag-swap hand
-/// does not dip below the bottom screen edge during [`ArmsAction::Reload`]
-/// (**UNVERIFIED** host framing calibration).
-pub const RELOAD_FRAMING_LIFT_UP_UU: f32 = 4.8;
+/// Camera-space upward (`+Z`) lift in uu at mid-reload (`0.0` — real BL2 applies zero camera lift
+/// during reload; the previous `+4.8 uu` lift intruded `L_Upperarm` ~172 px upward into the
+/// viewport during `Reload_Dahl`; **UNVERIFIED** live reload camera check).
+pub const RELOAD_FRAMING_LIFT_UP_UU: f32 = 0.0;
 
-/// Computes the smooth camera-space framing lift `[dx_fwd, dy_right, dz_up]` uu applied ONLY while
-/// [`ArmsAction::Reload`] is active (`sin(pi * reload_frac)` envelope: exact `[0.0; 3]` at `0.0`, `1.0`,
-/// out-of-range, and non-finite inputs, peaking mid-reload at `[+2.0, 0.0, +4.8]` uu;
+/// Computes the camera-space framing lift `[dx_fwd, dy_right, dz_up]` uu during [`ArmsAction::Reload`]
+/// (zero `[0.0; 3]` since native BL2 `Reload_*` clips already frame the weapon at `PlayerViewOffset`;
 /// **UNVERIFIED** host framing calibration).
 pub fn reload_framing_lift_offset(reload_frac: f32) -> [f32; 3] {
     if !reload_frac.is_finite() || reload_frac <= 0.0 || reload_frac >= 1.0 {
@@ -1064,13 +1070,6 @@ impl NativeHandsExtendedClips {
 const NATIVE_RELOAD_MIN_RATE: f64 = 0.25;
 const NATIVE_RELOAD_MAX_RATE: f64 = 4.0;
 
-/// Fraction of cooked resting `R_Weapon_Bone` yaw/pitch cant removed in hipfire before roll leveling
-/// (`0.95` keeps hipfire/running barrels aimed cleanly forward without leftward cant; **UNVERIFIED** host calibration).
-const HIP_WEAPON_STRAIGHTEN_WEIGHT: f64 = 0.95;
-/// Fraction blended from `q_hip_aim` toward full yaw+pitch+roll leveling `q_full` in hipfire (`0.90` removes 90%
-/// of static weapon roll cant so guns sit level while standing and running; full ADS `ads_blend == 1.0` removes
-/// 100% of yaw, pitch, and roll; **UNVERIFIED** host calibration).
-const HIP_WEAPON_ROLL_LEVEL_WEIGHT: f64 = 0.90;
 /// Fallback camera-space weapon grip pivot `[x_fwd, y_right, z_up]` uu when `weapon_socket_in_camera_space` is
 /// unavailable (e.g., socketless synthetic rigs; **UNVERIFIED** host calibration).
 const FALLBACK_FEEL_PIVOT_CAM_UU: [f64; 3] = [24.0, 0.0, -8.0];
@@ -1120,21 +1119,6 @@ fn quat_from_rows_shortest(rows: [[f64; 3]; 3]) -> Option<Quat> {
     };
     let q = quat_norm(raw)?;
     Some(if q[3] < 0.0 { q.map(|c| -c) } else { q })
-}
-
-/// Shortest-arc unit quaternion rotating unit vector `from` onto camera forward `[1, 0, 0]` (pure yaw + pitch,
-/// zero roll component).
-fn quat_from_to_forward(from: [f64; 3]) -> Option<Quat> {
-    let d = from[0].clamp(-1.0, 1.0);
-    if d > 0.999_999_9 {
-        return Some([0.0, 0.0, 0.0, 1.0]);
-    }
-    if d < 0.5 {
-        return None;
-    }
-    let c = v3_cross(from, [1.0, 0.0, 0.0]);
-    let q = quat_norm([c[0], c[1], c[2], 1.0 + d])?;
-    Some(if q[3] < 0.0 { q.map(|v| -v) } else { q })
 }
 
 fn clip_duration_secs(clip: &BoundClip) -> f64 {
@@ -1986,11 +1970,6 @@ impl Arms {
         ) {
             (Some(iw), Some(sw)) => (iw, sw),
             _ => {
-                let idle_cam = idle_pose.model.get(self.camera_bone)?;
-                let sight_cam = sight_pose.model.get(self.camera_bone)?;
-                if !(idle_cam.is_finite() && sight_cam.is_finite()) {
-                    return None;
-                }
                 let bone_idx = self
                     .weapon_socket
                     .as_ref()
@@ -2000,10 +1979,27 @@ impl Arms {
                             .iter()
                             .find_map(|name| self.mesh.bone_index(name))
                     })?;
-                (
-                    idle_pose.model.get(bone_idx)?.then(&rigid_inverse(idle_cam)),
-                    sight_pose.model.get(bone_idx)?.then(&rigid_inverse(sight_cam)),
-                )
+                if self.has_native_clips() && !self.unarmed {
+                    let bind_cam = self.skeleton.bind_model.get(self.camera_bone)?;
+                    if !bind_cam.is_finite() {
+                        return None;
+                    }
+                    let inv_bind = rigid_inverse(bind_cam);
+                    (
+                        idle_pose.model.get(bone_idx)?.then(&inv_bind),
+                        sight_pose.model.get(bone_idx)?.then(&inv_bind),
+                    )
+                } else {
+                    let idle_cam = idle_pose.model.get(self.camera_bone)?;
+                    let sight_cam = sight_pose.model.get(self.camera_bone)?;
+                    if !(idle_cam.is_finite() && sight_cam.is_finite()) {
+                        return None;
+                    }
+                    (
+                        idle_pose.model.get(bone_idx)?.then(&rigid_inverse(idle_cam)),
+                        sight_pose.model.get(bone_idx)?.then(&rigid_inverse(sight_cam)),
+                    )
+                }
             }
         };
         if !(idle_w.is_finite() && sight_w.is_finite()) {
@@ -2017,21 +2013,28 @@ impl Arms {
         delta.iter().all(|c| c.is_finite()).then_some(delta)
     }
 
-    /// Evaluates the weapon attachment socket (`Weapon` on `R_Weapon_Bone`) in camera space for `pose` when the
-    /// `Camera` bone is placed at the origin with identity orientation (`None` when the camera or weapon bone is
-    /// absent or non-finite).
+    /// Evaluates the weapon attachment socket (`Weapon` on `R_Weapon_Bone`) in camera space (before adding
+    /// `PlayerViewOffset + CAMERA_BONE_OFFSET_UU`) for `pose`:
+    /// - Weapon-equipped native clips (`has_native_clips() && !unarmed`): anchored via the static bind-pose
+    ///   `rigid_inverse(skeleton.bind_model[Camera])` so `Hands_Siren`'s character-space root (`Z = -167 uu`
+    ///   below eye) maps cleanly to eye height WITHOUT counter-rotating when clips animate the `Camera` bone.
+    /// - Unarmed / procedural / legacy PSA clips: relative to the per-frame posed `Camera` bone via `rigid_inverse(cam)`.
     pub fn weapon_socket_in_camera_space(&self, pose: &Pose) -> Option<Affine> {
-        let cam = pose.model.get(self.camera_bone)?;
+        let cam = if self.has_native_clips() && !self.unarmed {
+            self.skeleton.bind_model.get(self.camera_bone)?
+        } else {
+            pose.model.get(self.camera_bone)?
+        };
         if !cam.is_finite() {
             return None;
         }
-        let inv_cam = rigid_inverse(cam);
+        let base_cam = rigid_inverse(cam);
         if let Some(socket) = self.weapon_socket.as_ref() {
             let relative = socket.placement();
             if let Some(local) = socket_world_affine(
                 &self.skeleton,
                 pose,
-                &inv_cam,
+                &base_cam,
                 &socket.bone_name,
                 &relative,
             ) {
@@ -2039,7 +2042,7 @@ impl Arms {
             }
             for bone in WEAPON_ATTACH_BONES {
                 if let Some(local) =
-                    socket_world_affine(&self.skeleton, pose, &inv_cam, bone, &relative)
+                    socket_world_affine(&self.skeleton, pose, &base_cam, bone, &relative)
                 {
                     return Some(local);
                 }
@@ -2053,7 +2056,7 @@ impl Arms {
         };
         for bone in WEAPON_ATTACH_BONES {
             if let Some(local) =
-                socket_world_affine(&self.skeleton, pose, &inv_cam, bone, &fallback_local)
+                socket_world_affine(&self.skeleton, pose, &base_cam, bone, &fallback_local)
             {
                 return Some(local);
             }
@@ -2087,11 +2090,10 @@ impl Arms {
         }
     }
 
-    /// Computes a rigid camera-space rotation pivoted around the resting weapon origin that corrects the cooked
-    /// `R_Weapon_Bone` static cant measured in `GD_Siren_Streaming_SF.upk` (Pistol `-3.85°` yaw / `+3.51°` pitch,
-    /// SMG `-2.84°` / `+2.56°`, Launcher `-3.23°` / `+2.30°`, AR/Shotgun/Sniper `+2.75°` roll):
-    /// - Hipfire (`ads_blend == 0.0`): removes static yaw/pitch bias and blends `70%` toward `q_full` (yaw + pitch +
-    ///   roll leveling) so guns sit straight and level while standing and running.
+    /// Computes a rigid camera-space rotation pivoted around the resting weapon origin that aligns the cooked
+    /// `R_Weapon_Bone` cant ONLY as `ads_blend` blends into ADS:
+    /// - Hipfire (`ads_blend <= 1e-4`): returns `None` so native `Hands_Siren` preserves BL2's authentic
+    ///   cooked hipfire cant and never levers `L_Upperarm` upward from `R_Weapon_Bone`.
     /// - Full ADS (`ads_blend == 1.0`): samples the active ADS clip (including `Sight_Walk_F` when moving) and
     ///   removes `100%` of yaw, pitch, and roll so weapon barrel `-Y` aligns straight down camera `+X` (`< 0.1°`).
     /// - Reload/Equip/Melee/Phaselock: fades smoothly to identity (`None`) via [`Arms::alignment_action_fade`].
@@ -2100,12 +2102,8 @@ impl Arms {
         if self.unarmed || !self.has_native_clips() {
             return None;
         }
-        // When an armed native `Sprint` clip is actively driving the hands (`ORACLE-LIVE-2` `Hands_Siren.Sprint`),
-        // do not fight its upright barrel carry posture with hipfire horizontal barrel straightening.
-        if self.sprinting
-            && self.ads_blend <= 1e-4
-            && self.native_extended_clips.sprint_for(self.weapon_family).is_some()
-        {
+        let ads = f64::from(self.ads_blend.clamp(0.0, 1.0));
+        if ads <= 1e-4 {
             return None;
         }
         let fade = self.alignment_action_fade();
@@ -2115,10 +2113,9 @@ impl Arms {
         let native = self.native_clips.as_ref()?;
         let idle = native.idle_for(self.weapon_family)?;
         let hip_locals = self.skeleton.sample(idle, 0.0, Wrap::Clamp).ok()?.locals;
-        let ads = f64::from(self.ads_blend.clamp(0.0, 1.0));
         let walk_w = f64::from(self.walk_blend.clamp(0.0, 1.0));
-        let ref_locals = if ads > 1e-4
-            && let Some(sight_idle) = self.native_extended_clips.sight_idle_for(self.weapon_family)
+        let ref_locals = if let Some(sight_idle) =
+            self.native_extended_clips.sight_idle_for(self.weapon_family)
         {
             let mut sight_locals = self
                 .skeleton
@@ -2166,18 +2163,15 @@ impl Arms {
             return None;
         }
 
-        // Row-vector matrix mapping (f_cur, r_ortho, u_ortho) -> (+X, +Y, +Z).
+        // Row-vector matrix mapping (f_cur, r_ortho, u_ortho) -> (+X, +Y, +Z), blended strictly by `ads`.
         let rows_full = [
             [f_cur[0], r_ortho[0], u_ortho[0]],
             [f_cur[1], r_ortho[1], u_ortho[1]],
             [f_cur[2], r_ortho[2], u_ortho[2]],
         ];
         let q_full = quat_from_rows_shortest(rows_full)?;
-        let q_aim = quat_from_to_forward(f_cur)?;
         let q_id = [0.0, 0.0, 0.0, 1.0];
-        let q_hip_aim = nlerp(q_id, q_aim, HIP_WEAPON_STRAIGHTEN_WEIGHT)?;
-        let q_hip = nlerp(q_hip_aim, q_full, HIP_WEAPON_ROLL_LEVEL_WEIGHT)?;
-        let q_stance = nlerp(q_hip, q_full, ads)?;
+        let q_stance = nlerp(q_id, q_full, ads)?;
         let q_final = nlerp(q_id, q_stance, fade)?;
 
         // Fast-path identity when resting weapon bone already points straight ahead.
@@ -3652,12 +3646,12 @@ impl ArmsLayer {
         )
     }
 
-    /// Smooth camera-space framing lift `[dx_fwd, dy_right, dz_up]` uu applied ONLY while armed and actively
-    /// playing [`ArmsAction::Reload`] (`[0.0; 3]` otherwise; attenuated smoothly by `1.0 - ads_blend` so
-    /// mid-reload upward lift never double-stacks with residual ADS lift to expose shoulder caps;
+    /// Smooth camera-space framing lift `[dx_fwd, dy_right, dz_up]` uu during [`ArmsAction::Reload`]
+    /// (zero `[0.0; 3]` on native `Hands_Siren` clips and when unarmed because BL2's cooked `Reload_*`
+    /// clips already frame the tilted weapon and magazine swap at `PlayerViewOffset`;
     /// **UNVERIFIED** host framing calibration).
     pub fn active_reload_framing_lift(&self) -> [f32; 3] {
-        if self.arms.is_unarmed() {
+        if self.arms.is_unarmed() || self.arms.has_native_clips() {
             return [0.0; 3];
         }
         let ads_damp = (1.0 - self.arms.ads_blend()).clamp(0.0, 1.0);
@@ -3704,17 +3698,27 @@ impl ArmsLayer {
             && matches!(self.arms.action(), ArmsAction::Idle | ArmsAction::Fire)
     }
 
-    /// Sanitizes rotational feel `[pitch, yaw, roll]_rad`, clamping extreme downward weapon pitch
-    /// to [`NATIVE_ARMS_MIN_NON_ADS_FEEL_PITCH_RAD`] (`-0.10 rad`) whenever native `Hands_Siren`
-    /// clips are active outside ADS so `R_Weapon_Bone`-pivoted rotation cannot lever
-    /// `L_Upperarm`/`R_Upperarm` upward into the viewport (**UNVERIFIED** host framing guard).
+    /// Sanitizes rotational feel `[pitch, yaw, roll]_rad`, tightly clamping non-ADS feel rotation
+    /// (`pitch >= -0.10`, `|yaw| <= 0.08`, `|roll| <= 0.08` rad) whenever native `Hands_Siren`
+    /// clips are active outside ADS so residual kick/sway can never lever `L_Upperarm`/`R_Upperarm`
+    /// into the viewport (**UNVERIFIED** host framing guard).
     fn guarded_feel_rot(&self, rot: [f32; 3]) -> [f32; 3] {
         let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
         let mut pitch = clean(rot[0]);
+        let mut yaw = clean(rot[1]);
+        let mut roll = clean(rot[2]);
         if self.arms.has_native_clips() && !self.is_ads_driven_for_feel() {
             pitch = pitch.max(NATIVE_ARMS_MIN_NON_ADS_FEEL_PITCH_RAD);
+            yaw = yaw.clamp(
+                -NATIVE_ARMS_MAX_NON_ADS_FEEL_YAW_RAD,
+                NATIVE_ARMS_MAX_NON_ADS_FEEL_YAW_RAD,
+            );
+            roll = roll.clamp(
+                -NATIVE_ARMS_MAX_NON_ADS_FEEL_ROLL_RAD,
+                NATIVE_ARMS_MAX_NON_ADS_FEEL_ROLL_RAD,
+            );
         }
-        [pitch, clean(rot[1]), clean(rot[2])]
+        [pitch, yaw, roll]
     }
 
     /// Retained viewmodel look-lead sway accessor for API compatibility (`PlayWorld` owns the single active
@@ -4345,19 +4349,32 @@ impl ArmsLayer {
     }
 
     /// Computes the world placement [`Affine`] for `pose` seen from `view`, applying:
-    /// 1. `PlayerViewOffset + CAMERA_BONE_OFFSET_UU` (blending out per-manufacturer lateral/vertical deltas toward
-    ///    the family baseline as `ads_blend -> 1.0` so all 33 weapon types center onto `Y = 0` in ADS),
-    /// 2. rigid weapon-origin-pivoted yaw/pitch/roll straightening from [`Arms::weapon_alignment_camera_affine`]
-    ///    (eliminating cooked leftward yaw cant in hipfire and aligning barrel straight along `+X` in ADS with zero
-    ///    hand detachment, fading cleanly to identity during Reload/Equip/Melee/Phaselock),
-    /// 3. `self.feel_offset` (PlayWorld's single ADS-damped sway/bob/kick/sprint + locked-rig ADS centering / melee /
-    ///    grenade offset).
+    /// 1. For weapon-equipped native `Hands_Siren` clips (`has_native_clips() && !is_unarmed()`):
+    ///    static bind-pose anchor `rigid_inverse(skeleton.bind_model[Camera])` + `PlayerViewOffset +
+    ///    CAMERA_BONE_OFFSET_UU`, which equals BL2's exact constant mesh-to-eye offset `[+40, 0, -167] +
+    ///    PlayerViewOffset` (`Root_cam_local = [55, 4, -165]`, `Translation_cam_local = PlayerViewOffset`,
+    ///    `Rotation = view.rotation` confirmed in `sprint_viewmodel_truth.json`), WITHOUT per-frame
+    ///    `rigid_inverse(pose.model[Camera])` counter-rotating the 47-bone skeleton whenever `Reload_Dahl`,
+    ///    `Sprint`, `Melee`, or `Phase_Lock_Lift` animates the `Camera` bone. Unarmed (`ClaptrapIntro`),
+    ///    procedural, and legacy PSA clips keep per-frame `rigid_inverse(pose.model[Camera])`.
+    /// 2. ADS-only weapon-origin-pivoted straightening from [`Arms::weapon_alignment_camera_affine`]
+    ///    (identity in hipfire so BL2's authentic cant is preserved; 100% aligned along `+X` in ADS
+    ///    with zero hand detachment).
+    /// 3. `self.feel_offset` (pivoted around camera origin `[0, 0, 0]` outside ADS on native arms so
+    ///    residual kick/sway never levers `L_Upperarm`/`R_Upperarm` upward; weapon-pivoted in ADS for
+    ///    coaxial sight centering).
     ///
     /// **UNVERIFIED** host calibration (`AGENTS.md` rule 7).
     pub fn compute_placement_for_pose(&self, pose: &Pose, view: &ViewPose) -> Option<Affine> {
-        let cam = pose.model.get(self.arms.camera_bone)?;
         let eye = Placement::new(view.eye, view.rotation, 1.0, [1.0; 3]).affine()?;
-        let base_placement = rigid_inverse(cam).then(&eye);
+        let direct_native_armed = self.arms.has_native_clips() && !self.arms.is_unarmed();
+        let cam = if direct_native_armed {
+            self.arms.skeleton.bind_model.get(self.arms.camera_bone)?
+        } else {
+            pose.model.get(self.arms.camera_bone)?
+        };
+        let base_cam = rigid_inverse(cam);
+        let base_placement = base_cam.then(&eye);
         if !base_placement.is_finite() {
             return None;
         }
@@ -4396,7 +4413,7 @@ impl ArmsLayer {
             return Some(base_placement);
         }
 
-        let mut cam_space = rigid_inverse(cam);
+        let mut cam_space = base_cam;
         if has_origin {
             let origin_aff = Affine {
                 rows: Affine::IDENTITY.rows,
@@ -4412,10 +4429,10 @@ impl ArmsLayer {
             && feel_rot.iter().all(|c| c.is_finite())
         {
             let has_feel_rot = feel_rot.iter().any(|&a| a.abs() > 1e-6);
-            let feel_aff = if has_feel_rot {
+            let pivot_on_weapon = !self.arms.has_native_clips() || self.is_ads_driven_for_feel();
+            let feel_aff = if has_feel_rot && pivot_on_weapon {
                 // Pivot rotational feel around the weapon's bone/socket in camera space (or fallback grip origin)
-                // so walk/sprint/recoil yaw & roll rotate in place without swinging diagonally across the screen
-                // (**UNVERIFIED** host calibration).
+                // during ADS coaxial alignment or on procedural/legacy rigs (**UNVERIFIED** host calibration).
                 let pivot = self
                     .arms
                     .weapon_socket_in_camera_space(pose)
@@ -4449,7 +4466,9 @@ impl ArmsLayer {
                 };
                 to_pivot.then(&rot_only).then(&from_pivot)
             } else {
-                feel_local_affine(self.feel_offset.0, [0.0; 3])
+                // Non-ADS native arms (and zero-rotation feel): pivot around camera/origin `[0, 0, 0]`
+                // so residual kick/sway never levers L_Upperarm/R_Upperarm upward from 44 uu forward.
+                feel_local_affine(self.feel_offset.0, feel_rot)
             };
             cam_space = cam_space.then(&feel_aff);
         }
@@ -5976,7 +5995,8 @@ mod phaselock_arms_tests {
             sqrt_f64(dx * dx + dy * dy + dz * dz)
         };
 
-        // 1. Hipfire: excessive -12 deg leftward yaw is reduced cleanly below 2.0 deg.
+        // 1. Hipfire: preserves BL2's authentic cooked -12 deg cant (no hipfire R_Weapon_Bone-pivoted
+        //    straightening that levers L_Upperarm into the viewport).
         layer.set_ads_blend(0.0);
         let hip_pose = layer.arms_mut().advance_steps(1, 1.0 / 60.0).unwrap();
         let hip_place = layer.compute_placement_for_pose(&hip_pose, &view).unwrap();
@@ -5992,8 +6012,8 @@ mod phaselock_arms_tests {
         let hip_fwd = hip_w_cam.direction([0.0, -1.0, 0.0]);
         let hip_yaw = atan2_f64(hip_fwd[1], hip_fwd[0]).to_degrees();
         assert!(
-            hip_yaw.abs() < 2.0,
-            "hipfire must remove excessive -12 deg leftward cant, got yaw={hip_yaw:?}"
+            (hip_yaw - (-12.0)).abs() < 0.25,
+            "hipfire must preserve authentic cooked -12 deg cant without levering shoulders, got yaw={hip_yaw:?}"
         );
         let hip_hand_sep = dist3(
             hip_pose.model[1].then(&hip_place).translation,
@@ -6151,7 +6171,7 @@ mod phaselock_arms_tests {
             fly: false,
         };
 
-        // 1. Hipfire blends 70% toward q_full so +10 deg static roll is leveled down to <= 3.5 deg.
+        // 1. Hipfire preserves cooked +10 deg roll cant without R_Weapon_Bone-pivoted levering.
         layer.set_ads_blend(0.0);
         layer.set_feel_offset(([0.0; 3], [0.0; 3]));
         let hip_pose = layer.arms_mut().advance_steps(1, 1.0 / 60.0).unwrap();
@@ -6168,31 +6188,33 @@ mod phaselock_arms_tests {
         let hip_up = hip_w.direction([0.0, 0.0, 1.0]);
         let hip_roll = atan2_f64(hip_right[2], hip_up[2]).to_degrees();
         assert!(
-            hip_roll.abs() < 3.5,
-            "hipfire must remove ~70% of +10 deg static roll, got hip_roll={hip_roll:?}"
+            (hip_roll - 10.0).abs() < 0.25,
+            "hipfire must preserve cooked +10 deg roll without weapon-pivoted levering, got hip_roll={hip_roll:?}"
         );
 
-        // 2. Pure rotational feel pivots around the weapon grip (0 diagonal swing at weapon origin).
+        // 2. Outside ADS on native arms, feel_rot pivots around the camera/origin (NOT 44 uu forward at
+        //    R_Weapon_Bone), and during ADS it pivots around the weapon grip with zero diagonal swing.
         layer.set_feel_offset(([0.0; 3], [-0.14, -0.06, 0.03]));
-        let rot_place = layer.compute_placement_for_pose(&hip_pose, &view).unwrap();
-        let rot_w = socket_world_affine(
+        let non_ads_rot_place = layer.compute_placement_for_pose(&hip_pose, &view).unwrap();
+        let non_ads_rot_w = socket_world_affine(
             &layer.arms().skeleton,
             &hip_pose,
-            &rot_place,
+            &non_ads_rot_place,
             &sock.bone_name,
             &sock.placement(),
         )
         .unwrap();
-        let dx = rot_w.translation[0] - hip_w.translation[0];
-        let dy = rot_w.translation[1] - hip_w.translation[1];
-        let dz = rot_w.translation[2] - hip_w.translation[2];
-        let drift = sqrt_f64(dx * dx + dy * dy + dz * dz);
+        // Pitching downward (-0.10 clamped) around camera origin lowers the forward weapon (+Z drops)
+        // instead of lifting shoulders behind the pivot.
         assert!(
-            drift < 1e-4,
-            "rotational feel must pivot on weapon grip with zero diagonal swing, drift={drift:?}"
+            non_ads_rot_w.translation[2] < hip_w.translation[2] - 2.0,
+            "camera-origin downward pitch must lower forward weapon (not lever rear shoulder up): hip_z={:?} rot_z={:?}",
+            hip_w.translation[2],
+            non_ads_rot_w.translation[2]
         );
 
-        // 3. Walking in full ADS (`Sight_Walk_F`) keeps barrel dead-straight (< 0.05 deg yaw, pitch, roll).
+        // 3. Walking in full ADS (`Sight_Walk_F`) keeps barrel dead-straight (< 0.05 deg yaw, pitch, roll),
+        //    and ADS feel_rot still pivots around the weapon grip with zero diagonal swing.
         layer.set_feel_offset(([0.0; 3], [0.0; 3]));
         layer.set_ads_blend(1.0);
         layer.set_walk_blend(1.0);
@@ -6217,46 +6239,37 @@ mod phaselock_arms_tests {
             wyaw.abs() < 0.05 && wpitch.abs() < 0.05 && wroll.abs() < 0.05,
             "ADS Sight_Walk_F must stay dead-straight: yaw={wyaw:?} pitch={wpitch:?} roll={wroll:?}"
         );
+        layer.set_feel_offset(([0.0; 3], [-0.08, -0.05, 0.03]));
+        let ads_rot_place = layer.compute_placement_for_pose(&walk_pose, &view).unwrap();
+        let ads_rot_w = socket_world_affine(
+            &layer.arms().skeleton,
+            &walk_pose,
+            &ads_rot_place,
+            &sock.bone_name,
+            &sock.placement(),
+        )
+        .unwrap();
+        let dx = ads_rot_w.translation[0] - walk_w.translation[0];
+        let dy = ads_rot_w.translation[1] - walk_w.translation[1];
+        let dz = ads_rot_w.translation[2] - walk_w.translation[2];
+        let drift = sqrt_f64(dx * dx + dy * dy + dz * dz);
+        assert!(
+            drift < 1e-4,
+            "ADS rotational feel must pivot on weapon grip with zero diagonal swing, drift={drift:?}"
+        );
     }
 
     #[test]
     fn reload_framing_lift_peaks_mid_reload_zeros_at_ends_and_is_nan_safe() {
-        assert_eq!(reload_framing_lift_offset(0.0), [0.0; 3]);
-        assert_eq!(reload_framing_lift_offset(1.0), [0.0; 3]);
-        assert_eq!(reload_framing_lift_offset(-0.25), [0.0; 3]);
-        assert_eq!(reload_framing_lift_offset(1.25), [0.0; 3]);
-        assert_eq!(reload_framing_lift_offset(f32::NAN), [0.0; 3]);
-        assert_eq!(reload_framing_lift_offset(f32::INFINITY), [0.0; 3]);
-        assert_eq!(reload_framing_lift_offset(f32::NEG_INFINITY), [0.0; 3]);
-
-        let peak = reload_framing_lift_offset(0.5);
-        assert!(
-            (peak[0] - RELOAD_FRAMING_LIFT_FORWARD_UU).abs() < 1e-5,
-            "peak forward lift must match RELOAD_FRAMING_LIFT_FORWARD_UU, got {:?}",
-            peak
-        );
-        assert_eq!(peak[1], 0.0);
-        assert!(
-            (peak[2] - RELOAD_FRAMING_LIFT_UP_UU).abs() < 1e-5
-                && (3.5..=5.0).contains(&peak[2]),
-            "peak vertical lift must sit in 3.5..=5.0 uu, got {:?}",
-            peak
-        );
-
-        let low = reload_framing_lift_offset(0.2);
-        let high = reload_framing_lift_offset(0.8);
-        assert!(
-            low[2] > 2.0 && high[2] > 2.0 && low[0] > 1.0 && high[0] > 1.0,
-            "reload lift must stay substantial across 0.2..=0.8: low={low:?}, high={high:?}"
-        );
-        assert!(
-            peak[2] > low[2] && peak[2] > high[2],
-            "reload lift must peak mid-reload: peak={peak:?}, low={low:?}, high={high:?}"
-        );
-        assert!(
-            (low[2] - high[2]).abs() < 1e-4 && (low[0] - high[0]).abs() < 1e-4,
-            "sine envelope must be symmetric around 0.5: low={low:?}, high={high:?}"
-        );
+        assert_eq!(RELOAD_FRAMING_LIFT_FORWARD_UU, 0.0);
+        assert_eq!(RELOAD_FRAMING_LIFT_UP_UU, 0.0);
+        for frac in [0.0, 0.2, 0.5, 0.8, 1.0, -0.25, 1.25, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                reload_framing_lift_offset(frac),
+                [0.0; 3],
+                "BL2 applies zero artificial reload camera lift for frac={frac:?}"
+            );
+        }
     }
 
     #[test]
@@ -6336,29 +6349,26 @@ mod phaselock_arms_tests {
         assert!(elapsed > 0.05 && duration > elapsed);
         assert_eq!(layer.active_reload_framing_lift(), [0.0; 3]);
 
-        // 3. Reload: mid-reload reports (Reload, elapsed, duration) and lifts L_Hand + R_Weapon_Bone rigidly.
+        // 3. Reload: mid-reload reports (Reload, elapsed, duration) and applies ZERO artificial camera lift
+        //    on native arms so Reload_* plays at authentic PlayerViewOffset without intruding shoulders.
         let _ = layer.trigger_reload_with_duration(1.2).unwrap();
         assert_eq!(layer.active_reload_framing_lift(), [0.0; 3]);
         let rel_pose = layer.arms_mut().advance_steps(36, 1.0 / 60.0).unwrap(); // t = 0.6s -> frac = 0.5
         let (ract, relapsed, rdur) = layer.active_action_anim_state();
         assert_eq!(ract, ArmsAction::Reload);
         assert!((relapsed - 0.6).abs() < 1e-3 && (rdur - 1.2).abs() < 1e-3);
-        let lift = layer.active_reload_framing_lift();
-        assert!(
-            (lift[0] - RELOAD_FRAMING_LIFT_FORWARD_UU).abs() < 1e-3
-                && (lift[2] - RELOAD_FRAMING_LIFT_UP_UU).abs() < 1e-3,
-            "mid-reload must apply full reload framing lift, got {lift:?}"
+        assert_eq!(
+            layer.active_reload_framing_lift(),
+            [0.0; 3],
+            "native arms mid-reload must apply ZERO reload framing lift"
         );
         let rel_place = layer.compute_placement_for_pose(&rel_pose, &view).unwrap();
         let rel_l_hand = rel_pose.model[1].then(&rel_place).translation;
         let rel_weap = rel_pose.model[2].then(&rel_place).translation;
         assert!(
-            ((rel_l_hand[2] - idle_l_hand[2]) - f64::from(RELOAD_FRAMING_LIFT_UP_UU)).abs() < 1e-2,
-            "L_Hand must lift upward during mid-reload: idle={idle_l_hand:?} rel={rel_l_hand:?}"
-        );
-        assert!(
-            ((rel_l_hand[0] - idle_l_hand[0]) - f64::from(RELOAD_FRAMING_LIFT_FORWARD_UU)).abs() < 1e-2,
-            "L_Hand must pull forward during mid-reload: idle={idle_l_hand:?} rel={rel_l_hand:?}"
+            (rel_l_hand[2] - idle_l_hand[2]).abs() < 1e-4
+                && (rel_l_hand[0] - idle_l_hand[0]).abs() < 1e-4,
+            "native arms reload must NOT add artificial camera lift: idle={idle_l_hand:?} rel={rel_l_hand:?}"
         );
         let dist = |a: [f64; 3], b: [f64; 3]| {
             let dx = a[0] - b[0];
@@ -6368,7 +6378,7 @@ mod phaselock_arms_tests {
         };
         assert!(
             (dist(idle_l_hand, idle_weap) - dist(rel_l_hand, rel_weap)).abs() < 1e-5,
-            "reload framing lift must move arms and weapon rigidly with zero detachment"
+            "reload placement must keep arms and weapon rigid with zero detachment"
         );
 
         // 4. Reload end: returns cleanly to Idle with zero lift.
@@ -6729,12 +6739,10 @@ mod phaselock_arms_tests {
         let _ = layer.arms_mut().advance_steps(30, 1.0 / 60.0).unwrap();
 
         layer.set_ads_blend(0.0);
-        let hip_lift = layer.active_reload_framing_lift();
-        assert!((hip_lift[2] - RELOAD_FRAMING_LIFT_UP_UU).abs() < 0.1);
+        assert_eq!(layer.active_reload_framing_lift(), [0.0; 3]);
 
         layer.set_ads_blend(0.5);
-        let half_lift = layer.active_reload_framing_lift();
-        assert!((half_lift[2] - RELOAD_FRAMING_LIFT_UP_UU * 0.5).abs() < 0.1);
+        assert_eq!(layer.active_reload_framing_lift(), [0.0; 3]);
 
         layer.set_ads_blend(1.0);
         assert_eq!(layer.active_reload_framing_lift(), [0.0; 3]);
@@ -6784,15 +6792,21 @@ mod phaselock_arms_tests {
         let mut layer = synthetic_siren_native_arms();
         assert!(layer.has_native_clips());
 
-        // Non-ADS hipfire: extreme downward weapon pitch (-0.34 rad equip / -0.22 rad sprint)
-        // is clamped to NATIVE_ARMS_MIN_NON_ADS_FEEL_PITCH_RAD (-0.10 rad) while yaw/roll & positive
-        // pitch remain intact.
+        // Non-ADS hipfire: extreme downward weapon pitch (-0.34 rad) and excessive yaw/roll
+        // are tightly clamped (pitch >= -0.10, |yaw| <= 0.08, |roll| <= 0.08) while small
+        // yaw/roll & positive pitch remain intact.
         layer.set_ads_blend(0.0);
         layer.set_feel_offset(([0.0; 3], [-0.34, 0.05, -0.04]));
         let (_, rot_hip) = layer.combined_camera_offset();
         assert_eq!(rot_hip[0], NATIVE_ARMS_MIN_NON_ADS_FEEL_PITCH_RAD);
         assert_eq!(rot_hip[1], 0.05);
         assert_eq!(rot_hip[2], -0.04);
+
+        layer.set_feel_offset(([0.0; 3], [-0.32, -0.14, 0.40]));
+        let (_, rot_clamped) = layer.combined_camera_offset();
+        assert_eq!(rot_clamped[0], NATIVE_ARMS_MIN_NON_ADS_FEEL_PITCH_RAD);
+        assert_eq!(rot_clamped[1], -NATIVE_ARMS_MAX_NON_ADS_FEEL_YAW_RAD);
+        assert_eq!(rot_clamped[2], NATIVE_ARMS_MAX_NON_ADS_FEEL_ROLL_RAD);
 
         // Positive recoil pitch passes through untouched.
         layer.set_feel_offset(([0.0; 3], [0.15, 0.0, 0.0]));
@@ -6842,6 +6856,702 @@ mod phaselock_arms_tests {
                 (clamped_place.translation[axis] - ref_place.translation[axis]).abs() < 1e-6,
                 "guarded downward pitch must match -0.10 rad placement on axis {axis}"
             );
+        }
+    }
+
+    #[test]
+    fn direct_player_view_offset_and_aspect_hfov_keep_skinned_shoulder_vertices_offscreen() {
+        use crate::anim::skin::skin;
+        use ow_assets::skeletal::{Influence, SkinSection, SkinVertex};
+        use ow_core::num::{cos_f64, sin_f64};
+
+        // 1. Verify viewmodel_projection_matrix_hfov honors true 1.0/aspect across 16:9 and 16:10:
+        //    Horizontal projection scale (col[0][0] in view space -> col[1][0] in UE-to-NDC) must
+        //    match 1 / tan(hfov/2) on BOTH 1280x720 (16:9) AND 1920x1200 (16:10) so 16:10 displays
+        //    do not zoom the gun 10% larger horizontally!
+        let p_16x9 = viewmodel_projection_matrix_hfov((1280, 720), 45.0).expect("16:9 proj");
+        let p_16x10 = viewmodel_projection_matrix_hfov((1920, 1200), 45.0).expect("16:10 proj");
+        let expected_hx = 1.0 / ow_core::num::tan_f64(22.5_f64.to_radians());
+        assert!(
+            (f64::from(p_16x9.cols[0][0]) - expected_hx).abs() < 1e-4,
+            "16:9 horizontal focal scale must match 45 deg HFOV ({expected_hx:?}), got {:?}",
+            p_16x9.cols[0][0]
+        );
+        assert!(
+            (f64::from(p_16x10.cols[0][0]) - expected_hx).abs() < 1e-4,
+            "16:10 horizontal focal scale must match 45 deg HFOV ({expected_hx:?}), got {:?}",
+            p_16x10.cols[0][0]
+        );
+        assert!(
+            p_16x10.cols[1][1] < p_16x9.cols[1][1],
+            "16:10 vertical focal scale must widen naturally vs 16:9 (keeping exact 45 deg HFOV)"
+        );
+
+        // 2. Build a synthetic skinned Hands_Siren rig with L_Clav, R_Clav, L_Upperarm, R_Upperarm,
+        //    and an animated Camera bone (simulating Reload_Dahl camera shake/pitch/roll!).
+        //    Verify direct PlayerViewOffset anchoring ignores Camera bone animation AND skinned
+        //    shoulder vertices stay strictly below y = 720 across Idle, Sprint, Draw, Reload,
+        //    Melee, and PhaselockCast — even combined with PlayWorld::step_live_gun_feel_and_viewmodel!
+        let id = [0.0f32, 0.0, 0.0, 1.0];
+        let q_axis = |axis: [f64; 3], deg: f64| -> [f32; 4] {
+            let h = (deg * 0.5).to_radians();
+            let s = sin_f64(h);
+            [
+                (axis[0] * s) as f32,
+                (axis[1] * s) as f32,
+                (axis[2] * s) as f32,
+                cos_f64(h) as f32,
+            ]
+        };
+        let cam_rest = [9.42, -2.15, -0.36];
+        let cam_shake_rot = q_axis([0.0, -1.0, 0.0], -18.0);
+        let cam_shake_pos = [7.0, -5.0, -6.5];
+
+        let bones = vec![
+            Bone::new("Root", None, BoneTransform::new(id, [0.0; 3])),
+            Bone::new("Camera", Some(0), BoneTransform::new(id, cam_rest)),
+            Bone::new("L_Clav", Some(0), BoneTransform::new(id, [35.5, -6.1, -26.5])),
+            Bone::new("R_Clav", Some(0), BoneTransform::new(id, [29.3, 2.1, -26.5])),
+            Bone::new("L_Upperarm", Some(0), BoneTransform::new(id, [23.4, -15.9, -29.9])),
+            Bone::new("R_Upperarm", Some(0), BoneTransform::new(id, [17.3, 12.6, -24.9])),
+            Bone::new("R_Weapon_Bone", Some(0), BoneTransform::new(id, [67.2, 8.7, -15.7])),
+        ];
+        let verts = vec![
+            SkinVertex::new([35.5, -6.1, -24.5], [0.0, 0.0], 0, vec![Influence::new(2, 1.0)]),
+            SkinVertex::new([29.3, 2.1, -24.5], [0.0, 0.0], 1, vec![Influence::new(3, 1.0)]),
+            SkinVertex::new([23.4, -15.9, -25.5], [0.0, 0.0], 2, vec![Influence::new(4, 1.0)]),
+            SkinVertex::new([17.3, 12.6, -21.5], [0.0, 0.0], 3, vec![Influence::new(5, 1.0)]),
+        ];
+        let mesh = SkeletalMesh::new(
+            bones,
+            verts,
+            vec![0, 1, 2, 1, 2, 3],
+            vec![SkinSection::new(0, 0, 2)],
+            vec!["Mat0".to_string()],
+        );
+        let skeleton = Skeleton::new(&mesh).expect("skeleton");
+        let make_clip = |name: &str, frames: usize, cam_rot: [f32; 4], cam_pos: [f32; 3]| -> BoundClip {
+            BoundClip::new(
+                name,
+                30.0,
+                frames,
+                vec![
+                    Some(vec![BoneTransform::new(id, [0.0; 3]); frames]),
+                    Some(vec![BoneTransform::new(cam_rot, cam_pos); frames]),
+                    Some(vec![BoneTransform::new(id, [35.5, -6.1, -26.5]); frames]),
+                    Some(vec![BoneTransform::new(id, [29.3, 2.1, -26.5]); frames]),
+                    Some(vec![BoneTransform::new(id, [23.4, -15.9, -29.9]); frames]),
+                    Some(vec![BoneTransform::new(id, [17.3, 12.6, -24.9]); frames]),
+                    Some(vec![BoneTransform::new(id, [67.2, 8.7, -15.7]); frames]),
+                ],
+            )
+        };
+        let mut by_family = DetMap::new();
+        by_family.insert(
+            WeaponFamily::Pistol,
+            NativeWeaponClips {
+                idle: Some(make_clip("Idle", 6, id, cam_rest)),
+                reload: Some(make_clip("Reload_Dahl", 30, cam_shake_rot, cam_shake_pos)),
+                equip: Some(make_clip("Draw", 15, cam_shake_rot, cam_shake_pos)),
+                ..NativeWeaponClips::default()
+            },
+        );
+        let mut ext_by_family = DetMap::new();
+        ext_by_family.insert(
+            WeaponFamily::Pistol,
+            NativeWeaponExtendedClips {
+                sprint: Some(make_clip("Sprint", 18, cam_shake_rot, cam_shake_pos)),
+                ..NativeWeaponExtendedClips::default()
+            },
+        );
+        let arms = Arms::from_native_clips(
+            mesh,
+            skeleton,
+            TreeDef::empty("Syn.DirectPVO"),
+            ClipLibrary::new(),
+            vec![[0.0, 0.0, 1.0]; 4],
+            1,
+            NativeHandsClips {
+                by_family,
+                melee: Some(make_clip("Melee", 18, cam_shake_rot, cam_shake_pos)),
+                phaselock_cast: Some(make_clip("Phase_Lock_Lift", 26, cam_shake_rot, cam_shake_pos)),
+                anim_set_count: 1,
+                sequence_count: 6,
+                ..NativeHandsClips::default()
+            },
+        )
+        .expect("arms");
+        let mut layer = ArmsLayer::new(arms).with_native_extended_clips(NativeHandsExtendedClips {
+            by_family: ext_by_family,
+        });
+        layer.set_unarmed(false);
+        layer.set_weapon_family(WeaponFamily::Pistol);
+        layer.set_weapon_manufacturer(Some("Dahl"));
+
+        // Pair with live PlayWorld native-arms feel output during reload & sprint.
+        use crate::loadout::{FiringRangeElement, PlayLoadout, build_firing_range_elemental_weapon};
+        use crate::movement::collide::CollisionWorld;
+        use crate::movement::mover::{MovementParams, Mover};
+        use crate::sim::{HostCommand, PlayActions, PlayInput, Simulation};
+
+        let frame_60 = Duration::from_secs_f64(1.0 / 60.0);
+        let world = CollisionWorld::new(Vec::new());
+        let mover = Mover::spawn(
+            MovementParams::maya(),
+            [0.0, 0.0, 100.0],
+            Rotator::default(),
+        );
+        let stats = std::rc::Rc::new(std::cell::RefCell::new(crate::play::PlayStats::default()));
+        let pistol = build_firing_range_elemental_weapon(FiringRangeElement::Fire, 1);
+        let mut sim = crate::play::PlayWorld::new(world, mover, None, stats)
+            .with_loadout(PlayLoadout::new(vec![pistol]));
+        sim.set_native_arms_active(true);
+
+        let view = ViewPose {
+            eye: [0.0; 3],
+            rotation: Rotator::default(),
+            fly: false,
+        };
+        let vp = layer.active_view_projection(&view, (1280, 720)).expect("vp");
+        let project_y = |p: [f64; 3]| -> f64 {
+            let c = vp.apply([p[0] as f32, p[1] as f32, p[2] as f32, 1.0]);
+            let ndc_y = f64::from(c[1]) / f64::from(c[3]);
+            (0.5 - ndc_y * 0.5) * 720.0
+        };
+
+        let actions = [
+            ("Idle", None, false),
+            ("Sprint", None, true),
+            ("Draw", Some(ArmsAction::Equip), false),
+            ("Reload_Dahl", Some(ArmsAction::Reload), false),
+            ("Melee", Some(ArmsAction::Melee), false),
+            ("Phase_Lock_Lift", Some(ArmsAction::PhaselockCast), false),
+        ];
+        for (label, act, sprinting) in actions {
+            layer.set_sprinting(sprinting);
+            let mut trigger_sim_reload = false;
+            if let Some(a) = act {
+                if a == ArmsAction::Reload {
+                    layer.trigger_reload_with_duration(1.0).expect("reload");
+                    // Fire 1 shot so PlayWorld reload triggers cleanly on the first frame.
+                    let _ = sim.step(
+                        &[HostCommand::Play(PlayInput {
+                            fire: true,
+                            ..PlayInput::default()
+                        })],
+                        frame_60,
+                    );
+                    trigger_sim_reload = true;
+                } else {
+                    layer.trigger_action(a).expect("trigger");
+                }
+            } else {
+                let _ = layer.trigger_action(ArmsAction::Idle);
+            }
+            for step in 0..30u32 {
+                let mut cmds = vec![HostCommand::Play(PlayInput {
+                    forward: sprinting,
+                    fast: sprinting,
+                    ..PlayInput::default()
+                })];
+                if trigger_sim_reload && step == 0 {
+                    cmds.push(HostCommand::PlayActions(PlayActions::new(false, true, false)));
+                }
+                let snap = sim.step(&cmds, frame_60).expect("sim step");
+                let feel = snap.weapon_feel_offset;
+                layer.set_feel_offset(feel);
+                let pose = layer.arms_mut().advance_steps(1, 1.0 / 60.0).expect("pose");
+                let place = layer.compute_placement_for_pose(&pose, &view).expect("place");
+                let mats = skin_matrices(&layer.arms().skeleton, &pose);
+                let skinned = skin(&layer.arms().mesh, &mats).expect("skin");
+                for (vi, v) in skinned.iter().enumerate() {
+                    let wp = place.point(v.map(f64::from));
+                    let py = project_y(wp);
+                    assert!(
+                        py > 720.0,
+                        "[{label} step={step} vert={vi}] skinned shoulder vertex intruded above y=720: wp={wp:?} py={py:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires local Borderlands 2 installation"]
+    fn real_install_hands_siren_shoulder_vertices_stay_offscreen_across_all_clips() {
+        use std::path::PathBuf;
+        use ow_core::ParityMode;
+        use ow_defs::identity::IdentityPolicy;
+        use crate::anim::skin::skin;
+        use crate::loadout::{FiringRangeElement, PlayLoadout, build_firing_range_elemental_weapon};
+        use crate::material::MaterialLibrary;
+        use crate::movement::collide::CollisionWorld;
+        use crate::movement::mover::{MovementParams, Mover};
+        use crate::scene::{Scene, SceneAssets};
+        use crate::sim::{HostCommand, PlayActions, PlayInput, Simulation};
+        use crate::viewmodel::{
+            WeaponViewmodelClass, evaluate_reload_cadence_pose, load_native_maya_arms,
+        };
+
+        let root = std::env::var_os("OPENWILLOW_BL2")
+            .or_else(|| std::env::var_os("OW_BL2_ROOT"))
+            .or_else(|| std::env::var_os("OW_GAME_DIR"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let cooked = ow_core::install::cooked_or_join(&root).expect("cooked dir");
+        let mut defs = DefStore::open(
+            cooked.clone(),
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("DefStore");
+        let mut space = ObjectSpace::new();
+        let scene = Scene::empty("Sanctuary_P", SceneAssets::new(cooked.clone()));
+        let mut library = MaterialLibrary::default();
+        let (mut arms_layer, _rep) =
+            load_native_maya_arms(&cooked, &mut defs, &mut space, &scene, &mut library)
+                .expect("load_native_maya_arms");
+
+        let shoulder_names = ["L_Clav", "R_Clav", "L_Upperarm", "R_Upperarm"];
+        let shoulder_bone_indices: Vec<(&str, usize)> = shoulder_names
+            .iter()
+            .map(|&name| {
+                (
+                    name,
+                    arms_layer
+                        .arms()
+                        .mesh
+                        .bone_index(name)
+                        .unwrap_or_else(|| panic!("missing Hands_Siren bone {name}")),
+                )
+            })
+            .collect();
+        let l_upper_idx = shoulder_bone_indices[2].1;
+
+        // Collect every skinned vertex whose dominant influence (>= 0.5) is on `L_Clav`, `R_Clav`,
+        // `L_Upperarm`, or `R_Upperarm`. Distinguish proximal shoulder-cap vertices (closer to the
+        // shoulder joint than to the elbow `L_Forearm`/`R_Forearm` in bind pose) from distal
+        // elbow/bicep vertices that naturally rise near the bottom edge during full-arm reaches
+        // (`Reload_Jakobs`, `Melee`, `Phase_Lock_Lift`).
+        let l_forearm_idx = arms_layer
+            .arms()
+            .mesh
+            .bone_index("L_Forearm")
+            .or_else(|| arms_layer.arms().mesh.bone_index("L_Lowerarm"))
+            .or_else(|| arms_layer.arms().mesh.bone_index("L_LowerArm"));
+        let r_forearm_idx = arms_layer
+            .arms()
+            .mesh
+            .bone_index("R_Forearm")
+            .or_else(|| arms_layer.arms().mesh.bone_index("R_Lowerarm"))
+            .or_else(|| arms_layer.arms().mesh.bone_index("R_LowerArm"));
+        println!(
+            "HANDS_SIREN bones={:?} l_forearm_idx={l_forearm_idx:?} r_forearm_idx={r_forearm_idx:?}",
+            arms_layer
+                .arms()
+                .mesh
+                .bones
+                .iter()
+                .map(|b| b.name.as_str())
+                .collect::<Vec<_>>()
+        );
+        let bind_model = &arms_layer.arms().skeleton.bind_model;
+        let dist3_sq = |a: [f64; 3], b: [f64; 3]| -> f64 {
+            let dx = a[0] - b[0];
+            let dy = a[1] - b[1];
+            let dz = a[2] - b[2];
+            dx * dx + dy * dy + dz * dz
+        };
+        let primary_shoulder_verts: Vec<(usize, &str, bool)> = arms_layer
+            .arms()
+            .mesh
+            .vertices
+            .iter()
+            .enumerate()
+            .filter_map(|(vi, v)| {
+                let top = v
+                    .influences
+                    .iter()
+                    .max_by(|a, b| a.weight.total_cmp(&b.weight))?;
+                let matched = shoulder_bone_indices
+                    .iter()
+                    .find(|&&(_, bi)| bi == top.bone && top.weight >= 0.5)?;
+                let vp = v.position.map(f64::from);
+                let is_proximal_shoulder = match matched.0 {
+                    "L_Upperarm" => l_forearm_idx.is_none_or(|fi| {
+                        dist3_sq(vp, bind_model[matched.1].translation)
+                            <= dist3_sq(vp, bind_model[fi].translation)
+                    }),
+                    "R_Upperarm" => r_forearm_idx.is_none_or(|fi| {
+                        dist3_sq(vp, bind_model[matched.1].translation)
+                            <= dist3_sq(vp, bind_model[fi].translation)
+                    }),
+                    _ => true,
+                };
+                Some((vi, matched.0, is_proximal_shoulder))
+            })
+            .collect();
+        assert!(
+            !primary_shoulder_verts.is_empty(),
+            "Hands_Siren must have skinned vertices weighted to shoulder/upperarm bones"
+        );
+        let l_upper_verts: Vec<usize> = primary_shoulder_verts
+            .iter()
+            .filter(|&&(_, name, _)| name == "L_Upperarm")
+            .map(|&(vi, _, _)| vi)
+            .collect();
+        assert!(!l_upper_verts.is_empty(), "Hands_Siren must have L_Upperarm vertices");
+
+        let view = ViewPose {
+            eye: [0.0; 3],
+            rotation: Rotator::default(),
+            fly: false,
+        };
+        let eye_aff = Placement::new(view.eye, view.rotation, 1.0, [1.0; 3])
+            .affine()
+            .expect("eye");
+        let vp = arms_layer
+            .active_view_projection(&view, (1280, 720))
+            .expect("45 deg HFOV vp");
+        let project_px = |p: [f64; 3]| -> (f64, f64) {
+            let c = vp.apply([p[0] as f32, p[1] as f32, p[2] as f32, 1.0]);
+            let nx = f64::from(c[0]) / f64::from(c[3]);
+            let ny = f64::from(c[1]) / f64::from(c[3]);
+            ((0.5 + nx * 0.5) * 1280.0, (0.5 - ny * 0.5) * 720.0)
+        };
+
+        // --- BEFORE vs AFTER mathematical comparison during Reload_Dahl ---
+        let cam_idx = arms_layer.arms().camera_bone;
+        let bind_cam = arms_layer.arms().skeleton.bind_model[cam_idx];
+        let idle_pistol_clip = arms_layer
+            .arms()
+            .native_clips
+            .as_ref()
+            .and_then(|nc| nc.idle_for(WeaponFamily::Pistol))
+            .expect("Pistol Idle")
+            .clone();
+        let idle_pose0 = arms_layer
+            .arms()
+            .skeleton
+            .sample(&idle_pistol_clip, 0.0, Wrap::Clamp)
+            .expect("sample Idle0");
+        println!(
+            "HANDS_SIREN bind_cam={:?} rows={:?}",
+            bind_cam.translation, bind_cam.rows
+        );
+        println!(
+            "HANDS_SIREN idle0_cam={:?} rows={:?}",
+            idle_pose0.model[cam_idx].translation, idle_pose0.model[cam_idx].rows
+        );
+        println!(
+            "HANDS_SIREN idle0_root={:?} idle0_l_upper={:?} idle0_r_weap={:?}",
+            idle_pose0.model[0].translation,
+            idle_pose0.model[l_upper_idx].translation,
+            arms_layer
+                .arms()
+                .mesh
+                .bone_index("R_Weapon_Bone")
+                .map(|i| idle_pose0.model[i].translation)
+        );
+        let reload_dahl_clip = arms_layer
+            .native_extended_clips()
+            .reload_exact(WeaponFamily::Pistol, Some("Dahl"), false)
+            .expect("Reload_Dahl clip must be bound")
+            .clone();
+        let dahl_dur = clip_duration_secs(&reload_dahl_clip);
+        let dahl_pvo = player_view_offset_for_weapon(WeaponFamily::Pistol, Some("Dahl"));
+        let mut before_min_l_upper_joint_y = f64::INFINITY;
+        let mut before_min_l_upper_vert_y = f64::INFINITY;
+        let mut before_worst_frame = 0usize;
+        let mut after_min_l_upper_joint_y = f64::INFINITY;
+        let mut after_min_l_upper_vert_y = f64::INFINITY;
+        let mut after_worst_frame = 0usize;
+
+        arms_layer.set_unarmed(false);
+        arms_layer.set_weapon_family(WeaponFamily::Pistol);
+        arms_layer.set_weapon_manufacturer(Some("Dahl"));
+        arms_layer.set_ads_blend(0.0);
+        arms_layer.set_sprinting(false);
+        arms_layer.set_feel_offset(([0.0; 3], [0.0; 3]));
+
+        let weapon_sock = arms_layer.weapon_socket().cloned().expect("weapon socket");
+        for f in 0..reload_dahl_clip.frame_count {
+            let t = f as f64 / f64::from(reload_dahl_clip.frame_rate);
+            let frac = if dahl_dur > 1e-6 {
+                (t / dahl_dur).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            let pose = arms_layer
+                .arms()
+                .skeleton
+                .sample(&reload_dahl_clip, t, Wrap::Clamp)
+                .expect("sample Reload_Dahl");
+            let mats = skin_matrices(&arms_layer.arms().skeleton, &pose);
+            let skinned = skin(&arms_layer.arms().mesh, &mats).expect("skin Reload_Dahl");
+
+            // BEFORE (legacy buggy pipeline): rigid_inverse(cam) + (PVO + CAMERA_BONE_OFFSET_UU) +
+            // old RELOAD_FRAMING_LIFT(2.0, 0, 4.8) + Wave 14 reload_cadence_pose pivoted at R_Weapon_Bone.
+            let old_lift_env =
+                ow_core::num::sin_f64(std::f64::consts::PI * f64::from(frac)).clamp(0.0, 1.0);
+            let old_origin = [
+                f64::from(dahl_pvo[0] + CAMERA_BONE_OFFSET_UU[0]) + 2.0 * old_lift_env,
+                f64::from(dahl_pvo[1] + CAMERA_BONE_OFFSET_UU[1]),
+                f64::from(dahl_pvo[2] + CAMERA_BONE_OFFSET_UU[2]) + 4.8 * old_lift_env,
+            ];
+            let cam_inv = rigid_inverse(&pose.model[arms_layer.arms().camera_bone]);
+            let old_orig_aff = Affine {
+                rows: Affine::IDENTITY.rows,
+                translation: old_origin,
+            };
+            let mut old_cam = cam_inv.then(&old_orig_aff);
+            let rc = evaluate_reload_cadence_pose(WeaponViewmodelClass::Pistol, frac);
+            let old_rot = [
+                rc.rot_offset_rad[0].max(NATIVE_ARMS_MIN_NON_ADS_FEEL_PITCH_RAD),
+                rc.rot_offset_rad[1],
+                rc.rot_offset_rad[2],
+            ];
+            let old_pivot = socket_world_affine(
+                &arms_layer.arms().skeleton,
+                &pose,
+                &old_cam,
+                &weapon_sock.bone_name,
+                &weapon_sock.placement(),
+            )
+            .map_or(FALLBACK_FEEL_PIVOT_CAM_UU, |w| w.translation);
+            let old_rot_aff = feel_local_affine([0.0; 3], old_rot);
+            let old_to_p = Affine {
+                rows: Affine::IDENTITY.rows,
+                translation: [-old_pivot[0], -old_pivot[1], -old_pivot[2]],
+            };
+            let old_from_p = Affine {
+                rows: Affine::IDENTITY.rows,
+                translation: [
+                    old_pivot[0] + f64::from(rc.pos_offset_uu[0]),
+                    old_pivot[1] + f64::from(rc.pos_offset_uu[1]),
+                    old_pivot[2] + f64::from(rc.pos_offset_uu[2]),
+                ],
+            };
+            old_cam = old_cam.then(&old_to_p.then(&old_rot_aff).then(&old_from_p));
+            let old_place = old_cam.then(&eye_aff);
+            let old_joint_y = project_px(pose.model[l_upper_idx].then(&old_place).translation).1;
+            let old_vert_y = l_upper_verts
+                .iter()
+                .map(|&vi| project_px(old_place.point(skinned[vi].map(f64::from))).1)
+                .fold(f64::INFINITY, f64::min);
+            if old_vert_y < before_min_l_upper_vert_y {
+                before_worst_frame = f;
+            }
+            before_min_l_upper_joint_y = before_min_l_upper_joint_y.min(old_joint_y);
+            before_min_l_upper_vert_y = before_min_l_upper_vert_y.min(old_vert_y);
+
+            // AFTER (new BL2-accurate direct PlayerViewOffset pipeline, zero reload lift, zero W14 double-stack).
+            let new_place = arms_layer
+                .compute_placement_for_pose(&pose, &view)
+                .expect("new Reload_Dahl placement");
+            let new_joint_y = project_px(pose.model[l_upper_idx].then(&new_place).translation).1;
+            let new_vert_y = l_upper_verts
+                .iter()
+                .map(|&vi| project_px(new_place.point(skinned[vi].map(f64::from))).1)
+                .fold(f64::INFINITY, f64::min);
+            if new_vert_y < after_min_l_upper_vert_y {
+                after_worst_frame = f;
+            }
+            after_min_l_upper_joint_y = after_min_l_upper_joint_y.min(new_joint_y);
+            after_min_l_upper_vert_y = after_min_l_upper_vert_y.min(new_vert_y);
+        }
+        println!(
+            "RELOAD_DAHL L_Upperarm BEFORE: min_joint_y={before_min_l_upper_joint_y:?} min_skinned_vert_y={before_min_l_upper_vert_y:?} (frame={before_worst_frame})"
+        );
+        println!(
+            "RELOAD_DAHL L_Upperarm AFTER:  min_joint_y={after_min_l_upper_joint_y:?} min_skinned_vert_y={after_min_l_upper_vert_y:?} (frame={after_worst_frame})"
+        );
+
+        // --- Full clip sweep with live PlayWorld::step_live_gun_feel_and_viewmodel ---
+        let frame_60 = Duration::from_secs_f64(1.0 / 60.0);
+        let world = CollisionWorld::new(Vec::new());
+        let mover = Mover::spawn(
+            MovementParams::maya(),
+            [0.0, 0.0, 100.0],
+            Rotator::default(),
+        );
+        let stats = std::rc::Rc::new(std::cell::RefCell::new(crate::play::PlayStats::default()));
+        let pistol = build_firing_range_elemental_weapon(FiringRangeElement::Fire, 1);
+        let mut sim = crate::play::PlayWorld::new(world, mover, None, stats)
+            .with_loadout(PlayLoadout::new(vec![pistol]));
+        sim.set_native_arms_active(true);
+
+        let pistol_clips = arms_layer
+            .arms()
+            .native_clips
+            .as_ref()
+            .and_then(|nc| nc.by_family.get(&WeaponFamily::Pistol))
+            .expect("Pistol native clips")
+            .clone();
+        let clips_to_check: Vec<(&str, &str, BoundClip, bool, bool)> = vec![
+            (
+                "Idle",
+                "Dahl",
+                pistol_clips.idle.clone().expect("Pistol Idle"),
+                false,
+                false,
+            ),
+            (
+                "Sprint",
+                "Dahl",
+                arms_layer
+                    .native_extended_clips()
+                    .sprint_for(WeaponFamily::Pistol)
+                    .expect("Pistol Sprint")
+                    .clone(),
+                true,
+                false,
+            ),
+            (
+                "Draw",
+                "Dahl",
+                pistol_clips.equip.clone().expect("Pistol Draw"),
+                false,
+                false,
+            ),
+            ("Reload_Dahl", "Dahl", reload_dahl_clip, false, true),
+            (
+                "Reload_Jakobs",
+                "Jakobs",
+                arms_layer
+                    .native_extended_clips()
+                    .reload_exact(WeaponFamily::Pistol, Some("Jakobs"), false)
+                    .expect("Reload_Jakobs")
+                    .clone(),
+                false,
+                true,
+            ),
+            (
+                "Melee",
+                "Dahl",
+                arms_layer
+                    .arms()
+                    .native_clips
+                    .as_ref()
+                    .and_then(|nc| nc.melee.clone())
+                    .expect("Siren Melee"),
+                false,
+                false,
+            ),
+            (
+                "Phase_Lock_Lift",
+                "Dahl",
+                arms_layer
+                    .arms()
+                    .native_clips
+                    .as_ref()
+                    .and_then(|nc| nc.phaselock_cast.clone())
+                    .expect("Phase_Lock_Lift"),
+                false,
+                false,
+            ),
+        ];
+
+        for (label, mfr, clip, sprinting, reloading) in clips_to_check {
+            arms_layer.set_unarmed(false);
+            arms_layer.set_weapon_family(WeaponFamily::Pistol);
+            arms_layer.set_weapon_manufacturer(Some(mfr));
+            arms_layer.set_ads_blend(0.0);
+            arms_layer.set_sprinting(sprinting);
+            if reloading {
+                // Spend 1 round so PlayWorld reload triggers cleanly on frame 0.
+                let _ = sim.step(
+                    &[HostCommand::Play(PlayInput {
+                        fire: true,
+                        ..PlayInput::default()
+                    })],
+                    frame_60,
+                );
+            }
+
+            let mut worst_proximal_info: Option<(usize, usize, [f64; 3], f64, f64)> = None;
+            let mut min_y_by_bone = [f64::INFINITY; 4];
+            let mut min_proximal_y_by_bone = [f64::INFINITY; 4];
+            let mut min_joint_y_by_bone = [f64::INFINITY; 4];
+            for f in 0..clip.frame_count {
+                let mut cmds = vec![HostCommand::Play(PlayInput {
+                    forward: sprinting,
+                    fast: sprinting,
+                    ..PlayInput::default()
+                })];
+                if reloading && f == 0 {
+                    cmds.push(HostCommand::PlayActions(PlayActions::new(false, true, false)));
+                }
+                let snap = sim.step(&cmds, frame_60).expect("sim step");
+                let feel = snap.weapon_feel_offset;
+                arms_layer.set_feel_offset(feel);
+
+                let t = f as f64 / f64::from(clip.frame_rate);
+                let pose = arms_layer
+                    .arms()
+                    .skeleton
+                    .sample(&clip, t, Wrap::Clamp)
+                    .expect("sample clip");
+                let place = arms_layer
+                    .compute_placement_for_pose(&pose, &view)
+                    .expect("placement");
+                let mats = skin_matrices(&arms_layer.arms().skeleton, &pose);
+                let skinned = skin(&arms_layer.arms().mesh, &mats).expect("skin");
+
+                for (bi_slot, &(bname, bidx)) in shoulder_bone_indices.iter().enumerate() {
+                    let jy = project_px(pose.model[bidx].then(&place).translation).1;
+                    min_joint_y_by_bone[bi_slot] = min_joint_y_by_bone[bi_slot].min(jy);
+                    assert!(
+                        jy > 720.0,
+                        "[{label} f={f}] joint {bname} projected above y=720: y={jy:?}"
+                    );
+                }
+                for &(vi, bname, is_proximal_shoulder) in &primary_shoulder_verts {
+                    let bi_slot = shoulder_names
+                        .iter()
+                        .position(|&n| n == bname)
+                        .expect("slot");
+                    let wp = place.point(skinned[vi].map(f64::from));
+                    let (px, py) = project_px(wp);
+                    min_y_by_bone[bi_slot] = min_y_by_bone[bi_slot].min(py);
+                    if is_proximal_shoulder {
+                        if py < min_proximal_y_by_bone[bi_slot] {
+                            min_proximal_y_by_bone[bi_slot] = py;
+                            if bi_slot == 2 {
+                                worst_proximal_info = Some((f, vi, wp, px, py));
+                            }
+                        }
+                    }
+                }
+            }
+            println!(
+                "CLIP [{label}] ({} frames): proximal_shoulder_min_y=[L_Upper:{:?}, R_Upper:{:?}] all_upper_min_y=[L_Upper:{:?}, R_Upper:{:?}] joint_min_y=[L_Clav:{:?}, R_Clav:{:?}, L_Upper:{:?}, R_Upper:{:?}] worst_L={worst_proximal_info:?}",
+                clip.frame_count,
+                min_proximal_y_by_bone[2],
+                min_proximal_y_by_bone[3],
+                min_y_by_bone[2],
+                min_y_by_bone[3],
+                min_joint_y_by_bone[0],
+                min_joint_y_by_bone[1],
+                min_joint_y_by_bone[2],
+                min_joint_y_by_bone[3]
+            );
+            // Every shoulder/clavicle/upper-arm joint stays strictly off-screen (> 720) across all
+            // 7 clips, and for Idle/Sprint/Draw/Reload_Dahl ALL skinned L_Upperarm/R_Upperarm
+            // vertices stay completely below y = 720.
+            if matches!(label, "Idle" | "Sprint" | "Draw" | "Reload_Dahl") {
+                for (bi_slot, &bname) in shoulder_names.iter().enumerate() {
+                    if min_y_by_bone[bi_slot].is_finite() {
+                        assert!(
+                            min_y_by_bone[bi_slot] > 720.0,
+                            "[{label}] upperarm vertex ({bname}) projected onto screen (<=720): min_y={:?}",
+                            min_y_by_bone[bi_slot]
+                        );
+                    }
+                }
+            }
         }
     }
 }

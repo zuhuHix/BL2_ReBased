@@ -7007,18 +7007,50 @@ impl PlayWorld {
             self.fire || self.fire_latched,
             reload_progress_for_w14,
         );
-        self.last_muzzle_kick_offset = (
-            [
-                self.last_muzzle_kick_offset.0[0] + w14_p[0],
-                self.last_muzzle_kick_offset.0[1] + w14_p[1],
-                self.last_muzzle_kick_offset.0[2] + w14_p[2],
-            ],
-            [
-                self.last_muzzle_kick_offset.1[0] + w14_r[0],
-                self.last_muzzle_kick_offset.1[1] + w14_r[1],
-                self.last_muzzle_kick_offset.1[2] + w14_r[2],
-            ],
-        );
+        // Native `Hands_Siren` clips (`Draw`, `Sprint`, `Reload_*`) already animate the arms and
+        // weapon. Keep `step_wave14_viewmodel_feel` ticking above for telemetry, but when native
+        // arms are active do NOT double-stack Wave 14 procedural draw / sprint-tilt / reload-cadence
+        // pose offsets into `last_muzzle_kick_offset` — only layer subtle ADS breathing sway on top
+        // of `MuzzleKickSpring` (**UNVERIFIED** host gun-feel calibration).
+        if self.weapon_feel.native_arms_active() {
+            let t = if self.sim_time_sec.is_finite() {
+                self.sim_time_sec
+            } else {
+                0.0
+            };
+            let breath = crate::viewmodel::evaluate_ads_sway_and_breathing(
+                vm_class,
+                is_scoped,
+                self.ads_state.blend,
+                walk_blend,
+                t,
+            );
+            self.last_muzzle_kick_offset = (
+                [
+                    self.last_muzzle_kick_offset.0[0] + breath.breath_pos_uu[0],
+                    self.last_muzzle_kick_offset.0[1] + breath.breath_pos_uu[1],
+                    self.last_muzzle_kick_offset.0[2] + breath.breath_pos_uu[2],
+                ],
+                [
+                    self.last_muzzle_kick_offset.1[0] + breath.breath_rot_rad[0],
+                    self.last_muzzle_kick_offset.1[1] + breath.breath_rot_rad[1],
+                    self.last_muzzle_kick_offset.1[2] + breath.breath_rot_rad[2],
+                ],
+            );
+        } else {
+            self.last_muzzle_kick_offset = (
+                [
+                    self.last_muzzle_kick_offset.0[0] + w14_p[0],
+                    self.last_muzzle_kick_offset.0[1] + w14_p[1],
+                    self.last_muzzle_kick_offset.0[2] + w14_p[2],
+                ],
+                [
+                    self.last_muzzle_kick_offset.1[0] + w14_r[0],
+                    self.last_muzzle_kick_offset.1[1] + w14_r[1],
+                    self.last_muzzle_kick_offset.1[2] + w14_r[2],
+                ],
+            );
+        }
         self.last_ads_viewmodel_sample = Some(crate::viewmodel::evaluate_ads_viewmodel_lerp(
             family,
             self.ads_state.blend,
@@ -8491,6 +8523,123 @@ mod level_damage_tests {
             (sim.host_shield_delay_timer - 0.25).abs() < 1e-6,
             "Second Wind invulnerability must not reset host_shield_delay_timer, got {}",
             sim.host_shield_delay_timer
+        );
+    }
+
+    #[test]
+    fn native_arms_suppresses_wave14_procedural_reload_sprint_draw_offsets_in_snapshot() {
+        use crate::loadout::{FiringRangeElement, build_firing_range_elemental_weapon};
+        use crate::sim::{HostCommand, PlayActions, PlayInput, Simulation};
+        use std::time::Duration;
+
+        let frame_60 = Duration::from_secs_f64(1.0 / 60.0);
+        let make_armed_world = |native_arms: bool| -> PlayWorld {
+            let world = CollisionWorld::new(Vec::new());
+            let mover = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 100.0], Rotator::new(0, 0, 0));
+            let stats = Rc::new(RefCell::new(PlayStats::default()));
+            let pistol = build_firing_range_elemental_weapon(FiringRangeElement::Fire, 1);
+            let mut sim = PlayWorld::new(world, mover, None, stats)
+                .with_loadout(PlayLoadout::new(vec![pistol]));
+            sim.set_native_arms_active(native_arms);
+            sim
+        };
+
+        // 1. Mid-reload with native_arms = true must NOT inject Wave 14 reload_cadence
+        //    (pos ~[-1.20, -2.05, -6.45], pitch ~-0.32, roll ~+0.40 rad) into Snapshot::weapon_feel_offset,
+        //    while Wave 14 telemetry state still ticks cleanly.
+        let mut native_sim = make_armed_world(true);
+        let mut proc_sim = make_armed_world(false);
+        let mut native_mid = ([0.0f32; 3], [0.0f32; 3]);
+        let mut proc_mid = ([0.0f32; 3], [0.0f32; 3]);
+        for (idx, sim) in [&mut native_sim, &mut proc_sim].into_iter().enumerate() {
+            // Drain 1 round so reload can trigger, then trigger reload via HostCommand::PlayActions.
+            sim.gun.sync_ammo(1, Some(24));
+            let _ = sim
+                .step(
+                    &[HostCommand::PlayActions(PlayActions::new(false, true, false))],
+                    frame_60,
+                )
+                .expect("trigger reload step");
+            let mut worst_pos_z = 0.0f32;
+            let mut worst_rot_mag = 0.0f32;
+            let mut sample = ([0.0f32; 3], [0.0f32; 3]);
+            for _ in 0..45 {
+                let snap = sim.step(&[], frame_60).expect("reload step");
+                let (p, r) = snap.weapon_feel_offset;
+                let mag = r[0].abs() + r[1].abs() + r[2].abs();
+                if mag > worst_rot_mag || p[2].abs() > worst_pos_z {
+                    worst_pos_z = worst_pos_z.max(p[2].abs());
+                    worst_rot_mag = worst_rot_mag.max(mag);
+                    sample = (p, r);
+                }
+            }
+            if idx == 0 {
+                native_mid = sample;
+            } else {
+                proc_mid = sample;
+            }
+        }
+        let (np, nr) = native_mid;
+        let (pp, pr) = proc_mid;
+        assert!(
+            native_sim.wave14_viewmodel_feel_state().2.is_some(),
+            "Wave 14 reload cadence telemetry must keep ticking when native arms are active"
+        );
+        assert!(
+            pp[2].abs() > 1.5 || pr[0].abs() > 0.12 || pr[2].abs() > 0.15,
+            "procedural fallback should still apply Wave 14 reload cadence: pos={pp:?} rot={pr:?}"
+        );
+        assert!(
+            np[0].abs() < 0.5
+                && np[1].abs() < 0.5
+                && np[2].abs() < 0.5
+                && nr[0].abs() < 0.05
+                && nr[1].abs() < 0.05
+                && nr[2].abs() < 0.05,
+            "native arms mid-reload must NOT inject Wave 14 reload_cadence into weapon_feel_offset: pos={np:?} rot={nr:?}"
+        );
+
+        // 2. Full sprint with native_arms = true must NOT inject Wave 14 sprint_tilt
+        //    (pos.z ~-2.6, pitch ~-0.18, roll ~+0.16 rad) into last_muzzle_kick_offset or weapon_feel_offset.
+        let mut native_sprint = make_armed_world(true);
+        let mut proc_sprint = make_armed_world(false);
+        let sprint_cmd = HostCommand::Play(PlayInput {
+            forward: true,
+            fast: true,
+            ..PlayInput::default()
+        });
+        let mut native_sprint_off = ([0.0f32; 3], [0.0f32; 3]);
+        let mut proc_sprint_off = ([0.0f32; 3], [0.0f32; 3]);
+        for (idx, sim) in [&mut native_sprint, &mut proc_sprint].into_iter().enumerate() {
+            sim.sprint_active = true;
+            sim.sprint_blend = 1.0;
+            let mut last = ([0.0f32; 3], [0.0f32; 3]);
+            for _ in 0..40 {
+                let snap = sim.step(&[sprint_cmd.clone()], frame_60).expect("sprint step");
+                sim.sprint_active = true;
+                sim.sprint_blend = 1.0;
+                last = snap.weapon_feel_offset;
+            }
+            if idx == 0 {
+                native_sprint_off = last;
+            } else {
+                proc_sprint_off = last;
+            }
+        }
+        let (_, tilt_blend_native, _) = native_sprint.wave14_viewmodel_feel_state();
+        assert!(
+            tilt_blend_native > 0.5,
+            "Wave 14 sprint_tilt telemetry must keep ticking when native arms are active, got {tilt_blend_native:?}"
+        );
+        let (nsp, nsr) = native_sprint_off;
+        let (psp, psr) = proc_sprint_off;
+        assert!(
+            psr[0] < -0.10 || psr[2] > 0.10 || psp[2] < -1.5,
+            "procedural fallback should still apply Wave 14 sprint_tilt: pos={psp:?} rot={psr:?}"
+        );
+        assert!(
+            nsr[0].abs() < 0.05 && nsr[1].abs() < 0.05 && nsr[2].abs() < 0.05 && nsp[2].abs() < 0.5,
+            "native arms sprint must NOT inject Wave 14 sprint_tilt into weapon_feel_offset: pos={nsp:?} rot={nsr:?}"
         );
     }
 }

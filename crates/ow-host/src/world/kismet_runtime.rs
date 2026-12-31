@@ -253,6 +253,7 @@ struct DelayedImpulse {
     order: u64,
     op: ObjRef,
     input: i32,
+    from_level_startup: bool,
 }
 
 impl PartialEq for DelayedImpulse {
@@ -286,6 +287,7 @@ enum LatentOp {
         remaining_sec: f64,
         paused: bool,
         output_idx: usize,
+        from_level_startup: bool,
     },
     Dialog {
         op: ObjRef,
@@ -310,6 +312,105 @@ struct CapturedDialogLine {
     tag_path: Option<String>,
 }
 
+/// Save-hydration context installed on [`KismetRuntime`] before its first tick so a mid-chapter
+/// `Continue` reload suppresses fresh-entry `SeqEvent_LevelStartup` / opening cinematic `Dialog`,
+/// `CameraFade`, `ToggleCinematicMode`, and `ToggleInput` outputs while still permitting active
+/// mission remote events and interactive objective triggers (**UNVERIFIED** host reload guard).
+#[derive(Debug, Clone, Default)]
+pub struct ReloadHydrationContext {
+    pub is_mid_chapter_reload: bool,
+    pub map_name: String,
+    pub completed_missions: DetSet<String>,
+    pub active_missions: DetSet<String>,
+    pub story_flags: DetSet<String>,
+}
+
+impl ReloadHydrationContext {
+    /// Builds a [`ReloadHydrationContext`] from a map name and saved [`ow_save::CampaignSaveState`].
+    /// Returns `is_mid_chapter_reload == true` whenever the save has progressed past initial arrival
+    /// on the target map (`Glacial_P` past `FLAG_HUD_BOOTED`/Eye-Rip/first-gun, or `SouthernShelf_P` /
+    /// `Ice_P` / `Sanctuary_P` with saved progress on that map; **UNVERIFIED**).
+    pub fn from_campaign_save(map_name: &str, campaign: &ow_save::CampaignSaveState) -> Self {
+        let lower = map_name.trim().to_ascii_lowercase();
+        let leaf = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+        let stem = leaf.strip_suffix(".upk").unwrap_or(leaf);
+        let is_mid_chapter_reload = if campaign.is_default_empty() {
+            false
+        } else {
+            match stem {
+                "glacial_p" | "glacial" | "glacialintro_p" => {
+                    campaign.has_story_flag(ow_save::campaign::FLAG_HUD_BOOTED)
+                        || campaign.has_story_flag("claptrap_eye_rip_completed")
+                        || campaign.has_story_flag("got_first_gun")
+                        || campaign.has_story_flag(ow_save::campaign::FLAG_FIRST_GUN_LOOTED)
+                        || campaign.has_story_flag("glacial_gate_unlocked")
+                        || campaign.has_story_flag(ow_save::campaign::FLAG_KNUCKLE_DRAGGER_DEFEATED)
+                        || campaign.has_story_flag("claptrap_eye_picked_up")
+                        || campaign.has_story_flag(ow_save::campaign::FLAG_CLAPTRAP_EYE_RETURNED)
+                        || campaign.has_story_flag("glacial_exit_unlocked")
+                        || campaign.is_boss_defeated("knuckle_dragger")
+                }
+                "southernshelf_p" | "southernshelf" => {
+                    campaign.has_story_flag("ep2_arrival_vo_played")
+                        || campaign.has_story_flag("liars_berg_cleared")
+                        || campaign.has_story_flag("hammerlock_met")
+                        || campaign.has_story_flag(ow_save::campaign::FLAG_LIARS_BERG_POWER_ON)
+                        || campaign.has_story_flag(ow_save::campaign::FLAG_BOOM_BEWM_DEFEATED)
+                        || campaign.has_story_flag("flynt_elevator_activated")
+                        || campaign.has_story_flag(ow_save::campaign::FLAG_CAPTAIN_FLYNT_DEFEATED)
+                        || campaign.has_story_flag("southern_shelf_exit_unlocked")
+                        || campaign.is_boss_defeated("boom_bewm")
+                        || campaign.is_boss_defeated("captain_flynt")
+                }
+                "ice_p" | "ice" => {
+                    campaign.has_story_flag("ep3_arrival_vo_played")
+                        || campaign.has_story_flag(ow_save::campaign::FLAG_CATCH_A_RIDE_ACTIVATED)
+                        || campaign.has_story_flag("reiss_bandits_defeated")
+                        || campaign.has_story_flag(ow_save::campaign::FLAG_POWER_CORE_COLLECTED)
+                        || campaign.has_story_flag(ow_save::campaign::FLAG_SANCTUARY_GATE_POWERED)
+                        || campaign.has_story_flag(ow_save::campaign::FLAG_SANCTUARY_POWER_CORE_INSTALLED)
+                        || campaign.has_story_flag(ow_save::campaign::FLAG_ICE_SANCTUARY_GATE_UNLOCKED)
+                }
+                "sanctuary_p" | "sanctuary" => {
+                    campaign.has_story_flag("sanctuary_arrival_vo_played")
+                        || campaign.has_story_flag("sanctuary_arrival_free_roam_ready")
+                        || campaign.has_story_flag("sanctuary_arrival_open_gate")
+                        || campaign.has_story_flag("sanctuary_arrival_welcome")
+                        || campaign.has_story_flag("sanctuary_arrival_hq_entered")
+                }
+                _ => !campaign.story_flags.is_empty() || !campaign.mission_progress.is_empty(),
+            }
+        };
+
+        let mut completed_missions = DetSet::new();
+        let mut active_missions = DetSet::new();
+        for (id, rec) in &campaign.mission_progress {
+            match rec.status {
+                ow_save::MissionSaveStatus::Completed => {
+                    completed_missions.insert(id.to_ascii_lowercase());
+                }
+                ow_save::MissionSaveStatus::Active | ow_save::MissionSaveStatus::ReadyToTurnIn => {
+                    active_missions.insert(id.to_ascii_lowercase());
+                }
+                _ => {}
+            }
+        }
+        let story_flags: DetSet<String> = campaign
+            .story_flags
+            .iter()
+            .map(|f| f.to_ascii_lowercase())
+            .collect();
+
+        Self {
+            is_mid_chapter_reload,
+            map_name: map_name.to_string(),
+            completed_missions,
+            active_missions,
+            story_flags,
+        }
+    }
+}
+
 /// VM service wrapper exposing [`KismetRuntime`] to native/host callers via `vm.service::<KismetRuntimeService>()`.
 pub struct KismetRuntimeService {
     pub runtime: Rc<RefCell<KismetRuntime>>,
@@ -321,6 +422,10 @@ pub struct KismetRuntime {
     dialog_pkg: Option<PackageId>,
     dialog: DialogSystem,
     captured_dialog_lines: Rc<RefCell<Vec<CapturedDialogLine>>>,
+    /// Mid-chapter reload hydration context suppressing fresh-entry `LevelStartup` cinematics.
+    reload_hydration: ReloadHydrationContext,
+    /// True while dispatching an impulse chain rooted at `SeqEvent_LevelStartup` / `LevelLoaded`.
+    current_impulse_from_level_startup: bool,
     /// Pending lifecycle flags queued by `LevelSequenceBringup` during map bring-up and drained on tick 1.
     pending_begin_play: bool,
     match_started_notified: bool,
@@ -346,8 +451,8 @@ pub struct KismetRuntime {
     now: f64,
     order: u64,
     stack: Vec<ObjRef>,
-    pending_inputs: DetMap<ObjRef, VecDeque<i32>>,
-    collected: Vec<(ObjRef, i32)>,
+    pending_inputs: DetMap<ObjRef, VecDeque<(i32, bool)>>,
+    collected: Vec<(ObjRef, i32, bool)>,
     delayed_queue: BinaryHeap<DelayedImpulse>,
     pending_matinee_callbacks: VecDeque<(ObjRef, String)>,
     latent_ops: Vec<LatentOp>,
@@ -451,6 +556,8 @@ impl KismetRuntime {
             dialog_pkg,
             dialog,
             captured_dialog_lines: captured,
+            reload_hydration: ReloadHydrationContext::default(),
+            current_impulse_from_level_startup: false,
             pending_begin_play: false,
             match_started_notified: false,
             pending_level_startup: false,
@@ -513,6 +620,24 @@ impl KismetRuntime {
         }
     }
 
+    /// Configures mid-chapter save-reload hydration context on this [`KismetRuntime`] BEFORE
+    /// its first tick so fresh-entry `SeqEvent_LevelStartup` opening cinematics (`Dialog`,
+    /// `CameraFade`, `ToggleCinematicMode`, `ToggleInput`) are suppressed while active mission
+    /// remote events and interactive objective triggers stay active (`UNVERIFIED`).
+    pub fn set_mid_chapter_reload(&mut self, ctx: ReloadHydrationContext) {
+        self.reload_hydration = ctx;
+    }
+
+    /// Returns `true` when this [`KismetRuntime`] is configured for a mid-chapter save reload.
+    pub fn is_mid_chapter_reload(&self) -> bool {
+        self.reload_hydration.is_mid_chapter_reload
+    }
+
+    /// Borrows the installed [`ReloadHydrationContext`].
+    pub fn reload_hydration(&self) -> &ReloadHydrationContext {
+        &self.reload_hydration
+    }
+
     /// Configures the per-op per-tick execution pulse cap (clamped to `>= 1`; `UNVERIFIED` host guard).
     pub fn with_max_op_pulses_per_tick(mut self, cap: usize) -> Self {
         self.max_op_pulses_per_tick = cap.max(1);
@@ -559,6 +684,7 @@ impl KismetRuntime {
         self.pending_level_beginning = false;
         self.pending_level_loaded = false;
         self.startup_events_fired = false;
+        self.current_impulse_from_level_startup = false;
         self.now = 0.0;
         self.order = 0;
         self.stack.clear();
@@ -1005,13 +1131,13 @@ impl KismetRuntime {
                     (!is_unloaded && !is_beginning).then_some(0)
                 })
             {
-                self.queue_impulse(&vm.space, ev, EVENT_SINGLE_OUTPUT_BASE - idx as i32);
+                self.queue_impulse_tagged(&vm.space, ev, EVENT_SINGLE_OUTPUT_BASE - idx as i32, true);
                 matched_any = true;
             }
             if beginning_of_level
                 && let Some(idx) = output_index_by_desc(&vm.space, ev, "Beginning of Level")
             {
-                self.queue_impulse(&vm.space, ev, EVENT_SINGLE_OUTPUT_BASE - idx as i32);
+                self.queue_impulse_tagged(&vm.space, ev, EVENT_SINGLE_OUTPUT_BASE - idx as i32, true);
                 matched_any = true;
             }
             if matched_any {
@@ -1026,7 +1152,7 @@ impl KismetRuntime {
         let events = self.level_startup_events.clone();
         let mut fired = 0usize;
         for ev in events {
-            if self.try_enter_event(vm, ev, None) {
+            if self.try_enter_event_tagged(vm, ev, None, true) {
                 fired += 1;
             }
         }
@@ -1250,10 +1376,11 @@ impl KismetRuntime {
             }
             let input_delay = sanitize_timer_sec(input_activate_delay(&vm.space, target, input_idx));
             let total_delay = sanitize_timer_sec(output_delay + input_delay);
+            let from_startup = self.current_impulse_from_level_startup;
             if total_delay > 0.0 {
-                self.push_delayed(self.now + total_delay, target, input_idx);
+                self.push_delayed(self.now + total_delay, target, input_idx, from_startup);
             } else {
-                self.collected.push((target, input_idx));
+                self.collected.push((target, input_idx, from_startup));
             }
         }
     }
@@ -1457,6 +1584,7 @@ impl KismetRuntime {
                     remaining_sec,
                     paused,
                     output_idx,
+                    from_level_startup,
                 } => {
                     if !remaining_sec.is_finite() {
                         *remaining_sec = 0.0;
@@ -1467,8 +1595,12 @@ impl KismetRuntime {
                     if *remaining_sec <= 1e-6 {
                         let op = *op;
                         let out = *output_idx;
+                        let from_startup = *from_level_startup;
                         self.push_trace(format!("delay {} finished", object_leaf_name(&vm.space, op)));
+                        let prev = self.current_impulse_from_level_startup;
+                        self.current_impulse_from_level_startup = from_startup;
                         self.fire_output_index(vm, op, out);
+                        self.current_impulse_from_level_startup = prev;
                     } else {
                         remaining.push(latent);
                     }
@@ -1579,7 +1711,7 @@ impl KismetRuntime {
                     break;
                 }
                 if let Some(due) = self.delayed_queue.pop() {
-                    self.queue_impulse(&vm.space, due.op, due.input);
+                    self.queue_impulse_tagged(&vm.space, due.op, due.input, due.from_level_startup);
                 }
             }
 
@@ -1588,7 +1720,7 @@ impl KismetRuntime {
             };
             self.stack.pop();
 
-            let Some(input_idx) = self.pending_inputs.get_mut(&op).and_then(VecDeque::pop_front) else {
+            let Some((input_idx, from_level_startup)) = self.pending_inputs.get_mut(&op).and_then(VecDeque::pop_front) else {
                 continue;
             };
 
@@ -1608,6 +1740,8 @@ impl KismetRuntime {
             *tick_steps += 1;
             self.diagnostics.impulses_executed = self.diagnostics.impulses_executed.saturating_add(1);
 
+            let prev_from_startup = self.current_impulse_from_level_startup;
+            self.current_impulse_from_level_startup = from_level_startup;
             if input_idx == EVENT_ALL_OUTPUTS {
                 let count = match read(&vm.space, op, "OutputLinks") {
                     Some(Value::Array(arr)) => arr.len(),
@@ -1626,6 +1760,7 @@ impl KismetRuntime {
             } else {
                 self.execute_op(vm, op, input_idx);
             }
+            self.current_impulse_from_level_startup = prev_from_startup;
 
             // Re-queue if this op has another pending activation (UE3 A4 steps 6-7).
             if self.pending_inputs.get(&op).is_some_and(|q| !q.is_empty()) && !self.stack.contains(&op) {
@@ -1641,7 +1776,7 @@ impl KismetRuntime {
         }
     }
 
-    fn push_delayed(&mut self, due: f64, op: ObjRef, input: i32) {
+    fn push_delayed(&mut self, due: f64, op: ObjRef, input: i32, from_level_startup: bool) {
         if !(due.is_finite() && self.now.is_finite()) {
             return;
         }
@@ -1661,10 +1796,21 @@ impl KismetRuntime {
             order,
             op,
             input,
+            from_level_startup,
         });
     }
 
     fn queue_impulse(&mut self, space: &ObjectSpace, op: ObjRef, input: i32) {
+        self.queue_impulse_tagged(space, op, input, false);
+    }
+
+    fn queue_impulse_tagged(
+        &mut self,
+        space: &ObjectSpace,
+        op: ObjRef,
+        input: i32,
+        from_level_startup: bool,
+    ) {
         if input >= 0 && input_is_disabled(space, op, input) {
             return;
         }
@@ -1674,7 +1820,7 @@ impl KismetRuntime {
             self.diagnostics.record_error("kismet_pending_inputs_overflow");
             return;
         }
-        queue.push_back(input);
+        queue.push_back((input, from_level_startup));
         if !self.stack.contains(&op) {
             if self.stack.len() < self.max_dispatch_depth {
                 self.stack.push(op);
@@ -1690,7 +1836,7 @@ impl KismetRuntime {
             return;
         }
         let links = std::mem::take(&mut self.collected);
-        for &(op, input) in &links {
+        for &(op, input, from_level_startup) in &links {
             if input >= 0 && input_is_disabled(space, op, input) {
                 continue;
             }
@@ -1700,10 +1846,10 @@ impl KismetRuntime {
                 self.diagnostics.record_error("kismet_pending_inputs_overflow");
                 continue;
             }
-            queue.push_back(input);
+            queue.push_back((input, from_level_startup));
         }
         // Push in reverse link order so the first link's target sits on top of the DFS stack.
-        for &(op, _) in links.iter().rev() {
+        for &(op, _, _) in links.iter().rev() {
             if self.pending_inputs.get(&op).is_some_and(|q| !q.is_empty()) && !self.stack.contains(&op) {
                 if self.stack.len() < self.max_dispatch_depth {
                     self.stack.push(op);
@@ -1768,11 +1914,21 @@ impl KismetRuntime {
     }
 
     fn try_enter_event(&mut self, vm: &mut Vm, ev: ObjRef, instigator: Option<ObjRef>) -> bool {
+        self.try_enter_event_tagged(vm, ev, instigator, false)
+    }
+
+    fn try_enter_event_tagged(
+        &mut self,
+        vm: &mut Vm,
+        ev: ObjRef,
+        instigator: Option<ObjRef>,
+        from_level_startup: bool,
+    ) -> bool {
         if !self.check_event_activatable(vm, ev) {
             return false;
         }
         self.record_event_trigger(vm, ev, instigator);
-        self.queue_impulse(&vm.space, ev, EVENT_ALL_OUTPUTS);
+        self.queue_impulse_tagged(&vm.space, ev, EVENT_ALL_OUTPUTS, from_level_startup);
         true
     }
 
@@ -2135,12 +2291,21 @@ impl KismetRuntime {
 
         // 5. Gearbox / Willow Domain Ops (Mission, AI, Population, Behavior, Door, AkEvent, Cinematics, Music)
         if leaf.eq_ignore_ascii_case("WillowSeqCond_ShouldStartNewGameCinematics") {
-            if let Some(idx) = output_index_by_desc(&vm.space, op, "True")
-                .or_else(|| output_index_by_desc(&vm.space, op, "Yes"))
+            let start_cinematics = !self.reload_hydration.is_mid_chapter_reload;
+            if start_cinematics {
+                if let Some(idx) = output_index_by_desc(&vm.space, op, "True")
+                    .or_else(|| output_index_by_desc(&vm.space, op, "Yes"))
+                {
+                    self.fire_output_index(vm, op, idx);
+                } else {
+                    self.fire_output_index(vm, op, 0);
+                }
+            } else if let Some(idx) = output_index_by_desc(&vm.space, op, "False")
+                .or_else(|| output_index_by_desc(&vm.space, op, "No"))
             {
                 self.fire_output_index(vm, op, idx);
             } else {
-                self.fire_output_index(vm, op, 0);
+                self.fire_output_index(vm, op, 1);
             }
             return;
         }
@@ -2325,6 +2490,13 @@ impl KismetRuntime {
     // -----------------------------------------------------------------------------------------------------------
 
     fn exec_trigger_dialog(&mut self, vm: &mut Vm, op: ObjRef) {
+        if self.reload_hydration.is_mid_chapter_reload && self.current_impulse_from_level_startup {
+            self.push_trace(format!(
+                "dialog {} suppressed (mid-chapter reload level-startup)",
+                object_leaf_name(&vm.space, op)
+            ));
+            return;
+        }
         self.diagnostics.dialog_triggers = self.diagnostics.dialog_triggers.saturating_add(1);
 
         let group_val = read(&vm.space, op, "Group")
@@ -2981,6 +3153,7 @@ impl KismetRuntime {
                 remaining_sec: duration,
                 paused: false,
                 output_idx: finished_idx,
+                from_level_startup: self.current_impulse_from_level_startup,
             });
         }
     }
@@ -3197,6 +3370,17 @@ impl KismetRuntime {
                 _ => !self.cinematic_mode.unwrap_or(false),
             },
         };
+        if self.reload_hydration.is_mid_chapter_reload
+            && self.current_impulse_from_level_startup
+            && next
+        {
+            self.push_trace(format!(
+                "toggle_cinematic_mode {} suppressed (mid-chapter reload level-startup)",
+                object_leaf_name(&vm.space, op)
+            ));
+            self.fire_named_or_zero(vm, op, "Out");
+            return;
+        }
         self.cinematic_mode = Some(next);
         self.fire_named_or_zero(vm, op, "Out");
     }
@@ -3215,6 +3399,17 @@ impl KismetRuntime {
                 _ => !self.input_locked.unwrap_or(false),
             },
         };
+        if self.reload_hydration.is_mid_chapter_reload
+            && self.current_impulse_from_level_startup
+            && next_locked
+        {
+            self.push_trace(format!(
+                "toggle_input {} suppressed (mid-chapter reload level-startup)",
+                object_leaf_name(&vm.space, op)
+            ));
+            self.fire_named_or_zero(vm, op, "Out");
+            return;
+        }
         self.input_locked = Some(next_locked);
         self.fire_named_or_zero(vm, op, "Out");
     }
@@ -3388,6 +3583,14 @@ impl KismetRuntime {
     }
 
     fn exec_camera_fade(&mut self, vm: &mut Vm, op: ObjRef) {
+        if self.reload_hydration.is_mid_chapter_reload && self.current_impulse_from_level_startup {
+            self.push_trace(format!(
+                "camera_fade {} suppressed (mid-chapter reload level-startup)",
+                object_leaf_name(&vm.space, op)
+            ));
+            self.fire_named_or_zero(vm, op, "Out");
+            return;
+        }
         let fade_alpha_vec = read_vector2d_prop(&vm.space, op, "FadeAlpha");
         let explicit_to_prop = read_f64_prop(&vm.space, op, "FadeOpacity")
             .or_else(|| read_f64_prop(&vm.space, op, "ToAlpha"));
@@ -4061,23 +4264,62 @@ impl KismetRuntime {
             });
 
         // Read-only mission condition ops (`SeqCond_Mission*` / `MissionCondition` / `*Status*`)
-        // delegate to the VM `MissionConditions` service and branch outputs WITHOUT emitting any
-        // mutating `KismetMissionCommand` side effects (`UNVERIFIED` host guard).
+        // consult the hydrated `WorldMissionBridge` first (then VM `MissionConditions`) and branch
+        // outputs WITHOUT emitting any mutating `KismetMissionCommand` side effects (`UNVERIFIED`).
         if cls_path.contains("SeqCond_")
             || leaf.contains("Cond")
             || leaf.contains("Condition")
             || leaf.contains("Status")
         {
-            let complete = mission_obj
-                .and_then(|m| {
-                    ow_vm::mission_conditions::answers(vm)
-                        .ok()
-                        .flatten()
-                        .and_then(|a| a.mission_complete(vm, m).ok())
-                })
-                .unwrap_or(false);
+            let bridge_status = mission_obj.and_then(|m| {
+                let path = object_full_path(vm, m);
+                crate::world::mission_bridge::world_mission_bridge(vm)
+                    .and_then(|b| b.try_borrow().ok().and_then(|g| g.mission_status_for_path(&path)))
+            });
+            let complete = bridge_status == Some(ow_mission::tracker::Status::Complete)
+                || mission_obj
+                    .and_then(|m| {
+                        ow_vm::mission_conditions::answers(vm)
+                            .ok()
+                            .flatten()
+                            .and_then(|a| a.mission_complete(vm, m).ok())
+                    })
+                    .unwrap_or(false);
             if output_index_by_desc(&vm.space, op, "Not Started").is_some() {
-                self.fire_named_output(vm, op, if complete { "Complete" } else { "Not Started" });
+                let branch = match bridge_status {
+                    Some(ow_mission::tracker::Status::Complete) => "Complete",
+                    Some(ow_mission::tracker::Status::ReadyToTurnIn) => {
+                        if output_index_by_desc(&vm.space, op, "Ready to Turn In").is_some() {
+                            "Ready to Turn In"
+                        } else if output_index_by_desc(&vm.space, op, "Ready").is_some() {
+                            "Ready"
+                        } else {
+                            "Active"
+                        }
+                    }
+                    Some(ow_mission::tracker::Status::Active) => {
+                        if output_index_by_desc(&vm.space, op, "Active").is_some() {
+                            "Active"
+                        } else {
+                            "Not Started"
+                        }
+                    }
+                    Some(ow_mission::tracker::Status::Failed) => {
+                        if output_index_by_desc(&vm.space, op, "Failed").is_some() {
+                            "Failed"
+                        } else {
+                            "Not Started"
+                        }
+                    }
+                    _ => {
+                        if complete {
+                            "Complete"
+                        } else {
+                            "Not Started"
+                        }
+                    }
+                };
+                self.fire_named_output(vm, op, branch);
             } else if output_index_by_desc(&vm.space, op, "True").is_some() {
                 self.fire_named_output(vm, op, if complete { "True" } else { "False" });
             } else {

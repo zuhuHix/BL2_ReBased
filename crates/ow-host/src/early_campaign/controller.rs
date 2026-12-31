@@ -231,13 +231,70 @@ impl EarlyCampaignController {
                 save.mark_story_flag(flag);
             }
         }
-        let mut emitted_one_shot_vo_events: DetSet<&'static str> = DetSet::new();
-        if save.has_story_flag(FLAG_HUD_BOOTED) {
-            emitted_one_shot_vo_events.insert(VO_EP1_INTRO_DIG);
-        }
-        if save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER)
+        let got_gun = save.has_story_flag(FLAG_GOT_FIRST_GUN)
+            || save.has_story_flag(FLAG_FIRST_GUN_LOOTED);
+        let kd_defeated = eye_returned
+            || save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER)
             || save.has_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED)
-        {
+            || save.has_story_flag(FLAG_CLAPTRAP_EYE_PICKED_UP);
+        let gate_flipped = kd_defeated || save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+        let followed_ch1 = save
+            .mission_progress
+            .get(MISSION_MY_FIRST_GUN)
+            .is_some_and(|r| {
+                r.completed_objectives
+                    .iter()
+                    .any(|o| o.eq_ignore_ascii_case("follow_claptrap"))
+            });
+        let past_shelter_ch1 = eye_rip_done || followed_ch1 || gate_flipped;
+
+        if mode == MapMode::Chapter1Glacial && (eye_rip_done || got_gun) {
+            save.unlock_fast_travel("GlacialIgloo");
+            let stale_tag = save.last_spawn_tag.as_deref().is_none_or(|t| {
+                let low = t.trim().to_ascii_lowercase();
+                low.is_empty()
+                    || low == "station_sanctuary"
+                    || low == "sanctuary"
+                    || low == "glacial_p"
+                    || low == "glacial"
+                    || low == "glacialintro_p"
+            });
+            if stale_tag {
+                save.last_spawn_tag = Some("GlacialIgloo".to_string());
+            }
+        }
+
+        let mut emitted_one_shot_vo_events: DetSet<&'static str> = DetSet::new();
+        if save.has_story_flag(FLAG_HUD_BOOTED) || past_opening_ch1 {
+            for ev in [
+                VO_EP1_INTRO_DIG,
+                VO_EP1_INTRO_ALIVE,
+                VO_EP1_INTRO_ECHO,
+                VO_EP1_ECHO_HANDOVER,
+                VO_EP1_FOLLOW_GO,
+                VO_EP1_ANGEL_ECHO,
+            ] {
+                emitted_one_shot_vo_events.insert(ev);
+            }
+        }
+        if followed_ch1 || eye_rip_done || past_shelter_ch1 {
+            for ev in [
+                VO_EP1_YOU_MADE_IT,
+                VO_EP1_ADDED_SECURITY,
+                VO_EP1_EYE_RIP_ECHO,
+                VO_EP1_EYE_RIP_BLIND,
+            ] {
+                emitted_one_shot_vo_events.insert(ev);
+            }
+        }
+        if got_gun {
+            emitted_one_shot_vo_events.insert(VO_EP1_IGLOO_CABINET);
+        }
+        if gate_flipped {
+            emitted_one_shot_vo_events.insert(VO_EP1_POWER_SWITCH);
+        }
+        if kd_defeated {
+            emitted_one_shot_vo_events.insert(VO_EP1_KNUCKLE_DRAGGER);
             emitted_one_shot_vo_events.insert(VO_EP1_EYE_RECOVERED);
         }
         if eye_returned {
@@ -255,48 +312,89 @@ impl EarlyCampaignController {
                 emitted_one_shot_vo_events.insert(ev);
             }
         }
-        if save.has_story_flag("ep2_arrival_vo_played") {
+        let flynt_done_ch2 = save.is_boss_defeated(BOSS_ID_CAPTAIN_FLYNT)
+            || save.has_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED)
+            || save.has_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED_ALIAS)
+            || save.has_story_flag(FLAG_SOUTHERN_SHELF_EXIT_UNLOCKED);
+        let boom_done_ch2 = flynt_done_ch2
+            || save.is_boss_defeated(BOSS_ID_BOOM_BEWM)
+            || save.has_story_flag(FLAG_BOOM_BEWM_DEFEATED);
+        let berg_done_ch2 = boom_done_ch2
+            || save.has_story_flag(FLAG_HAMMERLOCK_MET)
+            || save.has_story_flag(FLAG_LIARS_BERG_CLEARED)
+            || save.has_story_flag(FLAG_LIARS_BERG_POWER_ON);
+        if save.has_story_flag("ep2_arrival_vo_played") || berg_done_ch2 {
             emitted_one_shot_vo_events.insert(VO_EP2_LIARS_BERG_ARRIVAL);
+            emitted_one_shot_vo_events.insert(constants::VO_EP2_CLAPTRAP_LIARS_BERG_WELCOME);
         }
-        if save.is_boss_defeated(BOSS_ID_BOOM_BEWM)
-            || save.has_story_flag(FLAG_BOOM_BEWM_DEFEATED)
-        {
+        if berg_done_ch2 {
+            for ev in [
+                VO_EP2_HAMMERLOCK_GREETING,
+                VO_EP2_HAMMERLOCK_EYE_REPAIR,
+                constants::VO_EP2_CLAPTRAP_EYE_REPAIRED,
+                constants::VO_EP2_HAMMERLOCK_BERG_CLEARED,
+                constants::VO_EP2_HAMMERLOCK_SHIELD_GIFT,
+                VO_EP2_HAMMERLOCK_BEST_MINION,
+            ] {
+                emitted_one_shot_vo_events.insert(ev);
+            }
+        }
+        if save.has_story_flag(FLAG_LIARS_BERG_POWER_ON) || boom_done_ch2 {
+            emitted_one_shot_vo_events.insert(constants::VO_EP2_CLAPTRAP_FUSE_BOX);
+        }
+        if boom_done_ch2 {
             emitted_one_shot_vo_events.insert(VO_EP2_BOOM_BEWM_ENCOUNTER);
             emitted_one_shot_vo_events.insert(VO_EP2_BOOM_BEWM_TAUNT);
+            emitted_one_shot_vo_events.insert(constants::VO_EP2_BOOM_BEWM_DEFEAT);
         }
-        if save.is_boss_defeated(BOSS_ID_CAPTAIN_FLYNT)
-            || save.has_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED)
-        {
+        if save.has_story_flag(FLAG_FLYNT_ELEVATOR_ACTIVATED) || flynt_done_ch2 {
+            emitted_one_shot_vo_events.insert(constants::VO_EP2_FLYNT_SHIP_ELEVATOR);
+        }
+        if flynt_done_ch2 {
             emitted_one_shot_vo_events.insert(VO_EP2_FLYNT_TAUNT);
             emitted_one_shot_vo_events.insert(VO_EP2_FLYNT_FLAME_TAUNT);
             emitted_one_shot_vo_events.insert(VO_EP2_FLYNT_DEFEAT);
         }
-        if save.has_story_flag("ep3_arrival_vo_played") {
+        let ch3_gate_powered = save.has_story_flag(FLAG_SANCTUARY_GATE_POWERED)
+            || save.has_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED)
+            || save.has_story_flag(FLAG_ICE_SANCTUARY_GATE_UNLOCKED);
+        let ch3_core_collected = ch3_gate_powered
+            || save.has_story_flag(FLAG_POWER_CORE_COLLECTED)
+            || save.has_story_flag(FLAG_POWER_CORE_RECOVERED);
+        let ch3_bandits_cleared =
+            ch3_core_collected || save.has_story_flag(FLAG_REISS_BANDITS_DEFEATED);
+        if save.has_story_flag("ep3_arrival_vo_played")
+            || save.has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED)
+            || ch3_bandits_cleared
+        {
+            emitted_one_shot_vo_events.insert(constants::VO_EP3_ARRIVAL_ANGEL);
             emitted_one_shot_vo_events.insert(VO_EP3_ARRIVAL_SCOOTER);
         }
-        if save.has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED) {
+        if save.has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED) || ch3_gate_powered {
             emitted_one_shot_vo_events.insert(VO_EP3_CATCH_A_RIDE_ONLINE);
         }
-        if save.has_story_flag("ep3_reiss_distress_vo_played") {
+        if save.has_story_flag("ep3_reiss_distress_vo_played") || ch3_bandits_cleared {
             emitted_one_shot_vo_events.insert(VO_EP3_REISS_DISTRESS);
         }
-        if save.has_story_flag(FLAG_REISS_BANDITS_DEFEATED) {
+        if ch3_bandits_cleared {
             emitted_one_shot_vo_events.insert(VO_EP3_REISS_BANDITS_CLEARED);
             emitted_one_shot_vo_events.insert(VO_EP3_REISS_BANDITS_CLEARED_SCOOTER);
         }
-        if save.has_story_flag(FLAG_POWER_CORE_COLLECTED)
-            || save.has_story_flag(FLAG_POWER_CORE_RECOVERED)
-        {
+        if ch3_core_collected {
             emitted_one_shot_vo_events.insert(VO_EP3_POWER_CORE_PICKUP);
         }
-        if save.has_story_flag(FLAG_SANCTUARY_GATE_POWERED)
-            || save.has_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED)
-            || save.has_story_flag(FLAG_ICE_SANCTUARY_GATE_UNLOCKED)
-        {
+        if ch3_gate_powered {
+            emitted_one_shot_vo_events.insert(constants::VO_EP3_SANCTUARY_GATE_DAVIS);
             emitted_one_shot_vo_events.insert(VO_EP3_SANCTUARY_GATE_POWERED);
         }
-        if save.has_story_flag(FLAG_SANCTUARY_ARRIVAL_VO_PLAYED) {
+        if save.has_story_flag(FLAG_SANCTUARY_ARRIVAL_VO_PLAYED)
+            || save.has_story_flag("sanctuary_arrival_free_roam_ready")
+        {
+            emitted_one_shot_vo_events.insert(constants::VO_SANCTUARY_ARRIVAL_ANGEL);
             emitted_one_shot_vo_events.insert(VO_SANCTUARY_FIRST_ARRIVAL);
+            emitted_one_shot_vo_events.insert(constants::VO_SANCTUARY_DAVIS_MOONSHOTS);
+            emitted_one_shot_vo_events.insert(constants::VO_SANCTUARY_DAVIS_OPEN_GATE);
+            emitted_one_shot_vo_events.insert(constants::VO_SANCTUARY_JACK_BROADCAST);
         }
         let claptrap_blinded = match mode {
             MapMode::Chapter1Glacial => eye_rip_done,
@@ -308,21 +406,6 @@ impl EarlyCampaignController {
         }
         let pistol_cabinet_unlocked = mode != MapMode::Chapter1Glacial || eye_rip_done;
 
-        let followed_ch1 = save
-            .mission_progress
-            .get(MISSION_MY_FIRST_GUN)
-            .is_some_and(|r| {
-                r.completed_objectives
-                    .iter()
-                    .any(|o| o.eq_ignore_ascii_case("follow_claptrap"))
-            });
-        let past_shelter_ch1 = eye_rip_done
-            || followed_ch1
-            || eye_returned
-            || save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED)
-            || save.has_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED)
-            || save.has_story_flag(FLAG_CLAPTRAP_EYE_PICKED_UP)
-            || save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER);
         let glacial_escort_stage = if mode != MapMode::Chapter1Glacial || past_shelter_ch1 {
             GlacialEscortStage::Completed
         } else if fresh_glacial_opening {
@@ -362,6 +445,7 @@ impl EarlyCampaignController {
             glacial_shelter_action_stepped: false,
             glacial_waiting_at_rendezvous: false,
             claptrap_exit_route_started: false,
+            blind_exit_waiting_for_player: false,
             blind_exit_stage: BlindExitStage::Inactive,
             crevasse_container_hack_elapsed_sec: None,
             barge_gate_hack_state: if eye_returned
@@ -1110,8 +1194,8 @@ impl EarlyCampaignController {
         // 7a. After actor movement, check Blind Claptrap's sequential shelter exit doors
         //     (Doggy Door -> Courtyard Gate -> Rear Exit -> HyperionContainerDoor) and the
         //     scripted Hyperion Barge Gate hacking sequence (`windshear_exit_gate`) during `BLINDSIDED`.
-        self.try_auto_open_blind_claptrap_exit_doors(dt, doors);
-        self.step_glacial_barge_gate_hack(dt, doors);
+        self.try_auto_open_blind_claptrap_exit_doors(dt, safe_player_pos, player_pos_valid, doors);
+        self.step_glacial_barge_gate_hack(dt, safe_player_pos, player_pos_valid, doors);
 
         // 7b. Evaluate physical travel portals (prompts + optional walk-in portal triggers).
         let portal_trigger = if player_pos_valid {
@@ -2104,6 +2188,400 @@ impl EarlyCampaignController {
             }
     }
 
+    /// Records a checkpoint or Fast Travel station identifier as `campaign.last_spawn_tag`
+    /// (`UNVERIFIED` live checkpoint tracking).
+    pub fn set_last_spawn_tag(&mut self, tag: &str) {
+        let trimmed = tag.trim();
+        if !trimmed.is_empty() {
+            self.save.last_spawn_tag = Some(trimmed.to_string());
+        }
+    }
+
+    /// Marks a Fast Travel station identifier as unlocked in `campaign.unlocked_fast_travel`.
+    pub fn unlock_fast_travel_station(&mut self, station_id: &str) {
+        let trimmed = station_id.trim();
+        if !trimmed.is_empty() {
+            self.save.unlock_fast_travel(trimmed);
+        }
+    }
+
+    /// Returns `true` if `speaker` names a physical world NPC (as opposed to an ECHO-only / PA
+    /// narrator like Angel or Jack) whose in-person (`!is_echo`) speech must be gated on actor
+    /// presence and 3D audible range (`UNVERIFIED` host spatial VO guard).
+    pub fn is_known_physical_npc_speaker(speaker: &str) -> bool {
+        let norm = normalize_speaker_key(speaker);
+        matches!(
+            norm.as_str(),
+            "claptrap"
+                | "hammerlock"
+                | "roland"
+                | "lilith"
+                | "scooter"
+                | "marcus"
+                | "moxxi"
+                | "zed"
+                | "tannis"
+                | "earl"
+                | "reiss"
+                | "boom"
+                | "bewm"
+                | "boomboom"
+                | "flynt"
+                | "knuckledragger"
+        )
+    }
+
+    /// Resolves `(actor_id, world_pos_uu)` for a visible world speaker in the active map
+    /// (mapping `"Claptrap"`, `"Sir Hammerlock"`, `"Roland"`, `"Lilith"`, `"Scooter"`, `"Marcus"`,
+    /// `"Moxxi"`, `"Zed"`, `"Tannis"`, `"Earl"`, `"Reiss"`, etc. to their live actor position).
+    /// Returns `None` when the speaker is not present or not visible on this map (`UNVERIFIED`).
+    pub fn resolve_speaker_actor_and_position(&self, speaker: &str) -> Option<(String, [f32; 3])> {
+        let trimmed = speaker.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let norm = normalize_speaker_key(trimmed);
+        let candidate_ids: &[&str] = match norm.as_str() {
+            "claptrap" => &["claptrap", "claptrap_ep2", "claptrap_sanctuary"],
+            "hammerlock" => &["hammerlock", "sir_hammerlock"],
+            "roland" => &["roland"],
+            "lilith" => &["lilith"],
+            "scooter" => &["scooter"],
+            "marcus" => &["marcus"],
+            "moxxi" => &["moxxi", "mad_moxxi"],
+            "zed" => &["zed", "dr_zed", "doctor_zed"],
+            "tannis" => &["tannis", "patricia_tannis"],
+            "earl" => &["crazy_earl", "earl"],
+            "reiss" => &["reiss", "corporal_reiss"],
+            "boom" | "boomboom" => &["boom", "boom_bewm", "bewm"],
+            "bewm" => &["bewm", "boom", "boom_bewm"],
+            "flynt" => &["captain_flynt", "flynt"],
+            "knuckledragger" => &["knuckle_dragger"],
+            _ => &[],
+        };
+        for &cid in candidate_ids {
+            if let Some(actor) = self
+                .actors
+                .iter()
+                .find(|a| a.visible && a.id.eq_ignore_ascii_case(cid) && is_finite_vec3(a.feet_pos_uu))
+            {
+                return Some((actor.id.clone(), actor.feet_pos_uu));
+            }
+        }
+        self.actors
+            .iter()
+            .find(|a| {
+                a.visible
+                    && is_finite_vec3(a.feet_pos_uu)
+                    && (a.display_name.eq_ignore_ascii_case(trimmed)
+                        || a.id.eq_ignore_ascii_case(trimmed)
+                        || normalize_speaker_key(&a.display_name) == norm)
+            })
+            .map(|a| (a.id.clone(), a.feet_pos_uu))
+    }
+
+    /// Resolves the live world-space position (Unreal Units) of `speaker` if present and visible
+    /// in the active map (`UNVERIFIED` host spatial VO lookup).
+    pub fn resolve_speaker_world_position(&self, speaker: &str) -> Option<[f32; 3]> {
+        self.resolve_speaker_actor_and_position(speaker)
+            .map(|(_, pos)| pos)
+    }
+
+    /// Returns `true` if a Kismet `TriggerDialog` or Matinee `InterpTrackAkEvent` VO cue belongs
+    /// to an already-completed story beat or opening sequence on the current map and MUST be
+    /// suppressed on `Continue` / reload across ALL 4 first-hour maps (`UNVERIFIED`).
+    pub fn should_suppress_kismet_dialog_for_stage(
+        &self,
+        short_id: Option<u32>,
+        event_name: Option<&str>,
+    ) -> bool {
+        let resolved_from_id = short_id.and_then(|sid| self.resolve_event_name_for_short_id(sid));
+        let candidate_raw = event_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(resolved_from_id.as_deref());
+        let Some(raw) = candidate_raw else {
+            return false;
+        };
+        let lower = raw.to_ascii_lowercase();
+        let stripped = lower.strip_prefix("ak_").unwrap_or(&lower);
+
+        // 1. Direct match against any one-shot VO already emitted or monotonically seeded on reload.
+        for &seen in &self.emitted_one_shot_vo_events {
+            let seen_lower = seen.to_ascii_lowercase();
+            let seen_stripped = seen_lower.strip_prefix("ak_").unwrap_or(&seen_lower);
+            if stripped == seen_stripped || lower == seen_lower {
+                return true;
+            }
+        }
+
+        // 2. Stage-based beat-range suppression across all 4 First-Hour maps so alternate cooked
+        //    takes from completed beats (or un-hydrated LevelStartup replays) never leak on reload.
+        match self.mode {
+            MapMode::Chapter1Glacial => {
+                let hud_booted = self.save.has_story_flag(FLAG_HUD_BOOTED);
+                let eye_rip_done = self.save.has_story_flag(FLAG_EYE_RIP_COMPLETED)
+                    || self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
+                    || self.save.has_story_flag(FLAG_FIRST_GUN_LOOTED);
+                let got_gun = self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
+                    || self.save.has_story_flag(FLAG_FIRST_GUN_LOOTED);
+                let eye_returned = self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
+                    || self.save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED)
+                    || self.save.mission_status(MISSION_BLINDSIDED) == MissionSaveStatus::Completed;
+                let kd_defeated = eye_returned
+                    || self.save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER)
+                    || self.save.has_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED)
+                    || self.save.has_story_flag(FLAG_CLAPTRAP_EYE_PICKED_UP);
+                let gate_flipped = kd_defeated || self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+
+                if (hud_booted || eye_rip_done || got_gun)
+                    && (stripped.contains("vo_ep2_pt1_01")
+                        || stripped.contains("vo_ep2_pt1_02")
+                        || stripped.contains("vo_ep2_pt1_03")
+                        || stripped.contains("vo_ep2_pt1_04")
+                        || stripped.contains("vo_ep2_pt1_05")
+                        || stripped.contains("vo_ep2_pt1_06")
+                        || stripped.contains("vo_ep2_pt1_07a")
+                        || stripped.contains("vo_ep2_pt1_07b"))
+                {
+                    return true;
+                }
+                if eye_rip_done
+                    && (stripped.contains("vo_ep2_pt1_07c")
+                        || stripped.contains("vo_ep2_pt1_08")
+                        || stripped.contains("vo_ep2_pt1_09")
+                        || stripped.contains("vo_ep2_pt1_10")
+                        || stripped.contains("vo_ep2_pt1_11")
+                        || stripped.contains("vo_ep2_pt1_12")
+                        || stripped.contains("vo_ep2_pt1_13")
+                        || stripped.contains("vo_ep2_pt1_14")
+                        || stripped.contains("vo_ep2_pt1_15"))
+                {
+                    return true;
+                }
+                if got_gun
+                    && (stripped.contains("vo_ep2_pt1_07d")
+                        || stripped.contains("vo_ep2_pt1_16")
+                        || stripped.contains("vo_ep2_pt1_17")
+                        || stripped.contains("vo_ep2_pt1_18")
+                        || stripped.contains("vo_ep2_pt1_19"))
+                {
+                    return true;
+                }
+                if gate_flipped && stripped.contains("vo_ep2_pt1_21") {
+                    return true;
+                }
+                if kd_defeated
+                    && (stripped.contains("vo_ep2_pt1_29") || stripped.contains("vo_ep2_pt1_38"))
+                {
+                    return true;
+                }
+                if eye_returned && stripped.contains("vo_ep2_pt1_39") {
+                    return true;
+                }
+                if self.save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED)
+                    && (stripped.contains("vo_ep2_pt1_40")
+                        || stripped.contains("vo_ep2_pt1_41")
+                        || stripped.contains("vo_ep2_pt1_42")
+                        || stripped.contains("vo_ep2_pt1_45")
+                        || stripped.contains("vo_ep2_pt1_46"))
+                {
+                    return true;
+                }
+            }
+            MapMode::Chapter2SouthernShelf => {
+                let flynt_done = self.save.is_boss_defeated(BOSS_ID_CAPTAIN_FLYNT)
+                    || self.save.has_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED)
+                    || self.save.has_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED_ALIAS)
+                    || self.save.has_story_flag(FLAG_SOUTHERN_SHELF_EXIT_UNLOCKED);
+                let boom_done = flynt_done
+                    || self.save.is_boss_defeated(BOSS_ID_BOOM_BEWM)
+                    || self.save.has_story_flag(FLAG_BOOM_BEWM_DEFEATED);
+                let berg_done = boom_done
+                    || self.save.has_story_flag(FLAG_HAMMERLOCK_MET)
+                    || self.save.has_story_flag(FLAG_LIARS_BERG_CLEARED)
+                    || self.save.has_story_flag(FLAG_LIARS_BERG_POWER_ON);
+
+                if berg_done
+                    && (stripped.contains("vo_ep2_pt1_48")
+                        || stripped.contains("vo_ep2_pt1_49")
+                        || stripped.contains("vo_ep2_pt1_50")
+                        || stripped.contains("vo_ep2_pt1_51"))
+                {
+                    return true;
+                }
+                if boom_done
+                    && (stripped.contains("vo_ep2_pt3_01")
+                        || stripped.contains("vo_ep2_pt3_04")
+                        || stripped.contains("vo_ep2_pt3_06"))
+                {
+                    return true;
+                }
+                if flynt_done
+                    && (stripped.contains("vo_ep2_pt3_31")
+                        || stripped.contains("vo_ep2_pt3_32")
+                        || stripped.contains("vo_ep2_pt3_51"))
+                {
+                    return true;
+                }
+            }
+            MapMode::Chapter3ThreeHornsDivide => {
+                let gate_powered = self.save.has_story_flag(FLAG_SANCTUARY_GATE_POWERED)
+                    || self.save.has_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED)
+                    || self.save.has_story_flag(FLAG_ICE_SANCTUARY_GATE_UNLOCKED);
+                let core_done = gate_powered
+                    || self.save.has_story_flag(FLAG_POWER_CORE_COLLECTED)
+                    || self.save.has_story_flag(FLAG_POWER_CORE_RECOVERED);
+                let bandits_done = core_done || self.save.has_story_flag(FLAG_REISS_BANDITS_DEFEATED);
+
+                if (self.save.has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED) || bandits_done)
+                    && (stripped.contains("vo_ep3_pt1_07")
+                        || stripped.contains("vo_ep3_pt1_08")
+                        || stripped.contains("vo_ep3_pt1_14"))
+                {
+                    return true;
+                }
+                if bandits_done
+                    && (stripped.contains("vo_ep3_pt1_10")
+                        || stripped.contains("vo_ep3_pt1_12")
+                        || stripped.contains("vo_ep3_pt1_16"))
+                {
+                    return true;
+                }
+                if core_done && stripped.contains("vo_ep3_pt2_02") {
+                    return true;
+                }
+                if gate_powered
+                    && (stripped.contains("vo_ep3_pt4_06") || stripped.contains("vo_ep3_pt4_12"))
+                {
+                    return true;
+                }
+            }
+            MapMode::SanctuaryHub => {
+                if (self.save.has_story_flag(FLAG_SANCTUARY_ARRIVAL_VO_PLAYED)
+                    || self.save.has_story_flag("sanctuary_arrival_free_roam_ready"))
+                    && (stripped.contains("vo_ep4_pt1_01")
+                        || stripped.contains("vo_ep4_pt1_02")
+                        || stripped.contains("vo_ep4_pt4_03")
+                        || stripped.contains("vo_ep4_pt4_08"))
+                {
+                    return true;
+                }
+            }
+            MapMode::Unknown => {}
+        }
+        false
+    }
+
+    /// Returns `true` when `door_tag` is already permanently unlocked by saved story progress so
+    /// un-hydrated Kismet cannot re-lock or re-close it on mid-chapter `Continue` (`UNVERIFIED`).
+    pub fn is_story_door_permanently_unlocked(&self, door_tag: &str) -> bool {
+        let tag = door_tag.trim();
+        if tag.is_empty() {
+            return false;
+        }
+        match self.mode {
+            MapMode::Chapter1Glacial => {
+                let eye_rip_or_past = self.save.has_story_flag(FLAG_EYE_RIP_COMPLETED)
+                    || self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
+                    || self.save.has_story_flag(FLAG_FIRST_GUN_LOOTED)
+                    || self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+                let gate_unlocked = self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED)
+                    || self.save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER)
+                    || self.save.has_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED)
+                    || self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
+                    || self.save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED);
+                let exit_unlocked = self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
+                    || self.save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED);
+                if eye_rip_or_past
+                    && (tag.eq_ignore_ascii_case(DOOR_TAG_GLACIAL_FRONT_DOOR)
+                        || tag.eq_ignore_ascii_case(DOOR_TAG_GLACIAL_SIDE_DOOR))
+                {
+                    return true;
+                }
+                if gate_unlocked
+                    && (tag.eq_ignore_ascii_case(DOOR_TAG_GLACIAL_GATE)
+                        || tag.eq_ignore_ascii_case(DOOR_TAG_GLACIAL_DOGGY_DOOR)
+                        || tag.eq_ignore_ascii_case(DOOR_TAG_GLACIAL_COURTYARD_GATE)
+                        || tag.eq_ignore_ascii_case(DOOR_TAG_GLACIAL_BACK_EXIT)
+                        || tag.eq_ignore_ascii_case(DOOR_TAG_GLACIAL_CREVASSE_BOULDER)
+                        || tag.eq_ignore_ascii_case(DOOR_TAG_GLACIAL_CREVASSE_CONTAINER))
+                {
+                    return true;
+                }
+                exit_unlocked && tag.eq_ignore_ascii_case("windshear_exit_gate")
+            }
+            MapMode::Chapter2SouthernShelf => {
+                let flynt_done = self.save.is_boss_defeated(BOSS_ID_CAPTAIN_FLYNT)
+                    || self.save.has_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED)
+                    || self.save.has_story_flag(FLAG_SOUTHERN_SHELF_EXIT_UNLOCKED);
+                let boom_done = flynt_done
+                    || self.save.is_boss_defeated(BOSS_ID_BOOM_BEWM)
+                    || self.save.has_story_flag(FLAG_BOOM_BEWM_DEFEATED);
+                let power_on = boom_done || self.save.has_story_flag(FLAG_LIARS_BERG_POWER_ON);
+                (power_on && tag.eq_ignore_ascii_case(DOOR_TAG_LIARS_BERG_BARRIER))
+                    || (boom_done && tag.eq_ignore_ascii_case(DOOR_TAG_BOOM_BEWM_GATE))
+                    || ((flynt_done || self.save.has_story_flag(FLAG_FLYNT_ELEVATOR_ACTIVATED))
+                        && tag.eq_ignore_ascii_case(DOOR_TAG_FLYNT_ELEVATOR))
+            }
+            MapMode::Chapter3ThreeHornsDivide => {
+                let gate_powered = self.save.has_story_flag(FLAG_SANCTUARY_GATE_POWERED)
+                    || self.save.has_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED)
+                    || self.save.has_story_flag(FLAG_ICE_SANCTUARY_GATE_UNLOCKED);
+                gate_powered && tag.eq_ignore_ascii_case(DOOR_TAG_SANCTUARY_OUTER_GATE)
+            }
+            MapMode::SanctuaryHub => {
+                let open_gate = self.save.has_story_flag("sanctuary_arrival_open_gate")
+                    || self.save.has_story_flag("sanctuary_arrival_free_roam_ready");
+                let scooter_open = self.save.has_story_flag("sanctuary_arrival_scooter_doors_open")
+                    || self.save.has_story_flag("sanctuary_arrival_free_roam_ready");
+                (open_gate
+                    && (tag.eq_ignore_ascii_case("sanctuary_main_gate")
+                        || tag.eq_ignore_ascii_case("sanctuary_main_gate_io")))
+                    || (scooter_open && tag.to_ascii_lowercase().contains("scooter_garage"))
+            }
+            MapMode::Unknown => false,
+        }
+    }
+
+    /// Returns `true` if a Kismet population command targets a boss already recorded in
+    /// `campaign.defeated_bosses` so un-hydrated Kismet cannot respawn defeated bosses (`UNVERIFIED`).
+    pub fn is_boss_defeated_for_kismet_population(
+        &self,
+        op_name: &str,
+        population_def: Option<&str>,
+        targets: &[String],
+    ) -> bool {
+        let matches_any = |needles: &[&str]| -> bool {
+            let op_l = op_name.to_ascii_lowercase();
+            let pop_l = population_def.unwrap_or("").to_ascii_lowercase();
+            needles.iter().any(|n| {
+                op_l.contains(n)
+                    || pop_l.contains(n)
+                    || targets.iter().any(|t| t.to_ascii_lowercase().contains(n))
+            })
+        };
+        if (self.save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER)
+            || self.save.has_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED))
+            && matches_any(&["knuckledragger", "knuckle_dragger", "primalbeast_knuckle"])
+        {
+            return true;
+        }
+        if (self.save.is_boss_defeated(BOSS_ID_BOOM_BEWM)
+            || self.save.has_story_flag(FLAG_BOOM_BEWM_DEFEATED))
+            && matches_any(&["boomboom", "boom_bewm", "boom_and_bewm", "bigbertha"])
+        {
+            return true;
+        }
+        if (self.save.is_boss_defeated(BOSS_ID_CAPTAIN_FLYNT)
+            || self.save.has_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED))
+            && matches_any(&["flynt", "captainflynt", "captain_flynt"])
+        {
+            return true;
+        }
+        false
+    }
+
     /// Returns `true` if `(short_id, event_name)` identifies one of the Act 1 / early-opening
     /// Claptrap intro dialogs (`01a` / `02` / `04`) that must not replay shifted-late when async
     /// `ow-world-bringup` attaches after `t = 0.5 s` (`UNVERIFIED`).
@@ -2700,11 +3178,12 @@ impl EarlyCampaignController {
                     || self.save.has_story_flag(FLAG_FIRST_GUN_LOOTED))
                     && !self.save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER)
                 {
-                    // Resume Blind Claptrap's shelter exit route and activate Knuckle Dragger's
-                    // wave when reloading a save taken right after looting the pistol cabinet
-                    // (`UNVERIFIED` host reload deadlock prevention).
+                    // Resume Blind Claptrap's shelter exit encounter when reloading a save taken
+                    // right after looting the pistol cabinet, waiting inside Claptrap's Place until
+                    // the player is within escort range (`<= 1200 uu`) before departing through
+                    // the doggy door (`UNVERIFIED` host reload pacing).
                     self.activate_encounter_actors("knuckle_dragger_wave");
-                    self.start_blind_claptrap_exit_route(doors);
+                    self.blind_exit_waiting_for_player = true;
                 }
                 if self.save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED)
                     || self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
@@ -3049,6 +3528,18 @@ impl EarlyCampaignController {
             trimmed_fallback
         };
 
+        let (speaker_actor_id, source_position_uu, max_audible_distance_uu) = if delivery.is_echo {
+            (None, None, None)
+        } else if let Some((actor_id, pos)) = self.resolve_speaker_actor_and_position(speaker) {
+            (
+                Some(actor_id),
+                Some(pos),
+                Some(crate::audio::DEFAULT_IN_PERSON_VO_MAX_DISTANCE_UU),
+            )
+        } else {
+            (None, None, None)
+        };
+
         let prior_dialog_tail_sec = self.dialog_queue_tail_sec;
         if !suppressed_audio_by_live_kismet {
             let dialog_req = DialogLineRequest {
@@ -3062,6 +3553,9 @@ impl EarlyCampaignController {
                 is_echo: delivery.is_echo,
                 priority: delivery.priority,
                 fallback_duration_sec: safe_dur,
+                speaker_actor_id,
+                source_position_uu,
+                max_audible_distance_uu,
             };
             let defer_dialog_for_bootup = delivery.is_echo
                 && self.hud_bootup_remaining_sec > prior_dialog_tail_sec + 0.05;
@@ -3980,8 +4474,14 @@ impl EarlyCampaignController {
             .actors
             .iter()
             .any(|a| a.id == "claptrap" && a.visible && a.waiting_for_player);
+        let claptrap_beckon_audible = !player_pos_valid
+            || self.actor_position("claptrap").is_some_and(|ct_pos| {
+                let max_d = f64::from(crate::audio::DEFAULT_IN_PERSON_VO_MAX_DISTANCE_UU);
+                dist_sq_f64(player_pos_uu, ct_pos).is_some_and(|d2| d2 <= max_d * max_d)
+            });
         let claptrap_is_waiting_for_beckon =
-            self.glacial_waiting_at_rendezvous || claptrap_waiting_for_player;
+            (self.glacial_waiting_at_rendezvous || claptrap_waiting_for_player)
+                && claptrap_beckon_audible;
         let mut emit_beckon_vo = false;
         if self.mode == MapMode::Chapter1Glacial
             && dt > 0.0
@@ -4047,6 +4547,8 @@ impl EarlyCampaignController {
                     self.save.mark_story_flag(FLAG_EYE_RIP_COMPLETED);
                     self.save.mark_story_flag(FLAG_GOT_FIRST_GUN);
                     self.save.mark_story_flag(FLAG_FIRST_GUN_LOOTED);
+                    self.save.unlock_fast_travel("GlacialIgloo");
+                    self.save.last_spawn_tag = Some("GlacialIgloo".to_string());
                     self.pistol_cabinet_unlocked = true;
                     self.pistol_cabinet_doors_opened = true;
                     doors.unlock_by_tag(DOOR_TAG_GLACIAL_SIDE_DOOR);
@@ -5912,4 +6414,33 @@ impl EarlyCampaignController {
             .unwrap_or(0)
     }
 
+}
+
+/// Normalizes a dialogue speaker label (stripping honorifics/titles like `"Sir "`, `"Dr. "`,
+/// `"Captain "`, `"Corporal "`, `"Crazy "`, `"Mad "`, `"Patricia "`, punctuation, and spaces)
+/// into a lowercase lookup key for actor-presence & 3D spatial VO resolution (`UNVERIFIED`).
+fn normalize_speaker_key(raw: &str) -> String {
+    let mut s = raw.trim().to_ascii_lowercase();
+    for prefix in [
+        "sir ",
+        "dr. ",
+        "dr ",
+        "doctor ",
+        "captain ",
+        "corporal ",
+        "cpl. ",
+        "cpl ",
+        "lt. ",
+        "lt ",
+        "lieutenant ",
+        "crazy ",
+        "mad ",
+        "patricia ",
+        "echo-",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start().to_string();
+        }
+    }
+    s.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
 }

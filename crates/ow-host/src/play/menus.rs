@@ -1072,6 +1072,49 @@ impl PlayWorld {
         {
             save.campaign.current_map = save.world.last_map_name.clone();
         }
+        // On `Glacial_P`, once Eye-Rip or First Gun is completed, ensure `GlacialIgloo`
+        // (`FastTravelStation_0` inside Claptrap's Place) is persisted as `last_travel_station`
+        // whenever the save still carries a stale default like `"Station_Sanctuary"`, `"Sanctuary"`,
+        // `"Glacial_P"`, or empty (`UNVERIFIED` host checkpoint persistence).
+        let on_glacial_save = save.world.last_map_name.eq_ignore_ascii_case("Glacial_P")
+            || save.world.last_map_name.eq_ignore_ascii_case("Glacial")
+            || save.world.last_map_name.eq_ignore_ascii_case("GlacialIntro_P");
+        let past_glacial_igloo = save.campaign.has_story_flag(crate::early_campaign::FLAG_EYE_RIP_COMPLETED)
+            || save.campaign.has_story_flag(crate::early_campaign::FLAG_GOT_FIRST_GUN)
+            || save.campaign.has_story_flag(ow_save::campaign::FLAG_FIRST_GUN_LOOTED);
+        if on_glacial_save && past_glacial_igloo {
+            let low_station = save.world.last_travel_station.trim().to_ascii_lowercase();
+            let stale_station = low_station.is_empty()
+                || low_station == "sanctuary"
+                || low_station == "station_sanctuary"
+                || low_station == "glacial_p"
+                || low_station == "glacial"
+                || low_station == "glacialintro_p";
+            if stale_station {
+                save.world.last_travel_station = "GlacialIgloo".to_string();
+            }
+            if !save
+                .world
+                .visited_teleporters
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case("GlacialIgloo"))
+            {
+                save.world.visited_teleporters.push("GlacialIgloo".to_string());
+            }
+            save.campaign.unlock_fast_travel("GlacialIgloo");
+            let stale_tag = save.campaign.last_spawn_tag.as_deref().is_none_or(|t| {
+                let low = t.trim().to_ascii_lowercase();
+                low.is_empty()
+                    || low == "sanctuary"
+                    || low == "station_sanctuary"
+                    || low == "glacial_p"
+                    || low == "glacial"
+                    || low == "glacialintro_p"
+            });
+            if stale_tag {
+                save.campaign.last_spawn_tag = Some("GlacialIgloo".to_string());
+            }
+        }
         save.normalize_for_load();
         save
     }

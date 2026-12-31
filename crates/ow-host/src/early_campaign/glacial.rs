@@ -5984,6 +5984,7 @@ impl EarlyCampaignController {
             ct.set_move_path(route);
         }
         self.claptrap_exit_route_started = true;
+        self.blind_exit_waiting_for_player = false;
         self.blind_exit_stage = stage;
         if stage != BlindExitStage::ToCrevasseContainer {
             self.crevasse_container_hack_elapsed_sec = None;
@@ -6013,7 +6014,13 @@ impl EarlyCampaignController {
         });
     }
 
-    pub(super) fn try_auto_open_blind_claptrap_exit_doors(&mut self, dt: f32, doors: &mut DoorsState) {
+    pub(super) fn try_auto_open_blind_claptrap_exit_doors(
+        &mut self,
+        dt: f32,
+        player_pos_uu: [f32; 3],
+        player_pos_valid: bool,
+        doors: &mut DoorsState,
+    ) {
         let dt = super::helpers::sanitize_dt(dt);
         if self.mode != MapMode::Chapter1Glacial
             || !self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
@@ -6021,13 +6028,23 @@ impl EarlyCampaignController {
         {
             return;
         }
-        if !self.claptrap_exit_route_started {
-            self.start_blind_claptrap_exit_route(doors);
-        }
         let Some(ct_idx) = self.actors.iter().position(|a| a.id == "claptrap" && a.visible) else {
             return;
         };
         let ct_pos = self.actors[ct_idx].feet_pos_uu;
+        if !self.claptrap_exit_route_started {
+            if self.blind_exit_waiting_for_player {
+                const BLIND_ESCORT_RESUME_RANGE_SQ: f64 = 1_200.0 * 1_200.0;
+                let near_player = player_pos_valid
+                    && dist_sq_f64(player_pos_uu, ct_pos)
+                        .is_some_and(|d2| d2 <= BLIND_ESCORT_RESUME_RANGE_SQ);
+                if !near_player {
+                    return;
+                }
+                self.blind_exit_waiting_for_player = false;
+            }
+            self.start_blind_claptrap_exit_route(doors);
+        }
         let wp_empty = self.actors[ct_idx].move_waypoints_uu.is_empty();
         const BLIND_EXIT_DOOR_RANGE_SQ: f64 = 460.0 * 460.0;
         let near_tag = |doors: &DoorsState, tag: &str| -> bool {
@@ -6325,7 +6342,13 @@ impl EarlyCampaignController {
     /// Drives Claptrap's scripted Hyperion Barge Gate (`windshear_exit_gate` / `DropshipDoorFront`)
     /// stop -> dialogue/hacking -> unlock & open beat so Claptrap NEVER clips through a closed gate
     /// (**UNVERIFIED** host timing).
-    pub(super) fn step_glacial_barge_gate_hack(&mut self, dt: f32, doors: &mut DoorsState) {
+    pub(super) fn step_glacial_barge_gate_hack(
+        &mut self,
+        dt: f32,
+        player_pos_uu: [f32; 3],
+        player_pos_valid: bool,
+        doors: &mut DoorsState,
+    ) {
         let dt = super::helpers::sanitize_dt(dt);
         if self.mode != MapMode::Chapter1Glacial {
             return;
@@ -6334,6 +6357,10 @@ impl EarlyCampaignController {
             return;
         };
         let ct_pos = self.actors[ct_idx].feet_pos_uu;
+        let player_in_vo_range = !player_pos_valid || {
+            let max_d = f64::from(crate::audio::DEFAULT_IN_PERSON_VO_MAX_DISTANCE_UU);
+            dist_sq_f64(player_pos_uu, ct_pos).is_some_and(|d2| d2 <= max_d * max_d)
+        };
         let gate_pos_opt = doors
             .door_by_tag("windshear_exit_gate")
             .map(door_rest_center)
@@ -6364,13 +6391,15 @@ impl EarlyCampaignController {
                         gain: 0.80,
                         max_distance_uu: 1_800.0,
                     });
-                    // UNVERIFIED: Hyperion barge gate lock/hack VO chain.
-                    for (spk, por, dur, vo) in [
-                        ("Claptrap", "Echo-Claptrap", 2.2, VO_EP1_BARGE_APPROACH),
-                        ("Hyperion", "Echo-Hyperion", 1.8, VO_EP1_BARGE_LOCKED),
-                        ("Claptrap", "Echo-Claptrap", 2.2, VO_EP1_BARGE_HACKING),
-                    ] {
-                        self.queue_dialog_with_event(spk, por, "", DialogDelivery { is_echo: false, priority: 95, duration_sec: dur }, Some(vo));
+                    if player_in_vo_range {
+                        // UNVERIFIED: Hyperion barge gate lock/hack VO chain (gated to audible range).
+                        for (spk, por, dur, vo) in [
+                            ("Claptrap", "Echo-Claptrap", 2.2, VO_EP1_BARGE_APPROACH),
+                            ("Hyperion", "Echo-Hyperion", 1.8, VO_EP1_BARGE_LOCKED),
+                            ("Claptrap", "Echo-Claptrap", 2.2, VO_EP1_BARGE_HACKING),
+                        ] {
+                            self.queue_dialog_with_event(spk, por, "", DialogDelivery { is_echo: false, priority: 95, duration_sec: dur }, Some(vo));
+                        }
                     }
                 }
             }
@@ -6394,11 +6423,13 @@ impl EarlyCampaignController {
                     );
                 }
                 if next_t >= BARGE_GATE_HACK_DURATION_SEC {
-                    // UNVERIFIED: Hyperion barge gate access granted confirmation.
-                    self.queue_dialog_with_event(
-                        "Hyperion", "Echo-Hyperion", "",
-                        DialogDelivery { is_echo: false, priority: 96, duration_sec: 1.6 }, Some(VO_EP1_BARGE_GRANTED),
-                    );
+                    if player_in_vo_range {
+                        // UNVERIFIED: Hyperion barge gate access granted confirmation (gated to audible range).
+                        self.queue_dialog_with_event(
+                            "Hyperion", "Echo-Hyperion", "",
+                            DialogDelivery { is_echo: false, priority: 96, duration_sec: 1.6 }, Some(VO_EP1_BARGE_GRANTED),
+                        );
+                    }
                     self.complete_barge_gate_unlock(doors);
                 } else {
                     self.barge_gate_hack_state = BargeGateHackState::Hacking { elapsed_sec: next_t, cue_flags };
@@ -6973,6 +7004,35 @@ impl EarlyCampaignController {
             }
             if self.save.mark_story_flag(FLAG_EYE_RIP_COMPLETED) {
                 repairs += 1;
+            }
+            self.save.unlock_fast_travel("GlacialIgloo");
+            let stale_tag = self.save.last_spawn_tag.as_deref().is_none_or(|t| {
+                let low = t.trim().to_ascii_lowercase();
+                low.is_empty()
+                    || low == "station_sanctuary"
+                    || low == "sanctuary"
+                    || low == "glacial_p"
+                    || low == "glacial"
+                    || low == "glacialintro_p"
+            });
+            if stale_tag {
+                self.save.last_spawn_tag = Some("GlacialIgloo".to_string());
+                repairs += 1;
+            }
+            for ev in [
+                VO_EP1_INTRO_DIG,
+                VO_EP1_INTRO_ALIVE,
+                VO_EP1_INTRO_ECHO,
+                VO_EP1_ECHO_HANDOVER,
+                VO_EP1_FOLLOW_GO,
+                VO_EP1_ANGEL_ECHO,
+                VO_EP1_YOU_MADE_IT,
+                VO_EP1_ADDED_SECURITY,
+                VO_EP1_EYE_RIP_ECHO,
+                VO_EP1_EYE_RIP_BLIND,
+                VO_EP1_IGLOO_CABINET,
+            ] {
+                self.emitted_one_shot_vo_events.insert(ev);
             }
             if self.save.mission_status(MISSION_MY_FIRST_GUN) != MissionSaveStatus::Completed {
                 self.save.complete_mission(MISSION_MY_FIRST_GUN);

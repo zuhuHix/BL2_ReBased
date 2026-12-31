@@ -1190,6 +1190,53 @@ impl GameplayWorld {
         &self.mission_bridge
     }
 
+    /// Hydrates BOTH [`WorldMissionBridge`] (completed/active/ready-to-turn-in mission statuses &
+    /// objective counts) AND [`crate::world::kismet_runtime::KismetRuntime`]
+    /// (`ReloadHydrationContext` suppressing fresh-entry `LevelStartup` cinematics on mid-chapter
+    /// `Continue`) from `campaign` BEFORE the first `KismetRuntime::tick()` (`UNVERIFIED`).
+    pub fn hydrate_from_campaign_save(
+        &mut self,
+        map_name: &str,
+        campaign: &ow_save::CampaignSaveState,
+    ) -> usize {
+        let hydrated = if let Ok(mut bridge) = self.mission_bridge.try_borrow_mut() {
+            let count = bridge.hydrate_from_campaign_save(campaign);
+            for key in bridge.completed_missions() {
+                self.completed_missions.insert(key.clone());
+            }
+            count
+        } else {
+            0
+        };
+        let ctx =
+            crate::world::kismet_runtime::ReloadHydrationContext::from_campaign_save(map_name, campaign);
+        if let Some(rt) = crate::world::kismet_runtime::kismet_runtime_of(&self.world.vm)
+            && let Ok(mut guard) = rt.try_borrow_mut()
+        {
+            guard.set_mid_chapter_reload(ctx);
+        }
+        hydrated
+    }
+
+    /// Applies a pre-resolved checkpoint/station spawn `(location, rotation)` to the live VM
+    /// player pawn and controller before the first tick so `GameplayWorld` starts at the exact
+    /// same checkpoint as `PlayWorld` (`UNVERIFIED` host spawn sync).
+    pub fn set_initial_player_spawn_pose(&mut self, location: [f32; 3], rotation: Rotator) -> bool {
+        if !location.iter().all(|c| c.is_finite()) {
+            return false;
+        }
+        let (ctrl, pawn) = self.resolve_player_handles();
+        let Some(p) = pawn else {
+            return false;
+        };
+        if push_mover_pose(&mut self.world.vm, p, ctrl, location, rotation, [0.0, 0.0, 0.0]).is_ok() {
+            let _ = self.read_back_world_frame();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Discovers and registers cooked `MissionDefinition` entries from `packages` into the installed
     /// [`WorldMissionBridge`] (panic-free, bounded).
     pub fn register_loaded_level_missions(
@@ -3581,6 +3628,37 @@ pub fn build_installed_gameplay_with_collision(
     weapon_override: bool,
     ui_movies: Vec<MovieDescriptor>,
 ) -> Result<(GameplayWorld, LoadSummary), String> {
+    build_installed_gameplay_with_hydration(
+        cooked,
+        map,
+        collision,
+        level_collision,
+        nav_map,
+        gun,
+        weapon_override,
+        ui_movies,
+        None,
+        None,
+    )
+}
+
+/// Builds an installed `ParityMode::Off` [`GameplayWorld`] and hydrates BOTH [`WorldMissionBridge`]
+/// and [`crate::world::kismet_runtime::KismetRuntime`] from `campaign_hydration` (plus optional
+/// resolved checkpoint `initial_spawn_pose`) BEFORE the first `KismetRuntime::tick()` (`UNVERIFIED`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_installed_gameplay_with_hydration(
+    cooked: PathBuf,
+    map: String,
+    collision: CollisionWorld,
+    level_collision: Option<Arc<RwLock<LevelCollision>>>,
+    nav_map: NavMap,
+    gun: Gun,
+    weapon_override: bool,
+    ui_movies: Vec<MovieDescriptor>,
+    campaign_hydration: Option<ow_save::CampaignSaveState>,
+    initial_spawn_pose: Option<([f32; 3], Rotator)>,
+) -> Result<(GameplayWorld, LoadSummary), String> {
+    let map_for_hydration = map.clone();
     let (world, summary) = build_installed(cooked, map, ParityMode::Off)?;
     let mut gw = GameplayWorld::new(world, collision, nav_map, gun, weapon_override)
         .map_err(|e| format!("initialising gameplay world: {e}"))?;
@@ -3591,6 +3669,12 @@ pub fn build_installed_gameplay_with_collision(
             .map_err(|e| format!("installing level collision provider: {e}"))?;
     }
     let _ = gw.register_world_missions_from_summary(&summary);
+    if let Some(ref campaign) = campaign_hydration {
+        let _ = gw.hydrate_from_campaign_save(&map_for_hydration, campaign);
+    }
+    if let Some((loc, rot)) = initial_spawn_pose {
+        let _ = gw.set_initial_player_spawn_pose(loc, rot);
+    }
     for desc in &ui_movies {
         gw.load_ui_movie(desc)
             .map_err(|e| format!("loading headless UI movie {}: {e}", desc.path))?;

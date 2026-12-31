@@ -7894,6 +7894,7 @@ mod p5_13_cues_tests {
             is_echo: false,
             priority: 96,
             fallback_duration_sec: 2.0,
+            ..Default::default()
         });
         assert_eq!(outcome, crate::audio::DialogEnqueueOutcome::StartedImmediately);
         assert!(

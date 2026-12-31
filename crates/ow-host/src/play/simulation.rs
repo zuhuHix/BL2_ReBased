@@ -3564,6 +3564,7 @@ impl Simulation for PlayWorld {
                 &mut frame_arms_action,
                 &mut starter_pistol_granted_this_step,
             );
+            self.update_checkpoint_and_station_proximity(player_pos_f32);
             self.step_glacial_opening_camera_framing(DEFAULT_STEP_SECONDS);
             self.step_flynt_deck_grate_hazard(DEFAULT_STEP_SECONDS);
             self.sync_story_encounters_to_world_director();

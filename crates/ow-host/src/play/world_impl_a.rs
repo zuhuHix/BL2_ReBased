@@ -1608,8 +1608,14 @@ impl PlayWorld {
                 .has_story_flag(ow_save::campaign::FLAG_FIRST_GUN_LOOTED);
         controller.set_hostiles_delegated_to_world_director(true);
         controller.set_kismet_live_authority(self.kismet_live_authority);
-        self.saved_campaign_state = Some(controller.save_state().clone());
         self.early_campaign = Some(controller);
+        // Always run the 4-map anti-softlock reload sanitizer right after binding cooked anchors &
+        // story doors so `Continue` / reload invariants execute even when `import_host_save()` ran
+        // before lazy `early_campaign` initialization (`UNVERIFIED` host reload consistency).
+        let _ = self.sanitize_active_campaign_for_reload();
+        if let Some(ec) = self.early_campaign.as_ref() {
+            self.saved_campaign_state = Some(ec.save_state().clone());
+        }
         self.last_early_campaign_actors.clear();
         self.last_early_campaign_director_camera = None;
         self.sync_story_encounters_to_world_director();
@@ -1617,6 +1623,136 @@ impl PlayWorld {
             let mut ignored_action = None;
             self.ensure_starter_pistol_equipped(&mut ignored_action);
         }
+    }
+
+    /// Tracks live player proximity to placed `FastTravelStation` and `ResurrectCheckpoint`
+    /// actors on the current map, updating `last_travel_station`, `visited_teleporters`, and
+    /// `campaign.last_spawn_tag` so `Continue` respawns at the last visited checkpoint/station
+    /// (`UNVERIFIED` host checkpoint persistence).
+    pub(super) fn update_checkpoint_and_station_proximity(&mut self, player_pos: [f32; 3]) {
+        if self.front_end_menu.open
+            || self.pause_menu.open
+            || is_front_end_menu_map(&self.map_label)
+            || self.fast_travel_stations.stations().is_empty()
+            || !player_pos.iter().all(|c| c.is_finite())
+        {
+            return;
+        }
+        const FALLBACK_CHECKPOINT_TOUCH_RADIUS_UU: f32 = 650.0;
+        let mut touched: Option<(String, bool)> = None;
+        for station in self.fast_travel_stations.stations() {
+            if self.fast_travel_stations.is_station_hidden(station)
+                || !station.is_within_discovery_volume(player_pos, FALLBACK_CHECKPOINT_TOUCH_RADIUS_UU)
+            {
+                continue;
+            }
+            let station_id = station
+                .travel_definition
+                .as_deref()
+                .and_then(|d| d.rsplit('.').next())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    station
+                        .path
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(&station.path)
+                        .trim()
+                });
+            if station_id.is_empty() {
+                continue;
+            }
+            let is_ft = station.kind.is_fast_travel();
+            touched = Some((station_id.to_string(), is_ft));
+            // Prefer FastTravel stations when overlapping both a station and checkpoint.
+            if is_ft {
+                break;
+            }
+        }
+        let Some((station_id, is_fast_travel)) = touched else {
+            return;
+        };
+        if let Some(ec) = self.early_campaign.as_mut() {
+            ec.set_last_spawn_tag(&station_id);
+            if is_fast_travel {
+                ec.unlock_fast_travel_station(&station_id);
+            }
+            self.saved_campaign_state = Some(ec.save_state().clone());
+        } else if let Some(camp) = self.saved_campaign_state.as_mut() {
+            camp.last_spawn_tag = Some(station_id.clone());
+            if is_fast_travel {
+                camp.unlock_fast_travel(&station_id);
+            }
+        }
+        if is_fast_travel {
+            self.last_travel_station = station_id.clone();
+            if !self
+                .visited_teleporters
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(&station_id))
+            {
+                self.visited_teleporters.push(station_id);
+            }
+        }
+    }
+
+    /// Attaches 3D spatial source metadata to in-person (`!is_echo`) [`DialogLineRequest`]s and
+    /// suppresses BOTH audio AND subtitles whenever a physical world speaker is absent/hidden or
+    /// farther than `max_audible_distance_uu` (`2_200 uu` default) from the player listener.
+    /// ECHO radio transmissions (`is_echo == true`) always pass unattenuated (`UNVERIFIED`).
+    pub(super) fn filter_and_spatialize_dialog_request(
+        &self,
+        req: &mut DialogLineRequest,
+    ) -> bool {
+        if req.is_echo {
+            req.source_position_uu = None;
+            req.max_audible_distance_uu = None;
+            return true;
+        }
+        let default_max = crate::audio::DEFAULT_IN_PERSON_VO_MAX_DISTANCE_UU;
+        if req.source_position_uu.is_none() {
+            if let Some(ec) = self.early_campaign.as_ref() {
+                if let Some((actor_id, pos)) = ec.resolve_speaker_actor_and_position(&req.speaker) {
+                    req.speaker_actor_id = Some(actor_id);
+                    req.source_position_uu = Some(pos);
+                } else if EarlyCampaignController::is_known_physical_npc_speaker(&req.speaker) {
+                    // Known physical NPC is not present/visible on the active map -> suppress!
+                    return false;
+                } else if req.speaker.eq_ignore_ascii_case("Hyperion") {
+                    if let Some(pos) = self
+                        .doors
+                        .door_by_tag("windshear_exit_gate")
+                        .map(|d| {
+                            let t = d.rest_affine.translation;
+                            [t[0] as f32, t[1] as f32, t[2] as f32]
+                        })
+                        .or_else(|| ec.resolve_speaker_world_position("Claptrap"))
+                    {
+                        req.source_position_uu = Some(pos);
+                    }
+                }
+            }
+        }
+        let Some(src_pos) = req.source_position_uu else {
+            return true;
+        };
+        if !src_pos.iter().all(|c| c.is_finite()) {
+            return false;
+        }
+        let max_dist = req
+            .max_audible_distance_uu
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(default_max);
+        req.max_audible_distance_uu = Some(max_dist);
+
+        let eye = self.mover.eye();
+        let dx = f64::from(src_pos[0]) - eye[0];
+        let dy = f64::from(src_pos[1]) - eye[1];
+        let dz = f64::from(src_pos[2]) - eye[2];
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        let max_d = f64::from(max_dist);
+        dist_sq.is_finite() && dist_sq <= max_d * max_d
     }
 
     /// Lazily initializes [`Self::early_campaign`] on the first live gameplay step of a story map.
@@ -1727,7 +1863,7 @@ impl PlayWorld {
             self.trigger_early_campaign_level_travel(target);
         }
         let mut filtered_dialogs = Vec::with_capacity(frame_out.dialog_requests.len());
-        for dialog in frame_out.dialog_requests {
+        for mut dialog in frame_out.dialog_requests {
             let duplicate_of_live_kismet = self.kismet_live_authority
                 && (dialog
                     .ak_event_id
@@ -1741,6 +1877,13 @@ impl PlayWorld {
                                 .is_some_and(|ec| ec.was_live_kismet_vo_fired(ev))
                     }));
             if duplicate_of_live_kismet {
+                self.kismet_live_telemetry.stand_in_dialogs_suppressed = self
+                    .kismet_live_telemetry
+                    .stand_in_dialogs_suppressed
+                    .saturating_add(1);
+                continue;
+            }
+            if !self.filter_and_spatialize_dialog_request(&mut dialog) {
                 self.kismet_live_telemetry.stand_in_dialogs_suppressed = self
                     .kismet_live_telemetry
                     .stand_in_dialogs_suppressed

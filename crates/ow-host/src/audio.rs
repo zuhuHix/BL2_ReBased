@@ -1670,6 +1670,14 @@ pub fn apply_echo_radio_filter(clip: &PcmClip) -> PcmClip {
     PcmClip { sample_rate: clip.sample_rate, channels: clip.channels, samples: out }
 }
 
+/// Default maximum audible distance (Unreal Units) for in-person (`!is_echo`) spatialized VO
+/// (**UNVERIFIED** host spatialization tuning).
+pub const DEFAULT_IN_PERSON_VO_MAX_DISTANCE_UU: f32 = 2_200.0;
+
+/// Default inner full-gain radius (Unreal Units) for in-person (`!is_echo`) spatialized VO
+/// (**UNVERIFIED** host spatialization tuning).
+pub const DEFAULT_IN_PERSON_VO_INNER_RADIUS_UU: f32 = 250.0;
+
 /// Request to play a voice-over or ECHO dialogue line on the host dialogue queue.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DialogLineRequest {
@@ -1684,6 +1692,60 @@ pub struct DialogLineRequest {
     pub is_echo: bool,
     pub priority: u8,
     pub fallback_duration_sec: f32,
+    /// Optional logical speaker actor identifier (e.g. `"claptrap"`, `"hammerlock"`) for
+    /// actor-presence gating and 3D spatialization of in-person (`!is_echo`) VO.
+    pub speaker_actor_id: Option<String>,
+    /// Optional world-space speaker position in Unreal Units (`Z`-up) for in-person (`!is_echo`)
+    /// 3D VO attenuation/panning (`None` for 2D radio/ECHO transmissions).
+    pub source_position_uu: Option<[f32; 3]>,
+    /// Optional maximum audible distance in Unreal Units for in-person (`!is_echo`) VO
+    /// (defaults to [`DEFAULT_IN_PERSON_VO_MAX_DISTANCE_UU`] when `source_position_uu` is set;
+    /// ignored / unlimited for `is_echo: true` radio transmissions; **UNVERIFIED** host tuning).
+    pub max_audible_distance_uu: Option<f32>,
+}
+
+impl Default for DialogLineRequest {
+    fn default() -> Self {
+        Self {
+            line_id: 0,
+            speaker: String::new(),
+            subtitle_text: String::new(),
+            portrait_hint: None,
+            wem_source_id: None,
+            ak_event_id: None,
+            event_name: None,
+            is_echo: false,
+            priority: 0,
+            fallback_duration_sec: DEFAULT_DIALOG_FALLBACK_SEC,
+            speaker_actor_id: None,
+            source_position_uu: None,
+            max_audible_distance_uu: None,
+        }
+    }
+}
+
+impl DialogLineRequest {
+    /// Attaches world-space spatial metadata for an in-person (`!is_echo`) dialogue request.
+    /// Echo radio lines (`is_echo == true`) keep `source_position_uu = None` and unlimited distance.
+    pub fn with_spatial_source(
+        mut self,
+        speaker_actor_id: Option<String>,
+        source_position_uu: [f32; 3],
+        max_audible_distance_uu: f32,
+    ) -> Self {
+        if !self.is_echo && source_position_uu.iter().all(|c| c.is_finite()) {
+            self.speaker_actor_id = speaker_actor_id;
+            self.source_position_uu = Some(source_position_uu);
+            self.max_audible_distance_uu = Some(
+                if max_audible_distance_uu.is_finite() && max_audible_distance_uu > 0.0 {
+                    max_audible_distance_uu
+                } else {
+                    DEFAULT_IN_PERSON_VO_MAX_DISTANCE_UU
+                },
+            );
+        }
+        self
+    }
 }
 
 /// Active voice-over or ECHO line exposed so the HUD (`EchoCallerHudState`) can stay synchronized with exact
@@ -1708,6 +1770,12 @@ pub struct ActiveDialogLine {
     pub elapsed_sec: f32,
     /// `true` when decoded `.wem` PCM audio drives this line; `false` when running on fallback duration.
     pub has_audio: bool,
+    /// Optional logical speaker actor identifier copied from [`DialogLineRequest::speaker_actor_id`].
+    pub speaker_actor_id: Option<String>,
+    /// Optional world-space speaker position copied from [`DialogLineRequest::source_position_uu`].
+    pub source_position_uu: Option<[f32; 3]>,
+    /// Optional maximum audible distance copied from [`DialogLineRequest::max_audible_distance_uu`].
+    pub max_audible_distance_uu: Option<f32>,
 }
 
 impl ActiveDialogLine {
@@ -1748,6 +1816,10 @@ pub enum DialogEnqueueOutcome {
     /// Request matched an active, queued, or recently completed VO event (`event_name` or
     /// `ak_event_id`) and was ignored to prevent overlapping or back-to-back replay (**UNVERIFIED**).
     Deduplicated,
+    /// In-person (`!is_echo`) request had a resolved world-space speaker farther than its
+    /// `max_audible_distance_uu` from the active listener and was suppressed (zero audio & zero
+    /// subtitle; **UNVERIFIED** host spatialization guard).
+    SuppressedOutOfRange,
 }
 
 #[derive(Debug, Clone)]
@@ -1814,6 +1886,8 @@ pub struct DialogStartTransition {
     pub line_id: u64,
     pub clip: Option<Arc<PcmClip>>,
     pub is_echo: bool,
+    pub source_position_uu: Option<[f32; 3]>,
+    pub max_audible_distance_uu: Option<f32>,
 }
 
 fn sanitize_dialog_fallback_sec(sec: f32) -> f32 {
@@ -2057,9 +2131,17 @@ impl DialogQueueState {
                 if let Some(next) = self.pending.pop_front() {
                     let line_id = next.request.line_id;
                     let is_echo = next.request.is_echo;
+                    let source_position_uu = next.request.source_position_uu;
+                    let max_audible_distance_uu = next.request.max_audible_distance_uu;
                     let clip_out = next.clip.clone();
                     self.activate(next.request, next.clip);
-                    promoted = Some(DialogStartTransition { line_id, clip: clip_out, is_echo });
+                    promoted = Some(DialogStartTransition {
+                        line_id,
+                        clip: clip_out,
+                        is_echo,
+                        source_position_uu,
+                        max_audible_distance_uu,
+                    });
                 }
             }
 
@@ -2069,9 +2151,17 @@ impl DialogQueueState {
         } else if let Some(next) = self.pending.pop_front() {
             let line_id = next.request.line_id;
             let is_echo = next.request.is_echo;
+            let source_position_uu = next.request.source_position_uu;
+            let max_audible_distance_uu = next.request.max_audible_distance_uu;
             let clip_out = next.clip.clone();
             self.activate(next.request, next.clip);
-            promoted = Some(DialogStartTransition { line_id, clip: clip_out, is_echo });
+            promoted = Some(DialogStartTransition {
+                line_id,
+                clip: clip_out,
+                is_echo,
+                source_position_uu,
+                max_audible_distance_uu,
+            });
             self.duck_factor = step_duck_factor(self.duck_factor, true, dt);
         } else {
             self.duck_factor = step_duck_factor(self.duck_factor, false, dt);
@@ -2155,6 +2245,9 @@ impl DialogQueueState {
             remaining_sec: total_duration_sec,
             elapsed_sec: 0.0,
             has_audio,
+            speaker_actor_id: request.speaker_actor_id,
+            source_position_uu: request.source_position_uu,
+            max_audible_distance_uu: request.max_audible_distance_uu,
         });
         self.active_clip = clip;
     }
@@ -2215,8 +2308,26 @@ impl VoiceOverBus {
         Arc::clone(&self.current_rms_bits)
     }
 
-    /// Starts or replaces the active VO clip on this bus (center-panned).
+    /// Starts or replaces the active VO clip on this bus (center-panned 2D).
     pub fn play(&mut self, line_id: u64, clip: Arc<PcmClip>, gain: f32) {
+        self.play_with_stereo_gains(line_id, clip, gain, None);
+    }
+
+    /// Starts or replaces the active VO clip on this bus with explicit 3D equal-power stereo gains
+    /// `(gain_left, gain_right)` for in-person (`!is_echo`) spatialized dialogue (**UNVERIFIED**).
+    pub fn play_stereo(&mut self, line_id: u64, clip: Arc<PcmClip>, gain_left: f32, gain_right: f32) {
+        let gl = sanitize_gain(gain_left, MAX_VOICE_GAIN);
+        let gr = sanitize_gain(gain_right, MAX_VOICE_GAIN);
+        self.play_with_stereo_gains(line_id, clip, gl.max(gr), Some((gl, gr)));
+    }
+
+    fn play_with_stereo_gains(
+        &mut self,
+        line_id: u64,
+        clip: Arc<PcmClip>,
+        gain: f32,
+        stereo_gains: Option<(f32, f32)>,
+    ) {
         if clip.frame_count() == 0 {
             self.active_voice = None;
             self.active_line_id = Some(line_id);
@@ -2228,7 +2339,7 @@ impl VoiceOverBus {
             frame_cursor: 0,
             gain: sanitize_gain(gain, MAX_VOICE_GAIN),
             pan: 0.0,
-            stereo_gains: None,
+            stereo_gains,
             bus: AudioBus::Dialogue,
             priority: VoicePriority::Dialogue,
             occlusion_target: 0.0,
@@ -2238,6 +2349,20 @@ impl VoiceOverBus {
         });
         self.active_line_id = Some(line_id);
         self.external_active = false;
+    }
+
+    /// Updates live 3D stereo gains on the currently playing VO line matching `line_id`.
+    pub fn update_stereo_gains(&mut self, line_id: u64, stereo_gains: Option<(f32, f32)>) {
+        if self.active_line_id == Some(line_id)
+            && let Some(voice) = self.active_voice.as_mut()
+        {
+            voice.stereo_gains = stereo_gains.map(|(gl, gr)| {
+                (
+                    sanitize_gain(gl, MAX_VOICE_GAIN),
+                    sanitize_gain(gr, MAX_VOICE_GAIN),
+                )
+            });
+        }
     }
 
     /// Stops any active voice clip immediately and clears the external-active ducking flag.
@@ -2320,8 +2445,16 @@ impl VoiceOverBus {
             let total = voice.clip.frame_count();
             if voice.frame_cursor < total {
                 let (l, r) = read_stereo_frame(&voice.clip, voice.frame_cursor);
-                let g = voice.gain * self.bus_gain;
-                out = (l * g, r * g);
+                out = match voice.stereo_gains {
+                    Some((sl, sr)) => {
+                        let mono = 0.5 * (l + r);
+                        (mono * sl * self.bus_gain, mono * sr * self.bus_gain)
+                    }
+                    None => {
+                        let g = voice.gain * self.bus_gain;
+                        (l * g, r * g)
+                    }
+                };
                 voice.frame_cursor += 1;
                 voice_active = true;
             }
@@ -2709,6 +2842,27 @@ impl AudioMixer {
     /// Starts or replaces the active voice-over / ECHO dialogue clip on [`VoiceOverBus`].
     pub fn set_voice_over(&mut self, line_id: u64, clip: Arc<PcmClip>, gain: f32) {
         self.voice_over.play(line_id, clip, gain);
+    }
+
+    /// Starts or replaces the active in-person (`!is_echo`) dialogue clip on [`VoiceOverBus`] with
+    /// explicit 3D equal-power stereo gains `(gain_left, gain_right)` (**UNVERIFIED**).
+    pub fn set_voice_over_stereo(
+        &mut self,
+        line_id: u64,
+        clip: Arc<PcmClip>,
+        gain_left: f32,
+        gain_right: f32,
+    ) {
+        self.voice_over.play_stereo(line_id, clip, gain_left, gain_right);
+    }
+
+    /// Updates live 3D stereo gains on the active [`VoiceOverBus`] voice matching `line_id`.
+    pub fn update_voice_over_stereo_gains(
+        &mut self,
+        line_id: u64,
+        stereo_gains: Option<(f32, f32)>,
+    ) {
+        self.voice_over.update_stereo_gains(line_id, stereo_gains);
     }
 
     /// Stops any active voice-over / ECHO dialogue clip on [`VoiceOverBus`].
@@ -4910,7 +5064,40 @@ impl AudioEngine {
     /// background decode worker resolves and decodes the `.wem` stream; once decoded, [`Self::tick_dialog`] /
     /// [`Self::poll_async_decodes`] refines its duration to the real clip length and starts playback on
     /// [`VoiceOverBus`].
+    fn compute_dialog_spatial_gains(
+        &self,
+        is_echo: bool,
+        source_position_uu: Option<[f32; 3]>,
+        max_audible_distance_uu: Option<f32>,
+    ) -> Option<SpatialMixGains> {
+        if is_echo {
+            return None;
+        }
+        let pos = source_position_uu?;
+        if !pos.iter().all(|c| c.is_finite()) {
+            return Some(SpatialMixGains::SILENT);
+        }
+        let max_dist = max_audible_distance_uu
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(DEFAULT_IN_PERSON_VO_MAX_DISTANCE_UU);
+        Some(compute_spatial_3d(
+            &self.listener,
+            [f64::from(pos[0]), f64::from(pos[1]), f64::from(pos[2])],
+            DEFAULT_IN_PERSON_VO_INNER_RADIUS_UU,
+            max_dist,
+            1.0,
+        ))
+    }
+
     pub fn enqueue_dialog(&mut self, request: DialogLineRequest) -> DialogEnqueueOutcome {
+        if let Some(mix) = self.compute_dialog_spatial_gains(
+            request.is_echo,
+            request.source_position_uu,
+            request.max_audible_distance_uu,
+        ) && mix.attenuation <= 0.0
+        {
+            return DialogEnqueueOutcome::SuppressedOutOfRange;
+        }
         if self.async_decode_enabled {
             if let Some(clip) = self.try_cached_dialog_clip(&request) {
                 let outcome = self.dialog_queue.enqueue(request, Some(clip));
@@ -4935,7 +5122,9 @@ impl AudioEngine {
             let outcome = self.dialog_queue.enqueue(request, None);
             if !matches!(
                 outcome,
-                DialogEnqueueOutcome::DroppedQueueFull | DialogEnqueueOutcome::Deduplicated
+                DialogEnqueueOutcome::DroppedQueueFull
+                    | DialogEnqueueOutcome::Deduplicated
+                    | DialogEnqueueOutcome::SuppressedOutOfRange
             ) && has_sources
             {
                 let submitted = self.submit_decode_job_with_priority(
@@ -4979,19 +5168,43 @@ impl AudioEngine {
         let _ = self.poll_async_decodes();
         let promoted = self.dialog_queue.advance(dt_sec);
         if let Some(next) = promoted {
+            let spatial_mix = self.compute_dialog_spatial_gains(
+                next.is_echo,
+                next.source_position_uu,
+                next.max_audible_distance_uu,
+            );
             if let Ok(mut mixer) = self.mixer.lock() {
                 if let Some(clip) = next.clip {
                     // `VoiceOverBus::bus_gain` already carries `self.voice_over_gain`; keep per-voice
                     // gain at `1.0` so gain is applied linearly rather than squared.
-                    mixer.set_voice_over(next.line_id, clip, 1.0);
+                    if let Some(mix) = spatial_mix {
+                        mixer.set_voice_over_stereo(next.line_id, clip, mix.left_gain, mix.right_gain);
+                    } else {
+                        mixer.set_voice_over(next.line_id, clip, 1.0);
+                    }
                 } else {
                     mixer.stop_voice_over();
                     mixer.set_voice_over_external_active(true);
                 }
             }
-        } else if self.dialog_queue.active_dialog().is_none()
-            && let Ok(mut mixer) = self.mixer.lock()
-        {
+        } else if let Some(active) = self.dialog_queue.active_dialog() {
+            if !active.is_echo && active.source_position_uu.is_some() {
+                let line_id = active.line_id;
+                let spatial_mix = self.compute_dialog_spatial_gains(
+                    active.is_echo,
+                    active.source_position_uu,
+                    active.max_audible_distance_uu,
+                );
+                if let Some(mix) = spatial_mix
+                    && let Ok(mut mixer) = self.mixer.lock()
+                {
+                    mixer.update_voice_over_stereo_gains(
+                        line_id,
+                        Some((mix.left_gain, mix.right_gain)),
+                    );
+                }
+            }
+        } else if let Ok(mut mixer) = self.mixer.lock() {
             mixer.set_voice_over_external_active(false);
         }
         self.dialog_queue.active_dialog()
@@ -6753,6 +6966,13 @@ impl AudioEngine {
     }
 
     fn sync_active_dialog_to_mixer(&mut self) {
+        let spatial_mix = self.dialog_queue.active_dialog().and_then(|active| {
+            self.compute_dialog_spatial_gains(
+                active.is_echo,
+                active.source_position_uu,
+                active.max_audible_distance_uu,
+            )
+        });
         let Ok(mut mixer) = self.mixer.lock() else {
             return;
         };
@@ -6760,7 +6980,16 @@ impl AudioEngine {
             if let Some(clip) = self.dialog_queue.active_clip() {
                 // `VoiceOverBus::bus_gain` already carries `self.voice_over_gain`; keep per-voice
                 // gain at `1.0` so gain is applied linearly rather than squared.
-                mixer.set_voice_over(active.line_id, Arc::clone(clip), 1.0);
+                if let Some(mix) = spatial_mix {
+                    mixer.set_voice_over_stereo(
+                        active.line_id,
+                        Arc::clone(clip),
+                        mix.left_gain,
+                        mix.right_gain,
+                    );
+                } else {
+                    mixer.set_voice_over(active.line_id, Arc::clone(clip), 1.0);
+                }
             } else {
                 mixer.stop_voice_over();
                 mixer.set_voice_over_external_active(true);
@@ -9054,6 +9283,7 @@ mod dialog_tests {
             is_echo,
             priority,
             fallback_duration_sec: fallback_sec,
+            ..Default::default()
         }
     }
 
@@ -10525,6 +10755,7 @@ mod p5_13_audio_tests {
             is_echo: false,
             priority: 90,
             fallback_duration_sec: 2.5,
+            ..Default::default()
         };
         assert_eq!(sync_engine.enqueue_dialog(missing_req), DialogEnqueueOutcome::StartedImmediately);
         assert!(
@@ -10543,6 +10774,7 @@ mod p5_13_audio_tests {
             is_echo: false,
             priority: 92,
             fallback_duration_sec: 2.0,
+            ..Default::default()
         };
         assert!(matches!(
             sync_engine.enqueue_dialog(whitespace_req),
@@ -10565,6 +10797,7 @@ mod p5_13_audio_tests {
             is_echo: false,
             priority: 95,
             fallback_duration_sec: 2.0,
+            ..Default::default()
         };
         assert!(matches!(
             sync_engine.enqueue_dialog(missing_id_req),
@@ -10587,6 +10820,7 @@ mod p5_13_audio_tests {
             is_echo: false,
             priority: 96,
             fallback_duration_sec: 2.0,
+            ..Default::default()
         };
         let _ = sync_engine.enqueue_dialog(delivery_req);
         let active_delivery = sync_engine.active_dialog().expect("active delivery line");
@@ -10609,6 +10843,7 @@ mod p5_13_audio_tests {
             is_echo: false,
             priority: 97,
             fallback_duration_sec: 2.0,
+            ..Default::default()
         };
         let _ = sync_engine.enqueue_dialog(short_id_req);
         let active_id = sync_engine.active_dialog().expect("active ShortId line");
@@ -10631,6 +10866,7 @@ mod p5_13_audio_tests {
             is_echo: true,
             priority: 98,
             fallback_duration_sec: 2.0,
+            ..Default::default()
         };
         assert_eq!(vo_only_engine.enqueue_dialog(vo_id_req.clone()), DialogEnqueueOutcome::StartedImmediately);
         assert!(vo_only_engine.active_dialog().expect("vo_only active").has_audio);
@@ -10654,6 +10890,7 @@ mod p5_13_audio_tests {
             is_echo: false,
             priority: 90,
             fallback_duration_sec: 2.5,
+            ..Default::default()
         };
         assert_eq!(async_engine.enqueue_dialog(missing_async), DialogEnqueueOutcome::StartedImmediately);
         let async_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

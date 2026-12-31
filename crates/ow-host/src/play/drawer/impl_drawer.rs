@@ -1360,6 +1360,20 @@ impl Drawer for PlayDrawer {
             if story_vo_busy {
                 self.audio_saw_story_dialog = true;
             }
+            // Sync live 3D listener pose before ticking/enqueuing story dialogue so in-person
+            // (`!is_echo`) VO attenuates and pans via `compute_spatial_3d` while `is_echo` stays 2D.
+            if let Some(view) = self.view {
+                let [fwd, right, _] = rotator_axes(view.rotation);
+                audio.engine_mut().set_listener(crate::audio::SpatialAudioListener {
+                    eye: [
+                        f64::from(view.eye[0]),
+                        f64::from(view.eye[1]),
+                        f64::from(view.eye[2]),
+                    ],
+                    forward: fwd,
+                    right,
+                });
+            }
             // Drive Wwise ECHO / story VO dialog queue & VoiceOverBus cleanly without stalling
             // or injecting random NPC banter fallbacks (lane STORY-C3 / Phase 1A; UNVERIFIED).
             let _ = audio.engine_mut().tick_dialog(audio_dt);

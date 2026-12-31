@@ -1309,6 +1309,7 @@ use super::*;
                 is_echo: false,
                 priority: 92,
                 fallback_duration_sec: 4.5,
+                ..Default::default()
             },
             None,
         );
@@ -1324,6 +1325,7 @@ use super::*;
                 is_echo: true,
                 priority: 90,
                 fallback_duration_sec: 8.5,
+                ..Default::default()
             },
             None,
         );

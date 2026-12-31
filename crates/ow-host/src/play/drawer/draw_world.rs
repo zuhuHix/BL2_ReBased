@@ -612,20 +612,18 @@ fn encode_viewmodel_pass<'a>(
         .as_ref()
         .is_some_and(crate::anim::arms::ArmsLayer::is_unarmed);
     let pose = combat_viewmodel_pose.sanitized();
-    // Keep hipfire/sprint foreground FirstPersonMeshFOV locked (`45°` Pistol/Shotgun/AR/Sniper/Launcher,
-    // `50°` SMG, `60°` Unarmed) while smoothly narrowing foreground viewmodel FOV during ADS (`0.78x`
-    // base, e.g. `45° -> 35.1°`; `UNVERIFIED` host ADS feel polish) unless `--live-tune` overrides it.
+    // Keep foreground FirstPersonMeshFOV strictly constant across hipfire, sprint, and ADS
+    // (`45°` Pistol/Shotgun/AR/Sniper/Launcher, `50°` SMG, `60°` Unarmed; `weapon_ads_rig.json`
+    // confirms `GetFOVAngleForeground = 45.0°` in ADS too) unless `--live-tune` overrides it.
     let locked_vm_vfov = live_viewmodel_hfov_deg
         .filter(|v| v.is_finite())
         .map(|v| v.clamp(10.0, 120.0))
         .unwrap_or_else(|| {
-            let base = crate::anim::arms::foreground_fov_for_stance(weapon_family, arms_unarmed_pre);
-            let ads_narrow_fov = (!arms_unarmed_pre).then(|| (base * 0.78).max(28.0));
             crate::anim::arms::foreground_viewmodel_vfov_deg_for_stance(
                 weapon_family,
                 arms_unarmed_pre,
                 pose.ads_blend,
-                ads_narrow_fov,
+                None,
             )
         });
     if let Some(arms) = arms.as_mut() {

@@ -5181,19 +5181,17 @@ impl PlayWorld {
             if cmd.ak_event_id.is_none() && event_trimmed.is_empty() {
                 continue;
             }
-            // When async `ow-world-bringup` attached late (`T_attach > 0.5 s` into Act 1),
-            // suppress shifted-late Kismet Act 1 intro dialogs (`01a` / `02` / `04`) BEFORE
-            // recording them in `kismet_dispatched_*` or `early_campaign` so
-            // `EarlyCampaignController`'s synced opening clock still plays any unplayed lines
-            // cleanly on beat (`UNVERIFIED`).
-            if self.late_attached_kismet_opening_vo_suppressed
-                && self.early_campaign.as_ref().is_some_and(|ec| {
-                    ec.is_act1_intro_dialog_event(
-                        cmd.ak_event_id,
-                        (!event_trimmed.is_empty()).then_some(event_trimmed),
-                    )
-                })
-            {
+            // Suppress BOTH:
+            // (a) shifted-late Act 1 intro dialogs when async `ow-world-bringup` attached late, AND
+            // (b) any Kismet dialog belonging to an already-completed story beat or opening sequence
+            //     across all 4 First-Hour maps (`should_suppress_kismet_dialog_for_stage`, UNVERIFIED).
+            let suppressed_by_stage = self.early_campaign.as_ref().is_some_and(|ec| {
+                let ev_opt = (!event_trimmed.is_empty()).then_some(event_trimmed);
+                (self.late_attached_kismet_opening_vo_suppressed
+                    && ec.is_act1_intro_dialog_event(cmd.ak_event_id, ev_opt))
+                    || ec.should_suppress_kismet_dialog_for_stage(cmd.ak_event_id, ev_opt)
+            });
+            if suppressed_by_stage {
                 self.kismet_live_telemetry.dialogs_deduplicated = self
                     .kismet_live_telemetry
                     .dialogs_deduplicated
@@ -5295,7 +5293,7 @@ impl PlayWorld {
 
             let line_id = self.next_kismet_dialog_line_id;
             self.next_kismet_dialog_line_id = self.next_kismet_dialog_line_id.saturating_add(1);
-            let req = DialogLineRequest {
+            let mut req = DialogLineRequest {
                 line_id,
                 speaker: speaker.clone(),
                 subtitle_text: subtitle.clone(),
@@ -5306,7 +5304,17 @@ impl PlayWorld {
                 is_echo: cmd.is_echo,
                 priority: 96,
                 fallback_duration_sec: duration_sec,
+                speaker_actor_id: None,
+                source_position_uu: None,
+                max_audible_distance_uu: None,
             };
+            if !self.filter_and_spatialize_dialog_request(&mut req) {
+                self.kismet_live_telemetry.dialogs_deduplicated = self
+                    .kismet_live_telemetry
+                    .dialogs_deduplicated
+                    .saturating_add(1);
+                continue;
+            }
             frame_story_dialogs.push(req);
             if !subtitle.is_empty() {
                 self.enqueue_dialog_subtitle(&speaker, &subtitle, duration_sec);
@@ -5366,6 +5374,17 @@ impl PlayWorld {
                 continue;
             }
             if crate::audio::is_vo_event_name(trimmed) {
+                if self
+                    .early_campaign
+                    .as_ref()
+                    .is_some_and(|ec| ec.should_suppress_kismet_dialog_for_stage(None, Some(trimmed)))
+                {
+                    self.kismet_live_telemetry.dialogs_deduplicated = self
+                        .kismet_live_telemetry
+                        .dialogs_deduplicated
+                        .saturating_add(1);
+                    continue;
+                }
                 let lower = trimmed.to_ascii_lowercase();
                 let alt_lower = lower
                     .strip_prefix("ak_")
@@ -5410,7 +5429,7 @@ impl PlayWorld {
                 };
                 let line_id = self.next_kismet_dialog_line_id;
                 self.next_kismet_dialog_line_id = self.next_kismet_dialog_line_id.saturating_add(1);
-                frame_story_dialogs.push(DialogLineRequest {
+                let mut req = DialogLineRequest {
                     line_id,
                     speaker: speaker.clone(),
                     subtitle_text: subtitle.clone(),
@@ -5421,7 +5440,18 @@ impl PlayWorld {
                     is_echo,
                     priority: 96,
                     fallback_duration_sec: duration_sec,
-                });
+                    speaker_actor_id: None,
+                    source_position_uu: None,
+                    max_audible_distance_uu: None,
+                };
+                if !self.filter_and_spatialize_dialog_request(&mut req) {
+                    self.kismet_live_telemetry.dialogs_deduplicated = self
+                        .kismet_live_telemetry
+                        .dialogs_deduplicated
+                        .saturating_add(1);
+                    continue;
+                }
+                frame_story_dialogs.push(req);
                 if !subtitle.is_empty() {
                     self.enqueue_dialog_subtitle(&speaker, &subtitle, duration_sec);
                 }
@@ -5585,8 +5615,27 @@ impl PlayWorld {
             self.kismet_bridge_needs_clear = true;
         }
 
-        // 4. Live `KismetPopulationCommand`s -> `WorldEncounterDirector`.
-        self.apply_kismet_population_commands(&reply.kismet_population_cmds);
+        // 4. Live `KismetPopulationCommand`s -> `WorldEncounterDirector`, guarding against
+        //    un-hydrated Kismet respawning bosses already recorded in `campaign.defeated_bosses`.
+        if let Some(ec) = self.early_campaign.as_ref()
+            && !reply.kismet_population_cmds.is_empty()
+        {
+            let filtered_pop: Vec<_> = reply
+                .kismet_population_cmds
+                .iter()
+                .filter(|cmd| {
+                    !ec.is_boss_defeated_for_kismet_population(
+                        &cmd.op_name,
+                        cmd.population_def.as_deref(),
+                        &cmd.targets,
+                    )
+                })
+                .cloned()
+                .collect();
+            self.apply_kismet_population_commands(&filtered_pop);
+        } else {
+            self.apply_kismet_population_commands(&reply.kismet_population_cmds);
+        }
 
         // 5. Live `KismetDoorCommand`s -> `DoorsState` (animates & toggles collision on the same tick).
         self.apply_kismet_door_commands(&reply.kismet_door_cmds, frame_door_audio_cues);
@@ -5673,7 +5722,16 @@ impl PlayWorld {
                         }
                     }
                     KismetDoorOp::Close => {
-                        if let Some(cue) = self.doors.set_open_index(idx, false) {
+                        let permanently_unlocked = self.doors.doors().get(idx).is_some_and(|d| {
+                            d.story_tag.as_deref().is_some_and(|tag| {
+                                self.early_campaign
+                                    .as_ref()
+                                    .is_some_and(|ec| ec.is_story_door_permanently_unlocked(tag))
+                            })
+                        });
+                        if !permanently_unlocked
+                            && let Some(cue) = self.doors.set_open_index(idx, false)
+                        {
                             frame_door_audio_cues.push(cue);
                             applied_any = true;
                         }
@@ -5694,7 +5752,16 @@ impl PlayWorld {
                         }
                     }
                     KismetDoorOp::Lock => {
-                        if let Some(door) = self.doors.doors_mut().get_mut(idx) {
+                        let permanently_unlocked = self.doors.doors().get(idx).is_some_and(|d| {
+                            d.story_tag.as_deref().is_some_and(|tag| {
+                                self.early_campaign
+                                    .as_ref()
+                                    .is_some_and(|ec| ec.is_story_door_permanently_unlocked(tag))
+                            })
+                        });
+                        if !permanently_unlocked
+                            && let Some(door) = self.doors.doors_mut().get_mut(idx)
+                        {
                             let was_unlocked = !door.is_locked();
                             door.lock_state = crate::doors::DoorLockState::LockedByStory {
                                 reason: "Locked".to_string(),

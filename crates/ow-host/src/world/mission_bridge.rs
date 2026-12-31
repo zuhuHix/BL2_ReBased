@@ -367,6 +367,67 @@ fn classify_register_error(reason: &str) -> MissionBridgeSkipReason {
     }
 }
 
+/// Returns `true` if a `CampaignSaveState` mission identifier (canonical host ID or cooked path)
+/// matches a registered [`WorldMissionBridge`] entry (`UNVERIFIED` First-Hour mission mapping).
+fn campaign_mission_matches_bridge_entry(
+    save_id: &str,
+    key: &str,
+    export_path: &str,
+    system_name: &str,
+    system_path: &str,
+) -> bool {
+    let trimmed = save_id.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let leaf = export_path.rsplit('.').next().unwrap_or(export_path);
+    let matches_token = |tok: &str| -> bool {
+        key.eq_ignore_ascii_case(tok)
+            || export_path.eq_ignore_ascii_case(tok)
+            || system_name.eq_ignore_ascii_case(tok)
+            || system_path.eq_ignore_ascii_case(tok)
+            || leaf.eq_ignore_ascii_case(tok)
+    };
+    if matches_token(trimmed) {
+        return true;
+    }
+    let aliases: &[&str] = match trimmed.to_ascii_lowercase().as_str() {
+        "my_first_gun" => &[
+            "M_Ep1_Champion",
+            "GD_Episode01.M_Ep1_Champion",
+            "My First Gun",
+        ],
+        "blindsided" => &[
+            "M_Ep2_Henchman",
+            "GD_Episode02.M_Ep2_Henchman",
+            "Blindsided",
+        ],
+        "cleaning_up_the_berg" => &[
+            "M_Ep2a_MoreGuns",
+            "GD_Episode02.M_Ep2a_MoreGuns",
+            "Cleaning Up the Berg",
+        ],
+        "best_minion_ever" => &[
+            "M_Ep2c_Henchman",
+            "GD_Episode02.M_Ep2c_Henchman",
+            "Best Minion Ever",
+        ],
+        "road_to_sanctuary" => &[
+            "M_Ep3_RoadToSanctuary",
+            "GD_Episode03.M_Ep3_RoadToSanctuary",
+            "The Road to Sanctuary",
+        ],
+        "welcome_to_sanctuary" => &[
+            "M_Ep4_WelcomeToSanctuary",
+            "GD_Episode04.M_Ep4_WelcomeToSanctuary",
+            "Welcome to Sanctuary",
+        ],
+        "plan_b" => &["M_Ep4_PlanB", "GD_Episode04.M_Ep4_PlanB", "Plan B"],
+        _ => &[],
+    };
+    aliases.iter().any(|alias| matches_token(alias))
+}
+
 impl WorldMissionBridge {
     /// Creates an empty [`WorldMissionBridge`].
     pub fn new() -> Self {
@@ -1024,6 +1085,191 @@ impl WorldMissionBridge {
         self.pending_events.clear();
         self.pending_effects.clear();
         let _ = self.drain_sink();
+    }
+
+    /// Returns the set of completed mission keys/paths currently recorded in the bridge.
+    pub fn completed_missions(&self) -> &DetSet<String> {
+        &self.completed_missions
+    }
+
+    /// Looks up the current [`Status`] of a registered mission by key, export path, mission name,
+    /// or leaf name (`UNVERIFIED` host query helper).
+    pub fn mission_status_for_path(&self, mission_key: &str) -> Option<Status> {
+        let key = self.find_mission_key(mission_key)?;
+        self.missions.get(&key).map(|entry| entry.system.status())
+    }
+
+    /// Hydrates registered cooked missions in this bridge from a saved [`ow_save::CampaignSaveState`]
+    /// BEFORE the first `KismetRuntime::tick()`, setting `Complete` / `Active` / `ReadyToTurnIn` /
+    /// `Failed` statuses and objective progress counts cleanly (`UNVERIFIED` host save hydration).
+    ///
+    /// Returns the number of registered missions whose state was hydrated.
+    pub fn hydrate_from_campaign_save(
+        &mut self,
+        campaign: &ow_save::CampaignSaveState,
+    ) -> usize {
+        if campaign.is_default_empty() || self.missions.is_empty() {
+            return 0;
+        }
+        let mut derived_records: DetMap<String, ow_save::MissionSaveRecord> =
+            campaign.mission_progress.clone();
+
+        // Synthesize monotonic completion/active records from canonical story flags when a save
+        // carries flags ahead of explicit `mission_progress` entries (`UNVERIFIED`).
+        let ensure_min_status = |map: &mut DetMap<String, ow_save::MissionSaveRecord>,
+                                 mission_id: &str,
+                                 min_status: ow_save::MissionSaveStatus| {
+            let entry = map.entry(mission_id.to_string()).or_default();
+            let rank = |s: ow_save::MissionSaveStatus| -> u8 {
+                match s {
+                    ow_save::MissionSaveStatus::NotStarted => 0,
+                    ow_save::MissionSaveStatus::Active => 1,
+                    ow_save::MissionSaveStatus::ReadyToTurnIn => 2,
+                    ow_save::MissionSaveStatus::Completed => 3,
+                    ow_save::MissionSaveStatus::Failed => 4,
+                }
+            };
+            if rank(min_status) > rank(entry.status) {
+                entry.status = min_status;
+            }
+        };
+
+        let got_gun = campaign.has_story_flag("got_first_gun")
+            || campaign.has_story_flag(ow_save::campaign::FLAG_FIRST_GUN_LOOTED);
+        let eye_returned = campaign.has_story_flag(ow_save::campaign::FLAG_CLAPTRAP_EYE_RETURNED)
+            || campaign.has_story_flag("glacial_exit_unlocked");
+        let berg_cleared = campaign.has_story_flag("liars_berg_cleared")
+            || campaign.has_story_flag(ow_save::campaign::FLAG_LIARS_BERG_POWER_ON)
+            || campaign.has_story_flag("hammerlock_met");
+        let flynt_done = campaign.is_boss_defeated("captain_flynt")
+            || campaign.has_story_flag(ow_save::campaign::FLAG_CAPTAIN_FLYNT_DEFEATED)
+            || campaign.has_story_flag("captain_flynt_defeated")
+            || campaign.has_story_flag("southern_shelf_exit_unlocked");
+        let gate_powered = campaign.has_story_flag(ow_save::campaign::FLAG_SANCTUARY_GATE_POWERED)
+            || campaign.has_story_flag(ow_save::campaign::FLAG_SANCTUARY_POWER_CORE_INSTALLED)
+            || campaign.has_story_flag(ow_save::campaign::FLAG_ICE_SANCTUARY_GATE_UNLOCKED);
+
+        if got_gun || eye_returned {
+            ensure_min_status(
+                &mut derived_records,
+                "my_first_gun",
+                ow_save::MissionSaveStatus::Completed,
+            );
+            ensure_min_status(
+                &mut derived_records,
+                "blindsided",
+                if eye_returned {
+                    ow_save::MissionSaveStatus::Completed
+                } else {
+                    ow_save::MissionSaveStatus::Active
+                },
+            );
+        }
+        if berg_cleared {
+            ensure_min_status(
+                &mut derived_records,
+                "cleaning_up_the_berg",
+                ow_save::MissionSaveStatus::Completed,
+            );
+            ensure_min_status(
+                &mut derived_records,
+                "best_minion_ever",
+                if flynt_done {
+                    ow_save::MissionSaveStatus::Completed
+                } else {
+                    ow_save::MissionSaveStatus::Active
+                },
+            );
+        } else if flynt_done {
+            ensure_min_status(
+                &mut derived_records,
+                "best_minion_ever",
+                ow_save::MissionSaveStatus::Completed,
+            );
+        }
+        if gate_powered {
+            ensure_min_status(
+                &mut derived_records,
+                "road_to_sanctuary",
+                ow_save::MissionSaveStatus::Completed,
+            );
+        }
+
+        let active_mission_hint = campaign.active_mission_id.as_deref().map(str::trim);
+        let mut hydrated = 0usize;
+
+        for (key, entry) in &self.missions {
+            let matched = derived_records.iter().find(|(save_id, _)| {
+                campaign_mission_matches_bridge_entry(
+                    save_id,
+                    key,
+                    &entry.export_path,
+                    entry.system.name(),
+                    entry.system.path(),
+                )
+            });
+            let Some((matched_id, rec)) = matched else {
+                continue;
+            };
+            let target_status = match rec.status {
+                ow_save::MissionSaveStatus::NotStarted => Status::NotStarted,
+                ow_save::MissionSaveStatus::Active => Status::Active,
+                ow_save::MissionSaveStatus::ReadyToTurnIn => Status::ReadyToTurnIn,
+                ow_save::MissionSaveStatus::Completed => Status::Complete,
+                ow_save::MissionSaveStatus::Failed => Status::Failed,
+            };
+            if target_status == Status::NotStarted
+                && rec.completed_objectives.is_empty()
+                && rec.objective_counts.is_empty()
+            {
+                continue;
+            }
+            let mut state_text = format!("status={}\nactive=\n", target_status.index());
+            for obj in &rec.completed_objectives {
+                let clean = obj.trim();
+                if !clean.is_empty() && !clean.contains('\n') && !clean.contains('=') {
+                    state_text.push_str("objective=");
+                    state_text.push_str(clean);
+                    state_text.push('\n');
+                }
+            }
+            for (obj, &count) in &rec.objective_counts {
+                let clean = obj.trim();
+                if !clean.is_empty()
+                    && !clean.contains('\n')
+                    && !clean.contains('=')
+                    && !clean.contains(':')
+                {
+                    let clamped = i32::try_from(count).unwrap_or(i32::MAX);
+                    state_text.push_str(&format!("progress={clean}:{clamped}\n"));
+                }
+            }
+            if entry.system.load_state(&state_text) {
+                hydrated += 1;
+                if target_status == Status::Complete {
+                    self.completed_missions.insert(key.clone());
+                    self.completed_missions.insert(entry.export_path.clone());
+                    if !entry.system.path().is_empty() {
+                        self.completed_missions.insert(entry.system.path().to_string());
+                    }
+                } else if matches!(target_status, Status::Active | Status::ReadyToTurnIn) {
+                    let is_hinted = active_mission_hint.is_some_and(|h| {
+                        h.eq_ignore_ascii_case(matched_id)
+                            || campaign_mission_matches_bridge_entry(
+                                h,
+                                key,
+                                &entry.export_path,
+                                entry.system.name(),
+                                entry.system.path(),
+                            )
+                    });
+                    if is_hinted || self.active_mission_key.is_none() {
+                        self.active_mission_key = Some(key.clone());
+                    }
+                }
+            }
+        }
+        hydrated
     }
 
     /// Resets all mission registrations, cached behavior providers, buffered queues, and telemetry counters

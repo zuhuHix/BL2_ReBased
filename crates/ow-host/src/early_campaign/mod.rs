@@ -1028,6 +1028,10 @@ pub struct EarlyCampaignController {
     pub(super) glacial_waiting_at_rendezvous: bool,
     /// `true` once Blind Claptrap has begun walking the shelter exit path during `BLINDSIDED`.
     pub(super) claptrap_exit_route_started: bool,
+    /// When `true` (on mid-chapter `Continue` reload at `BLINDSIDED: Follow Claptrap`), Blind
+    /// Claptrap waits inside Claptrap's Place until the player is within escort range (`<= 1200 uu`)
+    /// before starting `BlindExitStage::ToDoggyDoor` (`UNVERIFIED` host reload pacing).
+    pub(super) blind_exit_waiting_for_player: bool,
     /// Door-gated sub-leg state for Blind Claptrap's post-cabinet exit (`BLINDSIDED`).
     pub(super) blind_exit_stage: BlindExitStage,
     /// Elapsed timer while Claptrap stops in front of Frostbite Crevasse `HyperionContainerDoor`.

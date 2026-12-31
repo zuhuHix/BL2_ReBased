@@ -2031,6 +2031,191 @@ fn resolve_imported_bl2_save_map(cooked: &Path, raw_map_hint: &str) -> Option<St
     None
 }
 
+/// Returns `true` when `carryover_save` represents a fresh pre-HUD opening `Glacial_P` session
+/// (no HUD bootup, Eye-Rip, First Gun, gate unlock, boss defeat, or recorded checkpoint tag yet),
+/// so New Game handoffs still align to the opening snowfield / `FastTravelStation_2` (`UNVERIFIED`).
+fn is_fresh_glacial_opening_save(
+    map: &str,
+    carryover_save: Option<&ow_save::model::PlayerSaveGame>,
+) -> bool {
+    let is_glacial = map.eq_ignore_ascii_case("Glacial_P")
+        || map.eq_ignore_ascii_case("Glacial")
+        || map.eq_ignore_ascii_case("GlacialIntro_P");
+    if !is_glacial {
+        return false;
+    }
+    let Some(save) = carryover_save else {
+        return true;
+    };
+    let camp = &save.campaign;
+    !camp.has_story_flag(ow_save::campaign::FLAG_HUD_BOOTED)
+        && !camp.has_story_flag(ow_host::early_campaign::FLAG_EYE_RIP_COMPLETED)
+        && !camp.has_story_flag(ow_host::early_campaign::FLAG_GOT_FIRST_GUN)
+        && !camp.has_story_flag(ow_save::campaign::FLAG_FIRST_GUN_LOOTED)
+        && !camp.has_story_flag(ow_host::early_campaign::FLAG_GLACIAL_GATE_UNLOCKED)
+        && !camp.has_story_flag(ow_save::campaign::FLAG_KNUCKLE_DRAGGER_DEFEATED)
+        && !camp.has_story_flag(ow_host::early_campaign::FLAG_CLAPTRAP_EYE_PICKED_UP)
+        && !camp.has_story_flag(ow_save::campaign::FLAG_CLAPTRAP_EYE_RETURNED)
+        && !camp.has_story_flag(ow_host::early_campaign::FLAG_GLACIAL_EXIT_UNLOCKED)
+        && !camp.is_boss_defeated(ow_host::early_campaign::BOSS_ID_KNUCKLE_DRAGGER)
+        && camp.last_spawn_tag.as_deref().is_none_or(|t| t.trim().is_empty())
+}
+
+/// Resolves the BL2 checkpoint / Fast Travel station arrival spawn on a progressed `Continue`
+/// save (`carryover_save.is_some()` and NOT a fresh pre-HUD `Glacial_P` opening), settling `mover`
+/// onto walkable collision and returning `Some((location_f32, rotation))` when applied so both
+/// `PlayWorld` and `GameplayWorld` start at the exact same checkpoint (`UNVERIFIED`).
+fn resolve_continue_arrival_spawn(
+    mover: &mut ow_host::movement::mover::Mover,
+    collision: &ow_host::movement::collide::CollisionWorld,
+    fast_travel_stations: &ow_host::fast_travel_station::FastTravelStationsState,
+    map: &str,
+    front_end: bool,
+    carryover_save: Option<&ow_save::model::PlayerSaveGame>,
+) -> Option<([f32; 3], ow_core::units::Rotator)> {
+    use ow_host::movement::mover::{MoveInput, Physics};
+
+    if front_end {
+        return None;
+    }
+    let save = carryover_save?;
+    if is_fresh_glacial_opening_save(map, Some(save)) {
+        return None;
+    }
+
+    let target_map_canonical = ow_save::campaign::resolve_first_hour_map_from_station_or_map(map);
+    let raw_station = save.world.last_travel_station.trim();
+    let is_glacial_map = target_map_canonical == Some("Glacial_P");
+    let past_glacial_igloo = save
+        .campaign
+        .has_story_flag(ow_host::early_campaign::FLAG_EYE_RIP_COMPLETED)
+        || save
+            .campaign
+            .has_story_flag(ow_host::early_campaign::FLAG_GOT_FIRST_GUN)
+        || save
+            .campaign
+            .has_story_flag(ow_save::campaign::FLAG_FIRST_GUN_LOOTED);
+
+    // Discard stale cross-map station IDs (e.g. `"Station_Sanctuary"` on a progressed `Glacial_P`
+    // save) or generic `"Glacial_P"` once past Eye-Rip/First Gun so `resolve_arrival_spawn` falls
+    // back to `campaign.last_spawn_tag` or `primary_fast_travel()` (`GlacialIgloo` inside
+    // Claptrap's Place) instead of hidden snowfield `FastTravelStation_2`.
+    let station_id_opt = if raw_station.is_empty() {
+        None
+    } else if let Some(station_map) =
+        ow_save::campaign::resolve_first_hour_map_from_station_or_map(raw_station)
+        && target_map_canonical.is_some_and(|m| !m.eq_ignore_ascii_case(station_map))
+    {
+        None
+    } else if is_glacial_map
+        && past_glacial_igloo
+        && (raw_station.eq_ignore_ascii_case("Glacial_P")
+            || raw_station.eq_ignore_ascii_case("Glacial")
+            || raw_station.eq_ignore_ascii_case("GlacialIntro_P"))
+    {
+        None
+    } else {
+        Some(raw_station)
+    };
+
+    let raw_tag = save
+        .campaign
+        .last_spawn_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty());
+    let spawn_tag_opt = raw_tag.filter(|tag| {
+        if let Some(tag_map) = ow_save::campaign::resolve_first_hour_map_from_station_or_map(tag)
+            && target_map_canonical.is_some_and(|m| !m.eq_ignore_ascii_case(tag_map))
+        {
+            return false;
+        }
+        true
+    });
+
+    let resolved = fast_travel_stations
+        .resolve_arrival_spawn(station_id_opt, spawn_tag_opt)
+        .map(|m| (m.location, m.yaw_deg, m.station_path))
+        .or_else(|| {
+            fast_travel_stations.primary_fast_travel().and_then(|st| {
+                if let Some(exit) = st
+                    .exit_points
+                    .iter()
+                    .find(|e| e.location.iter().all(|c| c.is_finite()) && e.yaw_deg.is_finite())
+                {
+                    Some((exit.location, exit.yaw_deg, st.path.clone()))
+                } else if st.location.iter().all(|c| c.is_finite()) && st.yaw_deg().is_finite() {
+                    Some((st.location, st.yaw_deg(), st.path.clone()))
+                } else {
+                    None
+                }
+            })
+        })?;
+
+    let (exit_loc, yaw_deg, station_path) = resolved;
+    if !exit_loc.iter().all(|c| c.is_finite()) || !yaw_deg.is_finite() {
+        return None;
+    }
+    let yaw_ru = (f64::from(yaw_deg) * 65536.0 / 360.0).round() as i32;
+    let rot = ow_core::units::Rotator::new(0, ow_host::frame::normalize_axis(yaw_ru), 0);
+    let mut candidate = ow_host::movement::mover::Mover::spawn(
+        mover.params,
+        [
+            f64::from(exit_loc[0]),
+            f64::from(exit_loc[1]),
+            f64::from(exit_loc[2]),
+        ],
+        rot,
+    );
+    let _ = candidate.lift_out_of_solid(collision);
+
+    let dt = ow_host::play::step_seconds();
+    let mut probe = candidate.clone();
+    let mut settled = None;
+    for _ in 0..60 {
+        probe.tick(collision, &MoveInput::default(), dt);
+        if !probe.location.iter().all(|c| c.is_finite()) {
+            break;
+        }
+        if probe.physics == Physics::Walking {
+            probe.velocity = [0.0, 0.0, 0.0];
+            probe.landing_impact_speed_uu_s = 0.0;
+            probe.view = candidate.view;
+            settled = Some(probe);
+            break;
+        }
+    }
+    let final_mover = if let Some(s) = settled {
+        s
+    } else if probe.location.iter().all(|c| c.is_finite()) {
+        probe.velocity = [0.0, 0.0, 0.0];
+        probe.landing_impact_speed_uu_s = 0.0;
+        probe.view = candidate.view;
+        probe
+    } else {
+        candidate
+    };
+    if !final_mover.location.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    println!(
+        "spawn: resolved Continue checkpoint on {map} ({station_path}) at ({}, {}, {}) yaw {} deg (physics {:?})",
+        ow_core::fmt::fmt_f(final_mover.location[0], 1),
+        ow_core::fmt::fmt_f(final_mover.location[1], 1),
+        ow_core::fmt::fmt_f(final_mover.location[2], 1),
+        ow_core::fmt::fmt_f(f64::from(yaw_deg), 1),
+        final_mover.physics,
+    );
+    let spawn_loc = [
+        final_mover.location[0] as f32,
+        final_mover.location[1] as f32,
+        final_mover.location[2] as f32,
+    ];
+    let spawn_rot = final_mover.view;
+    *mover = final_mover;
+    Some((spawn_loc, spawn_rot))
+}
+
 /// Returns `true` when starting a fresh `Glacial_P` gameplay session (neither `--front-end` nor
 /// restoring a carryover save), so Player 1 aligns with `FastTravelStation_2`'s cooked arrival
 /// pose (`GD_FastTravelStations.Zone1.Glacial`) facing Claptrap & the planted shovel instead of
@@ -3875,7 +4060,9 @@ fn play_single_map_headless(
 ) -> PlaySessionOutcome {
     use ow_host::movement::sanctuary;
     use ow_host::play::ui_layer::HeadlessUiHost;
-    use ow_host::play::world_sync::{GameplayBuilder, GameplayStep, GameplayWorldLink, build_installed_gameplay};
+    use ow_host::play::world_sync::{
+        GameplayBuilder, GameplayStep, GameplayWorldLink, build_installed_gameplay_with_hydration,
+    };
     use ow_host::play;
 
     let Some(script) = script else {
@@ -4212,14 +4399,17 @@ fn play_single_map_headless(
         let world_gun = gun.clone();
         let headless_movies = ui_movies.clone();
         let build: GameplayBuilder = Box::new(move || {
-            let (gw, summary) = build_installed_gameplay(
+            let (gw, summary) = build_installed_gameplay_with_hydration(
                 cooked,
                 name,
                 world_collision,
+                None,
                 nav_map,
                 world_gun,
                 weapon_override,
                 headless_movies,
+                None,
+                None,
             )?;
             Ok((gw.with_fov_deg(play::DEFAULT_FOV_DEG), summary))
         });
@@ -4284,7 +4474,9 @@ fn prepare_windowed_play_map(
     progress: Option<&LoadingProgress>,
 ) -> Result<Box<PreparedWindowedPlayMap>, (ExitCode, String)> {
     use ow_host::movement::sanctuary;
-    use ow_host::play::world_sync::{GameplayBuilder, GameplayWorldLink, build_installed_gameplay};
+    use ow_host::play::world_sync::{
+        GameplayBuilder, GameplayWorldLink, build_installed_gameplay_with_hydration,
+    };
     use ow_host::play;
 
     let WindowedPlayLoadReq {
@@ -4840,16 +5032,31 @@ fn prepare_windowed_play_map(
         all_brushes.extend(batched_extra_brushes);
         collision.world = ow_host::movement::collide::CollisionWorld::new(all_brushes);
     }
-    // Opening combat map walkable spawn fallback + data-driven world enemy encounter extraction
-    // (lane PHASE-BC-LIVE-WIRE / W3-INTEGRATION-HOST, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED host stand-in).
-    if !is_menu_map && !is_sanctuary_hub {
-        ensure_combat_map_walkable_spawn(
+    // Resolve Continue checkpoint / Fast Travel station spawn on progressed saves across ALL
+    // 4 playable First-Hour maps (`Glacial_P`, `SouthernShelf_P`, `Ice_P`, `Sanctuary_P`), falling
+    // back cleanly to opening snowfield / walkable combat spawn for fresh New Game sessions
+    // (Wave 17 Lane 2; UNVERIFIED host spawn resolution).
+    let mut resolved_continue_spawn: Option<([f32; 3], ow_core::units::Rotator)> = None;
+    if !is_menu_map {
+        resolved_continue_spawn = resolve_continue_arrival_spawn(
             &mut mover,
             &collision.world,
             &fast_travel_stations,
             &map,
-            should_prefer_initial_spawn_exit(&map, front_end, carryover_save.is_some()),
+            front_end,
+            carryover_save.as_ref(),
         );
+        if resolved_continue_spawn.is_none() && !is_sanctuary_hub {
+            let prefer_initial_exit =
+                !front_end && is_fresh_glacial_opening_save(&map, carryover_save.as_ref());
+            ensure_combat_map_walkable_spawn(
+                &mut mover,
+                &collision.world,
+                &fast_travel_stations,
+                &map,
+                prefer_initial_exit,
+            );
+        }
     }
     let world_encounters = if !is_menu_map && !is_sanctuary_hub {
         let mut spawns =
@@ -4941,15 +5148,23 @@ fn prepare_windowed_play_map(
         let world_collision = collision.world.clone();
         let world_gun = gun.clone();
         let gameplay_fov_deg = window.fov_deg;
+        let campaign_hydration = carryover_save
+            .as_ref()
+            .filter(|_| !front_end)
+            .map(|s| s.campaign.clone());
+        let initial_spawn_pose = resolved_continue_spawn;
         let build: GameplayBuilder = Box::new(move || {
-            let (gw, summary) = build_installed_gameplay(
+            let (gw, summary) = build_installed_gameplay_with_hydration(
                 cooked,
                 name,
                 world_collision,
+                None,
                 nav_map,
                 world_gun,
                 weapon_override,
                 Vec::new(),
+                campaign_hydration,
+                initial_spawn_pose,
             )?;
             Ok((gw.with_fov_deg(gameplay_fov_deg), summary))
         });
@@ -7550,5 +7765,119 @@ mod tests {
         assert_eq!(fallback_mover.physics, Physics::Walking);
         assert!((fallback_mover.location[0] - (-180.0)).abs() < 1.0);
         assert!((fallback_mover.location[1] - (-220.0)).abs() < 1.0);
+    }
+
+    #[test]
+    fn continue_glacial_blindsided_with_stale_sanctuary_station_spawns_at_glacial_igloo() {
+        use ow_assets::movement::MovementParams;
+        use ow_core::units::Rotator;
+        use ow_host::fast_travel_station::{
+            FastTravelStationsState, PlacedTravelStation, StationExitPoint, TravelStationKind,
+        };
+        use ow_host::movement::collide::{Brush, CollisionWorld};
+        use ow_host::movement::mover::{Mover, Physics};
+        use ow_save::model::PlayerSaveGame;
+
+        let floor_pts = [
+            [-10_000.0, -10_000.0, -100.0],
+            [10_000.0, -10_000.0, -100.0],
+            [10_000.0, 10_000.0, -100.0],
+            [-10_000.0, 10_000.0, -100.0],
+            [-10_000.0, -10_000.0, 0.0],
+            [10_000.0, -10_000.0, 0.0],
+            [10_000.0, 10_000.0, 0.0],
+            [-10_000.0, 10_000.0, 0.0],
+        ];
+        let floor = Brush::from_hull(&floor_pts, &[], 0).expect("floor brush");
+        let collision = CollisionWorld::new(vec![floor]);
+
+        // Snowfield FastTravelStation_2 (hidden) vs Claptrap's Place FastTravelStation_0 (GlacialIgloo).
+        let mut st_snow = PlacedTravelStation::synthetic(
+            "TheWorld.PersistentLevel.FastTravelStation_2",
+            TravelStationKind::FastTravel,
+            [300.0, 400.0, 90.0],
+            Rotator::default(),
+            vec![StationExitPoint::new(
+                "TheWorld.PersistentLevel.StationTeleporterExitPoint_2",
+                [300.0, 400.0, 95.0],
+                Rotator::default(),
+            )],
+        )
+        .expect("snow station");
+        st_snow.level = "Glacial_P".to_string();
+        st_snow.travel_definition = Some("GD_FastTravelStations.Zone1.Glacial".to_string());
+
+        let igloo_yaw_ru = (90.0_f64 * 65536.0 / 360.0).round() as i32;
+        let mut st_igloo = PlacedTravelStation::synthetic(
+            "TheWorld.PersistentLevel.FastTravelStation_0",
+            TravelStationKind::FastTravel,
+            [7_000.0, 1_000.0, 90.0],
+            Rotator::new(0, igloo_yaw_ru, 0),
+            vec![StationExitPoint::new(
+                "TheWorld.PersistentLevel.StationTeleporterExitPoint_0",
+                [7_100.0, 1_000.0, 95.0],
+                Rotator::new(0, igloo_yaw_ru, 0),
+            )],
+        )
+        .expect("igloo station");
+        st_igloo.level = "Glacial_P".to_string();
+        st_igloo.travel_definition = Some("GD_FastTravelStations.Zone1.GlacialIgloo".to_string());
+
+        let ft = FastTravelStationsState::from_stations(vec![st_snow, st_igloo])
+            .with_map_name("Glacial_P")
+            .with_hidden_station("TheWorld.PersistentLevel.FastTravelStation_2");
+
+        // Progressed BLINDSIDED save carrying stale `Station_Sanctuary` -> MUST resolve to GlacialIgloo!
+        let mut progressed = PlayerSaveGame::default();
+        progressed.world.last_map_name = "Glacial_P".to_string();
+        progressed.world.last_travel_station = "Station_Sanctuary".to_string();
+        progressed.campaign.current_map = "Glacial_P".to_string();
+        progressed.campaign.mark_story_flag(ow_save::campaign::FLAG_HUD_BOOTED);
+        progressed
+            .campaign
+            .mark_story_flag(ow_host::early_campaign::FLAG_EYE_RIP_COMPLETED);
+        progressed
+            .campaign
+            .mark_story_flag(ow_host::early_campaign::FLAG_GOT_FIRST_GUN);
+
+        let mut mover =
+            Mover::spawn(MovementParams::maya(), [-180.0, -220.0, 95.0], Rotator::default());
+        let resolved = resolve_continue_arrival_spawn(
+            &mut mover,
+            &collision,
+            &ft,
+            "Glacial_P",
+            false,
+            Some(&progressed),
+        )
+        .expect("progressed Continue save must resolve to GlacialIgloo");
+        assert_eq!(mover.physics, Physics::Walking);
+        assert!(
+            (mover.location[0] - 7_100.0).abs() < 2.0 && (mover.location[1] - 1_000.0).abs() < 2.0,
+            "expected GlacialIgloo exit (7100, 1000), got {:?}",
+            mover.location
+        );
+        assert_eq!(mover.view.yaw, igloo_yaw_ru);
+        assert!((resolved.0[0] - 7_100.0).abs() < 2.0);
+        assert_eq!(resolved.1.yaw, igloo_yaw_ru);
+
+        // Fresh New Game pre-HUD save -> MUST NOT hijack spawn; stays eligible for initial snowfield exit!
+        let mut fresh = PlayerSaveGame::default();
+        fresh.world.last_map_name = "Glacial_P".to_string();
+        fresh.campaign = ow_save::CampaignSaveState::new_game_opening();
+        assert!(is_fresh_glacial_opening_save("Glacial_P", Some(&fresh)));
+        let mut fresh_mover =
+            Mover::spawn(MovementParams::maya(), [-180.0, -220.0, 95.0], Rotator::default());
+        assert!(
+            resolve_continue_arrival_spawn(
+                &mut fresh_mover,
+                &collision,
+                &ft,
+                "Glacial_P",
+                false,
+                Some(&fresh),
+            )
+            .is_none()
+        );
     }
 }

@@ -1525,6 +1525,7 @@ impl EarlyCampaignController {
     /// Dispatches idempotent reload & anti-softlock invariant repair for whichever First-Hour
     /// chapter is currently active (`Glacial_P` -> `SouthernShelf_P` -> `Ice_P` -> `Sanctuary_P`).
     pub fn sanitize_for_reload(&mut self, doors: &mut DoorsState) -> usize {
+        self.bind_scene_story_doors(doors);
         match self.mode {
             MapMode::Chapter1Glacial => self.sanitize_chapter1_for_reload(doors),
             MapMode::Chapter2SouthernShelf => self.sanitize_chapter2_for_reload(doors),

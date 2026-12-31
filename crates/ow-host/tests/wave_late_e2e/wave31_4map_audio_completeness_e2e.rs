@@ -358,6 +358,7 @@ fn synthetic_dialog_queue_zero_and_non_finite_duration_safety() {
         fallback_duration_sec: f32::NAN,
         is_echo: false,
         priority: 1,
+        ..Default::default()
     };
     let empty = Arc::new(PcmClip {
         sample_rate: 48_000,
