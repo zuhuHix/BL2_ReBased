@@ -353,6 +353,15 @@ fn read_drawer_wave9c_state<R>(
     f(None)
 }
 
+fn reset_drawer_wave9c_state(report: &Rc<RefCell<PlayDrawReport>>) {
+    let key = drawer_wave9c_key(report);
+    if let Some(map) = DRAWER_WAVE9C_STATES.get()
+        && let Ok(mut guard) = map.lock()
+    {
+        guard.remove(&key);
+    }
+}
+
 impl PlayDrawer {
     pub fn new(
         plan: DrawPlan,
@@ -363,6 +372,7 @@ impl PlayDrawer {
         end_shot: Option<PathBuf>,
         report: Rc<RefCell<PlayDrawReport>>,
     ) -> PlayDrawer {
+        reset_drawer_wave9c_state(&report);
         let base_rim_color = lighting.rim_color();
         PlayDrawer {
             plan: Some(plan),

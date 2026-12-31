@@ -142,7 +142,7 @@ fn compare_blended_draw_order_is_total_deterministic_and_nan_safe() {
 }
 
 #[test]
-fn post_opaque_pass_plan_runs_edge_apply_after_fog_and_modulate_and_before_translucents() {
+fn post_opaque_pass_plan_runs_edge_apply_after_modulate_and_before_fog_and_translucents() {
     let full = plan_post_opaque_passes(ScenePostOpaquePassInputs {
         debug_pass_mode: DebugPassMode::Final,
         ink_outlines_enabled: true,
@@ -157,10 +157,10 @@ fn post_opaque_pass_plan_runs_edge_apply_after_fog_and_modulate_and_before_trans
     assert_eq!(
         full,
         vec![
+            ScenePostOpaquePass::BlendedModulateDecals,
+            ScenePostOpaquePass::PreFogWorldEdgeApply,
             ScenePostOpaquePass::FullscreenHeightFog,
             ScenePostOpaquePass::SceneColorDepthCopy,
-            ScenePostOpaquePass::BlendedModulateDecals,
-            ScenePostOpaquePass::PostFogWorldEdgeApply,
             ScenePostOpaquePass::BlendedTranslucentAndAdditive,
             ScenePostOpaquePass::PostInkTranslucentHook,
         ]
@@ -181,8 +181,8 @@ fn post_opaque_pass_plan_runs_edge_apply_after_fog_and_modulate_and_before_trans
     assert_eq!(
         no_blended,
         vec![
+            ScenePostOpaquePass::PreFogWorldEdgeApply,
             ScenePostOpaquePass::FullscreenHeightFog,
-            ScenePostOpaquePass::PostFogWorldEdgeApply,
         ]
     );
 }
@@ -201,7 +201,7 @@ fn post_opaque_pass_plan_honors_debug_stages_and_ink_gates() {
         has_post_ink_translucent_hook: true,
     };
 
-    // --stage nooutline: skips PostFogWorldEdgeApply, keeps fog + Modulate + Translucent + hook.
+    // --stage nooutline: skips PreFogWorldEdgeApply, keeps Modulate + fog + Translucent + hook.
     let no_outline = plan_post_opaque_passes(ScenePostOpaquePassInputs {
         debug_pass_mode: DebugPassMode::NoOutline,
         ..base
@@ -209,14 +209,14 @@ fn post_opaque_pass_plan_honors_debug_stages_and_ink_gates() {
     assert_eq!(
         no_outline,
         vec![
-            ScenePostOpaquePass::FullscreenHeightFog,
             ScenePostOpaquePass::BlendedModulateDecals,
+            ScenePostOpaquePass::FullscreenHeightFog,
             ScenePostOpaquePass::BlendedTranslucentAndAdditive,
             ScenePostOpaquePass::PostInkTranslucentHook,
         ]
     );
 
-    // --stage nopost: skips PostFogWorldEdgeApply, keeps fog + both blended sub-passes.
+    // --stage nopost: skips PreFogWorldEdgeApply, keeps Modulate + fog + Translucent + hook.
     let no_post = plan_post_opaque_passes(ScenePostOpaquePassInputs {
         debug_pass_mode: DebugPassMode::NoPost,
         ..base
@@ -251,8 +251,8 @@ fn post_opaque_pass_plan_honors_debug_stages_and_ink_gates() {
             ..base
         });
         assert!(
-            !passes.contains(&ScenePostOpaquePass::PostFogWorldEdgeApply),
-            "expected PostFogWorldEdgeApply disabled for enabled={enabled}, strength={strength:?}"
+            !passes.contains(&ScenePostOpaquePass::PreFogWorldEdgeApply),
+            "expected PreFogWorldEdgeApply disabled for enabled={enabled}, strength={strength:?}"
         );
     }
 }

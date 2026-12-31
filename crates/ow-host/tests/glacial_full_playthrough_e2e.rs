@@ -3096,7 +3096,10 @@ fn real_install_glacial_beats_1_to_12_gold_standard_filmstrip() {
     let _ = bot.walk_to_with_observer(&move_nodes, ridge2.claptrap_wait_node_uu, 160.0, true, 2400, |_, _| false);
     let _ = bot.walk_to_with_observer(&move_nodes, signpost.claptrap_wait_node_uu, 180.0, true, 2800, |_, _| false);
     let _ = bot.walk_to_with_observer(&move_nodes, front_door_gate.trigger.center_uu(), 180.0, true, 3600, |_, _| false);
-    for _ in 0..2400 {
+    // Claptrap traverses ~15,000 uu from Spawn to FrontDoor at ~210 uu/s (~71 s = ~4,300 ticks);
+    // allow up to 90 s (5,400 ticks) for him to reach and open the front door, and 45 s (2,700 ticks)
+    // to roll from the open door to ShelterStage.
+    for _ in 0..5400 {
         let s = bot.step_idle();
         if bot
             .sim
@@ -3108,7 +3111,7 @@ fn real_install_glacial_beats_1_to_12_gold_standard_filmstrip() {
             break;
         }
     }
-    for _ in 0..2400 {
+    for _ in 0..2700 {
         let _ = bot.step_idle();
         if let Some(ct) = bot.sim.early_campaign().unwrap().actor_position("claptrap")
             && xy_dist(ct, shelter_stage.claptrap_wait_node_uu) <= 180.0

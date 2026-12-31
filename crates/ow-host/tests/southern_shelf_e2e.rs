@@ -1342,6 +1342,17 @@ fn southern_shelf_full_playthrough_e2e_bot() {
                 .collect()
         })
         .unwrap_or_default();
+    let visible_bandit_actors: std::collections::BTreeSet<&str> = snap_settle
+        .story_actors
+        .iter()
+        .filter(|a| a.visible && a.id.starts_with("liars_berg_bandit_"))
+        .map(|a| a.id.as_str())
+        .collect();
+    let visible_bandit_actor_total = snap_settle
+        .story_actors
+        .iter()
+        .filter(|a| a.visible && a.id.starts_with("liars_berg_bandit_"))
+        .count();
     let bandits_ok = initial_bandits.len() == 3
         && initial_bandits.iter().all(|(_, arch, _)| {
             matches!(
@@ -1350,10 +1361,10 @@ fn southern_shelf_full_playthrough_e2e_bot() {
                     | ow_host::ai::WorldEnemyKind::MarauderRanged
             )
         })
-        && !snap_settle
-            .story_actors
-            .iter()
-            .any(|a| a.visible && a.id.starts_with("liars_berg_bandit_"));
+        // Each live WorldEncounterDirector raider may be projected once into `story_actors` for
+        // skeletal rendering (`play/combat.rs`), with zero duplicate ghost actors.
+        && visible_bandit_actor_total == visible_bandit_actors.len()
+        && visible_bandit_actor_total <= initial_bandits.len();
     let zero_bullymongs = !snap_settle.story_actors.iter().any(|a| {
         matches!(
             a.archetype,

@@ -3612,9 +3612,15 @@ impl EarlyCampaignController {
                     );
                 let player_is_ahead_of_claptrap = player_pos_valid
                     && actor.move_waypoints_uu.back().is_some_and(|&goal| {
+                        let gx = f64::from(goal[0]) - f64::from(actor.feet_pos_uu[0]);
+                        let gy = f64::from(goal[1]) - f64::from(actor.feet_pos_uu[1]);
+                        let px = f64::from(player_pos_uu[0]) - f64::from(actor.feet_pos_uu[0]);
+                        let py = f64::from(player_pos_uu[1]) - f64::from(actor.feet_pos_uu[1]);
+                        let forward_dot = gx * px + gy * py;
                         let ct_to_goal = dist_sq_f64(actor.feet_pos_uu, goal);
                         let pl_to_goal = dist_sq_f64(player_pos_uu, goal);
-                        matches!((ct_to_goal, pl_to_goal), (Some(c), Some(p)) if p < c)
+                        forward_dot > 0.0
+                            || matches!((ct_to_goal, pl_to_goal), (Some(c), Some(p)) if p < c)
                     });
                 let player_too_far = is_claptrap
                     && !is_ambient_patrol

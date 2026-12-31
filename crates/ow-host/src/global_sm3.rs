@@ -704,7 +704,7 @@ mod tests {
             apply_limit_buckets: false,
         }))
         .expect("GPU adapter");
-        let (device, _queue) = crate::executor::block_on(
+        let (device, queue) = crate::executor::block_on(
             adapter.request_device(&wgpu::DeviceDescriptor::default()),
         )
         .expect("GPU device");
@@ -719,5 +719,94 @@ mod tests {
             rt.build_errors
         );
         assert_eq!(rt.gpu_passes.len(), lib.passes.len());
+
+        // Verify `FLUTBlenderPixelShader<1>` bakes an exact identity 256x16 LUT for default settings.
+        let lut_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test_flut_256x16"),
+            size: wgpu::Extent3d {
+                width: 256,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let lut_view = lut_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let rb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test_flut_rb"),
+            size: 256 * 16 * 4,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        assert!(rt.encode_lut_blender_1(
+            &queue,
+            &mut enc,
+            &lut_view,
+            &crate::lighting::PostProcessSettings::default(),
+        ));
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &lut_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &rb,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256 * 4),
+                    rows_per_image: Some(16),
+                },
+            },
+            wgpu::Extent3d {
+                width: 256,
+                height: 16,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(enc.finish()));
+        let slice = rb.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let sample = |r: usize, g: usize, b: usize| -> [u8; 4] {
+            let off = (g * 256 + b * 16 + r) * 4;
+            [data[off], data[off + 1], data[off + 2], data[off + 3]]
+        };
+        for &(r, g, b) in &[
+            (0usize, 0usize, 0usize),
+            (15, 0, 0),
+            (0, 15, 0),
+            (0, 0, 15),
+            (8, 8, 8),
+            (15, 15, 15),
+        ] {
+            let got = sample(r, g, b);
+            let exp = [
+                ((r * 255 + 7) / 15) as u8,
+                ((g * 255 + 7) / 15) as u8,
+                ((b * 255 + 7) / 15) as u8,
+            ];
+            for ch in 0..3 {
+                assert!(
+                    got[ch].abs_diff(exp[ch]) <= 2,
+                    "FLUTBlender<1> identity LUT({r},{g},{b}) ch={ch}: got {} != expected {}",
+                    got[ch],
+                    exp[ch]
+                );
+            }
+        }
+        drop(data);
+        rb.unmap();
     }
 }

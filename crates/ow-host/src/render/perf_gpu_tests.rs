@@ -4870,8 +4870,9 @@
         assert!(mean_abs_diff(&img_no_fog, &img_no_dshadow) >= 0.0, "NoDShadowNoFogNoPost renders cleanly");
 
         // Foreground silhouette (left half of Final frame, x < 64) reaches pure jet-black ink (<= 2/255),
-        // and post-fog EdgeApply (P0-D5: WillowScenePostProcess order) keeps distant silhouette ink
-        // dark (#000000-ish, not washed out into pale blue fog inscattering)!
+        // while pre-fog EdgeApply lets HeightFog composite naturally over distant silhouettes so far
+        // ridges fade into pale-blue atmospheric inscattering (confirmed against `ORACLE-LIVE-3`
+        // `ref_01_final.png` vs `ref_01_nooutline.png`: far glacier cliff ink p10 = 94.0, near p10 = 0.0).
         let mut fg_min_luma = 255u8;
         let mut far_min_b = 255u8;
         let mut far_ink_pixels = 0usize;
@@ -4888,8 +4889,11 @@
                 }
             }
         }
-        assert!(fg_min_luma <= 2, "post-fog EdgeApply must hit pure jet-black foreground ink, got min={fg_min_luma}");
-        assert!(far_ink_pixels > 0 && far_min_b <= 12, "post-fog distant ink must stay dark instead of washing into pale-blue fog: pixels={far_ink_pixels} min_b={far_min_b}");
+        assert!(fg_min_luma <= 2, "pre-fog EdgeApply must hit pure jet-black foreground ink, got min={fg_min_luma}");
+        assert!(
+            far_ink_pixels > 0 && far_min_b >= 60,
+            "pre-fog distant ink must receive blue HeightFog inscatter instead of stamping #000000 over fog: pixels={far_ink_pixels} min_b={far_min_b}"
+        );
 
         // P0-C1: verify steady-state encode bind-group caching (1 build on first frame at (128,96),
         // 0 rebuilds on repeated frames at the same size, and exactly +1 rebuild on resize).

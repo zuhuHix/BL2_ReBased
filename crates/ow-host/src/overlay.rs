@@ -3033,7 +3033,8 @@ pub fn rects_first_person_gated(
 
 /// First-person play HUD rectangles (lane G4; **UNVERIFIED** host HUD):
 /// - Subtle center crosshair (and impact marker when recent).
-/// - Omits the legacy grey placeholder gun rectangle and 2D flash box whenever `has_3d_viewmodel` is true.
+/// - Never draws the legacy lane-H4 grey placeholder gun block (`BODY`/`BARREL`), even when
+///   unarmed or in headless drawers without 3D viewmodel arms attached.
 /// - Includes bottom-left health/shield/FFYL bars from `hud` when `include_status_bars` is true.
 /// - Includes a compact bottom-right weapon loadout + ammo + Phaselock indicator panel when `loadout_hud` is present.
 pub fn rects_first_person(
@@ -3046,15 +3047,9 @@ pub fn rects_first_person(
     include_status_bars: bool,
     view_proj: &Mat4,
 ) -> Vec<Rect> {
+    let _ = has_3d_viewmodel;
     if width == 0 || height == 0 {
         return Vec::new();
-    }
-    if !has_3d_viewmodel && loadout_hud.is_none() {
-        return if include_status_bars {
-            rects_with_hud(width, height, shot, hud, view_proj)
-        } else {
-            rects(width, height, shot, view_proj)
-        };
     }
 
     let (w, h) = (width as f32, height as f32);
@@ -3079,12 +3074,13 @@ pub fn rects_first_person(
     out.push(Rect::new(cx - 1.0, cy - outer_tip, cx + 1.0, cy - inner_gap, WHITE));
     out.push(Rect::new(cx - 1.0, cy + inner_gap, cx + 1.0, cy + outer_tip, WHITE));
 
-    if !has_3d_viewmodel {
-        out.push(Rect::new(0.62 * w, 0.80 * h, 0.82 * w, h, BODY));
-        out.push(Rect::new(0.58 * w, 0.76 * h, 0.66 * w, 0.82 * h, BARREL));
-        if shot.is_some_and(|s| s.this_frame) {
-            out.push(Rect::new(0.555 * w, 0.725 * h, 0.595 * w, 0.775 * h, FLASH));
-        }
+    if let Some(shot) = shot
+        && let Some(p) = shot.impact
+        && shot.age_steps < MARKER_STEPS
+        && let Some((px, py)) = project_world_to_screen(width, height, view_proj, p)
+    {
+        let colour = if shot.damage_known { HIT } else { NOT_YET };
+        out.push(Rect::new(px - 4.0, py - 4.0, px + 4.0, py + 4.0, colour));
     }
 
     if include_status_bars

@@ -154,25 +154,30 @@ where
 }
 
 /// Ordered GPU render passes executed after Pass 2 (`scene` opaque/sky/masked) and before
-/// `viewmodel_pass` + `PostProcessPass` resolve (**UNVERIFIED** against running `Borderlands2.exe`).
+/// `viewmodel_pass` + `PostProcessPass` resolve.
+///
+/// Confirmed against `ORACLE-LIVE-3` `ref_01_final.png` vs `ref_01_nooutline.png`: real BL2's
+/// distant glacier cliff comic outlines are fog-tinted icy blue (`[95, 111, 137]`, `p10 = 94.0`)
+/// while near foreground silhouettes remain pure `#000000` (`p10 = 0.0`), proving world
+/// `EdgeDetection` runs strictly BEFORE `HeightFog` and BEFORE `Translucent`/`Additive` sheets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScenePostOpaquePass {
-    /// Pass 3: Fullscreen `HeightFog` over opaque depth.
-    FullscreenHeightFog,
-    /// Pass 4: `SceneColorCopy` + `SceneDepthCopy` for SM3 refraction/depth-reading shaders.
-    SceneColorDepthCopy,
-    /// Pass 5a: `Blend::Modulate` decals (wall grime/graffiti) drawn before world ink and translucents.
+    /// Pass 3a: `Blend::Modulate` decals (wall grime/graffiti) drawn before world ink and fog.
     BlendedModulateDecals,
-    /// Pass 5b: Post-fog world `EdgeApply` comic ink drawn AFTER fog + modulate decals and BEFORE
-    /// translucent/additive sheets (`BorealisMesh` aurora, glass, fogsheets, smoke).
-    PostFogWorldEdgeApply,
+    /// Pass 3b: Pre-fog world `EdgeApply` comic ink drawn AFTER opaque + modulate decals and
+    /// BEFORE `HeightFog` and translucent/additive sheets (`BorealisMesh` aurora, glass, fogsheets).
+    PreFogWorldEdgeApply,
+    /// Pass 4: Fullscreen `HeightFog` composited over opaque geometry, modulate decals, and world ink.
+    FullscreenHeightFog,
+    /// Pass 5: `SceneColorCopy` + `SceneDepthCopy` for SM3 refraction/depth-reading shaders.
+    SceneColorDepthCopy,
     /// Pass 6: `Blend::Translucent` and `Blend::Additive` static-mesh sheets (including `BorealisMesh`).
     BlendedTranslucentAndAdditive,
     /// Pass 7: Caller-supplied `hooks.post_ink_translucent` (VFX, rarity loot beams, lens splats).
     PostInkTranslucentHook,
 }
 
-/// Inputs governing which post-opaque scene passes execute on a frame (**UNVERIFIED**).
+/// Inputs governing which post-opaque scene passes execute on a frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScenePostOpaquePassInputs {
     pub debug_pass_mode: DebugPassMode,
@@ -186,10 +191,19 @@ pub struct ScenePostOpaquePassInputs {
     pub has_post_ink_translucent_hook: bool,
 }
 
-/// Computes the exact deterministic post-opaque render pass schedule for [`SceneRenderer::encode_with_hooks`]
-/// (**UNVERIFIED** against running `Borderlands2.exe`).
+/// Computes the exact deterministic post-opaque render pass schedule for [`SceneRenderer::encode_with_hooks`].
 pub fn plan_post_opaque_passes(inputs: ScenePostOpaquePassInputs) -> Vec<ScenePostOpaquePass> {
     let mut passes = Vec::with_capacity(6);
+    if inputs.modulate_draw_count > 0 {
+        passes.push(ScenePostOpaquePass::BlendedModulateDecals);
+    }
+    let run_world_edge = inputs.ink_outlines_enabled
+        && inputs.debug_pass_mode == DebugPassMode::Final
+        && inputs.world_ink_strength.is_finite()
+        && inputs.world_ink_strength > 0.0;
+    if run_world_edge {
+        passes.push(ScenePostOpaquePass::PreFogWorldEdgeApply);
+    }
     let run_fog = matches!(
         inputs.debug_pass_mode,
         DebugPassMode::Final | DebugPassMode::NoOutline | DebugPassMode::NoPost
@@ -202,16 +216,6 @@ pub fn plan_post_opaque_passes(inputs: ScenePostOpaquePassInputs) -> Vec<ScenePo
         inputs.modulate_draw_count > 0 || inputs.translucent_additive_draw_count > 0;
     if inputs.has_scene_copy_bindings && has_any_blended {
         passes.push(ScenePostOpaquePass::SceneColorDepthCopy);
-    }
-    if inputs.modulate_draw_count > 0 {
-        passes.push(ScenePostOpaquePass::BlendedModulateDecals);
-    }
-    let run_world_edge = inputs.ink_outlines_enabled
-        && inputs.debug_pass_mode == DebugPassMode::Final
-        && inputs.world_ink_strength.is_finite()
-        && inputs.world_ink_strength > 0.0;
-    if run_world_edge {
-        passes.push(ScenePostOpaquePass::PostFogWorldEdgeApply);
     }
     if inputs.translucent_additive_draw_count > 0 {
         passes.push(ScenePostOpaquePass::BlendedTranslucentAndAdditive);
@@ -5424,12 +5428,90 @@ impl SceneRenderer {
             }
         }
 
-        // Pass 3: Exact BL2 fullscreen `HeightFog` pass (disjoint slabs, sharp ceiling, view-space
-        // SceneDepth, ExtinctionDistance -> T=0, 1/ln(2) inscattering) composited BEFORE
-        // Translucency/BorealisMesh and BEFORE post-fog `EdgeDetectionPostProcessEffect_0` /
-        // `UberPostProcess` (matching BL2's `WillowScenePostProcess` order so mid-distance
-        // silhouettes like glacier cliffs and wreck ribs keep crisp `#000000` comic ink instead
-        // of being washed out to pale blue by `HeightFog_0`).
+        // Sort visible blended draws back-to-front and stably partition `Modulate` decals before
+        // `Translucent`/`Additive` sheets (`BorealisMesh`, glass, fogsheets) so wall decals run
+        // before world comic ink & `HeightFog`, while translucent/additive sheets run strictly AFTER
+        // both world ink and `HeightFog`.
+        let modulate_count = if !self.blended_scratch.is_empty() && self.instances.is_some() {
+            crate::draw::back_to_front_into(
+                &self.blended_scratch,
+                eye,
+                &mut self.blended_sort_scratch,
+            );
+            partition_blended_draws_modulate_first(&mut self.blended_sort_scratch, |batch_idx| {
+                self.batches
+                    .get(batch_idx)
+                    .is_some_and(|b| b.pass == Pass::Modulate)
+            })
+        } else {
+            self.blended_sort_scratch.clear();
+            0
+        };
+        let total_blended_sorted = self.blended_sort_scratch.len();
+
+        // Pass 3a: `Modulate` decals (wall grime, stains, graffiti) drawn back-to-front onto the
+        // opaque scene BEFORE world depth-edge comic ink and BEFORE `HeightFog`.
+        if modulate_count > 0 {
+            self.encode_blended_subpass(
+                encoder,
+                "scene_blended_modulate",
+                &scene_color_view,
+                &depth,
+                0..modulate_count,
+                &mut visible_blended,
+                &mut state_binds,
+            );
+        }
+
+        // Pass 3b: Pre-fog world `EdgeDetectionPostProcessEffect_0` (applied AFTER opaque +
+        // `Modulate` decals and STRICTLY BEFORE `HeightFog` and `Translucent`/`Additive` sheets).
+        // Confirmed on `ORACLE-LIVE-3` `ref_01_final.png` vs `ref_01_nooutline.png`: near
+        // foreground silhouettes (`z < fog_start`) remain pure `#000000` (`p10 = 0.0`), while
+        // distant glacier cliffs (`z > fog_start`) naturally receive `HeightFog` inscatter
+        // (`[95, 111, 137]`, `p10 = 94.0`) instead of stamping harsh black bars over fogged ridges.
+        let world_ink_strength = self.postprocess.config().ink_strength;
+        if run_world_edge
+            && world_ink_strength.is_finite()
+            && world_ink_strength > 0.0
+            && let Some(cached) = self.cached_encode_bgs.as_ref()
+        {
+            let edge_fog_dissolve = [0.0, 0.0, 0.0];
+            let edge_bytes = edge_apply_uniform_bytes_ex(
+                scene_size.0,
+                scene_size.1,
+                crate::camera::NEAR,
+                false,
+                world_ink_strength,
+                edge_fog_dissolve,
+                false,
+            );
+            if self.last_edge_world_bytes.as_ref() != Some(&edge_bytes) {
+                queue.write_buffer(&self.edge_apply_world_uniform, 0, &edge_bytes);
+                self.last_edge_world_bytes = Some(edge_bytes);
+            }
+            let mut epass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pre_fog_edge_apply"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &scene_color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            epass.set_pipeline(&self.shared_resources.edge_apply_pipeline);
+            epass.set_bind_group(0, &cached.edge_apply_world_bg, &[]);
+            epass.draw(0..3, 0..1);
+        }
+
+        // Pass 4: Exact BL2 fullscreen `HeightFog` pass (disjoint slabs, sharp ceiling, view-space
+        // SceneDepth, ExtinctionDistance -> T=0, 1/ln(2) inscattering) composited AFTER
+        // `pre_fog_edge_apply` and BEFORE `SceneColorCopy` / `Translucent` / `BorealisMesh` /
+        // `UberPostProcess`, so distant comic outlines fade naturally into atmospheric fog.
         if use_fullscreen_fog
             && let Some(inv_vp) = inv_vp_opt
             && let Some(cached) = self.cached_encode_bgs.as_ref()
@@ -5465,10 +5547,10 @@ impl SceneRenderer {
             fpass.draw(0..3, 0..1);
         }
 
-        // Pass 4.5: Opaque `SceneColorCopy` & `SceneDepthCopy` resolve pass executed before
-        // Pass 5 (`scene_blended`) whenever any bound translucent/additive/modulate SM3 shader
-        // declares `SceneColorTexture` or `SceneDepthTexture` (refraction, shields, ice, water,
-        // soft fogsheets; **UNVERIFIED** against live `Borderlands2.exe`).
+        // Pass 5: Opaque `SceneColorCopy` & `SceneDepthCopy` resolve pass executed before
+        // Pass 6 (`scene_blended_translucent`) whenever any bound translucent/additive/modulate SM3
+        // shader declares `SceneColorTexture` or `SceneDepthTexture` (refraction, shields, ice,
+        // water, soft fogsheets; **UNVERIFIED** against live `Borderlands2.exe`).
         if self.sm3_shaders_enabled
             && !self.blended_scratch.is_empty()
             && scene_size.0 > 0
@@ -5610,91 +5692,6 @@ impl SceneRenderer {
                 cpass.set_bind_group(0, &cached.scene_copy_bg, &[]);
                 cpass.draw(0..3, 0..1);
             }
-        }
-
-        // Sort visible blended draws back-to-front and stably partition `Modulate` decals before
-        // `Translucent`/`Additive` sheets (`BorealisMesh`, glass, fogsheets) so wall decals never
-        // sort in front of foreground translucent sheets and `post_fog_edge_apply` runs strictly
-        // between `Modulate` decals and `Translucent`/`Additive` sheets (**UNVERIFIED** against
-        // running `Borderlands2.exe`).
-        let modulate_count = if !self.blended_scratch.is_empty() && self.instances.is_some() {
-            crate::draw::back_to_front_into(
-                &self.blended_scratch,
-                eye,
-                &mut self.blended_sort_scratch,
-            );
-            partition_blended_draws_modulate_first(&mut self.blended_sort_scratch, |batch_idx| {
-                self.batches
-                    .get(batch_idx)
-                    .is_some_and(|b| b.pass == Pass::Modulate)
-            })
-        } else {
-            self.blended_sort_scratch.clear();
-            0
-        };
-        let total_blended_sorted = self.blended_sort_scratch.len();
-
-        // Pass 5a: `Modulate` decals (wall grime, stains, graffiti) drawn back-to-front onto the
-        // fogged opaque scene BEFORE world depth-edge comic ink and BEFORE translucent/additive sheets
-        // (**UNVERIFIED** against running `Borderlands2.exe`).
-        if modulate_count > 0 {
-            self.encode_blended_subpass(
-                encoder,
-                "scene_blended_modulate",
-                &scene_color_view,
-                &depth,
-                0..modulate_count,
-                &mut visible_blended,
-                &mut state_binds,
-            );
-        }
-
-        // Pass 5b: Post-fog world `EdgeDetectionPostProcessEffect_0` (applied AFTER `HeightFog`
-        // and `Modulate` decals, and BEFORE `Translucent`/`Additive` sheets, `BorealisMesh` aurora,
-        // and `UberPostProcess` tonemap/LUT, so mid-distance opaque silhouettes keep crisp `#000000`
-        // comic ink while aurora/smoke/glass sheets are never darkened by background depth edges;
-        // **UNVERIFIED** against running `Borderlands2.exe`).
-        let world_ink_strength = self.postprocess.config().ink_strength;
-        if run_world_edge
-            && world_ink_strength.is_finite()
-            && world_ink_strength > 0.0
-            && let Some(cached) = self.cached_encode_bgs.as_ref()
-        {
-            // Real BL2 `EdgeDetectionPostProcessEffect_0` runs post-fog without fog-dissolving
-            // distant silhouettes (confirmed in `ORACLE-LIVE-3` `ref_01..05_final.png`, where
-            // distant cliffs keep crisp comic ink). `EDGE_APPLY_SHADER` still honors explicit
-            // `fog_params` when a caller requests fog-dissolved ink.
-            let edge_fog_dissolve = [0.0, 0.0, 0.0];
-            let edge_bytes = edge_apply_uniform_bytes_ex(
-                scene_size.0,
-                scene_size.1,
-                crate::camera::NEAR,
-                false,
-                world_ink_strength,
-                edge_fog_dissolve,
-                false,
-            );
-            if self.last_edge_world_bytes.as_ref() != Some(&edge_bytes) {
-                queue.write_buffer(&self.edge_apply_world_uniform, 0, &edge_bytes);
-                self.last_edge_world_bytes = Some(edge_bytes);
-            }
-            let mut epass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("post_fog_edge_apply"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &scene_color_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                ..Default::default()
-            });
-            epass.set_pipeline(&self.shared_resources.edge_apply_pipeline);
-            epass.set_bind_group(0, &cached.edge_apply_world_bg, &[]);
-            epass.draw(0..3, 0..1);
         }
 
         // Pass 6: `Translucent` and `Additive` sheets (glass, fogsheets, water, `BorealisMesh`

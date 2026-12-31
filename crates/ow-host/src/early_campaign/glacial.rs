@@ -4950,22 +4950,40 @@ impl EarlyCampaignController {
         }
 
         // Latch `bEnabled = True` volumes (`TriggerVolume_1`, `TriggerVolume_0`, and `WillowTrigger_18`
-        // once Front Door is open or absent) so players who step in slightly ahead of Claptrap are
-        // still counted when Claptrap arrives at his wait node (`SeqAct_Switch` semantics).
+        // once Front Door is open or absent) so players who step ahead of Claptrap—or sprint
+        // directly to Signpost / FrontDoor—never soft-lock Claptrap at an earlier snowfield gate.
         if player_pos_valid {
+            let in_ridge2 = self
+                .cooked_ch1_anchors
+                .rendezvous_gate(Chapter1RendezvousRole::SnowfieldRidge2)
+                .is_some_and(|g| g.contains_player_feet(safe_player_pos));
+            let in_signpost = self
+                .cooked_ch1_anchors
+                .rendezvous_gate(Chapter1RendezvousRole::Signpost)
+                .is_some_and(|g| g.contains_player_feet(safe_player_pos));
+            let in_front_door = self
+                .cooked_ch1_anchors
+                .rendezvous_gate(Chapter1RendezvousRole::FrontDoor)
+                .is_some_and(|g| g.contains_player_feet(safe_player_pos))
+                || doors
+                    .door_by_tag(DOOR_TAG_GLACIAL_FRONT_DOOR)
+                    .is_some_and(|d| {
+                        xy_dist_sq(safe_player_pos, door_rest_center(d))
+                            .is_some_and(|d2| d2 <= 220.0 * 220.0)
+                    });
             if self.glacial_escort_stage <= GlacialEscortStage::SnowfieldRidge1
-                && let Some(g) = self
-                    .cooked_ch1_anchors
-                    .rendezvous_gate(Chapter1RendezvousRole::SnowfieldRidge1)
-                && g.contains_player_feet(safe_player_pos)
+                && (in_ridge2
+                    || in_signpost
+                    || in_front_door
+                    || self
+                        .cooked_ch1_anchors
+                        .rendezvous_gate(Chapter1RendezvousRole::SnowfieldRidge1)
+                        .is_some_and(|g| g.contains_player_feet(safe_player_pos)))
             {
                 self.glacial_player_latched_ridge1 = true;
             }
             if self.glacial_escort_stage <= GlacialEscortStage::SnowfieldRidge2
-                && let Some(g) = self
-                    .cooked_ch1_anchors
-                    .rendezvous_gate(Chapter1RendezvousRole::SnowfieldRidge2)
-                && g.contains_player_feet(safe_player_pos)
+                && (in_ridge2 || in_signpost || in_front_door)
             {
                 self.glacial_player_latched_ridge2 = true;
             }
@@ -5058,10 +5076,16 @@ impl EarlyCampaignController {
                 // once Claptrap arrives at `WillowAIMoveNode_71`.
                 if at_wait_node(gate.claptrap_wait_node_uu) {
                     let player_at_front_door = player_pos_valid
-                        && self
+                        && (self
                             .cooked_ch1_anchors
                             .rendezvous_gate(Chapter1RendezvousRole::FrontDoor)
-                            .is_some_and(|fg| fg.contains_player_feet(safe_player_pos));
+                            .is_some_and(|fg| fg.contains_player_feet(safe_player_pos))
+                            || doors
+                                .door_by_tag(DOOR_TAG_GLACIAL_FRONT_DOOR)
+                                .is_some_and(|d| {
+                                    xy_dist_sq(safe_player_pos, door_rest_center(d))
+                                        .is_some_and(|d2| d2 <= 220.0 * 220.0)
+                                }));
                     let player_in = (player_pos_valid && gate.contains_player_feet(safe_player_pos))
                         || player_at_front_door;
                     if player_in {
@@ -5446,8 +5470,10 @@ impl EarlyCampaignController {
                 if blocked_at_wait_threshold {
                     self.actors[ct_idx].move_waypoints_uu.clear();
                 }
-                let player_in_trigger =
-                    player_pos_valid && gate.contains_player_feet(safe_player_pos);
+                let player_in_trigger = player_pos_valid
+                    && (gate.contains_player_feet(safe_player_pos)
+                        || xy_dist_sq(safe_player_pos, door_pos)
+                            .is_some_and(|d2| d2 <= 220.0 * 220.0));
                 if !player_in_trigger {
                     self.glacial_waiting_at_rendezvous = true;
                     return;
