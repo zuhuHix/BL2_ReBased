@@ -184,6 +184,10 @@
             AsValue::Number(f64::from(bar_frame_down(0.5)))
         );
         assert_eq!(
+            player.get_variable(handle, "p1.dying1.suicide.text").unwrap(),
+            AsValue::String("GET A KILL TO REVIVE".to_string())
+        );
+        assert_eq!(
             player.get_variable(handle, "p1.health._visible").unwrap(),
             AsValue::Bool(false)
         );

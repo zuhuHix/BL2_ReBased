@@ -8694,7 +8694,7 @@ impl PlayWorld {
         Rc::as_ptr(&self.mission_turn_in) as usize
     }
 
-    fn is_sanctuary_hub_map(&self) -> bool {
+    pub(super) fn is_sanctuary_hub_map(&self) -> bool {
         let lower = self.map_label.trim().to_ascii_lowercase();
         let leaf = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
         let stem = leaf.strip_suffix(".upk").unwrap_or(leaf);

@@ -332,9 +332,22 @@
             AsValue::String("[E] PICK UP".to_string())
         );
 
+        // Even when `state.use_prompt` carries a verbose pickup string with rarity/item name and
+        // `| Hold [E] Equip`, the visible ground-loot card condenses `p1.tools.desc` to `[E] PICK UP`
+        // so long item names never collide with the right-hand comparison card.
+        let mut st_verbose = st.clone();
+        st_verbose.set_interact_prompt_text(Some(
+            "[E] Pick up [Legendary] Dahl Stopping Emperor | Hold [E] Equip",
+        ));
+        assert!(driver.tick(&mut player, &st_verbose, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "p1.tools.desc").unwrap(),
+            AsValue::String("[E] PICK UP".to_string())
+        );
+
         // Diff-skip: steady tick with unchanged card issues ZERO extra AVM1 calls.
         let calls_after_show = driver.avm_calls_total();
-        assert!(driver.tick(&mut player, &st, 1.0 / 30.0).unwrap());
+        assert!(driver.tick(&mut player, &st_verbose, 1.0 / 30.0).unwrap());
         assert_eq!(driver.avm_calls_total(), calls_after_show);
 
         // Hide clears `p1.outerequip` ("off" + _visible = false) and clears `p1.tools`.

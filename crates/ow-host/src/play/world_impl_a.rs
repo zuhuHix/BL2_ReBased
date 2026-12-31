@@ -865,6 +865,54 @@ impl PlayWorld {
         if self.early_campaign.is_none() {
             return None;
         }
+        if self.is_sanctuary_hub_map()
+            && let Some(m) = self.sanctuary_mission.as_ref()
+        {
+            let mission_title = m.mission_title().to_string();
+            let mission_level = m.mission_level().max(1);
+            let mut tracked_missions = vec![MissionEntryView {
+                title: mission_title.clone(),
+                level: mission_level,
+                completed: false,
+                tracked: true,
+            }];
+            if let Some(ec) = self.early_campaign.as_ref() {
+                for (mid, rec) in &ec.save_state().mission_progress {
+                    if rec.status == ow_save::campaign::MissionSaveStatus::Completed {
+                        let label = mid.replace('_', " ").to_ascii_uppercase();
+                        if !tracked_missions
+                            .iter()
+                            .any(|e| e.title.eq_ignore_ascii_case(&label))
+                        {
+                            tracked_missions.push(MissionEntryView {
+                                title: label,
+                                level: 1,
+                                completed: true,
+                                tracked: false,
+                            });
+                        }
+                    }
+                }
+            }
+            return Some(MissionLogTabView {
+                active_mission_title: mission_title,
+                active_mission_summary:
+                    "Visit Marcus at Marcus Munitions to test elemental fire weapons on the Sanctuary firing range."
+                        .to_string(),
+                active_mission_level: mission_level,
+                active_mission_reward_xp: m.reward_xp(),
+                active_mission_reward_credits: m.reward_credits(),
+                objectives: vec![MissionObjectiveView {
+                    label: "Talk to Marcus".to_string(),
+                    completed: false,
+                    optional: false,
+                    progress: None,
+                }],
+                tracked_missions,
+                player_level: self.player_level.max(1),
+                xp_percent: xp_pct,
+            });
+        }
         let (title, lines) = self.campaign_missions.hud_tracker_lines();
         if title.is_empty() {
             return None;

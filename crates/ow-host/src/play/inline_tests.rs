@@ -4141,4 +4141,44 @@ mod tests_wave5_p5_19 {
             Some("[E] OPEN GOLDEN CHEST (2 KEYS)")
         );
     }
+
+    #[test]
+    fn wave5_sanctuary_hub_mission_log_populates_available_fire_mission_when_not_started() {
+        let floor = super::projectile_play_tests::cuboid(
+            [-2000.0, -2000.0, -50.0],
+            [2000.0, 2000.0, 0.0],
+            1,
+        );
+        let world = CollisionWorld::new(vec![floor]);
+        let mover = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 78.0], Rotator::new(0, 0, 0));
+        let stats = Rc::new(RefCell::new(PlayStats::default()));
+        let mut sim = PlayWorld::new(world, mover, None, stats)
+            .with_map_name("Sanctuary_P")
+            .with_sanctuary_mission(
+                crate::sanctuary_slice::SanctuaryFireMissionState::from_definition(None),
+            );
+        sim.early_campaign = Some(crate::early_campaign::EarlyCampaignController::for_map(
+            "Sanctuary_P",
+            [0.0, 0.0, 0.0],
+            ow_save::campaign::CampaignSaveState::default(),
+            crate::play::LevelTravelPortalSet::default(),
+        ));
+
+        let snap = sim
+            .step(&[], super::projectile_play_tests::FRAME_60)
+            .expect("step Sanctuary_P");
+        let log = snap
+            .mission_log_view
+            .as_ref()
+            .expect("Sanctuary_P hub must emit a populated MissionLogTabView instead of No Current Missions");
+        assert!(
+            !log.tracked_missions.is_empty(),
+            "Sanctuary_P hub Mission Log must list the available Sanctuary mission"
+        );
+        assert!(
+            log.objectives.iter().any(|o| o.label.contains("Marcus")),
+            "available Sanctuary mission must guide player to Talk to Marcus, got {:?}",
+            log.objectives
+        );
+    }
 }

@@ -2131,9 +2131,15 @@ impl Bl2HudDriver {
                     if let Some(ref title) = desired_down.title {
                         self.set_text_field(player, "p1.dying1.fight", title)?;
                     }
-                    if let Some(ref tip) = desired_down.tip {
-                        self.set_text_field(player, "p1.dying1.suicide", tip)?;
-                    }
+                    // Verified in `WillowGame.int` (`InjuredTooltipString1=GET A KILL TO REVIVE`)
+                    // and `local/realgame/full_parity_ref/11_real_ffyl.png`: override the SWF's
+                    // mixed-case authoring placeholder `"Get a Kill to Revive!"` with BL2's
+                    // uppercase `"GET A KILL TO REVIVE"` whenever `injured_tip` is unset.
+                    let tip_text = desired_down
+                        .tip
+                        .as_deref()
+                        .unwrap_or("GET A KILL TO REVIVE");
+                    self.set_text_field(player, "p1.dying1.suicide", tip_text)?;
                 }
             }
             self.last.down = Some(desired_down);
@@ -2186,13 +2192,41 @@ impl Bl2HudDriver {
 
         // 11. Interaction / use prompt (`p1.tools` + bound `desc` variable), falling back to the active
         //     ground-loot comparison card's `action_prompt` when `state.use_prompt` is unset.
-        let effective_use_prompt: Option<UsePromptState> = state.use_prompt.clone().or_else(|| {
-            self.desired_ground_loot_card
+        //     When the right-hand ground-loot comparison card (`p1.outerequip`) is visible, condense
+        //     verbose item-name pickup prompts (`[E] PICK UP [LEGENDARY] ... | HOLD [E] EQUIP`) to
+        //     BL2's crisp `[E] PICK UP` / `[E] EQUIP` so `p1.tools.desc` never overlaps the card
+        //     (preserving active hold-progress percentages when charging Hold `[E]`; **UNVERIFIED**).
+        let effective_use_prompt: Option<UsePromptState> = match state.use_prompt.clone() {
+            Some(mut prompt) => {
+                if let Some(card) = self.desired_ground_loot_card.as_ref()
+                    && (prompt.frame.eq_ignore_ascii_case("pickup")
+                        || prompt.frame.eq_ignore_ascii_case("guns"))
+                    && !prompt.text.contains('%')
+                {
+                    let condensed = card
+                        .action_prompt
+                        .as_deref()
+                        .map(UsePromptState::infer_from_prompt)
+                        .filter(|p| !p.text.is_empty())
+                        .map(|p| p.text)
+                        .unwrap_or_else(|| {
+                            if prompt.frame.eq_ignore_ascii_case("guns") {
+                                "[E] EQUIP".to_string()
+                            } else {
+                                "[E] PICK UP".to_string()
+                            }
+                        });
+                    prompt.text = condensed;
+                }
+                Some(prompt)
+            }
+            None => self
+                .desired_ground_loot_card
                 .as_ref()
                 .and_then(|c| c.action_prompt.as_deref())
                 .map(UsePromptState::infer_from_prompt)
-                .filter(|p| !p.text.is_empty())
-        });
+                .filter(|p| !p.text.is_empty()),
+        };
         if self.last.use_prompt.as_ref() != Some(&effective_use_prompt) {
             if self.p1_keys.contains("tools") {
                 match effective_use_prompt.as_ref() {

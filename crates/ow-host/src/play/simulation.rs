@@ -5413,7 +5413,31 @@ impl Simulation for PlayWorld {
                 }
             }
         };
-        let mission_log_view = if let Some(mission) = self.sanctuary_mission.as_ref() {
+        let sanctuary_mission_active = self
+            .sanctuary_mission
+            .as_ref()
+            .is_some_and(|m| m.stage() != crate::sanctuary_slice::SanctuaryFireMissionStage::NotStarted);
+        let mission_log_view = if sanctuary_mission_active
+            && let Some(mission) = self.sanctuary_mission.as_ref()
+        {
+            let rev = mission.revision();
+            if rev != self.sanctuary_mission_synced_rev {
+                self.sanctuary_mission_synced_rev = rev;
+                Some(mission.to_mission_log_view())
+            } else {
+                None
+            }
+        } else if let Some(built) =
+            self.build_generic_mission_log_view(early_campaign_mission_tracker.as_ref())
+        {
+            let opt = Some(built);
+            if opt != self.last_generic_mission_log_view {
+                self.last_generic_mission_log_view = opt.clone();
+                opt
+            } else {
+                None
+            }
+        } else if let Some(mission) = self.sanctuary_mission.as_ref() {
             let rev = mission.revision();
             if rev != self.sanctuary_mission_synced_rev {
                 self.sanctuary_mission_synced_rev = rev;
@@ -5422,13 +5446,7 @@ impl Simulation for PlayWorld {
                 None
             }
         } else {
-            let built = self.build_generic_mission_log_view(early_campaign_mission_tracker.as_ref());
-            if built != self.last_generic_mission_log_view {
-                self.last_generic_mission_log_view = built.clone();
-                built
-            } else {
-                None
-            }
+            None
         };
         let mission_tracker = self
             .sanctuary_mission
