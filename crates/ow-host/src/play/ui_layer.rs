@@ -2576,6 +2576,7 @@ pub struct WindowedUiLayer {
     pause_movie: Option<MovieHandle>,
     pause_boot_failed: bool,
     cached_pause_layer: Option<CachedLayerEntry>,
+    cached_pause_backdrop: Option<((u32, u32), wgpu::Texture, wgpu::BindGroup)>,
     cached_pause_header_bg: Option<(MovieHandle, u64, wgpu::BindGroup)>,
     cached_pause_header_tilt: Option<Menu3dTilt>,
     cached_pause_header_split_y: f32,
@@ -2737,6 +2738,7 @@ impl WindowedUiLayer {
             pause_movie: None,
             pause_boot_failed: false,
             cached_pause_layer: None,
+            cached_pause_backdrop: None,
             cached_pause_header_bg: None,
             cached_pause_header_tilt: None,
             cached_pause_header_split_y: TITLE_MENU_HEADER_SPLIT_Y_RATIO,
@@ -2833,6 +2835,7 @@ impl WindowedUiLayer {
         self.cached_challenges_layer = None;
         self.cached_vendor_layer = None;
         self.cached_pause_layer = None;
+        self.cached_pause_backdrop = None;
         self.cached_fast_travel_layer = None;
         self.cached_scope_layer = None;
         self.prewarm_inventory_key = None;
@@ -3495,6 +3498,7 @@ impl WindowedUiLayer {
         });
         self.pause_boot_failed = false;
         self.cached_pause_layer = None;
+        self.cached_pause_backdrop = None;
     }
 
     /// Builder convenience queueing a [`PauseMenuSwfBundle`] onto this layer.
@@ -3562,6 +3566,7 @@ impl WindowedUiLayer {
         self.cached_challenges_layer = None;
         self.cached_vendor_layer = None;
         self.cached_pause_layer = None;
+        self.cached_pause_backdrop = None;
         self.cached_fast_travel_layer = None;
         self.player.as_mut()
     }
@@ -5585,6 +5590,7 @@ impl WindowedUiLayer {
         self.cached_challenges_layer = None;
         self.cached_vendor_layer = None;
         self.cached_pause_layer = None;
+        self.cached_pause_backdrop = None;
         self.cached_pause_header_bg = None;
         self.cached_options_layer = None;
         self.cached_fast_travel_layer = None;
@@ -6602,6 +6608,7 @@ impl WindowedUiLayer {
             self.cached_challenges_layer = None;
             self.cached_vendor_layer = None;
             self.cached_pause_layer = None;
+            self.cached_pause_backdrop = None;
             self.cached_fast_travel_layer = None;
             self.cached_scope_layer = None;
             self.prewarm_inventory_key = None;
@@ -7300,7 +7307,7 @@ impl WindowedUiLayer {
     pub fn render_pause(
         &mut self,
         device: &wgpu::Device,
-        _queue: &wgpu::Queue,
+        queue: &wgpu::Queue,
         size: (u32, u32),
         state: &PauseMenuState,
     ) -> Result<bool, String> {
@@ -7370,6 +7377,7 @@ impl WindowedUiLayer {
         }
         if self.pause_last_size != render_size {
             self.cached_pause_layer = None;
+            self.cached_pause_backdrop = None;
             if let Err(e) = player.resize(handle, render_size.0, render_size.1) {
                 self.last_error = Some(e.to_string());
                 return Ok(false);
@@ -7384,9 +7392,11 @@ impl WindowedUiLayer {
                 self.pause_movie = None;
                 self.bl2_pause = None;
                 self.cached_pause_layer = None;
+                self.cached_pause_backdrop = None;
                 return Ok(false);
             }
             self.cached_pause_layer = None;
+            self.cached_pause_backdrop = None;
         }
 
         let synced = match driver.sync_state(player, state) {
@@ -7396,14 +7406,69 @@ impl WindowedUiLayer {
                 return Ok(self.cached_pause_layer.is_some());
             }
         };
+        let needs_backdrop = self
+            .cached_pause_backdrop
+            .as_ref()
+            .is_none_or(|(sz, _, _)| *sz != render_size);
         let needs_render =
-            synced || driver.needs_settle_frames() || self.cached_pause_layer.is_none();
+            synced || driver.needs_settle_frames() || self.cached_pause_layer.is_none() || needs_backdrop;
         if needs_render {
             if let Err(e) = player.advance(handle, 1.0 / 24.0) {
                 self.last_error = Some(e.to_string());
             }
             let _ = driver.sync_state(player, state);
-            match player.render_to_texture_with_generation(handle) {
+            // Separate `menu.pauseMenuDeco` (flat full-screen dark vignette) from `menu.inner`
+            // (3D-tilted 4° header / 15° list) so the perspective-tilted left scissor band never
+            // lifts the bottom/top edge of the dark backdrop into a diagonal undimmed cutout.
+            let has_pause_deco = driver.has_pause_deco();
+            if has_pause_deco && (needs_backdrop || driver.needs_settle_frames()) {
+                let _ = player.set_variable(handle, "menu.inner._visible", AsValue::Bool(false));
+                let _ =
+                    player.set_variable(handle, "menu.pauseMenuDeco._visible", AsValue::Bool(true));
+                if let Ok((src_tex, _)) = player.render_to_texture_with_generation(handle) {
+                    let tex_size = src_tex.size();
+                    let backdrop_tex = device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("ow-host pause flat backdrop"),
+                        size: tex_size,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: src_tex.format(),
+                        usage: wgpu::TextureUsages::COPY_DST
+                            | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    });
+                    let mut copy_enc =
+                        device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("ow-host pause backdrop copy"),
+                        });
+                    copy_enc.copy_texture_to_texture(
+                        src_tex.as_image_copy(),
+                        backdrop_tex.as_image_copy(),
+                        tex_size,
+                    );
+                    queue.submit([copy_enc.finish()]);
+                    let backdrop_view =
+                        backdrop_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                    let backdrop_bg = compositor.create_bind_group(device, &backdrop_view);
+                    self.cached_pause_backdrop = Some((render_size, backdrop_tex, backdrop_bg));
+                }
+                let _ = player.set_variable(handle, "menu.inner._visible", AsValue::Bool(true));
+            }
+            let detached_backdrop = has_pause_deco && self.cached_pause_backdrop.is_some();
+            if detached_backdrop {
+                let _ = player.set_variable(
+                    handle,
+                    "menu.pauseMenuDeco._visible",
+                    AsValue::Bool(false),
+                );
+            }
+            let render_res = player.render_to_texture_with_generation(handle);
+            if detached_backdrop {
+                let _ =
+                    player.set_variable(handle, "menu.pauseMenuDeco._visible", AsValue::Bool(true));
+            }
+            match render_res {
                 Ok((texture, texture_gen)) => {
                     self.ruffle_renders_total = self.ruffle_renders_total.saturating_add(1);
                     let layer_tilt = Some(driver.menu_tilt());
@@ -7616,6 +7681,9 @@ impl WindowedUiLayer {
         else {
             return Ok(false);
         };
+        if let Some((_, _, backdrop_bg)) = self.cached_pause_backdrop.as_ref() {
+            compositor.encode_cached_layers(encoder, target, &[(backdrop_bg, false)]);
+        }
         let (effective_tilt, use_tilted) = entry.resolve_tilt(None);
         if use_tilted {
             let tilt = effective_tilt.unwrap_or_else(Menu3dTilt::identity);

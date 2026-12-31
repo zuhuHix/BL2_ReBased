@@ -1758,6 +1758,38 @@ impl MaterialSlot {
     }
 }
 
+/// Returns `true` when `slot` is an untextured `BLEND_Translucent` `Mat_Fogsheet` instance
+/// carrying a real compiled SM3 shader (`sm3_material_id` or `sm3_base_material_id`) and
+/// positive `Opacity` (e.g. `Common_Meshes.FogSheets.Mati_FogsheetShadowThick` inside `Glacial_P`
+/// Bullymong dens). These stay alive into `SceneRenderer` via `untextured_twa` ->
+/// `TwaBatchAction::KeepSm3Only` so BL2's compiled depth-biased fogsheet shader renders them with
+/// `ALPHA_BLENDING` (and prunes cleanly if SM3 fails to bind; **UNVERIFIED** host visual policy).
+pub(crate) fn is_sm3_translucent_fogsheet_slot(slot: &MaterialSlot) -> bool {
+    if slot.blend != Blend::Translucent {
+        return false;
+    }
+    let Some(sm3) = slot.extra.as_deref().and_then(|e| e.sm3.as_deref()) else {
+        return false;
+    };
+    if sm3.material_id.is_none() && sm3.base_material_id.is_none() {
+        return false;
+    }
+    let is_fogsheet = sm3
+        .base_path
+        .as_deref()
+        .map(strip_package_prefix)
+        .is_some_and(|b| b.eq_ignore_ascii_case(crate::material::FOGSHEET_MASTER))
+        || strip_package_prefix(&slot.path)
+            .eq_ignore_ascii_case(crate::material::FOGSHEET_MASTER);
+    if !is_fogsheet {
+        return false;
+    }
+    sm3.scalars
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("Opacity"))
+        .is_none_or(|(_, v)| v.is_finite() && *v > 0.0)
+}
+
 /// Sorts blended instances `(batch, instance, origin)` back-to-front (farthest from `eye` first, ties in
 /// `(batch, instance)` order) into caller-owned `scratch` with zero per-frame heap allocation (`UNVERIFIED`
 /// host hot-path optimization).
@@ -2358,6 +2390,7 @@ impl DrawPlan {
                     ) && m.sky.is_none()
                         && m.constant.is_none()
                         && m.diffuse.is_empty()
+                        && !is_sm3_translucent_fogsheet_slot(m)
                 }) {
                     stats.blended_skipped += 1;
                     continue;
@@ -4753,5 +4786,41 @@ mod l6_7_tests {
         let merged = plan.batches.iter().filter(|b| b.instances.len() == 2).count();
         assert_eq!(merged, 1);
         assert_eq!(plan.lightings.len(), 1);
+    }
+
+    #[test]
+    fn sm3_translucent_shadow_fogsheet_is_retained_while_uncompiled_or_zero_opacity_stays_skipped() {
+        use crate::material::{DiffuseSource, FOGSHEET_MASTER, MaterialInfo, MaterialLibrary};
+
+        let build_plan_for = |sm3_guid: Option<[u8; 16]>, opacity: f32| {
+            let (s, _, _, _) = synth_scene_with_three_placements();
+            let mut info = MaterialInfo::empty();
+            info.blend = Blend::Translucent;
+            info.base = Some(FOGSHEET_MASTER.into());
+            info.diffuse = DiffuseSource::None;
+            info.sm3_material_id = sm3_guid;
+            info.scalars = vec![("Opacity".into(), opacity)];
+            info.vectors = vec![("Color".into(), [0.0, 0.0, 0.0, 1.0])];
+            let mut lib = MaterialLibrary::default();
+            lib.materials.insert("Mats.Ice".into(), info);
+            DrawPlan::build_with(&s, Some(&lib))
+        };
+
+        // 1. SM3-compiled black shadow fogsheet with Opacity > 0 is retained for Sm3RuntimeScene
+        //    (`untextured_twa` -> `TwaBatchAction::KeepSm3Only`).
+        let kept = build_plan_for(Some([7u8; 16]), 1.0);
+        assert_eq!(kept.stats.blended_skipped, 0);
+        assert_eq!(kept.batches.len(), 1);
+        assert!(is_sm3_translucent_fogsheet_slot(&kept.slots[0]));
+
+        // 2. Without a compiled SM3 shader GUID, black shadow fogsheet stays skipped.
+        let uncompiled = build_plan_for(None, 1.0);
+        assert_eq!(uncompiled.stats.blended_skipped, 3);
+        assert!(uncompiled.batches.is_empty());
+
+        // 3. Zero-opacity fogsheet stays skipped even with an SM3 GUID.
+        let zero_op = build_plan_for(Some([7u8; 16]), 0.0);
+        assert_eq!(zero_op.stats.blended_skipped, 3);
+        assert!(zero_op.batches.is_empty());
     }
 }

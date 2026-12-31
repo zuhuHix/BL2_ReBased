@@ -6158,6 +6158,12 @@ impl Bl2PauseMovieDriver {
         self.avm_calls_total
     }
 
+    /// True when the loaded `TitleMenusClik.swf` exposes `menu.pauseMenuDeco` (used by
+    /// `PlayUiLayer` to composite the dark pause backdrop flat behind the 3D-tilted menu column).
+    pub const fn has_pause_deco(&self) -> bool {
+        self.optional_clips.has_pause_deco
+    }
+
     /// True while booting or settling before returning to 0-render idle caching.
     pub const fn needs_settle_frames(&self) -> bool {
         !self.booted || self.settle_frames_remaining > 0
