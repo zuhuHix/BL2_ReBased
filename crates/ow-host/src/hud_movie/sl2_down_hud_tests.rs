@@ -440,7 +440,7 @@
         );
         assert_eq!(
             player.get_variable(handle, "p1.moneyRemoval.playFrame").unwrap(),
-            AsValue::String("ganked".to_string())
+            AsValue::String("in".to_string())
         );
         assert_eq!(
             player.get_variable(handle, "p1.moneyRemoval.inner.moneyText.text").unwrap(),

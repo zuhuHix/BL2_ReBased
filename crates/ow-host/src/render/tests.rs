@@ -393,8 +393,9 @@ fn the_scenes_lights_set_the_exposure() {
     });
     let l = Lighting::from_scene(&lights);
     assert_eq!(l.sun, [4.0, 2.0, 2.0]);
-    // Exposure still normalizes raw direct `sun + raw_upper` (red: 4 + 0.25) so lightmapped meshes stay calibrated.
-    assert_eq!(l.exposure, 1.0 / 4.25);
+    // Exposure normalizes raw direct `sun + raw_upper * 0.55` (red: 4 + 0.25 * 0.55 = 4.1375)
+    // with the hemisphere SkyLight irradiance calibration so lightmapped meshes stay calibrated.
+    assert!((l.exposure - 1.0 / (4.0 + 0.25 * 0.55)).abs() < 1e-6);
     assert_eq!(l.sun_direction, [-1.0, 0.0, 0.0]);
     // Unlightmapped sky/ground GI hemisphere is lifted to at least MIN_SKY_UPPER/LOWER_SUN_RATIO of sun luminance.
     let sun_luma = linear_luma(l.sun);
@@ -436,7 +437,7 @@ fn outdoor_gi_hemisphere_lifts_weak_sky_preserves_bright_sky_and_zero_sun() {
         lower_brightness: 0.1,
     });
     let l = Lighting::from_scene(&sanc);
-    let expected_exp = 1.0 / (7.0 + 0.0987);
+    let expected_exp = 1.0 / (7.0 + 0.0987 * 0.55);
     assert!((l.exposure - expected_exp).abs() < 1e-5, "exp={}", l.exposure);
     let vert_indirect = [0, 1, 2].map(|k| 0.5 * (l.sky_upper[k] + l.sky_lower[k]) * l.exposure);
     let vert_luma = linear_luma(vert_indirect);

@@ -142,18 +142,18 @@ const ECHO_HAND_BONE_CANDIDATES: [&str; 6] = [
 
 /// Normalized horizontal screen center for Maya in Inventory mode, framing her cleanly in the right
 /// ~25% of the viewport with zero right-elbow clipping (`UNVERIFIED`).
-pub const DEFAULT_MAYA_SCREEN_X: f32 = 0.855;
-/// Normalized top-of-head vertical screen position (0 = top, 1 = bottom) for closer BL2 Inventory
-/// knees/thighs-up framing (`UNVERIFIED`).
-pub const DEFAULT_MAYA_HEAD_TOP_SCREEN_Y: f32 = 0.125;
-/// Camera-to-Maya distance in cm / uu tuned for closer BL2 Inventory knees/thighs-up framing in
-/// the right ~25% without overlapping the Backpack or clipping her right elbow (`UNVERIFIED`).
-pub const DEFAULT_MAYA_DISTANCE_CM: f32 = 200.0;
+pub const DEFAULT_MAYA_SCREEN_X: f32 = 0.845;
+/// Normalized top-of-head vertical screen position (0 = top, 1 = bottom) for BL2 Inventory
+/// framing balanced with the ECHO panels (`UNVERIFIED`).
+pub const DEFAULT_MAYA_HEAD_TOP_SCREEN_Y: f32 = 0.155;
+/// Camera-to-Maya distance in cm / uu tuned for balanced BL2 Inventory framing in the right
+/// margin without towering over the Backpack or clipping her right elbow (`UNVERIFIED`).
+pub const DEFAULT_MAYA_DISTANCE_CM: f32 = 228.0;
 /// Stage vertical FOV in degrees (matches BL2's stock 70 deg horizontal FOV at 16:9; `UNVERIFIED`).
 pub const DEFAULT_MAYA_VFOV_DEG: f32 = 43.0;
-/// Maya's yaw in degrees facing the camera (`180` faces `-X` directly toward the camera; `204` turns
-/// her subtly toward the tilted ECHO inventory panel on the viewer's left; `UNVERIFIED`).
-pub const DEFAULT_MAYA_YAW_DEG: f32 = 204.0;
+/// Maya's yaw in degrees facing the camera (`180` faces `-X` directly toward the camera; `212` turns
+/// her naturally toward the tilted ECHO inventory panel on the viewer's left; `UNVERIFIED`).
+pub const DEFAULT_MAYA_YAW_DEG: f32 = 212.0;
 /// Reverse-Z near plane for Maya's dedicated depth buffer (uu; `UNVERIFIED`).
 pub const MAYA_STAGE_NEAR_UU: f32 = 10.0;
 /// Default crown height (uu) fallback when no head/body vertices are available.
@@ -336,8 +336,8 @@ pub fn echo_maya_lighting() -> Lighting {
         // Cool cyan ECHO upper hemisphere -> drives SkinnedMesh's BL2 comic rim along silhouette.
         sky_upper: [0.38, 0.74, 0.94],
         // Grounded dark slate-blue lower bounce so Maya's dark pants/boots retain clear form.
-        sky_lower: [0.20, 0.26, 0.34],
-        exposure: 1.10,
+        sky_lower: [0.16, 0.22, 0.30],
+        exposure: 0.94,
         ..Lighting::viewer()
     }
 }
@@ -3852,7 +3852,7 @@ mod tests {
         assert!((len - 1.0).abs() < 1e-5);
         assert!(l.sun[0] > l.sun[2], "warm key light should have R > B");
         assert!(l.sky_upper[2] > l.sky_upper[0], "cyan ECHO rim should have B > R");
-        assert!((l.exposure - 1.10).abs() < 1e-6);
+        assert!((l.exposure - 0.94).abs() < 1e-6);
         assert!((WORLD_LIGHT_BLEND - 0.55).abs() < 1e-6);
 
         // Handheld ECHO communicator screen emits a bright holographic cyan glow (B > G > R).

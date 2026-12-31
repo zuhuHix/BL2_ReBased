@@ -2591,7 +2591,8 @@ fn host_play_down_post_process_params_cover_every_phase_and_sanitize() {
     assert!(rez_late.rerez_flash_alpha > 0.05 && rez_late.rerez_flash_alpha <= 0.55);
 
     // 6. Alive right after Respawn enters ReMaterializing: tunnel off, crisp full-color rotunda,
-    //    cyan rerez_flash_alpha decaying 0.55 -> 0.0 over the first 0.7 s.
+    //    localized electric-blue digistruct aura (`rerez_flash_alpha`) active across materialization
+    //    (~0.82 -> ~0.23) and clearing cleanly once ReMaterializing finishes.
     let rez_ev = rt.step(0.16);
     assert!(rez_ev.respawn_handoff.is_some());
     assert_eq!(rt.phase(), DownPhase::Alive);
@@ -2601,16 +2602,16 @@ fn host_play_down_post_process_params_cover_every_phase_and_sanitize() {
     assert_eq!(post_rez_0.new_u_tunnel_alpha, 0.0);
     assert_eq!(post_rez_0.desaturation, 0.0);
     assert_eq!(post_rez_0.world_gain, 1.0);
-    assert!(post_rez_0.rerez_flash_alpha > 0.45 && post_rez_0.rerez_flash_alpha <= 0.55);
+    assert!(post_rez_0.rerez_flash_alpha > 0.70 && post_rez_0.rerez_flash_alpha <= 0.85);
 
-    let _ = rt.step(HOST_PLAY_REREZ_FLASH_SEC * 0.5);
-    let post_rez_mid = rt.down_post_process_params(15.35);
+    let _ = rt.step(HOST_PLAY_REREZ_DURATION_SEC * 0.5);
+    let post_rez_mid = rt.down_post_process_params(16.75);
     assert!(post_rez_mid.is_active());
     assert!(post_rez_mid.rerez_flash_alpha < post_rez_0.rerez_flash_alpha);
-    assert!(post_rez_mid.rerez_flash_alpha > 0.05);
+    assert!(post_rez_mid.rerez_flash_alpha > 0.20);
 
-    let _ = rt.step(HOST_PLAY_REREZ_FLASH_SEC);
-    let post_rez_clear = rt.down_post_process_params(16.1);
+    let _ = rt.step(HOST_PLAY_REREZ_DURATION_SEC);
+    let post_rez_clear = rt.down_post_process_params(20.25);
     assert_eq!(post_rez_clear, DownPostProcessParams::default());
 
     // 7. Large single-tick overshoot across Respawning -> ReMaterializing -> PostArrivalCostNotice -> None

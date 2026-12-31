@@ -2640,10 +2640,15 @@ impl Lighting {
             return Lighting::viewer();
         };
         let scale = |c: [f32; 3], b: f32| c.map(|v| v * b);
+        // Hemisphere diffuse irradiance calibration (`0.55x` on cooked `SkyLight`, `UNVERIFIED`
+        // host calibration): prevents outdoor blue SkyLight from double-lifting shadowed snow/rock
+        // troughs on top of baked Lightmass indirect bounce while raising `exposure = 1 / peak` so
+        // sunlit snow reaches real BL2 luma across `Glacial_P` and `SouthernShelf_P`.
+        const RAW_SKYLIGHT_IRRADIANCE_SCALE: f32 = 0.55;
         let (raw_upper, raw_lower) = match &lights.sky {
             Some(s) => (
-                scale(s.color, s.brightness),
-                scale(s.lower_color, s.lower_brightness),
+                scale(s.color, s.brightness * RAW_SKYLIGHT_IRRADIANCE_SCALE),
+                scale(s.lower_color, s.lower_brightness * RAW_SKYLIGHT_IRRADIANCE_SCALE),
             ),
             None => ([0.0; 3], [0.0; 3]),
         };
@@ -2739,14 +2744,15 @@ impl Lighting {
         let sun_brightness = finite_nonneg(sample.sun_brightness, sun.brightness);
         let sun_light = scale(sun_color, sun_brightness);
 
+        const RAW_SKYLIGHT_IRRADIANCE_SCALE: f32 = 0.55;
         let (raw_upper, raw_lower, sampled_sky) = match &lights.sky {
             Some(s) => {
                 let uc = finite_rgb(sample.sky_upper_color, s.color);
                 let ub = finite_nonneg(sample.sky_upper_brightness, s.brightness);
                 let lc = finite_rgb(sample.sky_lower_color, s.lower_color);
                 let lb = finite_nonneg(sample.sky_lower_brightness, s.lower_brightness);
-                let u = scale(uc, ub);
-                let l = scale(lc, lb);
+                let u = scale(uc, ub * RAW_SKYLIGHT_IRRADIANCE_SCALE);
+                let l = scale(lc, lb * RAW_SKYLIGHT_IRRADIANCE_SCALE);
                 (u, l, Some((u, l)))
             }
             None => ([0.0; 3], [0.0; 3], None),

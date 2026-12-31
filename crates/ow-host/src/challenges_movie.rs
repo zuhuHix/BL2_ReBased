@@ -78,14 +78,14 @@ pub const CHALLENGES_LIST_VISIBLE_ENTRIES: usize = 10;
 /// `challenges.badassPanel.bonusStats.bkgd` (`Sprite 74`, authored at `64.0 px` height while
 /// `dispText` is `280.8 px` tall) so all 14 Bonus Stat lines fit cleanly inside the frame without
 /// overflowing the bottom border (`UNVERIFIED` host layout fit).
-const BONUS_STATS_BKGD_MIN_HEIGHT: f64 = 326.0;
-const BONUS_STATS_BKGD_MAX_HEIGHT: f64 = 356.0;
-const BONUS_STATS_BKGD_DEFAULT_HEIGHT: f64 = 342.0;
-const BONUS_STATS_BKGD_BOTTOM_PAD: f64 = 38.0;
-/// Authored `bonusStats.bonusHeader._y` (`-28.3`) and `bonusStats.dispText._y` (`-2.75`) nudged
-/// down below the thickened top bevel of scaled `bonusStats.bkgd` (`UNVERIFIED` host polish).
-const BONUS_STATS_HEADER_TARGET_Y: f64 = -14.0;
-const BONUS_STATS_DISPTEXT_TARGET_Y: f64 = 16.0;
+const BONUS_STATS_BKGD_MIN_HEIGHT: f64 = 286.0;
+const BONUS_STATS_BKGD_MAX_HEIGHT: f64 = 310.0;
+const BONUS_STATS_BKGD_DEFAULT_HEIGHT: f64 = 300.0;
+const BONUS_STATS_BKGD_BOTTOM_PAD: f64 = 14.0;
+/// Authored `bonusStats.bonusHeader._y` (`-28.3`) and `bonusStats.dispText._y` (`-2.75`) positioned
+/// cleanly inside our beveled dark-navy `__ow_bonus_bkgd` card (`UNVERIFIED` host polish).
+const BONUS_STATS_HEADER_TARGET_Y: f64 = -22.0;
+const BONUS_STATS_DISPTEXT_TARGET_Y: f64 = 4.0;
 
 /// Standard 14 Borderlands 2 Badass Rank Bonus Stat names displayed at `+0.0%` when
 /// [`BadassRankTabView::stat_bonuses`] is empty (confirmed in live `Borderlands2.exe`
@@ -1609,7 +1609,7 @@ pub fn format_badass_bonus_stats_html(view: &BadassRankTabView) -> String {
         }
     }
     format!(
-        "<textformat leading=\"-2\"><font face=\"$WillowBody\" size=\"13\" color=\"{color}\">{}</font></textformat>",
+        "<textformat leading=\"-1\"><font face=\"$WillowBody\" size=\"14\" color=\"{color}\">{}</font></textformat>",
         lines.join("\n")
     )
 }
@@ -2347,6 +2347,7 @@ impl Bl2ChallengesDriver {
 
         let _ = self.invoke_raw(player, "challenges.challengesPanel.listPanel.init", &[]);
         let _ = self.set_bool(player, "challenges.badassPanel.minigames._visible", false);
+        let _ = self.set_bool(player, "challenges.badassPanel.carrotPanel._visible", false);
         let _ = self.set_bool(player, "challenges.badassPanel.bonusMessage._visible", false);
         let _ = self.set_bool(player, "challenges.badassPanel.training._visible", false);
         let _ = self.set_bool(player, "challenges.challengesPanel.prestige._visible", false);
@@ -2439,11 +2440,16 @@ impl Bl2ChallengesDriver {
         } else {
             "NO TOKENS AVAILABLE".to_string()
         };
+        let redeem_color = if view.badass_tokens > 0 {
+            "#E6F2FA"
+        } else {
+            "#8FA8BE"
+        };
         self.set_html_text(
             player,
             "challenges.badassPanel.redeemTokenButton.dispText",
             &format!(
-                "<font face=\"$WillowBody\">{}</font>",
+                "<font face=\"$WillowBody\" color=\"{redeem_color}\">{}</font>",
                 escape_flash_html(&redeem_text)
             ),
         )?;
@@ -2453,6 +2459,7 @@ impl Bl2ChallengesDriver {
             view.badass_tokens == 0,
         );
         let _ = self.set_bool(player, "challenges.badassPanel.minigames._visible", false);
+        let _ = self.set_bool(player, "challenges.badassPanel.carrotPanel._visible", false);
         let redeem_html = self
             .redeem_modal
             .as_ref()
@@ -2740,14 +2747,99 @@ impl Bl2ChallengesDriver {
             "challenges.badassPanel.bonusStats.bkgd._height",
             target_h,
         );
+        // Ruffle 0.7.1 stretches `Sprite 74`'s (`bonusStats.bkgd`) top cyan gradient bevel by ~5.3x
+        // when `_height` expands from 64 px to ~342 px (ignoring `DefineScalingGrid` on gradient
+        // fills), creating a bright cyan slab behind `BONUS STATS`. Draw a crisp dark-navy beveled
+        // backing clip at AS2 depth `-16382` (strictly between `bkgd` `-16383` and `dispText`/`bonusHeader`
+        // `-16381`/`-16380`) matching BL2's dark translucent panel (`10_real_status_badass_rank.png`;
+        // `UNVERIFIED` host vector workaround) and hide stretched `Sprite 74` when the clip builds.
+        if bkgd_y.is_finite() {
+            let draw_ok = self
+                .invoke_raw(
+                    player,
+                    "challenges.badassPanel.bonusStats.createEmptyMovieClip",
+                    &[
+                        AsValue::String("__ow_bonus_bkgd".to_string()),
+                        AsValue::Number(-16382.0),
+                    ],
+                )
+                .is_ok();
+            if draw_ok {
+                let clip = "challenges.badassPanel.bonusStats.__ow_bonus_bkgd";
+                let x0 = -150.0_f64;
+                let x1 = 166.0_f64;
+                let y0 = bkgd_y;
+                let y1 = bkgd_y + target_h;
+                let bevel = 12.0_f64;
+                let _ = self.invoke_raw(player, &format!("{clip}.clear"), &[]);
+                let _ = self.invoke_raw(
+                    player,
+                    &format!("{clip}.lineStyle"),
+                    &[
+                        AsValue::Number(2.0),
+                        AsValue::Number(f64::from(0x3BD6F5_u32)),
+                        AsValue::Number(90.0),
+                    ],
+                );
+                let _ = self.invoke_raw(
+                    player,
+                    &format!("{clip}.beginFill"),
+                    &[
+                        AsValue::Number(f64::from(0x0A1A30_u32)),
+                        AsValue::Number(84.0),
+                    ],
+                );
+                let _ = self.invoke_raw(
+                    player,
+                    &format!("{clip}.moveTo"),
+                    &[AsValue::Number(x0 + bevel), AsValue::Number(y0)],
+                );
+                let _ = self.invoke_raw(
+                    player,
+                    &format!("{clip}.lineTo"),
+                    &[AsValue::Number(x1), AsValue::Number(y0)],
+                );
+                let _ = self.invoke_raw(
+                    player,
+                    &format!("{clip}.lineTo"),
+                    &[AsValue::Number(x1), AsValue::Number(y1 - bevel)],
+                );
+                let _ = self.invoke_raw(
+                    player,
+                    &format!("{clip}.lineTo"),
+                    &[AsValue::Number(x1 - bevel), AsValue::Number(y1)],
+                );
+                let _ = self.invoke_raw(
+                    player,
+                    &format!("{clip}.lineTo"),
+                    &[AsValue::Number(x0), AsValue::Number(y1)],
+                );
+                let _ = self.invoke_raw(
+                    player,
+                    &format!("{clip}.lineTo"),
+                    &[AsValue::Number(x0), AsValue::Number(y0 + bevel)],
+                );
+                let _ = self.invoke_raw(
+                    player,
+                    &format!("{clip}.lineTo"),
+                    &[AsValue::Number(x0 + bevel), AsValue::Number(y0)],
+                );
+                let _ = self.invoke_raw(player, &format!("{clip}.endFill"), &[]);
+                let _ = self.set_bool(
+                    player,
+                    "challenges.badassPanel.bonusStats.bkgd._visible",
+                    false,
+                );
+            }
+        }
         // Ensure `dispText` itself is tall enough to show all 14 lines without clipping.
         let disp_h =
             self.get_number(player, "challenges.badassPanel.bonusStats.dispText._height")?;
-        if disp_h.is_finite() && disp_h < 280.0 {
+        if disp_h.is_finite() && disp_h < 296.0 {
             let _ = self.set_number(
                 player,
                 "challenges.badassPanel.bonusStats.dispText._height",
-                286.0,
+                304.0,
             );
         }
         Ok(())

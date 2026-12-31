@@ -361,14 +361,18 @@ pub const LIGHT_SHAFT_RADIAL_FALLOFF: f32 = 2.1;
 /// `OcclusionMaskDarkness = 1.0` cliff occlusion delta).
 pub const LIGHT_SHAFT_OCCLUSION_DARKEN_WEIGHT: f32 = 0.55;
 
-/// Default post-tonemap world brightness gain while the Inventory / Compare overlay is open (`UNVERIFIED`).
-pub const DEFAULT_INVENTORY_WORLD_GAIN: f32 = 0.60;
+/// Default post-tonemap world brightness gain while the Inventory / Compare overlay is open (`UNVERIFIED`;
+/// calibrated darker to match live BL2 `06..10_real_status_*.png` moody ECHO contrast).
+pub const DEFAULT_INVENTORY_WORLD_GAIN: f32 = 0.40;
 /// Default post-tonemap world desaturation while the Inventory / Compare overlay is open (`UNVERIFIED`).
 pub const DEFAULT_INVENTORY_DESATURATION: f32 = 0.30;
-/// Default soft radial vignette darkness while the Inventory / Compare overlay is open (`UNVERIFIED`).
-pub const DEFAULT_INVENTORY_VIGNETTE: f32 = 0.38;
-/// Default quarter-res world DOF blur strength while the Inventory / Compare overlay is open (`UNVERIFIED`).
-pub const DEFAULT_INVENTORY_BLUR: f32 = 1.0;
+/// Default soft radial vignette darkness while the Inventory / Compare overlay is open (`UNVERIFIED`;
+/// deepened to match live BL2 `06..10_real_status_*.png` radial background shadowing).
+pub const DEFAULT_INVENTORY_VIGNETTE: f32 = 0.54;
+/// Default quarter-res world DOF blur strength while the Inventory / Compare overlay is open (`UNVERIFIED`;
+/// lowered from `1.0` heavy smear to subtle `0.18` soft focus matching live BL2 `06..10_real_status_*.png`
+/// where background room architecture remains legible behind the ECHO hologram).
+pub const DEFAULT_INVENTORY_BLUR: f32 = 0.18;
 /// Default post-tonemap world brightness gain in BL2 Inspect mode (`UNVERIFIED`).
 pub const DEFAULT_INSPECT_WORLD_GAIN: f32 = 0.28;
 /// Default post-tonemap world desaturation in BL2 Inspect mode (`UNVERIFIED`).
@@ -964,105 +968,103 @@ fn apply_inventory_backdrop(linear_rgb: vec3<f32>, uv: vec2<f32>, frag_xy: vec2<
     let glass_alpha = clamp(pp.backdrop_flags.y, 0.0, 1.0);
     let glass_op = select(0.0, max(glass_alpha, clamp(pp.backdrop_flags.w, 0.0, 1.5)), glass_alpha > 1e-4);
     if (!inspect && glass_op > 1e-4) {
-        // Smooth horizontal right-side feathering behind Maya (uv.x ~ 0.70..0.86) so the vertical right
-        // curved cyan bezel dissolves organically behind the 3rd-person character instead of slicing a
-        // sharp line behind her elbow/hip while keeping top/left/bottom holographic bezels crisp (UNVERIFIED).
-        let right_feather = 1.0 - 0.48 * smoothstep(0.72, 0.86, uv.x);
-        let bezel_right_fade = 1.0 - 0.78 * smoothstep(0.70, 0.86, uv.x);
-
-        // Full-viewport subtle cyan/blue vertical wash gradient (glass_sheet.js:40-46).
-        let v = clamp(uv.y, 0.0, 1.0);
-        let c0 = vec4<f32>(28.0 / 255.0, 122.0 / 255.0, 204.0 / 255.0, 0.14);
-        let c1 = vec4<f32>(20.0 / 255.0, 103.0 / 255.0, 188.0 / 255.0, 0.10);
-        let c2 = vec4<f32>(17.0 / 255.0,  99.0 / 255.0, 188.0 / 255.0, 0.10);
-        let c3 = vec4<f32>(33.0 / 255.0, 135.0 / 255.0, 211.0 / 255.0, 0.15);
-        var wash = c0;
-        if (v < 0.20) {
-            wash = mix(c0, c1, v / 0.20);
-        } else if (v < 0.78) {
-            wash = mix(c1, c2, (v - 0.20) / 0.58);
-        } else {
-            wash = mix(c2, c3, (v - 0.78) / 0.22);
-        }
-        srgb = mix(srgb, wash.rgb, clamp(wash.a * right_feather * glass_op, 0.0, 0.42));
-
-        // Virtual 1280x720 coordinates matching glass_sheet.js cubic Bezier control points.
+        // Authentic Borderlands 2 concave cylindrical ECHO holographic visor (`06_real_status_missions.png`..
+        // `10_real_status_badass_rank.png`; UNVERIFIED host approximation):
+        // Viewed from inside a curved projector cylinder, the top and bottom borders pinch INWARD at
+        // screen center and flare OUTWARD toward all 4 viewport corners, with glowing cyan projector
+        // wings, delicate floating bokeh light dots, and soft horizontal edge dissolution (zero hard
+        // vertical rectangle bars).
         let px = uv.x * 1280.0;
         let py = uv.y * 720.0;
 
-        // Top curved bezel: (-12, 73) -> (290, 31), (950, 31) -> (1290, 69)
-        let t_top = cubic_bezier_solve_t(-12.0, 290.0, 950.0, 1290.0, px);
-        let y_top = cubic_bezier_eval(73.0, 31.0, 31.0, 69.0, t_top);
-        let dx_top = cubic_bezier_deriv(-12.0, 290.0, 950.0, 1290.0, t_top);
-        let dy_top = cubic_bezier_deriv(73.0, 31.0, 31.0, 69.0, t_top);
+        // Concave top projector arc: (-12, 16) -> (340, 114), (940, 114) -> (1292, 16)
+        let t_top = cubic_bezier_solve_t(-12.0, 340.0, 940.0, 1292.0, px);
+        let y_top = cubic_bezier_eval(16.0, 114.0, 114.0, 16.0, t_top);
+        let dx_top = cubic_bezier_deriv(-12.0, 340.0, 940.0, 1292.0, t_top);
+        let dy_top = cubic_bezier_deriv(16.0, 114.0, 114.0, 16.0, t_top);
         let slope_top = dy_top / max(abs(dx_top), 1e-4);
         let dist_top = abs(py - y_top) / sqrt(1.0 + slope_top * slope_top);
 
-        // Bottom curved bezel: (-12, 653) -> (320, 682), (930, 689) -> (1290, 656)
-        let t_bot = cubic_bezier_solve_t(-12.0, 320.0, 930.0, 1290.0, px);
-        let y_bot = cubic_bezier_eval(653.0, 682.0, 689.0, 656.0, t_bot);
-        let dx_bot = cubic_bezier_deriv(-12.0, 320.0, 930.0, 1290.0, t_bot);
-        let dy_bot = cubic_bezier_deriv(653.0, 682.0, 689.0, 656.0, t_bot);
+        // Concave bottom projector arc: (-12, 706) -> (340, 610), (940, 610) -> (1292, 706)
+        let t_bot = cubic_bezier_solve_t(-12.0, 340.0, 940.0, 1292.0, px);
+        let y_bot = cubic_bezier_eval(706.0, 610.0, 610.0, 706.0, t_bot);
+        let dx_bot = cubic_bezier_deriv(-12.0, 340.0, 940.0, 1292.0, t_bot);
+        let dy_bot = cubic_bezier_deriv(706.0, 610.0, 610.0, 706.0, t_bot);
         let slope_bot = dy_bot / max(abs(dx_bot), 1e-4);
         let dist_bot = abs(py - y_bot) / sqrt(1.0 + slope_bot * slope_bot);
 
-        // Left slanted bezel: (-12, 73) -> (5, 238), (18, 476) -> (30, 655)
-        let t_left = cubic_bezier_solve_t(73.0, 238.0, 476.0, 655.0, py);
-        let x_left = cubic_bezier_eval(-12.0, 5.0, 18.0, 30.0, t_left);
-        let dx_left = cubic_bezier_deriv(-12.0, 5.0, 18.0, 30.0, t_left);
-        let dy_left = cubic_bezier_deriv(73.0, 238.0, 476.0, 655.0, t_left);
-        let slope_left = dx_left / max(abs(dy_left), 1e-4);
-        let dist_left_inf = abs(px - x_left) / sqrt(1.0 + slope_left * slope_left);
+        // Soft horizontal edge fade (dissolves cleanly into the dark world at extreme left/right).
+        let side_fade = smoothstep(0.0, 0.045, uv.x) * (1.0 - smoothstep(0.955, 1.0, uv.x));
+        let inside = smoothstep(-1.0, 1.0, py - y_top)
+            * smoothstep(-1.0, 1.0, y_bot - py)
+            * side_fade;
+        let d_bezel = min(dist_top, dist_bot);
 
-        // Right slanted bezel: (1290, 69) -> (1274, 238), (1256, 487) -> (1238, 658)
-        let t_right = cubic_bezier_solve_t(69.0, 238.0, 487.0, 658.0, py);
-        let x_right = cubic_bezier_eval(1290.0, 1274.0, 1256.0, 1238.0, t_right);
-        let dx_right = cubic_bezier_deriv(1290.0, 1274.0, 1256.0, 1238.0, t_right);
-        let dy_right = cubic_bezier_deriv(69.0, 238.0, 487.0, 658.0, t_right);
-        let slope_right = dx_right / max(abs(dy_right), 1e-4);
-        let dist_right_inf = abs(px - x_right) / sqrt(1.0 + slope_right * slope_right);
+        // Flared side-wing holographic light cone (brighter cyan bloom in the curved outer wings,
+        // subtly quieter in the center so panels remain razor-sharp).
+        let wing = pow(max(clamp(abs(uv.x - 0.5) * 2.0, 0.0, 1.0), 1e-6), 1.35);
+        let edge_sheen = exp(-d_bezel * 0.028) * 0.14;
+        let body_a = clamp((0.08 + 0.14 * wing + edge_sheen) * inside * glass_op, 0.0, 0.42);
+        srgb = mix(srgb, vec3<f32>(32.0 / 255.0, 148.0 / 255.0, 212.0 / 255.0), body_a);
 
-        // Smooth anti-aliased inside mask for the bowed glass sheet body.
-        let inside = smoothstep(-0.75, 0.75, py - y_top)
-            * smoothstep(-0.75, 0.75, y_bot - py)
-            * smoothstep(-0.75, 0.75, px - x_left)
-            * smoothstep(-0.75, 0.75, x_right - px);
-
-        let y_seg = clamp(py, y_top, y_bot);
-        let dy_cap = py - y_seg;
-        let dist_left = sqrt(dist_left_inf * dist_left_inf + dy_cap * dy_cap);
-        let dist_right = sqrt(dist_right_inf * dist_right_inf + dy_cap * dy_cap);
-        let d_bezel = min(min(dist_top, dist_bot), min(dist_left, dist_right));
-
-        // Translucent cyan glass sheet body fill + soft cyan inner rim sheen near curved borders.
-        let edge_sheen = exp(-d_bezel * 0.035) * 0.045;
-        let body_a = clamp((0.040 + edge_sheen) * inside * right_feather * glass_op, 0.0, 0.30);
-        srgb = mix(srgb, vec3<f32>(44.0 / 255.0, 146.0 / 255.0, 208.0 / 255.0), body_a);
-
-        // Subtle 6 px dual-tone horizontal ECHO scanlines inside the glass sheet (glass_sheet.js:59-62).
+        // Crisp fine 3 px horizontal ECHO hologram scanlines inside the concave projector cone.
         if (inside > 1e-3) {
             let y_px = floor(frag_xy.y);
-            let scan_row = y_px - 6.0 * floor(y_px / 6.0);
+            let scan_row = y_px - 3.0 * floor(y_px / 3.0);
             if (scan_row < 1.0) {
                 srgb = mix(
                     srgb,
-                    vec3<f32>(3.0 / 255.0, 22.0 / 255.0, 54.0 / 255.0),
-                    clamp(0.055 * inside * right_feather * glass_op, 0.0, 0.25),
+                    vec3<f32>(4.0 / 255.0, 26.0 / 255.0, 58.0 / 255.0),
+                    clamp(0.08 * inside * glass_op, 0.0, 0.24),
                 );
-            } else if (scan_row >= 2.0 && scan_row < 3.0) {
+            } else if (scan_row >= 1.0 && scan_row < 2.0) {
                 srgb = mix(
                     srgb,
-                    vec3<f32>(125.0 / 255.0, 220.0 / 255.0, 244.0 / 255.0),
-                    clamp(0.020 * inside * right_feather * glass_op, 0.0, 0.18),
+                    vec3<f32>(118.0 / 255.0, 224.0 / 255.0, 248.0 / 255.0),
+                    clamp((0.03 + 0.04 * wing) * inside * glass_op, 0.0, 0.20),
                 );
+            }
+
+            // Delicate floating cyan/periwinkle holographic bokeh dots in the flared left/right wings
+            // matching `06_real_status_missions.png` and `07_real_status_map.png`.
+            if (wing > 0.22) {
+                let dot_grid = vec2<f32>(uv.x * 18.0, uv.y * 10.0);
+                let dot_id = floor(dot_grid);
+                let dot_f = fract(dot_grid) - vec2<f32>(0.5, 0.5);
+                let dot_rnd = tunnel_hash21(dot_id + vec2<f32>(7.3, 19.1));
+                if (dot_rnd > 0.80) {
+                    let jitter = vec2<f32>(
+                        fract(dot_rnd * 13.7) - 0.5,
+                        fract(dot_rnd * 29.3) - 0.5,
+                    ) * 0.45;
+                    let dd = length(dot_f - jitter);
+                    let orb = exp(-dd * dd * 52.0) * smoothstep(0.22, 0.55, wing) * inside * glass_op;
+                    srgb = clamp(
+                        srgb + vec3<f32>(0.36, 0.78, 1.0) * (orb * 0.52),
+                        vec3<f32>(0.0),
+                        vec3<f32>(1.0),
+                    );
+                }
             }
         }
 
-        // Soft holographic curved cyan bezel glow & gentle edge stroke (authentic BL2 translucent feel).
-        let glow_a = clamp(exp(-(d_bezel * d_bezel) / 38.0) * 0.20 * bezel_right_fade * glass_op, 0.0, 0.40);
-        srgb = mix(srgb, vec3<f32>(70.0 / 255.0, 213.0 / 255.0, 242.0 / 255.0), glow_a);
-        let stroke_a = clamp((1.0 - smoothstep(0.6, 2.4, d_bezel)) * 0.18 * bezel_right_fade * glass_op, 0.0, 0.45);
-        srgb = mix(srgb, vec3<f32>(105.0 / 255.0, 226.0 / 255.0, 246.0 / 255.0), stroke_a);
+        // Glowing concave cyan top & bottom holographic projector arcs (brighter in wings, soft rim).
+        let arc_glow = clamp(
+            exp(-(d_bezel * d_bezel) / 55.0) * (0.28 + 0.22 * wing) * side_fade * glass_op,
+            0.0,
+            0.55,
+        );
+        srgb = clamp(
+            srgb + vec3<f32>(0.24, 0.78, 0.96) * arc_glow,
+            vec3<f32>(0.0),
+            vec3<f32>(1.0),
+        );
+        let arc_stroke = clamp(
+            (1.0 - smoothstep(0.6, 2.6, d_bezel)) * (0.32 + 0.25 * wing) * side_fade * glass_op,
+            0.0,
+            0.60,
+        );
+        srgb = mix(srgb, vec3<f32>(130.0 / 255.0, 234.0 / 255.0, 250.0 / 255.0), arc_stroke);
     }
 
     return srgb_to_linear_approx(clamp(srgb, vec3<f32>(0.0), vec3<f32>(1.0)));
@@ -1075,114 +1077,118 @@ fn tunnel_hash21(p: vec2<f32>) -> f32 {
     return fract(d * (q.x + q.y));
 }
 
-// Procedural electric cobalt-blue New-U hyperspace digital data wormhole tunnel rendered during the
+// Procedural deep royal-cobalt 3D curving New-U hyperspace data wormhole tunnel rendered during the
 // holding-cell respawn phase (UNVERIFIED host visual approximation calibrated against live
-// `Borderlands2.exe` capture `13_real_new_u_tunnel.png`; AI-assisted (Antigravity / Gemini 4 Neon)).
-// Outputs sRGB in [0, 1].
+// `Borderlands2.exe` captures `13_real_new_u_tunnel.png` & `13b_real_new_u_tunnel_late.png`;
+// AI-assisted (Antigravity / Gemini 4 Neon)). Outputs sRGB in [0, 1].
 fn render_new_u_tunnel(uv: vec2<f32>, t: f32) -> vec3<f32> {
     let aspect = pp.size_near_ink.x / max(pp.size_near_ink.y, 1.0);
-    // Slightly curved vanishing axis sweeping off-center like BL2's twisting 3D New-U hyperspace chute.
-    let base_center = vec2<f32>(0.48 + 0.055 * sin(t * 1.45), 0.50 + 0.045 * cos(t * 1.15));
-    let p0 = vec2<f32>((uv.x - base_center.x) * aspect, uv.y - base_center.y);
+
+    // Monotonic single-throat curved 3D vanishing axis (zero secondary pinch singularities):
+    // shifts smoothly with radius so outer rings curve gracefully into one clean dark throat.
+    let throat_c = vec2<f32>(0.47 + 0.04 * sin(t * 1.05), 0.51 + 0.03 * cos(t * 0.85));
+    let p0 = vec2<f32>((uv.x - throat_c.x) * aspect, uv.y - throat_c.y);
     let r0 = length(p0);
-    let curve_bend = exp(-r0 * 1.65) * 0.14;
-    let p = p0 + vec2<f32>(
-        curve_bend * sin(t * 1.9 + r0 * 2.4),
-        curve_bend * cos(t * 1.6 - r0 * 2.1),
-    );
+    let bend_dir = vec2<f32>(sin(t * 0.95), cos(t * 0.78));
+    let bend_amt = 0.095 * (1.0 - exp(-r0 * 2.2));
+    let p = p0 + bend_dir * bend_amt;
     let r = length(p);
     let safe_p = select(p, vec2<f32>(1.0, 0.0), r < 1e-5);
     let base_angle = atan2(safe_p.y, safe_p.x);
 
-    // Log-polar tunnel depth rushing fast toward the camera with smooth sweeping vortex twist.
-    let inv_depth = 1.45 / (r + 0.055);
-    let z = inv_depth - t * 6.4;
-    let swirl = base_angle + 0.34 * sin(inv_depth * 0.32 - t * 1.5) + 0.18 * inv_depth * 0.15 + t * 0.42;
+    // Log-polar tunnel wall coordinates with smooth longitudinal bend & helical sweep.
+    let inv_depth = 1.32 / (r + 0.052);
+    let z = inv_depth - t * 6.8;
+    let swirl = base_angle + 0.28 * sin(inv_depth * 0.24 - t * 0.9) + t * 0.22;
     let u_ang = fract(swirl / 6.2831853 + 0.5);
 
-    // Pure Borderlands 2 electric cobalt-indigo -> royal-azure -> blazing white-blue palette
-    // (zero muddy green/teal shift, matching `13_real_new_u_tunnel.png`).
-    let deep_indigo = vec3<f32>(0.012, 0.028, 0.220);
-    let electric_cobalt = vec3<f32>(0.065, 0.200, 1.000);
-    let royal_azure = vec3<f32>(0.240, 0.500, 1.000);
-    let hot_periwinkle = vec3<f32>(0.680, 0.840, 1.000);
-    let pure_white = vec3<f32>(0.970, 0.990, 1.000);
+    // Deep Borderlands 2 ultramarine/cobalt palette (zero pale cyan wash or solid white center).
+    let abyss_navy = vec3<f32>(0.010, 0.022, 0.190);
+    let deep_cobalt = vec3<f32>(0.038, 0.105, 0.680);
+    let royal_blue = vec3<f32>(0.095, 0.245, 0.960);
+    let bright_azure = vec3<f32>(0.320, 0.540, 1.000);
+    let crisp_white = vec3<f32>(0.920, 0.965, 1.000);
 
-    // Rich electric-cobalt base wash with dramatic asymmetric high-speed light lobes.
-    let wall_mask = smoothstep(0.025, 0.24, r);
-    let side_glow = 0.55 + 0.45 * cos(base_angle + 0.65 - t * 0.5);
-    let radial_falloff = clamp(r * 1.10, 0.0, 1.0);
+    // 1. Rich deep-cobalt curved tunnel walls with dramatic longitudinal light/shadow contrast.
+    let side_lobe = 0.45 + 0.55 * pow(max(0.5 + 0.5 * cos(base_angle * 2.0 + 0.85 - t * 0.35), 1e-6), 1.6);
+    let depth_shade = smoothstep(0.035, 0.42, r);
     var col = mix(
-        electric_cobalt * 0.92,
-        mix(deep_indigo, electric_cobalt * 0.58, side_glow),
-        radial_falloff * 0.78,
+        mix(abyss_navy, deep_cobalt, 0.65),
+        mix(deep_cobalt, royal_blue, side_lobe),
+        depth_shade * 0.88,
     );
 
-    // 1. Thick sweeping curved royal-azure / periwinkle hyperspace conduit ribbons.
-    let cable_phase = swirl * 10.0 + sin(inv_depth * 0.48 - t * 1.9) * 1.15;
-    let cable_raw = max(0.5 + 0.5 * cos(cable_phase), 0.0);
-    let cable_sq = cable_raw * cable_raw;
-    let cable_ribbon = cable_sq * cable_sq * cable_sq;
-    let cable_core = cable_ribbon * cable_ribbon;
-    col = col + royal_azure * (cable_ribbon * 0.72 * wall_mask);
-    col = col + hot_periwinkle * (cable_core * 0.55 * wall_mask);
+    // 2. Dark recessed grooves + crisp glowing fiber-optic conduit rails curving down the tube.
+    let groove_wave = 0.5 + 0.5 * cos(swirl * 14.0 + sin(inv_depth * 0.35 - t * 1.4) * 0.8);
+    let dark_groove = smoothstep(0.18, 0.55, groove_wave);
+    col = col * (0.42 + 0.58 * dark_groove);
 
-    // 2. High-speed radial cobalt/white-hot digital telemetry scan-bands (dense streaming bars).
-    let s1_coord = vec2<f32>(u_ang * 56.0, z * 1.55);
-    let s1_id = floor(s1_coord);
-    let s1_f = fract(s1_coord);
-    let s1_rnd = tunnel_hash21(s1_id);
-    let s1_gate = smoothstep(0.36, 0.95, s1_rnd);
-    let s1_d = (s1_f.x - 0.5) * 4.4;
-    let s1_lane = exp(-(s1_d * s1_d));
-    let s1_dash = smoothstep(0.04, 0.22, s1_f.y) * (1.0 - smoothstep(0.68, 0.98, s1_f.y));
-    let streak1 = s1_gate * s1_lane * s1_dash * wall_mask;
+    let rail_wave = max(0.5 + 0.5 * cos(swirl * 9.0 - sin(inv_depth * 0.26) * 0.6), 1e-6);
+    let rail_sharp = pow(max(rail_wave, 1e-6), 10.0) * smoothstep(0.04, 0.18, r);
+    let rail_core = pow(max(rail_wave, 1e-6), 28.0) * smoothstep(0.06, 0.24, r);
+    col = col + bright_azure * (rail_sharp * 0.62) + crisp_white * (rail_core * 0.48);
 
-    // Fine white-hot telemetry ticks flickering along the upper/lower streaming lanes.
-    let s2_coord = vec2<f32>(u_ang * 112.0 + 0.37, z * 3.2 - t * 3.8);
-    let s2_id = floor(s2_coord);
-    let s2_f = fract(s2_coord);
-    let s2_rnd = tunnel_hash21(s2_id + vec2<f32>(19.7, 7.3));
-    let s2_gate = smoothstep(0.62, 0.98, s2_rnd);
-    let s2_d = (s2_f.x - 0.5) * 5.2;
-    let s2_lane = exp(-(s2_d * s2_d));
-    let s2_dash = smoothstep(0.06, 0.24, s2_f.y) * (1.0 - smoothstep(0.55, 0.92, s2_f.y));
-    let streak2 = s2_gate * s2_lane * s2_dash * wall_mask;
+    // 3. Dense fine circuit-board / digital telemetry strips wrapping tightly around the tube walls
+    //    (high angular frequency, crisp narrow dashes like `ReRez_Tech` in `13_real_new_u_tunnel.png`).
+    let c1_uv = vec2<f32>(u_ang * 72.0, z * 1.85);
+    let c1_id = floor(c1_uv);
+    let c1_f = fract(c1_uv);
+    let c1_rnd = tunnel_hash21(c1_id);
+    let c1_gate = smoothstep(0.54, 0.94, c1_rnd);
+    let c1_dx = (c1_f.x - 0.5) * 6.5;
+    let c1_lane = exp(-(c1_dx * c1_dx));
+    let c1_dash = smoothstep(0.06, 0.20, c1_f.y) * (1.0 - smoothstep(0.62, 0.92, c1_f.y));
+    let circuit1 = c1_gate * c1_lane * c1_dash * smoothstep(0.04, 0.18, r);
 
-    // Broad luminous cobalt light-wash bands rushing outward along select angular corridors.
-    let wash_ang = max(0.5 + 0.5 * cos(base_angle * 4.0 + 1.15), 0.0);
-    let wash_beam = wash_ang * wash_ang * smoothstep(0.10, 0.65, r);
-    col = col + electric_cobalt * (wash_beam * 0.42);
-    col = col + mix(royal_azure, hot_periwinkle, 0.55) * (streak1 * 1.15);
-    col = col + pure_white * (streak2 * 1.30);
+    let c2_uv = vec2<f32>(u_ang * 144.0 + 0.27, z * 4.4 - t * 3.2);
+    let c2_id = floor(c2_uv);
+    let c2_f = fract(c2_uv);
+    let c2_rnd = tunnel_hash21(c2_id + vec2<f32>(17.3, 9.1));
+    let c2_gate = smoothstep(0.72, 0.98, c2_rnd);
+    let c2_dx = (c2_f.x - 0.5) * 7.5;
+    let c2_lane = exp(-(c2_dx * c2_dx));
+    let c2_dash = smoothstep(0.08, 0.22, c2_f.y) * (1.0 - smoothstep(0.50, 0.84, c2_f.y));
+    let circuit2 = c2_gate * c2_lane * c2_dash * smoothstep(0.05, 0.22, r);
 
-    // 3. Subtle fast curved warp arcs around the inner throat (never heavy green bullseye rings).
-    let throat_mask = smoothstep(0.04, 0.16, r) * (1.0 - smoothstep(0.22, 0.56, r));
-    let arc_d = (fract(z * 0.85) - 0.5) * 14.0;
-    let warp_arc = exp(-(arc_d * arc_d)) * (0.55 + 0.45 * sin(swirl * 5.0 + z * 1.4));
-    col = col + hot_periwinkle * (warp_arc * 0.62 * throat_mask);
+    col = col + bright_azure * (circuit1 * 0.78) + crisp_white * (circuit2 * 1.05);
 
-    // 4. Floating translucent tilted holo-diamond data tiles rushing past the camera.
-    let sq_coord = vec2<f32>(u_ang * 22.0, inv_depth * 1.25 - t * 3.8);
-    let sq_id = floor(sq_coord);
-    let sq_f = fract(sq_coord) - vec2<f32>(0.5, 0.5);
-    let sq_rnd = tunnel_hash21(sq_id + vec2<f32>(41.2, 13.9));
-    // Diamond L1 norm gives crisp rotated holo-squares like `13_real_new_u_tunnel.png`.
-    let sq_size = mix(0.14, 0.30, fract(sq_rnd * 17.3));
-    let sq_dist = abs(sq_f.x) + abs(sq_f.y);
-    let sq_box = 1.0 - smoothstep(sq_size - 0.03, sq_size + 0.03, sq_dist);
-    let sq_active = step(0.84, sq_rnd) * sq_box * smoothstep(0.10, 0.48, r);
-    col = mix(col, hot_periwinkle, clamp(sq_active * 0.52, 0.0, 0.62));
+    // 4. Crisp curved structural rings inside the dark vanishing throat (visible depth, NO giant white sun).
+    let throat_ring_band = smoothstep(0.02, 0.09, r) * (1.0 - smoothstep(0.14, 0.34, r));
+    let ring_f = abs(fract(z * 1.15) - 0.5) * 2.0;
+    let ring_line = exp(-ring_f * ring_f * 26.0) * (0.55 + 0.45 * sin(swirl * 6.0 + z));
+    col = col + bright_azure * (ring_line * 0.82 * throat_ring_band);
+    // Keep the very center throat dark-cobalt with a delicate glowing rim instead of a blown-out white blob.
+    let throat_dark = 1.0 - 0.62 * exp(-r * r * 140.0);
+    let throat_d = (r - 0.105) * 18.0;
+    let throat_rim = exp(-(throat_d * throat_d)) * 0.55;
+    col = col * throat_dark + mix(bright_azure, crisp_white, 0.55) * throat_rim;
 
-    // 5. Blazing luminous blue-white swirling vanishing vortex core.
-    let core_pulse = 0.92 + 0.08 * sin(t * 7.8);
-    let vortex_swirl = 0.72 + 0.28 * cos(base_angle * 6.0 - inv_depth * 0.9 + t * 3.2);
-    let inner_halo = exp(-r * 2.35) * 0.85 * core_pulse * vortex_swirl;
-    let hot_core = exp(-r * 6.2) * 1.35 * core_pulse;
-    col = col + royal_azure * inner_halo + pure_white * hot_core;
+    // 5. Crisp hollow-outlined rotated square hologram tiles flying past (`13_real_new_u_tunnel.png` & `13b`).
+    for (var layer = 0; layer < 2; layer = layer + 1) {
+        let lf = f32(layer);
+        let grid_a = select(14.0, 26.0, layer == 1);
+        let grid_z = select(0.95, 1.75, layer == 1);
+        let spd = select(2.6, 4.4, layer == 1);
+        let sq_uv = vec2<f32>(u_ang * grid_a + lf * 0.31, inv_depth * grid_z - t * spd);
+        let sq_id = floor(sq_uv);
+        let sq_f = fract(sq_uv) - vec2<f32>(0.5, 0.5);
+        let sq_rnd = tunnel_hash21(sq_id + vec2<f32>(41.2 + lf * 23.0, 13.9));
+        let sq_ang = sq_rnd * 6.2831853;
+        let ca = cos(sq_ang);
+        let sa = sin(sq_ang);
+        let rp = vec2<f32>(sq_f.x * ca - sq_f.y * sa, sq_f.x * sa + sq_f.y * ca);
+        let half_sz = mix(0.14, 0.27, fract(sq_rnd * 19.7));
+        let box_d = max(abs(rp.x), abs(rp.y)) - half_sz;
+        let sq_fill = (1.0 - smoothstep(-0.01, 0.015, box_d)) * step(0.87, sq_rnd);
+        let box_s = box_d * 48.0;
+        let sq_outline = exp(-(box_s * box_s)) * step(0.87, sq_rnd);
+        let sq_vis = smoothstep(0.08, 0.40, r);
+        col = mix(col, bright_azure * 0.72, clamp(sq_fill * 0.28 * sq_vis, 0.0, 0.35));
+        col = col + crisp_white * (sq_outline * 0.65 * sq_vis);
+    }
 
-    // Preserve vivid outer cobalt streaks right to the viewport corners.
-    let edge_frame = 1.0 - 0.14 * smoothstep(0.75, 1.30, r);
+    // Subtle deep-cobalt vignette around outer corners to match BL2's rich ultramarine edges.
+    let edge_frame = 1.0 - 0.16 * smoothstep(0.70, 1.32, r);
     return clamp(col * edge_frame, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
@@ -1242,14 +1248,34 @@ fn apply_down_post_process(linear_rgb: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
         srgb = select(mix(srgb, wormhole_srgb, new_u_alpha), wormhole_srgb, new_u_alpha >= 0.99);
     }
 
-    // 8. Bright cyan holographic Player_ReRez arrival bloom at the Fast Travel station (UNVERIFIED).
+    // 8. Localized electric-blue Player_ReRez digistruct arrival aura & floating digital voxel
+    //    squares around Maya at the Fast Travel station (leaves the surrounding rotunda crisp
+    //    like `14_real_rerez_at_station.png` & `14b_real_rerez_late.png`; UNVERIFIED).
     let rerez_a = clamp(pp.down_tunnel.z, 0.0, 1.0);
     if (rerez_a > 1e-4) {
-        let bloom_rgb = vec3<f32>(0.22, 0.84, 1.0);
-        let radial_w = 0.55 + 0.45 * exp(-r2 * 3.0);
-        srgb = mix(srgb, bloom_rgb, clamp(rerez_a * radial_w, 0.0, 0.85));
+        let aspect = pp.size_near_ink.x / max(pp.size_near_ink.y, 1.0);
+        // Maya materializes slightly right of the centered New-U kiosk (~0.56, 0.72).
+        let aura_d = vec2<f32>((uv.x - 0.56) * aspect, (uv.y - 0.72) * 1.10);
+        let aura_r2 = dot(aura_d, aura_d);
+        let core_glow = exp(-aura_r2 * 16.0) * rerez_a;
+        let blue_glow = vec3<f32>(0.24, 0.58, 1.0);
+        srgb = clamp(srgb + blue_glow * (core_glow * 0.52), vec3<f32>(0.0), vec3<f32>(1.0));
+
+        // Crisp floating outlined blue digistruct voxel squares clustering around Maya's feet/body.
+        let vox_grid = vec2<f32>(uv.x * 54.0 * aspect, uv.y * 54.0 + pp.down_tunnel.y * 2.2);
+        let vox_id = floor(vox_grid);
+        let vox_f = fract(vox_grid) - vec2<f32>(0.5, 0.5);
+        let vox_rnd = tunnel_hash21(vox_id + vec2<f32>(11.7, 31.3));
+        let vox_box = max(abs(vox_f.x), abs(vox_f.y));
+        let vox_env = exp(-aura_r2 * 11.0) * rerez_a;
+        let vox_mask = step(0.84, vox_rnd) * (1.0 - smoothstep(0.14, 0.24, vox_box)) * vox_env;
+        let vox_edge = step(0.84, vox_rnd)
+            * smoothstep(0.10, 0.16, vox_box)
+            * (1.0 - smoothstep(0.20, 0.26, vox_box))
+            * vox_env;
         srgb = clamp(
-            srgb + vec3<f32>(0.10, 0.48, 0.68) * (rerez_a * 0.32),
+            srgb + vec3<f32>(0.22, 0.58, 1.0) * (vox_mask * 0.68)
+                + vec3<f32>(0.82, 0.92, 1.0) * (vox_edge * 0.85),
             vec3<f32>(0.0),
             vec3<f32>(1.0),
         );
@@ -6087,11 +6113,11 @@ mod backdrop_tests {
         assert_eq!(read_word(&inv_bytes, 33), 1.0); // glass_alpha
         assert_eq!(read_word(&inv_bytes, 34), 0.0); // inspect_mode
         assert!((read_word(&inv_bytes, 35) - 1.0).abs() < 1e-6); // glass_opacity
-        assert!((0.55..=0.65).contains(&read_word(&inv_bytes, 36))); // world_gain
+        assert!((0.35..=0.45).contains(&read_word(&inv_bytes, 36))); // world_gain
         assert!((read_word(&inv_bytes, 37) - DEFAULT_INVENTORY_DESATURATION).abs() < 1e-6);
         assert!((read_word(&inv_bytes, 38) - DEFAULT_INVENTORY_VIGNETTE).abs() < 1e-6);
         assert!((read_word(&inv_bytes, 39) - DEFAULT_INVENTORY_BLUR).abs() < 1e-6);
-        assert!((0.85..=1.0).contains(&read_word(&inv_bytes, 39)));
+        assert!((0.12..=0.25).contains(&read_word(&inv_bytes, 39)));
 
         // Inspect mode suppresses glass sheet even if glass_enabled was left true, and darkens further.
         let mut noisy = InventoryBackdropParams::inspect();
@@ -6179,8 +6205,8 @@ mod backdrop_tests {
         assert!(wgsl.contains("fn apply_inventory_backdrop("));
         assert!(wgsl.contains("if (pp.backdrop_flags.x > 0.5)"));
         assert!(wgsl.contains("1.0 - dof_blur * 0.85"));
-        assert!(wgsl.contains("1.0 - 0.48 * smoothstep(0.72, 0.86, uv.x)"));
-        assert!(wgsl.contains("1.0 - 0.78 * smoothstep(0.70, 0.86, uv.x)"));
+        assert!(wgsl.contains("let side_fade = smoothstep(0.0, 0.045, uv.x)"));
+        assert!(wgsl.contains("let wing = pow(max(clamp(abs(uv.x - 0.5) * 2.0, 0.0, 1.0), 1e-6), 1.35);"));
     }
 
     #[test]
@@ -6570,13 +6596,15 @@ fn fs_main(in: VsOut) -> FsOut {
             render_mode(&mut pass, InventoryBackdropParams::disabled());
         assert_eq!(disabled_passes, 0, "disabled inventory must execute 0 DOF passes");
 
-        // Pure-blur isolation: no dimming/desat/vignette/glass so edge energy reduction proves GPU DOF blur.
+        // Pure-blur isolation: no dimming/desat/vignette/glass and full blur_strength=1.0 so edge
+        // energy reduction proves the quarter-res GPU DOF blur pipeline.
         let mut pure_blur = InventoryBackdropParams::inventory();
         pure_blur.glass_enabled = false;
         pure_blur.glass_opacity = 0.0;
         pure_blur.world_gain = 1.0;
         pure_blur.desaturation = 0.0;
         pure_blur.vignette_strength = 0.0;
+        pure_blur.blur_strength = 1.0;
         let (rgba_pure_blur, pure_blur_passes) = render_mode(&mut pass, pure_blur);
         assert_eq!(pure_blur_passes, 3, "active DOF blur must execute 3 quarter-res passes");
 
@@ -6597,8 +6625,8 @@ fn fs_main(in: VsOut) -> FsOut {
             "quarter-res DOF blur alone must reduce checkerboard edge contrast by >60%: sharp={sharp_edges:?}, pure_blur={pure_blur_edges:?}"
         );
         assert!(
-            inv_edges < sharp_edges * 0.30,
-            "InventoryBackdropParams::inventory() must strongly blur checkerboard edges: sharp={sharp_edges:?}, inv={inv_edges:?}"
+            inv_edges < sharp_edges * 0.75,
+            "InventoryBackdropParams::inventory() must darken and soften checkerboard edges: sharp={sharp_edges:?}, inv={inv_edges:?}"
         );
 
         let errs = errors.lock().unwrap();

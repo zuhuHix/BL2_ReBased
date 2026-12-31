@@ -2945,28 +2945,30 @@ pub(super) fn rerez_digistruct_shader_params(
     let digi = if p >= 0.96 || !feet_z.is_finite() {
         None
     } else {
-        let cutoff_z = feet_z + (0.20 + 0.94 * p) * h;
-        let band_uu = (26.0 * (1.0 - 0.50 * p)).clamp(8.0, 32.0);
+        let cutoff_z = feet_z + (0.16 + 0.96 * p) * h;
+        let band_uu = (14.0 * (1.0 - 0.45 * p)).clamp(6.0, 16.0);
         Some((cutoff_z, band_uu))
     };
-    let rim_strength = (0.85 * (1.0 - 0.55 * p)).clamp(0.15, 0.90);
-    let tint_strength = (0.38 * (1.0 - 0.85 * p)).clamp(0.0, 0.45);
+    let rim_strength = (0.48 * (1.0 - 0.65 * p)).clamp(0.08, 0.52);
+    let tint_strength = (0.09 * (1.0 - 0.85 * p)).clamp(0.0, 0.10);
     (
         digi,
-        [0.20, 0.78, 2.00, rim_strength],
-        [0.22, 0.76, 1.55, tint_strength],
+        [0.16, 0.48, 2.30, rim_strength],
+        [0.10, 0.34, 1.45, tint_strength],
     )
 }
 
 pub(super) fn maya_renderer_style(hologram: bool) -> MayaRendererStyle {
     if hologram {
+        // Keep Maya's materialized lower body solid, opaque, and ink-outlined like
+        // `14_real_rerez_at_station.png` & `14b_real_rerez_late.png` (zero pale cyan ghost wash).
         MayaRendererStyle {
-            emissive_color: [0.02, 0.24, 0.44],
-            ink_strength: 0.68,
-            specular_intensity: 0.28,
-            specular_power: 28.0,
-            metallic: 0.16,
-            rim_strength: 0.95,
+            emissive_color: [0.0, 0.015, 0.045],
+            ink_strength: 0.72,
+            specular_intensity: 0.24,
+            specular_power: 26.0,
+            metallic: 0.08,
+            rim_strength: 0.48,
         }
     } else {
         MayaRendererStyle {
@@ -4678,8 +4680,8 @@ mod tests {
     #[test]
     fn hologram_and_podium_styles_and_feet_offsets_remain_backwards_compatible() {
         let holo = maya_renderer_style(true);
-        assert_eq!(holo.emissive_color, [0.02, 0.24, 0.44]);
-        assert!((holo.rim_strength - 0.95).abs() < 1e-6);
+        assert_eq!(holo.emissive_color, [0.0, 0.015, 0.045]);
+        assert!((holo.rim_strength - 0.48).abs() < 1e-6);
 
         let podium = maya_renderer_style(false);
         assert_eq!(podium.emissive_color, [0.0, 0.0, 0.0]);
@@ -4830,7 +4832,7 @@ mod tests {
         assert_eq!(cross_specs[1].gpu_diffuse, Some(head_dif));
         assert_eq!(cross_specs[1].gpu_normal, Some(head_nrm));
 
-        // Hologram mode preserves the cyan New-U hologram look across every slot.
+        // Hologram mode keeps materialized lower body solid opaque with subtle cobalt rim across every slot.
         let holo_specs = build_hero_material_specs(
             &native,
             false,
@@ -4843,8 +4845,8 @@ mod tests {
             true,
         );
         for spec in &holo_specs {
-            assert_eq!(spec.base.emissive_color, [0.02, 0.24, 0.44]);
-            assert!((spec.rim_strength - 0.95).abs() < 1e-6);
+            assert_eq!(spec.base.emissive_color, [0.0, 0.015, 0.045]);
+            assert!((spec.rim_strength - 0.48).abs() < 1e-6);
             assert!(spec.master_gun.is_none());
         }
     }

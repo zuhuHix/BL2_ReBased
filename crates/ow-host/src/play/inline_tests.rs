@@ -945,8 +945,8 @@ mod projectile_play_tests {
     #[test]
     fn we_polish_maya_podium_style_and_grounded_feet_separate_from_hologram() {
         let holo = maya_renderer_style(true);
-        assert_eq!(holo.emissive_color, [0.02, 0.24, 0.44]);
-        assert!((holo.rim_strength - 0.95).abs() < 1e-6);
+        assert_eq!(holo.emissive_color, [0.0, 0.015, 0.045]);
+        assert!((holo.rim_strength - 0.48).abs() < 1e-6);
 
         let natural = maya_renderer_style(false);
         assert_eq!(natural.emissive_color, [0.0, 0.0, 0.0]);

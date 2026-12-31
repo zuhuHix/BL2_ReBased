@@ -3597,7 +3597,7 @@ impl Bl2HudDriver {
             let fee = delta.unsigned_abs();
             let fee_text = format!("-${fee}");
             self.set_bool(player, "p1.moneyRemoval._visible", true)?;
-            self.goto_and_play_label(player, Some("p1.moneyRemoval"), "ganked")?;
+            self.goto_and_play_label(player, Some("p1.moneyRemoval"), "in")?;
             self.set_text_field(player, "p1.moneyRemoval.inner.moneyText", &fee_text)?;
         }
         if let Some(cd) = self.active_cash_delta.as_mut() {

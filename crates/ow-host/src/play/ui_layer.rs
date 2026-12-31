@@ -2017,6 +2017,25 @@ fn hud_state_non_waypoint_differs(
 /// 100% pixel-flat (`Hud3dWarp::identity()`): during Boss Intro Title Cards, pre-ECHO opening
 /// frames (`!hud_booted`), or while `p1.init` `"health"` bootup is actively playing so subtitles
 /// and bootup bars are never warped or sliced (**UNVERIFIED** host guard).
+fn resolve_effective_hud_warp(
+    boss_intro_active: bool,
+    bl2_state: Option<&Bl2HudState>,
+    bl2_hud: Option<&Bl2HudDriver>,
+    hud_warp: &Hud3dWarp,
+) -> Hud3dWarp {
+    if should_use_flat_hud_warp(boss_intro_active, bl2_state, bl2_hud) {
+        return Hud3dWarp::identity();
+    }
+    if let Some(driver) = bl2_hud {
+        let training_active = driver.active_training_text().is_some();
+        let cash_active = driver.active_cash_delta().is_some();
+        if (training_active || cash_active) && *hud_warp == WindowedUiLayer::gameplay_hud_warp() {
+            return Hud3dWarp::gameplay_with_popups(training_active, cash_active);
+        }
+    }
+    hud_warp.clone()
+}
+
 pub fn should_use_flat_hud_warp(
     boss_intro_active: bool,
     bl2_state: Option<&Bl2HudState>,
@@ -2878,17 +2897,17 @@ impl WindowedUiLayer {
 
     /// Effective GPU 3D perspective [`Hud3dWarp`] for a given [`Bl2HudState`]: returns
     /// [`Hud3dWarp::identity`] whenever `boss_intro_active` is `true`, `!hud_booted` (pre-ECHO
-    /// opening), or `p1.init` `"health"` bootup is actively playing (**UNVERIFIED** host guard).
+    /// opening), or `p1.init` `"health"` bootup is actively playing; otherwise extends the default
+    /// 5-region gameplay visor warp with transient left/right side-popup regions (`p1.training` at
+    /// `+25 deg` and `p1.slotmachine`/`p1.moneyRemoval` at `-22 deg`) while those clips are active
+    /// (**UNVERIFIED** host calibration).
     pub fn effective_hud_warp_for_state(&self, bl2_state: Option<&Bl2HudState>) -> Hud3dWarp {
-        if should_use_flat_hud_warp(
+        resolve_effective_hud_warp(
             self.boss_intro_active,
             bl2_state,
             self.bl2_hud.as_ref(),
-        ) {
-            Hud3dWarp::identity()
-        } else {
-            self.hud_warp.clone()
-        }
+            &self.hud_warp,
+        )
     }
 
     /// Tracks whether a Boss Intro Title Card (`Snapshot::boss_intro_card.is_some()`) is active.
@@ -6847,16 +6866,12 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
             cadence_mode,
             CadenceMode::HudThrottled { .. } | CadenceMode::HudTween60Hz
         );
-        let flat_hud_warp = Hud3dWarp::identity();
-        let active_hud_warp = if should_use_flat_hud_warp(
+        let active_hud_warp = resolve_effective_hud_warp(
             self.boss_intro_active,
             bl2_state,
             self.bl2_hud.as_ref(),
-        ) {
-            &flat_hud_warp
-        } else {
-            &self.hud_warp
-        };
+            &self.hud_warp,
+        );
         let cache_enabled = !matches!(cadence_mode, CadenceMode::EveryFrame);
         let has_valid_cache = self.hud_cache.has_valid_cache(&active_handles);
         let discrete_key = if !cache_enabled {
@@ -6913,7 +6928,7 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
                     encoder,
                     target,
                     &self.hud_cache.entries,
-                    active_hud_warp,
+                    &active_hud_warp,
                     &resolve_entry,
                 );
                 return Ok(self.hud_cache.last_snapshot.clone());
@@ -7139,15 +7154,12 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
         self.total_callbacks = self.total_callbacks.saturating_add(step_callbacks);
         self.post_widget_init_due = widget_init;
 
-        let post_sync_hud_warp = if should_use_flat_hud_warp(
+        let post_sync_hud_warp = resolve_effective_hud_warp(
             self.boss_intro_active,
             bl2_state,
             self.bl2_hud.as_ref(),
-        ) {
-            &flat_hud_warp
-        } else {
-            &self.hud_warp
-        };
+            &self.hud_warp,
+        );
         if !next_entries.is_empty() {
             composite_cached_entries(
                 compositor,
@@ -7155,7 +7167,7 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
                 encoder,
                 target,
                 &next_entries,
-                post_sync_hud_warp,
+                &post_sync_hud_warp,
                 &resolve_entry,
             );
         }

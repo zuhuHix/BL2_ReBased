@@ -2958,19 +2958,25 @@ impl HostPlayDownRuntime {
         let right_x = -out_y;
         let right_y = out_x;
 
-        let forward_dist = 195.0 - 20.0 * f64::from(p);
-        let side_offset = 32.0 * (1.0 - 0.35 * f64::from(p));
-        let cam_z_offset = 92.0 - 8.0 * f64::from(p);
+        // Wide Sanctuary rotunda framing matching `14_real_rerez_at_station.png` &
+        // `14b_real_rerez_late.png`: pull back near the outer circular floor rim with the New-U
+        // kiosk centered and Maya's full body (head to boots) materializing slightly right.
+        let forward_dist = 395.0 - 35.0 * f64::from(p);
+        let side_offset = -30.0 * (1.0 - 0.25 * f64::from(p));
+        let cam_z_offset = 122.0 - 6.0 * f64::from(p);
+
+        let mid_x = 0.55 * f64::from(station_loc[0]) + 0.45 * f64::from(exit_loc[0]);
+        let mid_y = 0.55 * f64::from(station_loc[1]) + 0.45 * f64::from(exit_loc[1]);
 
         let cam_3p = [
-            f64::from(exit_loc[0]) + out_x * forward_dist + right_x * side_offset,
-            f64::from(exit_loc[1]) + out_y * forward_dist + right_y * side_offset,
+            mid_x + out_x * forward_dist + right_x * side_offset,
+            mid_y + out_y * forward_dist + right_y * side_offset,
             f64::from(exit_loc[2]) + cam_z_offset,
         ];
         let target = [
-            f64::from(exit_loc[0]),
-            f64::from(exit_loc[1]),
-            f64::from(exit_loc[2]) + 58.0,
+            mid_x,
+            mid_y,
+            f64::from(exit_loc[2]) + 64.0,
         ];
         let look_x = target[0] - cam_3p[0];
         let look_y = target[1] - cam_3p[1];
@@ -3359,12 +3365,18 @@ impl HostPlayDownRuntime {
                     } else {
                         DownPostProcessParams::default()
                     }
-                } else if matches!(self.respawn_stage, RespawnStage::ReMaterializing { .. }) {
+                } else if let RespawnStage::ReMaterializing { progress, .. } = self.respawn_stage {
                     // 3rd-person Player_ReRez at the Fast Travel station: full-color Sanctuary rotunda,
-                    // tunnel off, subtle cyan holographic arrival bloom decaying 0.55 -> 0.0 over 0.7 s (UNVERIFIED).
-                    let decay = (1.0 - self.rerez_elapsed_sec / HOST_PLAY_REREZ_FLASH_SEC).clamp(0.0, 1.0);
-                    let rerez_flash = 0.55 * decay * decay;
+                    // tunnel off, localized electric-blue digistruct floor aura & rising voxel squares
+                    // active across materialization (`14_real_rerez_at_station.png` & `14b`; UNVERIFIED).
+                    let p = if progress.is_finite() {
+                        progress.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let rerez_flash = (0.82 * (1.0 - 0.72 * p)).clamp(0.0, 0.85);
                     DownPostProcessParams {
+                        new_u_tunnel_time: self.rerez_elapsed_sec,
                         rerez_flash_alpha: rerez_flash,
                         ..DownPostProcessParams::default()
                     }

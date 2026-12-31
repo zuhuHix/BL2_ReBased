@@ -913,6 +913,64 @@ impl Hud3dWarp {
         ])
     }
 
+    /// Gameplay HUD perspective warp extended with transient side-popup clusters when active
+    /// (`UNVERIFIED` live; matches `15_real_respawn_cost_panel.png` visor curvature):
+    /// - When `training_active` is `true`, adds Region 5 covering left-side `p1.training`
+    ///   (`Reconstruction` / training boxes: `+25.0 deg`, `origin_x_stage = 120.0`,
+    ///   `stage_rect = [0.0, 230.0, 390.0, 505.0]`).
+    /// - When `cash_active` is `true`, adds Region 6 covering right-side `p1.slotmachine` and
+    ///   `p1.moneyRemoval` (`-$fee` / cash counter: `-22.0 deg`, `origin_x_stage = 1160.0`,
+    ///   `stage_rect = [960.0, 396.0, 1280.0, 520.0]`).
+    ///
+    /// When both flags are `false`, returns the exact 5-region [`Self::default_bl2_gameplay`].
+    pub fn gameplay_with_popups(training_active: bool, cash_active: bool) -> Self {
+        if !training_active && !cash_active {
+            return Self::default_bl2_gameplay();
+        }
+        let mut regions = vec![
+            HudWarpRegion {
+                angle_deg: 25.0,
+                origin_x_stage: 120.0,
+                stage_rect: [0.0, 618.0, 390.0, 720.0],
+            },
+            HudWarpRegion {
+                angle_deg: -25.0,
+                origin_x_stage: 1160.0,
+                stage_rect: [890.0, 618.0, 1280.0, 720.0],
+            },
+            HudWarpRegion {
+                angle_deg: -22.0,
+                origin_x_stage: 1160.0,
+                stage_rect: [930.0, 0.0, 1280.0, 132.0],
+            },
+            HudWarpRegion {
+                angle_deg: -22.0,
+                origin_x_stage: 1160.0,
+                stage_rect: [720.0, 132.0, 1280.0, 396.0],
+            },
+            HudWarpRegion {
+                angle_deg: 25.0,
+                origin_x_stage: 120.0,
+                stage_rect: [0.0, 560.0, 180.0, 618.0],
+            },
+        ];
+        if training_active {
+            regions.push(HudWarpRegion {
+                angle_deg: 25.0,
+                origin_x_stage: 120.0,
+                stage_rect: [0.0, 230.0, 390.0, 505.0],
+            });
+        }
+        if cash_active {
+            regions.push(HudWarpRegion {
+                angle_deg: -22.0,
+                origin_x_stage: 1160.0,
+                stage_rect: [960.0, 396.0, 1280.0, 520.0],
+            });
+        }
+        Self::from_regions(&regions)
+    }
+
     /// True when at least one valid, non-degenerate warped HUD region is active.
     pub fn is_active(&self) -> bool {
         !self.regions.is_empty()
@@ -6509,6 +6567,22 @@ mod stage_layout_tests {
             validation_err.is_none(),
             "expected 0 wgpu validation errors, got {validation_err:?}"
         );
+    }
+
+    #[test]
+    fn hud_3d_warp_gameplay_with_popups_adds_left_training_and_right_cash_regions() {
+        let base = Hud3dWarp::default_bl2_gameplay();
+        assert_eq!(Hud3dWarp::gameplay_with_popups(false, false), base);
+
+        let with_training = Hud3dWarp::gameplay_with_popups(true, false);
+        assert_eq!(with_training.regions().len(), 6);
+        assert_eq!(with_training.regions()[5].region.angle_deg, 25.0);
+        assert_eq!(with_training.regions()[5].region.stage_rect, [0.0, 230.0, 390.0, 505.0]);
+
+        let with_both = Hud3dWarp::gameplay_with_popups(true, true);
+        assert_eq!(with_both.regions().len(), 7);
+        assert_eq!(with_both.regions()[6].region.angle_deg, -22.0);
+        assert_eq!(with_both.regions()[6].region.stage_rect, [960.0, 396.0, 1280.0, 520.0]);
     }
 
     #[test]

@@ -1403,16 +1403,21 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     // `14b_real_rerez_late.png`; strictly skipped when `fog_parity_extra.z <= 0.0` for bit-identity; UNVERIFIED).
     let digi_band = globals.fog_parity_extra.z;
     if (digi_band > 0.0) {
-        let digi_cut_z = globals.fog_parity_extra.y;
+        // Jagged vertical digital materialization edge matching BL2 `14_real_rerez_at_station.png`
+        // (solid dark textured character below the build front, crisp electric-blue voxel edge right
+        // at the cutoff).
+        let col_x = floor((in.world_pos.x + in.world_pos.y) * 0.22);
+        let col_jitter = (fract(sin(col_x * 12.9898) * 43758.5453) - 0.5) * digi_band * 0.85;
+        let digi_cut_z = globals.fog_parity_extra.y + col_jitter;
         if (in.world_pos.z > digi_cut_z) {
             discard;
         }
         let dist_below = max(digi_cut_z - in.world_pos.z, 0.0);
         let rim_t = 1.0 - smoothstep(0.0, digi_band, dist_below);
-        let scan = 0.62 + 0.38 * sin(in.world_pos.z * 1.35);
-        let digi_cyan = vec3<f32>(0.18, 0.78, 2.35);
-        out_rgb = mix(out_rgb, digi_cyan * (1.15 + 0.70 * scan), rim_t * 0.82)
-            + digi_cyan * (rim_t * rim_t * 1.40);
+        let scan = 0.55 + 0.45 * sin(in.world_pos.z * 2.1);
+        let digi_blue = vec3<f32>(0.14, 0.50, 2.55);
+        out_rgb = mix(out_rgb, digi_blue * (1.05 + 0.65 * scan), rim_t * 0.78)
+            + digi_blue * (rim_t * rim_t * 1.45);
     }
 
     // World height fog gated on `eye_dist > 140.0` so first-person arms/weapons NEVER fog while

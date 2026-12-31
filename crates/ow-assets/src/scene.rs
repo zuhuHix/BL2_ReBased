@@ -5856,6 +5856,7 @@ impl<'a> Loader<'a> {
                 }
             }
         }
+        self.place_population_point_def_attachments(level_key, package)?;
         Ok(())
     }
 
@@ -5974,6 +5975,184 @@ impl<'a> Loader<'a> {
                         ),
                     });
                 }
+            }
+        }
+        self.place_population_point_def_attachments(level_key, package)?;
+        Ok(())
+    }
+
+    /// Instantiates unbaked `StaticMeshComponent` attachments declared on a
+    /// `WillowGame.WillowPopulationPointDefinition` (`PointDef`, e.g. `Common_Meshes.Fogsheet` /
+    /// `Mati_FogsheetShadowThick` dark hole caps inside `PopPointDef_PrimalDen_JumpDown1` /
+    /// `PopPointDef_PrimalDen_Walk`) onto placed `WillowGame.WillowPopulationPoint` actors in
+    /// `package` (**UNVERIFIED** against live `Borderlands2.exe` `BodyComposition` spawning).
+    ///
+    /// Meshes already placed directly on the `WillowPopulationPoint` actor (e.g. Lightmass-baked
+    /// `PrimalBeastDenTop`) are skipped to guarantee zero duplicate geometry. Component
+    /// translations are shifted by `-StretchyOffset` (exact structural match verified to
+    /// `< 1e-3 uu` on `Glacial_Dynamic.upk` `WillowPopulationPoint_2`, `_31`, and `_67`).
+    fn place_population_point_def_attachments(
+        &mut self,
+        level_key: u32,
+        package: PackageId,
+    ) -> Result<(), SceneError> {
+        const POP_POINT_CLASS: &str = "WillowGame.WillowPopulationPoint";
+        const POP_POINT_DEF_CLASS: &str = "WillowGame.WillowPopulationPointDefinition";
+
+        let pkg_arc = self.defs.packages().shared(package);
+        let export_count = i32::try_from(pkg_arc.exports.len()).unwrap_or(i32::MAX);
+
+        // 1. Collect StaticMeshComponents owned by a WillowPopulationPointDefinition in this package.
+        let mut def_smcs: DetMap<i32, Vec<(i32, String)>> = DetMap::new();
+        let mut pop_points: Vec<(i32, String)> = Vec::new();
+        for index in 1..=export_count {
+            let Ok(entry) = pkg_arc.object(index) else {
+                continue;
+            };
+            if entry.class == 0 {
+                continue;
+            }
+            let Ok(cls) = pkg_arc.path_of(entry.class) else {
+                continue;
+            };
+            if cls == STATIC_MESH_COMPONENT && entry.outer > 0 {
+                if let Ok(outer_entry) = pkg_arc.object(entry.outer)
+                    && outer_entry.class != 0
+                    && pkg_arc
+                        .path_of(outer_entry.class)
+                        .is_ok_and(|c| c == POP_POINT_DEF_CLASS)
+                {
+                    let name = pkg_arc
+                        .path_of(index)
+                        .ok()
+                        .and_then(|p| p.rsplit('.').next().map(str::to_string))
+                        .unwrap_or_else(|| format!("StaticMeshComponent_{index}"));
+                    def_smcs.entry(entry.outer).or_default().push((index, name));
+                }
+            } else if cls == POP_POINT_CLASS
+                && let Ok(path) = pkg_arc.path_of(index)
+                && path.starts_with(LEVEL_PREFIX)
+            {
+                pop_points.push((index, path));
+            }
+        }
+        if def_smcs.is_empty() || pop_points.is_empty() {
+            return Ok(());
+        }
+
+        // 2. Index meshes already placed directly on each WillowPopulationPoint actor in this level
+        //    so Lightmass-baked actor components are never duplicated.
+        let mut existing_actor_meshes: DetSet<(String, String)> = DetSet::new();
+        for (ek, pl) in self.scene.placements.iter() {
+            if ek.level == level_key && pl.owner_class == POP_POINT_CLASS {
+                if let Some((actor_prefix, _)) = pl.path.rsplit_once('.') {
+                    existing_actor_meshes.insert((actor_prefix.to_string(), pl.mesh.clone()));
+                }
+            }
+        }
+
+        // 3. Instantiate missing PointDef attachment components on each placed WillowPopulationPoint.
+        for (actor_export, actor_path) in pop_points {
+            let entries = [PropertyPrefix::PlacedActor.bytes(), 26usize, PropertyPrefix::Ordinary.bytes()]
+                .into_iter()
+                .find_map(|off| props::read_tagged(&pkg_arc, actor_export, off, &NoArrayTypes).ok())
+                .map(|stream| stream.entries);
+            let Some(entries) = entries else {
+                continue;
+            };
+            let Some(point_def) = io_prop_object(&entries, "PointDef") else {
+                continue;
+            };
+            if point_def <= 0 {
+                continue;
+            }
+            let Some(attachments) = def_smcs.get(&point_def) else {
+                continue;
+            };
+            let Some(actor_pose_val) = read_actor_pose_strict(&entries) else {
+                continue;
+            };
+            let owner_hidden = entries
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case("bHidden"))
+                .and_then(|e| match e.value {
+                    PropValue::Bool(b) => Some(b),
+                    _ => None,
+                })
+                .unwrap_or(false);
+            let stretchy = strict_prop_opt_vec3(&entries, "StretchyOffset")
+                .ok()
+                .flatten()
+                .unwrap_or([0.0, 0.0, 0.0]);
+
+            for (def_smc_export, def_smc_name) in attachments {
+                let parsed = parse_component_tags_fast(&pkg_arc, *def_smc_export);
+                let Some(mesh_ref) = parsed.static_mesh.filter(|&r| r != 0) else {
+                    continue;
+                };
+                let Ok(mesh_path) = self.mesh(package, mesh_ref) else {
+                    continue;
+                };
+                if existing_actor_meshes.contains(&(actor_path.clone(), mesh_path.clone())) {
+                    continue;
+                }
+                let raw_t = parsed.translation.unwrap_or([0.0, 0.0, 0.0]);
+                let translation = [
+                    raw_t[0] - stretchy[0],
+                    raw_t[1] - stretchy[1],
+                    raw_t[2] - stretchy[2],
+                ];
+                if !translation.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
+                let component_pose = ComponentPose {
+                    translation,
+                    rotation: parsed.rotation.unwrap_or_default(),
+                    scale: parsed.scale.unwrap_or(1.0),
+                    scale3d: parsed.scale3d.unwrap_or([1.0, 1.0, 1.0]),
+                };
+                let hidden_game = parsed.hidden_game.unwrap_or(false);
+                let mut materials = Vec::new();
+                if let Some(mat_refs) = &parsed.materials {
+                    materials.reserve(mat_refs.len());
+                    for &r in mat_refs {
+                        if r != 0
+                            && let Ok(o) = self.defs.handle_of_ref(self.space, package, r)
+                            && let Ok(m) = self.material(o)
+                        {
+                            materials.push(Some(m));
+                        } else {
+                            materials.push(None);
+                        }
+                    }
+                }
+                let mut candidate = ExportKey {
+                    level: level_key,
+                    export: self.next_instanced_export,
+                };
+                self.next_instanced_export = self.next_instanced_export.saturating_sub(1);
+                while self.scene.placements.contains_key(&candidate) {
+                    candidate.export = self.next_instanced_export;
+                    self.next_instanced_export = self.next_instanced_export.saturating_sub(1);
+                }
+                existing_actor_meshes.insert((actor_path.clone(), mesh_path.clone()));
+                self.scene.placements.insert(
+                    candidate,
+                    Placement {
+                        path: format!("{actor_path}.{def_smc_name}"),
+                        owner_class: POP_POINT_CLASS.to_string(),
+                        mesh: mesh_path,
+                        pose: Pose::Attached {
+                            actor: actor_pose_val,
+                            component: component_pose,
+                        },
+                        hidden: HiddenFlags {
+                            hidden_game,
+                            owner_hidden,
+                        },
+                        materials,
+                    },
+                );
             }
         }
         Ok(())
@@ -10343,6 +10522,7 @@ pub const SCENE_CACHE_SCHEMA_HASH: u64 = {
         h = mix_str_const(h, TEXTURE_CLASSES[i]);
         i += 1;
     }
+    h = mix_str_const(h, "pop_point_def_attachments_v1");
     h
 };
 
