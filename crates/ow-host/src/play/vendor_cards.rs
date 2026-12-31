@@ -752,6 +752,10 @@ pub(super) fn encode_vendor_3d_thumbs(
         selected_empty_backpack_slot: false,
     };
 
+    // Render all visible vendor shelf cells + Item of the Day immediately so opening Marcus's
+    // Ammo Dump / Weapons / Zed's Meds never leaves trailing rows stuck on a 2D fallback icon
+    // (`04_real_vendor_ammo_buy.png`; `UNVERIFIED` host budget).
+    const VENDOR_MAX_THUMBS_PER_FRAME: usize = 8;
     let thumbs = inventory_thumbs
         .get_or_insert_with(|| InventoryThumbLayer::new(device, format, cooked.clone()));
     thumbs.encode_with_tilt(
@@ -764,7 +768,7 @@ pub(super) fn encode_vendor_3d_thumbs(
         &synth_view,
         &inv_layout,
         Some(vendor_layout.tilt),
-        DEFAULT_MAX_THUMBS_PER_FRAME,
+        VENDOR_MAX_THUMBS_PER_FRAME,
         weapon_builder,
         gear_builder,
     );

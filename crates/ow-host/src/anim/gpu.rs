@@ -211,7 +211,9 @@ struct Globals {
     fog2_params: vec4<f32>,
     // x = fog2_is_slab (0/1), y = fog2_extinction_distance (uu), z = is_story_actor (0/1), w = skip_inline_fog (0/1)
     fog2_extra: vec4<f32>,
-    // x = raw_ue3_exp (1.0 when cooked BL2 scene fog uses raw UE3 exponential units, 0.0 otherwise), yzw = reserved.
+    // x = raw_ue3_exp (1.0 when cooked BL2 scene fog uses raw UE3 exponential units, 0.0 otherwise),
+    // y = rerez_digistruct_cutoff_z (uu), z = rerez_digistruct_band_uu (> 0 enables bottom-to-top
+    // New-U digistruct clip + glowing cyan scanline; 0 = disabled / bit-identical), w = reserved.
     // (Reuses the former RimShader_Color slot; RE-Shader-1 confirmed zero compiled BL2 shaders bind RimShader_Color.)
     fog_parity_extra: vec4<f32>,
     // World -> directional shadow clip matrix (identity when unbound; UNVERIFIED).
@@ -1395,6 +1397,22 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let hot_core = dissolve_edge_glow * dissolve_edge_glow;
         out_rgb = mix(out_rgb, out_rgb * 0.25, dissolve_edge_glow * 0.65);
         out_rgb = out_rgb + edge_rgb * (dissolve_edge_glow * 2.2) + vec3<f32>(0.65) * hot_core;
+    }
+
+    // Bottom-to-top New-U `Player_ReRez` digistruct materialization sweep (`14_real_rerez_at_station.png`,
+    // `14b_real_rerez_late.png`; strictly skipped when `fog_parity_extra.z <= 0.0` for bit-identity; UNVERIFIED).
+    let digi_band = globals.fog_parity_extra.z;
+    if (digi_band > 0.0) {
+        let digi_cut_z = globals.fog_parity_extra.y;
+        if (in.world_pos.z > digi_cut_z) {
+            discard;
+        }
+        let dist_below = max(digi_cut_z - in.world_pos.z, 0.0);
+        let rim_t = 1.0 - smoothstep(0.0, digi_band, dist_below);
+        let scan = 0.62 + 0.38 * sin(in.world_pos.z * 1.35);
+        let digi_cyan = vec3<f32>(0.18, 0.78, 2.35);
+        out_rgb = mix(out_rgb, digi_cyan * (1.15 + 0.70 * scan), rim_t * 0.82)
+            + digi_cyan * (rim_t * rim_t * 1.40);
     }
 
     // World height fog gated on `eye_dist > 140.0` so first-person arms/weapons NEVER fog while
@@ -4389,6 +4407,7 @@ pub struct SkinnedMesh {
     rim_color: Option<[f32; 4]>,
     emissive_scale: f32,
     foot_ground_z: Option<f32>,
+    rerez_digistruct: Option<(f32, f32)>,
     shadow_view_proj: Mat4,
     shadow_params: [f32; 4],
     shadow_bound_ptr: usize,
@@ -4526,6 +4545,7 @@ impl SkinnedMesh {
             rim_color: None,
             emissive_scale: 1.0,
             foot_ground_z: None,
+            rerez_digistruct: None,
             shadow_view_proj: Mat4::IDENTITY,
             shadow_params: [0.0; 4],
             shadow_bound_ptr: 0,
@@ -5092,6 +5112,13 @@ impl SkinnedMesh {
         self.foot_ground_z = ground_z.filter(|z| z.is_finite());
     }
 
+    /// Enables or disables the bottom-to-top New-U `Player_ReRez` digistruct materialization clip
+    /// `(cutoff_world_z, band_height_uu)` (`None` disables for bit-identical normal shading;
+    /// **UNVERIFIED**).
+    pub fn set_rerez_digistruct(&mut self, cutoff_and_band: Option<(f32, f32)>) {
+        self.rerez_digistruct = cutoff_and_band.filter(|&(z, b)| z.is_finite() && b.is_finite() && b > 0.0);
+    }
+
     /// Sets per-instance elemental status coating `[r, g, b, strength]` (`strength` clamped finite
     /// `0.0..=1.0`, `[0.0; 4]` = neutral / bit-identical; **UNVERIFIED**). Written into `Globals`
     /// on the next [`Self::set_view`] / [`Self::set_story_actor_view`], so pooled actors sharing
@@ -5226,9 +5253,10 @@ impl SkinnedMesh {
         let p_ext = packed_fog.primary_extinction;
         let p_slab = packed_fog.primary_is_slab;
         let fog2 = packed_fog.secondary;
-        // Reuses the former `RimShader_Color` slot for `raw_ue3_exp` (`RE-Shader-1` confirmed zero
-        // compiled BL2 shaders bind `RimShader_Color`).
-        let fog_parity_extra = [packed_fog.raw_ue3_exp, 0.0f32, 0.0f32, 0.0f32];
+        // Reuses the former `RimShader_Color` slot for `raw_ue3_exp` plus optional New-U
+        // `Player_ReRez` bottom-to-top digistruct sweep (`cutoff_z`, `band_uu`).
+        let (digi_cut_z, digi_band) = self.rerez_digistruct.unwrap_or((0.0f32, 0.0f32));
+        let fog_parity_extra = [packed_fog.raw_ue3_exp, digi_cut_z, digi_band, 0.0f32];
         let (eye, has_eye) = match camera_eye_from_view_proj(view_proj) {
             Some(e) => (e, 1.0f32),
             None => ([0.0; 3], 0.0f32),

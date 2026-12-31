@@ -1405,7 +1405,7 @@ fn ammo_dump_and_dr_zed_shelf_order_preserves_rolled_gear_lockstep() {
         );
         assert!(!ammo_stock[idx].title.to_ascii_lowercase().contains("grenade"));
     }
-    assert_eq!(ammo_stock[7].title, "Grenade Ammo (+3)");
+    assert_eq!(ammo_stock[7].title, "Grenade Ammo");
     assert!(ammo_sidecar[7].is_none());
     assert_eq!(ammo_stock[8].title, "Synth Frag Alpha");
     assert_eq!(ammo_sidecar[8].as_ref().map(|g| g.title.as_str()), Some("Synth Frag Alpha"));

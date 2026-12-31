@@ -9319,8 +9319,13 @@ impl PlayWorld {
                 };
                 best = Some((d_slot, label));
             }
+            let golden_chest_already_opened = self.loot_containers.containers().iter().any(|c| {
+                c.kind == crate::interact::LootContainerKind::GoldenChest
+                    && !matches!(c.state, crate::interact::LootContainerOpenState::Closed)
+            });
             let d_chest = dist_sq_f32(entry.golden_chest_pos);
-            if d_chest <= max_r2
+            if !golden_chest_already_opened
+                && d_chest <= max_r2
                 && best.as_ref().is_none_or(|(bd, _)| d_chest < *bd)
                 && is_facing_station([
                     f64::from(entry.golden_chest_pos[0]),

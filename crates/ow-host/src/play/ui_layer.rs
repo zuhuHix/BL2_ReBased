@@ -42,9 +42,10 @@ use crate::fast_travel_movie::{
 use crate::frame::Mat4;
 use crate::hud_movie::{
     Bl2HudDriver, Bl2HudSkillClassOverlay, Bl2HudState, EchoCallerHudState, EnemyBarHealthKind,
-    EnemyBarThreatKind, HUD_MAX_XP_POPUPS, HUD_PREWARM_FRAMES, HUD_STAGE_CX, HUD_STAGE_CY,
-    HUD_STAGE_HEIGHT, HUD_STAGE_WIDTH, HUD_WAYPOINT_MIN_DISTANCE_M, HUD_WAYPOINT_SCALE_MAX,
-    HUD_WAYPOINT_SCALE_MIN, HudBootupHudState, HudGroundLootCardView, HudMinimapMetadata,
+    EnemyBarThreatKind, GroundLootCardSnapshot, GroundLootStatRow, HUD_MAX_XP_POPUPS,
+    HUD_PREWARM_FRAMES, HUD_STAGE_CX, HUD_STAGE_CY, HUD_STAGE_HEIGHT, HUD_STAGE_WIDTH,
+    HUD_WAYPOINT_MIN_DISTANCE_M, HUD_WAYPOINT_SCALE_MAX, HUD_WAYPOINT_SCALE_MIN,
+    HudBootupHudState, HudGroundLootCardView, HudLootCompareArrow, HudMinimapMetadata,
     HudReloadPromptStrings, HudVaultHunterIcon, MissionFanfareHudState, MissionFanfareKind,
     MissionTrackerState, UsePromptState, WorldDiscoveryHudState, WorldWaypointHudState,
     bar_frame_down, enemy_bar_frame_down, xp_frame,
@@ -3000,9 +3001,75 @@ impl WindowedUiLayer {
         self.last_boss_card_used_cooked
     }
 
+/// Converts a live [`HudGroundLootCardView`] aimed in the 3D world into a rich floating
+/// [`GroundLootCardSnapshot`] for `_root.__ow_weapon_card` (`Bl2HudDriver::set_ground_loot_card`;
+/// **UNVERIFIED** host conversion).
+pub(crate) fn ground_loot_card_snapshot_from_view(
+    card: &HudGroundLootCardView,
+) -> GroundLootCardSnapshot {
+    let rarity_lower = card.rarity_name.trim().to_ascii_lowercase();
+    let rarity_tier = if rarity_lower.contains("pearl") {
+        6u8
+    } else if rarity_lower.contains("e-tech")
+        || rarity_lower.contains("etech")
+        || rarity_lower.contains("seraph")
+        || rarity_lower.contains("magenta")
+    {
+        5u8
+    } else if rarity_lower.contains("legend") || rarity_lower.contains("orange") {
+        4u8
+    } else if rarity_lower.contains("epic")
+        || rarity_lower.contains("very rare")
+        || rarity_lower.contains("purple")
+    {
+        3u8
+    } else if rarity_lower.contains("rare") || rarity_lower.contains("blue") {
+        2u8
+    } else if rarity_lower.contains("uncommon") || rarity_lower.contains("green") {
+        1u8
+    } else {
+        0u8
+    };
+    let stat_rows: Vec<GroundLootStatRow> = card
+        .stat_rows
+        .iter()
+        .take(crate::hud_movie::GROUND_LOOT_CARD_MAX_STAT_ROWS)
+        .map(|row| {
+            let delta = match row.compare {
+                HudLootCompareArrow::Better => 1i8,
+                HudLootCompareArrow::Worse => -1i8,
+                HudLootCompareArrow::Equal | HudLootCompareArrow::None => 0i8,
+            };
+            GroundLootStatRow::new(row.label.clone(), row.value.clone(), delta)
+        })
+        .collect();
+    let primary_prompt = card
+        .action_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("[E] Pick Up")
+        .to_string();
+    GroundLootCardSnapshot {
+        title: card.title.clone(),
+        manufacturer: card.manufacturer.clone(),
+        item_type: card.item_kind_label.clone(),
+        rarity_tier,
+        required_level: u8::try_from(card.level_req.min(99)).unwrap_or(99),
+        cash_value: card.value_credits.min(99_999_999),
+        stat_rows,
+        element_label: card.element_label.clone(),
+        element_rgb: None,
+        red_flavor_text: None,
+        primary_prompt,
+        hold_prompt: Some("Hold [E] Equip".to_string()),
+        hold_progress_0_to_1: 0.0,
+    }
+}
+
     /// Updates the ground-loot comparison item card synchronized onto [`Bl2HudDriver`]
-    /// (`UI_HUD.HUD` `p1.outerequip.equipcard`; lane WFG-INT / WF5; AI-assisted
-    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** live).
+    /// (`UI_HUD.HUD` `p1.outerequip.equipcard` + floating `_root.__ow_weapon_card`; lane WFG-INT /
+    /// WF5 / WD-1; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** live).
     ///
     /// Whenever `card` transitions `None <-> Some` or changes item identity, arms the `0.35 s`
     /// ([`GROUND_LOOT_TWEEN_DURATION_SEC`]) 60 Hz slide-in/out tween timer.
@@ -3015,6 +3082,8 @@ impl WindowedUiLayer {
         if self.hud_ground_loot_card != card {
             if let Some(driver) = self.bl2_hud.as_mut() {
                 driver.sync_ground_loot_card(card.as_ref());
+                let weapon_snap = card.as_ref().map(Self::ground_loot_card_snapshot_from_view);
+                driver.set_ground_loot_card(weapon_snap.as_ref());
             }
             self.hud_ground_loot_card = card;
             self.hud_cache.cadence.invalidate();
@@ -6975,6 +7044,11 @@ impl WindowedUiLayer {
                     driver.apply_skill_class_state(ov);
                 }
                 driver.sync_ground_loot_card(self.hud_ground_loot_card.as_ref());
+                let weapon_snap = self
+                    .hud_ground_loot_card
+                    .as_ref()
+                    .map(Self::ground_loot_card_snapshot_from_view);
+                driver.set_ground_loot_card(weapon_snap.as_ref());
                 driver.set_use_screen_space_vog_overlay(true);
                 driver.set_ads_crosshair_state(
                     self.ads_blend,
@@ -13298,5 +13372,42 @@ mod tests {
         assert!(layer.player().is_some());
         assert!(layer.prewarm_inventory_step((128, 72), 2));
         assert!(layer.is_inventory_prewarmed());
+    }
+
+    #[test]
+    fn ground_loot_card_snapshot_from_view_preserves_rarity_tier_and_compare_deltas() {
+        let view = HudGroundLootCardView {
+            title: "Synth Blaster".to_string(),
+            rarity_name: "Legendary".to_string(),
+            rarity_color_rgb: [1.0, 0.56, 0.08],
+            manufacturer: "Dahl".to_string(),
+            item_kind_label: "SMG".to_string(),
+            level_req: 8,
+            value_credits: 420,
+            stat_rows: vec![
+                crate::hud_movie::HudGroundLootStatRow::new(
+                    "Damage",
+                    "42",
+                    HudLootCompareArrow::Better,
+                ),
+                crate::hud_movie::HudGroundLootStatRow::new(
+                    "Reload Speed",
+                    "3.1",
+                    HudLootCompareArrow::Worse,
+                ),
+            ],
+            element_label: Some("Incendiary".to_string()),
+            action_prompt: Some("[E] Pick Up".to_string()),
+        };
+        let snap = WindowedUiLayer::ground_loot_card_snapshot_from_view(&view);
+        assert_eq!(snap.title, "Synth Blaster");
+        assert_eq!(snap.rarity_tier, 4);
+        assert_eq!(snap.required_level, 8);
+        assert_eq!(snap.cash_value, 420);
+        assert_eq!(snap.stat_rows.len(), 2);
+        assert_eq!(snap.stat_rows[0].compare_delta, 1);
+        assert_eq!(snap.stat_rows[1].compare_delta, -1);
+        assert_eq!(snap.element_label.as_deref(), Some("Incendiary"));
+        assert_eq!(snap.primary_prompt, "[E] Pick Up");
     }
 }

@@ -5462,7 +5462,7 @@ pub fn roll_stock_for_kind(
             for (family, name, amount, base_cost) in ammo_rows {
                 let mv = bl2_non_weapon_monetary_value(lvl, base_cost, 1.0);
                 stock.push(VendorStockItem {
-                    title: format!("{name} (+{amount})"),
+                    title: name.to_string(),
                     subtitle: bl2_ammo_pack_description(family, amount, false),
                     rarity_name: "Common".to_string(),
                     rarity_color: rarity_color_for_band("Common"),
@@ -6021,7 +6021,7 @@ pub fn stock_item_from_ammo_spec(spec: AmmoShopSpec, item_level: i32, featured: 
     let mv = bl2_non_weapon_monetary_value(lvl, spec.base_cost, 1.0);
     let subtitle = bl2_ammo_pack_description(spec.family, spec.amount, spec.is_grenade);
     VendorStockItem {
-        title: format!("{} (+{})", spec.name, spec.amount),
+        title: spec.name.to_string(),
         subtitle,
         rarity_name: "Common".to_string(),
         rarity_color: rarity_color_for_band("Common"),

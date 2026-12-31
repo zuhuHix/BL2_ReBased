@@ -2923,6 +2923,41 @@ pub(super) struct MayaRendererStyle {
     pub(super) rim_strength: f32,
 }
 
+/// Computes `(digistruct_cutoff_and_band, fresnel_rim, status_tint)` for the bottom-to-top
+/// New-U `Player_ReRez` materialization sweep at `feet_z` over `hero_height_uu` for normalized
+/// `progress` in `0.0..=1.0` (`14_real_rerez_at_station.png`, `14b_real_rerez_late.png`;
+/// **UNVERIFIED** host approximation).
+pub(super) fn rerez_digistruct_shader_params(
+    feet_z: f32,
+    hero_height_uu: f32,
+    progress: f32,
+) -> (Option<(f32, f32)>, [f32; 4], [f32; 4]) {
+    let p = if progress.is_finite() {
+        progress.clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let h = if hero_height_uu.is_finite() && hero_height_uu > 10.0 {
+        hero_height_uu
+    } else {
+        172.0
+    };
+    let digi = if p >= 0.96 || !feet_z.is_finite() {
+        None
+    } else {
+        let cutoff_z = feet_z + (0.20 + 0.94 * p) * h;
+        let band_uu = (26.0 * (1.0 - 0.50 * p)).clamp(8.0, 32.0);
+        Some((cutoff_z, band_uu))
+    };
+    let rim_strength = (0.85 * (1.0 - 0.55 * p)).clamp(0.15, 0.90);
+    let tint_strength = (0.38 * (1.0 - 0.85 * p)).clamp(0.0, 0.45);
+    (
+        digi,
+        [0.20, 0.78, 2.00, rim_strength],
+        [0.22, 0.76, 1.55, tint_strength],
+    )
+}
+
 pub(super) fn maya_renderer_style(hologram: bool) -> MayaRendererStyle {
     if hologram {
         MayaRendererStyle {
@@ -3928,7 +3963,10 @@ impl RerezMayaRenderer {
         };
         if matches!(self.state, RerezMayaState::Uninitialized) {
             if let Some(dir) = cooked {
-                match Self::load_with_style(device, queue, scene_format, dir, true) {
+                // Load real textured Siren body & head (`hologram = false`) so the bottom-to-top
+                // New-U digistruct sweep reveals authentic Maya below the glowing cyan scanline
+                // (`14_real_rerez_at_station.png`, `14b_real_rerez_late.png`; UNVERIFIED).
+                match Self::load_with_style(device, queue, scene_format, dir, false) {
                     Ok(loaded) => self.state = RerezMayaState::Ready(Box::new(loaded)),
                     Err(_) => self.state = RerezMayaState::Unavailable,
                 }
@@ -3966,19 +4004,29 @@ impl RerezMayaRenderer {
         {
             return;
         }
-        // Hologram mode strictly disables ground AO and podium contact shadow.
+        // Bottom-to-top New-U digistruct materialization sweep: early progress clips near boots
+        // (`14_real_rerez_at_station.png`), late progress reveals full textured Maya wrapped in a
+        // soft cyan Fresnel halo (`14b_real_rerez_late.png`; UNVERIFIED).
+        let (digi_params, rim_vec, tint_vec) =
+            rerez_digistruct_shader_params(feet_pos[2], loaded.hero_height_uu, vis.progress);
         loaded.body_gpu.set_foot_grounding(None);
+        loaded.body_gpu.set_rerez_digistruct(digi_params);
+        loaded.body_gpu.set_fresnel_rim(rim_vec);
+        loaded.body_gpu.set_status_tint(tint_vec);
         let mut rerez_lighting = *lighting;
         rerez_lighting.sky_upper = [
-            (rerez_lighting.sky_upper[0] * 0.45 + 0.06).min(1.4),
-            (rerez_lighting.sky_upper[1] * 0.45 + 0.36).min(1.4),
-            (rerez_lighting.sky_upper[2] * 0.45 + 0.68).min(1.4),
+            (rerez_lighting.sky_upper[0] * 0.65 + 0.08).min(1.4),
+            (rerez_lighting.sky_upper[1] * 0.65 + 0.28).min(1.4),
+            (rerez_lighting.sky_upper[2] * 0.65 + 0.52).min(1.4),
         ];
         loaded.body_gpu.set_view(queue, vp, &rerez_lighting);
         if let Some((_, head_palette, head_gpu)) = loaded.head.as_mut()
             && head_gpu.skin(queue, encoder, head_palette, &world_mat).is_ok()
         {
             head_gpu.set_foot_grounding(None);
+            head_gpu.set_rerez_digistruct(digi_params);
+            head_gpu.set_fresnel_rim(rim_vec);
+            head_gpu.set_status_tint(tint_vec);
             head_gpu.set_view(queue, vp, &rerez_lighting);
         }
         self.active_draw_target = Some(ActiveDrawTarget::Hologram);
@@ -5857,5 +5905,21 @@ mod tests {
         assert!(!renderer.is_contact_shadow_visible());
         assert!(renderer.lobby_contact_shadows().is_empty());
         assert!(renderer.active_contact_shadow().is_none());
+    }
+
+    #[test]
+    fn rerez_digistruct_shader_params_sweeps_bottom_to_top_and_clears_at_completion() {
+        let (early_digi, early_rim, early_tint) = rerez_digistruct_shader_params(3400.0, 172.0, 0.15);
+        let (late_digi, late_rim, late_tint) = rerez_digistruct_shader_params(3400.0, 172.0, 0.80);
+        let (done_digi, _, done_tint) = rerez_digistruct_shader_params(3400.0, 172.0, 1.0);
+
+        let (early_z, early_band) = early_digi.expect("early rerez must enable digistruct sweep");
+        let (late_z, late_band) = late_digi.expect("late rerez must keep digistruct sweep");
+        assert!(late_z > early_z, "cutoff Z must rise with progress ({early_z} -> {late_z})");
+        assert!(early_band >= late_band && late_band > 0.0);
+        assert!(early_rim[3] > late_rim[3]);
+        assert!(early_tint[3] > late_tint[3]);
+        assert!(done_digi.is_none(), "completed rerez must disable clip plane");
+        assert!(done_tint[3] < early_tint[3]);
     }
 }
