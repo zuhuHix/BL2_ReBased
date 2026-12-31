@@ -3060,7 +3060,23 @@ impl InventoryState {
                             .get(self.equipped_cursor - MAX_LOADOUT_SLOTS)
                             .and_then(Option::clone)
                     };
-                    (sel, None, None)
+                    let cmp = if self.compare_active {
+                        sel.as_ref().and_then(|s| {
+                            let matches_kind = |row: &InventoryItemCardView| match s.gear_slot {
+                                Some(gs) => row.gear_slot == Some(gs),
+                                None => row.gear_slot.is_none(),
+                            };
+                            backpack_rows
+                                .get(backpack_cursor)
+                                .filter(|row| matches_kind(row))
+                                .or_else(|| backpack_rows.iter().find(|row| matches_kind(row)))
+                                .or_else(|| backpack_rows.get(backpack_cursor))
+                                .cloned()
+                        })
+                    } else {
+                        None
+                    };
+                    (sel, cmp, None)
                 }
                 InventoryPanelFocus::Backpack => {
                     if selected_empty_backpack_slot {

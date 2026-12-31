@@ -2099,6 +2099,12 @@ pub struct Bl2SkillsDriver {
     displayed_progress: [Option<u32>; MAYA_TREE_COUNT],
     displayed_cell_states: BTreeMap<String, String>,
     displayed_cell_badges: BTreeMap<String, (bool, String)>,
+    /// Cells whose `Cell.SetState` recently transitioned: Ruffle AVM1 defers `gotoAndStop`
+    /// frame materialization until the next `player.advance(...)`, which instantiates the new
+    /// frame's `points` TextField with Flash's authoring `"12/12"` placeholder. Re-pushing the
+    /// cached badge across the next 2 settle ticks guarantees `"0/5"` / `"N/5"` wins cleanly.
+    pending_badge_repush: BTreeMap<String, (bool, String)>,
+    pending_badge_repush_passes: u8,
     displayed_cell_alphas: BTreeMap<String, u16>,
     displayed_action_state: Option<u8>,
     displayed_action_badge: Option<String>,
@@ -2144,6 +2150,8 @@ impl Bl2SkillsDriver {
             displayed_progress: [None; MAYA_TREE_COUNT],
             displayed_cell_states: BTreeMap::new(),
             displayed_cell_badges: BTreeMap::new(),
+            pending_badge_repush: BTreeMap::new(),
+            pending_badge_repush_passes: 0,
             displayed_cell_alphas: BTreeMap::new(),
             displayed_action_state: None,
             displayed_action_badge: None,
@@ -2235,6 +2243,8 @@ impl Bl2SkillsDriver {
         self.displayed_progress = [None; MAYA_TREE_COUNT];
         self.displayed_cell_states.clear();
         self.displayed_cell_badges.clear();
+        self.pending_badge_repush.clear();
+        self.pending_badge_repush_passes = 0;
         self.displayed_cell_alphas.clear();
         self.displayed_action_state = None;
         self.displayed_action_badge = None;
@@ -2438,8 +2448,32 @@ impl Bl2SkillsDriver {
             return Ok(true);
         }
 
-        // Settling an active tween (`TweenBranch` / `TweenZPos` / icon `loadMovie`).
+        // Settling an active tween (`TweenBranch` / `TweenZPos` / icon `loadMovie` / deferred
+        // `Cell.SetState` timeline frame materialization).
         if frame_advanced {
+            if self.pending_badge_repush_passes > 0 && !self.pending_badge_repush.is_empty() {
+                let pending: Vec<(String, bool, String)> = self
+                    .pending_badge_repush
+                    .iter()
+                    .map(|(cell, (overclocked, badge))| (cell.clone(), *overclocked, badge.clone()))
+                    .collect();
+                for (cell, overclocked, badge) in pending {
+                    self.set_bool(player, &format!("{cell}.overclocked._visible"), overclocked)?;
+                    if !badge.is_empty() {
+                        let colour = overclocked.then_some(SKILL_GRADE_BONUS_HEX);
+                        self.set_grade_text(player, &format!("{cell}.points"), &badge, colour)?;
+                    } else if !matches!(
+                        player.get_variable(self.movie, &format!("{cell}.points"))?,
+                        AsValue::Undefined
+                    ) {
+                        self.set_string(player, &format!("{cell}.points.htmlText"), "")?;
+                    }
+                }
+                self.pending_badge_repush_passes = self.pending_badge_repush_passes.saturating_sub(1);
+                if self.pending_badge_repush_passes == 0 {
+                    self.pending_badge_repush.clear();
+                }
+            }
             self.settle_frames_remaining = self.settle_frames_remaining.saturating_sub(1);
             if self.settle_frames_remaining == 0 {
                 // Guarantee CLIK `Tween` animations (which read wall-clock `getTimer()`) reach
@@ -2932,8 +2966,9 @@ impl Bl2SkillsDriver {
                 let state = cell_visual_state(node, open);
                 let is_disabled = !open && node.rank == 0;
                 let cell = Self::cell_path(branch_idx, node.tier, node.column);
-                if self.displayed_cell_states.get(&cell).map(String::as_str) != Some(state.as_str())
-                {
+                let cell_state_changed =
+                    self.displayed_cell_states.get(&cell).map(String::as_str) != Some(state.as_str());
+                if cell_state_changed {
                     self.invoke_raw(
                         player,
                         &format!("{cell}.SetState"),
@@ -2960,6 +2995,13 @@ impl Bl2SkillsDriver {
                     badge_text
                 };
                 let next_badge_key = (overclocked, target_badge);
+                if cell_state_changed {
+                    self.pending_badge_repush
+                        .insert(cell.clone(), next_badge_key.clone());
+                    self.pending_badge_repush_passes = 2;
+                } else {
+                    self.pending_badge_repush.remove(&cell);
+                }
                 if self.displayed_cell_badges.get(&cell) != Some(&next_badge_key) {
                     self.set_bool(player, &format!("{cell}.overclocked._visible"), overclocked)?;
                     if !next_badge_key.1.is_empty() {
@@ -2970,8 +3012,14 @@ impl Bl2SkillsDriver {
                             &next_badge_key.1,
                             colour,
                         )?;
-                    } else {
-                        // Clear any stale badge left behind when a tier re-locks after a respec.
+                    } else if !matches!(
+                        player.get_variable(self.movie, &format!("{cell}.points"))?,
+                        AsValue::Undefined
+                    ) {
+                        // Clear any stale badge left behind when a tier re-locks after a respec,
+                        // WITHOUT writing to a missing `{cell}.points` on frame `"disabled"` (which
+                        // in Ruffle AVM1 would auto-create a dummy Object that permanently shadows
+                        // the real Flash `points` TextField once `SetState("enabled")` runs).
                         self.set_string(player, &format!("{cell}.points.htmlText"), "")?;
                     }
                     self.displayed_cell_badges.insert(cell, next_badge_key);
@@ -3044,7 +3092,10 @@ impl Bl2SkillsDriver {
                     &target_action_badge,
                     None,
                 )?;
-            } else {
+            } else if !matches!(
+                player.get_variable(self.movie, &format!("{action_bg}.points"))?,
+                AsValue::Undefined
+            ) {
                 self.set_string(player, &format!("{action_bg}.points.htmlText"), "")?;
             }
             self.displayed_action_badge = Some(target_action_badge);
@@ -5002,7 +5053,7 @@ mod tests {
             )
             .unwrap();
         let mut driver = Bl2SkillsDriver::new(handle, &skill_bundle);
-        let skills = MayaSkillTreeState::from_skill_tree_bundle(&skill_bundle, 8);
+        let mut skills = MayaSkillTreeState::from_skill_tree_bundle(&skill_bundle, 8);
         for _ in 0..SKILLS_PREWARM_FRAMES {
             if driver.tick(&mut player, &skills, 1.0 / 30.0).unwrap() && !driver.needs_settle_frames()
             {
@@ -5013,6 +5064,29 @@ mod tests {
         assert!(
             !driver.needs_settle_frames(),
             "Skills driver must finish settling within SKILLS_PREWARM_FRAMES"
+        );
+        // Verify spending 1 point on Phaselock unlocks Tier-1 cells with live "0/5" badges
+        // (never shadowed by a dummy Object leaving Flash's "12/12" placeholder visible).
+        let spend_out = driver
+            .apply_input_and_sync(&mut player, &mut skills, SkillsInputAction::SpendPoint)
+            .unwrap();
+        assert_eq!(spend_out, SkillsNavOutcome::Spent { new_rank: 1 });
+        for _ in 0..4 {
+            let _ = driver.tick(&mut player, &skills, 1.0 / 30.0).unwrap();
+        }
+        assert_eq!(
+            player
+                .get_variable(handle, "skills.Tree2.SkillRow1.Cell1.points.text")
+                .unwrap(),
+            AsValue::String("0/5".to_string()),
+            "unlocked Tier-1 Cell1.points.text must be live '0/5' (not Flash '12/12')"
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "skills.ActiveAbility.BackgroundState.points.text")
+                .unwrap(),
+            AsValue::String("1/1".to_string()),
+            "ActiveAbility.BackgroundState.points.text must be '1/1'"
         );
         let ab = player
             .get_bounds_in(handle, "skills.ActiveAbility", "_root")
@@ -5028,5 +5102,53 @@ mod tests {
             .expect("DescriptionBkgd bounds must exist");
         assert!(ab.width() > 200.0 && ab.y_min < 200.0, "ActiveAbility drifted/shrunk: {ab:?}");
         assert!(bg.width() > 200.0 && bg.x_min < 500.0, "DescriptionBkgd drifted/shrunk: {bg:?}");
+    }
+
+    #[test]
+    fn wave6_set_state_repush_overwrites_flash_placeholder_12_of_12_after_advance() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let swf = build_synthetic_skills_status_menu_swf();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", swf))
+            .unwrap();
+        let mut driver = Bl2SkillsDriver::from_metadata(handle, SkillsMovieMetadata::synthetic_default());
+        let mut skills = MayaSkillTreeState::with_points(8);
+        for _ in 0..8 {
+            if driver.tick(&mut player, &skills, 1.0 / 30.0).unwrap() {
+                break;
+            }
+        }
+        assert!(driver.is_booted());
+
+        // Spend 1 point to unlock Phaselock -> Tier 1 cells transition "disabled" -> "enabled".
+        assert_eq!(
+            driver
+                .apply_input_and_sync(&mut player, &mut skills, SkillsInputAction::SpendPoint)
+                .unwrap(),
+            SkillsNavOutcome::Spent { new_rank: 1 }
+        );
+        // Simulate Ruffle AVM1 materializing the new "enabled" frame's `points` TextField with
+        // Flash's authoring "12/12" placeholder right after `SetState`.
+        player
+            .set_variable(
+                handle,
+                "skills.Tree1.SkillRow1.Cell1.points.htmlText",
+                AsValue::String("12/12".to_string()),
+            )
+            .unwrap();
+        // Next settle tick must re-push the live "0/5" badge over the "12/12" placeholder.
+        assert!(driver.tick(&mut player, &skills, 1.0 / 30.0).unwrap());
+        match player
+            .get_variable(handle, "skills.Tree1.SkillRow1.Cell1.points.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => {
+                assert!(
+                    s.contains("0/5") && !s.contains("12/12"),
+                    "settle re-push must replace Flash '12/12' placeholder with '0/5', got {s}"
+                );
+            }
+            other => panic!("expected String htmlText, got {other:?}"),
+        }
     }
 }

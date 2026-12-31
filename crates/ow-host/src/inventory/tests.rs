@@ -1718,3 +1718,38 @@ fn claptrap_secret_stash_four_slots_cross_character_transfer_and_zero_loss() {
     );
     assert_eq!(stash.used(), 1);
 }
+
+#[test]
+fn wave6_equipped_focus_compare_populates_matching_backpack_compare_card() {
+    let mut inv = InventoryState::new();
+    let eq_weapon = synth_weapon(
+        "Starter Pistol", "Vladof", WeaponFamily::Pistol, "Rare", 8, 200, 73.0, None, 0.22, 2.4, 29,
+    );
+    let bp_weapon = synth_weapon(
+        "Backpack Rifle", "Dahl", WeaponFamily::AssaultRifle, "Epic", 8, 350, 92.0, None, 0.15, 2.8, 34,
+    );
+    let loadout = PlayLoadout {
+        slots: vec![eq_weapon],
+        active: 0,
+    };
+    let _ = inv.add_weapon_to_backpack(bp_weapon).unwrap();
+    inv.open(Some(0));
+    assert_eq!(inv.focus, InventoryPanelFocus::Equipped);
+
+    inv.toggle_compare();
+    let view = inv
+        .build_view_arc(Some(&loadout), 1000, 0, 8, &[100; 6], &[200; 6], 1)
+        .expect("open inventory overlay view");
+    assert!(view.compare_active, "compare_active must stay true on Equipped focus");
+    let sel = view.selected_card.as_ref().expect("equipped selected card");
+    let cmp = view
+        .compare_card
+        .as_ref()
+        .expect("Equipped-focus compare must pair against a compatible Backpack card");
+    assert_eq!(sel.title, "Vladof Starter Pistol");
+    assert_eq!(cmp.title, "Dahl Backpack Rifle");
+    assert!(
+        sel.stats.iter().any(|s| s.compare != CompareArrow::None),
+        "selected equipped card should carry per-stat compare deltas against the paired backpack weapon"
+    );
+}

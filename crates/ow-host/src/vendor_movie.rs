@@ -3662,6 +3662,26 @@ pub fn format_vendor_row_html_with_archetype(
     }
 }
 
+/// Strips internal `VendorSellEntry` row tags (`[BP] `, `[BP/JUNK] `, `[BP/FAV] `, `[1] `..`[4] `)
+/// before rendering the item title onto the BL2 Vendor `ItemCard` (`SetTitle`), so the Sell tab
+/// shows clean weapon/gear titles matching real Borderlands 2.
+pub fn strip_vendor_sell_row_prefix(title: &str) -> &str {
+    for tag in [
+        "[BP/JUNK] ",
+        "[BP/FAV] ",
+        "[BP] ",
+        "[1] ",
+        "[2] ",
+        "[3] ",
+        "[4] ",
+    ] {
+        if let Some(rest) = title.strip_prefix(tag) {
+            return rest;
+        }
+    }
+    title
+}
+
 fn format_card_font(html_body: &str, size: u32, tint: u32) -> String {
     format!(
         "<font face=\"$WillowBody\" size=\"{size}\" color=\"#{:06x}\">{html_body}</font>",
@@ -6063,12 +6083,13 @@ impl Bl2VendorMovieDriver {
             .filter(|e| !e.is_empty() && e != "none")
             .unwrap_or_else(|| "none".to_string());
 
+        let display_title = strip_vendor_sell_row_prefix(&item.title);
         let _ = self.invoke_raw(
             player,
             &format!("{card}.SetTitle"),
             &[
                 AsValue::String(manufacturer.clone()),
-                AsValue::String(escape_flash_html(&item.title)),
+                AsValue::String(escape_flash_html(display_title)),
                 AsValue::Number(f64::from(color_hex)),
                 AsValue::String(icon_frame.clone().unwrap_or_else(|| "none".to_string())),
                 AsValue::String(element_icon.clone()),
@@ -9169,6 +9190,34 @@ mod tests {
             driver.avm_calls_total(),
             calls_sell_idle,
             "countdown tick while IOTD is hidden must issue strictly 0 AVM1 calls"
+        );
+    }
+
+    #[test]
+    fn wave6_strip_vendor_sell_row_prefix_cleans_bp_and_slot_tags() {
+        assert_eq!(
+            strip_vendor_sell_row_prefix("[BP] Synth Operational Sniper"),
+            "Synth Operational Sniper"
+        );
+        assert_eq!(
+            strip_vendor_sell_row_prefix("[BP/JUNK] Synth Rustic Repeater"),
+            "Synth Rustic Repeater"
+        );
+        assert_eq!(
+            strip_vendor_sell_row_prefix("[BP/FAV] Synth Fav Shield"),
+            "Synth Fav Shield"
+        );
+        assert_eq!(
+            strip_vendor_sell_row_prefix("[1] Synth Equipped Pistol"),
+            "Synth Equipped Pistol"
+        );
+        assert_eq!(
+            strip_vendor_sell_row_prefix("[4] Synth Slot Four"),
+            "Synth Slot Four"
+        );
+        assert_eq!(
+            strip_vendor_sell_row_prefix("Plain Item Title"),
+            "Plain Item Title"
         );
     }
 }
