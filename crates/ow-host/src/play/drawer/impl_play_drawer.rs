@@ -6116,6 +6116,8 @@ impl PlayDrawer {
                 if ui
                     .as_ref()
                     .is_some_and(WindowedUiLayer::is_bl2_minimap_ready)
+                    && !boss_card_active
+                    && self.hud_booted
                     && let Some(ref mm) = self.minimap
                     && mm.visible
                 {
@@ -6654,6 +6656,8 @@ impl PlayDrawer {
                 .as_ref()
                 .is_some_and(WindowedUiLayer::is_bl2_minimap_ready);
             if !bl2_minimap_ready
+                && !boss_card_active
+                && self.hud_booted
                 && let Some(ref mm) = self.minimap
             {
                 wd3.push_minimap(size, mm);

@@ -3622,8 +3622,12 @@ impl EarlyCampaignController {
                         forward_dot > 0.0
                             || matches!((ct_to_goal, pl_to_goal), (Some(c), Some(p)) if p < c)
                     });
+                let in_shelter_entry = self.mode == MapMode::Chapter1Glacial
+                    && self.claptrap_opened_front_door
+                    && matches!(self.glacial_escort_stage, GlacialEscortStage::ShelterStage);
                 let player_too_far = is_claptrap
                     && !is_ambient_patrol
+                    && !in_shelter_entry
                     && !actor.move_waypoints_uu.is_empty()
                     && !player_is_ahead_of_claptrap
                     && player_dist_uu.is_some_and(|d| d > open_leash)

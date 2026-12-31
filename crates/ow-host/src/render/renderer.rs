@@ -4295,9 +4295,10 @@ impl SceneRenderer {
             sky_brightness_override: eff_lighting.fog.sky_brightness_override,
             cloud_brightness_override: eff_lighting.fog.sky_cloud_brightness_override,
             cloud_cap_opacity_override: eff_lighting.fog.sky_cloud_cap_opacity_override,
-            sun_spot_brightness_override: (eff_lighting.fog.sky_sun_spot_brightness.is_finite()
-                && eff_lighting.fog.sky_sun_spot_brightness > 0.0)
-                .then_some(eff_lighting.fog.sky_sun_spot_brightness),
+            sun_spot_brightness_override: eff_lighting
+                .fog
+                .sky_sun_spot_brightness_override
+                .filter(|v| v.is_finite() && *v > 0.0),
             enable_aurora_override: eff_lighting.fog.enable_aurora_override,
             sky_horizon_color_multiplier_override: eff_lighting
                 .fog

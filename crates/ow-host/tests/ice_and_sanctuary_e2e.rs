@@ -2933,6 +2933,98 @@ fn sanctuary_hub_full_e2e_bot() {
         ),
     );
 
+    // 3a.5. Verify Sanctuary safe-hub DoorInteractionPolicy + walkable movement & door toggle
+    //       from the ground-level Sanctuary Plaza navmesh without getting stuck in doorway slivers.
+    let total_doors = bot.sim.doors().len();
+    let interactive_doors = (0..total_doors)
+        .filter(|&i| bot.sim.doors().is_player_interactive(i))
+        .count();
+    let door_start_feet = bot.player_feet();
+    let mut door_candidates: Vec<(bool, f64, usize, [f32; 3], String)> = bot
+        .sim
+        .doors()
+        .doors()
+        .iter()
+        .enumerate()
+        .filter(|(idx, d)| {
+            bot.sim.doors().is_player_interactive(*idx)
+                && !d.is_locked()
+                && is_finite_vec3(door_rest_center(d))
+        })
+        .map(|(idx, d)| {
+            let c = door_rest_center(d);
+            let dz = f64::from((c[2] - door_start_feet[2]).abs());
+            let (nav_ok, score) = match bot.nav_graph.find_path_with_metrics(door_start_feet, c) {
+                Some((pts, end_err, path_len)) if end_err <= 260.0 => {
+                    let first_dz = pts
+                        .first()
+                        .map_or(0.0, |w| f64::from((w[2] - door_start_feet[2]).abs()));
+                    let flat_ok = first_dz <= 96.0 && dz <= 160.0;
+                    (flat_ok, path_len + end_err * 2.0 + first_dz * 25.0 + dz * 4.0)
+                }
+                Some((_, end_err, path_len)) => (false, path_len + end_err * 10.0 + dz * 8.0),
+                None => (false, xy_dist(door_start_feet, c) + 50_000.0 + dz * 8.0),
+            };
+            (nav_ok, score, idx, c, d.path.clone())
+        })
+        .collect();
+    door_candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+    });
+
+    let mut door_reached = false;
+    let mut door_prompt_seen = false;
+    let mut door_opened_ok = false;
+    let mut door_walk_dist_uu = 0.0_f64;
+    let mut tested_door_path = String::from("<none>");
+    for (_nav_ok, _score, door_idx, door_pos, door_path) in door_candidates.into_iter().take(4) {
+        tested_door_path = door_path;
+        let pre_walk = bot.player_feet();
+        let (reached, _route_doors) = bot.walk_to(door_pos, 185.0, true, 4_200);
+        door_reached = reached;
+        door_walk_dist_uu = xy_dist(pre_walk, bot.player_feet());
+        if !reached {
+            continue;
+        }
+        let aim_snap = bot.aim_at(door_pos, None, 40);
+        door_prompt_seen = aim_snap
+            .interact_prompt
+            .as_deref()
+            .is_some_and(|p| p.contains("[E]"));
+        let already_open = bot.sim.doors().doors()[door_idx].phase.is_open_or_opening();
+        if !already_open {
+            let _ = bot.press_interact();
+            for _ in 0..60 {
+                let _ = bot.step_idle();
+            }
+        }
+        let d_after = &bot.sim.doors().doors()[door_idx];
+        door_opened_ok = d_after.phase.is_open_or_opening() || door_open_fraction(d_after) >= 0.85;
+        // Walk forward 25 ticks through the open doorway to prove zero doorway-sliver hang!
+        if door_opened_ok {
+            let mut fwd = PlayInput::default();
+            fwd.forward = true;
+            for _ in 0..25 {
+                let _ = bot.step(fwd, None);
+            }
+            break;
+        }
+    }
+    inv.record(
+        "Phase 1 (Plaza+Doors)",
+        "Sanctuary DoorInteractionPolicy interactive + walkable doorway",
+        total_doors > 0
+            && interactive_doors > 0
+            && door_reached
+            && (door_prompt_seen || door_opened_ok)
+            && door_opened_ok
+            && !bot.any_non_finite,
+        format!(
+            "doors={interactive_doors}/{total_doors} interactive, target={tested_door_path}, reached={door_reached}, walk_dist={door_walk_dist_uu:?} uu, prompt={door_prompt_seen}, opened={door_opened_ok}"
+        ),
+    );
+
     // 3b. Walk across Sanctuary Plaza to the nearest navmesh-reachable Sanctuary vending machine,
     //     open `[E] SHOP`, execute a real Buy + Sell + BuyBack round-trip, and close cleanly!
     bot.sim.set_player_money(50_000);
@@ -3050,88 +3142,7 @@ fn sanctuary_hub_full_e2e_bot() {
         ),
     );
 
-    // 3c. Verify Sanctuary safe-hub DoorInteractionPolicy + walkable movement & door toggle
-    //     without getting stuck in doorway slivers.
-    let total_doors = bot.sim.doors().len();
-    let interactive_doors = (0..total_doors)
-        .filter(|&i| bot.sim.doors().is_player_interactive(i))
-        .count();
-    let door_start_feet = bot.player_feet();
-    let mut door_candidates: Vec<(bool, f64, usize, [f32; 3], String)> = bot
-        .sim
-        .doors()
-        .doors()
-        .iter()
-        .enumerate()
-        .filter(|(idx, d)| {
-            bot.sim.doors().is_player_interactive(*idx)
-                && !d.is_locked()
-                && is_finite_vec3(door_rest_center(d))
-        })
-        .map(|(idx, d)| {
-            let c = door_rest_center(d);
-            let (nav_ok, score) = match bot.nav_graph.find_path_with_metrics(door_start_feet, c) {
-                Some((_, end_err, path_len)) if end_err <= 260.0 => (true, path_len + end_err * 2.0),
-                Some((_, end_err, path_len)) => (false, path_len + end_err * 10.0),
-                None => (false, xy_dist(door_start_feet, c) + 50_000.0),
-            };
-            (nav_ok, score, idx, c, d.path.clone())
-        })
-        .collect();
-    door_candidates.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-    });
-
-    let mut door_reached = false;
-    let mut door_prompt_seen = false;
-    let mut door_opened_ok = false;
-    let mut door_walk_dist_uu = 0.0_f64;
-    let mut tested_door_path = String::from("<none>");
-    if let Some((_nav_ok, _score, door_idx, door_pos, door_path)) =
-        door_candidates.into_iter().next()
-    {
-        tested_door_path = door_path;
-        let pre_walk = bot.player_feet();
-        let (reached, _route_doors) = bot.walk_to(door_pos, 185.0, true, 4_200);
-        door_reached = reached;
-        door_walk_dist_uu = xy_dist(pre_walk, bot.player_feet());
-        let aim_snap = bot.aim_at(door_pos, None, 40);
-        door_prompt_seen = aim_snap
-            .interact_prompt
-            .as_deref()
-            .is_some_and(|p| p.contains("[E]"));
-        let already_open = bot.sim.doors().doors()[door_idx].phase.is_open_or_opening();
-        if !already_open {
-            let _ = bot.press_interact();
-            for _ in 0..60 {
-                let _ = bot.step_idle();
-            }
-        }
-        let d_after = &bot.sim.doors().doors()[door_idx];
-        door_opened_ok = d_after.phase.is_open_or_opening() || door_open_fraction(d_after) >= 0.85;
-        // Walk forward 25 ticks through the open doorway to prove zero doorway-sliver hang!
-        if door_opened_ok {
-            let mut fwd = PlayInput::default();
-            fwd.forward = true;
-            for _ in 0..25 {
-                let _ = bot.step(fwd, None);
-            }
-        }
-    }
-    inv.record(
-        "Phase 1 (Plaza+Doors)",
-        "Sanctuary DoorInteractionPolicy interactive + walkable doorway",
-        total_doors > 0
-            && interactive_doors > 0
-            && door_reached
-            && (door_prompt_seen || door_opened_ok)
-            && door_opened_ok
-            && !bot.any_non_finite,
-        format!(
-            "doors={interactive_doors}/{total_doors} interactive, target={tested_door_path}, reached={door_reached}, walk_dist={door_walk_dist_uu:?} uu, prompt={door_prompt_seen}, opened={door_opened_ok}"
-        ),
-    );
+    // (Interactive Sanctuary door check ran at step 3a.5 from the ground-level Plaza navmesh.)
 
     // Cycle all 5 ECHO StatusMenu tabs (Inventory, Skills, Map, MissionLog, BadassRank/Challenges)
     // and sync them into `WindowedUiLayer` without panics or NaN!

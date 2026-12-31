@@ -3273,6 +3273,8 @@ impl Drawer for PlayDrawer {
                             .collect();
                     }
                     if ui.is_bl2_minimap_ready()
+                        && !boss_card_active
+                        && self.hud_booted
                         && let Some(ref mm) = self.minimap
                         && mm.visible
                     {
@@ -3583,7 +3585,7 @@ impl Drawer for PlayDrawer {
                         || !w17_skill_buffs.is_empty()
                         || w17_xp_pulse.is_active());
                 if has_wd3_scope
-                    || (!bl2_minimap_ready && self.hud_booted && self.minimap.is_some())
+                    || (!bl2_minimap_ready && !boss_card_active && self.hud_booted && self.minimap.is_some())
                     || self.hitmarker.is_some()
                     || !self.directional_damage.is_empty()
                     || !self.xp_popups.is_empty()
@@ -3617,6 +3619,7 @@ impl Drawer for PlayDrawer {
                         wd3.push_scope_overlay(size, scope);
                     }
                     if !bl2_minimap_ready
+                        && !boss_card_active
                         && self.hud_booted
                         && let Some(ref mm) = self.minimap
                     {

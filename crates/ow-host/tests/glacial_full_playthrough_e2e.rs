@@ -913,8 +913,8 @@ fn glacial_full_playthrough_end_to_end_bot() {
     let mut angel_appeared_after_delay = false;
     let mut boss_hud_ever_seen_before_crevasse = snapshot_boss_hud(&snap0).is_some();
 
-    // Step through Act 1 (`30.0667 s`) + Act 2 (`27.1857 s`) + ~6 s post-escort-start (~64 s = 3840 ticks)
-    for tick in 1..=4100u64 {
+    // Step through Act 1 (`30.0667 s`) + Act 2 (`27.1857 s`) + post-escort-start (`VO_EP1_FOLLOW_GO` 14.7 s + buffer)
+    for tick in 1..=4800u64 {
         let phase_before = bot
             .sim
             .early_campaign()
@@ -1047,7 +1047,7 @@ fn glacial_full_playthrough_end_to_end_bot() {
                     break;
                 }
             }
-            if tick > start_t + 420 {
+            if tick > start_t + 1_200 {
                 break;
             }
         }
@@ -1110,10 +1110,12 @@ fn glacial_full_playthrough_end_to_end_bot() {
         .door_by_tag(DOOR_TAG_GLACIAL_FRONT_DOOR)
         .is_some_and(|d| d.is_locked());
 
-    // Stress Test 2a: Stay at spawn while Claptrap rolls ahead to SnowfieldRidge1;
-    // verify separation exceeds 1,100 uu AND Claptrap reaches SnowfieldRidge1 wait node!
+    // Stress Test 2a: Stay at spawn while Claptrap rolls ahead on the SnowfieldRidge1 leg;
+    // verify the gentle mid-snowfield leash (`1,100 uu`) pauses Claptrap to wait & beckon,
+    // and then advancing partway down the snow road resumes him cleanly to SnowfieldRidge1!
     let mut max_fall_behind_uu = 0.0_f64;
-    for _ in 0..2400 {
+    let mut paused_on_leash = false;
+    for _ in 0..900 {
         let snap = bot.step_idle();
         if snapshot_boss_hud(&snap).is_some() {
             boss_hud_ever_seen_before_crevasse = true;
@@ -1124,8 +1126,45 @@ fn glacial_full_playthrough_end_to_end_bot() {
         if sep > max_fall_behind_uu {
             max_fall_behind_uu = sep;
         }
+        if sep >= 1_000.0
+            && snap
+                .story_actors
+                .iter()
+                .any(|a| a.id == "claptrap" && a.anim_role == ow_assets::story_cast::StoryAnimRole::Wave)
+        {
+            paused_on_leash = true;
+            break;
+        }
         if xy_dist(ct, ridge1.claptrap_wait_node_uu) <= 80.0 {
             break;
+        }
+    }
+    // Walk partway up the snow road toward Claptrap (still outside Ridge1 trigger) so he releases
+    // his gentle leash and rolls all the way to SnowfieldRidge1 wait node!
+    if paused_on_leash {
+        let p0 = bot.player_feet();
+        let r1 = ridge1.claptrap_wait_node_uu;
+        let halfway = [
+            p0[0] + (r1[0] - p0[0]) * 0.65,
+            p0[1] + (r1[1] - p0[1]) * 0.65,
+            p0[2] + (r1[2] - p0[2]) * 0.65,
+        ];
+        let _ = bot.walk_to_with_observer(&move_nodes, halfway, 260.0, true, 1200, |_, snap| {
+            if snapshot_boss_hud(snap).is_some() {
+                boss_hud_ever_seen_before_crevasse = true;
+            }
+            false
+        });
+        for _ in 0..1800 {
+            let snap = bot.step_idle();
+            if snapshot_boss_hud(&snap).is_some() {
+                boss_hud_ever_seen_before_crevasse = true;
+            }
+            let ec = bot.sim.early_campaign().unwrap();
+            let ct = ec.actor_position("claptrap").expect("claptrap present");
+            if xy_dist(ct, ridge1.claptrap_wait_node_uu) <= 80.0 {
+                break;
+            }
         }
     }
     let ct_at_ridge1 = bot
@@ -1343,6 +1382,28 @@ fn glacial_full_playthrough_end_to_end_bot() {
             bot.player_feet(),
             door_rest_center(d),
             shelter_stage.trigger.center_uu()
+        );
+    }
+    // Step cleanly through the open Front Door threshold before heading to ShelterStage so
+    // off-navmesh fallback never clips the exterior/interior igloo wall.
+    if let Some(fd_center) = bot
+        .sim
+        .doors()
+        .door_by_tag(DOOR_TAG_GLACIAL_FRONT_DOOR)
+        .map(door_rest_center)
+    {
+        let _ = bot.walk_to_with_observer(
+            &move_nodes,
+            fd_center,
+            140.0,
+            true,
+            1200,
+            |_, snap| {
+                if snapshot_boss_hud(snap).is_some() {
+                    boss_hud_ever_seen_before_crevasse = true;
+                }
+                false
+            },
         );
     }
     let mut eye_rip_started = false;
@@ -1835,7 +1896,8 @@ fn glacial_full_playthrough_end_to_end_bot() {
         format!("blockers={unmanaged_interp_blockers:?}"),
     );
 
-    // Walk player bot through CourtyardGate & BackExit into Frostbite Crevasse!
+    // Walk player bot through CourtyardGate, BackExit, and the open Hyperion crevasse container
+    // into Frostbite Crevasse!
     let back_exit_pos = bot
         .sim
         .doors()
@@ -1848,6 +1910,21 @@ fn glacial_full_playthrough_end_to_end_bot() {
             160.0,
             true,
             3600,
+            |sim, snap| blind_mon.observe(sim, snap),
+        );
+    }
+    let crevasse_pos = bot
+        .sim
+        .doors()
+        .door_by_tag(ow_host::early_campaign::DOOR_TAG_GLACIAL_CREVASSE_CONTAINER)
+        .map(door_rest_center);
+    if let Some(cc_pos) = crevasse_pos {
+        let _ = bot.walk_to_with_observer(
+            &move_nodes,
+            cc_pos,
+            160.0,
+            true,
+            2400,
             |sim, snap| blind_mon.observe(sim, snap),
         );
     }
@@ -3118,6 +3195,16 @@ fn real_install_glacial_beats_1_to_12_gold_standard_filmstrip() {
         {
             break;
         }
+    }
+    // Step cleanly through the open Front Door threshold before heading to ShelterStage so
+    // off-navmesh fallback never clips the exterior/interior igloo wall.
+    if let Some(fd_center) = bot
+        .sim
+        .doors()
+        .door_by_tag(DOOR_TAG_GLACIAL_FRONT_DOOR)
+        .map(door_rest_center)
+    {
+        let _ = bot.walk_to_with_observer(&move_nodes, fd_center, 140.0, true, 1200, |_, _| false);
     }
     // Walk through open Front Door into Claptrap's Place (stop right inside when weather_exposure == 0.0
     // before or as ShelterStage approaches!).

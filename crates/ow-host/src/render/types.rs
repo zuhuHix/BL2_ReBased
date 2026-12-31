@@ -1151,11 +1151,9 @@ pub(super) fn globals_bytes_full(
     let sky_mat_params = [
         fog.sky_brightness_override.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
         fog.sky_cloud_brightness_override.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(-1.0),
-        if fog.sky_sun_spot_brightness.is_finite() && fog.sky_sun_spot_brightness > 0.0 {
-            fog.sky_sun_spot_brightness
-        } else {
-            2.0
-        },
+        fog.sky_sun_spot_brightness_override
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(2.0),
         fog.sky_cloud_cap_opacity_override.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(0.0),
     ];
     let cam_fwd_ctrl = [fwd[0], fwd[1], fwd[2], if has_borealis_mesh { 1.0 } else { 0.0 }];
@@ -1527,8 +1525,10 @@ pub struct FogParams {
     pub(crate) sky_brightness_override: Option<f32>,
     /// Optional Matinee `Mat_SkyTimeOfDay_Master` `p_CouldBrightness` override.
     pub(crate) sky_cloud_brightness_override: Option<f32>,
-    /// Matinee `Mat_SkyTimeOfDay_Master` `Sun_spot_brightness` (default `2.0`).
-    pub(crate) sky_sun_spot_brightness: f32,
+    /// Optional Matinee `Mat_SkyTimeOfDay_Master` `Sun_spot_brightness` override (`None` keeps the
+    /// cooked sky material instance scalar, e.g. `50.0` on `SouthernShelf_P`/`Sanctuary_P` or
+    /// `62.5` on `Glacial_P`).
+    pub(crate) sky_sun_spot_brightness_override: Option<f32>,
     /// Optional Matinee `Mat_SkyTimeOfDay_Master` `cloud_cap_opacity` override.
     pub(crate) sky_cloud_cap_opacity_override: Option<f32>,
     /// Optional Matinee `Master_ArauraBorealis` `p_EnableAurara` override.
@@ -1999,7 +1999,7 @@ impl FogParams {
             sdf_shadow_params: [-0.45, 10.0, 2.0],
             sky_brightness_override: None,
             sky_cloud_brightness_override: None,
-            sky_sun_spot_brightness: 2.0,
+            sky_sun_spot_brightness_override: None,
             sky_cloud_cap_opacity_override: None,
             enable_aurora_override: None,
             sky_horizon_color_multiplier_override: None,
@@ -2286,7 +2286,7 @@ impl FogParams {
             sdf_shadow_params,
             sky_brightness_override: self.sky_brightness_override.filter(|v| v.is_finite() && *v > 0.0),
             sky_cloud_brightness_override: self.sky_cloud_brightness_override.filter(|v| v.is_finite() && *v >= 0.0),
-            sky_sun_spot_brightness: if self.sky_sun_spot_brightness.is_finite() && self.sky_sun_spot_brightness > 0.0 { self.sky_sun_spot_brightness } else { 2.0 },
+            sky_sun_spot_brightness_override: self.sky_sun_spot_brightness_override.filter(|v| v.is_finite() && *v > 0.0),
             sky_cloud_cap_opacity_override: self.sky_cloud_cap_opacity_override.filter(|v| v.is_finite() && *v > 0.0),
             enable_aurora_override: self.enable_aurora_override.filter(|v| v.is_finite() && *v >= 0.0),
             sky_horizon_color_multiplier_override: self
@@ -2512,8 +2512,8 @@ impl Lighting {
         if fog.sky_cloud_brightness_override.is_none() {
             fog.sky_cloud_brightness_override = self.fog.sky_cloud_brightness_override;
         }
-        if (fog.sky_sun_spot_brightness - 2.0).abs() < 1e-6 {
-            fog.sky_sun_spot_brightness = self.fog.sky_sun_spot_brightness;
+        if fog.sky_sun_spot_brightness_override.is_none() {
+            fog.sky_sun_spot_brightness_override = self.fog.sky_sun_spot_brightness_override;
         }
         if fog.sky_cloud_cap_opacity_override.is_none() {
             fog.sky_cloud_cap_opacity_override = self.fog.sky_cloud_cap_opacity_override;
@@ -2673,9 +2673,7 @@ impl Lighting {
             fog.sky_brightness_override = sm.sky_brightness;
             fog.sky_cloud_brightness_override = sm.cloud_brightness;
             fog.sky_cloud_cap_opacity_override = sm.cloud_cap_opacity;
-            if let Some(spot) = sm.sun_spot_brightness {
-                fog.sky_sun_spot_brightness = spot;
-            }
+            fog.sky_sun_spot_brightness_override = sm.sun_spot_brightness;
             if let Some(tod) = sm.sky_time_of_day {
                 fog.sky_time_of_day = Some(tod);
             }
@@ -2771,7 +2769,7 @@ impl Lighting {
         fog.raw_sky = Some((raw_upper, raw_lower));
         fog.sky_brightness_override = self.fog.sky_brightness_override;
         fog.sky_cloud_brightness_override = self.fog.sky_cloud_brightness_override;
-        fog.sky_sun_spot_brightness = self.fog.sky_sun_spot_brightness;
+        fog.sky_sun_spot_brightness_override = self.fog.sky_sun_spot_brightness_override;
         fog.sky_cloud_cap_opacity_override = self.fog.sky_cloud_cap_opacity_override;
         fog.enable_aurora_override = self.fog.enable_aurora_override;
         fog.sky_horizon_color_multiplier_override = self.fog.sky_horizon_color_multiplier_override;
