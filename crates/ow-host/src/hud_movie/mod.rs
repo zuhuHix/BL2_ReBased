@@ -408,19 +408,43 @@ pub const P1_INIT_CYAN_BAR_BOTTOM_Y: f64 = 518.0;
 /// Top edge of the bottom-center XP bar (`x = 440..573, y = 661..670`; **UNVERIFIED**).
 pub const HUD_XP_BAR_TOP_Y: f64 = 661.0;
 
+/// Bottom-aligned baseline (`1280x720` stage px) for dialogue subtitles during active Fight For
+/// Your Life (`Downed` / `BleedingOut` / `Respawning`), placing subtitles cleanly ABOVE
+/// `p1.ffyl`'s red skull and `"FIGHT FOR YOUR LIFE!"` bar (`y ~ 472..575`) while staying strictly
+/// clear of `Hud3dWarp`'s bottom-corner warp regions (`y > 580`) and below the center crosshair
+/// (`y = 360`; `w11_02_death_cam_end.png`; **UNVERIFIED** host layout).
+pub const SUBTITLE_FFYL_BOTTOM_Y: f64 = 464.0;
+/// Minimum top Y ceiling (`1280x720` stage px) for FFYL-shifted subtitles (cleanly below the
+/// center crosshair at `y = 360`; **UNVERIFIED** host layout).
+pub const SUBTITLE_FFYL_MIN_TOP_Y: f64 = 396.0;
+
 /// Computes the bottom-aligned Y coordinate (`1280x720` stage px) for a subtitle block of measured
 /// `textHeight`, keeping 1-line subtitles at `546.0` (28 px below `p1.init`) while growing upward
 /// cleanly below `p1.init` (`>= SUBTITLE_MIN_TOP_Y = 526.0 > 518.0`) and strictly above
 /// `HUD_XP_BAR_TOP_Y = 661.0` (**UNVERIFIED** fitted host calibration).
 pub fn subtitle_box_y_for_text_height(text_height_px: f64) -> f64 {
+    subtitle_box_y_for_text_height_ffyl(text_height_px, false)
+}
+
+/// FFYL-aware variant of [`subtitle_box_y_for_text_height`]: identical when `ffyl_active == false`,
+/// and anchored to [`SUBTITLE_FFYL_BOTTOM_Y`] (`464.0`) during active FFYL so subtitles stay flat
+/// (outside `Hud3dWarp` bottom corners) and never collide with `p1.ffyl`'s skull or `"FIGHT FOR
+/// YOUR LIFE!"` bar (**UNVERIFIED** host layout).
+pub fn subtitle_box_y_for_text_height_ffyl(text_height_px: f64, ffyl_active: bool) -> f64 {
     let h = if text_height_px.is_finite() && text_height_px > 0.0 {
         text_height_px
     } else {
         SUBTITLE_SINGLE_LINE_HEIGHT_PX
     };
-    (SUBTITLE_BOTTOM_Y - h)
-        .min(HUD_XP_BAR_TOP_Y - h - 4.0)
-        .max(SUBTITLE_MIN_TOP_Y)
+    if ffyl_active {
+        (SUBTITLE_FFYL_BOTTOM_Y - h)
+            .min(SUBTITLE_FFYL_BOTTOM_Y)
+            .max(SUBTITLE_FFYL_MIN_TOP_Y)
+    } else {
+        (SUBTITLE_BOTTOM_Y - h)
+            .min(HUD_XP_BAR_TOP_Y - h - 4.0)
+            .max(SUBTITLE_MIN_TOP_Y)
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ pure formulas
@@ -4809,6 +4833,7 @@ struct AppliedHudCache {
     mission_fanfare: Option<Option<AppliedMissionFanfare>>,
     hud_bootup: Option<AppliedHudBootup>,
     dialog_subtitle: Option<Option<(String, String)>>,
+    subtitle_ffyl_active: Option<bool>,
     subtitle_fields_created: bool,
     subtitle_fields_failed: bool,
     hud_booted: Option<bool>,

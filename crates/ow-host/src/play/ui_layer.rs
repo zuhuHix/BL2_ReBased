@@ -8147,9 +8147,15 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
     ) -> Result<bool, String> {
         if pause_options_open
             && let Some(opts) = pause_options_menu
-            && self.encode_options(device, queue, encoder, target, size, opts)?
         {
-            return Ok(true);
+            if let (Some(compositor), Some((_, _, backdrop_bg))) =
+                (self.compositor.as_mut(), self.cached_pause_backdrop.as_ref())
+            {
+                compositor.encode_cached_layers(encoder, target, &[(backdrop_bg, false)]);
+            }
+            if self.encode_options(device, queue, encoder, target, size, opts)? {
+                return Ok(true);
+            }
         }
         self.encode_pause(device, queue, encoder, target, size, pause_state)
     }

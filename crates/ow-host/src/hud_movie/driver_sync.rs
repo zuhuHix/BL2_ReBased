@@ -620,6 +620,7 @@ impl Bl2HudDriver {
         player: &mut RuffleMoviePlayer,
         subtitle: Option<&(String, String)>,
         duration_hint: Option<f32>,
+        ffyl_active: bool,
     ) -> Result<(), MovieError> {
         const SUB_SHADOW_NAME: &str = "__ow_sub_shadow";
         const SUB_OUTLINE_EXTRA: [(&str, f64, f64, f64); 7] = [
@@ -692,7 +693,9 @@ impl Bl2HudDriver {
             .as_ref()
             .and_then(|active| active.current_page_text().map(|p| (key.0.clone(), p.to_string())));
 
-        if self.last.dialog_subtitle.as_ref() == Some(&desired_rendered) {
+        if self.last.dialog_subtitle.as_ref() == Some(&desired_rendered)
+            && self.last.subtitle_ffyl_active == Some(ffyl_active)
+        {
             return Ok(());
         }
 
@@ -833,7 +836,7 @@ impl Bl2HudDriver {
         // `_y`, and `_width` because AVM1 `createTextField` truncates fractional coordinates to
         // integers whereas `_x`/`_y` preserve exact 1/20-px twips and locking `_width` prevents
         // Ruffle from ever expanding a TextField past `x = 1090`.
-        let box_y = subtitle_box_y_for_text_height(measured_text_h);
+        let box_y = subtitle_box_y_for_text_height_ffyl(measured_text_h, ffyl_active);
         let _ = self.set_number(player, &format!("{SUB_FG_NAME}._x"), SUBTITLE_BOX_X);
         let _ = self.set_number(player, &format!("{SUB_FG_NAME}._y"), box_y);
         let _ = self.set_number(player, &format!("{SUB_FG_NAME}._width"), SUBTITLE_BOX_W);
@@ -857,6 +860,7 @@ impl Bl2HudDriver {
         self.set_bool(player, &format!("{SUB_SHADOW_NAME}._visible"), true)?;
         self.set_bool(player, &format!("{SUB_FG_NAME}._visible"), true)?;
         self.last.dialog_subtitle = Some(Some((key.0, rendered_page)));
+        self.last.subtitle_ffyl_active = Some(ffyl_active);
         Ok(())
     }
 

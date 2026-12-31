@@ -4472,3 +4472,51 @@
             "crisp jet-black outline must wrap top and bottom of white glyphs (black y={black_y0}..{black_y1}, white y={white_y0}..{white_y1}, min_luma={min_outline_luma})"
         );
     }
+
+    #[test]
+    fn ffyl_shifts_dialog_subtitle_above_skull_bar_clear_of_hud_warp_and_restores_on_revive() {
+        let normal_y = subtitle_box_y_for_text_height_ffyl(26.0, false);
+        let ffyl_y = subtitle_box_y_for_text_height_ffyl(26.0, true);
+        assert_eq!(normal_y, subtitle_box_y_for_text_height(26.0));
+        assert!(
+            ffyl_y >= SUBTITLE_FFYL_MIN_TOP_Y && ffyl_y + 26.0 <= SUBTITLE_FFYL_BOTTOM_Y && ffyl_y + 60.0 < normal_y,
+            "FFYL subtitle must sit cleanly above p1.ffyl and clear of Hud3dWarp corners (normal={normal_y}, ffyl={ffyl_y})"
+        );
+
+        let swf = build_story_hud_swf(false);
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_HUD/FfylSubtitleShift.swf", swf))
+            .expect("load synthetic HUD");
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.try_boot(&mut player).expect("boot");
+
+        let mut state = Bl2HudState::default();
+        state.hud_booted = true;
+        state.down_phase = DownPhase::Alive;
+        state.dialog_subtitle = Some(("Guide".to_string(), "Synthetic line.".to_string()));
+        driver.sync_state(&mut player, &state).expect("alive sync");
+        let alive_y = match player.get_variable(handle, "__ow_sub_fg._y").unwrap() {
+            AsValue::Number(v) => v,
+            other => panic!("expected alive subtitle _y Number, got {other:?}"),
+        };
+
+        state.down_phase = DownPhase::Downed;
+        driver.sync_state(&mut player, &state).expect("ffyl sync");
+        let downed_y = match player.get_variable(handle, "__ow_sub_fg._y").unwrap() {
+            AsValue::Number(v) => v,
+            other => panic!("expected downed subtitle _y Number, got {other:?}"),
+        };
+        assert!(
+            downed_y + 60.0 < alive_y && downed_y >= SUBTITLE_FFYL_MIN_TOP_Y,
+            "entering FFYL must shift subtitle above skull/bar clear of bottom HUD warp (alive={alive_y}, downed={downed_y})"
+        );
+
+        state.down_phase = DownPhase::Alive;
+        driver.sync_state(&mut player, &state).expect("revive sync");
+        let revived_y = match player.get_variable(handle, "__ow_sub_fg._y").unwrap() {
+            AsValue::Number(v) => v,
+            other => panic!("expected revived subtitle _y Number, got {other:?}"),
+        };
+        assert_eq!(revived_y, alive_y, "reviving must restore normal subtitle Y");
+    }

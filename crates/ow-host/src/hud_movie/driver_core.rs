@@ -1590,7 +1590,7 @@ impl Bl2HudDriver {
         //    and hides dialogue subtitles, returning cleanly so gameplay HUD clips do not churn.
         self.sync_boss_intro_card(player, state.boss_intro_card.as_ref())?;
         if state.boss_intro_card.is_some() {
-            self.sync_dialog_subtitle(player, None, None)?;
+            self.sync_dialog_subtitle(player, None, None, false)?;
             self.sync_world_waypoint(player, None, false)?;
             self.sync_xp_popups(player, &[], false)?;
             self.sync_weapon_card_overlay(player, false)?;
@@ -2446,10 +2446,15 @@ impl Bl2HudDriver {
             mission_tracker_ready,
         )?;
         self.sync_hud_bootup(player, state)?;
+        let subtitle_ffyl_active = matches!(
+            state.down_phase,
+            DownPhase::Downed | DownPhase::BleedingOut | DownPhase::Respawning
+        );
         self.sync_dialog_subtitle(
             player,
             state.dialog_subtitle.as_ref(),
             state.dialog_subtitle_duration_sec,
+            subtitle_ffyl_active,
         )?;
 
         // 18. Native BL2 rotating tactical minimap (`p1.minimapEcho.minimap`; live-verified rules
