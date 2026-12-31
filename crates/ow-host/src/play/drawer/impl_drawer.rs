@@ -2986,6 +2986,7 @@ impl Drawer for PlayDrawer {
             && self.inventory_ui.is_none()
             && self.vendor_ui.is_none()
             && self.fast_travel_menu.is_none()
+            && !mission_turn_in_open
             && !in_respawn_cinematic
             && self.boss_intro_card.is_none()
             && let Some(vog_pass) = self.angel_vog_pass.as_mut()
@@ -3316,6 +3317,7 @@ impl Drawer for PlayDrawer {
                     && self.pause_menu.is_none()
                     && self.inventory_ui.is_none()
                     && self.vendor_ui.is_none()
+                    && !mission_turn_in_open
                     && !w14_hud_markers.is_empty()
                 {
                     let _ = ui.sync_world_mission_markers(&vp, size, &w14_hud_markers);
@@ -3332,6 +3334,7 @@ impl Drawer for PlayDrawer {
                     && self.pause_menu.is_none()
                     && self.inventory_ui.is_none()
                     && self.vendor_ui.is_none()
+                    && !mission_turn_in_open
                     && !w17_boss_bars.is_empty()
                 {
                     let _ = ui.sync_boss_bars(w17_player_level, &w17_boss_bars);

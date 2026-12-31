@@ -338,8 +338,8 @@ const RESOLVE_PARAMS_BYTES: u64 = 352;
 const LIGHT_SHAFT_PARAMS_BYTES: u64 = 48;
 
 /// Number of radial screen-space crepuscular occlusion march taps per pixel (**UNVERIFIED**
-/// host-fitted radial kernel; matches WGSL `LIGHT_SHAFT_NUM_TAPS`).
-pub const LIGHT_SHAFT_NUM_TAPS: u32 = 16;
+/// host-fitted radial kernel; matches WGSL 10-tap golden-ratio jittered march).
+pub const LIGHT_SHAFT_NUM_TAPS: u32 = 10;
 
 /// Per-tap exponential radial decay along the march toward the projected sun UV (**UNVERIFIED**
 /// host-fitted crepuscular ray falloff).
@@ -1350,8 +1350,8 @@ fn light_shaft_tap_visibility(
 // Depth-occluded radial screen-space crepuscular sun light shafts driven by cooked
 // `Engine.LightShafts` / `LightShaftComponent` parameters (`OcclusionDepthRange`, `BloomScale`,
 // `BloomTint`, `RadialBlurPercent`, `OcclusionMaskDarkness`) + projected sun UV & `view_dot_sun`.
-// Radial sample count (16), march span (0.90), decay (0.92), radial falloff (2.1), angular ramp
-// (0.55), darkening weight (0.35), and additive HDR gain (0.42) are host-fitted and UNVERIFIED
+// Radial sample count (10), march span (0.90), decay (0.92), radial falloff (2.1), angular ramp
+// (0.55), darkening weight (0.55), and additive HDR gain (0.42) are host-fitted and UNVERIFIED
 // against the running game.
 fn apply_crepuscular_light_shafts(
     hdr: vec3<f32>,
@@ -1389,15 +1389,17 @@ fn apply_crepuscular_light_shafts(
     let occ_darkness = clamp(light_shafts.depth_blur_dark_decay.z, 0.0, 1.0);
     let decay = clamp(light_shafts.depth_blur_dark_decay.w, 0.5, 0.99);
     let march_span = radial_extent * 0.90;
-    let step_uv = (delta_uv * march_span) / 16.0;
-    // Deterministic interleaved gradient noise jitter to eliminate radial stepping bands (UNVERIFIED).
-    let jitter = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715))));
+    let step_uv = (delta_uv * march_span) / 10.0;
+    // Deterministic golden-ratio + interleaved gradient noise jitter to eliminate radial stepping
+    // bands across 10 full-resolution depth taps (UNVERIFIED).
+    let ign = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715))));
+    let jitter = fract(ign + 0.61803399);
     var sample_uv = uv + step_uv * jitter;
     var illum_decay = 1.0;
     var shaft_accum = 0.0;
     var weight_sum = 0.0;
 
-    for (var i = 0; i < 16; i = i + 1) {
+    for (var i = 0; i < 10; i = i + 1) {
         if (
             sample_uv.x >= 0.0
             && sample_uv.x <= 1.0
@@ -1604,7 +1606,7 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
         // Stage 1.5: Depth-occluded radial screen-space crepuscular sun light shafts
         // (UNVERIFIED host-fitted radial kernel; exact 0.0 delta when disabled, iGPU-gated,
         // bloom_scale <= 0, or facing away from the sun).
-        if (light_shafts.sun_uv_dot_enabled.w > 0.5 && !is_vm) {
+        if (light_shafts.sun_uv_dot_enabled.w > 0.5 && light_shafts.sun_uv_dot_enabled.z > 1e-4 && !is_vm) {
             hdr = apply_crepuscular_light_shafts(
                 hdr,
                 in.uv,
@@ -3870,6 +3872,8 @@ pub struct PostProcessPass {
     last_bloom_pass_count: u32,
     last_dof_pass_count: u32,
     last_ssao_pass_count: u32,
+    integrated_gpu_profile: bool,
+    world_dof_suppressed: bool,
     targets_gen: u64,
     targets: Option<Targets>,
     cached_vm_resolve: Option<CachedVmResolveGroup>,
@@ -4348,6 +4352,8 @@ impl PostProcessPass {
             last_bloom_pass_count: 0,
             last_dof_pass_count: 0,
             last_ssao_pass_count: 0,
+            integrated_gpu_profile: false,
+            world_dof_suppressed: false,
             targets_gen: 0,
             targets: None,
             cached_vm_resolve: None,
@@ -4813,6 +4819,7 @@ impl PostProcessPass {
     /// `OW_RENDER_SCALE`, SSAO, world DOF, light shafts, bloom, and full 8-tap Sobel ink enabled)
     /// post-process profile (**UNVERIFIED** host performance profile).
     pub fn set_integrated_gpu_profile(&mut self, integrated: bool) {
+        self.integrated_gpu_profile = integrated;
         let base_scale = if integrated {
             INTEGRATED_GPU_RENDER_SCALE
         } else {
@@ -4825,6 +4832,35 @@ impl PostProcessPass {
         self.config.world_dof_enabled = !integrated;
         self.config.light_shafts_enabled = !integrated;
         self.config.fast_ink_4tap = integrated;
+    }
+
+    /// Whether the integrated/software GPU fast profile is currently active on this pass
+    /// (**UNVERIFIED** host performance profile).
+    pub fn is_integrated_gpu_profile(&self) -> bool {
+        self.integrated_gpu_profile
+    }
+
+    /// Suppresses distance-based World Depth-of-Field passes temporarily (for example during
+    /// front-end menu fast mode) without mutating the underlying `world_dof_enabled` profile bit
+    /// (**UNVERIFIED** host performance toggle).
+    pub fn set_world_dof_suppressed(&mut self, suppressed: bool) {
+        self.world_dof_suppressed = suppressed;
+    }
+
+    /// Whether distance-based World Depth-of-Field is currently suppressed.
+    pub fn world_dof_suppressed(&self) -> bool {
+        self.world_dof_suppressed
+    }
+
+    /// Enables or disables fast front-end menu mode (suppresses World DOF blur passes cleanly so
+    /// zero DOF passes execute when UI backdrop blur is inactive; **UNVERIFIED** host toggle).
+    pub fn set_fast_menu_mode(&mut self, enabled: bool) {
+        self.world_dof_suppressed = enabled;
+    }
+
+    /// Whether fast front-end menu mode is currently enabled on this pass.
+    pub fn fast_menu_mode(&self) -> bool {
+        self.world_dof_suppressed
     }
 
     /// Pre-allocates or resizes offscreen HDR scene, SSAO, DOF, and dual-octave (`1/4` + `1/8`)
@@ -5235,7 +5271,7 @@ impl PostProcessPass {
         let bd = self.config.inventory_backdrop.sanitized();
         let down = self.config.down_post_process.sanitized();
         let run_ui_dof = (bd.enabled && bd.blur_strength > 1e-4) || down.blur_strength > 1e-4;
-        let run_world_dof = self.config.effective_world_dof_active();
+        let run_world_dof = !self.world_dof_suppressed && self.config.effective_world_dof_active();
         let run_dof = run_ui_dof || run_world_dof;
         self.last_bloom_pass_count = 0;
         self.last_dof_pass_count = 0;
@@ -5646,8 +5682,13 @@ impl PostProcessPass {
         }
 
         // Pass 4: Final fullscreen resolve (Bilateral SSAO upsample + Bloom + Light Shafts + DOF + Filmic Tonemap + Grading/LUT + BL2 Ink -> target)
+        let prev_world_dof_enabled = self.config.world_dof_enabled;
+        if self.world_dof_suppressed {
+            self.config.world_dof_enabled = false;
+        }
         let mut resolve_bytes =
             pack_resolve_params_with_ink_and_overrides(ink_params, &self.config, self.has_lut, ov);
+        self.config.world_dof_enabled = prev_world_dof_enabled;
         if use_global_sm3_lut {
             // `flags.y = 2.0` selects the GPU-baked `FLUTBlenderPixelShader<1>` 256x16 LUT directly.
             // `flags` is vec4 #1 -> byte offset 16, `.y` is offset 20..24.
@@ -10442,6 +10483,111 @@ fn fs(@builtin(position) pos: vec4<f32>) -> FsOut {
             tl_white[0].abs_diff(center_px[0]) <= 2 && tl_white[2].abs_diff(center_px[2]) <= 2,
             "all-white uploaded vignette mask must leave corners identical to center: tl={tl_white:?} center={center_px:?}"
         );
+
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn perf_lane2_light_shaft_10tap_and_zero_dof_ssao_passes_when_disabled() {
+        assert_eq!(LIGHT_SHAFT_NUM_TAPS, 10);
+        let srgb_wgsl = resolve_shader_wgsl_for_format(true);
+        assert!(
+            srgb_wgsl.contains("light_shafts.sun_uv_dot_enabled.z > 1e-4"),
+            "fs_resolve must guard crepuscular light shafts on sun_uv_dot_enabled.z > 1e-4 before texture reads"
+        );
+        assert!(
+            srgb_wgsl.contains("for (var i = 0; i < 10; i = i + 1)"),
+            "apply_crepuscular_light_shafts must use 10 radial depth taps"
+        );
+
+        let Some((device, queue, errors)) = headless_gpu() else {
+            return;
+        };
+        let (w, h) = (64u32, 64u32);
+        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("lane2 pp perf out"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let out_view = out_tex.create_view(&Default::default());
+        let vp = Mat4::IDENTITY;
+
+        let mut pass =
+            PostProcessPass::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+        let mut settings = PostProcessSettings::default();
+        settings.enable_bloom = true;
+        settings.enable_dof = true;
+        settings.dof_focus_distance = 500.0;
+        settings.dof_focus_inner_radius = 1_500.0;
+        settings.dof_falloff_exponent = 2.0;
+        settings.dof_max_far_blur_amount = 0.8;
+        *pass.config_mut() = PostProcessConfig::hdr(settings);
+        pass.set_ssao_strength(0.5);
+
+        let run_resolve = |pass: &mut PostProcessPass, backdrop: InventoryBackdropParams| {
+            let _ = pass.begin_scene(&device, w, h);
+            let mut enc = device.create_command_encoder(&Default::default());
+            pass.encode_resolve_with_backdrop(
+                &device,
+                &queue,
+                &mut enc,
+                &out_view,
+                (w, h),
+                &vp,
+                10.0,
+                backdrop,
+            );
+            queue.submit([enc.finish()]);
+        };
+
+        // 1. Discrete baseline: SSAO=1, World DOF=3.
+        assert!(!pass.is_integrated_gpu_profile());
+        assert!(!pass.fast_menu_mode());
+        run_resolve(&mut pass, InventoryBackdropParams::disabled());
+        assert_eq!(pass.last_ssao_pass_count(), 1);
+        assert_eq!(pass.last_dof_pass_count(), 3);
+
+        // 2. Fast menu mode suppresses World DOF cleanly without mutating world_dof_enabled().
+        pass.set_fast_menu_mode(true);
+        assert!(pass.fast_menu_mode());
+        assert!(pass.world_dof_suppressed());
+        assert!(pass.world_dof_enabled());
+        run_resolve(&mut pass, InventoryBackdropParams::disabled());
+        assert_eq!(
+            pass.last_dof_pass_count(),
+            0,
+            "fast_menu_mode / world_dof_suppressed must run ZERO DOF passes when UI blur is inactive"
+        );
+        pass.set_fast_menu_mode(false);
+        run_resolve(&mut pass, InventoryBackdropParams::disabled());
+        assert_eq!(pass.last_dof_pass_count(), 3);
+
+        // 3. Integrated GPU profile skips SSAO, Bloom, and World DOF completely.
+        pass.set_integrated_gpu_profile(true);
+        assert!(pass.is_integrated_gpu_profile());
+        run_resolve(&mut pass, InventoryBackdropParams::disabled());
+        assert_eq!(pass.last_ssao_pass_count(), 0);
+        assert_eq!(pass.last_bloom_pass_count(), 0);
+        assert_eq!(pass.last_dof_pass_count(), 0);
+
+        // 4. Discrete profile with ssao_enabled = false & world_dof_enabled = false skips both.
+        pass.set_integrated_gpu_profile(false);
+        assert!(!pass.is_integrated_gpu_profile());
+        pass.set_ssao_enabled(false);
+        pass.set_world_dof_enabled(false);
+        run_resolve(&mut pass, InventoryBackdropParams::disabled());
+        assert_eq!(pass.last_ssao_pass_count(), 0);
+        assert_eq!(pass.last_dof_pass_count(), 0);
 
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);

@@ -8225,6 +8225,25 @@ impl StoryActorLayer {
         results
     }
 
+    /// Tests whether a [`StoryActorDrawInstance`]'s conservative world-space bounding sphere
+    /// intersects the active camera `frustum`, skipping pose evaluation, GPU skinning, and draw
+    /// submission for behind-camera / off-screen actors (`UNVERIFIED` host culling optimization).
+    fn story_actor_intersects_frustum(
+        inst: &StoryActorDrawInstance,
+        shadow_bounds: &ShadowBounds,
+        frustum: &crate::render::Frustum,
+    ) -> bool {
+        if !inst.feet_pos_uu.iter().all(|c| c.is_finite()) {
+            return true;
+        }
+        let scale = if inst.scale_mul.is_finite() { inst.scale_mul.clamp(0.1, 10.0) } else { 1.0 };
+        let half_h = shadow_bounds.height.max(60.0) * scale * 0.5;
+        let r_xy = shadow_bounds.half_xy[0].max(shadow_bounds.half_xy[1]).max(35.0) * scale;
+        let center = [inst.feet_pos_uu[0], inst.feet_pos_uu[1], inst.feet_pos_uu[2] + half_h];
+        // Conservative L1 upper bound (`half_h + r_xy >= hypot(half_h, r_xy)`) avoids `sqrt` in hot culling.
+        frustum.intersects_sphere(center, (half_h + r_xy) * 1.5 + 40.0)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn prepare_internal<F>(
         &mut self,
@@ -8313,14 +8332,25 @@ impl StoryActorLayer {
         }
 
         let camera_eye_uu = camera_eye_from_vp(vp);
+        let camera_frustum = camera_eye_uu.map(|_| crate::render::Frustum::from_view_proj(vp));
         let selected_indices = select_prioritized_story_actor_indices_with_filter(
             instances,
             camera_eye_uu,
             MAX_STORY_ACTOR_INSTANCES,
             MAX_SLOTS_PER_ARCHETYPE,
             |inst| {
-                self.templates.contains_key(&inst.archetype)
-                    && !self.is_actor_hidden_by_override(&inst.id)
+                let Some(template) = self.templates.get(&inst.archetype) else {
+                    return false;
+                };
+                if self.is_actor_hidden_by_override(&inst.id) {
+                    return false;
+                }
+                if let Some(frustum) = camera_frustum.as_ref()
+                    && !Self::story_actor_intersects_frustum(inst, &template.shadow_bounds, frustum)
+                {
+                    return false;
+                }
+                true
             },
         );
         let grounded_refs =
@@ -10827,7 +10857,7 @@ mod tests {
             let mut c = StoryActorDrawInstance::new(
                 format!("clap_{i}"),
                 StoryActorArchetype::Claptrap,
-                [250.0, (i as f32 - 15.0) * 40.0, 0.0],
+                [250.0, (i as f32 - 15.0) * 10.0, 0.0],
                 0.25,
             );
             c.anim_role = StoryAnimRole::Move;
@@ -10841,7 +10871,7 @@ mod tests {
             instances.push(StoryActorDrawInstance::new(
                 format!("psycho_{i}"),
                 StoryActorArchetype::BanditPsycho,
-                [320.0, (i as f32 - 15.0) * 40.0, 0.0],
+                [320.0, (i as f32 - 15.0) * 10.0, 0.0],
                 -0.25,
             ));
         }
@@ -10849,7 +10879,7 @@ mod tests {
             instances.push(StoryActorDrawInstance::new(
                 format!("marauder_{i}"),
                 StoryActorArchetype::BanditMarauder,
-                [380.0, (i as f32 - 15.0) * 40.0, 0.0],
+                [380.0, (i as f32 - 15.0) * 10.0, 0.0],
                 0.0,
             ));
         }
@@ -10965,6 +10995,30 @@ mod tests {
             Some(MAX_SLOTS_PER_ARCHETYPE)
         );
         queue.submit([encoder2.finish()]);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+
+        // Frustum-culling test: behind-camera and far-off-axis actors skip pose/skinning/draw.
+        let culled_instances = [
+            StoryActorDrawInstance::new("behind_cam", StoryActorArchetype::Claptrap, [-350.0, 0.0, 0.0], 0.0),
+            StoryActorDrawInstance::new("far_left", StoryActorArchetype::BanditPsycho, [250.0, 2000.0, 0.0], 0.0),
+        ];
+        let mut encoder3 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("story_c2_frustum_cull"),
+        });
+        let culled_prepared = layer.prepare(
+            &device,
+            &queue,
+            &mut encoder3,
+            format,
+            &vp,
+            &lighting,
+            &culled_instances,
+        );
+        assert_eq!(
+            culled_prepared, 0,
+            "behind-camera and far-side story actors must be frustum-culled"
+        );
+        queue.submit([encoder3.finish()]);
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
 
         // Verify zero uncaptured wgpu validation errors.

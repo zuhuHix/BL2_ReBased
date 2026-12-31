@@ -2311,6 +2311,782 @@ fn nonneg_finite_f32(v: f32) -> f32 {
     if v.is_finite() && v > 0.0 { v } else { 0.0 }
 }
 
+/// Encodes the dominant directional light's linear RGB and peak brightness into UE3's
+/// `TimeOfDayLightColor` `(norm_r, norm_g, norm_b, brightness)` layout so compiled BL2 SM3
+/// pixel shaders evaluating `TimeOfDayLightColor.rgb * TimeOfDayLightColor.w / 3.0`
+/// (`basepass_fog_sky_spec.md` §2.3) receive `sun_color / 3.0` (e.g.
+/// `[1.0, 0.98, 0.97] * 3.0 / 3.0` on `Glacial_P` `ref_01`, scaling cleanly down at dusk/night).
+#[inline]
+fn pack_time_of_day_light_color(sun_color: [f32; 3]) -> [f32; 4] {
+    let r = nonneg_finite_f32(sun_color[0]);
+    let g = nonneg_finite_f32(sun_color[1]);
+    let b = nonneg_finite_f32(sun_color[2]);
+    let peak = r.max(g).max(b);
+    if peak > 1e-4 {
+        let inv = 1.0 / peak;
+        [r * inv, g * inv, b * inv, peak]
+    } else {
+        [0.0, 0.0, 0.0, 0.0]
+    }
+}
+
+#[inline]
+fn write_sm3_c_reg(out: &mut [u8], c_len: usize, idx: usize, val: [f32; 4]) {
+    if idx >= c_len {
+        return;
+    }
+    let off = idx * 16;
+    if let Some(dst) = out.get_mut(off..off + 16) {
+        let clean = [
+            if val[0].is_finite() { val[0] } else { 0.0 },
+            if val[1].is_finite() { val[1] } else { 0.0 },
+            if val[2].is_finite() { val[2] } else { 0.0 },
+            if val[3].is_finite() { val[3] } else { 0.0 },
+        ];
+        dst[0..4].copy_from_slice(&clean[0].to_le_bytes());
+        dst[4..8].copy_from_slice(&clean[1].to_le_bytes());
+        dst[8..12].copy_from_slice(&clean[2].to_le_bytes());
+        dst[12..16].copy_from_slice(&clean[3].to_le_bytes());
+    }
+}
+
+#[inline]
+fn write_sm3_b_reg(out: &mut [u8], b_offset: usize, has_b: bool, idx: usize, val: u32) {
+    if !has_b || idx >= 16 {
+        return;
+    }
+    let off = b_offset + idx * 4;
+    if let Some(dst) = out.get_mut(off..off + 4) {
+        dst.copy_from_slice(&val.to_le_bytes());
+    }
+}
+
+const SM3_DYN_TIME: u8 = 1 << 0;
+const SM3_DYN_CAMERA: u8 = 1 << 1;
+const SM3_DYN_LIGHTING: u8 = 1 << 2;
+const SM3_DYN_ALL: u8 = SM3_DYN_TIME | SM3_DYN_CAMERA | SM3_DYN_LIGHTING;
+
+fn classify_uniform_expr_flags(expr: &Sm3UniformExpr, sky_or_aurora: bool) -> u8 {
+    match expr {
+        Sm3UniformExpr::Time | Sm3UniformExpr::RealTime => SM3_DYN_TIME,
+        Sm3UniformExpr::ScalarParameter { name, .. } => {
+            if sky_or_aurora
+                && (name.eq_ignore_ascii_case("Time_of_Day")
+                    || name.eq_ignore_ascii_case("p_EnableAurara")
+                    || name.eq_ignore_ascii_case("p_EnableAurora")
+                    || name.eq_ignore_ascii_case("sky_brightness")
+                    || name.eq_ignore_ascii_case("p_CouldBrightness")
+                    || name.eq_ignore_ascii_case("p_CloudBrightness")
+                    || name.eq_ignore_ascii_case("cloud_cap_opacity")
+                    || name.eq_ignore_ascii_case("Sun_spot_brightness"))
+            {
+                SM3_DYN_LIGHTING
+            } else {
+                0
+            }
+        }
+        Sm3UniformExpr::VectorParameter { name, .. } => {
+            if sky_or_aurora
+                && (name.eq_ignore_ascii_case("Horizion_track_color_multiplier")
+                    || name.eq_ignore_ascii_case("Horizon_track_color_multiplier"))
+            {
+                SM3_DYN_LIGHTING
+            } else {
+                0
+            }
+        }
+        Sm3UniformExpr::Sine { input, .. }
+        | Sm3UniformExpr::Periodic(input)
+        | Sm3UniformExpr::Frac(input)
+        | Sm3UniformExpr::Floor(input)
+        | Sm3UniformExpr::Ceil(input)
+        | Sm3UniformExpr::Abs(input)
+        | Sm3UniformExpr::Saturate(input) => classify_uniform_expr_flags(input, sky_or_aurora),
+        Sm3UniformExpr::Fmod(a, b)
+        | Sm3UniformExpr::Max(a, b)
+        | Sm3UniformExpr::AppendVector { a, b, .. }
+        | Sm3UniformExpr::FoldedMath { a, b, .. } => {
+            classify_uniform_expr_flags(a, sky_or_aurora)
+                | classify_uniform_expr_flags(b, sky_or_aurora)
+        }
+        Sm3UniformExpr::Clamp { input, min, max } => {
+            classify_uniform_expr_flags(input, sky_or_aurora)
+                | classify_uniform_expr_flags(min, sky_or_aurora)
+                | classify_uniform_expr_flags(max, sky_or_aurora)
+        }
+        Sm3UniformExpr::Constant { .. }
+        | Sm3UniformExpr::Texture { .. }
+        | Sm3UniformExpr::TextureParameter { .. }
+        | Sm3UniformExpr::FlipBookTextureParameter { .. } => 0,
+    }
+}
+
+fn sm3_frame_change_mask(prev: &Sm3FrameUniforms, curr: &Sm3FrameUniforms) -> u8 {
+    let f32_eq = |a: f32, b: f32| a.to_bits() == b.to_bits();
+    let arr3_eq = |a: [f32; 3], b: [f32; 3]| {
+        f32_eq(a[0], b[0]) && f32_eq(a[1], b[1]) && f32_eq(a[2], b[2])
+    };
+    let opt_f32_eq = |a: Option<f32>, b: Option<f32>| match (a, b) {
+        (Some(x), Some(y)) => f32_eq(x, y),
+        (None, None) => true,
+        _ => false,
+    };
+    let opt_arr3_eq = |a: Option<[f32; 3]>, b: Option<[f32; 3]>| match (a, b) {
+        (Some(x), Some(y)) => arr3_eq(x, y),
+        (None, None) => true,
+        _ => false,
+    };
+    let mat4_eq = |a: &Mat4, b: &Mat4| {
+        a.cols
+            .iter()
+            .flatten()
+            .zip(b.cols.iter().flatten())
+            .all(|(&x, &y)| f32_eq(x, y))
+    };
+
+    let mut mask = 0u8;
+    if !f32_eq(prev.time_sec, curr.time_sec) {
+        mask |= SM3_DYN_TIME;
+    }
+    if !mat4_eq(&prev.view_proj, &curr.view_proj)
+        || !mat4_eq(&prev.inv_view_proj, &curr.inv_view_proj)
+        || prev.viewport_size != curr.viewport_size
+        || !f32_eq(prev.near_plane, curr.near_plane)
+        || !arr3_eq(prev.camera_pos, curr.camera_pos)
+    {
+        mask |= SM3_DYN_CAMERA;
+    }
+    if !arr3_eq(prev.sun_dir, curr.sun_dir)
+        || !arr3_eq(prev.sun_color, curr.sun_color)
+        || !arr3_eq(prev.sky_upper, curr.sky_upper)
+        || !arr3_eq(prev.sky_lower, curr.sky_lower)
+        || !arr3_eq(prev.raw_sky_upper, curr.raw_sky_upper)
+        || !arr3_eq(prev.raw_sky_lower, curr.raw_sky_lower)
+        || !arr3_eq(prev.lightmap_tint, curr.lightmap_tint)
+        || !arr3_eq(prev.tod_specular_tint, curr.tod_specular_tint)
+        || !arr3_eq(prev.sdf_shadow_params, curr.sdf_shadow_params)
+        || !arr3_eq(prev.rim_color, curr.rim_color)
+        || !f32_eq(prev.exposure, curr.exposure)
+        || prev.receive_dynamic_shadows != curr.receive_dynamic_shadows
+        || !opt_f32_eq(prev.sky_time_of_day_override, curr.sky_time_of_day_override)
+        || !opt_f32_eq(prev.sky_brightness_override, curr.sky_brightness_override)
+        || !opt_f32_eq(prev.cloud_brightness_override, curr.cloud_brightness_override)
+        || !opt_f32_eq(prev.cloud_cap_opacity_override, curr.cloud_cap_opacity_override)
+        || !opt_f32_eq(
+            prev.sun_spot_brightness_override,
+            curr.sun_spot_brightness_override,
+        )
+        || !opt_f32_eq(prev.enable_aurora_override, curr.enable_aurora_override)
+        || !opt_arr3_eq(
+            prev.sky_horizon_color_multiplier_override,
+            curr.sky_horizon_color_multiplier_override,
+        )
+    {
+        mask |= SM3_DYN_LIGHTING;
+    }
+    mask
+}
+
+/// Static load-time parameter lookup used to pre-evaluate non-time, non-sky-override
+/// `FUniformExpressionSet` slots once into the staging buffer.
+struct StaticMaterialParamLookup<'a> {
+    data: &'a Sm3MaterialData,
+    is_sky: bool,
+    is_borealis: bool,
+}
+
+impl Sm3UniformParamLookup for StaticMaterialParamLookup<'_> {
+    fn scalar_param(&self, name: &str) -> Option<f32> {
+        let sky_or_aurora = self.is_sky || self.is_borealis;
+        if sky_or_aurora && name.eq_ignore_ascii_case("Time_of_Day") {
+            let mat_tod = self
+                .data
+                .scalars
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("Time_of_Day"))
+                .map(|&(_, v)| v)?;
+            return Some(if mat_tod.is_finite() { mat_tod } else { 0.0 });
+        }
+        self.data
+            .scalars
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|&(_, v)| v)
+    }
+
+    fn vector_param(&self, name: &str) -> Option<[f32; 4]> {
+        if name.eq_ignore_ascii_case("SelectionColor") {
+            return Some([0.0, 0.0, 0.0, 1.0]);
+        }
+        if let Some((_, v)) = self
+            .data
+            .vectors
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        {
+            return Some(*v);
+        }
+        let sky_or_aurora = self.is_sky || self.is_borealis;
+        if sky_or_aurora
+            && (name.eq_ignore_ascii_case("Horizion_track_color_multiplier")
+                || name.eq_ignore_ascii_case("Horizon_track_color_multiplier"))
+        {
+            let m = crate::render::SKY_HORIZON_TRACK_COLOR_MULT;
+            return Some([m, m, m, 1.0]);
+        }
+        None
+    }
+}
+
+/// Pre-compiled per-slot SM3 constant update instruction (eliminates per-frame `CTAB` string
+/// comparisons and heap allocations; `UNVERIFIED` host hot-path optimization).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompiledSm3ParamSlot {
+    UniformPixelVector { base: usize, expr_idx: usize },
+    UniformPixelScalars { base: usize, group_idx: usize },
+    UpperSkyColor { base: usize },
+    LowerSkyColor { base: usize },
+    GbxDominantLightmapDiffuse { base: usize },
+    GbxDominantLightmapSpecular { base: usize },
+    LightMapScale { base: usize, count: usize },
+    LightColorAndFalloff { base: usize },
+    TimeOfDayLightColor { base: usize },
+    DistanceFieldParameters { base: usize },
+    DistanceFadeDynamic { base: usize },
+    RimShaderColor { base: usize },
+    CameraWorldPos { base: usize },
+    ScreenPositionScaleBias { base: usize },
+    WorldIncidentLighting { base: usize },
+    ViewProjectionMatrix { base: usize, count: usize },
+    InvViewProjectionMatrix { base: usize, count: usize },
+    MinZMaxZRatio { base: usize },
+    Time { base: usize },
+    BoolReceiveDynamicShadows { base: usize },
+}
+
+/// Pre-compiled static + dynamic SM3 constant packing plan built once at shader bind time.
+#[derive(Debug, Clone, Default)]
+struct CompiledSm3ParamPlan {
+    c_len: usize,
+    has_b: bool,
+    b_offset: usize,
+    total_bytes: usize,
+    dynamic_flags: u8,
+    static_c: Vec<(usize, [f32; 4])>,
+    dynamic_slots: Vec<CompiledSm3ParamSlot>,
+}
+
+impl CompiledSm3ParamPlan {
+    fn compile(
+        compiled: &CompiledSm3Shader,
+        exprs: &Sm3UniformExpressionSet,
+        mat: &Sm3MaterialData,
+        batch: &Sm3BatchUniforms,
+    ) -> Self {
+        let Some((has_c, has_i, has_b, total_bytes)) = sm3_constants_layout(compiled) else {
+            return Self {
+                c_len: 0,
+                has_b: false,
+                b_offset: 0,
+                total_bytes: 0,
+                dynamic_flags: 0,
+                static_c: Vec::new(),
+                dynamic_slots: Vec::new(),
+            };
+        };
+        let c_len = if has_c {
+            compiled.const_buffer_len as usize
+        } else {
+            0
+        };
+        let b_offset = c_len * 16 + if has_i { 16 * 16 } else { 0 };
+        let sky_or_aurora = batch.is_sky || batch.is_borealis;
+        let static_lookup = StaticMaterialParamLookup {
+            data: mat,
+            is_sky: batch.is_sky,
+            is_borealis: batch.is_borealis,
+        };
+        let has_dist_fade = ps_supports_distance_shadow_fading(compiled);
+
+        let mut static_c: Vec<(usize, [f32; 4])> = Vec::new();
+        let mut dynamic_slots: Vec<CompiledSm3ParamSlot> = Vec::new();
+        let mut dynamic_flags = 0u8;
+
+        for param in &compiled.param_map {
+            let base = usize::from(param.base_index);
+            let count = usize::from(param.num_registers).max(1);
+            match param.reg_set {
+                Sm3ParamRegSet::Float4 => {
+                    if let Some(vec_idx) = parse_indexed_suffix(&param.name, "UniformPixelVector_") {
+                        let flags = exprs
+                            .pixel_vectors
+                            .get(vec_idx)
+                            .map_or(0, |e| classify_uniform_expr_flags(e, sky_or_aurora));
+                        if flags == 0 {
+                            let val = exprs
+                                .pixel_vectors
+                                .get(vec_idx)
+                                .map(|e| e.eval_vec4(&static_lookup, 0.0, 0.0))
+                                .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                            static_c.push((base, val));
+                        } else {
+                            dynamic_flags |= flags;
+                            dynamic_slots.push(CompiledSm3ParamSlot::UniformPixelVector {
+                                base,
+                                expr_idx: vec_idx,
+                            });
+                        }
+                    } else if let Some(sc_group) =
+                        parse_indexed_suffix(&param.name, "UniformPixelScalars_")
+                    {
+                        let mut flags = 0u8;
+                        for lane in 0..4 {
+                            if let Some(e) = exprs.pixel_scalars.get(sc_group * 4 + lane) {
+                                flags |= classify_uniform_expr_flags(e, sky_or_aurora);
+                            }
+                        }
+                        if flags == 0 {
+                            let mut packed = [0.0f32; 4];
+                            for lane in 0..4 {
+                                if let Some(e) = exprs.pixel_scalars.get(sc_group * 4 + lane) {
+                                    packed[lane] = e.eval_scalar(&static_lookup, 0.0, 0.0);
+                                }
+                            }
+                            static_c.push((base, packed));
+                        } else {
+                            dynamic_flags |= flags;
+                            dynamic_slots.push(CompiledSm3ParamSlot::UniformPixelScalars {
+                                base,
+                                group_idx: sc_group,
+                            });
+                        }
+                    } else if param.name.eq_ignore_ascii_case("DiffuseOverrideParameter")
+                        || param.name.eq_ignore_ascii_case("SpecularOverrideParameter")
+                    {
+                        static_c.push((base, [0.0, 0.0, 0.0, 1.0]));
+                    } else if param.name.eq_ignore_ascii_case("UpperSkyColor") {
+                        dynamic_flags |= SM3_DYN_LIGHTING;
+                        dynamic_slots.push(CompiledSm3ParamSlot::UpperSkyColor { base });
+                    } else if param.name.eq_ignore_ascii_case("LowerSkyColor") {
+                        dynamic_flags |= SM3_DYN_LIGHTING;
+                        dynamic_slots.push(CompiledSm3ParamSlot::LowerSkyColor { base });
+                    } else if param.name.eq_ignore_ascii_case("AmbientColorAndSkyFactor") {
+                        let sky_factor = compute_indoor_skylight_factor(
+                            batch.indoor_sky_enclosure,
+                            1.0,
+                            batch.sky_occluded,
+                        );
+                        static_c.push((base, [0.0, 0.0, 0.0, sky_factor]));
+                    } else if param
+                        .name
+                        .eq_ignore_ascii_case("GBXDominantLightmapDiffuseColor")
+                    {
+                        dynamic_flags |= SM3_DYN_LIGHTING;
+                        dynamic_slots
+                            .push(CompiledSm3ParamSlot::GbxDominantLightmapDiffuse { base });
+                    } else if param
+                        .name
+                        .eq_ignore_ascii_case("GBXDominantLightmapSpecularColor")
+                    {
+                        dynamic_flags |= SM3_DYN_LIGHTING;
+                        dynamic_slots
+                            .push(CompiledSm3ParamSlot::GbxDominantLightmapSpecular { base });
+                    } else if param.name.eq_ignore_ascii_case("LightMapScale") {
+                        dynamic_flags |= SM3_DYN_LIGHTING;
+                        dynamic_slots.push(CompiledSm3ParamSlot::LightMapScale { base, count });
+                    } else if param.name.eq_ignore_ascii_case("LightColorAndFalloffExponent") {
+                        dynamic_flags |= SM3_DYN_LIGHTING;
+                        dynamic_slots.push(CompiledSm3ParamSlot::LightColorAndFalloff { base });
+                    } else if param.name.eq_ignore_ascii_case("TimeOfDayLightColor") {
+                        dynamic_flags |= SM3_DYN_LIGHTING;
+                        dynamic_slots.push(CompiledSm3ParamSlot::TimeOfDayLightColor { base });
+                    } else if param.name.eq_ignore_ascii_case("DistanceFieldParameters") {
+                        if batch.shadow_factor {
+                            static_c.push((base, LINEAR_SHADOW_FACTOR_DF_PARAMS));
+                        } else {
+                            dynamic_flags |= SM3_DYN_LIGHTING;
+                            dynamic_slots
+                                .push(CompiledSm3ParamSlot::DistanceFieldParameters { base });
+                        }
+                    } else if param.name.eq_ignore_ascii_case("DistanceFadeParameters") {
+                        let cooked = mat
+                            .vectors
+                            .iter()
+                            .find(|(n, _)| n.eq_ignore_ascii_case("DistanceFadeParameters"))
+                            .map(|&(_, v)| v);
+                        match cooked {
+                            Some(v) if v[0].is_finite() && v[1].is_finite() && v[1] > 0.0 => {
+                                static_c.push((base, v));
+                            }
+                            _ => {
+                                dynamic_flags |= SM3_DYN_LIGHTING;
+                                dynamic_slots
+                                    .push(CompiledSm3ParamSlot::DistanceFadeDynamic { base });
+                            }
+                        }
+                    } else if param.name.eq_ignore_ascii_case("RimShaderColor")
+                        || param.name.eq_ignore_ascii_case("RimShader_Color")
+                    {
+                        dynamic_flags |= SM3_DYN_LIGHTING;
+                        dynamic_slots.push(CompiledSm3ParamSlot::RimShaderColor { base });
+                    } else if param.name.eq_ignore_ascii_case("CameraWorldPos") {
+                        dynamic_flags |= SM3_DYN_CAMERA;
+                        dynamic_slots.push(CompiledSm3ParamSlot::CameraWorldPos { base });
+                    } else if param.name.eq_ignore_ascii_case("ObjectWorldPositionAndRadius") {
+                        static_c.push((base, batch.object_center_radius));
+                    } else if param.name.eq_ignore_ascii_case("ScreenPositionScaleBias") {
+                        dynamic_flags |= SM3_DYN_CAMERA;
+                        dynamic_slots.push(CompiledSm3ParamSlot::ScreenPositionScaleBias { base });
+                    } else if param.name.eq_ignore_ascii_case("EncodeFloatWScaleBias") {
+                        static_c.push((base, [0.0, 8192.0, 0.0, 0.0]));
+                    } else if param.name.eq_ignore_ascii_case("NvStereoEnabled") {
+                        static_c.push((base, [0.0, 0.0, 0.0, 0.0]));
+                    } else if param.name.eq_ignore_ascii_case("TwoSidedSign") {
+                        static_c.push((base, [batch.two_sided_sign; 4]));
+                    } else if param.name.eq_ignore_ascii_case("DecalNearFarPlaneDistance") {
+                        static_c.push((base, [0.0, 1.0, 0.0, 0.0]));
+                    } else if param.name.eq_ignore_ascii_case("WorldIncidentLighting") {
+                        dynamic_flags |= SM3_DYN_LIGHTING;
+                        dynamic_slots.push(CompiledSm3ParamSlot::WorldIncidentLighting { base });
+                    } else if param.name.eq_ignore_ascii_case("ViewProjectionMatrix") {
+                        dynamic_flags |= SM3_DYN_CAMERA;
+                        dynamic_slots.push(CompiledSm3ParamSlot::ViewProjectionMatrix {
+                            base,
+                            count: count.min(4),
+                        });
+                    } else if param.name.eq_ignore_ascii_case("InvViewProjectionMatrix") {
+                        dynamic_flags |= SM3_DYN_CAMERA;
+                        dynamic_slots.push(CompiledSm3ParamSlot::InvViewProjectionMatrix {
+                            base,
+                            count: count.min(4),
+                        });
+                    } else if param.name.eq_ignore_ascii_case("MinZ_MaxZRatio") {
+                        dynamic_flags |= SM3_DYN_CAMERA;
+                        dynamic_slots.push(CompiledSm3ParamSlot::MinZMaxZRatio { base });
+                    } else if param.name.eq_ignore_ascii_case("SpotDirection") {
+                        static_c.push((base, [0.0, 0.0, -1.0, 0.0]));
+                    } else if param.name.eq_ignore_ascii_case("SpotAngles") {
+                        static_c.push((base, [0.0, 1.0, 0.0, 0.0]));
+                    } else if param.name.eq_ignore_ascii_case("Time") {
+                        dynamic_flags |= SM3_DYN_TIME;
+                        dynamic_slots.push(CompiledSm3ParamSlot::Time { base });
+                    } else if param.name.eq_ignore_ascii_case("MatInverseGamma") {
+                        const INV_GAMMA: f32 = 1.0 / 2.2;
+                        static_c.push((base, [INV_GAMMA, INV_GAMMA, INV_GAMMA, 1.0]));
+                    } else if param.name.eq_ignore_ascii_case("LocalToWorldMatrix") {
+                        let rows: [[f32; 4]; 4] = [
+                            [1.0, 0.0, 0.0, 0.0],
+                            [0.0, 1.0, 0.0, 0.0],
+                            [0.0, 0.0, 1.0, 0.0],
+                            [
+                                batch.object_center_radius[0],
+                                batch.object_center_radius[1],
+                                batch.object_center_radius[2],
+                                1.0,
+                            ],
+                        ];
+                        for (row_idx, row) in rows.iter().take(count.min(4)).enumerate() {
+                            static_c.push((base + row_idx, *row));
+                        }
+                    } else if param.name.eq_ignore_ascii_case("ObjectOrientation") {
+                        static_c.push((base, [0.0, 0.0, 1.0, 0.0]));
+                    }
+                }
+                Sm3ParamRegSet::Bool => {
+                    if base < 16
+                        && (param.name.eq_ignore_ascii_case("bReceiveDynamicShadows")
+                            || (has_dist_fade
+                                && param
+                                    .name
+                                    .eq_ignore_ascii_case("bEnableDistanceShadowFading")))
+                    {
+                        dynamic_flags |= SM3_DYN_LIGHTING;
+                        dynamic_slots
+                            .push(CompiledSm3ParamSlot::BoolReceiveDynamicShadows { base });
+                    }
+                }
+                Sm3ParamRegSet::Int4 | Sm3ParamRegSet::Sampler => {}
+            }
+        }
+
+        Self {
+            c_len,
+            has_b,
+            b_offset,
+            total_bytes,
+            dynamic_flags,
+            static_c,
+            dynamic_slots,
+        }
+    }
+
+    fn write_static(&self, out: &mut [u8]) {
+        if self.total_bytes == 0 || out.len() < self.total_bytes {
+            return;
+        }
+        out[..self.total_bytes].fill(0);
+        for &(base, val) in &self.static_c {
+            write_sm3_c_reg(out, self.c_len, base, val);
+        }
+    }
+
+    fn pack_dynamic(
+        &self,
+        exprs: &Sm3UniformExpressionSet,
+        mat: &Sm3MaterialData,
+        frame: &Sm3FrameUniforms,
+        batch: &Sm3BatchUniforms,
+        out: &mut [u8],
+    ) {
+        if self.total_bytes == 0 || out.len() < self.total_bytes || self.dynamic_slots.is_empty() {
+            return;
+        }
+        let lookup = MaterialParamLookup {
+            data: mat,
+            frame,
+            is_sky: batch.is_sky,
+            is_borealis: batch.is_borealis,
+            aurora_matinee_target: batch.aurora_matinee_target,
+        };
+        let (sky_u, sky_l) = if batch.use_raw_sky {
+            (frame.raw_sky_upper, frame.raw_sky_lower)
+        } else {
+            (frame.sky_upper, frame.sky_lower)
+        };
+        let exp = if frame.exposure.is_finite() && frame.exposure > 0.0 {
+            frame.exposure
+        } else {
+            1.0
+        };
+        let time_sec = if frame.time_sec.is_finite() {
+            frame.time_sec
+        } else {
+            0.0
+        };
+        for &slot in &self.dynamic_slots {
+            match slot {
+                CompiledSm3ParamSlot::UniformPixelVector { base, expr_idx } => {
+                    let val = exprs
+                        .pixel_vectors
+                        .get(expr_idx)
+                        .map(|e| e.eval_vec4(&lookup, time_sec, time_sec))
+                        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                    write_sm3_c_reg(out, self.c_len, base, val);
+                }
+                CompiledSm3ParamSlot::UniformPixelScalars { base, group_idx } => {
+                    let mut packed = [0.0f32; 4];
+                    for lane in 0..4 {
+                        if let Some(e) = exprs.pixel_scalars.get(group_idx * 4 + lane) {
+                            packed[lane] = e.eval_scalar(&lookup, time_sec, time_sec);
+                        }
+                    }
+                    write_sm3_c_reg(out, self.c_len, base, packed);
+                }
+                CompiledSm3ParamSlot::UpperSkyColor { base } => {
+                    write_sm3_c_reg(
+                        out,
+                        self.c_len,
+                        base,
+                        [
+                            nonneg_finite_f32(sky_u[0]) * exp,
+                            nonneg_finite_f32(sky_u[1]) * exp,
+                            nonneg_finite_f32(sky_u[2]) * exp,
+                            0.0,
+                        ],
+                    );
+                }
+                CompiledSm3ParamSlot::LowerSkyColor { base } => {
+                    write_sm3_c_reg(
+                        out,
+                        self.c_len,
+                        base,
+                        [
+                            nonneg_finite_f32(sky_l[0]) * exp,
+                            nonneg_finite_f32(sky_l[1]) * exp,
+                            nonneg_finite_f32(sky_l[2]) * exp,
+                            0.0,
+                        ],
+                    );
+                }
+                CompiledSm3ParamSlot::GbxDominantLightmapDiffuse { base } => {
+                    write_sm3_c_reg(
+                        out,
+                        self.c_len,
+                        base,
+                        [
+                            nonneg_finite_f32(frame.lightmap_tint[0]),
+                            nonneg_finite_f32(frame.lightmap_tint[1]),
+                            nonneg_finite_f32(frame.lightmap_tint[2]),
+                            1.0,
+                        ],
+                    );
+                }
+                CompiledSm3ParamSlot::GbxDominantLightmapSpecular { base } => {
+                    write_sm3_c_reg(
+                        out,
+                        self.c_len,
+                        base,
+                        [
+                            nonneg_finite_f32(frame.tod_specular_tint[0]),
+                            nonneg_finite_f32(frame.tod_specular_tint[1]),
+                            nonneg_finite_f32(frame.tod_specular_tint[2]),
+                            1.0,
+                        ],
+                    );
+                }
+                CompiledSm3ParamSlot::LightMapScale { base, count } => {
+                    write_sm3_c_reg(
+                        out,
+                        self.c_len,
+                        base,
+                        [
+                            nonneg_finite_f32(batch.lightmap_scale_0[0]) * exp,
+                            nonneg_finite_f32(batch.lightmap_scale_0[1]) * exp,
+                            nonneg_finite_f32(batch.lightmap_scale_0[2]) * exp,
+                            1.0,
+                        ],
+                    );
+                    if count >= 2 {
+                        write_sm3_c_reg(
+                            out,
+                            self.c_len,
+                            base + 1,
+                            [
+                                nonneg_finite_f32(batch.lightmap_scale_1[0]) * exp,
+                                nonneg_finite_f32(batch.lightmap_scale_1[1]) * exp,
+                                nonneg_finite_f32(batch.lightmap_scale_1[2]) * exp,
+                                1.0,
+                            ],
+                        );
+                    }
+                }
+                CompiledSm3ParamSlot::LightColorAndFalloff { base } => {
+                    write_sm3_c_reg(
+                        out,
+                        self.c_len,
+                        base,
+                        [
+                            nonneg_finite_f32(frame.sun_color[0]) * exp,
+                            nonneg_finite_f32(frame.sun_color[1]) * exp,
+                            nonneg_finite_f32(frame.sun_color[2]) * exp,
+                            1.0,
+                        ],
+                    );
+                }
+                CompiledSm3ParamSlot::TimeOfDayLightColor { base } => {
+                    write_sm3_c_reg(
+                        out,
+                        self.c_len,
+                        base,
+                        pack_time_of_day_light_color(frame.sun_color),
+                    );
+                }
+                CompiledSm3ParamSlot::DistanceFieldParameters { base } => {
+                    let df_params = resolve_distance_field_parameters(
+                        batch.shadow_factor,
+                        frame.sdf_shadow_params,
+                    );
+                    write_sm3_c_reg(out, self.c_len, base, df_params);
+                }
+                CompiledSm3ParamSlot::DistanceFadeDynamic { base } => {
+                    let fade = if frame.receive_dynamic_shadows {
+                        [
+                            DEFAULT_CSM_SHADOW_FADE_START_UU,
+                            1.0 / DEFAULT_CSM_SHADOW_FADE_RANGE_UU,
+                            0.0,
+                            0.0,
+                        ]
+                    } else {
+                        [0.0, 0.0, 0.0, 0.0]
+                    };
+                    write_sm3_c_reg(out, self.c_len, base, fade);
+                }
+                CompiledSm3ParamSlot::RimShaderColor { base } => {
+                    write_sm3_c_reg(
+                        out,
+                        self.c_len,
+                        base,
+                        [
+                            nonneg_finite_f32(frame.rim_color[0]),
+                            nonneg_finite_f32(frame.rim_color[1]),
+                            nonneg_finite_f32(frame.rim_color[2]),
+                            1.0,
+                        ],
+                    );
+                }
+                CompiledSm3ParamSlot::CameraWorldPos { base } => {
+                    write_sm3_c_reg(
+                        out,
+                        self.c_len,
+                        base,
+                        [
+                            frame.camera_pos[0],
+                            frame.camera_pos[1],
+                            frame.camera_pos[2],
+                            1.0,
+                        ],
+                    );
+                }
+                CompiledSm3ParamSlot::ScreenPositionScaleBias { base } => {
+                    write_sm3_c_reg(
+                        out,
+                        self.c_len,
+                        base,
+                        compute_screen_position_scale_bias(
+                            frame.viewport_size[0],
+                            frame.viewport_size[1],
+                        ),
+                    );
+                }
+                CompiledSm3ParamSlot::WorldIncidentLighting { base } => {
+                    write_sm3_c_reg(
+                        out,
+                        self.c_len,
+                        base,
+                        [
+                            nonneg_finite_f32(frame.sun_color[0]) * exp,
+                            nonneg_finite_f32(frame.sun_color[1]) * exp,
+                            nonneg_finite_f32(frame.sun_color[2]) * exp,
+                            1.0,
+                        ],
+                    );
+                }
+                CompiledSm3ParamSlot::ViewProjectionMatrix { base, count } => {
+                    let tvp = translated_view_proj(frame.view_proj, frame.camera_pos);
+                    for col in 0..count {
+                        write_sm3_c_reg(out, self.c_len, base + col, tvp.cols[col]);
+                    }
+                }
+                CompiledSm3ParamSlot::InvViewProjectionMatrix { base, count } => {
+                    for col in 0..count {
+                        write_sm3_c_reg(out, self.c_len, base + col, frame.inv_view_proj.cols[col]);
+                    }
+                }
+                CompiledSm3ParamSlot::MinZMaxZRatio { base } => {
+                    write_sm3_c_reg(
+                        out,
+                        self.c_len,
+                        base,
+                        compute_min_z_max_z_ratio(frame.near_plane),
+                    );
+                }
+                CompiledSm3ParamSlot::Time { base } => {
+                    write_sm3_c_reg(out, self.c_len, base, [time_sec; 4]);
+                }
+                CompiledSm3ParamSlot::BoolReceiveDynamicShadows { base } => {
+                    write_sm3_b_reg(
+                        out,
+                        self.b_offset,
+                        self.has_b,
+                        base,
+                        u32::from(frame.receive_dynamic_shadows),
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// Packs a compiled SM3 pixel shader's `Sm3Constants` buffer (`c[]`, optional `i[]`, optional `b[]`)
 /// from its `CTAB` bindings, `FUniformExpressionSet`, material parameter overrides, and live frame
 /// uniforms (`UNVERIFIED` against live `Borderlands2.exe`).
@@ -2342,19 +3118,7 @@ pub fn pack_sm3_constants(
     } else {
         0
     };
-    let mut c_regs: Vec<[f32; 4]> = vec![[0.0; 4]; c_len];
-    let mut b_regs: [u32; 16] = [0; 16];
-
-    let set_c = |regs: &mut [[f32; 4]], idx: usize, val: [f32; 4]| {
-        if let Some(slot) = regs.get_mut(idx) {
-            *slot = [
-                if val[0].is_finite() { val[0] } else { 0.0 },
-                if val[1].is_finite() { val[1] } else { 0.0 },
-                if val[2].is_finite() { val[2] } else { 0.0 },
-                if val[3].is_finite() { val[3] } else { 0.0 },
-            ];
-        }
-    };
+    let b_offset = c_len * 16 + if has_i { 16 * 16 } else { 0 };
 
     let (sky_u, sky_l) = if batch.use_raw_sky {
         (frame.raw_sky_upper, frame.raw_sky_lower)
@@ -2385,7 +3149,7 @@ pub fn pack_sm3_constants(
                         .get(vec_idx)
                         .map(|e| e.eval_vec4(&lookup, time_sec, time_sec))
                         .unwrap_or([0.0, 0.0, 0.0, 1.0]);
-                    set_c(&mut c_regs, base, val);
+                    write_sm3_c_reg(out, c_len, base, val);
                 } else if let Some(sc_group) =
                     parse_indexed_suffix(&param.name, "UniformPixelScalars_")
                 {
@@ -2395,14 +3159,15 @@ pub fn pack_sm3_constants(
                             packed[lane] = e.eval_scalar(&lookup, time_sec, time_sec);
                         }
                     }
-                    set_c(&mut c_regs, base, packed);
+                    write_sm3_c_reg(out, c_len, base, packed);
                 } else if param.name.eq_ignore_ascii_case("DiffuseOverrideParameter")
                     || param.name.eq_ignore_ascii_case("SpecularOverrideParameter")
                 {
-                    set_c(&mut c_regs, base, [0.0, 0.0, 0.0, 1.0]);
+                    write_sm3_c_reg(out, c_len, base, [0.0, 0.0, 0.0, 1.0]);
                 } else if param.name.eq_ignore_ascii_case("UpperSkyColor") {
-                    set_c(
-                        &mut c_regs,
+                    write_sm3_c_reg(
+                        out,
+                        c_len,
                         base,
                         [
                             nonneg_finite_f32(sky_u[0]) * exp,
@@ -2412,8 +3177,9 @@ pub fn pack_sm3_constants(
                         ],
                     );
                 } else if param.name.eq_ignore_ascii_case("LowerSkyColor") {
-                    set_c(
-                        &mut c_regs,
+                    write_sm3_c_reg(
+                        out,
+                        c_len,
                         base,
                         [
                             nonneg_finite_f32(sky_l[0]) * exp,
@@ -2428,10 +3194,11 @@ pub fn pack_sm3_constants(
                         1.0,
                         batch.sky_occluded,
                     );
-                    set_c(&mut c_regs, base, [0.0, 0.0, 0.0, sky_factor]);
+                    write_sm3_c_reg(out, c_len, base, [0.0, 0.0, 0.0, sky_factor]);
                 } else if param.name.eq_ignore_ascii_case("GBXDominantLightmapDiffuseColor") {
-                    set_c(
-                        &mut c_regs,
+                    write_sm3_c_reg(
+                        out,
+                        c_len,
                         base,
                         [
                             nonneg_finite_f32(frame.lightmap_tint[0]),
@@ -2444,8 +3211,9 @@ pub fn pack_sm3_constants(
                     .name
                     .eq_ignore_ascii_case("GBXDominantLightmapSpecularColor")
                 {
-                    set_c(
-                        &mut c_regs,
+                    write_sm3_c_reg(
+                        out,
+                        c_len,
                         base,
                         [
                             nonneg_finite_f32(frame.tod_specular_tint[0]),
@@ -2455,8 +3223,9 @@ pub fn pack_sm3_constants(
                         ],
                     );
                 } else if param.name.eq_ignore_ascii_case("LightMapScale") {
-                    set_c(
-                        &mut c_regs,
+                    write_sm3_c_reg(
+                        out,
+                        c_len,
                         base,
                         [
                             nonneg_finite_f32(batch.lightmap_scale_0[0]) * exp,
@@ -2466,8 +3235,9 @@ pub fn pack_sm3_constants(
                         ],
                     );
                     if count >= 2 {
-                        set_c(
-                            &mut c_regs,
+                        write_sm3_c_reg(
+                            out,
+                            c_len,
                             base + 1,
                             [
                                 nonneg_finite_f32(batch.lightmap_scale_1[0]) * exp,
@@ -2478,8 +3248,9 @@ pub fn pack_sm3_constants(
                         );
                     }
                 } else if param.name.eq_ignore_ascii_case("LightColorAndFalloffExponent") {
-                    set_c(
-                        &mut c_regs,
+                    write_sm3_c_reg(
+                        out,
+                        c_len,
                         base,
                         [
                             nonneg_finite_f32(frame.sun_color[0]) * exp,
@@ -2489,22 +3260,18 @@ pub fn pack_sm3_constants(
                         ],
                     );
                 } else if param.name.eq_ignore_ascii_case("TimeOfDayLightColor") {
-                    set_c(
-                        &mut c_regs,
+                    write_sm3_c_reg(
+                        out,
+                        c_len,
                         base,
-                        [
-                            nonneg_finite_f32(frame.lightmap_tint[0]),
-                            nonneg_finite_f32(frame.lightmap_tint[1]),
-                            nonneg_finite_f32(frame.lightmap_tint[2]),
-                            1.0,
-                        ],
+                        pack_time_of_day_light_color(frame.sun_color),
                     );
                 } else if param.name.eq_ignore_ascii_case("DistanceFieldParameters") {
                     let df_params = resolve_distance_field_parameters(
                         batch.shadow_factor,
                         frame.sdf_shadow_params,
                     );
-                    set_c(&mut c_regs, base, df_params);
+                    write_sm3_c_reg(out, c_len, base, df_params);
                 } else if param.name.eq_ignore_ascii_case("DistanceFadeParameters") {
                     let cooked = mat
                         .vectors
@@ -2521,12 +3288,13 @@ pub fn pack_sm3_constants(
                         ],
                         _ => [0.0, 0.0, 0.0, 0.0],
                     };
-                    set_c(&mut c_regs, base, fade);
+                    write_sm3_c_reg(out, c_len, base, fade);
                 } else if param.name.eq_ignore_ascii_case("RimShaderColor")
                     || param.name.eq_ignore_ascii_case("RimShader_Color")
                 {
-                    set_c(
-                        &mut c_regs,
+                    write_sm3_c_reg(
+                        out,
+                        c_len,
                         base,
                         [
                             nonneg_finite_f32(frame.rim_color[0]),
@@ -2536,8 +3304,9 @@ pub fn pack_sm3_constants(
                         ],
                     );
                 } else if param.name.eq_ignore_ascii_case("CameraWorldPos") {
-                    set_c(
-                        &mut c_regs,
+                    write_sm3_c_reg(
+                        out,
+                        c_len,
                         base,
                         [
                             frame.camera_pos[0],
@@ -2547,10 +3316,11 @@ pub fn pack_sm3_constants(
                         ],
                     );
                 } else if param.name.eq_ignore_ascii_case("ObjectWorldPositionAndRadius") {
-                    set_c(&mut c_regs, base, batch.object_center_radius);
+                    write_sm3_c_reg(out, c_len, base, batch.object_center_radius);
                 } else if param.name.eq_ignore_ascii_case("ScreenPositionScaleBias") {
-                    set_c(
-                        &mut c_regs,
+                    write_sm3_c_reg(
+                        out,
+                        c_len,
                         base,
                         compute_screen_position_scale_bias(
                             frame.viewport_size[0],
@@ -2559,20 +3329,21 @@ pub fn pack_sm3_constants(
                     );
                 } else if param.name.eq_ignore_ascii_case("EncodeFloatWScaleBias") {
                     // Encode constant positive depth 8192 uu -> oC0.w = +1.0 so SceneColor alpha stays opaque.
-                    set_c(&mut c_regs, base, [0.0, 8192.0, 0.0, 0.0]);
+                    write_sm3_c_reg(out, c_len, base, [0.0, 8192.0, 0.0, 0.0]);
                 } else if param.name.eq_ignore_ascii_case("NvStereoEnabled") {
-                    set_c(&mut c_regs, base, [0.0, 0.0, 0.0, 0.0]);
+                    write_sm3_c_reg(out, c_len, base, [0.0, 0.0, 0.0, 0.0]);
                 } else if param.name.eq_ignore_ascii_case("TwoSidedSign") {
-                    set_c(&mut c_regs, base, [batch.two_sided_sign; 4]);
+                    write_sm3_c_reg(out, c_len, base, [batch.two_sided_sign; 4]);
                 } else if param.name.eq_ignore_ascii_case("DecalNearFarPlaneDistance") {
                     // UE3 decal projection near/far clip plane distances: compiled BL2 decal PS
                     // checks `(-Near + 0.001) >= 0` (`texkill`) and divides by `Far` (`rcp(c.y)`),
                     // so `[0.0, 1.0, 0.0, 0.0]` preserves decal fragments at full unit opacity
                     // (verified structurally against cooked BL2 decal SM3 bytecode; live `UNVERIFIED`).
-                    set_c(&mut c_regs, base, [0.0, 1.0, 0.0, 0.0]);
+                    write_sm3_c_reg(out, c_len, base, [0.0, 1.0, 0.0, 0.0]);
                 } else if param.name.eq_ignore_ascii_case("WorldIncidentLighting") {
-                    set_c(
-                        &mut c_regs,
+                    write_sm3_c_reg(
+                        out,
+                        c_len,
                         base,
                         [
                             nonneg_finite_f32(frame.sun_color[0]) * exp,
@@ -2584,28 +3355,29 @@ pub fn pack_sm3_constants(
                 } else if param.name.eq_ignore_ascii_case("ViewProjectionMatrix") {
                     let tvp = translated_view_proj(frame.view_proj, frame.camera_pos);
                     for col in 0..count.min(4) {
-                        set_c(&mut c_regs, base + col, tvp.cols[col]);
+                        write_sm3_c_reg(out, c_len, base + col, tvp.cols[col]);
                     }
                 } else if param.name.eq_ignore_ascii_case("InvViewProjectionMatrix") {
                     for col in 0..count.min(4) {
-                        set_c(&mut c_regs, base + col, frame.inv_view_proj.cols[col]);
+                        write_sm3_c_reg(out, c_len, base + col, frame.inv_view_proj.cols[col]);
                     }
                 } else if param.name.eq_ignore_ascii_case("MinZ_MaxZRatio") {
-                    set_c(
-                        &mut c_regs,
+                    write_sm3_c_reg(
+                        out,
+                        c_len,
                         base,
                         compute_min_z_max_z_ratio(frame.near_plane),
                     );
                 } else if param.name.eq_ignore_ascii_case("SpotDirection") {
-                    set_c(&mut c_regs, base, [0.0, 0.0, -1.0, 0.0]);
+                    write_sm3_c_reg(out, c_len, base, [0.0, 0.0, -1.0, 0.0]);
                 } else if param.name.eq_ignore_ascii_case("SpotAngles") {
-                    set_c(&mut c_regs, base, [0.0, 1.0, 0.0, 0.0]);
+                    write_sm3_c_reg(out, c_len, base, [0.0, 1.0, 0.0, 0.0]);
                 } else if param.name.eq_ignore_ascii_case("Time") {
-                    set_c(&mut c_regs, base, [time_sec; 4]);
+                    write_sm3_c_reg(out, c_len, base, [time_sec; 4]);
                 } else if param.name.eq_ignore_ascii_case("MatInverseGamma") {
                     // UE3 inverse display gamma (`1 / 2.2`; prevents `pow(x, 0.0) = 1.0` washout; UNVERIFIED).
                     const INV_GAMMA: f32 = 1.0 / 2.2;
-                    set_c(&mut c_regs, base, [INV_GAMMA, INV_GAMMA, INV_GAMMA, 1.0]);
+                    write_sm3_c_reg(out, c_len, base, [INV_GAMMA, INV_GAMMA, INV_GAMMA, 1.0]);
                 } else if param.name.eq_ignore_ascii_case("LocalToWorldMatrix") {
                     // Identity 3x3 + batch world center fallback so world-space transforms never collapse to zero (UNVERIFIED).
                     let rows: [[f32; 4]; 4] = [
@@ -2620,16 +3392,16 @@ pub fn pack_sm3_constants(
                         ],
                     ];
                     for (row_idx, row) in rows.iter().take(count.min(4)).enumerate() {
-                        set_c(&mut c_regs, base + row_idx, *row);
+                        write_sm3_c_reg(out, c_len, base + row_idx, *row);
                     }
                 } else if param.name.eq_ignore_ascii_case("ObjectOrientation") {
                     // Default unit Z-up object orientation so `normalize(ObjectOrientation)` never NaNs (UNVERIFIED).
-                    set_c(&mut c_regs, base, [0.0, 0.0, 1.0, 0.0]);
+                    write_sm3_c_reg(out, c_len, base, [0.0, 0.0, 1.0, 0.0]);
                 }
             }
             Sm3ParamRegSet::Bool => {
-                if base < b_regs.len() {
-                    b_regs[base] = if (param.name.eq_ignore_ascii_case("bReceiveDynamicShadows")
+                if base < 16 {
+                    let bv = if (param.name.eq_ignore_ascii_case("bReceiveDynamicShadows")
                         || (has_dist_fade
                             && param.name.eq_ignore_ascii_case("bEnableDistanceShadowFading")))
                         && frame.receive_dynamic_shadows
@@ -2638,32 +3410,10 @@ pub fn pack_sm3_constants(
                     } else {
                         0
                     };
+                    write_sm3_b_reg(out, b_offset, has_b, base, bv);
                 }
             }
             Sm3ParamRegSet::Int4 | Sm3ParamRegSet::Sampler => {}
-        }
-    }
-
-    let mut cursor = 0usize;
-    if has_c {
-        for reg in &c_regs {
-            for f in reg {
-                if let Some(dst) = out.get_mut(cursor..cursor + 4) {
-                    dst.copy_from_slice(&f.to_le_bytes());
-                }
-                cursor += 4;
-            }
-        }
-    }
-    if has_i {
-        cursor += 16 * 16;
-    }
-    if has_b {
-        for &bv in &b_regs {
-            if let Some(dst) = out.get_mut(cursor..cursor + 4) {
-                dst.copy_from_slice(&bv.to_le_bytes());
-            }
-            cursor += 4;
         }
     }
 }
@@ -3495,7 +4245,10 @@ pub struct Sm3DrawBinding {
     /// Retained per-slot sampler plan when this shader samples viewport-sized targets
     /// (`LightAttenuationTexture`, `SceneColorTexture`, `SceneDepthTexture`).
     viewport_rebind: Option<Sm3ViewportRebindPlan>,
+    #[allow(dead_code)]
     compiled_ps: Arc<CompiledSm3Shader>,
+    compiled_params: CompiledSm3ParamPlan,
+    pending_dirty_flags: u8,
     uniform_expressions: Sm3UniformExpressionSet,
     material_data: Sm3MaterialData,
     batch_uniforms: Sm3BatchUniforms,
@@ -3731,6 +4484,8 @@ pub struct Sm3RuntimeScene {
     additive_sun_by_batch: Vec<Option<Sm3DrawBinding>>,
     uniform_arena: Option<wgpu::Buffer>,
     uniform_staging: Vec<u8>,
+    last_frame: Option<Sm3FrameUniforms>,
+    uploaded_once: bool,
     samplers_uv: Option<[wgpu::Sampler; 9]>,
     _fallback_cube_tex: wgpu::Texture,
     _fallback_3d_tex: wgpu::Texture,
@@ -4334,12 +5089,21 @@ impl Sm3RuntimeScene {
             if crate::executor::block_on(scope.pop()).is_some() {
                 return None;
             }
+            let compiled_params = CompiledSm3ParamPlan::compile(
+                &item.compiled_ps,
+                &item.uniform_expressions,
+                &item.material_data,
+                &item.batch_uniforms,
+            );
+            let pending_dirty_flags = compiled_params.dynamic_flags;
             Some(Sm3DrawBinding {
                 pipeline: item.pipeline,
                 uniform_group,
                 sampler_group: item.sampler_group,
                 viewport_rebind: item.viewport_rebind,
                 compiled_ps: item.compiled_ps,
+                compiled_params,
+                pending_dirty_flags,
                 uniform_expressions: item.uniform_expressions,
                 material_data: item.material_data,
                 batch_uniforms: item.batch_uniforms,
@@ -4432,12 +5196,32 @@ impl Sm3RuntimeScene {
         };
         eprintln!("{}", stats.log_line());
 
+        let mut uniform_staging = vec![0u8; total_arena_bytes];
+        for binding in basepass_by_batch
+            .iter()
+            .chain(additive_sun_by_batch.iter())
+            .flatten()
+        {
+            if binding.uniform_bytes == 0 {
+                continue;
+            }
+            if let Some(end) = binding.arena_offset.checked_add(binding.uniform_bytes)
+                && end <= uniform_staging.len()
+            {
+                binding
+                    .compiled_params
+                    .write_static(&mut uniform_staging[binding.arena_offset..end]);
+            }
+        }
+
         Self {
             stats,
             basepass_by_batch,
             additive_sun_by_batch,
             uniform_arena,
-            uniform_staging: vec![0u8; total_arena_bytes],
+            uniform_staging,
+            last_frame: None,
+            uploaded_once: false,
             samplers_uv: fallbacks.samplers_uv.cloned(),
             _fallback_cube_tex: fallback_cube_tex,
             _fallback_3d_tex: fallback_3d_tex,
@@ -4445,34 +5229,96 @@ impl Sm3RuntimeScene {
     }
 
     /// Updates all bound SM3 pixel shader constant blocks for the current frame in ONE single
-    /// `queue.write_buffer` upload.
+    /// `queue.write_buffer` upload, skipping static-only and unchanged bindings.
     pub fn update_uniforms(&mut self, queue: &wgpu::Queue, frame: &Sm3FrameUniforms) {
+        self.update_uniforms_visible(queue, frame, |_| true);
+    }
+
+    /// Updates bound SM3 pixel shader constant blocks whose inputs (`time`/`camera`/`lighting`)
+    /// changed AND whose batch passes `is_visible(batch_index)` in ONE `queue.write_buffer`
+    /// upload, accumulating dirty flags on skipped culled batches so they refresh cleanly as soon
+    /// as they become visible (`UNVERIFIED` host hot-path optimization).
+    pub fn update_uniforms_visible<F>(
+        &mut self,
+        queue: &wgpu::Queue,
+        frame: &Sm3FrameUniforms,
+        is_visible: F,
+    ) where
+        F: Fn(usize) -> bool,
+    {
         let Some(ref arena) = self.uniform_arena else {
             return;
         };
-        for binding in self
-            .basepass_by_batch
-            .iter()
-            .chain(self.additive_sun_by_batch.iter())
-            .flatten()
-        {
+        let changed = match self.last_frame.as_ref() {
+            Some(prev) => sm3_frame_change_mask(prev, frame),
+            None => SM3_DYN_ALL,
+        };
+        self.last_frame = Some(*frame);
+
+        let mut any_written = !self.uploaded_once;
+        for (batch_idx, slot) in self.basepass_by_batch.iter_mut().enumerate() {
+            let Some(binding) = slot.as_mut() else {
+                continue;
+            };
             if binding.uniform_bytes == 0 {
                 continue;
             }
-            if let Some(end) = binding.arena_offset.checked_add(binding.uniform_bytes)
-                && end <= self.uniform_staging.len()
-            {
-                pack_sm3_constants(
-                    &binding.compiled_ps,
-                    &binding.uniform_expressions,
-                    &binding.material_data,
-                    frame,
-                    &binding.batch_uniforms,
-                    &mut self.uniform_staging[binding.arena_offset..end],
-                );
+            binding.pending_dirty_flags |= changed & binding.compiled_params.dynamic_flags;
+            if binding.pending_dirty_flags != 0 && is_visible(batch_idx) {
+                if let Some(end) = binding.arena_offset.checked_add(binding.uniform_bytes)
+                    && end <= self.uniform_staging.len()
+                {
+                    binding.compiled_params.pack_dynamic(
+                        &binding.uniform_expressions,
+                        &binding.material_data,
+                        frame,
+                        &binding.batch_uniforms,
+                        &mut self.uniform_staging[binding.arena_offset..end],
+                    );
+                    any_written = true;
+                }
+                binding.pending_dirty_flags = 0;
             }
         }
-        queue.write_buffer(arena, 0, &self.uniform_staging);
+        for (batch_idx, slot) in self.additive_sun_by_batch.iter_mut().enumerate() {
+            let Some(binding) = slot.as_mut() else {
+                continue;
+            };
+            if binding.uniform_bytes == 0 {
+                continue;
+            }
+            binding.pending_dirty_flags |= changed & binding.compiled_params.dynamic_flags;
+            if binding.pending_dirty_flags != 0 && is_visible(batch_idx) {
+                if let Some(end) = binding.arena_offset.checked_add(binding.uniform_bytes)
+                    && end <= self.uniform_staging.len()
+                {
+                    binding.compiled_params.pack_dynamic(
+                        &binding.uniform_expressions,
+                        &binding.material_data,
+                        frame,
+                        &binding.batch_uniforms,
+                        &mut self.uniform_staging[binding.arena_offset..end],
+                    );
+                    any_written = true;
+                }
+                binding.pending_dirty_flags = 0;
+            }
+        }
+        if any_written {
+            queue.write_buffer(arena, 0, &self.uniform_staging);
+            self.uploaded_once = true;
+        }
+    }
+
+    /// Returns `true` when `batch_index`'s bound BasePass SM3 shader samples `SceneColorTexture`
+    /// or `SceneDepthTexture` (so Pass 5 `scene_color_depth_copy_pass` can skip when no visible
+    /// blended batch needs a scene copy).
+    pub fn batch_uses_scene_copy(&self, batch_index: usize) -> bool {
+        self.basepass(batch_index).is_some_and(|b| {
+            b.viewport_rebind
+                .as_ref()
+                .is_some_and(|p| p.uses_scene_color || p.uses_scene_depth)
+        })
     }
 
     /// Returns the BasePass SM3 binding for `batch_index`, if bound.
@@ -5403,7 +6249,10 @@ struct Sm3TerrainStageBinding {
     uniform_group: wgpu::BindGroup,
     sampler_group: wgpu::BindGroup,
     viewport_rebind: Option<Sm3ViewportRebindPlan>,
+    #[allow(dead_code)]
     compiled_ps: Arc<CompiledSm3Shader>,
+    compiled_params: CompiledSm3ParamPlan,
+    pending_dirty_flags: u8,
     uniform_expressions: Sm3UniformExpressionSet,
     material_data: Sm3MaterialData,
     arena_offset: usize,
@@ -5436,6 +6285,8 @@ pub struct Sm3TerrainRuntime {
     meshes: Vec<Option<Vec<Sm3TerrainLayerBinding>>>,
     uniform_arena: Option<wgpu::Buffer>,
     uniform_staging: Vec<u8>,
+    last_frame: Option<Sm3FrameUniforms>,
+    uploaded_once: bool,
     samplers_uv: Option<[wgpu::Sampler; 9]>,
     _fallback_cube_tex: wgpu::Texture,
     _fallback_3d_tex: wgpu::Texture,
@@ -6205,7 +7056,9 @@ impl Sm3TerrainRuntime {
             additive_sun_layers = 0;
         }
 
-        let make_stage = |st: PendingStage| -> Option<Sm3TerrainStageBinding> {
+        let make_stage = |st: PendingStage,
+                          batch_uniforms: &Sm3BatchUniforms|
+         -> Option<Sm3TerrainStageBinding> {
             let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
             let uniform_group = if st.uniform_bytes > 0
                 && let Some(ref arena) = uniform_arena
@@ -6232,12 +7085,21 @@ impl Sm3TerrainRuntime {
             if block_on(scope.pop()).is_some() {
                 return None;
             }
+            let compiled_params = CompiledSm3ParamPlan::compile(
+                &st.compiled_ps,
+                &st.uniform_expressions,
+                &st.material_data,
+                batch_uniforms,
+            );
+            let pending_dirty_flags = compiled_params.dynamic_flags;
             Some(Sm3TerrainStageBinding {
                 pipeline: st.pipeline,
                 uniform_group,
                 sampler_group: st.sampler_group,
                 viewport_rebind: st.viewport_rebind,
                 compiled_ps: st.compiled_ps,
+                compiled_params,
+                pending_dirty_flags,
                 uniform_expressions: st.uniform_expressions,
                 material_data: st.material_data,
                 arena_offset: st.arena_offset,
@@ -6259,13 +7121,13 @@ impl Sm3TerrainRuntime {
             let mut out_layers = Vec::with_capacity(pl_list.len());
             let mut ok = true;
             for pl in pl_list {
-                let Some(bp) = make_stage(pl.basepass) else {
+                let Some(bp) = make_stage(pl.basepass, &pl.batch_uniforms) else {
                     ok = false;
                     break;
                 };
                 let sun = match pl.additive_sun {
                     Some(s) => {
-                        let Some(built) = make_stage(s) else {
+                        let Some(built) = make_stage(s, &pl.batch_uniforms) else {
                             ok = false;
                             break;
                         };
@@ -6337,11 +7199,30 @@ impl Sm3TerrainRuntime {
             fallback_meshes: mesh_layers.len().saturating_sub(final_bound_meshes),
         };
 
+        let mut uniform_staging = vec![0u8; total_arena_bytes];
+        for layers in final_meshes.iter().flatten() {
+            for layer in layers {
+                for st in std::iter::once(&layer.basepass).chain(layer.additive_sun.iter()) {
+                    if st.uniform_bytes == 0 {
+                        continue;
+                    }
+                    if let Some(end) = st.arena_offset.checked_add(st.uniform_bytes)
+                        && end <= uniform_staging.len()
+                    {
+                        st.compiled_params
+                            .write_static(&mut uniform_staging[st.arena_offset..end]);
+                    }
+                }
+            }
+        }
+
         Self {
             stats,
             meshes: final_meshes,
             uniform_arena,
-            uniform_staging: vec![0u8; total_arena_bytes],
+            uniform_staging,
+            last_frame: None,
+            uploaded_once: false,
             samplers_uv: fallbacks.samplers_uv.cloned(),
             _fallback_cube_tex: fallback_cube_tex,
             _fallback_3d_tex: fallback_3d_tex,
@@ -6357,42 +7238,60 @@ impl Sm3TerrainRuntime {
 
     /// Updates all bound terrain SM3 layer vertex-adapter uniforms and PS constant blocks.
     pub fn update_uniforms(&mut self, queue: &wgpu::Queue, frame: &Sm3FrameUniforms) {
-        for layers in self.meshes.iter().flatten() {
-            for layer in layers {
-                let g_bytes = pack_terrain_sm3_globals_with_lm(
-                    &frame.view_proj,
-                    frame.camera_pos,
-                    frame.sun_dir,
-                    layer.uv_scale,
-                    layer.uv_pan,
-                    layer.uv_rotation_deg,
-                    layer.slot,
-                    layer.lm_uv_scale_bias,
-                    layer.sh_uv_scale_bias,
-                );
-                queue.write_buffer(&layer.globals_buffer, 0, &g_bytes);
-                for st in std::iter::once(&layer.basepass).chain(layer.additive_sun.iter()) {
+        let changed = match self.last_frame.as_ref() {
+            Some(prev) => sm3_frame_change_mask(prev, frame),
+            None => SM3_DYN_ALL,
+        };
+        self.last_frame = Some(*frame);
+        let mut any_ps_written = !self.uploaded_once;
+        let globals_changed =
+            !self.uploaded_once || (changed & (SM3_DYN_CAMERA | SM3_DYN_LIGHTING)) != 0;
+
+        for layers in self.meshes.iter_mut().flatten() {
+            for layer in layers.iter_mut() {
+                if globals_changed {
+                    let g_bytes = pack_terrain_sm3_globals_with_lm(
+                        &frame.view_proj,
+                        frame.camera_pos,
+                        frame.sun_dir,
+                        layer.uv_scale,
+                        layer.uv_pan,
+                        layer.uv_rotation_deg,
+                        layer.slot,
+                        layer.lm_uv_scale_bias,
+                        layer.sh_uv_scale_bias,
+                    );
+                    queue.write_buffer(&layer.globals_buffer, 0, &g_bytes);
+                }
+                let batch_uniforms = &layer.batch_uniforms;
+                for st in std::iter::once(&mut layer.basepass).chain(layer.additive_sun.iter_mut())
+                {
                     if st.uniform_bytes == 0 {
                         continue;
                     }
-                    if let Some(end) = st.arena_offset.checked_add(st.uniform_bytes)
-                        && end <= self.uniform_staging.len()
-                    {
-                        pack_sm3_constants(
-                            &st.compiled_ps,
-                            &st.uniform_expressions,
-                            &st.material_data,
-                            frame,
-                            &layer.batch_uniforms,
-                            &mut self.uniform_staging[st.arena_offset..end],
-                        );
+                    st.pending_dirty_flags |= changed & st.compiled_params.dynamic_flags;
+                    if st.pending_dirty_flags != 0 {
+                        if let Some(end) = st.arena_offset.checked_add(st.uniform_bytes)
+                            && end <= self.uniform_staging.len()
+                        {
+                            st.compiled_params.pack_dynamic(
+                                &st.uniform_expressions,
+                                &st.material_data,
+                                frame,
+                                batch_uniforms,
+                                &mut self.uniform_staging[st.arena_offset..end],
+                            );
+                            any_ps_written = true;
+                        }
+                        st.pending_dirty_flags = 0;
                     }
                 }
             }
         }
-        if let Some(ref arena) = self.uniform_arena {
+        if any_ps_written && let Some(ref arena) = self.uniform_arena {
             queue.write_buffer(arena, 0, &self.uniform_staging);
         }
+        self.uploaded_once = true;
     }
 
     /// Returns per-slot `Some([bool; 4])` lightmap-bound flags for a bound terrain mesh `mesh_idx`,
@@ -6510,6 +7409,54 @@ impl Sm3TerrainRuntime {
                 pass.set_bind_group(2, &layer.globals_group, &[]);
                 for range in chunk_ranges {
                     pass.draw_indexed(range.clone(), 0, 0..1);
+                }
+            }
+        }
+        true
+    }
+
+    /// Like [`Self::draw_mesh`], accepting `(index_range, active_layer_mask)` per visible terrain
+    /// chunk so layers whose blend weight is `0` across a chunk are skipped cleanly (avoiding
+    /// wasted BasePass + AdditiveSun draws on zero-weight terrain layers; `UNVERIFIED` host
+    /// hot-path optimization).
+    pub fn draw_mesh_masked<'pass>(
+        &'pass self,
+        pass: &mut wgpu::RenderPass<'pass>,
+        mesh_index: usize,
+        chunks: &[(std::ops::Range<u32>, u8)],
+        sun_active: bool,
+    ) -> bool {
+        let Some(Some(layers)) = self.meshes.get(mesh_index) else {
+            return false;
+        };
+        if layers.is_empty() || chunks.is_empty() {
+            return true;
+        }
+        for layer in layers {
+            let layer_bit = 1u8 << (layer.slot.min(7));
+            if !chunks.iter().any(|&(_, mask)| (mask & layer_bit) != 0) {
+                continue;
+            }
+            pass.set_pipeline(&layer.basepass.pipeline.pipeline);
+            pass.set_bind_group(0, &layer.basepass.uniform_group, &[]);
+            pass.set_bind_group(1, &layer.basepass.sampler_group, &[]);
+            pass.set_bind_group(2, &layer.globals_group, &[]);
+            for (range, mask) in chunks {
+                if (*mask & layer_bit) != 0 {
+                    pass.draw_indexed(range.clone(), 0, 0..1);
+                }
+            }
+            if sun_active
+                && let Some(ref sun) = layer.additive_sun
+            {
+                pass.set_pipeline(&sun.pipeline.pipeline);
+                pass.set_bind_group(0, &sun.uniform_group, &[]);
+                pass.set_bind_group(1, &sun.sampler_group, &[]);
+                pass.set_bind_group(2, &layer.globals_group, &[]);
+                for (range, mask) in chunks {
+                    if (*mask & layer_bit) != 0 {
+                        pass.draw_indexed(range.clone(), 0, 0..1);
+                    }
                 }
             }
         }
@@ -6961,6 +7908,8 @@ pub struct Sm3SkinnedRuntime {
     additive_sun_by_section: Vec<Option<Sm3DrawBinding>>,
     uniform_arena: Option<wgpu::Buffer>,
     uniform_staging: Vec<u8>,
+    last_frame: Option<Sm3FrameUniforms>,
+    uploaded_once: bool,
     samplers_uv: Option<[wgpu::Sampler; 9]>,
     _fallback_cube_tex: wgpu::Texture,
     _fallback_3d_tex: wgpu::Texture,
@@ -7344,12 +8293,21 @@ impl Sm3SkinnedRuntime {
             if block_on(scope.pop()).is_some() {
                 return None;
             }
+            let compiled_params = CompiledSm3ParamPlan::compile(
+                &item.compiled_ps,
+                &item.uniform_expressions,
+                &item.material_data,
+                &item.batch_uniforms,
+            );
+            let pending_dirty_flags = compiled_params.dynamic_flags;
             Some(Sm3DrawBinding {
                 pipeline: item.pipeline,
                 uniform_group,
                 sampler_group: item.sampler_group,
                 viewport_rebind: item.viewport_rebind,
                 compiled_ps: item.compiled_ps,
+                compiled_params,
+                pending_dirty_flags,
                 uniform_expressions: item.uniform_expressions,
                 material_data: item.material_data,
                 batch_uniforms: item.batch_uniforms,
@@ -7406,12 +8364,32 @@ impl Sm3SkinnedRuntime {
             fallback_sections: sections.len().saturating_sub(final_bound_sections),
         };
 
+        let mut uniform_staging = vec![0u8; total_arena_bytes];
+        for binding in basepass_by_section
+            .iter()
+            .chain(additive_sun_by_section.iter())
+            .flatten()
+        {
+            if binding.uniform_bytes == 0 {
+                continue;
+            }
+            if let Some(end) = binding.arena_offset.checked_add(binding.uniform_bytes)
+                && end <= uniform_staging.len()
+            {
+                binding
+                    .compiled_params
+                    .write_static(&mut uniform_staging[binding.arena_offset..end]);
+            }
+        }
+
         Self {
             stats,
             basepass_by_section,
             additive_sun_by_section,
             uniform_arena,
-            uniform_staging: vec![0u8; total_arena_bytes],
+            uniform_staging,
+            last_frame: None,
+            uploaded_once: false,
             samplers_uv: fallbacks.samplers_uv.cloned(),
             _fallback_cube_tex: fallback_cube_tex,
             _fallback_3d_tex: fallback_3d_tex,
@@ -7423,29 +8401,43 @@ impl Sm3SkinnedRuntime {
         let Some(ref arena) = self.uniform_arena else {
             return;
         };
+        let changed = match self.last_frame.as_ref() {
+            Some(prev) => sm3_frame_change_mask(prev, frame),
+            None => SM3_DYN_ALL,
+        };
+        self.last_frame = Some(*frame);
+
+        let mut any_written = !self.uploaded_once;
         for binding in self
             .basepass_by_section
-            .iter()
-            .chain(self.additive_sun_by_section.iter())
+            .iter_mut()
+            .chain(self.additive_sun_by_section.iter_mut())
             .flatten()
         {
             if binding.uniform_bytes == 0 {
                 continue;
             }
-            if let Some(end) = binding.arena_offset.checked_add(binding.uniform_bytes)
-                && end <= self.uniform_staging.len()
-            {
-                pack_sm3_constants(
-                    &binding.compiled_ps,
-                    &binding.uniform_expressions,
-                    &binding.material_data,
-                    frame,
-                    &binding.batch_uniforms,
-                    &mut self.uniform_staging[binding.arena_offset..end],
-                );
+            binding.pending_dirty_flags |= changed & binding.compiled_params.dynamic_flags;
+            if binding.pending_dirty_flags != 0 {
+                if let Some(end) = binding.arena_offset.checked_add(binding.uniform_bytes)
+                    && end <= self.uniform_staging.len()
+                {
+                    binding.compiled_params.pack_dynamic(
+                        &binding.uniform_expressions,
+                        &binding.material_data,
+                        frame,
+                        &binding.batch_uniforms,
+                        &mut self.uniform_staging[binding.arena_offset..end],
+                    );
+                    any_written = true;
+                }
+                binding.pending_dirty_flags = 0;
             }
         }
-        queue.write_buffer(arena, 0, &self.uniform_staging);
+        if any_written {
+            queue.write_buffer(arena, 0, &self.uniform_staging);
+            self.uploaded_once = true;
+        }
     }
 
     /// Rebinds `LightAttenuationTexture` / `SceneColorTexture` / `SceneDepthTexture` across
@@ -8245,6 +9237,8 @@ mod tests {
                 sampler_group,
                 viewport_rebind: rebind_plan,
                 compiled_ps: Arc::new(compiled_ps),
+                compiled_params: CompiledSm3ParamPlan::default(),
+                pending_dirty_flags: SM3_DYN_ALL,
                 uniform_expressions: exprs.clone(),
                 material_data: mat.clone(),
                 batch_uniforms: Sm3BatchUniforms::default(),
@@ -8253,6 +9247,8 @@ mod tests {
             })],
             uniform_arena: None,
             uniform_staging: Vec::new(),
+            last_frame: None,
+            uploaded_once: false,
             samplers_uv: None,
             _fallback_cube_tex: cube_t,
             _fallback_3d_tex: tex3d_t,
@@ -8935,6 +9931,8 @@ mod tests {
                 sampler_group,
                 viewport_rebind: plan,
                 compiled_ps: Arc::new(trans_ps),
+                compiled_params: CompiledSm3ParamPlan::default(),
+                pending_dirty_flags: SM3_DYN_ALL,
                 uniform_expressions: Default::default(),
                 material_data: Default::default(),
                 batch_uniforms: Default::default(),
@@ -8944,6 +9942,8 @@ mod tests {
             additive_sun_by_batch: vec![None],
             uniform_arena: None,
             uniform_staging: Vec::new(),
+            last_frame: None,
+            uploaded_once: false,
             samplers_uv: None,
             _fallback_cube_tex: cube_t,
             _fallback_3d_tex: t3d_t,
@@ -9116,6 +10116,8 @@ mod tests {
                 sampler_group,
                 viewport_rebind: plan,
                 compiled_ps: Arc::new(dual_ps),
+                compiled_params: CompiledSm3ParamPlan::default(),
+                pending_dirty_flags: SM3_DYN_ALL,
                 uniform_expressions: Default::default(),
                 material_data: Default::default(),
                 batch_uniforms: Default::default(),
@@ -9125,6 +10127,8 @@ mod tests {
             additive_sun_by_batch: vec![None],
             uniform_arena: None,
             uniform_staging: Vec::new(),
+            last_frame: None,
+            uploaded_once: false,
             samplers_uv: None,
             _fallback_cube_tex: cube_t,
             _fallback_3d_tex: t3d_t,
@@ -9807,5 +10811,131 @@ fn fs_main(inp: FsIn) -> FsOut {\n\
         frame.camera_pos = [f32::NAN, 0.0, 0.0];
         let fallback_tvp = translated_view_proj(vp, frame.camera_pos);
         assert_eq!(fallback_tvp.cols, vp.cols);
+    }
+
+    #[test]
+    fn time_of_day_light_color_packs_sun_rgb_and_peak_brightness_and_compiled_plan_matches_pack() {
+        // 1. Glacial_P ref_01 sunlit dominant light: rgb * w / 3.0 == sun_color / 3.0.
+        let glacial_tod = pack_time_of_day_light_color([3.0, 2.95, 2.92]);
+        assert!((glacial_tod[3] - 3.0).abs() < 1e-5);
+        assert!((glacial_tod[0] * glacial_tod[3] / 3.0 - 1.0).abs() < 1e-5);
+        assert!((glacial_tod[1] * glacial_tod[3] / 3.0 - 2.95 / 3.0).abs() < 1e-5);
+        assert!((glacial_tod[2] * glacial_tod[3] / 3.0 - 2.92 / 3.0).abs() < 1e-5);
+
+        // Dim dusk/night scales down proportionally; zero/non-finite sanitizes to [0; 4].
+        let dusk = pack_time_of_day_light_color([0.15, 0.25, 0.50]);
+        assert!((dusk[3] - 0.50).abs() < 1e-5);
+        assert!((dusk[0] * dusk[3] - 0.15).abs() < 1e-5);
+        assert_eq!(pack_time_of_day_light_color([0.0, 0.0, 0.0]), [0.0; 4]);
+        assert_eq!(pack_time_of_day_light_color([f32::NAN, -1.0, 0.0]), [0.0; 4]);
+
+        // 2. CompiledSm3ParamPlan matches pack_sm3_constants byte-for-byte across static + dynamic slots.
+        let mut compiled = compile_sm3_to_wgsl(&build_synthetic_ps_bytecode()).unwrap();
+        compiled.const_buffer_len = 8;
+        compiled.const_slots_used = (0..8).collect();
+        compiled.bool_regs_used = vec![0];
+        compiled.param_map = vec![
+            Sm3ParamBinding {
+                name: "UniformPixelVector_0".into(),
+                reg_set: Sm3ParamRegSet::Float4,
+                base_index: 0,
+                num_registers: 1,
+            },
+            Sm3ParamBinding {
+                name: "UniformPixelScalars_0".into(),
+                reg_set: Sm3ParamRegSet::Float4,
+                base_index: 1,
+                num_registers: 1,
+            },
+            Sm3ParamBinding {
+                name: "TimeOfDayLightColor".into(),
+                reg_set: Sm3ParamRegSet::Float4,
+                base_index: 2,
+                num_registers: 1,
+            },
+            Sm3ParamBinding {
+                name: "CameraWorldPos".into(),
+                reg_set: Sm3ParamRegSet::Float4,
+                base_index: 3,
+                num_registers: 1,
+            },
+            Sm3ParamBinding {
+                name: "DiffuseOverrideParameter".into(),
+                reg_set: Sm3ParamRegSet::Float4,
+                base_index: 4,
+                num_registers: 1,
+            },
+            Sm3ParamBinding {
+                name: "Time".into(),
+                reg_set: Sm3ParamRegSet::Float4,
+                base_index: 5,
+                num_registers: 1,
+            },
+            Sm3ParamBinding {
+                name: "UpperSkyColor".into(),
+                reg_set: Sm3ParamRegSet::Float4,
+                base_index: 6,
+                num_registers: 1,
+            },
+            Sm3ParamBinding {
+                name: "bReceiveDynamicShadows".into(),
+                reg_set: Sm3ParamRegSet::Bool,
+                base_index: 0,
+                num_registers: 1,
+            },
+        ];
+        let exprs = Sm3UniformExpressionSet {
+            pixel_vectors: vec![Sm3UniformExpr::VectorParameter {
+                name: "p_Color".into(),
+                default: [0.2, 0.4, 0.6, 1.0],
+            }],
+            pixel_scalars: vec![Sm3UniformExpr::Time],
+            ..Default::default()
+        };
+        let mat = Sm3MaterialData {
+            vectors: vec![("p_Color".into(), [0.7, 0.8, 0.9, 1.0])],
+            ..Default::default()
+        };
+        let batch = Sm3BatchUniforms::default();
+        let frame = Sm3FrameUniforms {
+            view_proj: Mat4::IDENTITY,
+            inv_view_proj: Mat4::IDENTITY,
+            viewport_size: [1280, 720],
+            near_plane: crate::camera::NEAR,
+            camera_pos: [12.0, -34.0, 56.0],
+            sun_dir: [0.0, 0.0, 1.0],
+            sun_color: [3.0, 2.95, 2.92],
+            sky_upper: [0.13, 0.30, 0.67],
+            sky_lower: [0.05, 0.08, 0.14],
+            raw_sky_upper: [0.13, 0.30, 0.67],
+            raw_sky_lower: [0.05, 0.08, 0.14],
+            lightmap_tint: [0.106, 0.234, 0.526],
+            tod_specular_tint: [1.0, 1.0, 1.0],
+            sdf_shadow_params: [-0.45, 10.0, 2.0],
+            rim_color: [0.0; 3],
+            exposure: 1.0,
+            time_sec: 4.25,
+            receive_dynamic_shadows: true,
+            sky_time_of_day_override: None,
+            sky_brightness_override: None,
+            cloud_brightness_override: None,
+            cloud_cap_opacity_override: None,
+            sun_spot_brightness_override: None,
+            enable_aurora_override: None,
+            sky_horizon_color_multiplier_override: None,
+        };
+        let (_, _, _, total_bytes) = sm3_constants_layout(&compiled).unwrap();
+        let mut ref_buf = vec![0u8; total_bytes];
+        pack_sm3_constants(&compiled, &exprs, &mat, &frame, &batch, &mut ref_buf);
+
+        let plan = CompiledSm3ParamPlan::compile(&compiled, &exprs, &mat, &batch);
+        assert_eq!(plan.dynamic_flags, SM3_DYN_ALL);
+        let mut plan_buf = vec![0u8; total_bytes];
+        plan.write_static(&mut plan_buf);
+        plan.pack_dynamic(&exprs, &mat, &frame, &batch, &mut plan_buf);
+        assert_eq!(
+            plan_buf, ref_buf,
+            "CompiledSm3ParamPlan must match pack_sm3_constants byte-for-byte"
+        );
     }
 }

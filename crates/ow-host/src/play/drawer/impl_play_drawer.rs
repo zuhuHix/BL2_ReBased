@@ -210,6 +210,9 @@ pub(super) struct DrawerWave17Entry {
     pub(super) total_vfx_dispatched: usize,
     pub(super) total_skinned_fx_applied: usize,
     pub(super) graphics_toggles: (bool, bool, bool, crate::pause_movie::ShadowQualityPreset),
+    pub(super) graphics_options_overridden: bool,
+    pub(super) last_raw_graphics_options:
+        Option<(bool, bool, bool, crate::pause_movie::ShadowQualityPreset)>,
 }
 
 impl DrawerWave17Entry {
@@ -236,6 +239,8 @@ impl DrawerWave17Entry {
                 true,
                 crate::pause_movie::ShadowQualityPreset::High,
             ),
+            graphics_options_overridden: false,
+            last_raw_graphics_options: None,
         }
     }
 
@@ -942,6 +947,8 @@ impl PlayDrawer {
             return Ok(false);
         };
         if self.mission_turn_in_driver.is_none()
+            && self.mission_turn_in_bundle.is_some()
+            && self.ui.as_ref().is_some_and(|ui| ui.player().is_some())
             && let Some(bundle) = self.mission_turn_in_bundle.take()
             && let Some(ui) = self.ui.as_mut()
             && let Some(player) = ui.player_mut()
@@ -951,9 +958,14 @@ impl PlayDrawer {
                 bundle.mission_swf,
             );
             if let Ok(movie) = player.load_with_virtual_assets(&desc, bundle.virtual_assets) {
-                let mut driver = crate::missions_movie::Bl2MissionTurnInDriver::new(movie);
-                if driver.boot(player).is_ok() {
-                    self.mission_turn_in_driver = Some(driver);
+                // Register immediately so `WindowedUiLayer::encode_with_bl2_ui` NEVER composites
+                // this modal as a gameplay HUD layer after the turn-in closes.
+                ui.set_mission_turn_in_movie(Some(movie));
+                if let Some(player) = ui.player_mut() {
+                    let mut driver = crate::missions_movie::Bl2MissionTurnInDriver::new(movie);
+                    if driver.boot(player).is_ok() {
+                        self.mission_turn_in_driver = Some(driver);
+                    }
                 }
             }
         }
@@ -973,7 +985,21 @@ impl PlayDrawer {
         let compositor = self
             .mission_turn_in_compositor
             .get_or_insert_with(|| crate::ui::UiCompositor::new(device, format));
-        compositor.encode(device, encoder, target, &movie_view);
+        let tilt = match state.phase() {
+            crate::missions_movie::MissionTurnInPhase::RewardsConfirm => crate::ui::Menu3dTilt {
+                y_rotation_deg: 6.0,
+                origin_x: crate::missions_movie::MISSION_TURNIN_REWARD_X as f32,
+                origin_y: crate::missions_movie::MISSION_TURNIN_REWARD_Y as f32,
+                ..crate::ui::Menu3dTilt::identity()
+            },
+            _ => crate::ui::Menu3dTilt {
+                y_rotation_deg: 6.0,
+                origin_x: crate::missions_movie::MISSION_TURNIN_MISSIONS_X as f32,
+                origin_y: crate::missions_movie::MISSION_TURNIN_SINGLE_MISSION_Y as f32,
+                ..crate::ui::Menu3dTilt::identity()
+            },
+        };
+        compositor.encode_with_tilt(device, encoder, target, &movie_view, tilt);
         Ok(true)
     }
 
@@ -1128,14 +1154,46 @@ impl PlayDrawer {
     /// `OW_GPU_PROFILE` override). Safe to call either before or after [`Drawer::attach`] (**UNVERIFIED** host profile).
     pub fn configure_adapter(&mut self, device_type: wgpu::DeviceType) {
         let effective = resolve_effective_device_type_from_env(device_type);
+        let is_igpu = is_integrated_or_cpu_device(effective);
         self.adapter_device_type = Some(effective);
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.configure_for_device_type(effective);
+            renderer
+                .post_process_mut()
+                .set_fast_menu_mode(is_igpu && is_front_end_menu_map(&self.map_name));
         }
         if let Some(ui) = self.ui.as_mut() {
-            ui.set_integrated_gpu(is_integrated_or_cpu_device(effective));
+            ui.set_integrated_gpu(is_igpu);
+        }
+        let overridden = self.with_wave17_drawer_ref(|e| {
+            e.is_some_and(|st| st.graphics_options_overridden)
+        });
+        if !overridden {
+            let adapted = crate::pause_movie::HostUserOptions::for_device_type(effective);
+            self.user_options.ssao_enabled = adapted.ssao_enabled;
+            self.user_options.bloom_enabled = adapted.bloom_enabled;
+            self.user_options.shadow_quality = adapted.shadow_quality;
+            self.with_wave17_drawer_mut(|entry| {
+                entry.graphics_toggles = (
+                    self.user_options.ssao_enabled,
+                    self.user_options.bloom_enabled,
+                    self.user_options.ink_outlines_enabled,
+                    self.user_options.shadow_quality,
+                );
+            });
+        } else if self.renderer.is_some() {
+            self.sync_wave17_graphics_toggles_to_renderer();
         }
         self.emit_gpu_profile_notice_once(effective);
+    }
+
+    fn is_integrated_gpu_profile_active(&self) -> bool {
+        self.adapter_device_type
+            .is_some_and(is_integrated_or_cpu_device)
+            || self
+                .renderer
+                .as_ref()
+                .is_some_and(|r| r.post_process().is_integrated_gpu_profile())
     }
 
     /// Effective adapter [`wgpu::DeviceType`] configured on this drawer, if known.
@@ -4527,6 +4585,14 @@ impl PlayDrawer {
     ) {
         let spawned_vfx =
             draw_world::dispatch_wave17_vfx_events(&mut self.vfx_state, &frame.vfx_events);
+        let is_igpu = self.is_integrated_gpu_profile_active();
+        let default_opts = crate::pause_movie::HostUserOptions::default();
+        let default_gfx = (
+            default_opts.ssao_enabled,
+            default_opts.bloom_enabled,
+            default_opts.ink_outlines_enabled,
+            default_opts.shadow_quality,
+        );
         self.with_wave17_drawer_mut(|entry| {
             entry.boss_bars = frame.boss_bars;
             entry.skill_buffs = frame.skill_buffs;
@@ -4537,12 +4603,26 @@ impl PlayDrawer {
             entry.kiosk_visual = frame.kiosk_visual;
             entry.inspect_rim_light = frame.inspect_rim_light;
             entry.total_vfx_dispatched = entry.total_vfx_dispatched.saturating_add(spawned_vfx);
-            entry.graphics_toggles = (
+            let frame_gfx = (
                 frame.ssao_enabled,
                 frame.bloom_enabled,
                 frame.ink_outlines_enabled,
                 frame.shadow_quality,
             );
+            entry.graphics_toggles =
+                if is_igpu && !entry.graphics_options_overridden && frame_gfx == default_gfx {
+                    let igpu_opts = crate::pause_movie::HostUserOptions::for_device_type(
+                        wgpu::DeviceType::IntegratedGpu,
+                    );
+                    (
+                        igpu_opts.ssao_enabled,
+                        igpu_opts.bloom_enabled,
+                        frame.ink_outlines_enabled,
+                        igpu_opts.shadow_quality,
+                    )
+                } else {
+                    frame_gfx
+                };
         });
     }
 
@@ -4591,13 +4671,38 @@ impl PlayDrawer {
 
     /// Applies Pause Graphics Toggles (`ssao_enabled`, `bloom_enabled`, `ink_outlines_enabled`,
     /// `shadow_quality`) from `self.user_options` directly onto `self.renderer`'s
-    /// [`crate::postprocess::PostProcessPass`] (`#1399`; `UNVERIFIED`).
+    /// [`crate::postprocess::PostProcessPass`] (`#1399`; `UNVERIFIED`), preserving integrated GPU
+    /// fast-mode defaults until the user explicitly overrides graphics options.
     pub(super) fn sync_wave17_graphics_toggles_to_renderer(&mut self) {
-        let opts = self.user_options.sanitized();
+        let mut opts = self.user_options.sanitized();
+        let is_igpu = self.is_integrated_gpu_profile_active();
+        let overridden = self.with_wave17_drawer_ref(|e| {
+            e.is_some_and(|st| st.graphics_options_overridden)
+        });
+        if is_igpu && !overridden {
+            let default_opts = crate::pause_movie::HostUserOptions::default();
+            if opts.ssao_enabled == default_opts.ssao_enabled
+                && opts.bloom_enabled == default_opts.bloom_enabled
+                && opts.ink_outlines_enabled == default_opts.ink_outlines_enabled
+                && opts.shadow_quality == default_opts.shadow_quality
+            {
+                let igpu_opts = crate::pause_movie::HostUserOptions::for_device_type(
+                    wgpu::DeviceType::IntegratedGpu,
+                );
+                opts.ssao_enabled = igpu_opts.ssao_enabled;
+                opts.bloom_enabled = igpu_opts.bloom_enabled;
+                opts.shadow_quality = igpu_opts.shadow_quality;
+                self.user_options.ssao_enabled = opts.ssao_enabled;
+                self.user_options.bloom_enabled = opts.bloom_enabled;
+                self.user_options.shadow_quality = opts.shadow_quality;
+            }
+        }
+        let fast_menu = is_igpu && is_front_end_menu_map(&self.map_name);
         if let Some(renderer) = self.renderer.as_mut() {
             let pp = renderer.post_process_mut();
             pp.set_ssao_enabled(opts.ssao_enabled);
             pp.set_bloom_enabled(opts.bloom_enabled);
+            pp.set_fast_menu_mode(fast_menu);
             let mut overrides = crate::postprocess::PostProcessLiveOverrides::default();
             if !opts.ink_outlines_enabled {
                 overrides.ink_overrides = Some(crate::postprocess::InkLiveOverrides {
@@ -5358,8 +5463,45 @@ impl PlayDrawer {
 
     /// Applies sanitized [`HostUserOptions`] live onto 4-bus audio volumes (`audio.apply_user_options`),
     /// horizontal FOV (`self.fov_deg`), and `ActionBridge::set_user_options` (Wave 5 P5-04 / P5-13 / P5-19).
+    ///
+    /// On integrated/software GPU adapters, untouched default graphics toggles
+    /// (`HostUserOptions::default()`) are adapted via [`HostUserOptions::for_device_type`] so
+    /// iGPU fast mode is not clobbered on startup; any explicit user graphics toggle is honored.
     pub fn apply_user_options(&mut self, options: &crate::pause_movie::HostUserOptions) {
-        let sanitized = options.sanitized();
+        let mut sanitized = options.sanitized();
+        let default_opts = crate::pause_movie::HostUserOptions::default();
+        let raw_gfx = (
+            sanitized.ssao_enabled,
+            sanitized.bloom_enabled,
+            sanitized.ink_outlines_enabled,
+            sanitized.shadow_quality,
+        );
+        let default_gfx = (
+            default_opts.ssao_enabled,
+            default_opts.bloom_enabled,
+            default_opts.ink_outlines_enabled,
+            default_opts.shadow_quality,
+        );
+        let is_igpu = self.is_integrated_gpu_profile_active();
+        let overridden = self.with_wave17_drawer_mut(|entry| {
+            if raw_gfx != default_gfx {
+                entry.graphics_options_overridden = true;
+            } else if let Some(prev) = entry.last_raw_graphics_options
+                && prev != raw_gfx
+            {
+                entry.graphics_options_overridden = true;
+            }
+            entry.last_raw_graphics_options = Some(raw_gfx);
+            entry.graphics_options_overridden
+        });
+        if is_igpu && !overridden && raw_gfx == default_gfx {
+            let igpu_opts = crate::pause_movie::HostUserOptions::for_device_type(
+                wgpu::DeviceType::IntegratedGpu,
+            );
+            sanitized.ssao_enabled = igpu_opts.ssao_enabled;
+            sanitized.bloom_enabled = igpu_opts.bloom_enabled;
+            sanitized.shadow_quality = igpu_opts.shadow_quality;
+        }
         self.user_options = sanitized;
         self.fov_deg = f64::from(sanitized.fov_deg).clamp(MIN_FOV_DEG, MAX_FOV_DEG);
         if let Some(audio) = self.audio.as_mut() {
@@ -6755,6 +6897,164 @@ impl PlayDrawer {
         }
         std::fs::write(path, png).map_err(|e| e.to_string())?;
         Ok(path.clone())
+    }
+}
+
+#[cfg(test)]
+mod igpu_user_options_tests {
+    use super::super::*;
+    use crate::render::Drawer;
+    use crate::pause_movie::{HostUserOptions, ShadowQualityPreset};
+
+    #[test]
+    fn integrated_gpu_keeps_ssao_and_bloom_disabled_on_default_apply_until_explicit_user_toggle() {
+        if resolve_effective_device_type_from_env(wgpu::DeviceType::IntegratedGpu)
+            != wgpu::DeviceType::IntegratedGpu
+        {
+            return;
+        }
+
+        // 1. IntegratedGpu: initial apply_user_options(&HostUserOptions::default()) must NOT
+        //    clobber iGPU fast-mode defaults (SSAO=false, Bloom=false, ShadowQuality=Medium).
+        let mut igpu_drawer =
+            PlayDrawer::new_headless(Rc::new(RefCell::new(PlayDrawReport::default())));
+        igpu_drawer.configure_adapter(wgpu::DeviceType::IntegratedGpu);
+        igpu_drawer.apply_user_options(&HostUserOptions::default());
+        assert!(!igpu_drawer.user_options().ssao_enabled);
+        assert!(!igpu_drawer.user_options().bloom_enabled);
+        assert!(igpu_drawer.user_options().ink_outlines_enabled);
+        assert_eq!(
+            igpu_drawer.user_options().shadow_quality,
+            ShadowQualityPreset::Medium
+        );
+        assert_eq!(
+            igpu_drawer.active_graphics_toggles(),
+            (false, false, true, ShadowQualityPreset::Medium)
+        );
+
+        // Changing a non-graphics option (e.g. FOV) on default options still preserves iGPU fast mode.
+        let mut fov_only = HostUserOptions::default();
+        fov_only.fov_deg = 100.0;
+        igpu_drawer.apply_user_options(&fov_only);
+        assert!((igpu_drawer.fov_deg() - 100.0).abs() < 1e-4);
+        assert!(!igpu_drawer.user_options().ssao_enabled);
+        assert!(!igpu_drawer.user_options().bloom_enabled);
+        assert_eq!(
+            igpu_drawer.user_options().shadow_quality,
+            ShadowQualityPreset::Medium
+        );
+
+        // Explicit user toggle to enable SSAO is honored while Bloom stays disabled.
+        let mut toggle_ssao = *igpu_drawer.user_options();
+        assert!(toggle_ssao.toggle_ssao());
+        igpu_drawer.apply_user_options(&toggle_ssao);
+        assert!(igpu_drawer.user_options().ssao_enabled);
+        assert!(!igpu_drawer.user_options().bloom_enabled);
+        assert_eq!(
+            igpu_drawer.active_graphics_toggles(),
+            (true, false, true, ShadowQualityPreset::Medium)
+        );
+
+        // Explicit user toggle to enable Bloom as well is honored.
+        let mut toggle_bloom = *igpu_drawer.user_options();
+        assert!(toggle_bloom.toggle_bloom());
+        igpu_drawer.apply_user_options(&toggle_bloom);
+        assert!(igpu_drawer.user_options().ssao_enabled);
+        assert!(igpu_drawer.user_options().bloom_enabled);
+
+        // 2. DiscreteGpu: HostUserOptions::default() stays bit-identical (SSAO=true, Bloom=true, High).
+        if resolve_effective_device_type_from_env(wgpu::DeviceType::DiscreteGpu)
+            == wgpu::DeviceType::DiscreteGpu
+        {
+            let mut dgpu_drawer =
+                PlayDrawer::new_headless(Rc::new(RefCell::new(PlayDrawReport::default())));
+            dgpu_drawer.configure_adapter(wgpu::DeviceType::DiscreteGpu);
+            dgpu_drawer.apply_user_options(&HostUserOptions::default());
+            assert_eq!(*dgpu_drawer.user_options(), HostUserOptions::default());
+            assert_eq!(
+                dgpu_drawer.active_graphics_toggles(),
+                (true, true, true, ShadowQualityPreset::High)
+            );
+        }
+    }
+
+    #[test]
+    fn integrated_gpu_attached_renderer_preserves_postprocess_fast_mode_across_default_apply() {
+        if resolve_effective_device_type_from_env(wgpu::DeviceType::IntegratedGpu)
+            != wgpu::DeviceType::IntegratedGpu
+        {
+            return;
+        }
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = crate::executor::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            },
+        ))
+        .ok()
+        .or_else(|| {
+            crate::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            crate::executor::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+
+        let plan = DrawPlan {
+            meshes: Vec::new(),
+            slots: Vec::new(),
+            lightings: Vec::new(),
+            batches: Vec::new(),
+            dynamic_placements: DetMap::new(),
+            stats: crate::draw::PlanStats::default(),
+        };
+        let dummy_tex: TextureSource = Box::new(|_| Err("unused".to_string()));
+        let mut drawer = PlayDrawer::new(
+            plan,
+            Lighting::viewer(),
+            dummy_tex,
+            None,
+            None,
+            None,
+            Rc::new(RefCell::new(PlayDrawReport::default())),
+        );
+        drawer.configure_adapter(wgpu::DeviceType::IntegratedGpu);
+        drawer
+            .attach(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb)
+            .expect("attach synthetic drawer");
+
+        // Initial apply of HostUserOptions::default() must keep PostProcessPass iGPU fast mode intact.
+        drawer.apply_user_options(&HostUserOptions::default());
+        {
+            let pp = drawer.renderer.as_ref().expect("renderer").post_process();
+            assert!(pp.is_integrated_gpu_profile());
+            assert!(!pp.ssao_enabled());
+            assert!(!pp.bloom_enabled());
+            assert!(!pp.world_dof_enabled());
+            assert!(!pp.light_shafts_enabled());
+            assert!(pp.fast_ink_4tap());
+        }
+
+        // Explicit user toggle enables SSAO & Bloom on PostProcessPass.
+        let mut explicit = *drawer.user_options();
+        assert!(explicit.toggle_ssao());
+        assert!(explicit.toggle_bloom());
+        drawer.apply_user_options(&explicit);
+        {
+            let pp = drawer.renderer.as_ref().expect("renderer").post_process();
+            assert!(pp.ssao_enabled());
+            assert!(pp.bloom_enabled());
+        }
     }
 }
 

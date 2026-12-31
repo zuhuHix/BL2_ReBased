@@ -2640,11 +2640,11 @@ impl Lighting {
             return Lighting::viewer();
         };
         let scale = |c: [f32; 3], b: f32| c.map(|v| v * b);
-        // Hemisphere diffuse irradiance calibration (`0.55x` on cooked `SkyLight`, `UNVERIFIED`
+        // Hemisphere diffuse irradiance calibration (`0.35x` on cooked `SkyLight`, `UNVERIFIED`
         // host calibration): prevents outdoor blue SkyLight from double-lifting shadowed snow/rock
-        // troughs on top of baked Lightmass indirect bounce while raising `exposure = 1 / peak` so
-        // sunlit snow reaches real BL2 luma across `Glacial_P` and `SouthernShelf_P`.
-        const RAW_SKYLIGHT_IRRADIANCE_SCALE: f32 = 0.55;
+        // troughs and dark wreckage (`ref_01` `ComShipRib`, `ref_02..04` shadow ratios) on top of
+        // baked Lightmass indirect bounce while keeping sunlit snow & glacier cliffs bright.
+        const RAW_SKYLIGHT_IRRADIANCE_SCALE: f32 = 0.35;
         let (raw_upper, raw_lower) = match &lights.sky {
             Some(s) => (
                 scale(s.color, s.brightness * RAW_SKYLIGHT_IRRADIANCE_SCALE),
@@ -2744,7 +2744,7 @@ impl Lighting {
         let sun_brightness = finite_nonneg(sample.sun_brightness, sun.brightness);
         let sun_light = scale(sun_color, sun_brightness);
 
-        const RAW_SKYLIGHT_IRRADIANCE_SCALE: f32 = 0.55;
+        const RAW_SKYLIGHT_IRRADIANCE_SCALE: f32 = 0.35;
         let (raw_upper, raw_lower, sampled_sky) = match &lights.sky {
             Some(s) => {
                 let uc = finite_rgb(sample.sky_upper_color, s.color);
@@ -3506,8 +3506,11 @@ pub struct StateBindStats {
 /// What a frame's render pass has bound so far: a draw sets only what differs.
 #[derive(Default)]
 pub(super) struct Bound {
-    pub(super) pipeline: Option<(Pass, bool, bool)>,
+    /// `(pass, two_sided, mirrored, is_opaque_basic)`
+    pub(super) pipeline: Option<(Pass, bool, bool, bool)>,
     pub(super) sm3_pipeline: Option<usize>,
+    pub(super) sm3_uniform_ptr: Option<usize>,
+    pub(super) sm3_sampler_ptr: Option<usize>,
     pub(super) material: Option<Option<u32>>,
     pub(super) lighting: Option<Option<u32>>,
     pub(super) vertex_light: Option<Option<u32>>,

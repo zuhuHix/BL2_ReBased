@@ -3,6 +3,282 @@ use super::*;
 // Retain module-level `render::mod` import of `back_to_front` without modifying `render/mod.rs`.
 const _: fn(&[(usize, u32, [f32; 3])], [f32; 3]) -> Vec<(usize, u32)> = back_to_front;
 
+/// High bit stored inside `SceneRenderer::batch_visible_mark[idx]` tagging standard opaque/masked
+/// batches (`material.flags.x < 0.5 && mat_flags == 0`) that route through the lean 7-fetch
+/// `fs_opaque_basic` pipeline instead of monolithic 25-fetch `fs_main` (`UNVERIFIED` host
+/// optimization).
+const BATCH_OPAQUE_BASIC_FLAG: u32 = 1 << 31;
+/// Low 31-bit mask isolating the per-frame visibility generation inside `batch_visible_mark[idx]`.
+const VIS_GEN_MASK: u32 = 0x7FFF_FFFF;
+
+/// Returns `true` when a `Pass::Opaque` / `Pass::Masked` slot has `material.flags.x < 0.5` and
+/// `mat_flags == 0` so the lean 7-fetch `fs_opaque_basic` entry point is bit-identical to
+/// `fs_main` (`UNVERIFIED` host optimization).
+fn is_opaque_basic_slot(slot: Option<&MaterialSlot>, pass: Pass) -> bool {
+    if !matches!(pass, Pass::Opaque | Pass::Masked) {
+        return false;
+    }
+    let Some(s) = slot else {
+        return true;
+    };
+    if s.sky.is_some() {
+        return false;
+    }
+    let (_, is_master_world_vcolor) =
+        crate::material::unpack_specular_power_and_master_world(s.specular_power);
+    let mut mat_flags = crate::material::material_shader_flags_for_slot(
+        &s.path,
+        s.blend,
+        s.unlit,
+        &s.diffuse,
+        is_master_world_vcolor,
+    );
+    if is_borealis_aurora_slot(&s.path) {
+        mat_flags |= MATERIAL_FLAG_BOREALIS_AURORA;
+    }
+    if s.blend == Blend::Masked && is_menumap_foliage_slot(&s.path) {
+        mat_flags |= MATERIAL_FLAG_FOLIAGE_LUMA_MASK;
+    }
+    if let Some(extra) = s.extra.as_deref()
+        && (extra.decal_spec.is_some()
+            || extra.master_igloo_walls.is_some()
+            || extra.master_rocks.is_some()
+            || extra.master_world_colorize.is_some())
+    {
+        return false;
+    }
+    mat_flags == 0
+}
+
+/// Builds a scene `wgpu::RenderPipeline` targeting a specific fragment entry point (`fs_main`,
+/// `fs_sky`, or `fs_opaque_basic`) using `shared`'s exact pipeline layout and vertex buffers.
+fn build_scene_pipeline_for_entry(
+    shared: &SharedDeviceResources,
+    device: &wgpu::Device,
+    module: &wgpu::ShaderModule,
+    pass: Pass,
+    two_sided: bool,
+    mirrored: bool,
+    entry_point: &str,
+) -> wgpu::RenderPipeline {
+    let front_face = if mirrored {
+        MIRRORED_FRONT_FACE
+    } else {
+        FRONT_FACE
+    };
+    let cull_mode = (!two_sided && pass != Pass::Sky).then_some(wgpu::Face::Back);
+    let blend = match pass {
+        Pass::Sky | Pass::Opaque | Pass::Masked => wgpu::BlendState::REPLACE,
+        Pass::Translucent => wgpu::BlendState::ALPHA_BLENDING,
+        Pass::Additive => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent::OVER,
+        },
+        Pass::Modulate => wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::Dst,
+                dst_factor: wgpu::BlendFactor::Zero,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent::OVER,
+        },
+    };
+    let (write, compare) = match pass {
+        Pass::Opaque => (false, wgpu::CompareFunction::Equal),
+        Pass::Masked => (true, wgpu::CompareFunction::GreaterEqual),
+        Pass::Sky => (false, wgpu::CompareFunction::Always),
+        _ => (false, wgpu::CompareFunction::GreaterEqual),
+    };
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(entry_point),
+        layout: Some(&shared.layout),
+        vertex: wgpu::VertexState {
+            module,
+            entry_point: Some("vs_main"),
+            compilation_options: Default::default(),
+            buffers: &[
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: VERTEX_BYTES as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 10 => Float32x2
+                    ],
+                }),
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: INSTANCE_BYTES,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &wgpu::vertex_attr_array![
+                        3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4,
+                        7 => Float32x4, 8 => Float32x4, 9 => Float32x4,
+                        11 => Float32x4, 12 => Float32x4, 13 => Float32x4, 14 => Float32x4
+                    ],
+                }),
+                Some(wgpu::VertexBufferLayout {
+                    array_stride: VERTEX_LIGHT_BYTES,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![15 => Uint32x4],
+                }),
+            ],
+        },
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            front_face,
+            cull_mode,
+            ..Default::default()
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH_FORMAT,
+            depth_write_enabled: Some(write),
+            depth_compare: Some(compare),
+            stencil: Default::default(),
+            bias: Default::default(),
+        }),
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module,
+            entry_point: Some(entry_point),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: SCENE_HDR_FORMAT,
+                blend: Some(blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+fn build_scene_pipeline_for_pass(
+    shared: &SharedDeviceResources,
+    pass: Pass,
+    two_sided: bool,
+    mirrored: bool,
+) -> wgpu::RenderPipeline {
+    if pass == Pass::Sky {
+        RENDER_PIPELINE_COMPILES.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        shared
+            .render_pipeline_compiles
+            .fetch_add(1, Ordering::Relaxed);
+        build_scene_pipeline_for_entry(
+            shared,
+            &shared.device,
+            &shared.shader,
+            pass,
+            two_sided,
+            mirrored,
+            "fs_sky",
+        )
+    } else {
+        shared.build_scene_pipeline(pass, two_sided, mirrored)
+    }
+}
+
+type OpaqueBasicPipelineMap = DetMap<(Pass, bool, bool), wgpu::RenderPipeline>;
+type OpaqueBasicPipelineCache =
+    Vec<(std::sync::Weak<SharedDeviceResources>, OpaqueBasicPipelineMap)>;
+
+static OPAQUE_BASIC_PIPELINES: OnceLock<Mutex<OpaqueBasicPipelineCache>> = OnceLock::new();
+
+/// Ensures `fs_opaque_basic` pipelines for every key in `needed` exist in the per-device weak
+/// cache without duplicating compiles across `SceneRenderer`s sharing a `DeviceRenderCache`.
+fn ensure_opaque_basic_pipelines(
+    shared: &Arc<SharedDeviceResources>,
+    needed: &BTreeSet<(Pass, bool, bool)>,
+) {
+    if needed.is_empty() {
+        return;
+    }
+    let cache = OPAQUE_BASIC_PIPELINES.get_or_init(|| Mutex::new(Vec::new()));
+    let mut missing: Vec<(Pass, bool, bool)> = Vec::new();
+    {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|(w, _)| w.strong_count() > 0);
+        let existing = guard
+            .iter()
+            .find(|(w, _)| w.ptr_eq(&Arc::downgrade(shared)))
+            .map(|(_, m)| m);
+        for &k in needed {
+            if existing.is_none_or(|m| !m.contains_key(&k)) {
+                missing.push(k);
+            }
+        }
+    }
+    if missing.is_empty() {
+        return;
+    }
+    let mut compiled: Vec<((Pass, bool, bool), wgpu::RenderPipeline)> =
+        Vec::with_capacity(missing.len());
+    for &(pass, two_sided, mirrored) in &missing {
+        RENDER_PIPELINE_COMPILES.fetch_add(1, Ordering::Relaxed);
+        #[cfg(test)]
+        shared
+            .render_pipeline_compiles
+            .fetch_add(1, Ordering::Relaxed);
+        let p = build_scene_pipeline_for_entry(
+            shared,
+            &shared.device,
+            &shared.shader,
+            pass,
+            two_sided,
+            mirrored,
+            "fs_opaque_basic",
+        );
+        compiled.push(((pass, two_sided, mirrored), p));
+    }
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.retain(|(w, _)| w.strong_count() > 0);
+    let weak = Arc::downgrade(shared);
+    if let Some((_, map)) = guard.iter_mut().find(|(w, _)| w.ptr_eq(&weak)) {
+        for (k, p) in compiled {
+            map.insert(k, p);
+        }
+    } else {
+        let mut map = DetMap::new();
+        for (k, p) in compiled {
+            map.insert(k, p);
+        }
+        guard.push((weak, map));
+    }
+}
+
+/// Snapshots the cached `fs_opaque_basic` pipeline handles (`Arc`-backed, cheap clone) for
+/// `shared` before beginning Pass 2 so no mutex is held during render-pass encoding.
+fn snapshot_opaque_basic_pipelines(
+    shared: &Arc<SharedDeviceResources>,
+) -> Option<OpaqueBasicPipelineMap> {
+    let cache = OPAQUE_BASIC_PIPELINES.get()?;
+    let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let weak = Arc::downgrade(shared);
+    guard
+        .iter()
+        .find(|(w, _)| w.ptr_eq(&weak))
+        .map(|(_, map)| map.clone())
+}
+
+/// Returns `true` when two packed 64-byte `shadow_vp` matrices match bit-identically or within
+/// `1e-5` per float lane (allowing static Pass-0 shadow-map caching on idle/texel-snapped frames).
+#[inline]
+fn shadow_mat_bytes_approx_eq(prev: &[u8; 64], curr: &[u8; 64]) -> bool {
+    if prev == curr {
+        return true;
+    }
+    for i in 0..16 {
+        let off = i * 4;
+        let a = f32::from_le_bytes([prev[off], prev[off + 1], prev[off + 2], prev[off + 3]]);
+        let b = f32::from_le_bytes([curr[off], curr[off + 1], curr[off + 2], curr[off + 3]]);
+        if !a.is_finite() || !b.is_finite() || (a - b).abs() > 1e-5 {
+            return false;
+        }
+    }
+    true
+}
+
 /// Action chosen for a `translucent_without_alpha` (opaque-diffuse translucent) batch after
 /// [`Sm3RuntimeScene`] binding (**UNVERIFIED** host gating heuristic).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1844,12 +2120,19 @@ impl SceneRenderer {
         }
 
         let mut needed_scene_keys: BTreeSet<(Pass, bool, bool)> = BTreeSet::new();
+        let mut needed_basic_keys: BTreeSet<(Pass, bool, bool)> = BTreeSet::new();
         let mut needed_depth_keys: BTreeSet<(bool, bool)> = BTreeSet::new();
+        let mut is_basic_batch = vec![false; batches.len()];
         for (gpu_idx, b) in batches.iter().enumerate() {
             if pruned_batch[gpu_idx] {
                 continue;
             }
             needed_scene_keys.insert((b.pass, b.key.two_sided, b.key.mirrored));
+            let slot = b.key.material.and_then(|m| plan.slots.get(m as usize));
+            if is_opaque_basic_slot(slot, b.pass) {
+                is_basic_batch[gpu_idx] = true;
+                needed_basic_keys.insert((b.pass, b.key.two_sided, b.key.mirrored));
+            }
             if b.pass == Pass::Opaque {
                 needed_depth_keys.insert((b.key.two_sided, b.key.mirrored));
             }
@@ -1980,7 +2263,7 @@ impl SceneRenderer {
                     scene_handles.push(scope.spawn(move || {
                         (
                             (pass, two_sided, mirrored),
-                            shared_ref.build_scene_pipeline(pass, two_sided, mirrored),
+                            build_scene_pipeline_for_pass(shared_ref, pass, two_sided, mirrored),
                         )
                     }));
                 }
@@ -2007,7 +2290,7 @@ impl SceneRenderer {
                 for &(pass, two_sided, mirrored) in &missing_scene_keys {
                     compiled_scene.push((
                         (pass, two_sided, mirrored),
-                        shared_ref.build_scene_pipeline(pass, two_sided, mirrored),
+                        build_scene_pipeline_for_pass(shared_ref, pass, two_sided, mirrored),
                     ));
                 }
                 for &(two_sided, mirrored) in &missing_depth_keys {
@@ -2022,6 +2305,8 @@ impl SceneRenderer {
             i_chunk_bytes = i_handle.join().unwrap_or_default();
             vl_chunk_bytes = vl_handle.join().unwrap_or_default();
         });
+
+        ensure_opaque_basic_pipelines(&shared, &needed_basic_keys);
 
         if !compiled_scene.is_empty() {
             let mut guard = shared.pipelines.lock().unwrap_or_else(|e| e.into_inner());
@@ -2186,10 +2471,12 @@ impl SceneRenderer {
                 let b = &batches[idx];
                 let base_id = batch_sm3_base_id[idx];
                 let is_sm3 = base_id != u32::MAX;
+                let is_basic = is_basic_batch[idx];
                 let (has_vl, vl_slot) = vlight_key(b);
                 (
                     is_sm3,
                     base_id,
+                    is_basic,
                     b.key.two_sided,
                     b.key.mirrored,
                     b.key.material,
@@ -2238,7 +2525,10 @@ impl SceneRenderer {
                 b.key.section,
             )
         });
-        let batch_visible_mark = vec![0u32; batches.len()];
+        let batch_visible_mark: Vec<u32> = is_basic_batch
+            .iter()
+            .map(|&basic| if basic { BATCH_OPAQUE_BASIC_FLAG } else { 0 })
+            .collect();
 
         Ok(SceneRenderer {
             format,
@@ -2719,15 +3009,28 @@ impl SceneRenderer {
 
         let pipe_internal_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
         let pipe_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let has_fs_sky = wgsl_source.contains("fn fs_sky");
         let mut new_pipelines: DetMap<(Pass, bool, bool), wgpu::RenderPipeline> = DetMap::new();
         for &(pass, two_sided, mirrored) in self.pipelines.keys() {
-            let p = self.shared_resources.build_scene_pipeline_with_module(
-                device,
-                &module,
-                pass,
-                two_sided,
-                mirrored,
-            );
+            let p = if pass == Pass::Sky && has_fs_sky {
+                build_scene_pipeline_for_entry(
+                    &self.shared_resources,
+                    device,
+                    &module,
+                    pass,
+                    two_sided,
+                    mirrored,
+                    "fs_sky",
+                )
+            } else {
+                self.shared_resources.build_scene_pipeline_with_module(
+                    device,
+                    &module,
+                    pass,
+                    two_sided,
+                    mirrored,
+                )
+            };
             new_pipelines.insert((pass, two_sided, mirrored), p);
         }
         let mut new_depth_pipelines: DetMap<(bool, bool), wgpu::RenderPipeline> = DetMap::new();
@@ -2745,6 +3048,11 @@ impl SceneRenderer {
 
         self.pipelines = new_pipelines;
         self.depth_prepass_pipelines = new_depth_pipelines;
+        // Route hot-reloaded shaders through `self.pipelines` rather than cached `shared.shader`
+        // `fs_opaque_basic` variants.
+        for mark in &mut self.batch_visible_mark {
+            *mark &= VIS_GEN_MASK;
+        }
         Ok(())
     }
 
@@ -3131,6 +3439,9 @@ impl SceneRenderer {
             }
             updated += 1;
         }
+        if updated > 0 {
+            self.last_shadow_globals_bytes = None;
+        }
         updated
     }
 
@@ -3450,6 +3761,7 @@ impl SceneRenderer {
             }
         }
         self.dirty_visibility_keys.clear();
+        self.last_shadow_globals_bytes = None;
     }
 
     /// Enables or disables the screen-space depth + luminance Sobel comic ink outline pass (enabled by default;
@@ -3495,6 +3807,19 @@ impl SceneRenderer {
     /// [`DEFAULT_DETAIL_CULL_MIN_DIST_UU`] (`900.0 uu`), `1.0x` render scale unless overridden by
     /// `OW_RENDER_SCALE`, and SSAO enabled; **UNVERIFIED** host performance profiles).
     pub fn set_integrated_gpu_profile(&mut self, integrated: bool) {
+        let max_dim = self.shared_resources.device.limits().max_texture_dimension_2d;
+        let target_shadow_dim = if integrated {
+            INTEGRATED_GPU_SHADOW_MAP_SIZE
+        } else {
+            DIRECTIONAL_SHADOW_MAP_SIZE
+        }
+        .min(max_dim)
+        .max(256);
+        if self.shadow_map_dim != target_shadow_dim {
+            self.shadow_map_dim = target_shadow_dim;
+            self.last_shadow_globals_bytes = None;
+            self.last_terrain_shadow_bytes = None;
+        }
         if integrated {
             self.set_max_dynamic_lights(INTEGRATED_GPU_SCENE_MAX_DYNAMIC_LIGHTS);
             self.set_detail_cull_min_dist_uu(INTEGRATED_GPU_DETAIL_CULL_MIN_DIST_UU);
@@ -3770,6 +4095,7 @@ impl SceneRenderer {
         self.terrain = terrain;
         self.terrain_shadow_bound = false;
         self.last_uploaded_terrain_sm3_frame = None;
+        self.last_shadow_globals_bytes = None;
         self.last_terrain_shadow_bytes = None;
         self.last_terrain_uniform_key = None;
         self.terrain_sm3_bound = self
@@ -3794,6 +4120,7 @@ impl SceneRenderer {
     /// such as `play/drawer.rs` to forward per-frame dynamic lights and twilight state directly.
     pub fn terrain_mut(&mut self) -> Option<&mut TerrainRenderer> {
         self.last_uploaded_terrain_sm3_frame = None;
+        self.last_shadow_globals_bytes = None;
         self.last_terrain_shadow_bytes = None;
         self.last_terrain_uniform_key = None;
         self.terrain.as_mut()
@@ -3820,6 +4147,7 @@ impl SceneRenderer {
     /// Attaches or detaches a [`BspRenderer`] drawn in the main opaque scene render pass.
     pub fn set_bsp(&mut self, bsp: Option<BspRenderer>) {
         self.bsp = bsp;
+        self.last_shadow_globals_bytes = None;
     }
 
     /// Currently attached [`BspRenderer`], if any.
@@ -4210,8 +4538,82 @@ impl SceneRenderer {
             1.0 / (self.shadow_map_dim as f32),
             if shadow_active { 1.0 } else { 0.0 },
         ];
+        // Resize the directional shadow depth map lazily when `set_integrated_gpu_profile`
+        // switches between 1024x1024 (IntegratedGpu) and 2048x2048 (DiscreteGpu).
+        if self._shadow_depth_texture.width() != self.shadow_map_dim {
+            let shadow_depth_texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("directional shadow depth"),
+                size: wgpu::Extent3d {
+                    width: self.shadow_map_dim,
+                    height: self.shadow_map_dim,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: DEPTH_FORMAT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let shadow_depth_view = shadow_depth_texture.create_view(&Default::default());
+            self.globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("globals"),
+                layout: &self.shared_resources.globals_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.globals.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.lights_buffer.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&shadow_depth_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(
+                            &self.shared_resources.shadow_sampler,
+                        ),
+                    },
+                ],
+            });
+            self._shadow_depth_texture = shadow_depth_texture;
+            self.shadow_depth_view = shadow_depth_view;
+            self.cached_encode_bgs = None;
+            self.terrain_shadow_bound = false;
+            self.last_shadow_globals_bytes = None;
+            self.last_terrain_shadow_bytes = None;
+            if let Some(bsp) = &mut self.bsp {
+                bsp.set_directional_shadow_map(
+                    device,
+                    &self.shadow_depth_view,
+                    &self.shared_resources.shadow_sampler,
+                );
+            }
+            if !shadow_active {
+                let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("clear resized directional shadow depth"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.shadow_depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+            }
+        }
+        let has_dynamic_shadow_casters = hooks.shadow_casters.is_some();
+        let mut shadow_mat_bytes = [0u8; 64];
+        let mut need_shadow_pass = false;
         if shadow_active {
-            let mut shadow_mat_bytes = [0u8; 64];
             let mut pos = 0usize;
             for col in &shadow_vp.cols {
                 for &v in col {
@@ -4219,10 +4621,16 @@ impl SceneRenderer {
                     pos += 4;
                 }
             }
-            if self.last_shadow_globals_bytes.as_ref() != Some(&shadow_mat_bytes) {
+            let shadow_vp_unchanged = self
+                .last_shadow_globals_bytes
+                .as_ref()
+                .is_some_and(|prev| shadow_mat_bytes_approx_eq(prev, &shadow_mat_bytes));
+            need_shadow_pass = has_dynamic_shadow_casters || !shadow_vp_unchanged;
+            if need_shadow_pass {
                 queue.write_buffer(&self.shadow_globals, 0, &shadow_mat_bytes);
-                self.last_shadow_globals_bytes = Some(shadow_mat_bytes);
             }
+        } else {
+            self.last_shadow_globals_bytes = None;
         }
         let has_active_fog = run_fog
             && (eff_lighting.fog.max_opacity > 0.0
@@ -4312,15 +4720,6 @@ impl SceneRenderer {
                     .as_ref()
                     .is_some_and(TerrainRenderer::sm3_shaders_enabled))
         {
-            if let Some(sm3) = &mut self.sm3_runtime
-                && self
-                    .last_uploaded_sm3_frame
-                    .as_ref()
-                    .is_none_or(|prev| !sm3_frame_bits_eq(prev, &sm3_frame))
-            {
-                sm3.update_uniforms(queue, &sm3_frame);
-                self.last_uploaded_sm3_frame = Some(sm3_frame);
-            }
             Some(sm3_frame)
         } else {
             None
@@ -4535,111 +4934,133 @@ impl SceneRenderer {
                 || has_terrain_shadow_casters
                 || has_bsp_shadow_casters)
         {
-            let shadow_frustum = Frustum::from_view_proj(&shadow_vp);
-            self.shadow_opaque_scratch.clear();
-            self.shadow_masked_scratch.clear();
-            if self.instances.is_some() {
-                for &i in &self.shadow_opaque_batches {
-                    let b = &self.batches[i];
-                    if let Some((min, max)) = b.bounds
-                        && !shadow_frustum.intersects_prevalidated_aabb(min, max)
-                    {
-                        continue;
+            if need_shadow_pass {
+                let shadow_frustum = Frustum::from_view_proj(&shadow_vp);
+                self.shadow_opaque_scratch.clear();
+                self.shadow_masked_scratch.clear();
+                if self.instances.is_some() {
+                    for &i in &self.shadow_opaque_batches {
+                        let b = &self.batches[i];
+                        if let Some((min, max)) = b.bounds
+                            && !shadow_frustum.intersects_prevalidated_aabb(min, max)
+                        {
+                            continue;
+                        }
+                        self.shadow_opaque_scratch.push(i);
                     }
-                    self.shadow_opaque_scratch.push(i);
-                }
-                for &i in &self.shadow_masked_batches {
-                    let b = &self.batches[i];
-                    if let Some((min, max)) = b.bounds
-                        && !shadow_frustum.intersects_prevalidated_aabb(min, max)
-                    {
-                        continue;
+                    for &i in &self.shadow_masked_batches {
+                        let b = &self.batches[i];
+                        if let Some((min, max)) = b.bounds
+                            && !shadow_frustum.intersects_prevalidated_aabb(min, max)
+                        {
+                            continue;
+                        }
+                        self.shadow_masked_scratch.push(i);
                     }
-                    self.shadow_masked_scratch.push(i);
                 }
-            }
-            let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("directional_shadow_pass"),
-                color_attachments: &[],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.shadow_depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
+                let mut spass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("directional_shadow_pass"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.shadow_depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
                     }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-            spass.set_bind_group(0, &self.shadow_globals_group, &[]);
-            if let Some(instances) = &self.instances {
-                spass.set_vertex_buffer(1, instances.slice(..));
-                if !self.shadow_opaque_scratch.is_empty() {
-                    spass.set_pipeline(&self.shared_resources.shadow_opaque_pipeline);
-                    let mut bound_mesh: Option<u32> = None;
-                    for &batch_idx in &self.shadow_opaque_scratch {
-                        let b = &self.batches[batch_idx];
-                        let Some(mesh) = self.meshes.get(b.key.mesh as usize) else {
-                            continue;
-                        };
-                        if bound_mesh != Some(b.key.mesh) {
-                            let vslice = self.vertex_arenas[mesh.vertices.arena]
-                                .slice(mesh.vertices.range.clone());
-                            let islice = self.index_arenas[mesh.indices.arena]
-                                .slice(mesh.indices.range.clone());
-                            spass.set_vertex_buffer(0, vslice);
-                            spass.set_index_buffer(islice, wgpu::IndexFormat::Uint32);
-                            bound_mesh = Some(b.key.mesh);
+                    ..Default::default()
+                });
+                spass.set_bind_group(0, &self.shadow_globals_group, &[]);
+                if let Some(instances) = &self.instances {
+                    spass.set_vertex_buffer(1, instances.slice(..));
+                    if !self.shadow_opaque_scratch.is_empty() {
+                        spass.set_pipeline(&self.shared_resources.shadow_opaque_pipeline);
+                        let mut bound_mesh: Option<u32> = None;
+                        for &batch_idx in &self.shadow_opaque_scratch {
+                            let b = &self.batches[batch_idx];
+                            let Some(mesh) = self.meshes.get(b.key.mesh as usize) else {
+                                continue;
+                            };
+                            if bound_mesh != Some(b.key.mesh) {
+                                let vslice = self.vertex_arenas[mesh.vertices.arena]
+                                    .slice(mesh.vertices.range.clone());
+                                let islice = self.index_arenas[mesh.indices.arena]
+                                    .slice(mesh.indices.range.clone());
+                                spass.set_vertex_buffer(0, vslice);
+                                spass.set_index_buffer(islice, wgpu::IndexFormat::Uint32);
+                                bound_mesh = Some(b.key.mesh);
+                            }
+                            let base = b.base_instance;
+                            let first = b.first_index;
+                            spass.draw_indexed(
+                                first..first + b.index_count,
+                                0,
+                                base..base + b.instances,
+                            );
                         }
-                        let base = b.base_instance;
-                        let first = b.first_index;
-                        spass.draw_indexed(first..first + b.index_count, 0, base..base + b.instances);
+                    }
+                    if !self.shadow_masked_scratch.is_empty() {
+                        spass.set_pipeline(&self.shared_resources.shadow_masked_pipeline);
+                        let mut bound_mat: Option<Option<u32>> = None;
+                        let mut bound_mesh: Option<u32> = None;
+                        for &batch_idx in &self.shadow_masked_scratch {
+                            let b = &self.batches[batch_idx];
+                            let Some(mesh) = self.meshes.get(b.key.mesh as usize) else {
+                                continue;
+                            };
+                            let resolved_mat = b.resolved_material;
+                            if bound_mat != Some(resolved_mat) {
+                                let group = resolved_mat
+                                    .and_then(|m| self.material_groups.get(m as usize))
+                                    .unwrap_or(&self.default_group);
+                                spass.set_bind_group(1, group, &[]);
+                                bound_mat = Some(resolved_mat);
+                            }
+                            if bound_mesh != Some(b.key.mesh) {
+                                let vslice = self.vertex_arenas[mesh.vertices.arena]
+                                    .slice(mesh.vertices.range.clone());
+                                let islice = self.index_arenas[mesh.indices.arena]
+                                    .slice(mesh.indices.range.clone());
+                                spass.set_vertex_buffer(0, vslice);
+                                spass.set_index_buffer(islice, wgpu::IndexFormat::Uint32);
+                                bound_mesh = Some(b.key.mesh);
+                            }
+                            let base = b.base_instance;
+                            let first = b.first_index;
+                            spass.draw_indexed(
+                                first..first + b.index_count,
+                                0,
+                                base..base + b.instances,
+                            );
+                        }
                     }
                 }
-                if !self.shadow_masked_scratch.is_empty() {
-                    spass.set_pipeline(&self.shared_resources.shadow_masked_pipeline);
-                    let mut bound_mat: Option<Option<u32>> = None;
-                    let mut bound_mesh: Option<u32> = None;
-                    for &batch_idx in &self.shadow_masked_scratch {
-                        let b = &self.batches[batch_idx];
-                        let Some(mesh) = self.meshes.get(b.key.mesh as usize) else {
-                            continue;
-                        };
-                        let resolved_mat = b.resolved_material;
-                        if bound_mat != Some(resolved_mat) {
-                            let group = resolved_mat
-                                .and_then(|m| self.material_groups.get(m as usize))
-                                .unwrap_or(&self.default_group);
-                            spass.set_bind_group(1, group, &[]);
-                            bound_mat = Some(resolved_mat);
-                        }
-                        if bound_mesh != Some(b.key.mesh) {
-                            let vslice = self.vertex_arenas[mesh.vertices.arena]
-                                .slice(mesh.vertices.range.clone());
-                            let islice = self.index_arenas[mesh.indices.arena]
-                                .slice(mesh.indices.range.clone());
-                            spass.set_vertex_buffer(0, vslice);
-                            spass.set_index_buffer(islice, wgpu::IndexFormat::Uint32);
-                            bound_mesh = Some(b.key.mesh);
-                        }
-                        let base = b.base_instance;
-                        let first = b.first_index;
-                        spass.draw_indexed(first..first + b.index_count, 0, base..base + b.instances);
-                    }
+                if let Some(shadow_casters) = hooks.shadow_casters.as_deref_mut() {
+                    shadow_casters(&mut spass, &shadow_vp);
                 }
-            }
-            if let Some(shadow_casters) = hooks.shadow_casters.as_deref_mut() {
-                shadow_casters(&mut spass, &shadow_vp);
-            }
-            if let Some(terrain) = &self.terrain
-                && terrain.shadow_caster_mesh_count() > 0
-            {
-                terrain.draw_shadow_pass(&mut spass);
-            }
-            if let Some(bsp) = &self.bsp
+                if let Some(terrain) = &self.terrain
+                    && terrain.shadow_caster_mesh_count() > 0
+                {
+                    let _ = terrain
+                        .draw_shadow_pass_with_frustum(&mut spass, Some(&shadow_frustum));
+                }
+                if let Some(bsp) = &self.bsp
+                    && bsp.shadow_caster_batch_count() > 0
+                {
+                    let _ = bsp.draw_shadow_pass_with_frustum(&mut spass, Some(&shadow_frustum));
+                }
+                self.last_shadow_globals_bytes = if has_dynamic_shadow_casters {
+                    None
+                } else {
+                    Some(shadow_mat_bytes)
+                };
+            } else if let Some(bsp) = &self.bsp
                 && bsp.shadow_caster_batch_count() > 0
             {
-                let _ = bsp.draw_shadow_pass_with_frustum(&mut spass, Some(&shadow_frustum));
+                // Static shadow map reused cleanly without re-rendering Pass 0; BSP casters
+                // remain valid inside the active shadow depth map.
+                bsp.set_last_shadow_pass_drawn(true);
             }
         }
 
@@ -4647,9 +5068,11 @@ impl SceneRenderer {
         // pass lists into reusable scratch buffers and a generation-stamped visibility table so
         // Pass 1 (depth pre-pass), Pass 2 (BasePass + AdditiveSun + SM3 dynamic lights), and Pass 5
         // (blended) share exact visibility with zero heap allocation and zero per-frame sorting.
-        self.visible_frame_gen = self.visible_frame_gen.wrapping_add(1);
+        self.visible_frame_gen = self.visible_frame_gen.wrapping_add(1) & VIS_GEN_MASK;
         if self.visible_frame_gen == 0 {
-            self.batch_visible_mark.fill(0);
+            for mark in &mut self.batch_visible_mark {
+                *mark &= BATCH_OPAQUE_BASIC_FLAG;
+            }
             self.visible_frame_gen = 1;
         }
         let vis_gen = self.visible_frame_gen;
@@ -4665,6 +5088,8 @@ impl SceneRenderer {
                     continue;
                 }
                 self.sky_visible_scratch.push(i);
+                self.batch_visible_mark[i] =
+                    (self.batch_visible_mark[i] & BATCH_OPAQUE_BASIC_FLAG) | vis_gen;
                 visible_draws += 1;
             }
             for &i in &self.opaque_batches {
@@ -4691,7 +5116,8 @@ impl SceneRenderer {
                     continue;
                 }
                 self.opaque_visible_scratch.push(i);
-                self.batch_visible_mark[i] = vis_gen;
+                self.batch_visible_mark[i] =
+                    (self.batch_visible_mark[i] & BATCH_OPAQUE_BASIC_FLAG) | vis_gen;
                 visible_draws += 1;
             }
             for &i in &self.masked_batches {
@@ -4718,7 +5144,8 @@ impl SceneRenderer {
                     continue;
                 }
                 self.masked_visible_scratch.push(i);
-                self.batch_visible_mark[i] = vis_gen;
+                self.batch_visible_mark[i] =
+                    (self.batch_visible_mark[i] & BATCH_OPAQUE_BASIC_FLAG) | vis_gen;
                 visible_draws += 1;
             }
             let sm3_active_rt = if self.sm3_shaders_enabled {
@@ -4755,6 +5182,7 @@ impl SceneRenderer {
                     culled_blended += b.origins.len();
                     continue;
                 }
+                let mut any_inst_visible = false;
                 for (k, origin) in b.origins.iter().enumerate() {
                     if let Some((min, max)) = b.instance_bounds.get(k).copied().flatten()
                         && !frustum.intersects_aabb(min, max)
@@ -4776,8 +5204,26 @@ impl SceneRenderer {
                     }
                     self.blended_scratch
                         .push((i, u32::try_from(k).unwrap_or(u32::MAX), *origin));
+                    any_inst_visible = true;
+                }
+                if any_inst_visible {
+                    self.batch_visible_mark[i] =
+                        (self.batch_visible_mark[i] & BATCH_OPAQUE_BASIC_FLAG) | vis_gen;
                 }
             }
+        }
+        // Pack SM3 pixel-shader uniforms AFTER frustum culling so culled and static/unchanged
+        // batches do zero CPU constant packing (`UNVERIFIED` host hot-path optimization).
+        if let Some(ref sm3_frame) = sm3_frame_opt
+            && let Some(sm3) = &mut self.sm3_runtime
+        {
+            let vis_marks = &self.batch_visible_mark;
+            sm3.update_uniforms_visible(queue, sm3_frame, |batch_idx| {
+                vis_marks
+                    .get(batch_idx)
+                    .is_some_and(|&m| (m & VIS_GEN_MASK) == vis_gen)
+            });
+            self.last_uploaded_sm3_frame = Some(*sm3_frame);
         }
 
         // Pass 1: Vertex-only reverse-Z depth pre-pass for all visible opaque batches and terrain
@@ -4811,7 +5257,7 @@ impl SceneRenderer {
                 let mut bound_pipeline: Option<(bool, bool)> = None;
                 let mut bound_mesh: Option<u32> = None;
                 for &batch_idx in &self.depth_prepass_batches {
-                    if self.batch_visible_mark[batch_idx] != vis_gen {
+                    if (self.batch_visible_mark[batch_idx] & VIS_GEN_MASK) != vis_gen {
                         continue;
                     }
                     let b = &self.batches[batch_idx];
@@ -5093,6 +5539,7 @@ impl SceneRenderer {
         // Pass 2: Main HDR colour pass, loading the pre-filled reverse-Z depth buffer when the
         // opaque depth pre-pass ran.
         {
+            let basic_pipelines = snapshot_opaque_basic_pipelines(&self.shared_resources);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -5121,15 +5568,26 @@ impl SceneRenderer {
             let draw = |pass: &mut wgpu::RenderPass<'_>,
                         bound: &mut Bound,
                         b: &GpuBatch,
+                        use_basic: bool,
                         range: std::ops::Range<u32>| {
-                let (Some(mesh), Some(pipeline)) = (
-                    self.meshes.get(b.key.mesh as usize),
-                    self.pipelines
-                        .get(&(b.pass, b.key.two_sided, b.key.mirrored)),
-                ) else {
+                let Some(mesh) = self.meshes.get(b.key.mesh as usize) else {
                     return;
                 };
-                let pipeline_key = (b.pass, b.key.two_sided, b.key.mirrored);
+                let (pipeline, is_basic_used) = if use_basic
+                    && let Some(p) = basic_pipelines
+                        .as_ref()
+                        .and_then(|m| m.get(&(b.pass, b.key.two_sided, b.key.mirrored)))
+                {
+                    (p, true)
+                } else if let Some(p) = self
+                    .pipelines
+                    .get(&(b.pass, b.key.two_sided, b.key.mirrored))
+                {
+                    (p, false)
+                } else {
+                    return;
+                };
+                let pipeline_key = (b.pass, b.key.two_sided, b.key.mirrored, is_basic_used);
                 if bound.pipeline != Some(pipeline_key) {
                     pass.set_pipeline(pipeline);
                     bound.pipeline = Some(pipeline_key);
@@ -5213,6 +5671,8 @@ impl SceneRenderer {
                                 pass.set_bind_group(2, &self.globals_group, &[]);
                                 bound.pipeline = None;
                                 bound.sm3_pipeline = None;
+                                bound.sm3_uniform_ptr = None;
+                                bound.sm3_sampler_ptr = None;
                                 bound.material = None;
                                 bound.lighting = None;
                                 in_sm3_mode = true;
@@ -5223,9 +5683,22 @@ impl SceneRenderer {
                                 bound.sm3_pipeline = Some(pipe_ptr);
                                 bound.stats.pipeline_binds += 1;
                             }
-                            pass.set_bind_group(0, &sm3_draw.uniform_group, &[]);
-                            pass.set_bind_group(1, &sm3_draw.sampler_group, &[]);
-                            bound.stats.material_binds += 1;
+                            let uni_ptr = (&sm3_draw.uniform_group as *const wgpu::BindGroup) as usize;
+                            let smp_ptr = (&sm3_draw.sampler_group as *const wgpu::BindGroup) as usize;
+                            let mut rebound_mat = false;
+                            if bound.sm3_uniform_ptr != Some(uni_ptr) {
+                                pass.set_bind_group(0, &sm3_draw.uniform_group, &[]);
+                                bound.sm3_uniform_ptr = Some(uni_ptr);
+                                rebound_mat = true;
+                            }
+                            if bound.sm3_sampler_ptr != Some(smp_ptr) {
+                                pass.set_bind_group(1, &sm3_draw.sampler_group, &[]);
+                                bound.sm3_sampler_ptr = Some(smp_ptr);
+                                rebound_mat = true;
+                            }
+                            if rebound_mat {
+                                bound.stats.material_binds += 1;
+                            }
                             let resolved_vertex_light = b.resolved_vertex_light;
                             if bound.vertex_light != Some(resolved_vertex_light) {
                                 match resolved_vertex_light
@@ -5261,11 +5734,15 @@ impl SceneRenderer {
                                 pass.set_bind_group(0, &self.globals_group, &[]);
                                 bound.pipeline = None;
                                 bound.sm3_pipeline = None;
+                                bound.sm3_uniform_ptr = None;
+                                bound.sm3_sampler_ptr = None;
                                 bound.material = None;
                                 bound.lighting = None;
                                 in_sm3_mode = false;
                             }
-                            draw(pass, bound, b, 0..b.instances);
+                            let use_basic =
+                                (self.batch_visible_mark[batch_idx] & BATCH_OPAQUE_BASIC_FLAG) != 0;
+                            draw(pass, bound, b, use_basic, 0..b.instances);
                         }
                     };
                 for &batch_idx in &self.sky_visible_scratch {
@@ -5287,7 +5764,7 @@ impl SceneRenderer {
                     && !self.sm3_sun_batches.is_empty()
                 {
                     for &batch_idx in &self.sm3_sun_batches {
-                        if self.batch_visible_mark[batch_idx] != vis_gen {
+                        if (self.batch_visible_mark[batch_idx] & VIS_GEN_MASK) != vis_gen {
                             continue;
                         }
                         let Some(sun_draw) = sm3.additive_sun(batch_idx) else {
@@ -5302,6 +5779,8 @@ impl SceneRenderer {
                             pass.set_bind_group(2, &self.globals_group, &[]);
                             bound.pipeline = None;
                             bound.sm3_pipeline = None;
+                            bound.sm3_uniform_ptr = None;
+                            bound.sm3_sampler_ptr = None;
                             bound.material = None;
                             bound.lighting = None;
                             in_sm3_mode = true;
@@ -5312,9 +5791,22 @@ impl SceneRenderer {
                             bound.sm3_pipeline = Some(pipe_ptr);
                             bound.stats.pipeline_binds += 1;
                         }
-                        pass.set_bind_group(0, &sun_draw.uniform_group, &[]);
-                        pass.set_bind_group(1, &sun_draw.sampler_group, &[]);
-                        bound.stats.material_binds += 1;
+                        let uni_ptr = (&sun_draw.uniform_group as *const wgpu::BindGroup) as usize;
+                        let smp_ptr = (&sun_draw.sampler_group as *const wgpu::BindGroup) as usize;
+                        let mut rebound_mat = false;
+                        if bound.sm3_uniform_ptr != Some(uni_ptr) {
+                            pass.set_bind_group(0, &sun_draw.uniform_group, &[]);
+                            bound.sm3_uniform_ptr = Some(uni_ptr);
+                            rebound_mat = true;
+                        }
+                        if bound.sm3_sampler_ptr != Some(smp_ptr) {
+                            pass.set_bind_group(1, &sun_draw.sampler_group, &[]);
+                            bound.sm3_sampler_ptr = Some(smp_ptr);
+                            rebound_mat = true;
+                        }
+                        if rebound_mat {
+                            bound.stats.material_binds += 1;
+                        }
                         let resolved_vertex_light = b.resolved_vertex_light;
                         if bound.vertex_light != Some(resolved_vertex_light) {
                             match resolved_vertex_light
@@ -5357,7 +5849,7 @@ impl SceneRenderer {
                     let mut dl_mat: Option<Option<u32>> = None;
                     let mut dl_mesh: Option<u32> = None;
                     for &batch_idx in &self.sm3_dl_batches {
-                        if self.batch_visible_mark[batch_idx] != vis_gen {
+                        if (self.batch_visible_mark[batch_idx] & VIS_GEN_MASK) != vis_gen {
                             continue;
                         }
                         let b = &self.batches[batch_idx];
@@ -5549,18 +6041,21 @@ impl SceneRenderer {
         }
 
         // Pass 5: Opaque `SceneColorCopy` & `SceneDepthCopy` resolve pass executed before
-        // Pass 6 (`scene_blended_translucent`) whenever any bound translucent/additive/modulate SM3
-        // shader declares `SceneColorTexture` or `SceneDepthTexture` (refraction, shields, ice,
-        // water, soft fogsheets; **UNVERIFIED** against live `Borderlands2.exe`).
-        if self.sm3_shaders_enabled
-            && !self.blended_scratch.is_empty()
+        // Pass 6 (`scene_blended_translucent`) ONLY when at least one **visible** blended batch
+        // in `blended_sort_scratch[modulate_count..total_blended_sorted]` actually samples
+        // `SceneColorTexture` or `SceneDepthTexture` (refraction, shields, ice, water, soft
+        // fogsheets; **UNVERIFIED** against live `Borderlands2.exe`).
+        let any_visible_uses_scene_copy = self.sm3_shaders_enabled
+            && modulate_count < total_blended_sorted
             && scene_size.0 > 0
             && scene_size.1 > 0
-            && self
-                .sm3_runtime
-                .as_ref()
-                .is_some_and(|sm3| sm3.scene_copy_binding_count() > 0)
-        {
+            && self.sm3_runtime.as_ref().is_some_and(|sm3| {
+                sm3.scene_copy_binding_count() > 0
+                    && self.blended_sort_scratch[modulate_count..total_blended_sorted]
+                        .iter()
+                        .any(|&(_, batch_idx, _)| sm3.batch_uses_scene_copy(batch_idx))
+            });
+        if any_visible_uses_scene_copy {
             let needs_copy_alloc = self
                 .scene_copy_targets
                 .as_ref()
@@ -5891,7 +6386,24 @@ impl SceneRenderer {
             None
         };
         let mut in_sm3_mode = false;
-        for &(_, i, k) in draws {
+        let mut draw_idx = 0usize;
+        while draw_idx < draws.len() {
+            let (_, i, k_start) = draws[draw_idx];
+            // Coalesce strictly contiguous ascending instance indices belonging to the same batch
+            // so back-to-front draw order stays exact while cutting redundant per-instance draws.
+            let mut run_end = k_start.saturating_add(1);
+            let mut next_idx = draw_idx + 1;
+            while next_idx < draws.len() {
+                let (_, ni, nk) = draws[next_idx];
+                if ni == i && nk == run_end {
+                    run_end = run_end.saturating_add(1);
+                    next_idx += 1;
+                } else {
+                    break;
+                }
+            }
+            let run_len = next_idx - draw_idx;
+            draw_idx = next_idx;
             if let Some(b) = self.batches.get(i) {
                 if let Some(sm3) = sm3_active
                     && let Some(sm3_draw) = sm3.basepass(i)
@@ -5903,6 +6415,8 @@ impl SceneRenderer {
                         bpass.set_bind_group(2, &self.globals_group, &[]);
                         bound.pipeline = None;
                         bound.sm3_pipeline = None;
+                        bound.sm3_uniform_ptr = None;
+                        bound.sm3_sampler_ptr = None;
                         bound.material = None;
                         bound.lighting = None;
                         in_sm3_mode = true;
@@ -5913,9 +6427,22 @@ impl SceneRenderer {
                         bound.sm3_pipeline = Some(pipe_ptr);
                         bound.stats.pipeline_binds += 1;
                     }
-                    bpass.set_bind_group(0, &sm3_draw.uniform_group, &[]);
-                    bpass.set_bind_group(1, &sm3_draw.sampler_group, &[]);
-                    bound.stats.material_binds += 1;
+                    let uni_ptr = (&sm3_draw.uniform_group as *const wgpu::BindGroup) as usize;
+                    let smp_ptr = (&sm3_draw.sampler_group as *const wgpu::BindGroup) as usize;
+                    let mut rebound_mat = false;
+                    if bound.sm3_uniform_ptr != Some(uni_ptr) {
+                        bpass.set_bind_group(0, &sm3_draw.uniform_group, &[]);
+                        bound.sm3_uniform_ptr = Some(uni_ptr);
+                        rebound_mat = true;
+                    }
+                    if bound.sm3_sampler_ptr != Some(smp_ptr) {
+                        bpass.set_bind_group(1, &sm3_draw.sampler_group, &[]);
+                        bound.sm3_sampler_ptr = Some(smp_ptr);
+                        rebound_mat = true;
+                    }
+                    if rebound_mat {
+                        bound.stats.material_binds += 1;
+                    }
                     let resolved_vertex_light = b.resolved_vertex_light;
                     if bound.vertex_light != Some(resolved_vertex_light) {
                         match resolved_vertex_light
@@ -5946,8 +6473,12 @@ impl SceneRenderer {
                     }
                     let base = b.base_instance;
                     let first = b.first_index;
-                    bpass.draw_indexed(first..first + b.index_count, 0, base + k..base + k + 1);
-                    *visible_blended += 1;
+                    bpass.draw_indexed(
+                        first..first + b.index_count,
+                        0,
+                        base + k_start..base + run_end,
+                    );
+                    *visible_blended += run_len;
                     continue;
                 }
                 if b.pass == Pass::Translucent && b.resolved_material.is_none() {
@@ -5957,6 +6488,8 @@ impl SceneRenderer {
                     bpass.set_bind_group(0, &self.globals_group, &[]);
                     bound.pipeline = None;
                     bound.sm3_pipeline = None;
+                    bound.sm3_uniform_ptr = None;
+                    bound.sm3_sampler_ptr = None;
                     bound.material = None;
                     bound.lighting = None;
                     in_sm3_mode = false;
@@ -5968,7 +6501,7 @@ impl SceneRenderer {
                 ) else {
                     continue;
                 };
-                let pipeline_key = (b.pass, b.key.two_sided, b.key.mirrored);
+                let pipeline_key = (b.pass, b.key.two_sided, b.key.mirrored, false);
                 if bound.pipeline != Some(pipeline_key) {
                     bpass.set_pipeline(pipeline);
                     bound.pipeline = Some(pipeline_key);
@@ -6022,8 +6555,12 @@ impl SceneRenderer {
                 }
                 let base = b.base_instance;
                 let first = b.first_index;
-                bpass.draw_indexed(first..first + b.index_count, 0, base + k..base + k + 1);
-                *visible_blended += 1;
+                bpass.draw_indexed(
+                    first..first + b.index_count,
+                    0,
+                    base + k_start..base + run_end,
+                );
+                *visible_blended += run_len;
             }
         }
         state_binds.pipeline_binds += bound.stats.pipeline_binds;

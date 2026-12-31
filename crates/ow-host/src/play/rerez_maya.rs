@@ -2853,20 +2853,24 @@ impl LoadedRerezMaya {
                 .pose_from_locals(blended_locals)
                 .unwrap_or(sampled_pose)
         };
-        self.body_palette = skin_matrices(&self.body_skeleton, &body_pose)
-            .iter()
-            .map(Affine::to_engine)
-            .collect();
+        self.body_palette.clear();
+        self.body_palette.extend(
+            skin_matrices(&self.body_skeleton, &body_pose)
+                .iter()
+                .map(Affine::to_engine),
+        );
         if let Some((head_skel, head_palette, _)) = self.head.as_mut() {
             let head_pose = crate::inventory_scene::evaluate_master_pose(
                 head_skel,
                 &self.head_master_map,
                 &body_pose,
             );
-            *head_palette = skin_matrices(head_skel, &head_pose)
-                .iter()
-                .map(Affine::to_engine)
-                .collect();
+            head_palette.clear();
+            head_palette.extend(
+                skin_matrices(head_skel, &head_pose)
+                    .iter()
+                    .map(Affine::to_engine),
+            );
         }
         self.body_pose = body_pose;
     }
@@ -3364,6 +3368,10 @@ pub(super) struct RerezMayaRenderer {
 pub(super) struct LoadedPodiumWeapon {
     pub(super) gpu: SkinnedMesh,
     pub(super) bind_palette: Vec<Mat4>,
+    /// True once the static `bind_palette` weapon has been compute-skinned into `last_socket_mat`
+    /// so unchanged frames skip redundant GPU compute dispatches (`UNVERIFIED` host optimization).
+    pub(super) wpn_skinned_once: bool,
+    pub(super) last_socket_mat: Option<Mat4>,
 }
 
 /// Resolves the canonical Gestalt weapon definition export path in `Startup.upk` for each Vault
@@ -3496,7 +3504,12 @@ fn load_podium_weapon_from_cooked(
         Some(PODIUM_SLOT_MIP_CAP),
     )
     .ok()?;
-    Some(LoadedPodiumWeapon { gpu, bind_palette })
+    Some(LoadedPodiumWeapon {
+        gpu,
+        bind_palette,
+        wpn_skinned_once: false,
+        last_socket_mat: None,
+    })
 }
 
 /// Scans a cooked `MaterialInstanceConstant` / `Material` export's `TextureParameterValues` for a
@@ -4256,7 +4269,28 @@ impl RerezMayaRenderer {
                     .filter(|a| a.is_finite())
                     .map(|a| a.to_engine())
                     .unwrap_or(Mat4 { cols: socket_cols });
-                if wpn.gpu.skin(queue, encoder, &wpn.bind_palette, &socket_mat).is_ok() {
+                let socket_unchanged = wpn.wpn_skinned_once
+                    && wpn.last_socket_mat.as_ref().is_some_and(|prev| {
+                        prev.cols
+                            .iter()
+                            .flatten()
+                            .zip(socket_mat.cols.iter().flatten())
+                            .all(|(&a, &b)| (a - b).abs() <= 1e-5)
+                    });
+                let skinned_ok = if socket_unchanged {
+                    true
+                } else if wpn
+                    .gpu
+                    .skin(queue, encoder, &wpn.bind_palette, &socket_mat)
+                    .is_ok()
+                {
+                    wpn.wpn_skinned_once = true;
+                    wpn.last_socket_mat = Some(socket_mat);
+                    true
+                } else {
+                    false
+                };
+                if skinned_ok {
                     wpn.gpu.set_foot_grounding(None);
                     wpn.gpu.set_view(queue, vp, lighting);
                     self.podium_weapon_ready = true;

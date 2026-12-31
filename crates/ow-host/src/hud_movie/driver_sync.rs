@@ -1,3 +1,5 @@
+use std::sync::{Mutex, OnceLock};
+
 use super::driver_core::{
     HUD_BOSS_BAR_ROOT_CLIP, HUD_BOSS_BAR_ROOT_DEPTH, HUD_DENIED_TOAST_DEFAULT_DURATION_SEC,
     HUD_DENIED_TOAST_FADE_OUT_SEC, HUD_DENIED_TOAST_MAX_DURATION_SEC,
@@ -7,6 +9,165 @@ use super::driver_core::{
     scrub_hud_stat_text,
 };
 use super::*;
+
+/// Per-movie dirty/clear tracking for `_root.__ow_mission_markers` and `_root.__ow_boss_bar` so
+/// idle/stationary frames emit zero redundant AVM1 calls (keyed by process-unique
+/// [`RuffleMoviePlayer::movie_instance_id`]).
+#[derive(Debug, Clone, Copy)]
+struct OverlaySyncDirtyState {
+    last_mission_markers_hash: Option<u64>,
+    mission_markers_cleared: bool,
+    mission_markers_use_clip: Option<bool>,
+    last_boss_bars_hash: Option<u64>,
+    boss_bars_cleared: bool,
+    boss_bars_use_clip: Option<bool>,
+}
+
+impl Default for OverlaySyncDirtyState {
+    fn default() -> Self {
+        Self {
+            last_mission_markers_hash: None,
+            mission_markers_cleared: true,
+            mission_markers_use_clip: None,
+            last_boss_bars_hash: None,
+            boss_bars_cleared: true,
+            boss_bars_use_clip: None,
+        }
+    }
+}
+
+const MAX_OVERLAY_SYNC_CACHE_ENTRIES: usize = 64;
+
+static OVERLAY_SYNC_DIRTY_CACHE: OnceLock<Mutex<BTreeMap<u64, OverlaySyncDirtyState>>> =
+    OnceLock::new();
+
+fn overlay_sync_dirty_state(movie_instance_id: Option<u64>) -> OverlaySyncDirtyState {
+    let Some(id) = movie_instance_id else {
+        return OverlaySyncDirtyState::default();
+    };
+    let cache = OVERLAY_SYNC_DIRTY_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    cache
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&id).copied())
+        .unwrap_or_default()
+}
+
+fn update_overlay_sync_dirty_state(
+    movie_instance_id: Option<u64>,
+    state: OverlaySyncDirtyState,
+) {
+    let Some(id) = movie_instance_id else {
+        return;
+    };
+    let cache = OVERLAY_SYNC_DIRTY_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(mut g) = cache.lock() {
+        if g.len() >= MAX_OVERLAY_SYNC_CACHE_ENTRIES && !g.contains_key(&id) {
+            if let Some(oldest) = g.keys().next().copied() {
+                g.remove(&oldest);
+            }
+        }
+        g.insert(id, state);
+    }
+}
+
+struct SyncFnv1a64(u64);
+
+impl SyncFnv1a64 {
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    fn write_u32(&mut self, v: u32) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    fn write_i32(&mut self, v: i32) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+
+    fn write_bool(&mut self, v: bool) {
+        self.write_bytes(&[u8::from(v)]);
+    }
+
+    fn write_str(&mut self, s: &str) {
+        self.write_u32(s.len() as u32);
+        self.write_bytes(s.as_bytes());
+    }
+
+    fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+fn quantize_f32_i32(v: f32, scale: f32) -> i32 {
+    if v.is_finite() {
+        (v * scale).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32
+    } else {
+        0
+    }
+}
+
+/// Computes a quantized hash of projected 3D mission markers (2 px screen coordinates, 1 m
+/// distance, 5% scale/alpha) so stationary markers do not re-push identical values to AVM1.
+fn hash_quantized_mission_markers(sync: &crate::overlay::WorldMissionMarkerSync) -> u64 {
+    let count = sync
+        .markers
+        .len()
+        .min(crate::overlay::MAX_WORLD_MISSION_MARKERS);
+    let mut h = SyncFnv1a64::new();
+    h.write_u32(count as u32);
+    for m in sync.markers.iter().take(count) {
+        h.write_str(m.kind.as_token());
+        h.write_str(m.kind.glyph());
+        // Quantize screen coordinates to 2 px grid.
+        h.write_i32(quantize_f32_i32(m.screen_x, 0.5));
+        h.write_i32(quantize_f32_i32(m.screen_y, 0.5));
+        h.write_i32(quantize_f32_i32(m.distance_m, 1.0));
+        h.write_bool(m.on_screen);
+        h.write_bool(m.behind_camera);
+        h.write_bool(m.clamped_to_edge);
+        h.write_i32(quantize_f32_i32(m.scale, 20.0));
+        h.write_i32(quantize_f32_i32(m.alpha, 20.0));
+        h.write_str(m.label.as_deref().unwrap_or(""));
+    }
+    h.finish()
+}
+
+/// Computes a quantized hash of active boss health bars (0.5% fill resolution + flags/text) so
+/// unchanged boss bars do not re-push identical values to AVM1 every frame.
+fn hash_quantized_boss_bars(
+    player_level: u32,
+    active: &[crate::overlay::BossHealthBarView],
+) -> u64 {
+    let count = active.len().min(crate::overlay::MAX_BOSS_HEALTH_BARS);
+    let mut h = SyncFnv1a64::new();
+    h.write_u32(player_level.max(1));
+    h.write_u32(count as u32);
+    for boss in active.iter().take(count) {
+        h.write_str(&boss.display_name);
+        h.write_u32(boss.level);
+        h.write_bool(boss.is_skull_danger(player_level));
+        h.write_i32(quantize_f32_i32(boss.health_frac, 200.0));
+        h.write_i32(quantize_f32_i32(boss.trail_frac, 200.0));
+        h.write_bool(boss.has_shield);
+        h.write_i32(quantize_f32_i32(boss.shield_frac, 200.0));
+        h.write_i32(quantize_f32_i32(boss.shield_trail_frac, 200.0));
+        h.write_bool(boss.burning);
+        h.write_bool(boss.electrocuted);
+        h.write_bool(boss.corroding);
+        h.write_bool(boss.slagged);
+        h.write_bool(boss.phaselocked);
+    }
+    h.finish()
+}
 
 impl Bl2HudDriver {
     /// Drives BL2's native 38-frame XP gain callout (`p1.xp`, Sprite `640`) when present on real
@@ -4019,49 +4180,69 @@ impl Bl2HudDriver {
     }
 
     /// Synchronizes projected 3D world-space mission markers (`!`, `?`, active/optional diamonds)
-    /// into `_root.__ow_mission_markers` using safe bounded AS2 properties and returns the exact
-    /// [`crate::overlay::WorldMissionMarkerSync`] snapshot for fallback overlay rendering
-    /// (Wave 14 #5; AI-assisted (Antigravity / Gemini Helium); **UNVERIFIED** host HUD stand-in).
-    pub fn sync_world_mission_markers(
+    /// into `_root.__ow_mission_markers` using safe bounded AS2 properties, returning both the
+    /// [`crate::overlay::WorldMissionMarkerSync`] snapshot and `true` iff quantized marker state
+    /// (2 px screen coords) actually changed since the previous push.
+    pub fn sync_world_mission_markers_checked(
         &mut self,
         player: &mut RuffleMoviePlayer,
         width: u32,
         height: u32,
         vp: &crate::frame::Mat4,
         markers: &[crate::overlay::WorldMissionMarker],
-    ) -> Result<crate::overlay::WorldMissionMarkerSync, MovieError> {
+    ) -> Result<(crate::overlay::WorldMissionMarkerSync, bool), MovieError> {
         const ROOT: &str = "__ow_mission_markers";
         const ROOT_DEPTH: f64 = 19_260.0;
 
         let sync = Self::build_world_mission_marker_sync(width, height, vp, markers);
-        let serialized = sync.to_serialized_string();
         let count = sync
             .markers
             .len()
             .min(crate::overlay::MAX_WORLD_MISSION_MARKERS);
+        let movie_instance_id = player.movie_instance_id(self.movie);
+        let mut dirty_state = overlay_sync_dirty_state(movie_instance_id);
+
+        if count == 0 {
+            if dirty_state.mission_markers_cleared {
+                return Ok((sync, false));
+            }
+            let changed = self.clear_world_mission_markers_checked(player)?;
+            return Ok((sync, changed));
+        }
+
+        let quantized_hash = hash_quantized_mission_markers(&sync);
+        if !dirty_state.mission_markers_cleared
+            && dirty_state.last_mission_markers_hash == Some(quantized_hash)
+        {
+            return Ok((sync, false));
+        }
+
+        let serialized = sync.to_serialized_string();
 
         // Create persistent container clip once if missing; tolerate minimal SWFs without
         // dynamic MovieClip creation by falling back cleanly to root-level vars.
-        let exists = player
-            .get_variable(self.movie, ROOT)
-            .ok()
-            .is_some_and(|v| !matches!(v, AsValue::Undefined | AsValue::Null));
-        let mut use_clip = exists;
-        if !exists {
-            if self
-                .invoke_raw(
-                    player,
-                    "createEmptyMovieClip",
-                    &[AsValue::String(ROOT.to_string()), AsValue::Number(ROOT_DEPTH)],
-                )
-                .is_ok()
-            {
-                use_clip = true;
+        let use_clip = match dirty_state.mission_markers_use_clip {
+            Some(cached) => cached,
+            None => {
+                let exists = player
+                    .get_variable(self.movie, ROOT)
+                    .ok()
+                    .is_some_and(|v| !matches!(v, AsValue::Undefined | AsValue::Null));
+                let created = exists
+                    || self
+                        .invoke_raw(
+                            player,
+                            "createEmptyMovieClip",
+                            &[AsValue::String(ROOT.to_string()), AsValue::Number(ROOT_DEPTH)],
+                        )
+                        .is_ok();
+                dirty_state.mission_markers_use_clip = Some(created);
+                created
             }
-        }
+        };
 
         if use_clip {
-            let _ = self.set_bool(player, &format!("{ROOT}._visible"), count > 0);
+            let _ = self.set_bool(player, &format!("{ROOT}._visible"), true);
             self.set_number(player, &format!("{ROOT}.count"), count as f64)?;
             self.set_string(player, &format!("{ROOT}.serialized"), &serialized)?;
             for i in 0..crate::overlay::MAX_WORLD_MISSION_MARKERS {
@@ -4092,7 +4273,55 @@ impl Bl2HudDriver {
             self.set_string(player, "__ow_mission_markers_serialized", &serialized)?;
         }
 
-        Ok(sync)
+        dirty_state.last_mission_markers_hash = Some(quantized_hash);
+        dirty_state.mission_markers_cleared = false;
+        update_overlay_sync_dirty_state(movie_instance_id, dirty_state);
+        Ok((sync, true))
+    }
+
+    /// Synchronizes projected 3D world-space mission markers (`!`, `?`, active/optional diamonds)
+    /// into `_root.__ow_mission_markers` using safe bounded AS2 properties and returns the exact
+    /// [`crate::overlay::WorldMissionMarkerSync`] snapshot for fallback overlay rendering
+    /// (Wave 14 #5; AI-assisted (Antigravity / Gemini Helium); **UNVERIFIED** host HUD stand-in).
+    pub fn sync_world_mission_markers(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        width: u32,
+        height: u32,
+        vp: &crate::frame::Mat4,
+        markers: &[crate::overlay::WorldMissionMarker],
+    ) -> Result<crate::overlay::WorldMissionMarkerSync, MovieError> {
+        self.sync_world_mission_markers_checked(player, width, height, vp, markers)
+            .map(|(sync, _changed)| sync)
+    }
+
+    /// Hides `_root.__ow_mission_markers` and zeroes its marker count cleanly, returning `true`
+    /// iff markers were previously active (no-op with 0 AVM1 calls when already cleared).
+    pub fn clear_world_mission_markers_checked(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+    ) -> Result<bool, MovieError> {
+        const ROOT: &str = "__ow_mission_markers";
+        let movie_instance_id = player.movie_instance_id(self.movie);
+        let mut dirty_state = overlay_sync_dirty_state(movie_instance_id);
+        if dirty_state.mission_markers_cleared {
+            return Ok(false);
+        }
+        if dirty_state.mission_markers_use_clip == Some(false) {
+            let _ = self.set_number(player, "__ow_mission_markers_count", 0.0);
+            let _ = self.set_string(player, "__ow_mission_markers_serialized", "");
+        } else {
+            let _ = self.set_bool(player, &format!("{ROOT}._visible"), false);
+            let _ = self.set_number(player, &format!("{ROOT}.count"), 0.0);
+            let _ = self.set_string(player, &format!("{ROOT}.serialized"), "");
+            for i in 0..crate::overlay::MAX_WORLD_MISSION_MARKERS {
+                let _ = self.set_bool(player, &format!("{ROOT}.s{i}_visible"), false);
+            }
+        }
+        dirty_state.mission_markers_cleared = true;
+        dirty_state.last_mission_markers_hash = None;
+        update_overlay_sync_dirty_state(movie_instance_id, dirty_state);
+        Ok(true)
     }
 
     /// Hides `_root.__ow_mission_markers` and zeroes its marker count cleanly
@@ -4101,57 +4330,69 @@ impl Bl2HudDriver {
         &mut self,
         player: &mut RuffleMoviePlayer,
     ) -> Result<(), MovieError> {
-        const ROOT: &str = "__ow_mission_markers";
-        let _ = self.set_bool(player, &format!("{ROOT}._visible"), false);
-        let _ = self.set_number(player, &format!("{ROOT}.count"), 0.0);
-        let _ = self.set_string(player, &format!("{ROOT}.serialized"), "");
-        for i in 0..crate::overlay::MAX_WORLD_MISSION_MARKERS {
-            let _ = self.set_bool(player, &format!("{ROOT}.s{i}_visible"), false);
-        }
-        Ok(())
+        self.clear_world_mission_markers_checked(player).map(|_| ())
     }
 
-    /// Synchronizes 1–2 simultaneous boss health/shield/status bars (such as Boom & Bewm) into
-    /// bounded Scaleform `_root.__ow_boss_bar` using safe AS2 properties, returning the active
-    /// synced boss count (`0..=2`). Falls back cleanly to root-level vars on minimal synthetic
-    /// SWFs without `createEmptyMovieClip`
-    /// (Wave 20 #3; AI-assisted (Antigravity / Gemini Helium); **UNVERIFIED** host HUD stand-in).
-    pub fn sync_boss_bars(
+    /// Synchronizes 1–2 simultaneous boss health/shield/status bars into `_root.__ow_boss_bar`,
+    /// returning `(active_count, changed)` where `changed` is `false` when quantized boss bar
+    /// state matches the previous push (zero redundant AVM1 calls).
+    pub fn sync_boss_bars_checked(
         &mut self,
         player: &mut RuffleMoviePlayer,
         player_level: u32,
         bosses: &[crate::overlay::BossHealthBarView],
-    ) -> Result<usize, MovieError> {
+    ) -> Result<(usize, bool), MovieError> {
         let active = Self::sanitize_boss_bars_for_sync(bosses);
         let count = active.len().min(crate::overlay::MAX_BOSS_HEALTH_BARS);
+        let movie_instance_id = player.movie_instance_id(self.movie);
+        let mut dirty_state = overlay_sync_dirty_state(movie_instance_id);
+
+        if count == 0 {
+            if dirty_state.boss_bars_cleared {
+                return Ok((0, false));
+            }
+            let changed = self.clear_boss_bars_checked(player)?;
+            return Ok((0, changed));
+        }
+
+        let quantized_hash = hash_quantized_boss_bars(player_level, &active);
+        if !dirty_state.boss_bars_cleared
+            && dirty_state.last_boss_bars_hash == Some(quantized_hash)
+        {
+            return Ok((count, false));
+        }
+
         let serialized = active
             .iter()
             .map(|b| b.to_serialized_token(player_level))
             .collect::<Vec<_>>()
             .join(";");
 
-        let exists = player
-            .get_variable(self.movie, HUD_BOSS_BAR_ROOT_CLIP)
-            .ok()
-            .is_some_and(|v| !matches!(v, AsValue::Undefined | AsValue::Null));
-        let mut use_clip = exists;
-        if !exists
-            && self
-                .invoke_raw(
-                    player,
-                    "createEmptyMovieClip",
-                    &[
-                        AsValue::String(HUD_BOSS_BAR_ROOT_CLIP.to_string()),
-                        AsValue::Number(HUD_BOSS_BAR_ROOT_DEPTH),
-                    ],
-                )
-                .is_ok()
-        {
-            use_clip = true;
-        }
+        let use_clip = match dirty_state.boss_bars_use_clip {
+            Some(cached) => cached,
+            None => {
+                let exists = player
+                    .get_variable(self.movie, HUD_BOSS_BAR_ROOT_CLIP)
+                    .ok()
+                    .is_some_and(|v| !matches!(v, AsValue::Undefined | AsValue::Null));
+                let created = exists
+                    || self
+                        .invoke_raw(
+                            player,
+                            "createEmptyMovieClip",
+                            &[
+                                AsValue::String(HUD_BOSS_BAR_ROOT_CLIP.to_string()),
+                                AsValue::Number(HUD_BOSS_BAR_ROOT_DEPTH),
+                            ],
+                        )
+                        .is_ok();
+                dirty_state.boss_bars_use_clip = Some(created);
+                created
+            }
+        };
 
         if use_clip {
-            let _ = self.set_bool(player, &format!("{HUD_BOSS_BAR_ROOT_CLIP}._visible"), count > 0);
+            let _ = self.set_bool(player, &format!("{HUD_BOSS_BAR_ROOT_CLIP}._visible"), true);
             self.set_number(
                 player,
                 &format!("{HUD_BOSS_BAR_ROOT_CLIP}.count"),
@@ -4238,22 +4479,62 @@ impl Bl2HudDriver {
             self.set_string(player, "__ow_boss_bar_serialized", &serialized)?;
         }
 
-        Ok(count)
+        dirty_state.last_boss_bars_hash = Some(quantized_hash);
+        dirty_state.boss_bars_cleared = false;
+        update_overlay_sync_dirty_state(movie_instance_id, dirty_state);
+        Ok((count, true))
+    }
+
+    /// Synchronizes 1–2 simultaneous boss health/shield/status bars (such as Boom & Bewm) into
+    /// bounded Scaleform `_root.__ow_boss_bar` using safe AS2 properties, returning the active
+    /// synced boss count (`0..=2`). Falls back cleanly to root-level vars on minimal synthetic
+    /// SWFs without `createEmptyMovieClip`
+    /// (Wave 20 #3; AI-assisted (Antigravity / Gemini Helium); **UNVERIFIED** host HUD stand-in).
+    pub fn sync_boss_bars(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        player_level: u32,
+        bosses: &[crate::overlay::BossHealthBarView],
+    ) -> Result<usize, MovieError> {
+        self.sync_boss_bars_checked(player, player_level, bosses)
+            .map(|(count, _changed)| count)
+    }
+
+    /// Hides `_root.__ow_boss_bar` and zeroes its active count cleanly, returning `true` iff boss
+    /// bars were previously active (no-op with 0 AVM1 calls when already cleared).
+    pub fn clear_boss_bars_checked(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+    ) -> Result<bool, MovieError> {
+        let movie_instance_id = player.movie_instance_id(self.movie);
+        let mut dirty_state = overlay_sync_dirty_state(movie_instance_id);
+        if dirty_state.boss_bars_cleared {
+            return Ok(false);
+        }
+        if dirty_state.boss_bars_use_clip == Some(false) {
+            let _ = self.set_number(player, "__ow_boss_bar_count", 0.0);
+            let _ = self.set_string(player, "__ow_boss_bar_serialized", "");
+        } else {
+            let _ = self.set_bool(player, &format!("{HUD_BOSS_BAR_ROOT_CLIP}._visible"), false);
+            let _ = self.set_number(player, &format!("{HUD_BOSS_BAR_ROOT_CLIP}.count"), 0.0);
+            let _ = self.set_string(player, &format!("{HUD_BOSS_BAR_ROOT_CLIP}.serialized"), "");
+            for i in 0..crate::overlay::MAX_BOSS_HEALTH_BARS {
+                let prefix = format!("{HUD_BOSS_BAR_ROOT_CLIP}.s{i}_");
+                let _ = self.set_bool(player, &format!("{prefix}visible"), false);
+                let _ = self.set_number(player, &format!("{prefix}proc_mask"), 0.0);
+                let _ = self.set_string(player, &format!("{prefix}proc_tokens"), "");
+            }
+        }
+        dirty_state.boss_bars_cleared = true;
+        dirty_state.last_boss_bars_hash = None;
+        update_overlay_sync_dirty_state(movie_instance_id, dirty_state);
+        Ok(true)
     }
 
     /// Hides `_root.__ow_boss_bar` and zeroes its active count cleanly
     /// (Wave 20 #3; **UNVERIFIED** host HUD stand-in).
     pub fn clear_boss_bars(&mut self, player: &mut RuffleMoviePlayer) -> Result<(), MovieError> {
-        let _ = self.set_bool(player, &format!("{HUD_BOSS_BAR_ROOT_CLIP}._visible"), false);
-        let _ = self.set_number(player, &format!("{HUD_BOSS_BAR_ROOT_CLIP}.count"), 0.0);
-        let _ = self.set_string(player, &format!("{HUD_BOSS_BAR_ROOT_CLIP}.serialized"), "");
-        for i in 0..crate::overlay::MAX_BOSS_HEALTH_BARS {
-            let prefix = format!("{HUD_BOSS_BAR_ROOT_CLIP}.s{i}_");
-            let _ = self.set_bool(player, &format!("{prefix}visible"), false);
-            let _ = self.set_number(player, &format!("{prefix}proc_mask"), 0.0);
-            let _ = self.set_string(player, &format!("{prefix}proc_tokens"), "");
-        }
-        Ok(())
+        self.clear_boss_bars_checked(player).map(|_| ())
     }
 
     /// Synchronizes active elemental status proc icon badges beside the native target-enemy

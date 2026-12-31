@@ -422,6 +422,26 @@ pub struct Gpu {
     pub adapter: AdapterSummary,
 }
 
+/// Selects the swapchain [`wgpu::PresentMode`] for `vsync` against the surface's reported
+/// `supported` modes. When VSync is enabled, prefers [`wgpu::PresentMode::Mailbox`] when supported
+/// (tear-free without FIFO's 60->30 FPS quantization cliff and with lower input latency;
+/// **UNVERIFIED**), falling back to [`wgpu::PresentMode::AutoVsync`]. When VSync is disabled,
+/// selects [`wgpu::PresentMode::AutoNoVsync`].
+pub(crate) fn select_present_mode(
+    vsync: bool,
+    supported: &[wgpu::PresentMode],
+) -> wgpu::PresentMode {
+    if vsync {
+        if supported.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else {
+            wgpu::PresentMode::AutoVsync
+        }
+    } else {
+        wgpu::PresentMode::AutoNoVsync
+    }
+}
+
 /// Returns the companion non-sRGB swapchain view format (`Bgra8Unorm` for `Bgra8UnormSrgb`,
 /// `Rgba8Unorm` for `Rgba8UnormSrgb`) when `format` is sRGB and the adapter supports
 /// [`wgpu::DownlevelFlags::SURFACE_VIEW_FORMATS`].
@@ -551,9 +571,10 @@ impl Gpu {
         let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .ok_or_else(|| GpuError::Surface("the adapter cannot present to this window".into()))?;
-        config.present_mode = if vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
+        let caps = surface.get_capabilities(&adapter);
+        config.present_mode = select_present_mode(vsync, &caps.present_modes);
         // An sRGB format when the adapter offers one (lane H2's renderer writes linear colour).
-        if let Some(&srgb) = surface.get_capabilities(&adapter).formats.iter().find(|f| f.is_srgb()) {
+        if let Some(&srgb) = caps.formats.iter().find(|f| f.is_srgb()) {
             config.format = srgb;
         }
         // Request the companion non-sRGB swapchain view format (e.g. `Bgra8Unorm` for
@@ -659,20 +680,18 @@ impl Gpu {
         self.startup_timings
     }
 
-    /// The present mode asked for (`AutoVsync` or `AutoNoVsync`); wgpu picks the concrete mode from it.
+    /// The present mode selected for the swapchain (`Mailbox` when VSync is enabled and supported,
+    /// otherwise `AutoVsync`, or `AutoNoVsync` when VSync is disabled).
     pub fn present_mode(&self) -> wgpu::PresentMode {
         self.config.present_mode
     }
 
-    /// Updates the swapchain VSync presentation mode live (`AutoVsync` vs `AutoNoVsync`) without
-    /// restarting the host. Reconfigures the surface immediately when drawable and returns `true`
-    /// if the present mode changed.
+    /// Updates the swapchain VSync presentation mode live (`Mailbox` when supported, else
+    /// `AutoVsync`, vs `AutoNoVsync`) without restarting the host. Reconfigures the surface
+    /// immediately when drawable and returns `true` if the present mode changed.
     pub fn set_vsync(&mut self, vsync: bool) -> bool {
-        let desired = if vsync {
-            wgpu::PresentMode::AutoVsync
-        } else {
-            wgpu::PresentMode::AutoNoVsync
-        };
+        let caps = self.surface.get_capabilities(&self.wgpu_adapter);
+        let desired = select_present_mode(vsync, &caps.present_modes);
         if self.config.present_mode == desired {
             return false;
         }
@@ -1006,6 +1025,39 @@ mod tests {
         );
         assert!(
             surface_non_srgb_view_formats(wgpu::TextureFormat::Rgba8Unorm, supported).is_empty()
+        );
+    }
+
+    #[test]
+    fn select_present_mode_prefers_mailbox_when_vsync_enabled_and_supported() {
+        let with_mailbox = [
+            wgpu::PresentMode::Fifo,
+            wgpu::PresentMode::Mailbox,
+            wgpu::PresentMode::Immediate,
+        ];
+        assert_eq!(
+            select_present_mode(true, &with_mailbox),
+            wgpu::PresentMode::Mailbox
+        );
+        assert_eq!(
+            select_present_mode(false, &with_mailbox),
+            wgpu::PresentMode::AutoNoVsync
+        );
+
+        let fifo_only = [wgpu::PresentMode::Fifo, wgpu::PresentMode::FifoRelaxed];
+        assert_eq!(
+            select_present_mode(true, &fifo_only),
+            wgpu::PresentMode::AutoVsync
+        );
+        assert_eq!(
+            select_present_mode(false, &fifo_only),
+            wgpu::PresentMode::AutoNoVsync
+        );
+
+        assert_eq!(select_present_mode(true, &[]), wgpu::PresentMode::AutoVsync);
+        assert_eq!(
+            select_present_mode(false, &[]),
+            wgpu::PresentMode::AutoNoVsync
         );
     }
 }

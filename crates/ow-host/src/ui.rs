@@ -81,6 +81,10 @@ const MISSING_VIRTUAL_ASSET_SENTINEL: &str = "__ow_missing_virtual_asset__.swf";
 /// Monotonic sequence counter for per-movie RAII virtual asset staging directories.
 static NEXT_STAGE_DIR_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Monotonic process-wide unique ID assigned to each loaded [`MovieHandle`] instance so external
+/// dirty-sync caches never collide across recreated players or reused handle numbers.
+static NEXT_MOVIE_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Scale mode for a Ruffle UI movie viewport (matches Flash `Stage.scaleMode`; `ExactFit` matches
 /// BL2's 1280x720 Scaleform HUD stretch behavior in `docs/verification/ACTION_SKILL_HUD.md`).
 #[non_exhaustive]
@@ -555,9 +559,12 @@ pub const MAX_SUPERSAMPLED_UI_SIZE: (u32, u32) = (2560, 1440);
 /// Scaleform Flash text and thin HUD borders (lane UI-PARITY-C; AI-assisted (Antigravity / Gemini 4 Neon);
 /// `docs/verification/HUD_PARITY.md`).
 ///
-/// - On discrete GPUs (`!is_integrated_gpu`): returns `(viewport_w * 2, viewport_h * 2)` clamped to
-///   [`MAX_SUPERSAMPLED_UI_SIZE`] (`2560x1440`) so Scaleform glyphs and turned HUD outlines rasterize
-///   at 2x sharpness and downscale smoothly onto the swapchain.
+/// - On discrete GPUs (`!is_integrated_gpu`) below 1080p (`viewport_h < 1080`): returns
+///   `(viewport_w * 2, viewport_h * 2)` clamped to [`MAX_SUPERSAMPLED_UI_SIZE`] (`2560x1440`) so
+///   720p Scaleform glyphs and turned HUD outlines rasterize at 2x sharpness.
+/// - On discrete GPUs at 1080p or higher (`viewport_h >= 1080`): keeps `1x` native resolution
+///   clamped to [`MAX_SUPERSAMPLED_UI_SIZE`] (`2560x1440`) to avoid unnecessary 4K-class Ruffle
+///   fill-rate overhead while preserving native crispness.
 /// - On integrated GPUs (`is_integrated_gpu`): returns `(viewport_w, viewport_h)` (`1x`) so iGPU
 ///   frame times stay fast.
 /// - Zero dimensions clamp safely to `1` so `wgpu` never receives an empty texture extent.
@@ -570,6 +577,11 @@ pub fn recommended_ui_render_size(
     let h = viewport_h.max(1);
     if is_integrated_gpu {
         (w, h)
+    } else if h >= 1080 {
+        (
+            w.min(MAX_SUPERSAMPLED_UI_SIZE.0),
+            h.min(MAX_SUPERSAMPLED_UI_SIZE.1),
+        )
     } else {
         (
             w.saturating_mul(2).min(MAX_SUPERSAMPLED_UI_SIZE.0),
@@ -3186,6 +3198,7 @@ struct LoadedMovie {
     frames_stepped: u64,
     viewport_size: (u32, u32),
     stage_size: (u32, u32),
+    instance_id: u64,
 }
 
 /// Embedded Ruffle 0.7.1 backend implementing [`ow_ui::movie::MoviePlayer`].
@@ -3431,6 +3444,11 @@ impl RuffleMoviePlayer {
     /// SWF header stage dimensions `(width_px, height_px)` of `movie`, or `None` if not loaded.
     pub fn movie_stage_size(&self, movie: MovieHandle) -> Option<(u32, u32)> {
         self.movies.get(&movie).map(|m| m.stage_size)
+    }
+
+    /// Process-wide unique monotonic instance ID for `movie`, or `None` if not loaded.
+    pub fn movie_instance_id(&self, movie: MovieHandle) -> Option<u64> {
+        self.movies.get(&movie).map(|m| m.instance_id)
     }
 
     /// Total files written to the shared virtual asset staging directory (for cache-reuse diagnostics).
@@ -3721,6 +3739,7 @@ impl RuffleMoviePlayer {
                 frames_stepped: 1,
                 viewport_size: (vp_w, vp_h),
                 stage_size: (normalized.width_px, normalized.height_px),
+                instance_id: NEXT_MOVIE_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             },
         );
         Ok(handle)
@@ -4241,31 +4260,6 @@ fn premul_srgb_to_linear(tex: vec4<f32>) -> vec4<f32> {
     return vec4<f32>(lin_base + lin_extra, alpha);
 }
 
-fn same_plane(a: HudWarpRegionUniform, b: HudWarpRegionUniform) -> bool {
-    let eps = vec3<f32>(1e-5);
-    return all(abs(a.back_row0.xyz - b.back_row0.xyz) < eps)
-        && all(abs(a.back_row1.xyz - b.back_row1.xyz) < eps)
-        && all(abs(a.back_row2.xyz - b.back_row2.xyz) < eps);
-}
-
-fn in_same_plane_sibling(k: u32, pt: vec2<f32>, count: u32) -> bool {
-    let reg_k = hud_warp.regions[k];
-    for (var j: u32 = 0u; j < count; j = j + 1u) {
-        if (j == k) {
-            continue;
-        }
-        let reg_j = hud_warp.regions[j];
-        if (!same_plane(reg_k, reg_j)) {
-            continue;
-        }
-        let r = reg_j.src_uv_rect;
-        if (pt.x >= r.x && pt.x < r.z && pt.y >= r.y && pt.y < r.w) {
-            return true;
-        }
-    }
-    return false;
-}
-
 fn eval_hud_warp_sample(uv: vec2<f32>, texel: vec2<f32>, pixel_uv: vec2<f32>) -> vec4<f32> {
     let count = min(hud_warp.counts.x, MAX_HUD_WARP_REGIONS);
     var in_any_source = false;
@@ -4300,10 +4294,13 @@ fn eval_hud_warp_sample(uv: vec2<f32>, texel: vec2<f32>, pixel_uv: vec2<f32>) ->
         if (src_uv.x < rect.x || src_uv.x >= rect.z || src_uv.y < rect.y || src_uv.y >= rect.w) {
             continue;
         }
-        let has_top = in_same_plane_sibling(k, vec2<f32>(src_uv.x, rect.y - half_texel.y), count);
-        let has_bot = in_same_plane_sibling(k, vec2<f32>(src_uv.x, rect.w + half_texel.y), count);
-        let has_left = in_same_plane_sibling(k, vec2<f32>(rect.x - half_texel.x, src_uv.y), count);
-        let has_right = in_same_plane_sibling(k, vec2<f32>(rect.z + half_texel.x, src_uv.y), count);
+        // CPU-precomputed 4-bit same-plane sibling presence mask packed in `back_row0.w`:
+        // bit 0 = has_top, bit 1 = has_bot, bit 2 = has_left, bit 3 = has_right.
+        let neighbor_mask = u32(reg.back_row0.w + 0.5);
+        let has_top = (neighbor_mask & 1u) != 0u;
+        let has_bot = (neighbor_mask & 2u) != 0u;
+        let has_left = (neighbor_mask & 4u) != 0u;
+        let has_right = (neighbor_mask & 8u) != 0u;
 
         let dx_l = select(src_uv.x - rect.x, 1.0, has_left);
         let dx_r = select(rect.z - src_uv.x, 1.0, has_right);
@@ -4368,20 +4365,60 @@ fn fs_linear_target(in: VertexOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+fn hud_warp_regions_same_plane(a: &CompiledHudWarpRegion, b: &CompiledHudWarpRegion) -> bool {
+    const PLANE_EPS: f64 = 1.0e-5;
+    (0..9).all(|i| (a.back_uv[i] - b.back_uv[i]).abs() < PLANE_EPS)
+}
+
+/// Computes the 4-bit same-plane sibling presence mask for region `idx` (`bit 0 = has_top`,
+/// `bit 1 = has_bot`, `bit 2 = has_left`, `bit 3 = has_right`) so `HUD_WARP_COMPOSITOR_SHADER`
+/// avoids an `O(N^2)` nested sibling scan per fragment.
+fn hud_warp_region_neighbor_mask(regions: &[CompiledHudWarpRegion], idx: usize) -> u32 {
+    const EDGE_EPS: f32 = 1.0e-4;
+    let Some(cur) = regions.get(idx) else {
+        return 0;
+    };
+    let r = cur.src_uv_rect;
+    let mut mask = 0u32;
+    for (j, other) in regions.iter().enumerate() {
+        if j == idx || !hud_warp_regions_same_plane(cur, other) {
+            continue;
+        }
+        let o = other.src_uv_rect;
+        let x_overlap = o[0] < r[2] - EDGE_EPS && o[2] > r[0] + EDGE_EPS;
+        let y_overlap = o[1] < r[3] - EDGE_EPS && o[3] > r[1] + EDGE_EPS;
+        if x_overlap && o[1] < r[1] && o[3] >= r[1] - EDGE_EPS {
+            mask |= 1;
+        }
+        if x_overlap && o[3] > r[3] && o[1] <= r[3] + EDGE_EPS {
+            mask |= 2;
+        }
+        if y_overlap && o[0] < r[0] && o[2] >= r[0] - EDGE_EPS {
+            mask |= 4;
+        }
+        if y_overlap && o[2] > r[2] && o[0] <= r[2] + EDGE_EPS {
+            mask |= 8;
+        }
+    }
+    mask
+}
+
 fn encode_hud_warp_uniform_bytes(warp: &Hud3dWarp) -> [u8; HUD_WARP_UNIFORM_BYTES] {
     let mut out = [0u8; HUD_WARP_UNIFORM_BYTES];
     let count = warp.regions.len().min(MAX_HUD_WARP_REGIONS);
+    let active = &warp.regions[..count];
     out[0..4].copy_from_slice(&(count as u32).to_le_bytes());
     let finite_or_zero = |v: f32| if v.is_finite() { v } else { 0.0 };
-    for (idx, compiled) in warp.regions.iter().take(count).enumerate() {
+    for (idx, compiled) in active.iter().enumerate() {
         let base = 16 + idx * 64;
         let b = compiled.back_uv;
         let r = compiled.src_uv_rect;
+        let neighbor_mask = hud_warp_region_neighbor_mask(active, idx) as f32;
         let vals: [f32; 16] = [
             finite_or_zero(b[0] as f32),
             finite_or_zero(b[1] as f32),
             finite_or_zero(b[2] as f32),
-            0.0,
+            neighbor_mask,
             finite_or_zero(b[3] as f32),
             finite_or_zero(b[4] as f32),
             finite_or_zero(b[5] as f32),
@@ -4678,6 +4715,8 @@ pub struct UiCompositor {
     tilted_bind_group_layout: wgpu::BindGroupLayout,
     tilt_uniform: wgpu::Buffer,
     last_tilt_bytes: Option<[u8; 48]>,
+    secondary_tilt_uniform: wgpu::Buffer,
+    last_secondary_tilt_bytes: Option<[u8; 48]>,
     hud_warp_bind_group_layout: wgpu::BindGroupLayout,
     hud_warp_uniform: wgpu::Buffer,
     last_hud_warp_bytes: Option<[u8; HUD_WARP_UNIFORM_BYTES]>,
@@ -4773,6 +4812,16 @@ impl UiCompositor {
             mapped.copy_from_slice(&initial_tilt);
         }
         tilt_uniform.unmap();
+        let secondary_tilt_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ow-host ui menu3d secondary tilt uniform"),
+            size: initial_tilt.len() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        if let Ok(mut mapped) = secondary_tilt_uniform.slice(..).get_mapped_range_mut() {
+            mapped.copy_from_slice(&initial_tilt);
+        }
+        secondary_tilt_uniform.unmap();
         let hud_warp_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("ow-host ui compositor hud warp shader"),
             source: wgpu::ShaderSource::Wgsl(HUD_WARP_COMPOSITOR_SHADER.into()),
@@ -4931,6 +4980,8 @@ impl UiCompositor {
             tilted_bind_group_layout,
             tilt_uniform,
             last_tilt_bytes: Some(initial_tilt),
+            secondary_tilt_uniform,
+            last_secondary_tilt_bytes: Some(initial_tilt),
             hud_warp_bind_group_layout,
             hud_warp_uniform,
             last_hud_warp_bytes: Some(initial_hud_warp),
@@ -5181,6 +5232,51 @@ impl UiCompositor {
         }
         queue.write_buffer(&self.tilt_uniform, 0, &bytes);
         self.last_tilt_bytes = Some(bytes);
+        true
+    }
+
+    /// Creates a reusable bind group for a secondary tilted layer (e.g. FrontEnd/Pause menu header
+    /// band) bound to `secondary_tilt_uniform` while sharing `self.tilted_bind_group_layout`,
+    /// allowing multi-band tilted menus to composite in a single `wgpu::RenderPass`.
+    pub fn create_secondary_tilted_bind_group(
+        &self,
+        device: &wgpu::Device,
+        movie_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ow-host ui movie secondary tilted bind group (persistent)"),
+            layout: &self.tilted_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(movie_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.secondary_tilt_uniform.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
+    /// Updates `secondary_tilt_uniform` via `queue.write_buffer` ONLY when `tilt` or
+    /// `right_fade_enabled` changed since the previous upload. Returns `true` if a GPU upload ran.
+    pub fn update_secondary_tilt_uniform(
+        &mut self,
+        queue: &wgpu::Queue,
+        tilt: Menu3dTilt,
+        right_fade_enabled: bool,
+    ) -> bool {
+        let bytes = encode_tilt_uniform_bytes(tilt, right_fade_enabled);
+        if self.last_secondary_tilt_bytes == Some(bytes) {
+            return false;
+        }
+        queue.write_buffer(&self.secondary_tilt_uniform, 0, &bytes);
+        self.last_secondary_tilt_bytes = Some(bytes);
         true
     }
 
@@ -6958,10 +7054,11 @@ mod stage_layout_tests {
 
     #[test]
     fn recommended_ui_render_size_supersamples_discrete_and_preserves_integrated() {
-        // Discrete GPU: 2x supersampling capped at 2560x1440.
+        // Discrete GPU below 1080p: 2x supersampling capped at 2560x1440.
         assert_eq!(recommended_ui_render_size(1280, 720, false), (2560, 1440));
         assert_eq!(recommended_ui_render_size(800, 600, false), (1600, 1200));
-        assert_eq!(recommended_ui_render_size(1920, 1080, false), (2560, 1440));
+        // Discrete GPU at 1080p+: 1x native resolution clamped to 2560x1440.
+        assert_eq!(recommended_ui_render_size(1920, 1080, false), (1920, 1080));
         assert_eq!(recommended_ui_render_size(2560, 1440, false), (2560, 1440));
         assert_eq!(recommended_ui_render_size(3840, 2160, false), (2560, 1440));
         assert_eq!(recommended_ui_render_size(u32::MAX, u32::MAX, false), (2560, 1440));
@@ -6974,6 +7071,27 @@ mod stage_layout_tests {
         // Zero dimensions clamp cleanly to non-zero extents.
         assert_eq!(recommended_ui_render_size(0, 0, true), (1, 1));
         assert_eq!(recommended_ui_render_size(0, 0, false), (2, 2));
+    }
+
+    #[test]
+    fn hud_warp_uniform_packs_precomputed_same_plane_neighbor_masks() {
+        let warp = Hud3dWarp::default_bl2_gameplay();
+        let bytes = encode_hud_warp_uniform_bytes(&warp);
+        let mask_of = |idx: usize| -> u32 {
+            let off = 16 + idx * 64 + 12; // back_row0.w
+            let f = f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+            (f + 0.5) as u32
+        };
+        // Region 0 (BL main) touches Region 4 on top -> bit 0 (1).
+        assert_eq!(mask_of(0), 1);
+        // Region 1 (BR) has no same-plane sibling -> 0.
+        assert_eq!(mask_of(1), 0);
+        // Region 2 (TR upper) touches Region 3 on bottom -> bit 1 (2).
+        assert_eq!(mask_of(2), 2);
+        // Region 3 (TR lower) touches Region 2 on top -> bit 0 (1).
+        assert_eq!(mask_of(3), 1);
+        // Region 4 (BL upper) touches Region 0 on bottom -> bit 1 (2).
+        assert_eq!(mask_of(4), 2);
     }
 
     #[test]

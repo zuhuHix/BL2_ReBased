@@ -1290,6 +1290,17 @@ pub const SLOT_MACHINE_IO_DEF_PATH: &str = "gd_slotmachine.SlotMachine";
 pub const PYLON_FUEL_CELL_MESH_PATH: &str = "Prop_SancBuildings_02.Meshes.Skel_SanctuaryPylon_FuelCell";
 /// `SkeletalMesh` path for Sanctuary's shield generator (`Sanctuary_Dynamic`).
 pub const SHIELD_GENERATOR_MESH_PATH: &str = "Prop_SancBuildings_02.Meshes.Skel_SanctuaryShieldGenerator";
+/// `SkeletalMesh` path for Crazy Earl's Black Market padlocked steel door (`Sanctuary_Dynamic`).
+pub const BLACK_MARKET_DOOR_MESH_PATH: &str = "prop_doors.Meshes.Skel_DoorSlider";
+/// `InteractiveObjectDefinition` path suffix for Crazy Earl's Black Market door (`Sanctuary_Dynamic`).
+pub const BLACK_MARKET_DOOR_IO_DEF_NAME: &str = "InteractiveObj_CrazyEarl_BlackMarket";
+/// `SkeletalMeshComponent` path suffix for Crazy Earl's Black Market door (`Sanctuary_Dynamic`).
+pub const BLACK_MARKET_DOOR_COMPONENT_NAME: &str = "SkeletalMeshComponent_195";
+/// Placed `WillowPopulationOpportunityPoint` actor path for Crazy Earl's Black Market door (`Sanctuary_Dynamic`).
+pub const BLACK_MARKET_DOOR_ACTOR_PATH: &str =
+    "TheWorld.PersistentLevel.WillowPopulationOpportunityPoint_8";
+/// Observed `SkeletalMeshComponent_195` relative translation on `InteractiveObj_CrazyEarl_BlackMarket`.
+const BLACK_MARKET_DOOR_DEFAULT_TRANSLATION: [f32; 3] = [-85.5, 0.0, 0.0];
 
 /// `Sanctuary_Px` cloth banner & streamer `SkeletalMesh` object paths.
 pub const CLOTH_BANNER_MESHES: &[&str] = &[
@@ -1326,6 +1337,9 @@ pub enum SanctuarySkeletalPropKind {
     PylonFuelCell,
     /// Sanctuary shield generator (`Skel_SanctuaryShieldGenerator` in `Sanctuary_Dynamic`, solid).
     ShieldGenerator,
+    /// Crazy Earl's Black Market padlocked steel door (`prop_doors.Meshes.Skel_DoorSlider` in
+    /// `Sanctuary_Dynamic`, solid).
+    BlackMarketDoor,
 }
 
 impl SanctuarySkeletalPropKind {
@@ -1336,6 +1350,7 @@ impl SanctuarySkeletalPropKind {
             SanctuarySkeletalPropKind::SlotMachine
                 | SanctuarySkeletalPropKind::PylonFuelCell
                 | SanctuarySkeletalPropKind::ShieldGenerator
+                | SanctuarySkeletalPropKind::BlackMarketDoor
         )
     }
 
@@ -1354,6 +1369,7 @@ impl SanctuarySkeletalPropKind {
             SanctuarySkeletalPropKind::SlotMachine => Some(240.0),
             SanctuarySkeletalPropKind::PylonFuelCell => Some(220.0),
             SanctuarySkeletalPropKind::ShieldGenerator => Some(260.0),
+            SanctuarySkeletalPropKind::BlackMarketDoor => Some(240.0),
             SanctuarySkeletalPropKind::ClothBanner | SanctuarySkeletalPropKind::ClothTarp => None,
         }
     }
@@ -1364,6 +1380,7 @@ impl SanctuarySkeletalPropKind {
             SanctuarySkeletalPropKind::SlotMachine => Some("Slot Machine"),
             SanctuarySkeletalPropKind::PylonFuelCell => Some("Shield Pylon Fuel Cell"),
             SanctuarySkeletalPropKind::ShieldGenerator => Some("Sanctuary Shield Generator"),
+            SanctuarySkeletalPropKind::BlackMarketDoor => Some("Black Market Door"),
             SanctuarySkeletalPropKind::ClothBanner | SanctuarySkeletalPropKind::ClothTarp => None,
         }
     }
@@ -1374,6 +1391,8 @@ impl SanctuarySkeletalPropKind {
 pub struct SkeletalPropMaterialSpec {
     pub material_path: String,
     pub texture_key: Option<String>,
+    pub normal_texture_key: Option<String>,
+    pub emissive_texture_key: Option<String>,
     pub blend: Blend,
     pub two_sided: bool,
     pub diffuse_tint: [f32; 3],
@@ -1412,6 +1431,22 @@ impl SkeletalPropMaterialSpec {
             }],
             _ => Vec::new(),
         };
+        let normal_candidates = match self.normal_texture_key.as_deref() {
+            Some(key) if !key.is_empty() => vec![DiffuseCandidate {
+                path: key.to_string(),
+                priority: 100,
+                stub: false,
+            }],
+            _ => Vec::new(),
+        };
+        let emissive_candidates = match self.emissive_texture_key.as_deref() {
+            Some(key) if !key.is_empty() => vec![DiffuseCandidate {
+                path: key.to_string(),
+                priority: 100,
+                stub: false,
+            }],
+            _ => Vec::new(),
+        };
         let constant = diffuse.is_empty().then_some(diffuse_tint);
         MaterialSlot {
             path: self.material_path.clone(),
@@ -1421,8 +1456,8 @@ impl SkeletalPropMaterialSpec {
             unlit: false,
             clip: DEFAULT_CLIP,
             sky: None,
-            normal_candidates: Vec::new(),
-            emissive_candidates: Vec::new(),
+            normal_candidates,
+            emissive_candidates,
             specular_candidates: Vec::new(),
             diffuse_tint,
             emissive_color,
@@ -1684,16 +1719,18 @@ impl SanctuarySkeletalProps {
             .collect()
     }
 
-    /// Concise startup log summary of discovered Sanctuary cloth banners, tarps, slot machines, and pylons.
+    /// Concise startup log summary of discovered Sanctuary cloth banners, tarps, slot machines,
+    /// pylons, shield generator, and Crazy Earl's Black Market door.
     pub fn summary(&self) -> String {
         format!(
-            "sanctuary skeletal props: {} placed ({} cloth banners, {} cloth tarps, {} slot machines, {} pylons, {} shield gen; {} meshes, {} textures)",
+            "sanctuary skeletal props: {} placed ({} cloth banners, {} cloth tarps, {} slot machines, {} pylons, {} shield gen, {} black market door; {} meshes, {} textures)",
             self.props.len(),
             self.count_by_kind(SanctuarySkeletalPropKind::ClothBanner),
             self.count_by_kind(SanctuarySkeletalPropKind::ClothTarp),
             self.count_by_kind(SanctuarySkeletalPropKind::SlotMachine),
             self.count_by_kind(SanctuarySkeletalPropKind::PylonFuelCell),
             self.count_by_kind(SanctuarySkeletalPropKind::ShieldGenerator),
+            self.count_by_kind(SanctuarySkeletalPropKind::BlackMarketDoor),
             self.meshes.len(),
             self.textures.len(),
         )
@@ -1785,6 +1822,8 @@ impl SanctuarySkeletalProps {
                         SkeletalPropMaterialSpec {
                             material_path: mat_path.to_string(),
                             texture_key: None,
+                            normal_texture_key: None,
+                            emissive_texture_key: None,
                             blend: Blend::Opaque,
                             two_sided: prop.kind.is_cloth(),
                             diffuse_tint: [0.65, 0.65, 0.65],
@@ -1939,6 +1978,8 @@ fn classify_dynamic_skeletal_mesh(mesh_path: &str) -> Option<SanctuarySkeletalPr
         Some(SanctuarySkeletalPropKind::PylonFuelCell)
     } else if mesh_path.eq_ignore_ascii_case(SHIELD_GENERATOR_MESH_PATH) {
         Some(SanctuarySkeletalPropKind::ShieldGenerator)
+    } else if mesh_path.eq_ignore_ascii_case(BLACK_MARKET_DOOR_MESH_PATH) {
+        Some(SanctuarySkeletalPropKind::BlackMarketDoor)
     } else {
         None
     }
@@ -2154,8 +2195,11 @@ struct IoSkeletalSpec {
     material_overrides: Vec<Option<String>>,
 }
 
-/// Scans `Sanctuary_Dynamic` (or any loaded sublevel) for Moxxi's `Pop_SlotMachine` opportunity points
-/// and `WillowInteractiveObject` actors backed by `Skel_SanctuaryPylon_FuelCell` or `Skel_SanctuaryShieldGenerator`.
+/// Scans `Sanctuary_Dynamic` (or any loaded sublevel) for Moxxi's `Pop_SlotMachine` opportunity
+/// points, Crazy Earl's `CrazyEarl_BlackMarket` door (`WillowPopulationOpportunityPoint_8` /
+/// `InteractiveObj_CrazyEarl_BlackMarket.SkeletalMeshComponent_195` -> `prop_doors.Meshes.Skel_DoorSlider`),
+/// and `WillowInteractiveObject` actors backed by `Skel_SanctuaryPylon_FuelCell` or
+/// `Skel_SanctuaryShieldGenerator`.
 fn scan_dynamic_skeletal_prop_actors(pkg: &Package, level_name: &str, out: &mut Vec<RawPropPlacement>) {
     let typer = skeletal_prop_typer();
     let export_count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
@@ -2163,6 +2207,7 @@ fn scan_dynamic_skeletal_prop_actors(pkg: &Package, level_name: &str, out: &mut 
     // 1. Index child SkeletalMeshComponents owned by InteractiveObjectDefinition exports in this package.
     let mut io_specs_by_def_idx: DetMap<i32, IoSkeletalSpec> = DetMap::new();
     let mut slot_machine_spec: Option<IoSkeletalSpec> = None;
+    let mut black_market_door_spec: Option<IoSkeletalSpec> = None;
 
     for idx in 1..=export_count {
         let Ok(entry) = pkg.object(idx) else {
@@ -2180,11 +2225,23 @@ fn scan_dynamic_skeletal_prop_actors(pkg: &Package, level_name: &str, out: &mut 
         let Some(comp_entries) = read_component_entries(pkg, idx, &typer) else {
             continue;
         };
-        let Some(mesh_ref) = prop_entry_object(&comp_entries, "SkeletalMesh") else {
-            continue;
-        };
-        let Ok(mesh_path) = pkg.path_of(mesh_ref) else {
-            continue;
+        let comp_path = pkg.path_of(idx).ok().unwrap_or_default();
+        let outer_path = pkg.path_of(entry.outer).ok().unwrap_or_default();
+        let is_earls_comp = outer_path
+            .to_ascii_lowercase()
+            .contains(&BLACK_MARKET_DOOR_IO_DEF_NAME.to_ascii_lowercase())
+            || (outer_path.to_ascii_lowercase().contains("crazyearl")
+                && comp_path
+                    .to_ascii_lowercase()
+                    .ends_with(&BLACK_MARKET_DOOR_COMPONENT_NAME.to_ascii_lowercase()));
+
+        let mesh_path = match prop_entry_object(&comp_entries, "SkeletalMesh") {
+            Some(mesh_ref) => match pkg.path_of(mesh_ref) {
+                Ok(p) => p,
+                Err(_) => continue,
+            },
+            None if is_earls_comp => BLACK_MARKET_DOOR_MESH_PATH.to_string(),
+            None => continue,
         };
         let Some(kind) = classify_dynamic_skeletal_mesh(&mesh_path) else {
             continue;
@@ -2199,10 +2256,7 @@ fn scan_dynamic_skeletal_prop_actors(pkg: &Package, level_name: &str, out: &mut 
         };
         if kind == SanctuarySkeletalPropKind::SlotMachine {
             if slot_machine_spec.is_none()
-                || pkg
-                    .path_of(entry.outer)
-                    .ok()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(SLOT_MACHINE_IO_DEF_PATH))
+                || outer_path.eq_ignore_ascii_case(SLOT_MACHINE_IO_DEF_PATH)
             {
                 slot_machine_spec = Some(IoSkeletalSpec {
                     mesh_path: spec.mesh_path.clone(),
@@ -2211,6 +2265,15 @@ fn scan_dynamic_skeletal_prop_actors(pkg: &Package, level_name: &str, out: &mut 
                     material_overrides: spec.material_overrides.clone(),
                 });
             }
+        } else if kind == SanctuarySkeletalPropKind::BlackMarketDoor
+            && (black_market_door_spec.is_none() || is_earls_comp)
+        {
+            black_market_door_spec = Some(IoSkeletalSpec {
+                mesh_path: spec.mesh_path.clone(),
+                kind: spec.kind,
+                comp_place: spec.comp_place,
+                material_overrides: spec.material_overrides.clone(),
+            });
         }
         // Prefer glowing/powered pylon material override when an IO definition has both off & on components.
         let replace = match io_specs_by_def_idx.get(&entry.outer) {
@@ -2225,7 +2288,17 @@ fn scan_dynamic_skeletal_prop_actors(pkg: &Package, level_name: &str, out: &mut 
         }
     }
 
-    if io_specs_by_def_idx.is_empty() && slot_machine_spec.is_none() {
+    let has_door_mesh = level_name.eq_ignore_ascii_case(PILLAR_LEVEL)
+        && pkg
+            .find_export(BLACK_MARKET_DOOR_MESH_PATH)
+            .ok()
+            .flatten()
+            .is_some();
+    if io_specs_by_def_idx.is_empty()
+        && slot_machine_spec.is_none()
+        && black_market_door_spec.is_none()
+        && !has_door_mesh
+    {
         return;
     }
 
@@ -2254,14 +2327,14 @@ fn scan_dynamic_skeletal_prop_actors(pkg: &Package, level_name: &str, out: &mut 
         let Ok(actor_tagged) = props::read_tagged(pkg, idx, PropertyPrefix::PlacedActor.bytes(), &typer) else {
             continue;
         };
-        if prop_entry_bool(&actor_tagged.entries, "bHidden").unwrap_or(false) {
-            continue;
-        }
         let Some(actor_place) = placement_from_actor_entries(&actor_tagged.entries) else {
             continue;
         };
 
         if is_io {
+            if prop_entry_bool(&actor_tagged.entries, "bHidden").unwrap_or(false) {
+                continue;
+            }
             let Some(def_ref) = prop_entry_object(&actor_tagged.entries, "InteractiveObjectDefinition") else {
                 continue;
             };
@@ -2280,34 +2353,70 @@ fn scan_dynamic_skeletal_prop_actors(pkg: &Package, level_name: &str, out: &mut 
                 material_overrides: spec.material_overrides.clone(),
             });
         } else if is_pop {
-            let Some(pop_ref) = prop_entry_object(&actor_tagged.entries, "PopulationDef") else {
-                continue;
-            };
-            let Ok(pop_path) = pkg.path_of(pop_ref) else {
-                continue;
-            };
-            if !pop_path.to_ascii_lowercase().contains("pop_slotmachine") {
-                continue;
+            let pop_path_lower = prop_entry_object(&actor_tagged.entries, "PopulationDef")
+                .and_then(|r| pkg.path_of(r).ok())
+                .map(|p| p.to_ascii_lowercase());
+
+            if pop_path_lower
+                .as_deref()
+                .is_some_and(|p| p.contains("pop_slotmachine"))
+            {
+                if prop_entry_bool(&actor_tagged.entries, "bHidden").unwrap_or(false) {
+                    continue;
+                }
+                let comp_place = slot_machine_spec
+                    .as_ref()
+                    .map(|s| s.comp_place)
+                    .unwrap_or_else(|| Placement::new([0.0; 3], Rotator::default(), 1.0, [1.0, 1.0, 1.0]));
+                let material_overrides = slot_machine_spec
+                    .as_ref()
+                    .map(|s| s.material_overrides.clone())
+                    .unwrap_or_default();
+                let Some(world_affine) = component_to_world(&comp_place, &actor_place) else {
+                    continue;
+                };
+                out.push(RawPropPlacement {
+                    level: level_name.to_string(),
+                    actor_path,
+                    mesh_path: SLOT_MACHINE_MESH_PATH.to_string(),
+                    kind: SanctuarySkeletalPropKind::SlotMachine,
+                    world_affine,
+                    material_overrides,
+                });
+            } else if pop_path_lower
+                .as_deref()
+                .is_some_and(|p| p.contains("crazyearl") || p.contains("blackmarket"))
+                || (level_name.eq_ignore_ascii_case(PILLAR_LEVEL)
+                    && actor_path.eq_ignore_ascii_case(BLACK_MARKET_DOOR_ACTOR_PATH)
+                    && (black_market_door_spec.is_some() || has_door_mesh))
+            {
+                let comp_place = black_market_door_spec
+                    .as_ref()
+                    .map(|s| s.comp_place)
+                    .unwrap_or_else(|| {
+                        Placement::new(
+                            BLACK_MARKET_DOOR_DEFAULT_TRANSLATION,
+                            Rotator::default(),
+                            1.0,
+                            [1.0, 1.0, 1.0],
+                        )
+                    });
+                let material_overrides = black_market_door_spec
+                    .as_ref()
+                    .map(|s| s.material_overrides.clone())
+                    .unwrap_or_default();
+                let Some(world_affine) = component_to_world(&comp_place, &actor_place) else {
+                    continue;
+                };
+                out.push(RawPropPlacement {
+                    level: level_name.to_string(),
+                    actor_path,
+                    mesh_path: BLACK_MARKET_DOOR_MESH_PATH.to_string(),
+                    kind: SanctuarySkeletalPropKind::BlackMarketDoor,
+                    world_affine,
+                    material_overrides,
+                });
             }
-            let comp_place = slot_machine_spec
-                .as_ref()
-                .map(|s| s.comp_place)
-                .unwrap_or_else(|| Placement::new([0.0; 3], Rotator::default(), 1.0, [1.0, 1.0, 1.0]));
-            let material_overrides = slot_machine_spec
-                .as_ref()
-                .map(|s| s.material_overrides.clone())
-                .unwrap_or_default();
-            let Some(world_affine) = component_to_world(&comp_place, &actor_place) else {
-                continue;
-            };
-            out.push(RawPropPlacement {
-                level: level_name.to_string(),
-                actor_path,
-                mesh_path: SLOT_MACHINE_MESH_PATH.to_string(),
-                kind: SanctuarySkeletalPropKind::SlotMachine,
-                world_affine,
-                material_overrides,
-            });
         }
     }
 }
@@ -2376,9 +2485,46 @@ fn fallback_diffuse_texture_for_prop_material(mat_path: &str) -> Option<&'static
         Some("Prop_SancBuildings_02.Textures.SancShieldGenerator_Dif")
     } else if lower.contains("sancpyloncel") || lower.contains("sanctuary_pylon") {
         Some("Prop_SancBuildings_02.Textures.SancShieldMachineCell_Dif")
+    } else if lower.contains("earlsdoor") || lower.contains("doorslider") {
+        Some("prop_doors.Textures.DoorSlider_Dif")
     } else {
         None
     }
+}
+
+fn decode_prop_texture_key(
+    pkgs: &[(&str, &Package)],
+    tfc_root: &std::path::Path,
+    tex_path: &str,
+    tex_path_to_key: &mut DetMap<String, String>,
+    textures: &mut DetMap<String, TextureAsset>,
+) -> Option<String> {
+    let lower_key = tex_path.to_ascii_lowercase();
+    if let Some(existing) = tex_path_to_key.get(&lower_key) {
+        return Some(existing.clone());
+    }
+    let (_, tpkg, texp) = pkgs.iter().find_map(|&(lname, pkg)| {
+        pkg.find_export(tex_path)
+            .ok()
+            .flatten()
+            .map(|e| (lname, pkg, e))
+    })?;
+    let mut decoded = cap_texture_asset_mips(
+        read_texture(
+            tpkg,
+            texp,
+            PropertyPrefix::Ordinary.bytes(),
+            &NoArrayTypes,
+            tfc_root,
+        )
+        .ok()?,
+        SKELETAL_PROP_TEXTURE_MAX_DIM,
+    );
+    let key = format!("{SKELETAL_PROP_TEXTURE_PREFIX}tex_{}", tex_path_to_key.len());
+    decoded.path = key.clone();
+    textures.insert(key.clone(), decoded);
+    tex_path_to_key.insert(lower_key, key.clone());
+    Some(key)
 }
 
 fn resolve_skeletal_prop_material(
@@ -2391,6 +2537,8 @@ fn resolve_skeletal_prop_material(
 ) -> SkeletalPropMaterialSpec {
     let typer = skeletal_prop_typer();
     let mut diffuse_tex_path: Option<String> = None;
+    let mut normal_tex_path: Option<String> = None;
+    let mut emissive_tex_path: Option<String> = None;
     let mut blend = Blend::Opaque;
     let mut two_sided = kind.is_cloth();
     let mut diffuse_tint = [1.0f32, 1.0, 1.0];
@@ -2446,6 +2594,23 @@ fn resolve_skeletal_prop_material(
                             && (pl == "p_diffuse" || pl == "diffuse" || pl == "p_dif" || pl == "dif")
                         {
                             diffuse_tex_path = Some(tpath);
+                        } else if normal_tex_path.is_none()
+                            && (pl == "p_normal"
+                                || pl == "normal"
+                                || pl == "p_nor"
+                                || pl == "nor"
+                                || pl == "normalmap")
+                        {
+                            normal_tex_path = Some(tpath);
+                        } else if emissive_tex_path.is_none()
+                            && (pl == "p_emissive"
+                                || pl == "emissive"
+                                || pl == "p_emis"
+                                || pl == "emis"
+                                || pl == "p_glow"
+                                || pl == "glow")
+                        {
+                            emissive_tex_path = Some(tpath);
                         }
                     }
                 }
@@ -2466,6 +2631,15 @@ fn resolve_skeletal_prop_material(
                                 rgb[0].clamp(0.05, 1.0),
                                 rgb[1].clamp(0.05, 1.0),
                                 rgb[2].clamp(0.05, 1.0),
+                            ];
+                        } else if kind == SanctuarySkeletalPropKind::BlackMarketDoor
+                            && (pl.contains("emissive") || pl.contains("glow"))
+                            && emissive_color == [0.0, 0.0, 0.0]
+                        {
+                            emissive_color = [
+                                rgb[0].clamp(0.0, 4.0),
+                                rgb[1].clamp(0.0, 4.0),
+                                rgb[2].clamp(0.0, 4.0),
                             ];
                         }
                     }
@@ -2498,38 +2672,24 @@ fn resolve_skeletal_prop_material(
         emissive_color = PYLON_GLOW_EMISSIVE;
     }
 
-    let texture_key = diffuse_tex_path.and_then(|tex_path| {
-        let lower_key = tex_path.to_ascii_lowercase();
-        if let Some(existing) = tex_path_to_key.get(&lower_key) {
-            return Some(existing.clone());
-        }
-        let (_, tpkg, texp) = pkgs.iter().find_map(|&(lname, pkg)| {
-            pkg.find_export(&tex_path)
-                .ok()
-                .flatten()
-                .map(|e| (lname, pkg, e))
-        })?;
-        let mut decoded = cap_texture_asset_mips(
-            read_texture(
-                tpkg,
-                texp,
-                PropertyPrefix::Ordinary.bytes(),
-                &NoArrayTypes,
-                tfc_root,
-            )
-            .ok()?,
-            SKELETAL_PROP_TEXTURE_MAX_DIM,
-        );
-        let key = format!("{SKELETAL_PROP_TEXTURE_PREFIX}tex_{}", tex_path_to_key.len());
-        decoded.path = key.clone();
-        textures.insert(key.clone(), decoded);
-        tex_path_to_key.insert(lower_key, key.clone());
-        Some(key)
+    let texture_key = diffuse_tex_path.as_deref().and_then(|tex_path| {
+        decode_prop_texture_key(pkgs, tfc_root, tex_path, tex_path_to_key, textures)
     });
+    let normal_texture_key = normal_tex_path.as_deref().and_then(|tex_path| {
+        decode_prop_texture_key(pkgs, tfc_root, tex_path, tex_path_to_key, textures)
+    });
+    let emissive_texture_key = emissive_tex_path.as_deref().and_then(|tex_path| {
+        decode_prop_texture_key(pkgs, tfc_root, tex_path, tex_path_to_key, textures)
+    });
+    if emissive_texture_key.is_some() && emissive_color == [0.0, 0.0, 0.0] {
+        emissive_color = [1.0, 1.0, 1.0];
+    }
 
     SkeletalPropMaterialSpec {
         material_path: mat_path.to_string(),
         texture_key,
+        normal_texture_key,
+        emissive_texture_key,
         blend,
         two_sided,
         diffuse_tint,
@@ -2973,6 +3133,8 @@ mod tests {
                 SkeletalPropMaterialSpec {
                     material_path: "Prop_Flags_Px.Materials.Mati_ResistanceBanners_Wind".into(),
                     texture_key: Some(format!("{SKELETAL_PROP_TEXTURE_PREFIX}tex_0")),
+                    normal_texture_key: None,
+                    emissive_texture_key: None,
                     blend: Blend::Masked,
                     two_sided: true,
                     diffuse_tint: [1.0, 1.0, 1.0],
@@ -2981,6 +3143,8 @@ mod tests {
                 SkeletalPropMaterialSpec {
                     material_path: "Prop_Machines.Materials.Mati_SlotMachine".into(),
                     texture_key: Some(format!("{SKELETAL_PROP_TEXTURE_PREFIX}tex_1")),
+                    normal_texture_key: None,
+                    emissive_texture_key: None,
                     blend: Blend::Opaque,
                     two_sided: false,
                     diffuse_tint: [1.0, 1.0, 1.0],
@@ -2989,6 +3153,8 @@ mod tests {
                 SkeletalPropMaterialSpec {
                     material_path: "Prop_SancBuildings_02.Material.Mati_SancPylonCel_Glow".into(),
                     texture_key: None,
+                    normal_texture_key: None,
+                    emissive_texture_key: None,
                     blend: Blend::Opaque,
                     two_sided: false,
                     diffuse_tint: [1.0, 1.0, 1.0],
@@ -3067,6 +3233,13 @@ mod tests {
         assert_eq!(classify_dynamic_skeletal_mesh(SLOT_MACHINE_MESH_PATH), Some(SanctuarySkeletalPropKind::SlotMachine));
         assert_eq!(classify_dynamic_skeletal_mesh(PYLON_FUEL_CELL_MESH_PATH), Some(SanctuarySkeletalPropKind::PylonFuelCell));
         assert_eq!(classify_dynamic_skeletal_mesh(SHIELD_GENERATOR_MESH_PATH), Some(SanctuarySkeletalPropKind::ShieldGenerator));
+        assert_eq!(classify_dynamic_skeletal_mesh(BLACK_MARKET_DOOR_MESH_PATH), Some(SanctuarySkeletalPropKind::BlackMarketDoor));
+        assert_eq!(
+            fallback_diffuse_texture_for_prop_material("prop_doors.Mati_EarlsDoor"),
+            Some("prop_doors.Textures.DoorSlider_Dif")
+        );
+        assert!(SanctuarySkeletalPropKind::BlackMarketDoor.is_solid());
+        assert!(!SanctuarySkeletalPropKind::BlackMarketDoor.is_cloth());
         assert_eq!(classify_dynamic_skeletal_mesh(PILLAR_MESH_PATH), None);
     }
 
@@ -3203,6 +3376,8 @@ mod tests {
             vec![SkeletalPropMaterialSpec {
                 material_path: "Prop_Flags_Px.Materials.SynthBanner".into(),
                 texture_key: Some(format!("{SKELETAL_PROP_TEXTURE_PREFIX}synth_0")),
+                normal_texture_key: None,
+                emissive_texture_key: None,
                 blend: Blend::Masked,
                 two_sided: true,
                 diffuse_tint: [f32::NAN, -2.0, f32::INFINITY],
@@ -3314,6 +3489,8 @@ mod tests {
             vec![SkeletalPropMaterialSpec {
                 material_path: "Mat_Slot".into(),
                 texture_key: None,
+                normal_texture_key: None,
+                emissive_texture_key: None,
                 blend: Blend::Opaque,
                 two_sided: false,
                 diffuse_tint: [1.0, 1.0, 1.0],

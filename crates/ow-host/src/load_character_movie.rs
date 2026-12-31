@@ -67,6 +67,9 @@ const MAX_INT_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_DISCOVERED_SAVES: usize = 64;
 /// Maximum per-frame delta accepted by Ruffle advance (seconds).
 const MAX_DT_SEC: f32 = 0.25;
+/// Number of settle frames rendered after a state mutation or resize so Scaleform tween/highlight
+/// frames finish before switching back to zero-render cached compositing (**UNVERIFIED**).
+const LOAD_CHARACTER_SETTLE_FRAMES: u8 = 3;
 
 // ------------------------------------------------------------------------------------------------
 // Bounded I/O & Localization Helpers
@@ -1225,6 +1228,10 @@ pub struct LoadCharacterMovieStage {
     external_images_found: usize,
     fonts_inlined: usize,
     last_cursor_pos: Option<(f64, f64)>,
+    cached_layer: Option<(u64, wgpu::BindGroup)>,
+    state_dirty: bool,
+    settle_frames: u8,
+    has_rendered_once: bool,
 }
 
 impl LoadCharacterMovieStage {
@@ -1304,6 +1311,10 @@ impl LoadCharacterMovieStage {
             external_images_found: bundle.external_images_found,
             fonts_inlined: bundle.fonts_inlined,
             last_cursor_pos: None,
+            cached_layer: None,
+            state_dirty: true,
+            settle_frames: LOAD_CHARACTER_SETTLE_FRAMES,
+            has_rendered_once: false,
         };
         // Confirmed from `WillowGFxMovie.GetQuadrantForControllerId` (`WillowGame.upk`):
         // PC platform (`0`) passes quadrant `9` to `LoadCharacterLobbyGFxObject.SetQuadrant(9)`.
@@ -1444,6 +1455,8 @@ impl LoadCharacterMovieStage {
                 self.invoke_lobby("SetTooltips", &[AsValue::String(tip)]);
             }
         }
+        self.state_dirty = true;
+        self.settle_frames = LOAD_CHARACTER_SETTLE_FRAMES;
     }
 
     pub fn advance_timeline(&mut self, seconds: f32) {
@@ -1457,6 +1470,7 @@ impl LoadCharacterMovieStage {
             let _ = self.player.advance(self.movie, dt);
             rem -= dt;
         }
+        self.state_dirty = true;
     }
 
     pub fn state(&self) -> &LoadCharacterState {
@@ -1464,6 +1478,8 @@ impl LoadCharacterMovieStage {
     }
 
     pub fn state_mut(&mut self) -> &mut LoadCharacterState {
+        self.state_dirty = true;
+        self.settle_frames = LOAD_CHARACTER_SETTLE_FRAMES;
         &mut self.state
     }
 
@@ -1624,16 +1640,38 @@ impl LoadCharacterMovieStage {
             && self.player.resize(self.movie, size.0, size.1).is_ok()
         {
             self.render_size = size;
-        }
-        let dt_sec = dt.as_secs_f32().clamp(0.0, MAX_DT_SEC);
-        if dt_sec > 0.0 {
-            let _ = self.player.advance(self.movie, dt_sec);
+            self.cached_layer = None;
+            self.state_dirty = true;
+            self.settle_frames = LOAD_CHARACTER_SETTLE_FRAMES;
         }
 
-        let movie_view = self
-            .player
-            .render_to_texture_view(self.movie)
-            .map_err(|e| format!("rendering UI_Lobby_LoadCharacter Ruffle frame: {e}"))?;
+        let needs_render = self.state_dirty
+            || self.settle_frames > 0
+            || !self.has_rendered_once
+            || self.cached_layer.is_none();
+        if needs_render {
+            let dt_sec = dt.as_secs_f32().clamp(0.0, MAX_DT_SEC);
+            if dt_sec > 0.0 {
+                let _ = self.player.advance(self.movie, dt_sec);
+            }
+
+            let (texture, texture_gen) = self
+                .player
+                .render_to_texture_with_generation(self.movie)
+                .map_err(|e| format!("rendering UI_Lobby_LoadCharacter Ruffle frame: {e}"))?;
+            let reuse_bg = self
+                .cached_layer
+                .as_ref()
+                .is_some_and(|(gen_id, _)| *gen_id == texture_gen);
+            if !reuse_bg {
+                let movie_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                let bg = self.compositor.create_bind_group(device, &movie_view);
+                self.cached_layer = Some((texture_gen, bg));
+            }
+            self.state_dirty = false;
+            self.settle_frames = self.settle_frames.saturating_sub(1);
+            self.has_rendered_once = true;
+        }
 
         if clear_background {
             let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1656,7 +1694,10 @@ impl LoadCharacterMovieStage {
             });
         }
 
-        self.compositor.encode(device, encoder, target, &movie_view);
+        if let Some((_, ref bind_group)) = self.cached_layer {
+            self.compositor
+                .encode_cached_layers(encoder, target, &[(bind_group, false)]);
+        }
         Ok(())
     }
 }

@@ -55,7 +55,7 @@ use ow_assets::swf_movie::{
     convert_package_movie, extract_exported_fonts, load_localization,
 };
 use ow_assets::texture::read_texture;
-use ow_core::num::{sqrt_f64, tan_f64, trunc_i32_f64};
+use ow_core::num::{sin_f64, sqrt_f64, tan_f64, trunc_i32_f64};
 use ow_core::units::Rotator;
 use ow_core::{DetMap, ParityMode, install};
 use ow_defs::DefStore;
@@ -116,14 +116,26 @@ pub const DEFAULT_LOADING_FADE_OUT_SEC: f32 = 0.25;
 /// Observed `ClientLoadingMovieShutoffDelay` default from `WillowGame/Config/DefaultGame.ini` (`0.5 s`).
 pub const BL2_DEFAULT_SHUTOFF_DELAY_SEC: f32 = 0.5;
 
-/// 3D loading-screen weapon showcase turntable angular speed in degrees/sec (**UNVERIFIED**).
-const WEAPON_SHOWCASE_TURNTABLE_DEG_PER_SEC: f64 = 28.0;
-/// 3D loading-screen weapon showcase camera base yaw in degrees (**UNVERIFIED**).
-const WEAPON_SHOWCASE_BASE_YAW_DEG: f64 = 108.0;
-/// 3D loading-screen weapon showcase camera pitch in degrees (slight heroic top-down view; **UNVERIFIED**).
-const WEAPON_SHOWCASE_PITCH_DEG: f64 = -10.0;
+/// 3D loading-screen weapon showcase camera base yaw in degrees (broadside 3/4 hero profile;
+/// **UNVERIFIED**).
+const WEAPON_SHOWCASE_BASE_YAW_DEG: f64 = 112.0;
+/// 3D loading-screen weapon showcase gentle broadside sway amplitude in degrees (`86..138 deg`,
+/// never turning end-on down the grip or muzzle; **UNVERIFIED**).
+const WEAPON_SHOWCASE_SWAY_AMPLITUDE_DEG: f64 = 26.0;
+/// 3D loading-screen weapon showcase broadside sway angular speed in rad/s (**UNVERIFIED**).
+const WEAPON_SHOWCASE_SWAY_SPEED_RAD_PER_SEC: f64 = 0.55;
+/// 3D loading-screen weapon showcase camera pitch in degrees (slight heroic top-down view;
+/// **UNVERIFIED**).
+const WEAPON_SHOWCASE_PITCH_DEG: f64 = -8.0;
 /// 3D loading-screen weapon showcase vertical FOV in degrees (**UNVERIFIED**).
 const WEAPON_SHOWCASE_FOV_DEG: f32 = 28.0;
+/// Target projected horizontal/vertical fill fractions for pistols and rifles (**UNVERIFIED**).
+const WEAPON_SHOWCASE_FILL_X: f64 = 0.48;
+const WEAPON_SHOWCASE_FILL_Y: f64 = 0.44;
+/// Camera eye offsets placing the weapon in the open lower-left / center-left hero pocket
+/// (`x ~= 42%, y ~= 55%`, clear of top-left title and bottom-right tip splatter; **UNVERIFIED**).
+const WEAPON_SHOWCASE_SHIFT_X: f64 = 0.16;
+const WEAPON_SHOWCASE_SHIFT_Y: f64 = 0.10;
 
 /// Safety cap per `.int` localization file read (4 MiB).
 const MAX_INT_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -3521,7 +3533,7 @@ fn apply_affine_row_vec(a: &Affine, p: [f64; 3]) -> [f64; 3] {
 fn compute_showcase_centered_placement(
     assembled: &AssembledGestaltMesh,
     bind_palette: &[Mat4],
-) -> Option<(Affine, f64)> {
+) -> Option<(Affine, [f64; 3], [f64; 3])> {
     let align = native_weapon_bone_alignment();
     let mut ue_min = [f64::INFINITY; 3];
     let mut ue_max = [f64::NEG_INFINITY; 3];
@@ -3546,11 +3558,12 @@ fn compute_showcase_centered_placement(
         (ue_min[2] + ue_max[2]) * 0.5,
     ];
     let ext = [
-        (ue_max[0] - ue_min[0]) * 0.5,
-        (ue_max[1] - ue_min[1]) * 0.5,
-        (ue_max[2] - ue_min[2]) * 0.5,
+        ((ue_max[0] - ue_min[0]) * 0.5).max(1.0),
+        ((ue_max[1] - ue_min[1]) * 0.5).max(1.0),
+        ((ue_max[2] - ue_min[2]) * 0.5).max(1.0),
     ];
-    let radius = sqrt_f64(ext[0] * ext[0] + ext[1] * ext[1] + ext[2] * ext[2]).max(12.0);
+    let local_min = [-ext[0], -ext[1], -ext[2]];
+    let local_max = [ext[0], ext[1], ext[2]];
     let recenter = Placement::new(
         [-ue_center[0] as f32, -ue_center[1] as f32, -ue_center[2] as f32],
         Rotator::new(0, 0, 0),
@@ -3560,7 +3573,87 @@ fn compute_showcase_centered_placement(
     .affine()?;
     // `align` aligns the weapon bone to +X barrel, then `recenter` translates its AABB center to origin.
     let placement = align.then(&recenter);
-    Some((placement, radius))
+    Some((placement, local_min, local_max))
+}
+
+#[inline]
+fn dot3_f64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// Solves the loading-screen 3D weapon showcase camera pose `(yaw_deg, dist, shifted_eye, cam_rot,
+/// cam_fwd, cam_right, cam_up)` from the weapon's recentered local AABB bounds `(local_min,
+/// local_max)` and weapon-local elapsed time `weapon_t` (`0.0` on first rendered frame).
+///
+/// Uses a bounded broadside 3/4 sway (`112° ± 26° = 86°..138°`, pitch `-8°`) so the camera never
+/// swings end-on down the grip or muzzle, solves distance from projected `(cam_right, cam_up)`
+/// extents so both pistols and rifles fill a generous hero footprint (`~48%` width / `~44%`
+/// height), and shifts into the open lower-left / center-left pocket (`x ~= 42%, y ~= 55%`;
+/// **UNVERIFIED** host framing).
+fn compute_showcase_camera_pose(
+    local_min: [f64; 3],
+    local_max: [f64; 3],
+    weapon_t: f32,
+) -> (f64, f64, [f64; 3], Rotator, [f64; 3], [f64; 3], [f64; 3]) {
+    let t = if weapon_t.is_finite() && weapon_t > 0.0 {
+        f64::from(weapon_t)
+    } else {
+        0.0
+    };
+    let yaw_deg = WEAPON_SHOWCASE_BASE_YAW_DEG
+        + WEAPON_SHOWCASE_SWAY_AMPLITUDE_DEG
+            * sin_f64(t * WEAPON_SHOWCASE_SWAY_SPEED_RAD_PER_SEC);
+    let pitch_deg = WEAPON_SHOWCASE_PITCH_DEG;
+    let cam_rot = Rotator::new(deg_to_ru_loading(pitch_deg), deg_to_ru_loading(yaw_deg), 0);
+    let [cam_fwd, cam_right, cam_up] = rotator_axes(cam_rot);
+
+    let aspect = f64::from(OVERLAY_CANVAS_W) / f64::from(OVERLAY_CANVAS_H);
+    let fov_rad = f64::from(WEAPON_SHOWCASE_FOV_DEG) * (std::f64::consts::PI / 180.0);
+    let half_tan_y = tan_f64(fov_rad * 0.5).max(0.05);
+    let half_tan_x = half_tan_y * aspect;
+
+    // Solve camera distance from the 8 corners of the recentered local AABB projected onto
+    // `(cam_right, cam_up, cam_fwd)` (matching `inventory_thumbs.rs` framing math).
+    let xs = [local_min[0], local_max[0]];
+    let ys = [local_min[1], local_max[1]];
+    let zs = [local_min[2], local_max[2]];
+    let mut req_dist = 24.0f64;
+    for &x in &xs {
+        for &y in &ys {
+            for &z in &zs {
+                let p = [x, y, z];
+                let vr = dot3_f64(p, cam_right);
+                let vu = dot3_f64(p, cam_up);
+                let vf = dot3_f64(p, cam_fwd);
+                let d_x = vr.abs() / (WEAPON_SHOWCASE_FILL_X * half_tan_x) - vf;
+                let d_y = vu.abs() / (WEAPON_SHOWCASE_FILL_Y * half_tan_y) - vf;
+                let d_near = 8.0 - vf;
+                if d_x.is_finite() {
+                    req_dist = req_dist.max(d_x);
+                }
+                if d_y.is_finite() {
+                    req_dist = req_dist.max(d_y);
+                }
+                if d_near.is_finite() {
+                    req_dist = req_dist.max(d_near);
+                }
+            }
+        }
+    }
+    let dist = req_dist.clamp(24.0, 500.0);
+    let eye_ue = [
+        -cam_fwd[0] * dist,
+        -cam_fwd[1] * dist,
+        -cam_fwd[2] * dist,
+    ];
+    let shift_right = dist * half_tan_x * WEAPON_SHOWCASE_SHIFT_X;
+    let shift_up = dist * half_tan_y * WEAPON_SHOWCASE_SHIFT_Y;
+    let shifted_eye = [
+        eye_ue[0] + cam_right[0] * shift_right + cam_up[0] * shift_up,
+        eye_ue[1] + cam_right[1] * shift_right + cam_up[1] * shift_up,
+        eye_ue[2] + cam_right[2] * shift_right + cam_up[2] * shift_up,
+    ];
+    (yaw_deg, dist, shifted_eye, cam_rot, cam_fwd, cam_right, cam_up)
 }
 
 /// Rolls and assembles one real cooked Borderlands 2 weapon from `Startup.upk` (reusing `ow-host`'s
@@ -3663,7 +3756,9 @@ struct LoadingWeaponShowcase {
     skinned: SkinnedMesh,
     bind_palette: Vec<Mat4>,
     placement: Affine,
-    radius_uu: f64,
+    local_min: [f64; 3],
+    local_max: [f64; 3],
+    anim_origin_sec: Option<f32>,
     skinned_once: bool,
     _color_tex: wgpu::Texture,
     color_view: wgpu::TextureView,
@@ -3677,7 +3772,7 @@ impl LoadingWeaponShowcase {
         queue: &wgpu::Queue,
         prepared: &PreparedShowcaseWeapon,
     ) -> Result<Self, String> {
-        let (placement, radius_uu) =
+        let (placement, local_min, local_max) =
             compute_showcase_centered_placement(&prepared.assembled, &prepared.bind_palette)
                 .ok_or_else(|| "showcase weapon has no finite vertices".to_string())?;
 
@@ -3728,7 +3823,9 @@ impl LoadingWeaponShowcase {
             skinned,
             bind_palette: prepared.bind_palette.clone(),
             placement,
-            radius_uu,
+            local_min,
+            local_max,
+            anim_origin_sec: None,
             skinned_once: false,
             _color_tex: color_tex,
             color_view,
@@ -3753,39 +3850,25 @@ impl LoadingWeaponShowcase {
             self.skinned_once = true;
         }
 
-        // Smooth 360-degree turntable rotation around the weapon's center of mass, centered cleanly
-        // in the open mid area of `LT_<MapName>_SF.upk` (away from top-left title & bottom-right tip).
-        let yaw_deg = (WEAPON_SHOWCASE_BASE_YAW_DEG
-            + f64::from(anim_time_sec) * WEAPON_SHOWCASE_TURNTABLE_DEG_PER_SEC)
-            % 360.0;
-        let pitch_deg = WEAPON_SHOWCASE_PITCH_DEG;
-        let cam_rot = Rotator::new(deg_to_ru_loading(pitch_deg), deg_to_ru_loading(yaw_deg), 0);
-        let [cam_fwd, cam_right, cam_up] = rotator_axes(cam_rot);
+        // Anchor weapon-local elapsed time to the first rendered frame after upload so async
+        // pre-ticked loading screens never spawn the weapon rotated end-on down the grip.
+        let origin = *self.anim_origin_sec.get_or_insert(anim_time_sec);
+        let weapon_t = if anim_time_sec >= origin {
+            (anim_time_sec - origin).max(0.0)
+        } else {
+            (anim_time_sec + SHADER_TIME_WRAP_SEC - origin).max(0.0)
+        };
 
-        let fov_rad = f64::from(WEAPON_SHOWCASE_FOV_DEG) * (std::f64::consts::PI / 180.0);
-        let half_tan_y = tan_f64(fov_rad * 0.5).max(0.05);
-        // Frame the rotating bounding sphere to occupy ~52% of vertical view height so the entire
-        // weapon silhouette stays generously clear of top-left painted title and bottom-right tip.
-        let dist = (self.radius_uu / (half_tan_y * 0.48)).clamp(38.0, 500.0);
-        let eye_ue = [
-            -cam_fwd[0] * dist,
-            -cam_fwd[1] * dist,
-            -cam_fwd[2] * dist,
-        ];
-        // Slight vertical lift (+4% of view height) keeps the weapon centered in the open mid-field.
-        let shift_up = dist * half_tan_y * 0.05;
-        let shifted_eye = [
-            eye_ue[0] - cam_up[0] * shift_up,
-            eye_ue[1] - cam_up[1] * shift_up,
-            eye_ue[2] - cam_up[2] * shift_up,
-        ];
+        let (_yaw_deg, dist, shifted_eye, cam_rot, cam_fwd, cam_right, cam_up) =
+            compute_showcase_camera_pose(self.local_min, self.local_max, weapon_t);
+
         let eye_f32 = [
             shifted_eye[0] as f32,
             shifted_eye[1] as f32,
             shifted_eye[2] as f32,
         ];
         let aspect = (OVERLAY_CANVAS_W as f32) / (OVERLAY_CANVAS_H as f32);
-        let near = (dist * 0.05).clamp(2.0, 20.0) as f32;
+        let near = (dist * 0.05).clamp(1.0, 20.0) as f32;
         let (Some(proj), Some(view)) = (
             perspective_reverse_z_infinite(WEAPON_SHOWCASE_FOV_DEG, aspect, near),
             view_matrix(eye_f32, cam_rot),
@@ -6669,5 +6752,53 @@ mod tests {
         }
         assert!(vog_pass.encode(&device, &queue, &mut enc6, &target_view, (w, h), &vog_state));
         save_target_png(enc6, "06_angel_bik_frame.png");
+    }
+
+    #[test]
+    fn showcase_weapon_camera_stays_broadside_and_frames_pistol_and_rifle() {
+        let pistol_min = [-14.0, -3.0, -9.0];
+        let pistol_max = [14.0, 3.0, 9.0];
+        let rifle_min = [-44.0, -4.0, -11.0];
+        let rifle_max = [44.0, 4.0, 11.0];
+
+        // At weapon_t = 0.0, yaw starts cleanly at 112 deg broadside 3/4 (never end-on).
+        let (yaw0, dist_pistol, eye_p, _rot_p, fwd_p, right_p, up_p) =
+            compute_showcase_camera_pose(pistol_min, pistol_max, 0.0);
+        assert!((yaw0 - WEAPON_SHOWCASE_BASE_YAW_DEG).abs() < 1e-6);
+
+        // Over a full sway cycle, yaw stays strictly inside [86, 138] deg.
+        for step in 0..=200 {
+            let t = step as f32 * 0.25;
+            let (yaw, dist, _, _, _, _, _) =
+                compute_showcase_camera_pose(rifle_min, rifle_max, t);
+            assert!(
+                (85.9..=138.1).contains(&yaw),
+                "showcase yaw {yaw} exited broadside range at t={t}"
+            );
+            assert!(dist.is_finite() && dist >= 24.0 && dist <= 500.0);
+        }
+
+        // Rifle requires greater distance than pistol so both fill a clean hero footprint.
+        let (_yaw_r, dist_rifle, _, _, _, _, _) =
+            compute_showcase_camera_pose(rifle_min, rifle_max, 0.0);
+        assert!(
+            dist_rifle > dist_pistol * 1.4,
+            "expected rifle dist ({dist_rifle}) > 1.4x pistol dist ({dist_pistol})"
+        );
+
+        // Origin projects into the open lower-left / center-left pocket (x ~= 0.42, y ~= 0.55).
+        let aspect = f64::from(OVERLAY_CANVAS_W) / f64::from(OVERLAY_CANVAS_H);
+        let half_tan_y = tan_f64(f64::from(WEAPON_SHOWCASE_FOV_DEG).to_radians() * 0.5);
+        let half_tan_x = half_tan_y * aspect;
+        let rel = [-eye_p[0], -eye_p[1], -eye_p[2]];
+        let z = dot3_f64(rel, fwd_p);
+        let ndc_x = dot3_f64(rel, right_p) / (z * half_tan_x);
+        let ndc_y = dot3_f64(rel, up_p) / (z * half_tan_y);
+        let screen_x = 0.5 * (1.0 + ndc_x);
+        let screen_y = 0.5 * (1.0 - ndc_y);
+        assert!(
+            (screen_x - 0.42).abs() < 0.02 && (screen_y - 0.55).abs() < 0.02,
+            "expected hero pocket near (0.42, 0.55), got ({screen_x}, {screen_y})"
+        );
     }
 }

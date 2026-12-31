@@ -1885,6 +1885,27 @@ impl Default for HostUserOptions {
 }
 
 impl HostUserOptions {
+    /// Returns [`HostUserOptions`] adapted for `device_type` (**UNVERIFIED** host performance
+    /// defaults). On integrated/software/virtual GPUs (`IntegratedGpu`, `Cpu`, `VirtualGpu`),
+    /// starts with `ssao_enabled = false`, `bloom_enabled = false`, and
+    /// `shadow_quality = ShadowQualityPreset::Medium` so integrated GPU fast mode is preserved
+    /// until the user explicitly toggles graphics options. On discrete or unknown GPUs, returns
+    /// [`Self::default`] bit-identically.
+    pub fn for_device_type(device_type: wgpu::DeviceType) -> Self {
+        let mut opts = Self::default();
+        if matches!(
+            device_type,
+            wgpu::DeviceType::IntegratedGpu
+                | wgpu::DeviceType::Cpu
+                | wgpu::DeviceType::VirtualGpu
+        ) {
+            opts.ssao_enabled = false;
+            opts.bloom_enabled = false;
+            opts.shadow_quality = ShadowQualityPreset::Medium;
+        }
+        opts
+    }
+
     /// Resolves the default local options config path (`local/config/options.cfg`; **UNVERIFIED**).
     pub fn default_config_path() -> std::path::PathBuf {
         std::path::PathBuf::from("local")
@@ -13242,6 +13263,38 @@ mod tests {
         {
             AsValue::String(s) => assert!(s.contains(">NETWORK OPTIONS<"), "got {s}"),
             other => panic!("expected NETWORK OPTIONS header, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn host_user_options_for_device_type_adapts_igpu_without_changing_default() {
+        let def = HostUserOptions::default();
+        assert!(def.ssao_enabled);
+        assert!(def.bloom_enabled);
+        assert!(def.ink_outlines_enabled);
+        assert_eq!(def.shadow_quality, ShadowQualityPreset::High);
+
+        assert_eq!(
+            HostUserOptions::for_device_type(wgpu::DeviceType::DiscreteGpu),
+            def
+        );
+        assert_eq!(
+            HostUserOptions::for_device_type(wgpu::DeviceType::Other),
+            def
+        );
+
+        for device_type in [
+            wgpu::DeviceType::IntegratedGpu,
+            wgpu::DeviceType::Cpu,
+            wgpu::DeviceType::VirtualGpu,
+        ] {
+            let adapted = HostUserOptions::for_device_type(device_type);
+            assert!(!adapted.ssao_enabled, "{device_type:?} must disable SSAO by default");
+            assert!(!adapted.bloom_enabled, "{device_type:?} must disable Bloom by default");
+            assert!(adapted.ink_outlines_enabled, "{device_type:?} must keep comic ink enabled");
+            assert_eq!(adapted.shadow_quality, ShadowQualityPreset::Medium);
+            assert_eq!(adapted.fov_deg, def.fov_deg);
+            assert_eq!(adapted.vsync, def.vsync);
         }
     }
 }

@@ -4504,9 +4504,21 @@ pub const SHARED_WILLOW_MISSION_PATH: &str = "SharedWillowMission.SharedWillowMi
 pub const SHARED_WILLOW_MISSION_VIRTUAL_PATH: &str =
     "SharedWillowMission/SharedWillowMission.swf";
 
+/// Live `missions._x` authored horizontal placement on Frame 2 of `UI_Mission.MissionInterface`
+/// (`PlaceObject2` `tx=453.50`, `missions._yrotation = 6`).
+pub const MISSION_TURNIN_MISSIONS_X: f64 = 453.5;
+
 /// Live `missions._y` single-mission vertical placement observed on `QuestAcceptGFxMovie`
 /// (`ORACLE-LIVE-2` `mission_turnin_truth.json`: `280.79998779296875`).
 pub const MISSION_TURNIN_SINGLE_MISSION_Y: f64 = 280.8;
+
+/// Live `reward._x` authored horizontal placement on Frame 14 of `UI_Mission.MissionInterface`
+/// (`PlaceObject2` `tx=419.70`, `reward._yrotation = 6`).
+pub const MISSION_TURNIN_REWARD_X: f64 = 419.7;
+
+/// Live `reward._y` authored vertical placement on Frame 14 of `UI_Mission.MissionInterface`
+/// (`PlaceObject2` `ty=315.65`).
+pub const MISSION_TURNIN_REWARD_Y: f64 = 315.65;
 
 /// Live `missions.pcCloseButton._y` vertical offset observed on `QuestAcceptGFxMovie`
 /// (`ORACLE-LIVE-2` `mission_turnin_truth.json`: `-136.10000610351562`).
@@ -5385,10 +5397,38 @@ impl Bl2MissionTurnInDriver {
                 last_frame = frame;
             }
         }
+        if self.clip_exists(player, "missions")? {
+            self.finish_clip_tween(
+                player,
+                "missions",
+                MISSION_TURNIN_MISSIONS_X,
+                MISSION_TURNIN_SINGLE_MISSION_Y,
+            );
+            let _ = player.advance(self.movie, 1.0 / 24.0)?;
+        }
         let report = self.probe_clips(player)?;
         self.booted = true;
         self.settle_frames_remaining = MISSION_TURNIN_SETTLE_FRAMES;
         Ok(report)
+    }
+
+    /// Cancels `gfx.motion.Tween.tweenFrom` intro animations (`_alpha: 0`, `_xscale: 2`,
+    /// `_yscale: 2`, `_x: 933/833`) that otherwise stall under fast wall-clock host ticks or
+    /// self-poison when Frame 2 (`"intro"`) is re-entered mid-tween, and restores authored
+    /// full-opacity/full-scale geometry.
+    fn finish_clip_tween<P: MoviePlayer>(
+        &mut self,
+        player: &mut P,
+        clip: &str,
+        authored_x: f64,
+        authored_y: f64,
+    ) {
+        let _ = self.invoke_method(player, Some(clip), "tweenEnd", &[AsValue::Bool(true)]);
+        let _ = self.set_var(player, &format!("{clip}._alpha"), AsValue::Number(100.0));
+        let _ = self.set_var(player, &format!("{clip}._xscale"), AsValue::Number(100.0));
+        let _ = self.set_var(player, &format!("{clip}._yscale"), AsValue::Number(100.0));
+        let _ = self.set_var(player, &format!("{clip}._x"), AsValue::Number(authored_x));
+        let _ = self.set_var(player, &format!("{clip}._y"), AsValue::Number(authored_y));
     }
 
     /// Advances the movie by `delta_seconds` and diff-syncs `state` (0 AVM1 calls when settled and
@@ -5447,10 +5487,26 @@ impl Bl2MissionTurnInDriver {
                     return Ok(false);
                 };
                 let phase_changed = self.synced_phase != MissionTurnInPhase::ReviewTurnIn;
-                if phase_changed || !self.clip_exists(player, "missions.header")? {
+                let has_missions_header = self.clip_exists(player, "missions.header")?;
+                let on_missions_frame = self.read_root_frame(player).unwrap_or(-1) == 6;
+                if (phase_changed && !(has_missions_header && on_missions_frame))
+                    || !has_missions_header
+                {
+                    if self.clip_exists(player, "missions").unwrap_or(false) {
+                        self.finish_clip_tween(
+                            player,
+                            "missions",
+                            MISSION_TURNIN_MISSIONS_X,
+                            MISSION_TURNIN_SINGLE_MISSION_Y,
+                        );
+                    }
                     self.goto_and_play_settled(player, "intro", "missions.header")?;
                 }
                 self.apply_review_page(player, view, state.scroll_line())?;
+                // Advance enough SWF frames for `rewards_credits` slot-machine digits to settle cleanly.
+                for _ in 0..16 {
+                    let _ = player.advance(self.movie, 1.0 / 24.0)?;
+                }
                 self.applied_scroll = state.scroll_line();
             }
             MissionTurnInPhase::RewardsConfirm => {
@@ -5463,9 +5519,20 @@ impl Bl2MissionTurnInDriver {
                 };
                 let phase_changed = self.synced_phase != MissionTurnInPhase::RewardsConfirm;
                 if phase_changed || !self.clip_exists(player, "reward")? {
+                    if self.clip_exists(player, "reward").unwrap_or(false) {
+                        self.finish_clip_tween(
+                            player,
+                            "reward",
+                            MISSION_TURNIN_REWARD_X,
+                            MISSION_TURNIN_REWARD_Y,
+                        );
+                    }
                     self.goto_and_play_settled(player, "reward", "reward")?;
                 }
                 self.apply_rewards_page(player, view)?;
+                for _ in 0..16 {
+                    let _ = player.advance(self.movie, 1.0 / 24.0)?;
+                }
                 self.applied_scroll = 0;
             }
         }
@@ -5527,14 +5594,15 @@ impl Bl2MissionTurnInDriver {
     ) -> Result<(), MovieError> {
         let _ = self.set_var(player, "_root._visible", AsValue::Bool(true));
         self.hide_clip_if_exists(player, "reward");
+        self.finish_clip_tween(
+            player,
+            "missions",
+            MISSION_TURNIN_MISSIONS_X,
+            MISSION_TURNIN_SINGLE_MISSION_Y,
+        );
         let _ = self.set_var(player, "missions._visible", AsValue::Bool(true));
         let _ = self.set_var(player, "missions.pcCloseButton._visible", AsValue::Bool(true));
         let _ = self.set_var(player, "missions.selections._visible", AsValue::Bool(false));
-        let _ = self.set_var(
-            player,
-            "missions._y",
-            AsValue::Number(MISSION_TURNIN_SINGLE_MISSION_Y),
-        );
         let _ = self.set_var(
             player,
             "missions.pcCloseButton._y",
@@ -5603,6 +5671,15 @@ impl Bl2MissionTurnInDriver {
             "missions.reward_weap._visible",
             AsValue::Bool(view.gear_reward.is_some()),
         );
+        if let Some(gear) = view.gear_reward.as_ref() {
+            let zippy_frame = mission_reward_icon_frame(&gear.item_type);
+            let _ = self.invoke_method(
+                player,
+                Some("missions.reward_weap"),
+                "gotoAndStop",
+                &[AsValue::String(zippy_frame.to_string())],
+            );
+        }
         let _ = self.set_var(player, "missions.reward_other._visible", AsValue::Bool(false));
 
         let _ = self.set_var(player, "missions.description.multiline", AsValue::Bool(true));
@@ -5657,6 +5734,12 @@ impl Bl2MissionTurnInDriver {
     ) -> Result<(), MovieError> {
         let _ = self.set_var(player, "_root._visible", AsValue::Bool(true));
         self.hide_clip_if_exists(player, "missions");
+        self.finish_clip_tween(
+            player,
+            "reward",
+            MISSION_TURNIN_REWARD_X,
+            MISSION_TURNIN_REWARD_Y,
+        );
         let _ = self.set_var(player, "reward._visible", AsValue::Bool(true));
         let has_xp = view.xp_reward > 0;
         let has_cash = view.cash_reward > 0;
@@ -5781,7 +5864,7 @@ impl Bl2MissionTurnInDriver {
             let _ = self.invoke_method(
                 player,
                 None,
-                "ToggleCreditsSpinnerForCard",
+                "ToggleCreditsSpinner",
                 &[AsValue::Number(1.0), AsValue::Bool(gear.sell_value > 0)],
             );
         } else {
@@ -7993,6 +8076,37 @@ mod tests {
         let tip_val = player
             .get_variable(handle, "missions.tooltips.text")
             .expect("tooltips text");
+        let assert_clip_visible = |p: &mut RuffleMoviePlayer, clip: &str, expected_x: f64| {
+            let alpha = match p.get_variable(handle, &format!("{clip}._alpha")).unwrap() {
+                AsValue::Number(v) => v,
+                other => panic!("{clip}._alpha expected number, got {other:?}"),
+            };
+            let xscale = match p.get_variable(handle, &format!("{clip}._xscale")).unwrap() {
+                AsValue::Number(v) => v,
+                other => panic!("{clip}._xscale expected number, got {other:?}"),
+            };
+            let yscale = match p.get_variable(handle, &format!("{clip}._yscale")).unwrap() {
+                AsValue::Number(v) => v,
+                other => panic!("{clip}._yscale expected number, got {other:?}"),
+            };
+            let x = match p.get_variable(handle, &format!("{clip}._x")).unwrap() {
+                AsValue::Number(v) => v,
+                other => panic!("{clip}._x expected number, got {other:?}"),
+            };
+            assert!(
+                alpha >= 99.0,
+                "{clip}._alpha must be 100 after tweenEnd (not stuck at 0), got {alpha}"
+            );
+            assert!(
+                xscale >= 99.0 && yscale >= 99.0,
+                "{clip} scale must be 100% after tweenEnd (not stuck at 2%), got ({xscale}, {yscale})"
+            );
+            assert!(
+                (x - expected_x).abs() < 2.0,
+                "{clip}._x must be near authored {expected_x} (not off-screen 933/833), got {x}"
+            );
+        };
+        assert_clip_visible(&mut player, "missions", MISSION_TURNIN_MISSIONS_X);
         println!(
             "PAGE 1 (ReviewTurnIn): frame={review_frame:?} title={title_val:?} tips={tip_val:?}"
         );
@@ -8004,6 +8118,7 @@ mod tests {
         // Page 2: RewardsConfirm (`reward` clip imported from SharedWillowMission).
         assert_eq!(state.on_confirm(), MissionTurnInAction::AdvanceToRewards);
         assert!(driver.sync(&mut player, &state).expect("sync rewards page"));
+        assert_clip_visible(&mut player, "reward", MISSION_TURNIN_REWARD_X);
         let reward_frame = player
             .get_variable(handle, "_root._currentframe")
             .expect("reward frame");
@@ -8063,6 +8178,7 @@ mod tests {
             !matches!(reopened_missions, AsValue::Undefined | AsValue::Null),
             "missions clip must remain a real MovieClip on reopen, got {reopened_missions:?}"
         );
+        assert_clip_visible(&mut player, "missions", MISSION_TURNIN_MISSIONS_X);
         assert_eq!(state.on_confirm(), MissionTurnInAction::AdvanceToRewards);
         assert!(driver.sync(&mut player, &state).expect("sync reopened rewards"));
         let reopened_reward = player
@@ -8071,6 +8187,245 @@ mod tests {
         assert!(
             !matches!(reopened_reward, AsValue::Undefined | AsValue::Null),
             "reward clip must remain a real MovieClip on reopen, got {reopened_reward:?}"
+        );
+        assert_clip_visible(&mut player, "reward", MISSION_TURNIN_REWARD_X);
+    }
+
+    #[test]
+    #[ignore = "requires local Borderlands 2 install + wgpu GPU"]
+    fn real_install_mission_turnin_gpu_capture_proof() {
+        use crate::ui::{Menu3dTilt, RuffleMoviePlayer, UiCompositor};
+        use ow_assets::png;
+        use ow_ui::movie::MovieDescriptor;
+        use std::path::PathBuf;
+
+        let game_root = std::env::var_os("OPENWILLOW_BL2")
+            .or_else(|| std::env::var_os("OW_BL2_ROOT"))
+            .or_else(|| std::env::var_os("OW_GAME_DIR"))
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                [
+                    PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"),
+                    PathBuf::from(r"D:\SteamLibrary\steamapps\common\Borderlands 2"),
+                ]
+                .into_iter()
+                .find(|p| p.is_dir())
+            })
+            .expect("Borderlands 2 install directory not found");
+
+        let bundle = prepare_mission_turnin_swf_bundle(&game_root)
+            .expect("extract UI_Mission.MissionInterface");
+        let instance = wgpu::Instance::new(
+            wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
+        );
+        let adapter = crate::executor::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            },
+        ))
+        .expect("wgpu adapter");
+        let (device, queue) = crate::executor::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("mission_turnin_gpu_proof"),
+                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+                ..Default::default()
+            },
+        ))
+        .expect("wgpu device");
+        let mut player = RuffleMoviePlayer::new_wgpu(
+            instance.clone(),
+            adapter.clone(),
+            device.clone(),
+            queue.clone(),
+            (1280, 720),
+        )
+        .expect("create wgpu RuffleMoviePlayer");
+        let handle = player
+            .load_with_virtual_assets(
+                &MovieDescriptor::new(MISSION_INTERFACE_VIRTUAL_PATH, bundle.mission_swf),
+                bundle.virtual_assets,
+            )
+            .expect("load UI_Mission.MissionInterface into wgpu Ruffle");
+
+        let mut driver = Bl2MissionTurnInDriver::new(handle);
+        let _ = driver.boot(&mut player).expect("boot");
+
+        let view = MissionTurnInView {
+            title: "My First Gun".to_string(),
+            is_story: true,
+            level: 1,
+            difficulty: "normal".to_string(),
+            summary: "Get a gun.".to_string(),
+            description: "You just moved five feet and opened a locker. Later, when you're killing skyscraper-sized monsters with a gun that shoots lightning, you'll look back on this moment and be like, \"heh.\"".to_string(),
+            turn_in_giver: "Cabinet".to_string(),
+            xp_reward: 71,
+            cash_reward: 10,
+            gear_reward: Some(MissionTurnInGearReward {
+                name: "Basic Repeater".to_string(),
+                rarity_label: "Common".to_string(),
+                rarity_color_hex: "#FFFFFF".to_string(),
+                item_type: "Pistol".to_string(),
+                manufacturer: "DAHL".to_string(),
+                level: 1,
+                sell_value: 20,
+                special_text: Some("Burst fire while zoomed.".to_string()),
+                stats: vec![
+                    ("Damage".to_string(), "11".to_string()),
+                    ("Accuracy".to_string(), "89.3".to_string()),
+                    ("Fire Rate".to_string(), "12.5".to_string()),
+                    ("Reload Speed".to_string(), "1.5".to_string()),
+                    ("Magazine Size".to_string(), "10".to_string()),
+                ],
+            }),
+            is_accept_vs_turnin: false,
+        };
+        let mut state = MissionTurnInState::new();
+        state.open_turn_in(view);
+
+        let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../local/scratch/mission_turnin_proof");
+        std::fs::create_dir_all(&out_dir).expect("mkdir mission_turnin_proof");
+
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let compositor = UiCompositor::new(&device, format);
+        let render_page = |player: &mut RuffleMoviePlayer,
+                           driver: &mut Bl2MissionTurnInDriver,
+                           state: &MissionTurnInState,
+                           tilt: Menu3dTilt,
+                           filename: &str| {
+            let _ = driver.tick(player, state, 1.0 / 60.0).expect("tick");
+            let movie_view = player
+                .render_to_texture_view(driver.movie())
+                .expect("render movie");
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(filename),
+                size: wgpu::Extent3d {
+                    width: 1280,
+                    height: 720,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: None,
+            });
+            {
+                let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("mission_turnin_bg"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.03,
+                                g: 0.07,
+                                b: 0.14,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+            compositor.encode_with_tilt(&device, &mut encoder, &view, &movie_view, tilt);
+            let bytes_per_row = 1280 * 4;
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: u64::from(bytes_per_row * 720),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            encoder.copy_texture_to_buffer(
+                tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(bytes_per_row),
+                        rows_per_image: Some(720),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: 1280,
+                    height: 720,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(Some(encoder.finish()));
+            let slice = readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let rgba = slice.get_mapped_range().expect("map readback").to_vec();
+            readback.unmap();
+
+            // Count pixels visibly distinct from the dark-blue backdrop.
+            let lit_px = rgba
+                .chunks_exact(4)
+                .filter(|px| {
+                    let dr = (i32::from(px[0]) - 50).abs();
+                    let dg = (i32::from(px[1]) - 76).abs();
+                    let db = (i32::from(px[2]) - 105).abs();
+                    dr + dg + db > 40
+                })
+                .count();
+            let lit_pct = (lit_px as f64) * 100.0 / (1280.0 * 720.0);
+            let path = out_dir.join(filename);
+            let png_bytes = png::encode(1280, 720, &rgba).expect("encode png");
+            std::fs::write(&path, png_bytes).expect("write png");
+            println!(
+                "[mission_turnin_proof] {filename}: lit_pct={lit_pct}% -> {}",
+                path.display()
+            );
+            assert!(
+                lit_pct > 12.0,
+                "{filename} rendered blank/nearly-blank (lit_pct={lit_pct}%)"
+            );
+        };
+
+        let review_tilt = Menu3dTilt {
+            y_rotation_deg: 6.0,
+            origin_x: MISSION_TURNIN_MISSIONS_X as f32,
+            origin_y: MISSION_TURNIN_SINGLE_MISSION_Y as f32,
+            ..Menu3dTilt::identity()
+        };
+        render_page(
+            &mut player,
+            &mut driver,
+            &state,
+            review_tilt,
+            "ow_mission_turnin_review.png",
+        );
+
+        assert_eq!(state.on_confirm(), MissionTurnInAction::AdvanceToRewards);
+        let reward_tilt = Menu3dTilt {
+            y_rotation_deg: 6.0,
+            origin_x: MISSION_TURNIN_REWARD_X as f32,
+            origin_y: MISSION_TURNIN_REWARD_Y as f32,
+            ..Menu3dTilt::identity()
+        };
+        render_page(
+            &mut player,
+            &mut driver,
+            &state,
+            reward_tilt,
+            "ow_mission_turnin_reward.png",
         );
     }
 

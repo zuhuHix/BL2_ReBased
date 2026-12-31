@@ -2520,7 +2520,6 @@ impl HudTextureCache {
 /// (`LoadOp::Load` premultiplied-alpha pass over the 3D scene).
 pub struct WindowedUiLayer {
     compositor: Option<UiCompositor>,
-    header_compositor: Option<UiCompositor>,
     device: Option<wgpu::Device>,
     queue: Option<wgpu::Queue>,
     wgpu_instance: Option<wgpu::Instance>,
@@ -2634,6 +2633,10 @@ pub struct WindowedUiLayer {
     pending_bl2_scope: Option<ScopeSwfBundle>,
     bl2_scope: Option<Bl2ScopeMovieDriver>,
     scope_movie: Option<MovieHandle>,
+    /// External `UI_Mission.MissionInterface` modal movie handle owned by `PlayDrawer` so
+    /// gameplay HUD passes (`encode_with_bl2_ui`) never composite a closed mission turn-in modal
+    /// over live gameplay.
+    mission_turn_in_movie: Option<MovieHandle>,
     scope_boot_failed: bool,
     cached_scope_layer: Option<CachedLayerEntry>,
     scope_last_size: (u32, u32),
@@ -2653,6 +2656,8 @@ pub struct WindowedUiLayer {
     hud_cache_hits_total: u64,
     hud_cache_misses_total: u64,
     hud_cache: HudTextureCache,
+    pending_marker_motion: bool,
+    pending_boss_bar_motion: bool,
     /// Queued `ExternalInterface.call("PlaySpecialUISound", ...)` cue names (e.g. `"BootupLong"`,
     /// `"BootupShort"`) captured from `AdvanceReport.callbacks` for `PlayDrawer` to forward to Wwise.
     pending_special_ui_sounds: Vec<String>,
@@ -2683,7 +2688,6 @@ impl WindowedUiLayer {
     pub fn new() -> Self {
         Self {
             compositor: None,
-            header_compositor: None,
             device: None,
             queue: None,
             wgpu_instance: None,
@@ -2790,6 +2794,7 @@ impl WindowedUiLayer {
             pending_bl2_scope: None,
             bl2_scope: None,
             scope_movie: None,
+            mission_turn_in_movie: None,
             scope_boot_failed: false,
             cached_scope_layer: None,
             scope_last_size: DEFAULT_VIEWPORT_SIZE,
@@ -2809,6 +2814,8 @@ impl WindowedUiLayer {
             hud_cache_hits_total: 0,
             hud_cache_misses_total: 0,
             hud_cache: HudTextureCache::default(),
+            pending_marker_motion: false,
+            pending_boss_bar_motion: false,
             pending_special_ui_sounds: Vec::new(),
             echo_map_fog_grid: crate::map_movie::FogOfWarGrid::new(
                 "",
@@ -3657,6 +3664,10 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
         self.cached_pause_backdrop = None;
         self.cached_fast_travel_layer = None;
         self.player.as_mut()
+    }
+
+    pub fn set_mission_turn_in_movie(&mut self, handle: Option<MovieHandle>) {
+        self.mission_turn_in_movie = handle;
     }
 
     pub fn compositor(&self) -> Option<&UiCompositor> {
@@ -5561,6 +5572,7 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
             || Some(handle) == self.pause_movie
             || Some(handle) == self.fast_travel_movie
             || Some(handle) == self.scope_movie
+            || Some(handle) == self.mission_turn_in_movie
     }
 
     /// True when any gameplay HUD / non-modal UI movie is loaded or queued (ignoring dormant
@@ -5598,6 +5610,7 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
             || self.fast_travel_movie.is_some()
             || self.pending_bl2_scope.is_some()
             || self.scope_movie.is_some()
+            || self.mission_turn_in_movie.is_some()
             || self.background_menu_pending_count() > 0
     }
 
@@ -5690,7 +5703,6 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
         // composite BL2 Scaleform UI directly in sRGB space (`D3DRS_SRGBWRITEENABLE = FALSE`,
         // live-confirmed `ORACLE-LIVE-3` `WillowHUDGFxMovie_4.bEnableGammaCorrection = False`).
         self.compositor = Some(UiCompositor::new(device, format));
-        self.header_compositor = Some(UiCompositor::new(device, format));
         self.device = Some(device.clone());
         self.queue = Some(queue.clone());
         self.target_format = Some(format);
@@ -5847,6 +5859,9 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
     /// Synchronizes projected 3D world-space mission markers (`!`, `?`, objective diamonds) into
     /// the live [`Bl2HudDriver`]'s Scaleform `_root.__ow_mission_markers` bridge (Wave 14C live
     /// wire; **UNVERIFIED** host stand-in).
+    ///
+    /// Routes quantized 2 px changes into [`HudCadence`]'s 30 Hz `active_motion` path instead of
+    /// invalidating the HUD cache every frame so stationary markers incur 0 Ruffle re-renders.
     pub fn sync_world_mission_markers(
         &mut self,
         vp: &Mat4,
@@ -5858,28 +5873,35 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
                 size.0, size.1, vp, markers,
             ));
         };
-        let sync = driver
-            .sync_world_mission_markers(player, size.0, size.1, vp, markers)
+        let (sync, changed) = driver
+            .sync_world_mission_markers_checked(player, size.0, size.1, vp, markers)
             .map_err(|e| e.to_string())?;
-        if !sync.markers.is_empty() {
-            self.hud_cache.invalidate();
+        if changed {
+            self.pending_marker_motion = true;
         }
         Ok(sync)
     }
 
     /// Clears `_root.__ow_mission_markers` on the live [`Bl2HudDriver`] (Wave 14C live wire;
-    /// **UNVERIFIED**).
+    /// **UNVERIFIED**). No-op when already cleared.
     pub fn clear_world_mission_markers(&mut self) -> Result<(), String> {
         let (Some(driver), Some(player)) = (self.bl2_hud.as_mut(), self.player.as_mut()) else {
             return Ok(());
         };
-        driver
-            .clear_world_mission_markers(player)
-            .map_err(|e| e.to_string())
+        let changed = driver
+            .clear_world_mission_markers_checked(player)
+            .map_err(|e| e.to_string())?;
+        if changed {
+            self.pending_marker_motion = true;
+        }
+        Ok(())
     }
 
     /// Synchronizes live dual boss health/shield/status bars into the live [`Bl2HudDriver`]'s
     /// `_root.__ow_boss_bar` Scaleform bridge (Wave 20 #3 / 17C–20C live wire; **UNVERIFIED**).
+    ///
+    /// Routes quantized boss-bar changes into [`HudCadence`]'s 30 Hz `active_motion` path instead
+    /// of unconditionally invalidating the HUD cache every frame.
     pub fn sync_boss_bars(
         &mut self,
         player_level: u32,
@@ -5892,22 +5914,28 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
                     .min(crate::overlay::MAX_BOSS_HEALTH_BARS),
             );
         };
-        let count = driver
-            .sync_boss_bars(player, player_level, bosses)
+        let (count, changed) = driver
+            .sync_boss_bars_checked(player, player_level, bosses)
             .map_err(|e| e.to_string())?;
-        if count > 0 {
-            self.hud_cache.invalidate();
+        if changed {
+            self.pending_boss_bar_motion = true;
         }
         Ok(count)
     }
 
     /// Clears `_root.__ow_boss_bar` on the live [`Bl2HudDriver`] (Wave 20 #3 / 17C–20C live wire;
-    /// **UNVERIFIED**).
+    /// **UNVERIFIED**). No-op when already cleared.
     pub fn clear_boss_bars(&mut self) -> Result<(), String> {
         let (Some(driver), Some(player)) = (self.bl2_hud.as_mut(), self.player.as_mut()) else {
             return Ok(());
         };
-        driver.clear_boss_bars(player).map_err(|e| e.to_string())
+        let changed = driver
+            .clear_boss_bars_checked(player)
+            .map_err(|e| e.to_string())?;
+        if changed {
+            self.pending_boss_bar_motion = true;
+        }
+        Ok(())
     }
 
     /// Pushes Wave 24 live combat feedback layers (`DirectionalDamageArcState`,
@@ -6720,6 +6748,7 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
         let pause_movie = self.pause_movie;
         let fast_travel_movie = self.fast_travel_movie;
         let scope_movie = self.scope_movie;
+        let mission_turn_in_movie = self.mission_turn_in_movie;
         let is_any_status_movie = |h: MovieHandle| {
             Some(h) == inventory_movie
                 || Some(h) == skills_movie
@@ -6733,6 +6762,7 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
                 || Some(h) == pause_movie
                 || Some(h) == fast_travel_movie
                 || Some(h) == scope_movie
+                || Some(h) == mission_turn_in_movie
         };
 
         // Select ONLY the handles active for the current screen mode:
@@ -6840,15 +6870,17 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
             } else {
                 let loot_tween_active = self.ground_loot_tween_remaining_sec.is_finite()
                     && self.ground_loot_tween_remaining_sec > 0.0;
-                let active_motion = hud_has_active_animation(
-                    bl2_state,
-                    self.hud_cache.last_hud_render_state.as_ref(),
-                    hud,
-                    self.hud_skill_class_overlay.as_ref(),
-                    self.bl2_hud.as_ref(),
-                    self.boss_intro_active,
-                    self.ground_loot_tween_remaining_sec,
-                );
+                let active_motion = self.pending_marker_motion
+                    || self.pending_boss_bar_motion
+                    || hud_has_active_animation(
+                        bl2_state,
+                        self.hud_cache.last_hud_render_state.as_ref(),
+                        hud,
+                        self.hud_skill_class_overlay.as_ref(),
+                        self.bl2_hud.as_ref(),
+                        self.boss_intro_active,
+                        self.ground_loot_tween_remaining_sec,
+                    );
                 if loot_tween_active {
                     CadenceMode::HudTween60Hz
                 } else {
@@ -6937,6 +6969,8 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
                 if is_hud_throttled {
                     self.hud_cache_misses_total = self.hud_cache_misses_total.saturating_add(1);
                 }
+                self.pending_marker_motion = false;
+                self.pending_boss_bar_motion = false;
                 advance_dt
             }
         };
@@ -7560,7 +7594,6 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
                     let layer_tilt = Some(driver.menu_tilt());
                     self.cached_pause_header_tilt = Some(driver.header_tilt());
                     self.cached_pause_header_split_y = driver.header_split_y_ratio();
-                    let header_comp = self.header_compositor.as_ref();
                     let entry = match self.cached_pause_layer.take() {
                         Some(mut existing)
                             if existing.handle == handle && existing.texture_gen == texture_gen =>
@@ -7573,9 +7606,11 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
                             let tv = texture.create_view(&wgpu::TextureViewDescriptor::default());
                             let flat_bind_group = compositor.create_bind_group(device, &tv);
                             let tilted_bind_group = compositor.create_tilted_bind_group(device, &tv);
-                            self.cached_pause_header_bg = header_comp.map(|hc| {
-                                (handle, texture_gen, hc.create_tilted_bind_group(device, &tv))
-                            });
+                            self.cached_pause_header_bg = Some((
+                                handle,
+                                texture_gen,
+                                compositor.create_secondary_tilted_bind_group(device, &tv),
+                            ));
                             CachedLayerEntry {
                                 handle,
                                 texture_gen,
@@ -7767,45 +7802,51 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
         else {
             return Ok(false);
         };
-        if let Some((_, _, backdrop_bg)) = self.cached_pause_backdrop.as_ref() {
-            compositor.encode_cached_layers(encoder, target, &[(backdrop_bg, false)]);
-        }
         let (effective_tilt, use_tilted) = entry.resolve_tilt(None);
         if use_tilted {
             let tilt = effective_tilt.unwrap_or_else(Menu3dTilt::identity);
             let _ = compositor.update_tilt_uniform(queue, tilt, false);
-            if let (Some(header_comp), Some((_, _, header_bg)), Some(hdr_tilt)) = (
-                self.header_compositor.as_mut(),
+            let mut layers = Vec::with_capacity(4);
+            if let Some((_, _, backdrop_bg)) = self.cached_pause_backdrop.as_ref() {
+                layers.push(CachedLayerRef::new(backdrop_bg, false));
+            }
+            if let (Some((_, _, header_bg)), Some(hdr_tilt)) = (
                 self.cached_pause_header_bg.as_ref(),
                 self.cached_pause_header_tilt,
             ) {
                 let (header_scissor, list_scissor, right_scissor) =
                     title_menu_split_scissor_rects_3band(size, self.cached_pause_header_split_y);
-                let _ = header_comp.update_tilt_uniform(queue, hdr_tilt, false);
-                let header_layers = [
+                let _ = compositor.update_secondary_tilt_uniform(queue, hdr_tilt, false);
+                layers.push(
                     CachedLayerRef::new(header_bg, true).with_scissor_rect(Some(header_scissor)),
-                ];
-                header_comp.encode_cached_layers_scissored(encoder, target, size, &header_layers);
-                let list_and_right = [
+                );
+                layers.push(
                     CachedLayerRef::new(&entry.tilted_bind_group, true)
                         .with_scissor_rect(Some(list_scissor)),
+                );
+                layers.push(
                     CachedLayerRef::new(&entry.flat_bind_group, false)
                         .with_scissor_rect(Some(right_scissor)),
-                ];
-                compositor.encode_cached_layers_scissored(encoder, target, size, &list_and_right);
+                );
             } else {
                 let (left_scissor, right_scissor) = title_menu_split_scissor_rects(size);
-                let layers = [
+                layers.push(
                     CachedLayerRef::new(&entry.tilted_bind_group, true)
                         .with_scissor_rect(Some(left_scissor)),
+                );
+                layers.push(
                     CachedLayerRef::new(&entry.flat_bind_group, false)
                         .with_scissor_rect(Some(right_scissor)),
-                ];
-                compositor.encode_cached_layers_scissored(encoder, target, size, &layers);
+                );
             }
+            compositor.encode_cached_layers_scissored(encoder, target, size, &layers);
         } else {
-            let layer_ref = entry.bind_group_for(false);
-            compositor.encode_cached_layers(encoder, target, &[layer_ref]);
+            let mut layers = Vec::with_capacity(2);
+            if let Some((_, _, backdrop_bg)) = self.cached_pause_backdrop.as_ref() {
+                layers.push((backdrop_bg, false));
+            }
+            layers.push(entry.bind_group_for(false));
+            compositor.encode_cached_layers(encoder, target, &layers);
         }
         Ok(true)
     }
@@ -7936,7 +7977,6 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
                     let layer_tilt = Some(driver.menu_tilt());
                     self.cached_pause_header_tilt = Some(driver.header_tilt());
                     self.cached_pause_header_split_y = driver.header_split_y_ratio();
-                    let header_comp = self.header_compositor.as_ref();
                     let entry = match self.cached_pause_layer.take() {
                         Some(mut existing)
                             if existing.handle == handle && existing.texture_gen == texture_gen =>
@@ -7949,9 +7989,11 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
                             let tv = texture.create_view(&wgpu::TextureViewDescriptor::default());
                             let flat_bind_group = compositor.create_bind_group(device, &tv);
                             let tilted_bind_group = compositor.create_tilted_bind_group(device, &tv);
-                            self.cached_pause_header_bg = header_comp.map(|hc| {
-                                (handle, texture_gen, hc.create_tilted_bind_group(device, &tv))
-                            });
+                            self.cached_pause_header_bg = Some((
+                                handle,
+                                texture_gen,
+                                compositor.create_secondary_tilted_bind_group(device, &tv),
+                            ));
                             CachedLayerEntry {
                                 handle,
                                 texture_gen,
@@ -8336,25 +8378,21 @@ pub(crate) fn ground_loot_card_snapshot_from_view(
         if use_tilted {
             let tilt = effective_tilt.unwrap_or_else(Menu3dTilt::identity);
             let _ = compositor.update_tilt_uniform(queue, tilt, false);
-            if let (Some(header_comp), Some((_, _, header_bg)), Some(hdr_tilt)) = (
-                self.header_compositor.as_mut(),
+            if let (Some((_, _, header_bg)), Some(hdr_tilt)) = (
                 self.cached_pause_header_bg.as_ref(),
                 self.cached_pause_header_tilt,
             ) {
                 let (header_scissor, list_scissor, right_scissor) =
                     title_menu_split_scissor_rects_3band(size, self.cached_pause_header_split_y);
-                let _ = header_comp.update_tilt_uniform(queue, hdr_tilt, false);
-                let header_layers = [
+                let _ = compositor.update_secondary_tilt_uniform(queue, hdr_tilt, false);
+                let layers = [
                     CachedLayerRef::new(header_bg, true).with_scissor_rect(Some(header_scissor)),
-                ];
-                header_comp.encode_cached_layers_scissored(encoder, target, size, &header_layers);
-                let list_and_right = [
                     CachedLayerRef::new(&entry.tilted_bind_group, true)
                         .with_scissor_rect(Some(list_scissor)),
                     CachedLayerRef::new(&entry.flat_bind_group, false)
                         .with_scissor_rect(Some(right_scissor)),
                 ];
-                compositor.encode_cached_layers_scissored(encoder, target, size, &list_and_right);
+                compositor.encode_cached_layers_scissored(encoder, target, size, &layers);
             } else {
                 let (left_scissor, right_scissor) = title_menu_split_scissor_rects(size);
                 let layers = [
@@ -11570,10 +11608,10 @@ mod tests {
     fn play_ui_layer_supersampling_size_hud_warp_regions_and_hit_testing_exact_under_2x() {
         let mut layer: PlayUiLayer = WindowedUiLayer::new();
 
-        // Discrete GPU (default): 2x supersampled UI capped at 2560x1440.
+        // Discrete GPU (default): 2x supersampled UI at <1080p, 1x native at >=1080p (capped at 2560x1440).
         assert!(!layer.is_integrated_gpu());
         assert_eq!(layer.ui_render_size((1280, 720)), (2560, 1440));
-        assert_eq!(layer.ui_render_size((1920, 1080)), (2560, 1440));
+        assert_eq!(layer.ui_render_size((1920, 1080)), (1920, 1080));
 
         // Integrated GPU: 1x native render size for fast iGPU frame times.
         layer.set_integrated_gpu(true);

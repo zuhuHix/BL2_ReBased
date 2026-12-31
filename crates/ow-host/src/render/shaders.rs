@@ -86,6 +86,9 @@ pub(super) fn is_menumap_foliage_slot(path: &str) -> bool {
 }
 /// Resolution (width = height) of the real-time directional sun shadow map (**UNVERIFIED** host rendering).
 pub const DIRECTIONAL_SHADOW_MAP_SIZE: u32 = 2048;
+/// Reduced directional shadow map resolution used under the `IntegratedGpu` performance profile
+/// (`1024x1024` = 4x fewer shadow pixels than `2048x2048`; **UNVERIFIED** host performance profile).
+pub const INTEGRATED_GPU_SHADOW_MAP_SIZE: u32 = 1024;
 /// Half-extent (uu) of the camera-centered orthographic directional shadow frustum (covers BL2's ~4500-5000 uu
 /// `WholeSceneDynamicShadowRadius`; **UNVERIFIED**).
 pub const DIRECTIONAL_SHADOW_HALF_EXTENT_UU: f32 = 3_600.0;
@@ -2613,6 +2616,421 @@ fn fs_sm3_dynamic_lights(in: VertexOut, @builtin(front_facing) front: bool) -> @
         1e6,
     );
     return vec4<f32>(sanitize_hdr_rgb(diffuse_add + spec_add, SCENE_HDR_SAFETY_CEILING), 0.0);
+}
+
+// Lean dedicated sky-dome fragment entry point (`Pass::Sky`): executes ONLY the 12 sky/cloud/star
+// texture fetches + `Mat_SkyTimeOfDay_Master` sky/aurora/starfield math (cutting 25 -> 12 texture
+// fetches per sky pixel compared to monolithic `fs_main`; bit-identical sky output).
+@fragment
+fn fs_sky(in: VertexOut) -> @location(0) vec4<f32> {
+    let sky_col = select(material.sky.x, globals.fog2_extra.z, globals.fog2_extra.w > 0.5);
+    let u_tod = fract(sky_col);
+    let sky_t = globals.celestial_b.z;
+    // Exact Mat_SkyTimeOfDay_Master texture lookups (12 fetches, hoisted in uniform control flow).
+    let sky_ctrl = textureSample(colour, strip_sampler, vec2<f32>(u_tod, 0.005)).rgb;
+    let v_raw = 1.5 * in.uv.y - 0.5;
+    let v_sky = select(0.01, clamp(v_raw, 0.0, 1.0), v_raw >= 0.01);
+    let sky_t0 = textureSample(colour, strip_sampler, vec2<f32>(u_tod, v_sky)).rgb;
+    let sky_tu = textureSample(colour, strip_sampler, vec2<f32>(fract(u_tod + 0.01), v_sky)).rgb;
+    let sky_tv = textureSample(colour, strip_sampler, vec2<f32>(u_tod, min(v_sky + 0.02, 1.0))).rgb;
+    let is_menumap_sky = material.flags.x > 0.5 && material.flags.z > 0.5;
+    let sky_spot_v = select(in.uv.y + 0.06, clamp(in.uv.y + 0.06, 0.002, 0.998), is_menumap_sky);
+    let sky_spot_tex = textureSample(data, colour_sampler, vec2<f32>(in.uv.x - 0.15, sky_spot_v));
+    let sky_occ_tex = textureSample(data, colour_sampler, vec2<f32>(in.uv.x, sky_spot_v));
+    let uv_hor_v_raw = 1.7 * in.uv.y - 0.7;
+    let uv_hor = vec2<f32>(
+        2.0 * in.uv.x + fract(0.002 * sky_t),
+        select(uv_hor_v_raw, clamp(uv_hor_v_raw, 0.002, 0.998), is_menumap_sky),
+    );
+    let sky_hor_tex = textureSample(data, colour_sampler, uv_hor);
+    let u1_sky = vec2<f32>(in.light_uv.y, in.light_uv.x);
+    let star_theta = 0.015 * sky_t;
+    let star_c = cos(star_theta);
+    let star_s = sin(star_theta);
+    let star_p = u1_sky * 10.0 - vec2<f32>(0.5);
+    let u1_rot = vec2<f32>(star_c * star_p.x - star_s * star_p.y, star_s * star_p.x + star_c * star_p.y) + vec2<f32>(0.5);
+    let mask_rot_g = textureSample(emissive_map, colour_sampler, u1_rot).g;
+    let mask_15_r = textureSample(emissive_map, colour_sampler, u1_sky * 15.0).r;
+    let mask_1_b = textureSample(emissive_map, colour_sampler, u1_sky).b;
+    let mask_cap1_g = textureSample(emissive_map, colour_sampler, u1_sky * 3.0 + vec2<f32>(fract(0.01 * sky_t), 0.0)).g;
+    let mask_cap2_g = textureSample(emissive_map, colour_sampler, u1_sky * 0.875 + vec2<f32>(fract(0.004 * sky_t), 0.0)).g;
+
+    let k_r = sky_ctrl.r;
+    let k_g = sky_ctrl.g;
+    let k_b = sky_ctrl.b;
+    let horiz_mult = select(0.20109, globals.celestial_b.w, globals.celestial_b.w > 0.0);
+    let c_grad = (0.25 * sky_t0 + 0.25 * sky_tu + 0.50 * sky_tv) * horiz_mult;
+    let sun_spot_b = select(2.0, globals.sky_mat_params.z, globals.sky_mat_params.z > 0.0);
+    let s_spot = sky_spot_tex.b * sun_spot_b * k_b;
+    var s_col = c_grad * (1.0 + s_spot);
+    let has_masks = material.specular.w > 0.5;
+    if (has_masks) {
+        let m_star = 3.0 * mask_rot_g * mask_15_r * mask_1_b;
+        let o_cloud = 1.0 - clamp(3.0 * sky_occ_tex.b, 0.0, 1.0);
+        s_col = s_col + vec3<f32>(m_star * o_cloud * k_g);
+    }
+    let c_hor = mix(sky_hor_tex.g, sky_hor_tex.r, k_r);
+    let cap_op = select(material.sky.w, globals.sky_mat_params.w, globals.sky_mat_params.w > 0.0);
+    let c_cap = select(0.0, mask_cap1_g * mask_cap2_g * mask_1_b * cap_op, has_masks);
+    let base_cloud_b = select(material.sky.z, globals.sky_mat_params.y, globals.sky_mat_params.y >= 0.0);
+    let cloud_scale = select(1.0, clamp(globals.celestial_b.x, 0.0, 4.0), globals.celestial_b.x > 0.0);
+    let eff_cloud_b = base_cloud_b * cloud_scale;
+    s_col = s_col + vec3<f32>((c_hor + k_r * c_cap) * eff_cloud_b);
+    let sky_b = select(material.sky.y, globals.sky_mat_params.x, globals.sky_mat_params.x > 0.0);
+    var sky_rgb = sanitize_hdr_rgb(s_col * sky_b, SCENE_HDR_SAFETY_CEILING);
+
+    let to_sky = in.world_pos - globals.camera_pos.xyz;
+    let ray_dir = safe_normalize3(to_sky, vec3<f32>(1.0, 0.0, 0.0));
+    let sunlit_glow = clamp(globals.celestial_b.y, 0.0, 2.0);
+    if (sunlit_glow > 0.05) {
+        let sun_dir_len = length(globals.sun_dir.xyz);
+        let sun_peak = max(globals.sun.r, max(globals.sun.g, globals.sun.b));
+        if (sun_dir_len > 1e-4 && sun_dir_len <= 3.0e38 && sun_peak > 1e-3 && ray_dir.z > -0.15) {
+            let sun_dir = globals.sun_dir.xyz / max(sun_dir_len, 1e-6);
+            let cos_sun = max(dot(ray_dir, sun_dir), 0.0);
+            let cos_safe = max(cos_sun, 1e-6);
+            let glare_boost = 1.0 + sunlit_glow * 1.10;
+            let matinee_spot_atten = select(
+                1.0,
+                clamp(0.45 / (1.0 + 0.12 * max(globals.sky_mat_params.z - 2.0, 0.0)), 0.18, 0.45)
+                    / (1.0 + max(s_spot, 0.0) * 0.5),
+                globals.sky_mat_params.z > 2.0,
+            );
+            let cooked_spot_gate = 1.0 - smoothstep(0.05, 0.45, max(s_spot, 0.0));
+            let mie_wide = pow(cos_safe, 4.5) * 0.30 * sunlit_glow;
+            let soft_corona = pow(cos_safe, 18.0) * 0.34 * glare_boost;
+            let proc_disc = (pow(cos_safe, 160.0) * 0.95 * glare_boost
+                + smoothstep(0.995, 0.9992, cos_sun) * 2.1 * glare_boost) * cooked_spot_gate;
+            let sun_halo = (soft_corona + proc_disc + mie_wide) * matinee_spot_atten;
+            let horizon_gate = smoothstep(-0.12, 0.08, ray_dir.z);
+            let exp_sky = select(0.0, globals.params.x, globals.params.x >= 0.0 && globals.params.x <= 3.0e38);
+            let sun_tint = clamp(globals.sun.rgb * exp_sky, vec3<f32>(0.25), vec3<f32>(1.35));
+            let glow_col = mix(vec3<f32>(0.90, 0.97, 1.0), sun_tint * vec3<f32>(1.08, 1.04, 0.96), 0.38);
+            sky_rgb = sanitize_hdr_rgb(sky_rgb + glow_col * (sun_halo * horizon_gate), SCENE_HDR_SAFETY_CEILING);
+        }
+    }
+    let has_borealis = globals.cam_fwd_ctrl.w > 0.5;
+    if (!has_borealis && globals.celestial_a.x > 1e-5) {
+        let aurora_pri = unpack_aurora_rgb10(dynamic_lights.count.y, vec3<f32>(0.18, 0.92, 0.72));
+        let aurora_sec = unpack_aurora_rgb10(dynamic_lights.count.z, vec3<f32>(0.46, 0.34, 0.96));
+        sky_rgb = sanitize_hdr_rgb(
+            sky_rgb + eval_glacial_aurora(
+                ray_dir,
+                globals.celestial_a.x,
+                globals.celestial_a.y,
+                aurora_pri,
+                aurora_sec,
+            ),
+            SCENE_HDR_SAFETY_CEILING,
+        );
+    }
+    if (!has_masks && globals.celestial_a.z > 1e-4) {
+        let cloud_star = textureSampleLevel(data, colour_sampler, in.uv, 0.0).r;
+        sky_rgb = sanitize_hdr_rgb(
+            sky_rgb + eval_sky_starfield(ray_dir, globals.celestial_a.z, globals.celestial_a.w, clamp(cloud_star, 0.0, 1.0)),
+            SCENE_HDR_SAFETY_CEILING,
+        );
+    }
+    if (globals.sky_tint.w > 0.5) {
+        sky_rgb = sanitize_hdr_rgb(sky_rgb * max(globals.sky_tint.rgb, vec3<f32>(0.0)), SCENE_HDR_SAFETY_CEILING);
+    }
+    return vec4<f32>(sky_rgb, 1.0);
+}
+
+// Lean opaque/masked standard-material fragment entry point (`material.flags.x < 0.5` and
+// `mat_flags == 0u`): drops all 12 sky fetches, all 5 special-material fetches, and sky UV trig,
+// cutting 25 -> 7 texture fetches per pixel while staying bit-identical to `fs_main` for standard
+// opaque and alpha-tested masked geometry.
+@fragment
+fn fs_opaque_basic(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let texel = textureSample(colour, colour_sampler, in.uv);
+    let normal_texel = textureSample(normal_map, colour_sampler, in.uv).xyz;
+    let emissive_texel = textureSample(emissive_map, colour_sampler, in.uv).rgb;
+    let specular_texel = textureSample(specular_map, colour_sampler, in.uv).rgb;
+    let coefficient_0 = textureSample(light_map_0, light_sampler, in.light_uv * in.l0.xy + in.l0.zw).rgb;
+    let coefficient_1 = textureSample(light_map_1, light_sampler, in.light_uv * in.l0.xy + in.l0.zw).rgb;
+    let shadow_texel = textureSample(shadow_map, light_sampler, in.light_uv * in.l1.xy + in.l1.zw).r;
+    let dp1 = dpdx(in.world_pos);
+    let dp2 = dpdy(in.world_pos);
+    let duv1 = dpdx(in.uv);
+    let duv2 = dpdy(in.uv);
+
+    let base = texel * material.color;
+    if (material.params.z > 0.5 && base.a < material.params.x) {
+        discard;
+    }
+    var base_rgb = base.rgb;
+    var basepass_light = vec3<f32>(1.0, 1.0, 1.0);
+    var additive_light = vec3<f32>(0.0, 0.0, 0.0);
+    var spec_out = vec3<f32>(0.0, 0.0, 0.0);
+    var additive_spec = vec3<f32>(0.0, 0.0, 0.0);
+
+    if (material.params.y < 0.5) {
+        var n = in.normal;
+        if (!front) {
+            n = -n;
+        }
+        let len = length(n);
+        var unit = vec3<f32>(0.0, 0.0, 1.0);
+        if (len > 1e-6) {
+            unit = n / len;
+        }
+        var shaded_n = unit;
+        var n_tangent_z = 1.0;
+        if (material.flags.z > 0.0) {
+            let map_xy = (normal_texel.xy * 2.0 - 1.0) * material.flags.z;
+            let map_z = max(normal_texel.z * 2.0 - 1.0, 0.001);
+            let n_ts = safe_normalize3(vec3<f32>(map_xy, map_z), vec3<f32>(0.0, 0.0, 1.0));
+            n_tangent_z = clamp(n_ts.z, 0.0, 1.0);
+            shaded_n = perturb_normal(unit, dp1, dp2, duv1, duv2, normal_texel, material.flags.z);
+        }
+        let view_raw = globals.camera_pos.xyz - in.world_pos;
+        let view_len = length(view_raw);
+        var view_dir = vec3<f32>(0.0, 0.0, 1.0);
+        if (view_len > 1e-6) {
+            view_dir = view_raw / view_len;
+        }
+        let is_unmapped_default_spec = material.emissive.w < 0.5
+            && (all(abs(material.specular.rgb - vec3<f32>(0.12, 0.12, 0.12)) < vec3<f32>(1e-4))
+                || all(abs(material.specular.rgb - vec3<f32>(0.06, 0.06, 0.06)) < vec3<f32>(1e-4)));
+        var spec_albedo = select(
+            max(specular_texel * material.specular.rgb, vec3<f32>(0.0)),
+            vec3<f32>(0.0),
+            is_unmapped_default_spec,
+        );
+        if (material.snow.w > 0.0) {
+            let snow_cov = clamp(material.snow.w, 0.0, 2.0);
+            let up = clamp(shaded_n.z, 0.0, 1.0);
+            let p_xy = in.world_pos.xy;
+            let drift = (sin(p_xy.x * 0.023 + p_xy.y * 0.019) * cos(p_xy.x * 0.013 - p_xy.y * 0.027)) * 0.075
+                + (sin(p_xy.x * 0.071 - p_xy.y * 0.059)) * 0.04;
+            let grain = (sin(p_xy.x * 0.13) * sin(p_xy.y * 0.13)) * 0.045;
+            let threshold = clamp(0.80 - 0.12 * (snow_cov - 1.0), 0.56, 0.86);
+            let raw_mask = smoothstep(threshold, threshold + 0.16, up + drift);
+            let base_luma = dot(base_rgb, vec3<f32>(0.299, 0.587, 0.114));
+            let crevice_keep = mix(0.62, 1.0, smoothstep(0.015, 0.14, base_luma));
+            let snow_mask = raw_mask * clamp(snow_cov, 0.0, 1.0) * 0.78 * crevice_keep;
+            let snow_rgb = max(material.snow.rgb * (1.0 + grain), vec3<f32>(0.0));
+            base_rgb = mix(base_rgb, snow_rgb, snow_mask);
+            spec_albedo = spec_albedo * (1.0 - snow_mask);
+        }
+        let reflect_dir = reflect(-view_dir, shaded_n);
+        let spec_power = clamp(material.specular.w, 4.0, 128.0);
+        let v_ts_lm = view_to_tangent_space(unit, view_dir, dp1, dp2, duv1, duv2);
+
+        let has_lm = in.l2.w > 0.5;
+        let sun_occluded = in.l3.w > 2.5 && in.l3.w < 3.5;
+        let sun_and_sky_occluded = in.l3.w > 4.5 && in.l3.w < 5.5;
+        let direct_sun_occluded = sun_occluded || sun_and_sky_occluded;
+        let sky_occluded = in.l3.w > 4.5 && in.l3.w < 6.5;
+
+        let n_up = 0.5 * shaded_n.z + 0.5;
+        let n_down = 0.5 - 0.5 * shaded_n.z;
+        let w_up = n_up * n_up;
+        let w_down = n_down * n_down;
+        let raw_sky_up = sanitize_hdr_rgb(globals.raw_sky_upper.rgb, 1e6);
+        let raw_sky_lo = sanitize_hdr_rgb(globals.raw_sky_lower.rgb, 1e6);
+        let sky_up = sanitize_hdr_rgb(globals.sky_upper.rgb, 1e6);
+        let sky_lo = sanitize_hdr_rgb(globals.sky_lower.rgb, 1e6);
+        let indoor_sky_atten = select(
+            0.0,
+            clamp(globals.raw_sky_lower.w, 0.0, 1.0),
+            globals.raw_sky_lower.w > 0.0 && globals.raw_sky_lower.w <= 3.0e38,
+        );
+        let sky_keep = select(1.0 - indoor_sky_atten, 0.0, sun_occluded);
+        let sky_hemi_lm = select(
+            (w_up * raw_sky_up + w_down * raw_sky_lo) * (1.0 - indoor_sky_atten),
+            vec3<f32>(0.0),
+            sky_occluded,
+        );
+        var indirect = (w_up * sky_up + w_down * sky_lo) * select(sky_keep, 0.0, sky_occluded);
+        var l_spec_lm = vec3<f32>(0.0);
+        let has_spec = max(spec_albedo.r, max(spec_albedo.g, spec_albedo.b)) > 1e-6;
+        if (has_lm) {
+            let lm_normal_weight = clamp(n_tangent_z * n_tangent_z, 0.0, 1.0);
+            let spec_view_weight = select(0.0, pow(max(abs(v_ts_lm.z), 1e-6), spec_power), has_spec);
+            var l_diff_lm = vec3<f32>(0.0);
+            if (in.l2.w > 1.5) {
+                let e0 = coefficient_0 * in.l2.xyz;
+                let e1 = coefficient_1 * in.l3.xyz;
+                l_diff_lm = (e0 + e1 * globals.lightmap_tint.rgb) * lm_normal_weight;
+                if (has_spec) {
+                    l_spec_lm = (e0 + e1 * globals.tod_spec_sdf.rgb) * spec_view_weight * spec_albedo;
+                }
+            } else {
+                let c0 = in.s0 * in.l2.xyz;
+                let c1 = in.s1 * in.l3.xyz;
+                let y0 = dot(c0, vec3<f32>(0.30, 0.59, 0.11));
+                let y1 = dot(c1, vec3<f32>(0.30, 0.59, 0.11));
+                let alpha_dom = clamp(y1 / max(y0 + y1, 1e-6), 0.0, 1.0);
+                let v_rgb = c0 + c1;
+                l_diff_lm = mix(v_rgb, v_rgb * globals.lightmap_tint.rgb, alpha_dom) * lm_normal_weight;
+                if (has_spec) {
+                    l_spec_lm = mix(v_rgb, v_rgb * globals.tod_spec_sdf.rgb, alpha_dom) * spec_view_weight * spec_albedo;
+                }
+            }
+            indirect = l_diff_lm + sky_hemi_lm;
+        }
+
+        var visible = 1.0;
+        if (in.l3.w > 3.5 && in.l3.w < 4.5) {
+            if (in.shadow_1d.y > 0.5) {
+                visible = clamp(in.shadow_1d.x, 0.0, 1.0);
+            }
+        } else if (direct_sun_occluded) {
+            visible = 0.0;
+        } else if (in.l3.w > 1.5 && in.l3.w < 2.5) {
+            let p_x = globals.sdf_sky_ctrl.x;
+            let p_y = globals.sdf_sky_ctrl.y;
+            let p_z = max(globals.tod_spec_sdf.w, 0.25);
+            let s_lin = clamp((shadow_texel + p_x) * p_y, 0.0, 1.0);
+            visible = select(0.0, pow(max(s_lin, 1e-6), p_z), s_lin > 0.0);
+        } else if (in.l3.w > 0.5 && in.l3.w < 1.5) {
+            visible = shadow_texel;
+        }
+
+        var sun = vec3<f32>(0.0, 0.0, 0.0);
+        var sun_spec = vec3<f32>(0.0, 0.0, 0.0);
+        let sun_len = length(globals.sun_dir.xyz);
+        let shadow_strength = clamp(globals.shadow_params.x, 0.0, 1.0);
+        var rt_shadow = 1.0;
+        if (sun_len > 1e-6) {
+            let sun_dir = globals.sun_dir.xyz / sun_len;
+            let sun_ndotl = dot(shaded_n, sun_dir);
+            if (!direct_sun_occluded && shadow_strength > 0.0 && globals.shadow_params.w > 0.5) {
+                rt_shadow = sample_directional_shadow(in.world_pos, unit, sun_dir);
+            }
+            let rt_vis = mix(1.0, rt_shadow, shadow_strength);
+            visible = visible * rt_vis;
+            if (sun_ndotl > 1e-6) {
+                sun = globals.sun.rgb * sun_ndotl;
+                if (visible > 0.0 && has_spec) {
+                    let rdotl = dot(reflect_dir, sun_dir);
+                    if (rdotl > 1e-6) {
+                        sun_spec = globals.sun.rgb * (pow(max(rdotl, 1e-6), spec_power) * visible);
+                    }
+                }
+            }
+        }
+
+        var dynamic_sum = vec3<f32>(0.0, 0.0, 0.0);
+        var dynamic_spec = vec3<f32>(0.0, 0.0, 0.0);
+        var static_sum = vec3<f32>(0.0, 0.0, 0.0);
+        var static_spec = vec3<f32>(0.0, 0.0, 0.0);
+        let light_count = min(dynamic_lights.count.x, 128u);
+        if (light_count > 0u) {
+            for (var i = 0u; i < light_count; i = i + 1u) {
+                let dl = dynamic_lights.lights[i];
+                let is_static_baked = dl.cone_params.z > 0.5;
+                if (has_lm && is_static_baked) {
+                    continue;
+                }
+                let to_light = dl.pos_inv_radius.xyz - in.world_pos;
+                let dist_sq = dot(to_light, to_light);
+                let inv_r = dl.pos_inv_radius.w;
+                if (inv_r > 0.0 && dist_sq > 1e-8) {
+                    let norm_d_sq = dist_sq * (inv_r * inv_r);
+                    if (norm_d_sq < 1.0) {
+                        let n_dot_to_light = dot(shaded_n, to_light);
+                        if (n_dot_to_light > 0.0) {
+                            let dist = sqrt(dist_sq);
+                            let inv_dist = 1.0 / dist;
+                            let l_dir = to_light * inv_dist;
+                            let ndotl = n_dot_to_light * inv_dist;
+                            var spot_atten = 1.0;
+                            if (dl.color_kind.w > 0.5) {
+                                let spot_dir_len = length(dl.dir_cos_outer.xyz);
+                                if (spot_dir_len > 1e-6) {
+                                    let spot_dir = dl.dir_cos_outer.xyz / spot_dir_len;
+                                    let cos_theta = dot(l_dir, -spot_dir);
+                                    let cos_outer = clamp(dl.dir_cos_outer.w, -1.0, 0.9999);
+                                    if (cos_theta <= cos_outer) {
+                                        spot_atten = 0.0;
+                                    } else {
+                                        let cos_inner = clamp(max(dl.cone_params.x, cos_outer + 1e-4), cos_outer + 1e-4, 1.0);
+                                        let s = clamp((cos_theta - cos_outer) / max(cos_inner - cos_outer, 1e-4), 0.0, 1.0);
+                                        spot_atten = s * s;
+                                    }
+                                } else {
+                                    spot_atten = 0.0;
+                                }
+                            }
+                            if (spot_atten > 0.0) {
+                                let base_atten = 1.0 - clamp(norm_d_sq, 0.0, 1.0);
+                                let falloff = clamp(dl.cone_params.y, 0.25, 16.0);
+                                let atten = select(0.0, pow(max(base_atten, 1e-6), falloff) * spot_atten, base_atten > 0.0);
+                                if (atten > 0.0) {
+                                    let contrib = dl.color_kind.rgb * (ndotl * atten);
+                                    if (is_static_baked) {
+                                        static_sum = static_sum + contrib;
+                                    } else {
+                                        dynamic_sum = dynamic_sum + contrib;
+                                    }
+                                    if (atten > 0.02 && has_spec) {
+                                        let rdotl = dot(reflect_dir, l_dir);
+                                        if (rdotl > 1e-6) {
+                                            let spec_lobe = pow(max(rdotl, 1e-6), spec_power);
+                                            let spec_contrib = dl.color_kind.rgb * (spec_lobe * atten);
+                                            if (is_static_baked) {
+                                                static_spec = static_spec + spec_contrib;
+                                            } else {
+                                                dynamic_spec = dynamic_spec + spec_contrib;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let exp_s = select(0.0, globals.params.x, globals.params.x >= 0.0 && globals.params.x <= 3.0e38);
+        let dyn_exposed = sanitize_hdr_rgb(dynamic_sum * exp_s, 1e6);
+        let static_exposed = static_sum * (globals.params.x * 0.25);
+        let static_exposed_safe = sanitize_hdr_rgb(static_exposed, 1e6);
+        basepass_light = sanitize_hdr_rgb(indirect * exp_s, 1e6) + static_exposed_safe;
+        additive_light = sanitize_hdr_rgb(sun * max(visible, 0.0) * exp_s, 1e6) + dyn_exposed;
+        spec_out = sanitize_hdr_rgb(
+            (sanitize_hdr_rgb(l_spec_lm, 1e6)
+                + spec_albedo * (sanitize_hdr_rgb(static_spec, 1e6) * 0.25)) * exp_s,
+            1e6,
+        );
+        additive_spec = sanitize_hdr_rgb(
+            spec_albedo
+                * (sanitize_hdr_rgb(sun_spec, 1e6) + sanitize_hdr_rgb(dynamic_spec, 1e6))
+                * exp_s,
+            1e6,
+        );
+    }
+
+    let safe_base_rgb = sanitize_hdr_rgb(base_rgb, 1e6);
+    let diffuse_lit = safe_base_rgb * sanitize_hdr_rgb(basepass_light, 1e6);
+    let raw_emissive = sanitize_hdr_rgb(emissive_texel * material.emissive.rgb, BASEPASS_HDR_CEILING);
+    var rgb = min(diffuse_lit + spec_out + raw_emissive, vec3<f32>(4.0));
+    rgb = sanitize_hdr_rgb(rgb, BASEPASS_HDR_CEILING);
+    let additive_lit = safe_base_rgb * sanitize_hdr_rgb(additive_light, 1e6);
+    rgb = sanitize_hdr_rgb(
+        rgb + additive_lit + sanitize_hdr_rgb(additive_spec, 1e6),
+        SCENE_HDR_SAFETY_CEILING,
+    );
+
+    let run_inline_fog = globals.sdf_sky_ctrl.z > 0.5;
+    let allow_fog = material.sky.w < 0.5;
+    let fog_max = clamp(globals.sky_upper.w, 0.0, 1.0);
+    let fog2_max = clamp(globals.fog2_color_max.w, 0.0, 1.0);
+    if (run_inline_fog && allow_fog && (fog_max > 0.0 || fog2_max > 0.0)) {
+        let to_frag = in.world_pos - globals.camera_pos.xyz;
+        let euclid = length(to_frag);
+        let z_view = max(dot(to_frag, globals.cam_fwd_ctrl.xyz), 0.0);
+        let fog_res = eval_combined_height_fog(globals.camera_pos.z, in.world_pos.z, z_view, euclid);
+        if (fog_res.transmittance < 0.99999) {
+            let safe_t = clamp(fog_res.transmittance, 0.0, 1.0);
+            let safe_insc = sanitize_hdr_rgb(fog_res.inscatter, SCENE_HDR_SAFETY_CEILING);
+            rgb = sanitize_hdr_rgb(rgb * safe_t + safe_insc, SCENE_HDR_SAFETY_CEILING);
+        }
+    }
+    return vec4<f32>(rgb, 1.0);
 }
 "#;
 

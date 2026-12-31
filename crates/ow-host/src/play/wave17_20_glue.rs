@@ -563,9 +563,25 @@ impl PlayWorld {
 
     /// Recomputes live dual boss bars (`BossHealthBarView`) from `world_encounters` and
     /// `early_campaign` bosses, stepping smooth damage trails by `dt_sec` (`#1419`; `UNVERIFIED`).
+    ///
+    /// Mirrors BL2's engaged-boss visibility rules (`select_enemy_hud_bars`): suppresses cutscene
+    /// bosses (`EyeRipAmbush`) and requires the boss to be within `BOSS_ENEMY_MAX_DIST_UU` (`2800`
+    /// uu) AND either have clear world LOS, be recently damaged, or already missing health so a
+    /// distant unengaged boss (e.g., Knuckle Dragger outside Claptrap's Place) never pops up a
+    /// premature health bar indoors.
     pub(super) fn sync_and_step_boss_health_bars(&mut self, dt_sec: f32) -> Vec<BossHealthBarView> {
         let mut live_boss_samples: Vec<(String, String, u32, f32, f32, bool, bool, bool, bool, bool, bool)> =
             Vec::new();
+        let eye_rip_active = self
+            .early_campaign
+            .as_ref()
+            .is_some_and(|ec| ec.active_eye_rip_cutscene().is_some());
+        let eye = [
+            self.mover.location[0],
+            self.mover.location[1],
+            self.mover.location[2] + 64.0,
+        ];
+        let eye_valid = eye.iter().all(|c| c.is_finite());
         if let Some(director) = self.world_encounters.as_ref() {
             for (&entity_id, enemy) in director.enemies() {
                 let is_named_boss = enemy.is_boss
@@ -578,6 +594,33 @@ impl PlayWorld {
                     );
                 if !is_named_boss || !enemy.is_alive() {
                     continue;
+                }
+                let is_knuckle_dragger = enemy.archetype == WorldEnemyKind::BossKnuckleDragger
+                    || enemy
+                        .boss_id
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case("knuckle_dragger"));
+                if eye_rip_active && is_knuckle_dragger {
+                    continue;
+                }
+                if eye_valid && enemy.location.iter().all(|c| c.is_finite()) {
+                    let dx = enemy.location[0] - eye[0];
+                    let dy = enemy.location[1] - eye[1];
+                    let dz = enemy.location[2] - eye[2];
+                    let dist = super::sqrt_f64(dx * dx + dy * dy + dz * dz);
+                    if !dist.is_finite() || dist > super::BOSS_ENEMY_MAX_DIST_UU {
+                        continue;
+                    }
+                    let recently_damaged = self.last_damaged_boss_id == Some(entity_id)
+                        && self.last_damaged_boss_linger_sec > 0.0;
+                    let already_damaged = enemy.max_hp.is_finite()
+                        && enemy.max_hp > 0.0
+                        && enemy.hp < enemy.max_hp - 0.5;
+                    let boss_chest = [enemy.location[0], enemy.location[1], enemy.location[2] + 56.0];
+                    let has_los = self.has_clear_los_to_point(eye, boss_chest);
+                    if !has_los && !recently_damaged && !already_damaged {
+                        continue;
+                    }
                 }
                 let Some((base_key, name)) = first_hour_boss_display_name(
                     enemy.boss_id.as_deref(),

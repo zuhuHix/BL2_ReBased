@@ -1298,6 +1298,60 @@ impl TerrainAabb {
     pub fn intersects_frustum(&self, frustum: &Frustum) -> bool {
         frustum.intersects_aabb(self.min, self.max)
     }
+
+    /// Returns `true` when this terrain AABB intersects at least one dynamic light sphere
+    /// `(center, radius)` (`UNVERIFIED` host culling optimization).
+    pub fn intersects_any_sphere(&self, spheres: &[([f32; 3], f32)]) -> bool {
+        spheres
+            .iter()
+            .any(|&(center, radius)| crate::render::aabb_intersects_sphere(self.min, self.max, center, radius))
+    }
+}
+
+/// Extracts active `(world_center, radius)` light spheres from a packed `LIGHTS_BUFFER_BYTES`
+/// buffer so `fs_dynamic_lights` can skip terrain chunks outside every active dynamic light.
+fn extract_terrain_light_spheres(
+    packed_bytes: &[u8],
+    active_count: usize,
+    out: &mut Vec<([f32; 3], f32)>,
+) {
+    out.clear();
+    if active_count == 0 || packed_bytes.len() < 16 {
+        return;
+    }
+    let count = active_count.min(crate::lighting::MAX_DYNAMIC_LIGHTS);
+    for i in 0..count {
+        let off = 16 + i * crate::render::GPU_LIGHT_BYTES;
+        let Some(slice) = packed_bytes.get(off..off + 16) else {
+            break;
+        };
+        let x = f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+        let y = f32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]);
+        let z = f32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]);
+        let inv_r = f32::from_le_bytes([slice[12], slice[13], slice[14], slice[15]]);
+        if x.is_finite() && y.is_finite() && z.is_finite() && inv_r.is_finite() && inv_r > 1e-6 {
+            let radius = 1.0 / inv_r;
+            if radius.is_finite() && radius > 0.0 {
+                out.push(([x, y, z], radius));
+            }
+        }
+    }
+}
+
+/// Computes the bitmask (`bit k` for `k in 0..MAX_BLEND_LAYERS`) of terrain blend layers with
+/// non-zero vertex weight (`> 1e-6`) across one chunk's triangle vertices. Falls back to `0x0F`
+/// if all weights are zero so the shader's slot-0 fallback stays drawn cleanly.
+#[inline]
+fn vertex_active_layer_mask(v: &TerrainVertex) -> u8 {
+    let mut mask = 0u8;
+    for lane in 0..4 {
+        let w = v.layer_weights[lane];
+        if w.is_finite() && w > 1e-6 {
+            let slot = (v.layer_indices[lane] as usize).min(MAX_BLEND_LAYERS - 1);
+            mask |= 1u8 << slot;
+        }
+    }
+    mask
 }
 
 /// Extracts the six `wgpu` clip-space frustum planes from a column-major `view_proj` matrix
@@ -1342,6 +1396,10 @@ pub struct TerrainChunkRange {
     pub first_index: u32,
     pub index_count: u32,
     pub bounds: TerrainAabb,
+    /// Bitmask (`bit k` for `k in 0..MAX_BLEND_LAYERS`) of terrain blend layers with any
+    /// non-zero vertex weight (`> 1e-6`) in this chunk (allows SM3 terrain to skip zero-weight
+    /// layers per chunk; `UNVERIFIED` host optimization).
+    pub active_layer_mask: u8,
 }
 
 /// Chunk-reordered index bytes, whole-mesh AABB, and per-chunk draw ranges for one [`TerrainMesh`].
@@ -1384,6 +1442,13 @@ pub fn build_terrain_chunks(
                 limit: u64::from(u32::MAX),
             }
         })?;
+        let mut active_layer_mask = 0u8;
+        for &idx in indices {
+            active_layer_mask |= vertex_active_layer_mask(&vertices[idx as usize]);
+        }
+        if active_layer_mask == 0 {
+            active_layer_mask = 0x0F;
+        }
         return Ok(PackedTerrainChunks {
             index_bytes,
             mesh_bounds,
@@ -1391,6 +1456,7 @@ pub fn build_terrain_chunks(
                 first_index: 0,
                 index_count,
                 bounds: mesh_bounds,
+                active_layer_mask,
             }],
         });
     }
@@ -1418,9 +1484,11 @@ pub fn build_terrain_chunks(
         let first_index = cursor;
         let mut cmin = [f32::INFINITY; 3];
         let mut cmax = [f32::NEG_INFINITY; 3];
+        let mut active_layer_mask = 0u8;
         for tri in &tris {
             for &idx in tri {
-                let p = vertices[idx as usize].position;
+                let v = &vertices[idx as usize];
+                let p = v.position;
                 for k in 0..3 {
                     if p[k] < cmin[k] {
                         cmin[k] = p[k];
@@ -1429,8 +1497,12 @@ pub fn build_terrain_chunks(
                         cmax[k] = p[k];
                     }
                 }
+                active_layer_mask |= vertex_active_layer_mask(v);
                 index_bytes.extend_from_slice(&idx.to_le_bytes());
             }
+        }
+        if active_layer_mask == 0 {
+            active_layer_mask = 0x0F;
         }
         let index_count = u32::try_from(tris.len().saturating_mul(3)).map_err(|_| {
             TerrainDrawError::BufferTooLarge {
@@ -1448,6 +1520,7 @@ pub fn build_terrain_chunks(
             first_index,
             index_count,
             bounds: TerrainAabb { min: cmin, max: cmax },
+            active_layer_mask,
         });
     }
 
@@ -3156,6 +3229,7 @@ pub struct TerrainRenderer {
     cull_state: Mutex<TerrainCullState>,
     stats: TerrainDrawStats,
     dynamic_light_count: usize,
+    dynamic_light_spheres: Vec<([f32; 3], f32)>,
     twilight_weight: f32,
     sun_occluded: bool,
     skip_inline_fog: bool,
@@ -3964,6 +4038,7 @@ impl TerrainRenderer {
             cull_state: Mutex::new(TerrainCullState::default()),
             stats,
             dynamic_light_count: 0,
+            dynamic_light_spheres: Vec::new(),
             twilight_weight: 0.0,
             sun_occluded: false,
             skip_inline_fog: format == SCENE_HDR_FORMAT,
@@ -4153,6 +4228,7 @@ impl TerrainRenderer {
         let (bytes, active) = pack_dynamic_lights(lights);
         queue.write_buffer(&self.lights_buffer, 0, &bytes);
         self.dynamic_light_count = active;
+        extract_terrain_light_spheres(&bytes, active, &mut self.dynamic_light_spheres);
         active
     }
 
@@ -4167,6 +4243,7 @@ impl TerrainRenderer {
         let (bytes, active) = pack_dynamic_lights_capped(lights, max_lights);
         queue.write_buffer(&self.lights_buffer, 0, &bytes);
         self.dynamic_light_count = active;
+        extract_terrain_light_spheres(&bytes, active, &mut self.dynamic_light_spheres);
         active
     }
 
@@ -4181,6 +4258,11 @@ impl TerrainRenderer {
         if packed_bytes.len() == LIGHTS_BUFFER_BYTES as usize {
             queue.write_buffer(&self.lights_buffer, 0, packed_bytes);
             self.dynamic_light_count = active_count;
+            extract_terrain_light_spheres(
+                packed_bytes,
+                active_count,
+                &mut self.dynamic_light_spheres,
+            );
         }
     }
 
@@ -4436,31 +4518,62 @@ impl TerrainRenderer {
     /// valleys, NPCs, enemies, and props (`UNVERIFIED`).
     ///
     /// Meshes with `cast_dynamic_shadow == false` (cooked `bCastDynamicShadow = False`) are
-    /// skipped. Active shadow casters draw every chunk unconditionally (not camera-frustum culled)
-    /// so off-screen ridges still cast shadows into the camera view.
+    /// skipped. Delegates to [`Self::draw_shadow_pass_with_frustum`] with `None` (no frustum cull).
     pub fn draw_shadow_pass<'pass>(&'pass self, pass: &mut wgpu::RenderPass<'pass>) {
+        let _ = self.draw_shadow_pass_with_frustum(pass, None);
+    }
+
+    /// Like [`Self::draw_shadow_pass`], culling out-of-frustum shadow-caster terrain meshes and
+    /// chunks against `shadow_frustum` (orthographic light-space frustum) and returning the number
+    /// of chunks drawn (`UNVERIFIED` host hot-path optimization).
+    pub fn draw_shadow_pass_with_frustum<'pass>(
+        &'pass self,
+        pass: &mut wgpu::RenderPass<'pass>,
+        shadow_frustum: Option<&Frustum>,
+    ) -> usize {
         if self.shadow_caster_mesh_count() == 0 {
-            return;
+            return 0;
         }
-        pass.set_pipeline(&self.shadow_caster_pipeline);
-        pass.set_bind_group(0, &self.shadow_caster_group, &[]);
+        let mut pipe_bound = false;
+        let mut drawn_chunks = 0usize;
         for mesh in &self.meshes {
             if !mesh.cast_dynamic_shadow {
                 continue;
             }
-            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-            pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+            if let Some(f) = shadow_frustum
+                && !mesh.bounds.intersects_frustum(f)
+            {
+                continue;
+            }
+            let mut mesh_bound = false;
             for ch in &mesh.chunks {
+                if let Some(f) = shadow_frustum
+                    && !ch.bounds.intersects_frustum(f)
+                {
+                    continue;
+                }
+                if !pipe_bound {
+                    pass.set_pipeline(&self.shadow_caster_pipeline);
+                    pass.set_bind_group(0, &self.shadow_caster_group, &[]);
+                    pipe_bound = true;
+                }
+                if !mesh_bound {
+                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                    pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    mesh_bound = true;
+                }
                 let end = ch.first_index.saturating_add(ch.index_count);
                 pass.draw_indexed(ch.first_index..end, 0, 0..1);
+                drawn_chunks += 1;
             }
         }
+        drawn_chunks
     }
 
     /// Convenience helper that writes `light_view_proj`, opens a depth-only `Depth32Float`
     /// directional shadow render pass on `shadow_depth_view` (`Clear(1.0)` when `clear` is `true`,
-    /// otherwise `Load`), and draws all shadow-casting terrain meshes via
-    /// [`Self::draw_shadow_pass`] (`UNVERIFIED`).
+    /// otherwise `Load`), and draws all frustum-visible shadow-casting terrain chunks via
+    /// [`Self::draw_shadow_pass_with_frustum`] (`UNVERIFIED`).
     pub fn draw_shadow_pass_into(
         &self,
         queue: &wgpu::Queue,
@@ -4476,6 +4589,7 @@ impl TerrainRenderer {
             return;
         }
         self.set_shadow_caster_view_proj(queue, light_view_proj);
+        let shadow_frustum = extract_frustum(light_view_proj);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("terrain directional shadow pass"),
             color_attachments: &[],
@@ -4493,14 +4607,18 @@ impl TerrainRenderer {
             }),
             ..Default::default()
         });
-        self.draw_shadow_pass(&mut pass);
+        let _ = self.draw_shadow_pass_with_frustum(&mut pass, Some(&shadow_frustum));
     }
 
     /// Draws the additive dynamic point/spot light pass (`fs_dynamic_lights`) across all
-    /// frustum-visible terrain chunks using `CompareFunction::Equal` against the active depth
-    /// buffer, skipping `is_static_baked` lights on lightmapped terrain meshes (`UNVERIFIED`).
+    /// frustum-visible terrain chunks that intersect at least one active dynamic light sphere,
+    /// using `CompareFunction::Equal` against the active depth buffer and skipping
+    /// `is_static_baked` lights on lightmapped terrain meshes (`UNVERIFIED`).
     pub fn draw_dynamic_lights_pass<'pass>(&'pass self, pass: &mut wgpu::RenderPass<'pass>) {
-        if self.meshes.is_empty() || self.dynamic_light_count == 0 {
+        if self.meshes.is_empty()
+            || self.dynamic_light_count == 0
+            || self.dynamic_light_spheres.is_empty()
+        {
             return;
         }
         let frustum = self.cull_state.lock().ok().and_then(|s| s.frustum);
@@ -4511,11 +4629,17 @@ impl TerrainRenderer {
             {
                 continue;
             }
+            if !mesh.bounds.intersects_any_sphere(&self.dynamic_light_spheres) {
+                continue;
+            }
             let mut mesh_bound = false;
             for ch in &mesh.chunks {
                 if let Some(f) = frustum.as_ref()
                     && !ch.bounds.intersects_frustum(f)
                 {
+                    continue;
+                }
+                if !ch.bounds.intersects_any_sphere(&self.dynamic_light_spheres) {
                     continue;
                 }
                 if !pipe_bound {
@@ -4606,7 +4730,10 @@ impl TerrainRenderer {
             None
         };
         let mut wave8_pipeline_bound = false;
-        let mut visible_ranges: Vec<std::ops::Range<u32>> = Vec::new();
+        let mut visible_masked: Vec<(std::ops::Range<u32>, u8)> = Vec::new();
+        let mut visible_lit_ranges: Vec<std::ops::Range<u32>> = Vec::new();
+        let has_dyn_lights =
+            self.dynamic_light_count > 0 && !self.dynamic_light_spheres.is_empty();
         for (mesh_idx, mesh) in self.meshes.iter().enumerate() {
             if let Some(f) = frustum
                 && !mesh.bounds.intersects_frustum(f)
@@ -4621,7 +4748,10 @@ impl TerrainRenderer {
             if let Some(sm3) = sm3_active
                 && sm3.has_mesh(mesh_idx)
             {
-                visible_ranges.clear();
+                visible_masked.clear();
+                visible_lit_ranges.clear();
+                let mesh_hits_lights =
+                    has_dyn_lights && mesh.bounds.intersects_any_sphere(&self.dynamic_light_spheres);
                 for ch in &mesh.chunks {
                     let tris = u64::from(ch.index_count / 3);
                     if let Some(f) = frustum
@@ -4632,19 +4762,29 @@ impl TerrainRenderer {
                         continue;
                     }
                     let end = ch.first_index.saturating_add(ch.index_count);
-                    visible_ranges.push(ch.first_index..end);
+                    let range = ch.first_index..end;
+                    if mesh_hits_lights && ch.bounds.intersects_any_sphere(&self.dynamic_light_spheres)
+                    {
+                        visible_lit_ranges.push(range.clone());
+                    }
+                    visible_masked.push((range, ch.active_layer_mask));
                     cull.drawn_chunks += 1;
                     cull.drawn_triangles += tris;
                 }
-                if !visible_ranges.is_empty() {
+                if !visible_masked.is_empty() {
                     pass.set_vertex_buffer(0, mesh.vertices.slice(..));
                     pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-                    let _ = sm3.draw_mesh(pass, mesh_idx, &visible_ranges, self.sm3_sun_active);
-                    if self.dynamic_light_count > 0 {
+                    let _ = sm3.draw_mesh_masked(
+                        pass,
+                        mesh_idx,
+                        &visible_masked,
+                        self.sm3_sun_active,
+                    );
+                    if !visible_lit_ranges.is_empty() {
                         pass.set_pipeline(&self.dynamic_lights_pipeline);
                         pass.set_bind_group(0, &self.frame_group, &[]);
                         pass.set_bind_group(1, &mesh.layer_group, &[]);
-                        for range in &visible_ranges {
+                        for range in &visible_lit_ranges {
                             pass.draw_indexed(range.clone(), 0, 0..1);
                         }
                     }
