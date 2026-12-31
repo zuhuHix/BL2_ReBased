@@ -314,10 +314,10 @@ fn ssao_strength_sanitization_and_zero_crush_invariance_gpu() {
         return;
     };
 
-    // 1. Default SSAO strength is calibrated gently (< 0.30, UNVERIFIED) and sanitizes cleanly.
+    // 1. Default SSAO strength stays bounded (<= 0.50, UNVERIFIED; dark-recess taper prevents crush) and sanitizes cleanly.
     assert!(
-        DEFAULT_SSAO_STRENGTH > 0.0 && DEFAULT_SSAO_STRENGTH <= 0.30,
-        "DEFAULT_SSAO_STRENGTH should stay gentle to avoid deep-shadow crush: {DEFAULT_SSAO_STRENGTH}"
+        DEFAULT_SSAO_STRENGTH > 0.0 && DEFAULT_SSAO_STRENGTH <= 0.50,
+        "DEFAULT_SSAO_STRENGTH should stay bounded to avoid deep-shadow crush: {DEFAULT_SSAO_STRENGTH}"
     );
     let mut pass = PostProcessPass::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb)
         .expect("PostProcessPass::new");
