@@ -3904,7 +3904,7 @@ impl Bl2MapDriver {
                     &[AsValue::String(prev_player)],
                 );
             }
-            let _ = self.upsert_landmark(
+            let player_inserted = self.upsert_landmark(
                 player,
                 "player",
                 "players",
@@ -3913,6 +3913,13 @@ impl Bl2MapDriver {
                 yaw_deg,
                 "player",
             )?;
+            if player_inserted || inserted_non_player {
+                // Newly duplicated `players`/`landmarks` clips require at least one Ruffle
+                // `advance()` tick so nested child sprites (e.g. `players.player.tintme_NO`,
+                // carrying the bright yellow `#FFCC00` arrow fill) enter Frame 1 before
+                // event-driven idle caching freezes the map texture.
+                self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+            }
             seen.insert("player".to_string());
         } else {
             self.last_player_cone = None;
@@ -4910,6 +4917,54 @@ mod tests {
             settled_calls,
             "idle map frame must issue 0 AVM1 calls after interactive polish"
         );
+    }
+
+    #[test]
+    fn inserting_or_relayering_player_landmark_bumps_settle_frames_for_nested_sprites() {
+        let swf = build_synthetic_map_status_menu_swf();
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", swf))
+            .expect("load synthetic map swf");
+
+        let meta = MapMovieMetadata {
+            display_name: "Synth Map".to_string(),
+            movie_url: "/ package/UI_TacticalMap_Synth/Synth_P".to_string(),
+            centre: [0.0, 0.0],
+            fog_blobs: Vec::new(),
+            landmarks: Vec::new(),
+        };
+        let mut driver = Bl2MapDriver::from_metadata(handle, meta);
+        let mut tabs = StatusMenuTabState::default();
+        tabs.set_active_tab(StatusMenuTab::Map);
+        tabs.set_map_live_pose("Synth Map".to_string(), [128.0, 256.0, 0.0], 45.0);
+
+        for _ in 0..MAP_PREWARM_FRAMES {
+            if driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap() && !driver.needs_settle_frames()
+            {
+                break;
+            }
+        }
+        assert!(!driver.needs_settle_frames(), "map must settle cleanly");
+
+        // Adding a new non-player POI re-layers the `"player"` landmark via `removeLandmark` +
+        // `addLandmark`, which MUST bump `needs_settle_frames()` so Ruffle advances at least one
+        // frame to initialize nested child sprites (`players.player.tintme_NO` `#FFCC00`).
+        driver.set_typed_pois(vec![MapPoiMarker::new(
+            "ft_new",
+            MapPoiKind::FastTravel,
+            "Synth Station",
+            [512.0, 256.0, 0.0],
+        )]);
+        assert!(driver.sync_after_advance(&mut player, &tabs).unwrap());
+        assert!(
+            driver.needs_settle_frames(),
+            "re-layering player landmark must schedule settle frames for nested child sprites"
+        );
+        for _ in 0..4 {
+            assert!(driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap());
+        }
+        assert!(!driver.needs_settle_frames(), "must re-settle to 0-render idle");
     }
 
     #[test]

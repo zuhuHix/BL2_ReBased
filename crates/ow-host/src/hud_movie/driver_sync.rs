@@ -3560,6 +3560,9 @@ impl Bl2HudDriver {
             if self.p1_keys.contains("slotmachine") {
                 self.goto_and_play_label(player, Some("p1.slotmachine"), "out")?;
             }
+            if self.p1_keys.contains("moneyRemoval") {
+                self.set_bool(player, "p1.moneyRemoval._visible", false)?;
+            }
             self.cash_closing = false;
         }
         let Some((new_balance, delta, pushed)) = self

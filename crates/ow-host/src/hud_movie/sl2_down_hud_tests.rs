@@ -452,12 +452,16 @@
         assert!(driver.tick(&mut player, &st, 1.0).unwrap());
         assert_eq!(driver.avm_calls_total(), calls_after_push);
 
-        // Advance past cash counter timeout (3.5 s total): slotmachine plays "out", training still active.
+        // Advance past cash counter timeout (3.5 s total): slotmachine plays "out", moneyRemoval hides, training still active.
         assert!(driver.tick(&mut player, &st, 3.0).unwrap());
         assert_eq!(driver.active_cash_delta(), None);
         assert_eq!(
             player.get_variable(handle, "p1.slotmachine.playFrame").unwrap(),
             AsValue::String("out".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.moneyRemoval._visible").unwrap(),
+            AsValue::Bool(false)
         );
         assert!(driver.active_training_text().is_some());
 

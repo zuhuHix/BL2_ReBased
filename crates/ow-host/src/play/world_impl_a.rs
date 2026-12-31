@@ -869,7 +869,7 @@ impl PlayWorld {
             && let Some(m) = self.sanctuary_mission.as_ref()
         {
             let mission_title = m.mission_title().to_string();
-            let mission_level = m.mission_level().max(1);
+            let mission_level = m.mission_level().max(self.player_level.max(1));
             let mut tracked_missions = vec![MissionEntryView {
                 title: mission_title.clone(),
                 level: mission_level,

@@ -4833,28 +4833,73 @@ impl Bl2FastTravelMovieDriver {
         }
 
         // 5. Sync right-hand Pandora world map (`teleport.maps`) pins & selected highlight using
-        //    resolved `MapLocationBlob` names and per-pin dirty caching.
+        //    resolved `MapLocationBlob` names and per-pin dirty caching. Aggregate multiple
+        //    destinations sharing the same map blob (e.g. `Sanctuary_P` and `SanctuaryAir_P` both
+        //    map to `"Sanctuary"`) so a later non-selected alias never clobbers the active pin.
         if self.boot_report.has_maps {
+            let mut desired_by_blob: BTreeMap<String, CachedPinState> = BTreeMap::new();
             for (loc_idx, loc) in state.locations.iter().enumerate() {
                 let blob = resolve_map_blob_name(&loc.outpost_name, &loc.id);
                 if blob.is_empty() {
                     continue;
                 }
+                let status = self.destination_status_for(loc);
+                let is_locked = status == FastTravelDestinationStatus::Locked;
+                let entry_state = CachedPinState {
+                    visible: true,
+                    disabled: is_locked,
+                    selected: loc_idx == selected_idx && !is_locked,
+                    is_current: status == FastTravelDestinationStatus::CurrentLocation,
+                    is_waypoint: !is_locked && loc.is_waypoint,
+                };
+                desired_by_blob
+                    .entry(blob)
+                    .and_modify(|acc| {
+                        acc.visible = true;
+                        acc.disabled &= entry_state.disabled;
+                        acc.selected |= entry_state.selected;
+                        acc.is_current |= entry_state.is_current;
+                        acc.is_waypoint |= entry_state.is_waypoint;
+                    })
+                    .or_insert(entry_state);
+            }
+            // Hide base Pandora pins that are not present in `state.locations` (matches
+            // `02_real_fast_travel_menu.png` showing only discovered/listed locations).
+            for &base_blob in BASE_PANDORA_MAP_BLOBS {
+                desired_by_blob
+                    .entry(base_blob.to_string())
+                    .or_insert(CachedPinState {
+                        visible: false,
+                        disabled: true,
+                        selected: false,
+                        is_current: false,
+                        is_waypoint: false,
+                    });
+            }
+
+            for (blob, desired) in desired_by_blob {
                 let pin_path = format!("teleport.maps.{blob}");
                 if self.clip_exists_cached(player, &pin_path)? {
-                    let status = self.destination_status_for(loc);
-                    let is_locked = status == FastTravelDestinationStatus::Locked;
-                    let desired = CachedPinState {
-                        visible: true,
-                        disabled: is_locked,
-                        selected: loc_idx == selected_idx && !is_locked,
-                        is_current: status == FastTravelDestinationStatus::CurrentLocation,
-                        is_waypoint: !is_locked && loc.is_waypoint,
-                    };
                     if self.last_pushed_pins.get(&pin_path) != Some(&desired) {
                         let _ = self.set_bool(player, &format!("{pin_path}._visible"), desired.visible);
+                        let _ = self.set_bool(player, &format!("{pin_path}.toggle"), true);
                         let _ = self.set_bool(player, &format!("{pin_path}.disabled"), desired.disabled);
                         let _ = self.set_bool(player, &format!("{pin_path}.selected"), desired.selected);
+                        // Drive `MapLocationBlob`'s button state frame directly alongside CLIK
+                        // `.selected` because `MapLocations.registerMapLocationBlob` is not called
+                        // via `ExternalInterface`, leaving `mapBlobButtonGroup` unbound (`02_real_fast_travel_menu.png`).
+                        let pin_frame = if desired.disabled {
+                            "Disabled"
+                        } else if desired.selected {
+                            "selected_up"
+                        } else {
+                            "Up"
+                        };
+                        let _ = self.invoke_raw(
+                            player,
+                            &format!("{pin_path}.gotoAndStop"),
+                            &[AsValue::String(pin_frame.to_string())],
+                        );
                         let _ = self.invoke_raw(
                             player,
                             &format!("{pin_path}.markAsCurrentLocation"),
@@ -4865,6 +4910,25 @@ impl Bl2FastTravelMovieDriver {
                             &format!("{pin_path}.markAsCurrentWaypoint"),
                             &[AsValue::Bool(desired.is_waypoint)],
                         );
+                        let marker_clip = format!("{pin_path}.currentLocationAndWaypoint");
+                        if self.clip_exists_cached(player, &marker_clip)? {
+                            let show_marker = desired.visible && (desired.is_current || desired.is_waypoint);
+                            let _ = self.set_bool(
+                                player,
+                                &format!("{marker_clip}._visible"),
+                                show_marker,
+                            );
+                            let _ = self.set_bool(
+                                player,
+                                &format!("{marker_clip}.currentLocation._visible"),
+                                desired.visible && desired.is_current,
+                            );
+                            let _ = self.set_bool(
+                                player,
+                                &format!("{marker_clip}.currentWaypoint._visible"),
+                                desired.visible && desired.is_waypoint,
+                            );
+                        }
                         self.last_pushed_pins.insert(pin_path, desired);
                     }
                 }
@@ -4909,6 +4973,11 @@ impl Bl2FastTravelMovieDriver {
                 format_fast_travel_status_tooltip_html(selected_loc, selected_status, effective_note)
             } else if let Some(ref confirm) = self.confirm_prompt {
                 format_fast_travel_confirm_prompt_html(confirm)
+            } else if selected_status == Some(FastTravelDestinationStatus::CurrentLocation) {
+                // Live BL2 (`02_real_fast_travel_menu.png`) shows the clean standard footer
+                // `[Enter] Travel  [Escape] Close  [Q] Sort` when highlighting the current station
+                // rather than prepending a host self-travel debug note.
+                format_fast_travel_tooltip_html(None)
             } else {
                 format_fast_travel_status_tooltip_html(selected_loc, selected_status, None)
             };
@@ -6083,12 +6152,34 @@ mod tests {
         assert!(driver.sync_state(&mut player, &state).unwrap());
         assert!(!driver.hit_rects().is_empty(), "expected projected hit rects");
 
-        // Verify settle reaches 0 AVM1 calls.
+        // Verify settle reaches 0 AVM1 calls and the selected Sanctuary pin holds frame 20
+        // (`selected_up`) with its `currentLocation` marker visible.
         for _ in 0..usize::from(FAST_TRAVEL_SETTLE_FRAMES) + 2 {
             let _ = player.advance(handle, 1.0 / 24.0).unwrap();
             let _ = driver.sync_state(&mut player, &state).unwrap();
         }
         assert!(!driver.needs_settle_frames());
+        assert_eq!(
+            player
+                .get_variable(handle, "teleport.maps.Sanctuary._currentframe")
+                .unwrap(),
+            AsValue::Number(20.0)
+        );
+        assert_eq!(
+            player
+                .get_variable(
+                    handle,
+                    "teleport.maps.Sanctuary.currentLocationAndWaypoint.currentLocation._visible"
+                )
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "teleport.maps.Ash._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
     }
 
     #[test]
@@ -6449,7 +6540,8 @@ mod tests {
             "clicking a locked Fast Travel station must be refused"
         );
 
-        // Selecting CurrentLocation (index 2) surfaces CURRENT LOCATION tooltip.
+        // Selecting CurrentLocation (index 2) keeps the clean live-BL2 footer bar
+        // (`02_real_fast_travel_menu.png`) without prepending a host self-travel debug note.
         state.selected = 2;
         assert!(driver.sync_state(&mut player, &state).unwrap());
         match player
@@ -6457,7 +6549,13 @@ mod tests {
             .unwrap()
         {
             AsValue::String(s) => {
-                assert!(s.contains("CURRENT LOCATION"), "expected CURRENT LOCATION tooltip: {s}")
+                assert!(
+                    s.contains("[Enter] Travel")
+                        && s.contains("[Escape] Close")
+                        && s.contains("[Q] Sort")
+                        && !s.contains("Self-travel disabled"),
+                    "expected clean BL2 Fast Travel footer tooltip, got: {s}"
+                );
             }
             other => panic!("expected tooltip html string, got {other:?}"),
         }
@@ -6775,6 +6873,67 @@ mod tests {
             driver.avm_calls_total(),
             settled_calls,
             "idle settled Fast Travel driver must issue strictly 0 AVM1 calls"
+        );
+    }
+
+    #[test]
+    fn duplicate_map_blob_aliases_aggregate_selected_and_current_without_clobber() {
+        let swf = build_synthetic_fast_travel_swf(true);
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_FastTravelStation/DuplicateBlob.swf",
+                swf,
+            ))
+            .expect("load synthetic fast travel swf");
+        let mut driver = Bl2FastTravelMovieDriver::new(handle);
+
+        let state = FastTravelMenuState {
+            open: true,
+            selected: 0,
+            sort_mode: FastTravelSortMode::GameOrder,
+            category_header: "Synth".to_string(),
+            locations: vec![
+                FastTravelLocationEntry {
+                    id: "loc_hub_a".to_string(),
+                    display_name: "Zone Hub".to_string(),
+                    outpost_name: "SynthHub".to_string(),
+                    category: "Synth".to_string(),
+                    is_current: true,
+                    is_waypoint: true,
+                    missions: Vec::new(),
+                },
+                // Second destination resolving to the exact same map blob ("SynthHub"), neither
+                // selected nor current: must NOT clobber the selected/current pin state.
+                FastTravelLocationEntry {
+                    id: "loc_hub_b".to_string(),
+                    display_name: "Zone Hub (Air)".to_string(),
+                    outpost_name: "SynthHub".to_string(),
+                    category: "Synth".to_string(),
+                    is_current: false,
+                    is_waypoint: false,
+                    missions: Vec::new(),
+                },
+            ],
+            status_note: None,
+        };
+
+        assert!(driver.sync_state(&mut player, &state).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "teleport.maps.SynthHub.selected")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            driver.last_pushed_pins.get("teleport.maps.SynthHub"),
+            Some(&CachedPinState {
+                visible: true,
+                disabled: false,
+                selected: true,
+                is_current: true,
+                is_waypoint: true,
+            })
         );
     }
 }
